@@ -53,12 +53,12 @@ Each exchange normalizes market symbols differently. The `symbol` field on marke
 
 ## Symbol resolution (`symbolResolver.ts`, TEAL-569)
 
-`symbolResolver.ts` is the TS parity copy of `sdk-rs/safe-cex-types/src/symbol_resolver.rs`:
+`symbolResolver.ts` is the TS parity copy of `sdk-rs/symbols/src/resolver.rs`:
 `baseQuote`, the TradingView venue table (`tradingViewVenue`, `tradingViewSymbol`) and
 `resolveMarket`, which maps any written symbol (app symbol, venue id, `EXCHANGE:TICKER.P`,
 another venue's spelling, a bare base) onto one of an account's own markets, success first.
 Canonical is the Binance spelling from `toBinance`. Both languages run
-`sdk-rs/safe-cex-types/tests/fixtures/symbol-resolution.json`; change the Rust module, this file
+`sdk-rs/symbols/tests/fixtures/symbol-resolution.json`; change the Rust module, this file
 and the fixture together. A copy rather than wasm, because these are synchronous hot-path helpers
 and mobile, position-alerts and the command bar load no wasm engine.
 

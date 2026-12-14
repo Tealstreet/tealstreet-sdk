@@ -1352,8 +1352,6 @@ pub use store_model::{
 
 pub mod extra_model;
 pub mod model_utils;
-pub mod symbol_converter;
-pub mod symbol_resolver;
 pub use extra_model::{
     PublicDataSource, PublicDataStore, READ_ONLY_ORDER_STATUSES, TIMEFRAME_TO_SECONDS, Writable,
     WritableStoreData,

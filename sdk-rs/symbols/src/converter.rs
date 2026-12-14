@@ -1,112 +1,59 @@
 //! Venue symbol conversions through the Binance intermediate spelling.
-use crate::ExchangeName;
 use std::cell::RefCell;
 use std::collections::HashMap;
-/// Every venue, in `name` order; the resolver reads TradingView prefixes against it.
-pub const ALL_EXCHANGES: [ExchangeName; 49] = [
-    ExchangeName::Apexomni,
-    ExchangeName::Asterdex,
-    ExchangeName::Backpack,
-    ExchangeName::Binance,
-    ExchangeName::Binanceinverse,
-    ExchangeName::Binanceoptions,
-    ExchangeName::Binancespot,
-    ExchangeName::Binancepm,
-    ExchangeName::Bingx,
-    ExchangeName::Bingxspot,
-    ExchangeName::Bitget,
-    ExchangeName::Bitgetinverse,
-    ExchangeName::Bitgetusdc,
-    ExchangeName::Bitrue,
-    ExchangeName::Bitunix,
-    ExchangeName::Blofin,
-    ExchangeName::Bybit,
-    ExchangeName::Bybitdemo,
-    ExchangeName::Bybitinverse,
-    ExchangeName::Bybitspot,
-    ExchangeName::Hyrotrader,
-    ExchangeName::Coinbase,
-    ExchangeName::Coinbasespot,
-    ExchangeName::Cryptocom,
-    ExchangeName::Derive,
-    ExchangeName::Grvt,
-    ExchangeName::Hyperliquid,
-    ExchangeName::Hyperliquidspot,
-    ExchangeName::Lighter,
-    ExchangeName::LighterRobinhood,
-    ExchangeName::Mexc,
-    ExchangeName::Okx,
-    ExchangeName::Okxdemo,
-    ExchangeName::Okxeu,
-    ExchangeName::Okxeudemo,
-    ExchangeName::Paradex,
-    ExchangeName::Phemex,
-    ExchangeName::Polymarket,
-    ExchangeName::Kodiakfi,
-    ExchangeName::Mode,
-    ExchangeName::Txflow,
-    ExchangeName::What,
-    ExchangeName::Weex,
-    ExchangeName::Woo,
-    ExchangeName::Woofi,
-    ExchangeName::Kucoin,
-    ExchangeName::Kucoinspot,
-    ExchangeName::Kraken,
-    ExchangeName::Krakenspot,
+/// Every venue name (`ExchangeName` wire spelling), in its declaration order; the
+/// resolver reads TradingView prefixes against it.
+pub const VENUES: [&str; 49] = [
+    "apexomni",
+    "asterdex",
+    "backpack",
+    "binance",
+    "binanceinverse",
+    "binanceoptions",
+    "binancespot",
+    "binancepm",
+    "bingx",
+    "bingxspot",
+    "bitget",
+    "bitgetinverse",
+    "bitgetusdc",
+    "bitrue",
+    "bitunix",
+    "blofin",
+    "bybit",
+    "bybitdemo",
+    "bybitinverse",
+    "bybitspot",
+    "hyrotrader",
+    "coinbase",
+    "coinbasespot",
+    "cryptocom",
+    "derive",
+    "grvt",
+    "hyperliquid",
+    "hyperliquidspot",
+    "lighter",
+    "lighter-robinhood",
+    "mexc",
+    "okx",
+    "okxdemo",
+    "okxeu",
+    "okxeudemo",
+    "paradex",
+    "phemex",
+    "polymarket",
+    "kodiakfi",
+    "mode",
+    "txflow",
+    "what",
+    "weex",
+    "woo",
+    "woofi",
+    "kucoin",
+    "kucoinspot",
+    "kraken",
+    "krakenspot",
 ];
-pub(crate) fn name(exchange: &ExchangeName) -> &'static str {
-    match exchange {
-        ExchangeName::Apexomni => "apexomni",
-        ExchangeName::Asterdex => "asterdex",
-        ExchangeName::Backpack => "backpack",
-        ExchangeName::Binance => "binance",
-        ExchangeName::Binanceinverse => "binanceinverse",
-        ExchangeName::Binanceoptions => "binanceoptions",
-        ExchangeName::Binancespot => "binancespot",
-        ExchangeName::Binancepm => "binancepm",
-        ExchangeName::Bingx => "bingx",
-        ExchangeName::Bingxspot => "bingxspot",
-        ExchangeName::Bitget => "bitget",
-        ExchangeName::Bitgetinverse => "bitgetinverse",
-        ExchangeName::Bitgetusdc => "bitgetusdc",
-        ExchangeName::Bitrue => "bitrue",
-        ExchangeName::Bitunix => "bitunix",
-        ExchangeName::Blofin => "blofin",
-        ExchangeName::Bybit => "bybit",
-        ExchangeName::Bybitdemo => "bybitdemo",
-        ExchangeName::Bybitinverse => "bybitinverse",
-        ExchangeName::Bybitspot => "bybitspot",
-        ExchangeName::Hyrotrader => "hyrotrader",
-        ExchangeName::Coinbase => "coinbase",
-        ExchangeName::Coinbasespot => "coinbasespot",
-        ExchangeName::Cryptocom => "cryptocom",
-        ExchangeName::Derive => "derive",
-        ExchangeName::Grvt => "grvt",
-        ExchangeName::Hyperliquid => "hyperliquid",
-        ExchangeName::Hyperliquidspot => "hyperliquidspot",
-        ExchangeName::Lighter => "lighter",
-        ExchangeName::LighterRobinhood => "lighter-robinhood",
-        ExchangeName::Mexc => "mexc",
-        ExchangeName::Okx => "okx",
-        ExchangeName::Okxdemo => "okxdemo",
-        ExchangeName::Okxeu => "okxeu",
-        ExchangeName::Okxeudemo => "okxeudemo",
-        ExchangeName::Paradex => "paradex",
-        ExchangeName::Phemex => "phemex",
-        ExchangeName::Polymarket => "polymarket",
-        ExchangeName::Kodiakfi => "kodiakfi",
-        ExchangeName::Mode => "mode",
-        ExchangeName::Txflow => "txflow",
-        ExchangeName::What => "what",
-        ExchangeName::Weex => "weex",
-        ExchangeName::Woo => "woo",
-        ExchangeName::Woofi => "woofi",
-        ExchangeName::Kucoin => "kucoin",
-        ExchangeName::Kucoinspot => "kucoinspot",
-        ExchangeName::Kraken => "kraken",
-        ExchangeName::Krakenspot => "krakenspot",
-    }
-}
 /// Known quote currencies, matched in order. BUSD is left out: it is delisted
 /// everywhere, and as a suffix it split BNBUSD into BN/BUSD.
 pub const KNOWN_QUOTES: [&str; 10] = [
@@ -120,8 +67,8 @@ pub fn parse_binance_symbol(symbol: &str) -> (&str, &str) {
     }
     (symbol, "USDT")
 }
-pub fn to_binance(symbol: &str, exchange: &ExchangeName) -> String {
-    match name(exchange) {
+pub fn to_binance(symbol: &str, venue: &str) -> String {
+    match venue {
         "phemex" => {
             if symbol.as_bytes().first() == Some(&b'U')
                 && symbol.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
@@ -213,8 +160,7 @@ pub fn to_binance(symbol: &str, exchange: &ExchangeName) -> String {
                 .unwrap_or_else(|| symbol.into()),
         },
         "kraken" | "kucoin" => {
-            let exchange = name(exchange);
-            let clean = if exchange == "kraken" {
+            let clean = if venue == "kraken" {
                 symbol.strip_prefix("PF_").unwrap_or(symbol)
             } else {
                 symbol.strip_suffix('M').unwrap_or(symbol)
@@ -248,11 +194,7 @@ pub fn to_binance(symbol: &str, exchange: &ExchangeName) -> String {
             } else {
                 format!(
                     "{symbol}{}",
-                    if name(exchange) == "lighter" {
-                        "USDC"
-                    } else {
-                        "USDG"
-                    }
+                    if venue == "lighter" { "USDC" } else { "USDG" }
                 )
             }
         }
@@ -269,9 +211,9 @@ fn kraken_spot_asset(code: &str) -> &str {
         .map_or(code, |(_, asset)| asset)
 }
 
-pub fn from_binance(symbol: &str, exchange: &ExchangeName) -> String {
+pub fn from_binance(symbol: &str, venue: &str) -> String {
     let (base, quote) = parse_binance_symbol(symbol);
-    match name(exchange) {
+    match venue {
         "bybit" | "bybitdemo" | "hyrotrader" => symbol
             .strip_suffix("USDC")
             .map(|s| format!("{s}PERP"))
@@ -300,20 +242,18 @@ pub fn from_binance(symbol: &str, exchange: &ExchangeName) -> String {
     }
 }
 type ConversionCache = HashMap<String, HashMap<String, HashMap<String, String>>>;
-pub fn convert_symbol(symbol: &str, from: &ExchangeName, to: &ExchangeName) -> String {
+pub fn convert_symbol(symbol: &str, from: &str, to: &str) -> String {
     thread_local! {static CONVERSION_CACHE:RefCell<ConversionCache>=RefCell::default();}
 
     if from == to {
         return symbol.into();
     }
-    let from_name = name(from);
-    let to_name = name(to);
     CONVERSION_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(result) = cache
             .get(symbol)
-            .and_then(|v| v.get(from_name))
-            .and_then(|v| v.get(to_name))
+            .and_then(|v| v.get(from))
+            .and_then(|v| v.get(to))
         {
             return result.clone();
         }
@@ -321,9 +261,9 @@ pub fn convert_symbol(symbol: &str, from: &ExchangeName, to: &ExchangeName) -> S
         cache
             .entry(symbol.into())
             .or_default()
-            .entry(from_name.into())
+            .entry(from.into())
             .or_default()
-            .insert(to_name.into(), result.clone());
+            .insert(to.into(), result.clone());
         result
     })
 }

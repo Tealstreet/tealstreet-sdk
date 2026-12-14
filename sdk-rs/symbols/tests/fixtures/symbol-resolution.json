@@ -1,5 +1,5 @@
 {
-  "_doc": "Shared symbol-resolution fixture (TEAL-569). Run by sdk-rs/safe-cex-types/tests/symbol_resolution.rs and packages/safe-cex/src/utils/symbolResolver.test.ts. Market rows are live public markets captured 2026-12-13 (volumes rounded). Canonical is the Binance spelling. Every row is a decided answer; a `_why` records where today's normalizers disagreed.",
+  "_doc": "Shared symbol-resolution fixture (TEAL-569). Run by sdk-rs/symbols/tests/symbol_resolution.rs and packages/safe-cex/src/utils/symbolResolver.test.ts. Market rows are live public markets captured 2026-12-13 (volumes rounded). Canonical is the Binance spelling. Every row is a decided answer; a `_why` records where today's normalizers disagreed.",
   "marketSets": {
     "bybit": [
       {

@@ -9,10 +9,10 @@ import { describe, expect, it } from 'vitest';
 import { fromBinance, toBinance } from './symbolConverter';
 import { baseQuote, resolveMarket, tradingViewSymbol } from './symbolResolver';
 
-// The fixture is owned by the Rust module (sdk-rs/safe-cex-types/src/symbol_resolver.rs) and
+// The fixture is owned by the Rust module (sdk-rs/symbols/src/resolver.rs) and
 // runs there too (tests/symbol_resolution.rs). A row that fails here and passes there is drift.
 const fixture = JSON.parse(
-  readFileSync(resolve(__dirname, '../../../../sdk-rs/safe-cex-types/tests/fixtures/symbol-resolution.json'), 'utf8'),
+  readFileSync(resolve(__dirname, '../../../../sdk-rs/symbols/tests/fixtures/symbol-resolution.json'), 'utf8'),
 );
 
 type Row = Record<string, any> & { exchange: ExchangeName };

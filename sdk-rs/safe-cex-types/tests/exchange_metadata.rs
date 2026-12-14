@@ -111,13 +111,22 @@ fn bingx_spot_metadata_and_symbol_conversion_stay_separate_and_disabled() {
     assert!(!metadata.enabled_in_dev);
     assert_eq!(metadata.enable_in_preview, Some(false));
     assert_eq!(
-        safe_cex_types::symbol_converter::to_binance("BTCUSDT", &spot),
+        safe_cex_symbols::to_binance("BTCUSDT", "bingxspot"),
         "BTCUSDT"
     );
     assert_eq!(
-        safe_cex_types::symbol_converter::from_binance("BTCUSDT", &spot),
+        safe_cex_symbols::from_binance("BTCUSDT", "bingxspot"),
         "BTCUSDT"
     );
+}
+
+/// `safe-cex-symbols` names venues by string; every name it knows is a real `ExchangeName`.
+#[test]
+fn symbol_venues_are_exchange_names() {
+    for venue in safe_cex_symbols::VENUES {
+        let exchange: ExchangeName = serde_json::from_value(venue.into()).unwrap();
+        assert_eq!(serde_json::to_value(&exchange).unwrap(), venue);
+    }
 }
 
 #[test]
