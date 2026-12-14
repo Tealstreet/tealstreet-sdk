@@ -2441,6 +2441,10 @@ pub fn build_with_signer_in_context<T: Visit>(
             let mut engine = Engine::new(
                 Blofin::new(BlofinOptions {
                     broker_attribution: options.broker_attribution,
+                    broker_id: options
+                        .extra
+                        .take()
+                        .and_then(|extra| extra.blofin_broker_id),
                     testnet: options.testnet,
                     public_data_only: options.public_data_only,
                     identities: identities.clone(),
@@ -2884,7 +2888,12 @@ pub struct DisplayTuning {
     pub calculate_upnl_from_realtime_last_price: bool,
 }
 
-#[cfg(any(feature = "kucoin", feature = "kucoinspot", feature = "okx"))]
+#[cfg(any(
+    feature = "kucoin",
+    feature = "kucoinspot",
+    feature = "okx",
+    feature = "blofin"
+))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineExtra {
@@ -2895,6 +2904,11 @@ pub struct EngineExtra {
     #[cfg(feature = "okx")]
     #[serde(default)]
     pub okx_broker_id: Option<String>,
+    /// The account's affiliate BrokerID (TEAL-634); BloFin keeps only a valid one, and
+    /// only for the payload `brokerId`.
+    #[cfg(feature = "blofin")]
+    #[serde(default)]
+    pub blofin_broker_id: Option<String>,
 }
 
 #[cfg(any(
@@ -3103,7 +3117,12 @@ pub struct EngineOptions {
     #[serde(default)]
     pub asterdex: AsterConfig,
 
-    #[cfg(any(feature = "kucoin", feature = "kucoinspot", feature = "okx"))]
+    #[cfg(any(
+        feature = "kucoin",
+        feature = "kucoinspot",
+        feature = "okx",
+        feature = "blofin"
+    ))]
     #[serde(default)]
     pub extra: Option<EngineExtra>,
     #[cfg(feature = "weex")]

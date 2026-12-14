@@ -64,7 +64,11 @@ kucoinBroker?: { partner: string, brokerKey: string, brokerName: string, verify?
 /**
  * @ts-mutable
  */
-okxBrokerId?: string, }, remoteSigner?: RemoteSigner, transport?: TransportProvider, payloadSigner?: PayloadSigner, hostedMode?: boolean, externalPublicData?: { 
+okxBrokerId?: string, 
+/**
+ * @ts-mutable
+ */
+blofinBrokerId?: string, }, remoteSigner?: RemoteSigner, transport?: TransportProvider, payloadSigner?: PayloadSigner, hostedMode?: boolean, externalPublicData?: { 
 /**
  * @ts-mutable
  */
