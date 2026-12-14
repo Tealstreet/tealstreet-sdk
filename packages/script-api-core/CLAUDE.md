@@ -1515,8 +1515,11 @@ outward. Rules worth knowing:
   `AUTO_STOP_MAX_ADVERSE_MOVE_BPS` (a 75% adverse move from the reference,
   inside Bybit's 10% and Hyperliquid's 80% bands; metadata publishes none) and
   marked `clampedByVenueBand: true`, present only when set. Nearer only loses
-  less, so it is a safe outcome and warns nothing. An entry resting past the
-  band reads `unknown`: its stop would be past the band too.
+  less, so it is a safe outcome and warns nothing (`clampedByLiquidation` is
+  then false, so no near-liquidation warning either). An entry resting past
+  the band needs its stop past it too: the price is then one tick past the
+  deepest entry, the nearest the entries allow. Never `unknown`, which NX
+  does not warn on, so the side would silently keep no stop.
 - **Venue support is metadata, not a list** (`enforcedRiskAutoStopVenues.ts`):
   `supportsInfinityStops` keeps a whole stop, `reduceOrdersLockPositionSize`
   cannot hold a replacement beside the old stop, everything else keeps a

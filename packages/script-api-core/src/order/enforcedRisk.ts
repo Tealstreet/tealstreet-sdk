@@ -3717,8 +3717,9 @@ export type EnforcedRiskAutoStop =
       /** The max-loss price lay at or past liquidation, so the stop sits short of it and loses less than the max. */
       readonly clampedByLiquidation: boolean;
       /**
-       * The max-loss price lay past the venue band (`AUTO_STOP_MAX_ADVERSE_MOVE_BPS`), so the stop sits at its edge and
-       * loses less than the max. Present only when true.
+       * The max-loss price lay past the venue band (`AUTO_STOP_MAX_ADVERSE_MOVE_BPS`), so the stop sits at its edge (or,
+       * with an entry resting past the band, one tick past the deepest entry) and loses less than the max. Present only
+       * when true; `clampedByLiquidation` is then false.
        */
       readonly clampedByVenueBand?: true;
     }
@@ -3884,13 +3885,16 @@ const searchAutoStop = (
   }
   // Sentry F9H: a max loss larger than the trade can lose sends the search to its far bound (one tick for a long),
   // which every venue refuses as outside its price band, so the side is left with no stop at all.
+  // An entry resting past the band needs its stop past it too: then the nearest stop the entries allow, one tick past
+  // the deepest, so the side is never left silently without one (the venue answers that stop visibly).
   const band = autoStopVenueBand(reference, tick, isLong);
+  const bandBound = past(near, band) ? near : band;
   let clampedByVenueBand = false;
-  if (past(price, band)) {
-    // an entry resting past the band needs a stop past it too, which the venue would refuse
-    if (past(near, band)) return none('unknown');
-    price = band;
+  if (past(price, bandBound)) {
+    price = bandBound;
     clampedByVenueBand = true;
+    // the band, not liquidation, sets the price: the stop sits short of the liquidation clamp, not at it
+    clampedByLiquidation = false;
   }
   if (price !== found && !fitsAt(price)) return none(unknown ? 'unknown' : 'noFit');
   return { kind: 'price', price, clampedByLiquidation, ...(clampedByVenueBand ? { clampedByVenueBand } : {}) };

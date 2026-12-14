@@ -354,13 +354,28 @@ describe('autoStopPrice', () => {
     expect(result).not.toHaveProperty('clampedByVenueBand');
   });
 
-  it('refuses when an entry rests past the venue band, rather than pricing a stop the venue refuses', () => {
-    const book = enforcedRiskBook({
-      positions: [openPosition(Long, 0.001, 60_000)],
-      orders: [limitEntry(Long, 10_000, 0.001)],
-      maxLoss: { kind: 'amount', value: 1_000_000 },
-    });
-    expect(autoStopPrice(book, Long)).toEqual({ kind: 'none', reason: 'unknown' });
+  it('with an entry resting past the band, takes the nearest stop the entries allow rather than none (review of #4323)', () => {
+    for (const side of [Long, Short]) {
+      const entry = side === Long ? 10_000 : 110_000;
+      const book = enforcedRiskBook({
+        positions: [openPosition(side, 0.001, 60_000)],
+        orders: [limitEntry(side, entry, 0.001)],
+        maxLoss: { kind: 'amount', value: 1_000_000 },
+      });
+      const result = autoStopPrice(book, side);
+      if (result.kind !== 'price') throw new Error(`expected a price for ${side}`);
+      expect(result.price).toBeCloseTo(side === Long ? entry - TICK : entry + TICK, 9);
+      expect(result.clampedByLiquidation).toBe(false);
+      expect(result.clampedByVenueBand).toBe(true);
+      expect(withinAt(book, side, result.price)).toBe(true);
+    }
+  });
+
+  it('names the band, not liquidation, when the band is nearer than the liquidation clamp', () => {
+    const position = openPosition(Long, 0.001, 60_000, undefined, { liquidationPrice: 1_000 });
+    const book = enforcedRiskBook({ positions: [position], maxLoss: { kind: 'amount', value: 1_000_000 } });
+    const result = autoStopPrice(book, Long, { liquidationPrice: 1_000 });
+    expect(result).toEqual({ kind: 'price', price: 15_000, clampedByLiquidation: false, clampedByVenueBand: true });
   });
 
   it('prices each hedge leg on its own', () => {
