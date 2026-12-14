@@ -306,8 +306,9 @@ gaps COSIGNED waits on.
   (one signature) or an order (action and login) and returns `[sha256, address, signatures]`.
   The venue checks that each signature recovers to the bound address over its own digest.
 - **Server.** `remoteSigning` is enabled, so DELEGATED is available on the server. The
-  account identity is the session key's address under the owner wallet. A DELEGATED
-  init's session key address must be the sealed secret's own address.
+  account identity is the session key's address under the owner wallet and subaccount. A
+  DELEGATED init's session key address must be the sealed secret's own address. This settles
+  TEAL-503: a second session key for the same wallet is a separate account.
 - **SDK RemoteSigner.** The TypeScript remote-signer adapter has no Derive family yet, so beta
   admission refuses a private Derive account with a `remoteSigner` callback
   (`remoteSignerPending` in `betaVenues.ts`) until it does (TEAL-492).
