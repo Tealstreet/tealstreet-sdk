@@ -14,8 +14,8 @@ A refusal that names no topic we stream is silent when a catalogue has since
 removed its instrument or underlying: it answers a subscribe sent before that
 removal, as each channel's refusal of a delisted instrument does once the first
 one's refresh drops it (TEALSTREET-NEXT-E76). Any other such refusal stays an
-error, and a refusal of a topic we stream always retires and warns, so a
-relisted instrument warns again. OKX answers the unsubscribe that a
+error. A refusal of a topic we stream always retires it, warning unless its
+`instId` already warned, so a relisted instrument warns again. OKX answers the unsubscribe that a
 retirement or a departed instrument sends with `60035` (`Unsubscribe failed ...
 doesn't exist`); a `60035` naming a public topic no longer desired is dropped,
 since nothing was streaming, while one naming a desired topic stays an error
@@ -40,8 +40,9 @@ instrument leaves the store, or when the newest catalogue lists it again after a
 complete one omitted it; either way a relisting subscribes every channel afresh.
 A topic refused while OKX lists its instrument stays retired. The retired and
 omitted sets only hold store instruments, so both are bounded by the catalogue.
-Private/business errors, unbound refusals and other public topics are unchanged,
-and stay errors.
+The departed set holds what catalogues removed this session; a relisting releases
+its id. Private/business errors, unbound refusals other than a departed
+instrument's, and other public topics are unchanged, and stay errors.
 
 ## Historical fill fees
 
