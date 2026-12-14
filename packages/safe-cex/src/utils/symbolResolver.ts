@@ -37,7 +37,15 @@ const joinParts = (s: string) => s.replace(/[-_/ ]/g, '');
  * Trims Unicode White_Space plus the BOM, the same set as Rust `trim_input`: JS `trim` keeps U+0085
  * and Rust's `trim` keeps U+FEFF, so neither alone gives parity.
  */
-const trimInput = (s: string) => s.replace(/^[\s\u0085]+|[\s\u0085]+$/g, '');
+const TRIMMED = /[\s\u0085]/;
+function trimInput(s: string): string {
+  // A scan from each end: an anchored regex is quadratic on long inner whitespace runs.
+  let start = 0;
+  let end = s.length;
+  while (start < end && TRIMMED.test(s[start])) start++;
+  while (end > start && TRIMMED.test(s[end - 1])) end--;
+  return s.slice(start, end);
+}
 
 /**
  * OKX USD-margined listings (`HYPEUSD_UM`, `HYPE-USD_UM-SWAP`, `AAPLUSD_UM_XPERP310613`) without
@@ -133,8 +141,11 @@ function marketBases(market: MarketFacts, exchange: ExchangeName): string[] {
       ? canonical.slice(0, canonical.length - quote.length)
       : null;
   const bases: string[] = [];
-  // A split on a different known quote misreads the base: Kraken's `UFD/USD` is not `U` + `FDUSD`.
-  if (own === null || split.quote === null || split.quote === quote) bases.push(split.base);
+  // The same spelling cut before a different known quote misreads the base: Kraken's
+  // `UFD/USD` is not `U` + `FDUSD`. Lighter's `SAMSUNGUSD` (quote USDC) keeps `SAMSUNG`.
+  const misread =
+    own !== null && split.quote !== null && split.quote !== quote && split.base + split.quote === canonical;
+  if (!misread) bases.push(split.base);
   if (own !== null && !bases.includes(own)) bases.push(own);
   const thousand = thousandBase(market);
   return thousand ? [...bases, thousand] : bases;

@@ -167,8 +167,14 @@ fn market_bases(market: &MarketFacts<'_>, exchange: &ExchangeName) -> Vec<String
         .strip_suffix(quote.as_str())
         .filter(|base| !quote.is_empty() && !base.is_empty());
     let mut bases = Vec::new();
-    // A split on a different known quote misreads the base: Kraken's `UFD/USD` is not `U` + `FDUSD`.
-    if own.is_none() || split.quote.as_ref().is_none_or(|q| *q == quote) {
+    // The same spelling cut before a different known quote misreads the base: Kraken's
+    // `UFD/USD` is not `U` + `FDUSD`. Lighter's `SAMSUNGUSD` (quote USDC) keeps `SAMSUNG`.
+    let misread = own.is_some()
+        && split
+            .quote
+            .as_ref()
+            .is_some_and(|q| *q != quote && format!("{}{q}", split.base) == canonical);
+    if !misread {
         bases.push(split.base);
     }
     if let Some(base) = own.filter(|base| !bases.iter().any(|b| b == base)) {

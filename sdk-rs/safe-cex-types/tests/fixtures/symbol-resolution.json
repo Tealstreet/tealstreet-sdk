@@ -641,6 +641,26 @@
         "isSpot": false,
         "isExpiring": false,
         "volume24h": 357237
+      },
+      {
+        "id": "96",
+        "symbol": "EURUSD",
+        "base": "EURUSD",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isExpiring": false,
+        "volume24h": null
+      },
+      {
+        "id": "150",
+        "symbol": "SAMSUNGUSD",
+        "base": "SAMSUNGUSD",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": false,
+        "isExpiring": false,
+        "volume24h": null
       }
     ],
     "mexc": [
@@ -2677,6 +2697,43 @@
       "markets": "bybit",
       "input": "OKX:BTCUSD_UM",
       "symbol": "BTCUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "SAMSUNG",
+      "defaultQuote": "USDC",
+      "symbol": "SAMSUNGUSD",
+      "step": "baseQuote",
+      "_why": "Lighter lists SAMSUNGUSD with quote USDC; its base is still SAMSUNG"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "EURUSDT",
+      "symbol": "EURUSD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "BYBIT:EURUSDT.P",
+      "symbol": "EURUSD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "HYPERLIQUID:SAMSUNGUSDC.P",
+      "symbol": "SAMSUNGUSD",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighter",
+      "input": "EUR/USD",
+      "symbol": "EURUSD",
       "step": "baseQuote"
     }
   ]
