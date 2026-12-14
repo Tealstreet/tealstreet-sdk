@@ -72,11 +72,20 @@ const withinAt = (book: EnforcedRiskBook, side: PositionSide, price: number, leg
   return budget !== null && budget.committedLoss <= budget.maxLoss + 1e-9;
 };
 
+/**
+ * An open position as auto stop loss keeps it: with its whole stop, here farther than any price searched, which the
+ * host's tighten moves to the price before an opening is sent. Without one the gate refuses `noStop` (TEAL-621).
+ */
+const kept = (side: PositionSide, size: number, entry: number) => ({
+  positions: [openPosition(side, size, entry)],
+  orders: [stopOrder(side, side === Long ? 1 : 600_000, 0, { id: 'kept' })],
+});
+
 describe('autoStopOpening', () => {
   const lotsOf = (book: EnforcedRiskBook, size: number) => Math.round(size / (book.lotStep ?? 1));
 
   it('is the auto stop price with the whole order where it fits', () => {
-    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const book = enforcedRiskBook({ ...kept(Long, 0.1, 60_000) });
     const legs = [{ price: 60_000, nativeSize: 0.05, marketFilled: true }];
     const result = autoStopOpening(book, Long, legs);
     expect(result).toEqual({
@@ -89,7 +98,7 @@ describe('autoStopOpening', () => {
 
   it('sizes an order no stop fits down to the most whole lots one does, for each side', () => {
     for (const side of [Long, Short]) {
-      const book = enforcedRiskBook({ positions: [openPosition(side, 0.1, 60_000)] });
+      const book = enforcedRiskBook({ ...kept(side, 0.1, 60_000) });
       const legs = [{ price: 60_000, nativeSize: 1_000, marketFilled: true }];
       expect(autoStopPrice(book, side, { candidateLegs: legs })).toEqual({ kind: 'none', reason: 'noFit' });
       const result = autoStopOpening(book, side, legs);
@@ -111,7 +120,7 @@ describe('autoStopOpening', () => {
   });
 
   it('sizes down a ladder whose small rung would round to zero lots, keeping it at one lot (review of #4219)', () => {
-    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const book = enforcedRiskBook({ ...kept(Long, 0.1, 60_000) });
     const legs = [
       { price: 59_900, nativeSize: 0.003, marketFilled: false },
       { price: 59_900, nativeSize: 2.332, marketFilled: false },
@@ -125,7 +134,7 @@ describe('autoStopOpening', () => {
   });
 
   it('tries the lot floor of an order that is not a whole number of lots', () => {
-    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const book = enforcedRiskBook({ ...kept(Long, 0.1, 60_000) });
     const single = autoStopOpening(book, Long, [{ price: 60_000, nativeSize: 1_000, marketFilled: true }]);
     if (single.kind !== 'price') throw new Error('expected a size-down');
     // half a lot over the largest fit: never less than that fit (the old search stopped one lot short)
@@ -136,7 +145,7 @@ describe('autoStopOpening', () => {
   });
 
   it('scales every leg of a ladder by the same factor, each a whole number of lots', () => {
-    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const book = enforcedRiskBook({ ...kept(Long, 0.1, 60_000) });
     const legs = [
       { price: 59_900, nativeSize: 300, marketFilled: false },
       { price: 59_800, nativeSize: 600, marketFilled: false },
@@ -152,12 +161,12 @@ describe('autoStopOpening', () => {
   });
 
   it('refuses where nothing fits, and never sizes down a liquidation or unknown refusal', () => {
-    const huge = enforcedRiskBook({ positions: [openPosition(Long, 1_000, 60_000)] });
+    const huge = enforcedRiskBook({ ...kept(Long, 1_000, 60_000) });
     const legs = [{ price: 60_000, nativeSize: 1, marketFilled: true }];
     // the position alone already uses all of the max loss, so no size of the order is tried (TEAL-608)
     expect(autoStopOpening(huge, Long, legs)).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
     // a trade with room left whose every lot is still too much is the order's own refusal
-    const full = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const full = enforcedRiskBook({ ...kept(Long, 0.1, 60_000) });
     const fullLegs = [{ price: 60_000, nativeSize: full.lotStep ?? 1, marketFilled: true }];
     // the max loss is exactly the loss with the stop one tick past the market: the trade fits, one more lot does not
     const lossAtNearest = readEnforcedRiskBudget(heldAt(full, Long, round(60_000 - TICK)), Long)?.committedLoss;
@@ -253,7 +262,7 @@ describe('autoStopPrice', () => {
   });
 
   it('prices a market add before it is sent, carrying the stop itself (tighten before adding risk)', () => {
-    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const book = enforcedRiskBook({ ...kept(Long, 0.1, 60_000) });
     const legs = [{ price: 60_000, nativeSize: 0.1, marketFilled: true }];
     const before = autoStopPrice(book, Long);
     const after = autoStopPrice(book, Long, { candidateLegs: legs });
@@ -275,7 +284,7 @@ describe('autoStopPrice', () => {
 
   it('is flat with nothing to protect, and refuses where no stop past the entries keeps the max loss', () => {
     expect(autoStopPrice(enforcedRiskBook(), Long)).toEqual({ kind: 'none', reason: 'flat' });
-    const huge = enforcedRiskBook({ positions: [openPosition(Long, 1_000, 60_000)] });
+    const huge = enforcedRiskBook({ ...kept(Long, 1_000, 60_000) });
     expect(autoStopPrice(huge, Long)).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
     expect(autoStopPrice(enforcedRiskBook({ positionsLoaded: false }), Long)).toEqual({
       kind: 'none',
@@ -362,12 +371,12 @@ describe('autoStopPrice', () => {
           ? [{ price: 60_000, nativeSize: 0.01 + Math.floor(random() * 20) / 1_000, marketFilled: true }]
           : [];
       const result = autoStopPrice(book, side, { candidateLegs: legs });
+      // with an order the gate itself prices it, and may refuse for its own reason: enforcedRiskAutoStop.gateParity.test.ts
+      if (result.kind === 'refused') {
+        expect(legs.length, `run ${run}`).toBeGreaterThan(0);
+        continue;
+      }
       if (result.kind === 'none') {
-        // with an order, the gate's own reading prices it: an entry with no stop is a bracket it cannot read
-        if (result.reason === 'unknown') {
-          expect(legs.length > 0 && orders.some((order) => order.stopLoss === undefined), `run ${run}`).toBe(true);
-          continue;
-        }
         expect(['flat', 'noFit', 'pastMaxLoss']).toContain(result.reason);
         // `noFit` is the order's: the trade without it still has a stop; `pastMaxLoss` is the trade's own (TEAL-608)
         if (result.reason !== 'flat')
@@ -379,6 +388,8 @@ describe('autoStopPrice', () => {
       const { price } = result;
       // past the deepest entry: a stop fires on a touch, before an entry at its price fills
       for (const order of orders) expect(side === Long ? price < order.price : price > order.price).toBe(true);
+      // an order is priced on the book the gate reads, not this held world (TEAL-621)
+      if (legs.length > 0) continue;
       expect(withinAt(book, side, price, legs), `run ${run}`).toBe(true);
       expect(withinAt(book, side, round(price + sign * TICK), legs), `run ${run}`).toBe(false);
     }
@@ -456,7 +467,8 @@ describe('autoStopPrice tells a trade past its max loss from an order too big', 
   });
 
   it('names resting entries that alone use all of the max loss the same way', () => {
-    const book = enforcedRiskBook({ maxLoss: amount, orders: [limitEntry(Long, 59_900, 100)] });
+    // the entry carries its stop, as one sent under auto stop loss does; one with none is the gate's to name
+    const book = enforcedRiskBook({ maxLoss: amount, orders: [limitEntry(Long, 59_900, 100, { stopLoss: 59_000 })] });
     expect(autoStopPrice(book, Long)).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
     expect(
       autoStopPrice(book, Long, { candidateLegs: [{ price: 60_000, nativeSize: 0.001, marketFilled: true }] }),
@@ -464,7 +476,7 @@ describe('autoStopPrice tells a trade past its max loss from an order too big', 
   });
 
   it('keeps noFit for an order too big on a trade that still has room', () => {
-    const book = enforcedRiskBook({ maxLoss: amount, positions: [openPosition(Long, 0.1, 60_000)] });
+    const book = enforcedRiskBook({ maxLoss: amount, ...kept(Long, 0.1, 60_000) });
     expect(autoStopPrice(book, Long).kind).toBe('price');
     const huge = [{ price: 60_000, nativeSize: 1_000, marketFilled: true }];
     expect(autoStopPrice(book, Long, { candidateLegs: huge })).toEqual({ kind: 'none', reason: 'noFit' });

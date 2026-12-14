@@ -3752,29 +3752,39 @@ export type EnforcedRiskAutoStop =
  * `maxLossStopPrice`'s search over the same forward function, started past the deepest entry (a stop fires on a
  * touch, before an entry at its price fills) rather than at the market. Flat with entries, the price is the one each
  * entry carries. The max loss is the book's, so a host passes `frozenMaxLoss` to hold it from trade open. With
- * `candidateLegs` each price is the gate's own decision on `autoStopBook` (TEAL-621), so the gate sends what fits here.
+ * `candidateLegs` each price is the gate's own decision on `autoStopBook` (TEAL-621), so the gate sends what fits here,
+ * and where the gate refuses for a reason no size changes, that refusal is returned (`refused`).
  */
 export const autoStopPrice = (
   book: EnforcedRiskBook,
   side: PositionSide,
   options: EnforcedRiskAutoStopOptions = {},
-): EnforcedRiskAutoStop => withNoFitReason(book, side, options, searchAutoStop(book, side, options));
+): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused =>
+  withNoFitReason(book, side, options, searchAutoStop(book, side, options));
 
 /**
  * A `noFit` search names whose it is (TEAL-608): the trade's own (`pastMaxLoss`) when the side has no stop within its
- * max loss even without the order, else the order's. One more search, run only when the order did not fit.
+ * max loss even without the order, else the order's. One more search, run only when the order did not fit. The gate
+ * refusing an order because the trade is over its max loss, or has no stop yet, is checked the same way (TEAL-621).
  */
-const withNoFitReason = (
+const TRADE_ROOM_REFUSALS = new Set<EnforcedRiskRefusal>([
+  'overRisked',
+  'noStop',
+  'notFullyStopped',
+  'needsAttachedStop',
+]);
+
+const withNoFitReason = <R extends EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused>(
   book: EnforcedRiskBook,
   side: PositionSide,
   options: EnforcedRiskAutoStopOptions,
-  result: EnforcedRiskAutoStop,
-): EnforcedRiskAutoStop => {
-  const withLegs = (options.candidateLegs ?? []).length > 0;
-  // the gate may read an entry's bracket as unknown at every size, where the trade alone has no room either
-  if (result.kind !== 'none' || !(result.reason === 'noFit' || (withLegs && result.reason === 'unknown')))
-    return result;
-  if (!withLegs) return { kind: 'none', reason: 'pastMaxLoss' };
+  result: R,
+): R | Extract<EnforcedRiskAutoStop, { kind: 'none' }> => {
+  const ownRoom =
+    (result.kind === 'none' && result.reason === 'noFit') ||
+    (result.kind === 'refused' && TRADE_ROOM_REFUSALS.has(result.reason));
+  if (!ownRoom) return result;
+  if ((options.candidateLegs ?? []).length === 0) return { kind: 'none', reason: 'pastMaxLoss' };
   const alone = searchAutoStop(book, side, { ...options, candidateLegs: undefined });
   return alone.kind === 'none' && alone.reason === 'noFit' ? { kind: 'none', reason: 'pastMaxLoss' } : result;
 };
@@ -3784,7 +3794,7 @@ const searchAutoStop = (
   book: EnforcedRiskBook,
   side: PositionSide,
   options: EnforcedRiskAutoStopOptions,
-): EnforcedRiskAutoStop => {
+): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused => {
   const none = (reason: Extract<EnforcedRiskAutoStop, { kind: 'none' }>['reason']): EnforcedRiskAutoStop => ({
     kind: 'none',
     reason,
@@ -3827,22 +3837,31 @@ const searchAutoStop = (
     return none('unknown');
   }
   const open = position.nativeSize > 0;
-  const worldAt = (price: number) => autoStopWorld(book, side, price, options.stopOrderId, open);
-  // An opening is priced by the gate's own decision on the book the gate reads once the host has moved its stops
-  // (TEAL-621): its exposure split, each entry's real, unread or recorded bracket, its exact rounding. A second
-  // pricing could return a size the gate then caps or refuses. With no order, the walk prices the world the host
-  // keeps, where every entry's bracket sits at the price.
+  // An opening is priced by the gate's own decision on the book the gate reads once the host has tightened the side's
+  // stops (`autoStopBook`, TEAL-621): its exposure split, each entry's real, unread or recorded bracket, its exact
+  // rounding. A second pricing could return a size the gate then caps or refuses. With no order, the walk prices the
+  // world the maintainer keeps: one whole stop at the price, every entry's bracket there.
   const candidate: EnforcedRiskCandidate | undefined =
     legs.length > 0 ? { side: entrySide, ...options.candidate, legs } : undefined;
-  // a refusal is a data gap only where it was read at the price that decides the answer, never at any probe
+  if (candidate) {
+    const exposure = exposureOf(book, candidate);
+    // an order that only closes needs no stop of its own: it is not priced (the gate sends it)
+    if (!exposure.unknown && !(exposure.openingSize > 0)) return none('flat');
+  }
+  const decisions = new Map<number, EnforcedRiskDecision>();
   const unknownAt = new Set<number>();
   const fitsAt = (price: number) => {
     if (candidate) {
-      const decision = decideOpening(worldAt(price), { ...candidate, attachedStop: price });
-      if (decision.kind === 'refuse' && AUTO_STOP_DATA_GAPS.has(decision.reason)) unknownAt.add(price);
+      const { decision } = decideWithBracketOnly(autoStopTightened(book, side, price), {
+        ...candidate,
+        attachedStop: price,
+      });
+      decisions.set(price, decision);
       return decision.kind === 'allow' || decision.kind === 'fits';
     }
-    const model = modelTrade(worldAt(price), side, policy, position, { entryBracketsAt: price });
+    const model = modelTrade(autoStopHeld(book, side, price, options.stopOrderId, open), side, policy, position, {
+      entryBracketsAt: price,
+    });
     if (model.unknown) unknownAt.add(price);
     return (
       coversEveryEntry(model) &&
@@ -3850,7 +3869,15 @@ const searchAutoStop = (
       model.committedLoss <= model.maxLoss + LOSS_EPSILON
     );
   };
-  const failed = (at: number) => none(unknownAt.has(at) ? 'unknown' : 'noFit');
+  // Only the price that decides the answer names why nothing fit. A gate refusal no size changes is returned as the
+  // gate's, so the host shows the gate's own message and actions rather than "too big" or "data not loaded".
+  const failed = (at: number): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused => {
+    const decision = decisions.get(at);
+    if (decision?.kind === 'refuse' && decision.reason !== 'exceedsMaxLoss') {
+      return { kind: 'refused', price: at, reason: decision.reason };
+    }
+    return none(unknownAt.has(at) ? 'unknown' : 'noFit');
+  };
   const near = firstTickPast(deepest, tick, isLong);
   // rounded toward the market, so the far bound is itself a tick
   const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
@@ -3858,7 +3885,7 @@ const searchAutoStop = (
   if (price === null) return failed(near);
   const liquidation =
     open && candidate && validPrice(options.liquidationPrice)
-      ? liquidationWith(book, candidate, position, options.liquidationPrice, isLong)
+      ? liquidationAfter(book, candidate, position, options.liquidationPrice, isLong)
       : options.liquidationPrice;
   if (!open || !validPrice(liquidation)) return { kind: 'price', price, clampedByLiquidation: false };
   const buffer = (options.liquidationBufferBps ?? DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS) / 10_000;
@@ -3872,19 +3899,10 @@ const searchAutoStop = (
   return fitsAt(price) ? { kind: 'price', price, clampedByLiquidation: true } : failed(price);
 };
 
-/** Gate refusals that read missing data, not a size: no size is searched past them and hosts say data is loading. */
-const AUTO_STOP_DATA_GAPS = new Set<EnforcedRiskRefusal>([
-  'unknownSize',
-  'positionsNotLoaded',
-  'noPrice',
-  'invalidFeeOrBuffer',
-  'unknownBracket',
-  'pastMarket',
-]);
-
 /**
- * Every loss-side stop on the side is auto stop loss's and is moved to the price, so none is walked at its own
- * trigger: a closer one would let the search run past the max loss once the host moves it too (review of #4207).
+ * The maintainer's world (TEAL-517): every loss-side stop on the side is auto stop loss's and moved to the price, so
+ * none is walked at its own trigger (a closer one would let the search run past the max loss once the host moves it
+ * too, review of #4207); open, they are one whole stop there, flat the planned stop is.
  */
 const autoStopOwns = (book: EnforcedRiskBook, side: PositionSide, stopOrderId: string | undefined) => {
   const isLong = side === PositionSide.Long;
@@ -3899,7 +3917,7 @@ const autoStopOwns = (book: EnforcedRiskBook, side: PositionSide, stopOrderId: s
       !(validPrice(order.price) && !(isLong ? order.price < reference : order.price > reference)));
 };
 
-const autoStopWorld = (
+const autoStopHeld = (
   book: EnforcedRiskBook,
   side: PositionSide,
   price: number,
@@ -3908,13 +3926,7 @@ const autoStopWorld = (
 ): EnforcedRiskBook => {
   const owned = autoStopOwns(book, side, stopOrderId);
   const isLong = side === PositionSide.Long;
-  const entrySide = entrySideOf(side);
-  // the host moves each entry's readable bracket to the price; one it cannot read stays unread
-  const moved = (order: Order) =>
-    order.side === entrySide && isWorkingOpeningOrder(order, entrySide, book.legOf) && validPrice(order.stopLoss)
-      ? { ...order, stopLoss: price }
-      : order;
-  const kept = book.orders.filter((order) => !owned(order)).map(moved);
+  const kept = book.orders.filter((order) => !owned(order));
   return {
     ...book,
     // flat, no whole-position stop can rest: each entry's own stop at the price is what the venue holds
@@ -3941,27 +3953,39 @@ const autoStopWorld = (
   };
 };
 
-/**
- * The book auto stop loss's opening is priced on (TEAL-621): every loss-side stop on the side moved to `price` as one
- * whole stop, or flat, `price` as the side's planned stop. `enforceOpeningRisk` on it, with the legs `autoStopOpening`
- * returned and `price` as their `attachedStop`, sends them unchanged. Null where the side cannot be read.
- */
-export const autoStopBook = (
-  book: EnforcedRiskBook,
-  side: PositionSide,
-  price: number,
-  stopOrderId?: string,
-): EnforcedRiskBook | null => {
-  const position = sidePosition(book, side);
-  return position === null ? null : autoStopWorld(book, side, price, stopOrderId, position.nativeSize > 0);
+/** A protective stop guarding `side`: a stop-loss or trailing stop that closes, or an entry's attached child. */
+const guardsSide = (order: Order, side: PositionSide) =>
+  order.status === OrderStatus.Open &&
+  (order.type === OrderType.StopLoss || order.type === OrderType.TrailingStopLoss) &&
+  (order.reduceOnly || order.close === true || order.amount === 0 || order.parentId !== undefined) &&
+  order.side === (side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy);
+
+const autoStopTightened = (book: EnforcedRiskBook, side: PositionSide, price: number): EnforcedRiskBook => {
+  const isLong = side === PositionSide.Long;
+  const looser = (order: Order) => !validPrice(order.price) || (isLong ? order.price < price : order.price > price);
+  return {
+    ...book,
+    orders: book.orders.map((order) =>
+      order.symbol === book.ctx.market.symbol && guardsSide(order, side) && looser(order) ? { ...order, price } : order,
+    ),
+  };
 };
 
 /**
- * Where liquidation sits once the order's opening part fills (TEAL-621): the position's loss to today's liquidation
- * spread over the larger position, so it moves toward the market. Never farther than today's. An estimate: the venue
- * also takes margin for the new size, which the 50 bps buffer covers.
+ * The book an opening is priced on (TEAL-621): the book as the send gate reads it once the host's tighten has landed.
+ * Every working loss stop on the side looser than `price` (an entry's attached child included) sits at `price`, at its
+ * own size; a tighter one stays where it is; nothing is placed. `enforceOpeningRisk` on it, with the legs
+ * `autoStopOpening` returned and `price` as their `attachedStop`, sends them unchanged. A host's previews decide on it.
  */
-const liquidationWith = (
+export const autoStopBook = (book: EnforcedRiskBook, side: PositionSide, price: number): EnforcedRiskBook =>
+  autoStopTightened(book, side, price);
+
+/**
+ * Where liquidation sits once the order's opening part fills (TEAL-621), assuming the add posts margin at the
+ * position's leverage: today's distance to liquidation, as a share of the average entry, kept from the new average
+ * entry. Never farther from the market than today's: a resting add's stop rests before the add fills.
+ */
+const liquidationAfter = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
   position: SidePosition,
@@ -3971,14 +3995,26 @@ const liquidationWith = (
   const exposure = exposureOf(book, candidate);
   if (exposure.unknown || !(exposure.openingSize > 0)) return liquidation;
   const added = scaleLegs(candidate.legs, exposure.openingSize / sumSizes(candidate.legs));
-  const direction = isLong ? 1 : -1;
-  const capacity = position.lots.reduce((total, lot) => total + lot.size * direction * (lot.price - liquidation), 0);
-  const lots = [...position.lots, ...added.map((leg) => ({ size: leg.nativeSize, price: leg.price }))];
-  const size = lots.reduce((total, lot) => total + lot.size, 0);
-  if (!(capacity > 0) || !(size > 0)) return liquidation;
-  const moved = (lots.reduce((total, lot) => total + lot.size * lot.price, 0) - direction * capacity) / size;
+  const averageOf = (lots: readonly { readonly size: number; readonly price: number }[]) =>
+    lots.reduce((total, lot) => total + lot.size * lot.price, 0) / lots.reduce((total, lot) => total + lot.size, 0);
+  const before = averageOf(position.lots);
+  const after = averageOf([...position.lots, ...added.map((leg) => ({ size: leg.nativeSize, price: leg.price }))]);
+  if (!validPrice(before) || !validPrice(after)) return liquidation;
+  const moved = after * (liquidation / before);
   return isLong ? Math.max(liquidation, moved) : Math.min(liquidation, moved);
 };
+
+/**
+ * `autoStopOpening`'s answer where the gate refuses the order for a reason no size changes (TEAL-621): an entry it
+ * cannot price, a stop past the market, a trade not fully stopped, a fee or buffer it cannot read. Sent with `price`
+ * attached, the gate refuses it with its own message and actions (`enforceOpeningRisk`), which the host shows.
+ */
+export interface EnforcedRiskAutoStopRefused {
+  readonly kind: 'refused';
+  /** The nearest price a stop can sit at, where the gate refused. */
+  readonly price: number;
+  readonly reason: EnforcedRiskRefusal;
+}
 
 export type EnforcedRiskAutoStopOpening =
   | (Extract<EnforcedRiskAutoStop, { kind: 'price' }> & {
@@ -3988,7 +4024,8 @@ export type EnforcedRiskAutoStopOpening =
       readonly requestedSize: number;
       readonly sentSize: number;
     })
-  | Extract<EnforcedRiskAutoStop, { kind: 'none' }>;
+  | Extract<EnforcedRiskAutoStop, { kind: 'none' }>
+  | EnforcedRiskAutoStopRefused;
 
 /**
  * The most `autoStopOpening` probes: whole-lot bisection over a size up to a billion lots takes 30, and each probe is

@@ -8,7 +8,7 @@ import type {
 
 import { describe, expect, it } from 'vitest';
 
-import { OrderSide, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import {
   autoStopBook,
   autoStopOpening,
@@ -20,8 +20,9 @@ import { enforcedRiskBook, limitEntry, openPosition, stopOrder } from './enforce
 
 /**
  * TEAL-621: `autoStopOpening` and the gate price an opening with one path. Whatever size `autoStopOpening` returns, the
- * gate (`enforceOpeningRisk`, in `cap` and in the ladder re-check's `refuse`) sends unchanged on the book it reads once
- * the host has moved the side's stops to the price (`autoStopBook`), with that price as the order's attached stop.
+ * gate (`enforceOpeningRisk`, in `cap` and in the ladder re-check's `refuse`) sends unchanged on the book the host's
+ * send reads once its tighten has landed. That book is built here the host's way (`hostTightened`, a copy of NX
+ * `withTightenedStops`), not with the core's `autoStopBook`, and a separate walk checks the max loss on simple books.
  */
 
 const Long = PositionSide.Long;
@@ -40,7 +41,31 @@ const seededRandom = (seed: number) => () => {
 
 type Options = Omit<EnforcedRiskAutoStopOptions, 'candidateLegs'>;
 
-/** The gate's reading of what `autoStopOpening` returned: undefined where it priced nothing. */
+/**
+ * NX's tighten (`withTightenedStops`, `apps/web/src/order/enforcedRiskOpening.ts`): every open loss stop on the side
+ * (a stop-loss or trailing stop that closes, or an entry's attached child) looser than the price moves there.
+ */
+const hostTightened = (book: EnforcedRiskBook, side: PositionSide, price: number): EnforcedRiskBook => {
+  const sell = side === Long;
+  const lossStop = (o: Order) =>
+    o.status === OrderStatus.Open &&
+    o.symbol === book.ctx.market.symbol &&
+    (o.type === OrderType.StopLoss || o.type === OrderType.TrailingStopLoss) &&
+    (o.reduceOnly || o.close === true || o.amount === 0 || o.parentId !== undefined) &&
+    (o.side === OrderSide.Sell) === sell;
+  const looser = (o: Order) => !(o.price > 0) || (sell ? o.price < price : o.price > price);
+  return { ...book, orders: book.orders.map((o) => (lossStop(o) && looser(o) ? { ...o, price } : o)) };
+};
+
+const candidateOf = (side: PositionSide, options: Options, legs: readonly EnforcedRiskLeg[], price: number) =>
+  ({
+    side: side === Long ? OrderSide.Buy : OrderSide.Sell,
+    ...options.candidate,
+    legs,
+    attachedStop: price,
+  }) satisfies EnforcedRiskCandidate;
+
+/** What the host's gate does with what `autoStopOpening` returned. */
 const gateOf = (
   book: EnforcedRiskBook,
   side: PositionSide,
@@ -48,26 +73,22 @@ const gateOf = (
   options: Options = {},
 ) => {
   const auto = autoStopOpening(book, side, legs, options);
-  if (auto.kind !== 'price') return { auto };
-  const world = autoStopBook(book, side, auto.price, options.stopOrderId);
-  expect(world).not.toBeNull();
-  const candidate: EnforcedRiskCandidate = {
-    side: side === Long ? OrderSide.Buy : OrderSide.Sell,
-    ...options.candidate,
-    legs: auto.legs,
-    attachedStop: auto.price,
-  };
+  if (auto.kind === 'none') return { auto };
+  const held = hostTightened(book, side, auto.price);
+  // the core's book is the host's, so a host may decide its previews on it
+  expect(autoStopBook(book, side, auto.price)).toEqual(held);
+  const candidate = candidateOf(side, options, auto.kind === 'price' ? auto.legs : legs, auto.price);
   return {
     auto,
-    cap: enforceOpeningRisk(world!, candidate, 'cap'),
-    refuse: enforceOpeningRisk(world!, candidate, 'refuse'),
+    cap: enforceOpeningRisk(held, candidate, 'cap'),
+    refuse: enforceOpeningRisk(held, candidate, 'refuse'),
   };
 };
 
 /** The gate sends exactly the legs `autoStopOpening` returned, uncapped, in both modes. */
 const expectSentUnchanged = (result: ReturnType<typeof gateOf>, label = '') => {
   const { auto, cap, refuse } = result;
-  if (auto.kind !== 'price') throw new Error(`${label} priced nothing: ${auto.reason}`);
+  if (auto.kind !== 'price') throw new Error(`${label} not priced: ${auto.kind} ${auto.reason}`);
   for (const outcome of [cap!, refuse!]) {
     expect(outcome.send, `${label} ${outcome.send ? '' : outcome.message}`).toBe(true);
     if (!outcome.send) continue;
@@ -80,97 +101,146 @@ const expectSentUnchanged = (result: ReturnType<typeof gateOf>, label = '') => {
   }
 };
 
+/**
+ * A refusal is the gate's own: the host sends with the price attached and the gate refuses for that reason. In `cap`
+ * a one-way flip still sends its closing part, which always goes; nothing opens.
+ */
+const expectGateRefusal = (result: ReturnType<typeof gateOf>, reason: string, label = '') => {
+  expect(result.auto, label).toMatchObject({ kind: 'refused', reason });
+  expect(result.refuse!.send, label).toBe(false);
+  for (const outcome of [result.cap!, result.refuse!]) {
+    expect(outcome.decision, label).toMatchObject({ kind: 'refuse', reason });
+    if (outcome.send && outcome.decision.kind === 'refuse') {
+      expect(outcome.nativeSize, label).toBeCloseTo(outcome.decision.reducingSize, 9);
+    }
+  }
+};
+
+/**
+ * Independent of the gate: a linear position plus market legs, every lot closed by a market stop at `stop`, entries
+ * filled and stopped out through the buffer, a taker fee on the legs' entry and on every exit. A lower bound on what
+ * the gate may commit, so it must sit within the max loss.
+ */
+const walkedLoss = (book: EnforcedRiskBook, side: PositionSide, legs: readonly EnforcedRiskLeg[], stop: number) => {
+  if (book.policy.kind !== 'enforced') throw new Error('not enforced');
+  const sign = side === Long ? 1 : -1;
+  const buffer = book.policy.bufferBps / 10_000;
+  const fee = book.ctx.market.takerFee ?? 0;
+  const exit = stop * (1 - sign * buffer);
+  const held = book.positions
+    .filter((p) => p.side === side)
+    .map((p) => ({ size: p.extra?.contractsNative ?? 0, price: p.entryPrice }));
+  const added = legs.map((leg) => ({ size: leg.nativeSize, price: leg.price * (1 + sign * buffer) }));
+  return [...held, ...added].reduce(
+    (loss, lot, i) =>
+      loss +
+      lot.size * sign * (lot.price - exit) +
+      fee * lot.size * exit +
+      (i >= held.length ? fee * lot.size * lot.price : 0),
+    0,
+  );
+};
+
 const withStop = (side: PositionSide, size: number, entry: number, stop: number, extra: Partial<Order> = {}) => ({
   positions: [openPosition(side, size, entry)],
   orders: [stopOrder(side, stop, 0, { id: 'whole', ...extra })],
 });
 
+const marketAt = (price: number, nativeSize: number) => [{ price, nativeSize, marketFilled: true }];
+
 describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
   describe('1. brackets: each entry as the gate reads it', () => {
-    it('moves a readable bracket looser than the price with the stop, as the host does', () => {
+    it('reads an entry bracket the tighten does not move where it is', () => {
       const book = enforcedRiskBook({
+        maxLoss: { kind: 'amount', value: 1_000 },
         ...withStop(Long, 0.05, 60_000, 58_000),
         orders: [stopOrder(Long, 58_000, 0, { id: 'whole' }), limitEntry(Long, 59_000, 0.05, { stopLoss: 50_000 })],
       });
-      const result = gateOf(book, Long, [{ price: 60_000, nativeSize: 0.05, marketFilled: true }], {
-        stopOrderId: 'whole',
-      });
-      expectSentUnchanged(result);
-      const shown = autoStopBook(book, Long, (result.auto as { price: number }).price, 'whole')!;
-      expect(shown.orders.find((o) => o.side === OrderSide.Buy)?.stopLoss).toBe(
-        (result.auto as { price: number }).price,
-      );
+      expectSentUnchanged(gateOf(book, Long, marketAt(60_000, 0.05), { stopOrderId: 'whole' }));
     });
 
     it('prices an entry whose bracket was never read at the side record, as the gate does', () => {
-      const unread = limitEntry(Long, 59_500, 0.02, { id: 'unread' });
       const base = {
         ...withStop(Long, 0.02, 60_000, 58_000),
-        orders: [stopOrder(Long, 58_000, 0, { id: 'whole' }), unread],
+        maxLoss: { kind: 'amount' as const, value: 1_000 },
+        orders: [stopOrder(Long, 58_000, 0, { id: 'whole' }), limitEntry(Long, 59_500, 0.02, { id: 'unread' })],
       };
-      const legs = [{ price: 60_000, nativeSize: 0.03, marketFilled: true }];
       const recorded = {
-        ...enforcedRiskBook({ ...base, maxLoss: { kind: 'amount', value: 1_000 }, farthestBrackets: { long: 56_000 } }),
+        ...enforcedRiskBook({ ...base, farthestBrackets: { long: 56_000 } }),
         bracketUnreadOf: (o: Order) => o.id === 'unread',
       };
-      expectSentUnchanged(gateOf(recorded, Long, legs, { stopOrderId: 'whole' }));
-      // with no record the gate cannot price that entry at any size: neither does auto stop loss
-      const blind = {
-        ...enforcedRiskBook({ ...base, maxLoss: { kind: 'amount', value: 1_000 }, farthestBrackets: {} }),
-        bracketUnreadOf: (o: Order) => o.id === 'unread',
-      };
-      const none = autoStopOpening(blind, Long, legs, { stopOrderId: 'whole' });
-      expect(none).toEqual({ kind: 'none', reason: 'unknown' });
+      expectSentUnchanged(gateOf(recorded, Long, marketAt(60_000, 0.03), { stopOrderId: 'whole' }));
     });
 
     it('prices an entry at the farther bracket its reservation holds', () => {
-      const entry = limitEntry(Long, 59_500, 0.03, { id: 'held', stopLoss: 58_500 });
       const book = {
         ...enforcedRiskBook({
           ...withStop(Long, 0.02, 60_000, 58_000),
           maxLoss: { kind: 'amount', value: 1_000 },
-          orders: [stopOrder(Long, 58_000, 0, { id: 'whole' }), entry],
+          orders: [
+            stopOrder(Long, 58_000, 0, { id: 'whole' }),
+            limitEntry(Long, 59_500, 0.03, { id: 'held', stopLoss: 58_500 }),
+          ],
         }),
         bracketStopOf: (o: Order) => (o.id === 'held' ? 52_000 : undefined),
       };
-      expectSentUnchanged(
-        gateOf(book, Long, [{ price: 60_000, nativeSize: 0.2, marketFilled: true }], { stopOrderId: 'whole' }),
-      );
+      expectSentUnchanged(gateOf(book, Long, marketAt(60_000, 0.2), { stopOrderId: 'whole' }));
     });
   });
 
   describe('2. a one-way order on the other side closes before it opens', () => {
     const book = () => enforcedRiskBook(withStop(Long, 0.1, 60_000, 59_000));
-    const sell = (nativeSize: number) => [{ price: 60_000, nativeSize, marketFilled: true }];
     const candidate = { side: OrderSide.Sell };
 
     it('keeps the closing part whole and prices only what opens', () => {
-      const result = gateOf(book(), Short, sell(0.15), { candidate });
+      const result = gateOf(book(), Short, marketAt(60_000, 0.15), { candidate });
       expectSentUnchanged(result);
       expect(result.auto).toMatchObject({ kind: 'price', sentSize: 0.15 });
     });
 
     it('sizes down only past the closing part, which always goes', () => {
-      const result = gateOf(book(), Short, sell(50), { candidate });
+      const result = gateOf(book(), Short, marketAt(60_000, 50), { candidate });
       expectSentUnchanged(result);
       const { sentSize } = result.auto as { sentSize: number };
       expect(sentSize).toBeGreaterThan(0.1);
       expect(sentSize).toBeLessThan(50);
     });
+
+    it('prices no stop for an order that only closes (review A2, B3)', () => {
+      expect(autoStopOpening(book(), Short, marketAt(60_000, 0.05), { candidate })).toEqual({
+        kind: 'none',
+        reason: 'flat',
+      });
+    });
   });
 
-  describe('3. liquidation moves toward the market as the order adds size', () => {
-    it('clamps short of where liquidation lands once the order fills', () => {
-      const amount = { kind: 'amount' as const, value: 100_000 };
-      const book = enforcedRiskBook({ maxLoss: amount, ...withStop(Long, 1, 60_000, 50_000) });
-      const legs = [{ price: 60_000, nativeSize: 1, marketFilled: true }];
-      const options = { stopOrderId: 'whole', liquidationPrice: 54_000 };
-      const result = gateOf(book, Long, legs, options);
-      expectSentUnchanged(result);
-      // 1 BTC from 60,000 loses 6,000 to 54,000; spread over 2 BTC from 60,000 that is 57,000, plus the 50 bps buffer
-      expect(result.auto).toMatchObject({ kind: 'price', price: round(57_000 * 1.005), clampedByLiquidation: true });
-      // the position alone is still clamped at today's liquidation
-      expect(autoStopPrice(book, Long, options)).toMatchObject({ price: round(54_000 * 1.005) });
+  describe('3. liquidation, where the add posts its own margin', () => {
+    // review B1: long 0.01 BTC at 60,000, isolated 10x liquidation 54,300, whole stop 59,000, max loss 500
+    const book = () =>
+      enforcedRiskBook({ maxLoss: { kind: 'amount', value: 500 }, ...withStop(Long, 0.01, 60_000, 59_000) });
+    const options = { stopOrderId: 'whole', liquidationPrice: 54_300 };
+
+    it('keeps the stop where the max loss puts it, and sends an add that fits', () => {
+      for (const add of [0.05, 0.1, 0.5]) {
+        const result = gateOf(book(), Long, marketAt(60_000, add), options);
+        expectSentUnchanged(result, `add ${add}`);
+        const { price, clampedByLiquidation } = result.auto as { price: number; clampedByLiquidation: boolean };
+        // never pulled toward the entry by the add: at the liquidation buffer at most
+        expect(price, `add ${add}`).toBeLessThan(59_400);
+        if (clampedByLiquidation) expect(price).toBeCloseTo(round(54_300 * 1.005), 6);
+      }
+    });
+
+    it('moves liquidation with the average entry an add above it raises', () => {
+      const result = autoStopOpening(
+        enforcedRiskBook({ maxLoss: { kind: 'amount', value: 100_000 }, ...withStop(Long, 0.01, 60_000, 50_000) }),
+        Long,
+        marketAt(66_000, 0.01),
+        options,
+      );
+      // average entry 63,000: liquidation keeps its 9.5% distance, 57,015, plus the 50 bps buffer
+      expect(result).toMatchObject({ kind: 'price', clampedByLiquidation: true });
+      expect((result as { price: number }).price).toBeCloseTo(Math.ceil((57_015 * 1.005) / TICK) * TICK, 6);
     });
 
     it('never moves liquidation away from the market', () => {
@@ -178,45 +248,66 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
         maxLoss: { kind: 'amount', value: 100_000 },
         ...withStop(Long, 1, 60_000, 50_000),
       });
-      // a leg far below the entry: the spread estimate would land past today's liquidation
-      const legs = [{ price: 40_000, nativeSize: 0.001, marketFilled: false }];
-      const result = autoStopPrice(book, Long, { stopOrderId: 'whole', liquidationPrice: 54_000, candidateLegs: legs });
-      expect(result.kind === 'price' ? result.price : 0).toBeLessThan(54_000 * 1.005 + TICK);
+      // an add below the entry lowers the average entry, but the stop rests before the add fills
+      const result = autoStopPrice(book, Long, { ...options, candidateLegs: marketAt(58_000, 0.5) });
+      expect(result).toMatchObject({ kind: 'price', clampedByLiquidation: true });
+      expect((result as { price: number }).price).toBeCloseTo(Math.ceil((54_300 * 1.005) / TICK) * TICK, 6);
     });
   });
 
-  describe('4. only the price that decides the answer can make it unknown', () => {
-    // the host cannot read a bracket the search moves far out: every probe past 55,000 is a data gap
-    const farUnread = (book: EnforcedRiskBook): EnforcedRiskBook => ({
-      ...book,
-      farthestBrackets: {},
-      bracketUnreadOf: (o: Order) => o.side === OrderSide.Buy && (o.stopLoss ?? Infinity) < 55_000,
+  describe('4. a refusal no size changes is the gate own, never "data not loaded" or "too big"', () => {
+    it('names a resting entry with no readable stop, open or flat, with the gate "Cancel it" (review A1, B2)', () => {
+      const naked = limitEntry(Long, 59_500, 0.02, { id: 'naked' });
+      const open = enforcedRiskBook({
+        ...withStop(Long, 0.1, 60_000, 59_000),
+        orders: [stopOrder(Long, 59_000, 0, { id: 'whole' }), naked],
+      });
+      const flat = enforcedRiskBook({ orders: [naked] });
+      for (const [label, book] of [
+        ['open', open],
+        ['flat', flat],
+      ] as const) {
+        const result = gateOf(book, Long, marketAt(60_000, 0.01), { stopOrderId: 'whole' });
+        expectGateRefusal(result, 'unknownBracket');
+        expect(result.cap!.send ? '' : result.cap!.message, label).toContain('Cancel it');
+      }
     });
-    const book = () =>
-      farUnread(
-        enforcedRiskBook({
-          maxLoss: { kind: 'amount', value: 100_000 },
+
+    it('hands a trade with no stop yet, and a stop past the market, to the gate', () => {
+      const unstopped = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+      expectGateRefusal(gateOf(unstopped, Long, marketAt(60_000, 0.01)), 'noStop');
+      const pastMarket = enforcedRiskBook({
+        positions: [openPosition(Long, 0.1, 60_000)],
+        orders: [stopOrder(Long, 59_000, 0, { id: 'whole' }), stopOrder(Long, 60_500, 0.05, { id: 'past' })],
+      });
+      const result = gateOf(pastMarket, Long, marketAt(60_000, 0.01), { stopOrderId: 'whole' });
+      expect(result.auto.kind).not.toBe('none');
+      if (result.auto.kind === 'refused') expectGateRefusal(result, result.auto.reason);
+    });
+
+    it('keeps pastMaxLoss for a trade already out of room (TEAL-608)', () => {
+      const underwater = enforcedRiskBook({
+        maxLoss: { kind: 'amount', value: 1_000 },
+        referencePrice: 97_000,
+        positions: [openPosition(Long, 1, 100_000)],
+      });
+      expect(autoStopOpening(underwater, Long, marketAt(97_000, 0.001))).toEqual({
+        kind: 'none',
+        reason: 'pastMaxLoss',
+      });
+    });
+
+    it('sizes an order too big down, wherever far probes cannot be read', () => {
+      // the host cannot read a bracket the search moves far out: every probe past 55,000 is a data gap
+      const book = {
+        ...enforcedRiskBook({
+          maxLoss: { kind: 'amount', value: 300 },
           ...withStop(Long, 0.1, 60_000, 58_000),
-          orders: [stopOrder(Long, 58_000, 0, { id: 'whole' }), limitEntry(Long, 59_800, 0.01, { stopLoss: 58_000 })],
+          orders: [stopOrder(Long, 58_000, 0, { id: 'whole' })],
         }),
-      );
-
-    it('prices the farthest readable tick rather than calling the trade unknown', () => {
-      const result = gateOf(book(), Long, [{ price: 60_000, nativeSize: 0.01, marketFilled: true }], {
-        stopOrderId: 'whole',
-      });
-      expectSentUnchanged(result);
-      expect((result.auto as { price: number }).price).toBeGreaterThanOrEqual(55_000);
-    });
-
-    it('sizes an order too big down, rather than calling it unknown', () => {
-      const tight = {
-        ...book(),
-        policy: { kind: 'enforced' as const, maxLoss: { kind: 'amount' as const, value: 300 }, bufferBps: 10 },
+        farthestBrackets: {},
       };
-      const result = gateOf(tight, Long, [{ price: 60_000, nativeSize: 5, marketFilled: true }], {
-        stopOrderId: 'whole',
-      });
+      const result = gateOf(book, Long, marketAt(60_000, 5), { stopOrderId: 'whole' });
       expectSentUnchanged(result);
       expect((result.auto as { sentSize: number }).sentSize).toBeLessThan(5);
     });
@@ -253,9 +344,35 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
     });
   });
 
-  it('property: for any book and order, the size autoStopOpening returns is sent unchanged by the gate', () => {
+  it('a separate walk: the stop and size it returns lose no more than the max loss', () => {
+    let checked = 0;
+    for (let run = 0; run < 120; run++) {
+      const random = seededRandom(run + 621_500);
+      const side = random() < 0.5 ? Long : Short;
+      const sign = side === Long ? -1 : 1;
+      const maxLoss = 20 + random() * 500;
+      const book = enforcedRiskBook({
+        maxLoss: { kind: 'amount', value: maxLoss },
+        ...withStop(
+          side,
+          lots(0.005 + random() * 0.1),
+          round(60_000 + (random() - 0.5) * 300),
+          round(60_000 + sign * (50 + random() * 400)),
+        ),
+      });
+      const legs = marketAt(60_000, lots(0.001 + random() * 2));
+      const auto = autoStopOpening(book, side, legs, { stopOrderId: 'whole' });
+      if (auto.kind !== 'price') continue;
+      checked++;
+      expect(walkedLoss(book, side, auto.legs, auto.price), `run ${run}`).toBeLessThanOrEqual(maxLoss + 1e-6);
+    }
+    expect(checked).toBeGreaterThan(60);
+  }, 120_000);
+
+  it('property: for any book and order, the host sends what autoStopOpening returned, or the gate refuses as it said', () => {
     let priced = 0;
     let sizedDown = 0;
+    let refused = 0;
     for (let run = 0; run < 300; run++) {
       const random = seededRandom(run + 621_000);
       const side = random() < 0.5 ? Long : Short;
@@ -272,8 +389,10 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
           ...openPosition(side, lots(0.005 + random() * 0.2), round(reference + (random() - 0.5) * 600)),
           positionMode: mode,
         });
-        if (random() < 0.8)
-          orders.push(stopOrder(side, round(reference + sign * (100 + random() * 3_000)), 0, { id: 'whole' }));
+        if (random() < 0.8) {
+          const sized = random() < 0.25 ? lots(0.001 + random() * 0.1) : 0;
+          orders.push(stopOrder(side, round(reference + sign * (100 + random() * 3_000)), sized, { id: 'whole' }));
+        }
       }
       // one-way, a position on the other side: the order closes it first
       const flip = !hedge && !open && random() < 0.4;
@@ -293,7 +412,7 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
         orders.push(
           limitEntry(side, price, lots(0.001 + random() * 0.03), {
             id,
-            ...(unread.has(id) ? {} : { stopLoss: round(price + sign * (20 + random() * 2_000)) }),
+            ...(unread.has(id) || roll > 0.95 ? {} : { stopLoss: round(price + sign * (20 + random() * 2_000)) }),
           }),
         );
       }
@@ -331,12 +450,18 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
         },
       };
       const result = gateOf(book, side, legs, options);
+      if (result.auto.kind === 'refused') {
+        refused++;
+        expectGateRefusal(result, result.auto.reason, `run ${run}`);
+        continue;
+      }
       if (result.auto.kind !== 'price') continue;
       priced++;
       if (result.auto.sentSize < result.auto.requestedSize - 1e-9) sizedDown++;
       expectSentUnchanged(result, `run ${run}`);
     }
-    expect(priced).toBeGreaterThan(100);
+    expect(priced).toBeGreaterThan(80);
     expect(sizedDown).toBeGreaterThan(10);
+    expect(refused).toBeGreaterThan(10);
   }, 300_000);
 });
