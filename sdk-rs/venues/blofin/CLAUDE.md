@@ -1,5 +1,12 @@
 # BloFin agent notes
 
+`Options.broker_id` (TEAL-634, `extra.blofinBrokerId` through the registry) is the account's
+affiliate BrokerID. It replaces `BROKER` in the payload `brokerId` only, under the same
+`broker_attribution` gate, and only when it is 1-32 ASCII alphanumerics (`payload_broker`).
+`minted()` keeps `BROKER` as every account's client order ID prefix, and the merge guard
+reads that prefix, so never derive the prefix from `broker_id`. Pinned by
+`tests/trading.rs` and `registry/tests/blofin_broker_override.rs`.
+
 A caller client order ID on one standalone stop-loss or take-profit goes out as its `order-tpsl`
 `clientOrderId` (TEAL-550, live 2026-12-13: `orders-tpsl-pending` and the `orders-algo` channel echo
 it). A full leg that would merge with the held opposite full leg is refused `NotSent` when either carries a
