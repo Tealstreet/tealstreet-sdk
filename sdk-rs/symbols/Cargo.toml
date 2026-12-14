@@ -9,8 +9,8 @@ publish = false
 [dev-dependencies]
 serde_json = "1.0.152"
 
-[lints.rust]
-warnings = "deny"
-
+# No `warnings = "deny"`: llt builds this path dependency on latest stable, where
+# lints are not capped, so a new rustc warning would break its images. SDK CI
+# still denies warnings through RUSTFLAGS and clippy `-D warnings`.
 [lints.clippy]
 all = { level = "deny", priority = -1 }
