@@ -133,6 +133,18 @@ fn refusal_1000(message: &str) -> Option<&'static str> {
         .into_iter()
         .find(|fixed| message.starts_with(fixed))
 }
+/// A read's native refusal, keeping Aster's -1000 "No agent found" an auth
+/// refusal off the write path too (TEALSTREET-NEXT-F8E).
+pub(crate) fn read_refusal(code: i64, message: String) -> VenueError {
+    if code == -1000 && message.starts_with(NO_AGENT) {
+        VenueError::new(message.clone())
+            .kind(ErrorKind::AuthInvalid)
+            .venue_code("-1000")
+            .venue_message(message)
+    } else {
+        VenueError::new(message)
+    }
+}
 /// The native `failure` table: definitive refusals and codes that leave a
 /// write unknown.
 pub(crate) const ASTER: CodeTable = CodeTable {
