@@ -201,6 +201,8 @@ const TRADINGVIEW_VENUES: Record<ExchangeName, TradingViewVenue | TradingViewUnm
   bybit: tv('BYBIT'),
   bybitdemo: tv('BYBIT'),
   hyrotrader: tv('BYBIT'),
+  // The built-in demo (TEAL-553) trades Bybit's live USDT perps under Bybit's own symbols.
+  paper: tv('BYBIT'),
   bybitinverse: tv('BYBIT', { inverse: true }),
   bybitspot: tv('BYBIT', { spot: true }),
   binance: tv('BINANCE'),

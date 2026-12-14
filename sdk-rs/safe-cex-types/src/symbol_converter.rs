@@ -3,7 +3,7 @@ use crate::ExchangeName;
 use std::cell::RefCell;
 use std::collections::HashMap;
 /// Every venue, in `name` order; the resolver reads TradingView prefixes against it.
-pub const ALL_EXCHANGES: [ExchangeName; 49] = [
+pub const ALL_EXCHANGES: [ExchangeName; 50] = [
     ExchangeName::Apexomni,
     ExchangeName::Asterdex,
     ExchangeName::Backpack,
@@ -25,6 +25,7 @@ pub const ALL_EXCHANGES: [ExchangeName; 49] = [
     ExchangeName::Bybitinverse,
     ExchangeName::Bybitspot,
     ExchangeName::Hyrotrader,
+    ExchangeName::Paper,
     ExchangeName::Coinbase,
     ExchangeName::Coinbasespot,
     ExchangeName::Cryptocom,
