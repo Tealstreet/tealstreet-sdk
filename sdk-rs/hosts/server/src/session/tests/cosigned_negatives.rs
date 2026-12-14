@@ -701,7 +701,10 @@ async fn cosigned_resume_needs_the_parking_proof_not_only_the_url_id() {
         thief.identity.resumable = true;
         thief.identity.resume_from = Some(from.clone());
         thief.open().await;
-        assert!(sent.try_recv().is_err(), "the session frame waits for the first frame");
+        assert!(
+            sent.try_recv().is_err(),
+            "the session frame waits for the first frame"
+        );
         match presented {
             Some(wrong) => thief.present_resume_proof(wrong).await,
             None => thief
@@ -716,7 +719,10 @@ async fn cosigned_resume_needs_the_parking_proof_not_only_the_url_id() {
         assert!(f.registry.held("alice", "acct", thief.socket).is_none());
         assert_ne!(resident.link.socket(), thief.socket);
         thief.init(init(Some("thief"))).await.unwrap();
-        assert!(thief.pending_verifications.contains_key("acct"), "a fresh init proves its key");
+        assert!(
+            thief.pending_verifications.contains_key("acct"),
+            "a fresh init proves its key"
+        );
         thief.identity.resumable = false;
         thief.close();
     }

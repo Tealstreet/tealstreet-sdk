@@ -4270,21 +4270,22 @@ impl Registry {
     /// Whether `proof` is the in-band proof issued to the session `resume_id` names, parked or
     /// still open. The URL's resume id alone never authorizes a resume or a takeover (TEAL-376).
     pub fn resume_proven(&self, resume_id: &str, user: &str, proof: Option<&str>) -> bool {
-        // `close` parks before it binds the proof, and drops the open entry only after binding.
-        let parked = self
-            .parked
+        // The open entry first: `close` binds the parked proof before it drops the open entry, so
+        // once the open entry is gone the parked proof is already bound. No window refuses it.
+        if let Some(open) = self
+            .open
             .lock()
             .unwrap()
             .get(resume_id)
-            .and_then(|entry| Some((entry.user.clone(), entry.proof.clone()?)));
-        if let Some((owner, expected)) = parked {
-            return owner == user && proof_matches(Some(&expected), proof);
+            .map(|session| (session.user.clone(), session.proof.clone()))
+        {
+            return open.0 == user && proof_matches(Some(&open.1), proof);
         }
-        self.open
+        self.parked
             .lock()
             .unwrap()
             .get(resume_id)
-            .is_some_and(|session| session.user == user && proof_matches(Some(&session.proof), proof))
+            .is_some_and(|entry| entry.user == user && proof_matches(entry.proof.as_deref(), proof))
     }
 
     /// Binds the parking socket's in-band proof; called before `session_closed`.

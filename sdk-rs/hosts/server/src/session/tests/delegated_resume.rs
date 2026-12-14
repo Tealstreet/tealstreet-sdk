@@ -327,3 +327,53 @@ async fn delegated_resume_after_grace_requires_a_handover() {
     assert!(Arc::ptr_eq(&account, &held));
     late.close();
 }
+
+#[tokio::test]
+async fn delegated_claim_after_the_window_is_refused_before_its_expiry_timer_runs() {
+    let vector = vectors().remove(0);
+    let bytes = plaintext(&vector);
+    let key = vector["input"]["key"].as_str().unwrap().to_owned();
+    let registry = crate::accounts::testing::e2e_registry_with_grace(
+        USER,
+        mock(&vector),
+        Duration::from_millis(200),
+    );
+    let (mut first, mut sent) = resumable(registry.clone(), USER, None);
+    first.open().await;
+    session_frame(&mut sent).await;
+    handover(&mut first, &mut sent, &vector, &bytes).await;
+    let (parked_id, proof) = (first.resume_id.clone(), first.resume_proof.clone());
+    first.close();
+
+    let (mut next, mut sent) = resumable(registry.clone(), USER, Some(parked_id.clone()));
+    next.open().await;
+    next.present_resume_proof(&proof).await;
+    assert_eq!(
+        session_frame(&mut sent).await["delegatedResume"],
+        json!([ACCOUNT])
+    );
+    // Blocks the runtime, so the grace's expiry task cannot dispose the entry first.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        registry
+            .delegated_resumable(&parked_id, USER, next.socket)
+            .is_empty(),
+        "the grace is a deadline for DELEGATED labels too"
+    );
+    let init: InitPayload = serde_json::from_value(resume_init(&key, &proof)["d"].clone()).unwrap();
+    let outbox: safe_cex_remote_signer::Outbox = Arc::new(|_| true);
+    assert!(
+        registry
+            .resume_delegated(
+                &parked_id,
+                USER,
+                next.socket,
+                ("t".into(), u64::MAX),
+                &init,
+                outbox
+            )
+            .is_none(),
+        "and for the DELEGATED claim"
+    );
+    next.close();
+}

@@ -156,7 +156,8 @@ async fn proof(same_owner: bool) -> Result {
 
     // Authenticate the replacement while A's signing future remains pending.
     let user = if same_owner { "user-a" } else { "user-b" };
-    let mut replacement = sessions::Page::open(&address, &token(user), Some((&resume, &proof))).await;
+    let mut replacement =
+        sessions::Page::open(&address, &token(user), Some((&resume, &proof))).await;
     let session = replacement
         .seen
         .iter()
