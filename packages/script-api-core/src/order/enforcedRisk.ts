@@ -3716,6 +3716,11 @@ export type EnforcedRiskAutoStop =
       readonly price: number;
       /** The max-loss price lay at or past liquidation, so the stop sits short of it and loses less than the max. */
       readonly clampedByLiquidation: boolean;
+      /**
+       * The max-loss price lay past the venue band (`AUTO_STOP_MAX_ADVERSE_MOVE_BPS`), so the stop sits at its edge and
+       * loses less than the max. Present only when true.
+       */
+      readonly clampedByVenueBand?: true;
     }
   | {
       readonly kind: 'none';
@@ -3858,19 +3863,51 @@ const searchAutoStop = (
   const near = firstTickPast(deepest, tick, isLong);
   // rounded toward the market, so the far bound is itself a tick
   const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
-  let price = searchStopTick(near, far, tick, isLong, fitsAt);
-  if (price === null) return none(unknown ? 'unknown' : 'noFit');
+  const found = searchStopTick(near, far, tick, isLong, fitsAt);
+  if (found === null) return none(unknown ? 'unknown' : 'noFit');
+  // nearer to the market is nearer on both sides: a long's stop is higher, a short's lower
+  const past = (price: number, bound: number) => (isLong ? price < bound : price > bound);
+  let price = found;
+  let clampedByLiquidation = false;
   const liquidation = options.liquidationPrice;
-  if (!open || !validPrice(liquidation)) return { kind: 'price', price, clampedByLiquidation: false };
-  const buffer = (options.liquidationBufferBps ?? DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS) / 10_000;
-  // the nearest tick that stays the buffer short of liquidation, toward the market
-  const bound = isLong
-    ? roundUpToMultiple(liquidation * (1 + buffer), tick)
-    : roundDownToMultiple(liquidation * (1 - buffer), tick);
-  if (isLong ? price >= bound : price <= bound) return { kind: 'price', price, clampedByLiquidation: false };
-  if (isLong ? bound > near : bound < near) return none('liquidation');
-  price = bound;
-  return fitsAt(price) ? { kind: 'price', price, clampedByLiquidation: true } : none(unknown ? 'unknown' : 'noFit');
+  if (open && validPrice(liquidation)) {
+    const buffer = (options.liquidationBufferBps ?? DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS) / 10_000;
+    // the nearest tick that stays the buffer short of liquidation, toward the market
+    const bound = isLong
+      ? roundUpToMultiple(liquidation * (1 + buffer), tick)
+      : roundDownToMultiple(liquidation * (1 - buffer), tick);
+    if (past(price, bound)) {
+      if (past(near, bound)) return none('liquidation');
+      price = bound;
+      clampedByLiquidation = true;
+    }
+  }
+  // Sentry F9H: a max loss larger than the trade can lose sends the search to its far bound (one tick for a long),
+  // which every venue refuses as outside its price band, so the side is left with no stop at all.
+  const band = autoStopVenueBand(reference, tick, isLong);
+  let clampedByVenueBand = false;
+  if (past(price, band)) {
+    // an entry resting past the band needs a stop past it too, which the venue would refuse
+    if (past(near, band)) return none('unknown');
+    price = band;
+    clampedByVenueBand = true;
+  }
+  if (price !== found && !fitsAt(price)) return none(unknown ? 'unknown' : 'noFit');
+  return { kind: 'price', price, clampedByLiquidation, ...(clampedByVenueBand ? { clampedByVenueBand } : {}) };
+};
+
+/**
+ * The farthest auto stop from the reference price, as a fraction of it in basis points. Venues refuse a trigger far
+ * from their reference (Bybit: a long's stop under 10% of the base price; Hyperliquid: more than 80% from the
+ * oracle), and market metadata publishes no band, so the stop stays within a 75% adverse move on every venue. A
+ * nearer stop only loses less, so the clamp never takes the trade past its max loss.
+ */
+export const AUTO_STOP_MAX_ADVERSE_MOVE_BPS = 7_500;
+
+/** The farthest tick an auto stop may sit at: `AUTO_STOP_MAX_ADVERSE_MOVE_BPS` from `reference`, toward the market. */
+const autoStopVenueBand = (reference: number, tick: number, isLong: boolean) => {
+  const move = AUTO_STOP_MAX_ADVERSE_MOVE_BPS / 10_000;
+  return isLong ? roundUpToMultiple(reference * (1 - move), tick) : roundDownToMultiple(reference * (1 + move), tick);
 };
 
 export type EnforcedRiskAutoStopOpening =

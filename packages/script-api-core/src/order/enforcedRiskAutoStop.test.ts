@@ -4,7 +4,13 @@ import type { EnforcedRiskBook, EnforcedRiskCandidate, EnforcedRiskLeg } from '.
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { autoStopOpening, autoStopPrice, decideEnforcedRisk, readEnforcedRiskBudget } from './enforcedRisk';
+import {
+  AUTO_STOP_MAX_ADVERSE_MOVE_BPS,
+  autoStopOpening,
+  autoStopPrice,
+  decideEnforcedRisk,
+  readEnforcedRiskBudget,
+} from './enforcedRisk';
 import { enforcedRiskBook, limitEntry, openPosition, stopOrder } from './enforcedRisk.fixtures';
 import {
   autoStopPlacesBeforeCancel,
@@ -302,6 +308,61 @@ describe('autoStopPrice', () => {
     });
   });
 
+  it('keeps the stop inside the venue band when the max loss exceeds what the trade can lose (Sentry F9H)', () => {
+    // Bybit refused a long stop at one tick: "StopLoss(0):1000 < 10_pcnt of base:451101000"
+    for (const side of [Long, Short]) {
+      const reference = 45_110.1;
+      const book = enforcedRiskBook({
+        positions: [openPosition(side, 0.001, 45_115.8)],
+        maxLoss: { kind: 'amount', value: 1_000 },
+        referencePrice: reference,
+      });
+      const result = autoStopPrice(book, side);
+      expect(result.kind).toBe('price');
+      if (result.kind !== 'price') return;
+      expect(result.clampedByVenueBand).toBe(true);
+      expect(result.clampedByLiquidation).toBe(false);
+      const band = AUTO_STOP_MAX_ADVERSE_MOVE_BPS / 10_000;
+      if (side === Long) {
+        expect(result.price).toBeGreaterThanOrEqual(reference * (1 - band));
+        expect(result.price).toBeLessThan(reference * (1 - band) + TICK);
+      } else {
+        expect(result.price).toBeLessThanOrEqual(reference * (1 + band));
+        expect(result.price).toBeGreaterThan(reference * (1 + band) - TICK);
+      }
+      expect(withinAt(book, side, result.price)).toBe(true);
+    }
+  });
+
+  it('keeps a flat entry attached stop inside the venue band too', () => {
+    for (const side of [Long, Short]) {
+      const book = enforcedRiskBook({ positions: [], maxLoss: { kind: 'amount', value: 1_000_000 } });
+      const legs = [{ price: 60_000, nativeSize: 0.001, marketFilled: true }];
+      const result = autoStopOpening(book, side, legs);
+      expect(result.kind).toBe('price');
+      if (result.kind !== 'price') return;
+      expect(result.clampedByVenueBand).toBe(true);
+      expect(result.price).toBeGreaterThan(side === Long ? 60_000 * 0.25 - TICK : 60_000);
+      expect(result.price).toBeLessThan(side === Long ? 60_000 : 60_000 * 1.75 + TICK);
+    }
+  });
+
+  it('leaves a stop already inside the band unmarked', () => {
+    const book = enforcedRiskBook({ positions: [openPosition(Long, 0.1, 60_000)] });
+    const result = autoStopPrice(book, Long);
+    expect(result.kind).toBe('price');
+    expect(result).not.toHaveProperty('clampedByVenueBand');
+  });
+
+  it('refuses when an entry rests past the venue band, rather than pricing a stop the venue refuses', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(Long, 0.001, 60_000)],
+      orders: [limitEntry(Long, 10_000, 0.001)],
+      maxLoss: { kind: 'amount', value: 1_000_000 },
+    });
+    expect(autoStopPrice(book, Long)).toEqual({ kind: 'none', reason: 'unknown' });
+  });
+
   it('prices each hedge leg on its own', () => {
     const hedged = (p: Position) => ({ ...p, positionMode: PositionMode.Hedged });
     const book = enforcedRiskBook({
@@ -320,6 +381,7 @@ describe('autoStopPrice', () => {
 
   it('property: the stop is exactly at the max loss with the position and every entry filled', () => {
     let priced = 0;
+    let banded = 0;
     for (let run = 0; run < 400; run++) {
       const random = seededRandom(run + 5_170_001);
       const side = random() < 0.5 ? Long : Short;
@@ -366,9 +428,18 @@ describe('autoStopPrice', () => {
       // past the deepest entry: a stop fires on a touch, before an entry at its price fills
       for (const order of orders) expect(side === Long ? price < order.price : price > order.price).toBe(true);
       expect(withinAt(book, side, price, legs), `run ${run}`).toBe(true);
+      if (result.clampedByVenueBand) {
+        // the band, not the max loss, holds it: at the band's edge, and a tick farther would still fit
+        const band = (AUTO_STOP_MAX_ADVERSE_MOVE_BPS / 10_000) * book.referencePrice;
+        expect(Math.abs(price - (book.referencePrice + sign * band)), `run ${run}`).toBeLessThan(TICK);
+        banded++;
+        continue;
+      }
       expect(withinAt(book, side, round(price + sign * TICK), legs), `run ${run}`).toBe(false);
     }
     expect(priced).toBeGreaterThan(200);
+    // the band is the exception: a book whose max loss is far above what it can lose
+    expect(banded).toBeLessThan(priced / 10);
   }, 120_000);
 });
 
