@@ -12,13 +12,15 @@ const NOW: u64 = 1_796_221_963_877;
 
 fn device() -> (Provider, Identities) {
     let mut options: safe_cex_venues::EngineOptions =
-        serde_json::from_value(serde_json::json!({ "key": WALLET, "secret": KEY })).unwrap();
+        serde_json::from_value(serde_json::json!({ "applicationId": WALLET, "secret": KEY }))
+            .unwrap();
     safe_cex_venues::prepare_local_signer_for("derive", &mut options).unwrap()
 }
 
 fn account(testnet: bool) -> Account {
     Account {
-        key: Some(WALLET.into()),
+        key: Some(session_text()),
+        application_id: Some(WALLET.into()),
         testnet,
         ..Account::default()
     }
@@ -35,6 +37,10 @@ fn sign(account: &Account, to_sign: &str, format: &str, now: u64) -> Result<Stri
         format,
         now as f64,
     )
+}
+
+fn session_text() -> String {
+    safe_cex_crypto::ethereum::private_key_address(KEY).unwrap()
 }
 
 fn session_address() -> [u8; 20] {
@@ -103,20 +109,19 @@ fn device_signs_orders_and_logins_exactly_as_the_venue() {
 }
 
 #[test]
-fn device_names_its_session_key_only_for_its_own_wallet() {
+fn device_confirms_only_its_own_session_key_address() {
     assert_eq!(
-        sign(&account(false), WALLET, "derive-address", NOW).map(|text| text.to_ascii_lowercase()),
+        sign(&account(false), &session_text(), "derive-address", NOW)
+            .map(|text| text.to_ascii_lowercase()),
         Ok(format!("0x{}", safe_cex_crypto::hex(&session_address())))
     );
-    assert_eq!(
-        sign(
-            &account(false),
-            "0x2222222222222222222222222222222222222222",
-            "derive-address",
-            NOW
-        ),
-        Err(SignError::InvalidRequest)
-    );
+    // The owner wallet is not the signer, and neither is any other address.
+    for other in [WALLET, "0x2222222222222222222222222222222222222222"] {
+        assert_eq!(
+            sign(&account(false), other, "derive-address", NOW),
+            Err(SignError::InvalidRequest)
+        );
+    }
 }
 
 #[test]
