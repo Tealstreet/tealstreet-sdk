@@ -18,7 +18,9 @@ const isBareBase = (input: string) => {
  * venue's spelling, base + quote, or a bare base on USDT. Never a typed prefix: the old local
  * matcher took `SFPUSDT` for `SUSDT`. `undefined` when nothing matches.
  *
- * `preferred` (the markets held, for `pos btc`) decides only for a bare base: a written quote, perp
+ * `preferred` (the markets held, for `pos btc`, which only displays) decides only for a bare base and
+ * only between listings of the same asset. Conditions never pass it: a chain's order and its
+ * condition must name one market. A written quote, perp
  * tag, TradingView ticker, symbol or id is never traded for a held market on another quote or
  * expiry (`BTCUSDT` is not a held `BTCPERP`, `BTC-PERP` is not a held quarterly).
  */
@@ -36,7 +38,8 @@ export function resolveMarketSymbol(
   if (hit && preferred && hit.step === 'baseQuote' && isBareBase(input)) {
     const held = facts.filter((_, i) => preferred(markets[i]));
     const heldHit = resolveMarket(input, name, held, DEFAULT_QUOTE);
-    if (heldHit) return held[heldHit.index].symbol;
+    // Only another listing of the same asset: the `k` (1000) fallback can reach a different one.
+    if (heldHit && held[heldHit.index].base === markets[hit.index].base) return held[heldHit.index].symbol;
   }
   return hit ? markets[hit.index].symbol : undefined;
 }

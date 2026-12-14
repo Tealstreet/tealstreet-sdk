@@ -227,15 +227,20 @@ describe('WaitCommand — position / long / short', () => {
     expect(r.success).toBe(true);
   });
 
-  it('reads a typed symbol through safe-cex, preferring the market held (TEAL-582)', async () => {
+  it('reads a bare base as orders do, never as a held market on another quote (TEAL-582)', async () => {
+    // `buy eth; wait long eth` must watch the market the buy traded, not a held ETHPERP.
     const ex = makeExchange({ positions: [pos({ symbol: 'BTCPERP', contracts: 1 })] });
     ex.name = 'bybit';
     ex.store!.markets = [
       { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true },
       { id: 'BTCPERP', symbol: 'BTCPERP', base: 'BTC', quote: 'USDC', active: true },
     ] as never;
-    const r = await cmd.execute(ctx(['wait', 'position', 'btc'], ex, undefined, 'ETHUSDT'));
-    expect(r.success).toBe(true);
+    const promise = cmd.execute(ctx(['wait', 'long', 'btc', 'timeout=300ms'], ex, undefined, 'ETHUSDT'));
+    await vi.advanceTimersByTimeAsync(400);
+    expect((await promise).success).toBe(false);
+    positionStore(ex).positions = [pos({ symbol: 'BTCUSDT', contracts: 1 })];
+    const held = await cmd.execute(ctx(['wait', 'long', 'btc'], ex, undefined, 'ETHUSDT'));
+    expect(held.success).toBe(true);
   });
 
   it('a written quote never takes a held market on another quote (TEAL-582)', async () => {

@@ -68,6 +68,12 @@ describe('resolveMarketSymbol', () => {
     expect(resolveMarketSymbol(inverse, 'btc', quarterly)).toBe('BTCUSDH26');
   });
 
+  it('prefers a held listing only of the same asset', () => {
+    const listed = bybit([market('KASUSDT', 'KAS', 'USDT'), market('1000ASUSDT', '1000AS', 'USDT')]);
+    // On the held market alone, the `k` (1000) fallback would read `kas` as 1000AS.
+    expect(resolveMarketSymbol(listed, 'kas', (m) => m.symbol === '1000ASUSDT')).toBe('KASUSDT');
+  });
+
   it('is undefined when nothing matches', () => {
     expect(resolveMarketSymbol(bybit(MARKETS), 'nosuchthing')).toBeUndefined();
     expect(resolveMarketSymbol(bybit([]), 'btc')).toBeUndefined();

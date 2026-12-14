@@ -386,12 +386,16 @@ the prompt shorthand and `wait fill` apply the same refusal. Conditions memoise
 their resolution per exchange and market list, because `wait` checks every
 100 ms and an unknown symbol costs about 2 ms to refuse.
 
-**A held market decides only for a bare base.** `resolveMarketSymbol`'s
-`preferred` (held markets, for `pos` and the `position`/`pnl` conditions) is
-consulted only when the resolver answered by base + quote and no quote was
-written. Filtering the list to held markets first let the resolver's
-stablecoin stand-in turn `BTCUSDT` into a held `BTCPERP`, so
-`wait long BTCUSDT` released on the wrong position. `unwhitelist` and
+**A held market decides only `pos`, and only for a bare base.**
+`resolveMarketSymbol`'s `preferred` (held markets) is passed by `pos` alone,
+which only displays. Conditions read a symbol exactly as orders do, or
+`buy eth; wait long eth` released on a held ETHPERP while the buy traded
+ETHUSDT. `preferred` is consulted only when the resolver answered by
+base + quote for a plain alphanumeric base with no perp tag (`isBareBase`, not
+`baseQuote(input).quote === null`: that misses `EXCHANGE:` and `.P`, so a
+TradingView ticker or `BTC-PERP` read a held quarterly), and only for a held
+listing of the same asset. Filtering the list to held markets first let the
+stablecoin stand-in turn `BTCUSDT` into a held `BTCPERP`. `unwhitelist` and
 `unfatfinger` remove an entry named exactly before the resolved one, because
 those lists are shared by every account.
 
