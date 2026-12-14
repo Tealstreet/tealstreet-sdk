@@ -183,8 +183,51 @@ fn a_burst_of_refusals_for_one_instrument_refreshes_the_catalogue_once() {
         .filter(|a| is_get(a, "/api/v5/public/instruments?instType=SWAP"))
         .count();
     assert_eq!(reads, 1, "{out:?}");
-    // Each newly retired channel is reported once.
-    assert_eq!(rejections(&out).len(), 2, "{out:?}");
+    // One warning per instrument, not per channel (TEALSTREET-NEXT-E76).
+    assert_eq!(rejections(&out).len(), 1, "{out:?}");
+}
+
+/// TEALSTREET-NEXT-E76: OKX delisted the instrument, the first refusal's refresh
+/// dropped it, and the refusals of its other channels arrive after that.
+#[test]
+fn refusals_arriving_after_the_refresh_dropped_the_instrument_are_not_reported() {
+    let (mut e, public, _) = subscribed();
+    ws(&mut e, public, &native_refusal("tickers"));
+    let mut out = prepared(&mut e, 4.0);
+    assert_eq!(rejections(&out).len(), 1, "{out:?}");
+    let request = take_http(&mut out);
+    reply(&mut e, &request, &envelope(MARKET), 5.0);
+    let settled = prepared(&mut e, 5.0);
+    release_paced(&mut e, 5.0, settled);
+    assert!(e.store().market_by_id(RVN).is_none());
+    for channel in ["funding-rate", "mark-price", "open-interest"] {
+        ws(&mut e, public, &native_refusal(channel));
+        let out = prepared(&mut e, 6.0);
+        assert!(rejections(&out).is_empty(), "{channel}: {out:?}");
+        assert!(
+            out.iter().all(|a| !matches!(a, Action::Http(_))),
+            "{channel}: {out:?}"
+        );
+    }
+    ws(
+        &mut e,
+        public,
+        &native_refusal("index-tickers").replace(RVN, "RVN-USDT"),
+    );
+    assert!(rejections(&prepared(&mut e, 6.0)).is_empty());
+}
+
+#[test]
+fn a_refusal_of_an_instrument_never_in_the_catalogue_stays_an_error() {
+    let (mut e, public, _) = subscribed();
+    ws(
+        &mut e,
+        public,
+        &native_refusal("tickers").replace(RVN, "ZZZ-USDT-SWAP"),
+    );
+    let reported = rejections(&prepared(&mut e, 4.0));
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert_eq!(reported[0].0, Level::Error, "{reported:?}");
 }
 
 #[test]

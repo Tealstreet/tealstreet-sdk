@@ -30,9 +30,10 @@ fn candle_channel(interval: Interval) -> Option<String> {
     bar(interval).map(|bar| format!("candle{bar}"))
 }
 pub(super) enum MissingTopic {
-    /// First refusal: the topic is retired now.
-    Retired,
-    /// The topic was already retired.
+    /// First refusal: the topic is retired now. `reported`: another of the
+    /// instrument's topics was already refused and warned about.
+    Retired { reported: bool },
+    /// The topic was already retired, or its instrument has left the catalogue.
     Repeat,
 }
 /// The topic a 60018 message names when the frame carries no `arg`: OKX's
@@ -98,7 +99,7 @@ impl Okx {
         }
         let (channel, id) = named_topic(message)?;
         let key = interest_key(&Topic::instrument(channel, id));
-        if self.refused_public_topics.contains_key(&key) {
+        if self.refused_public_topics.contains_key(&key) || self.departed_instruments.contains(id) {
             return Some(MissingTopic::Repeat);
         }
         // Bind the refusal to a real desired interest, never arbitrary wire input.
@@ -106,8 +107,12 @@ impl Okx {
             .iter()
             .any(|interest| interest.key.as_ref() == key)
             .then(|| {
+                let reported = self
+                    .refused_public_topics
+                    .values()
+                    .any(|refused| refused == id);
                 self.refused_public_topics.insert(key, id.to_owned());
-                MissingTopic::Retired
+                MissingTopic::Retired { reported }
             })
     }
 
