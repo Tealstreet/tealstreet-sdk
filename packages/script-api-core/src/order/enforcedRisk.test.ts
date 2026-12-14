@@ -461,7 +461,8 @@ describe('R1 and R5: over-risked', () => {
     // the trader is told the way out (TEAL-629)
     expect(enforceOpeningRisk(book, marketBuy(60_000, 0.001), 'refuse')).toMatchObject({
       send: false,
-      message: 'Not sent. The trade already risks more than the max loss. Reducing or closing the position still works.',
+      message:
+        'Not sent. The trade already risks more than the max loss. Reducing or closing the position still works.',
     });
     // moving the stop closer is allowed even while still over; farther is refused
     expect(editStop(book, LONG, 'stop', 59_200, 'snap')).toEqual({ kind: 'allow' });
