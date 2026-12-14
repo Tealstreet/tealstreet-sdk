@@ -1,13 +1,11 @@
-//! One home for symbol normalization (TEAL-569). Venue ↔ canonical is
-//! `symbol_converter::{to_binance, from_binance}` (canonical = Binance spelling);
-//! this module adds base/quote extraction, the TradingView venue table and the
+//! Venue ↔ canonical is `converter::{to_binance, from_binance}` (canonical =
+//! Binance spelling); this module adds base/quote extraction, the TradingView venue table and the
 //! success-first resolver from any written symbol to one of an account's markets.
 //! TS parity: `packages/safe-cex/src/utils/symbolResolver.ts`. Both run
 //! `tests/fixtures/symbol-resolution.json`; change the three together.
 use std::cmp::Ordering;
 
-use crate::ExchangeName;
-use crate::symbol_converter::{KNOWN_QUOTES, name, to_binance};
+use crate::converter::{KNOWN_QUOTES, VENUES, to_binance};
 
 /// Quotes a trader means interchangeably when the exact one is not listed.
 /// Crypto quotes (`ETHBTC`) are only known from a market's own `quote`, never
@@ -117,33 +115,27 @@ fn split_quote(joined: &str) -> BaseQuote {
     }
 }
 
-/// Base and quote of a written symbol. With `exchange`, the symbol is first read
+/// Base and quote of a written symbol. With `venue`, the symbol is first read
 /// in that venue's spelling (`PF_XBTUSD` on Kraken → BTC/USD). Multipliers stay in
 /// the base (`1000PEPE`): they are different instruments, not aliases.
-pub fn base_quote(symbol: &str, exchange: Option<&ExchangeName>) -> BaseQuote {
+pub fn base_quote(symbol: &str, venue: Option<&str>) -> BaseQuote {
     let trimmed = trim_input(symbol);
-    if let Some(exchange) = exchange {
+    if let Some(venue) = venue {
         // Base-only venues (Hyperliquid, Lighter) append their quote; keep a written one.
-        if split_quote(&strip_decorations(trimmed)).quote.is_none() || !appends_quote(exchange) {
-            return split_quote(&strip_decorations(&to_binance(trimmed, exchange)));
+        if split_quote(&strip_decorations(trimmed)).quote.is_none() || !appends_quote(venue) {
+            return split_quote(&strip_decorations(&to_binance(trimmed, venue)));
         }
     }
     split_quote(&strip_decorations(trimmed))
 }
 
-fn appends_quote(exchange: &ExchangeName) -> bool {
-    matches!(
-        name(exchange),
-        "hyperliquid" | "lighter" | "lighter-robinhood"
-    )
+fn appends_quote(venue: &str) -> bool {
+    matches!(venue, "hyperliquid" | "lighter" | "lighter-robinhood")
 }
 
 /// A venue symbol's canonical (Binance) spelling, uppercased with aliases folded.
-fn canonical_of(symbol: &str, exchange: &ExchangeName) -> String {
-    let bq = split_quote(&strip_decorations(&to_binance(
-        trim_input(symbol),
-        exchange,
-    )));
+fn canonical_of(symbol: &str, venue: &str) -> String {
+    let bq = split_quote(&strip_decorations(&to_binance(trim_input(symbol), venue)));
     format!("{}{}", bq.base, bq.quote.unwrap_or_default())
 }
 
@@ -158,11 +150,11 @@ fn thousand_base(market: &MarketFacts<'_>) -> Option<String> {
         .filter(|b| b.starts_with("1000"))
 }
 
-fn market_bases(market: &MarketFacts<'_>, exchange: &ExchangeName) -> Vec<String> {
-    let split = base_quote(market.symbol, Some(exchange));
+fn market_bases(market: &MarketFacts<'_>, venue: &str) -> Vec<String> {
+    let split = base_quote(market.symbol, Some(venue));
     // A quote no symbol names (`ETHBTC`, `AAVE/GBP`): the market's own quote marks the split.
     let quote = alias_base(market.quote);
-    let canonical = canonical_of(market.symbol, exchange);
+    let canonical = canonical_of(market.symbol, venue);
     let own = canonical
         .strip_suffix(quote.as_str())
         .filter(|base| !quote.is_empty() && !base.is_empty());
@@ -184,8 +176,8 @@ fn market_bases(market: &MarketFacts<'_>, exchange: &ExchangeName) -> Vec<String
     bases
 }
 
-fn market_canonicals(market: &MarketFacts<'_>, exchange: &ExchangeName) -> Vec<String> {
-    let mut spellings = vec![canonical_of(market.symbol, exchange)];
+fn market_canonicals(market: &MarketFacts<'_>, venue: &str) -> Vec<String> {
+    let mut spellings = vec![canonical_of(market.symbol, venue)];
     spellings
         .extend(thousand_base(market).map(|b| format!("{b}{}", market.quote.to_ascii_uppercase())));
     // A quote kept in its venue code (Kraken `ETH/XBT`) also reads in that code: `ETHXBT`.
@@ -193,7 +185,7 @@ fn market_canonicals(market: &MarketFacts<'_>, exchange: &ExchangeName) -> Vec<S
     if alias_base(market.quote) != venue_quote {
         spellings.push(strip_decorations(market.symbol).to_ascii_uppercase());
         spellings.extend(
-            market_bases(market, exchange)
+            market_bases(market, venue)
                 .into_iter()
                 .map(|b| format!("{b}{venue_quote}")),
         );
@@ -266,9 +258,9 @@ const fn tv_perp(venue: &'static str, quotes: Option<&'static [&'static str]>) -
 const USDT: Option<&[&str]> = Some(&["USDT"]);
 
 /// The TradingView feed and product convention for one Tealstreet venue.
-pub fn tradingview_venue(exchange: &ExchangeName) -> Result<TradingViewVenue, TradingViewUnmapped> {
+pub fn tradingview_venue(venue: &str) -> Result<TradingViewVenue, TradingViewUnmapped> {
     use TradingViewUnmapped::*;
-    Ok(match name(exchange) {
+    Ok(match venue {
         "bybit" | "bybitdemo" | "hyrotrader" | "paper" => tv("BYBIT"),
         "bybitinverse" => tv_inverse("BYBIT"),
         "bybitspot" => tv_spot("BYBIT"),
@@ -343,14 +335,13 @@ fn alnum(s: &str) -> bool {
 
 /// The market's TradingView symbol (`BYBIT:BTCUSDT.P`), or `None` when its venue
 /// or product has no verified TradingView convention. Dated contracts never map.
-pub fn tradingview_symbol(exchange: &ExchangeName, market: &MarketFacts<'_>) -> Option<String> {
-    let config = tradingview_venue(exchange).ok()?;
-    let venue_name = name(exchange);
+pub fn tradingview_symbol(venue: &str, market: &MarketFacts<'_>) -> Option<String> {
+    let config = tradingview_venue(venue).ok()?;
     // Kraken reports its XBT code in `base` and `quote` (`AAVE/XBT`); TradingView writes BTC.
     let asset = |code: &str| {
         let upper = code.to_ascii_uppercase();
-        if matches!(venue_name, "kraken" | "krakenspot") {
-            to_binance(&upper, &ExchangeName::Kraken)
+        if matches!(venue, "kraken" | "krakenspot") {
+            to_binance(&upper, "kraken")
         } else {
             upper
         }
@@ -370,8 +361,8 @@ pub fn tradingview_symbol(exchange: &ExchangeName, market: &MarketFacts<'_>) -> 
     }
     let symbol = market.symbol.to_ascii_uppercase();
     let id = market.id.to_ascii_uppercase();
-    let mut venue = config.venue;
-    if venue_name == "hyperliquid" && (id.contains(':') || symbol.contains('|')) {
+    let mut feed = config.venue;
+    if venue == "hyperliquid" && (id.contains(':') || symbol.contains('|')) {
         // HIP-3: `XYZ|NFLX-PERP` with id `xyz:NFLX` charts as `HIP3XYZ:NFLXUSDC.P`.
         let (dex, rest) = symbol.split_once('|')?;
         let asset = rest.strip_suffix("-PERP")?;
@@ -379,7 +370,7 @@ pub fn tradingview_symbol(exchange: &ExchangeName, market: &MarketFacts<'_>) -> 
         if id_dex != dex || id_asset != base || asset != base {
             return None;
         }
-        venue = match dex {
+        feed = match dex {
             "XYZ" => "HIP3XYZ",
             "PARA" => "HIP3PARA",
             _ => return None,
@@ -390,7 +381,7 @@ pub fn tradingview_symbol(exchange: &ExchangeName, market: &MarketFacts<'_>) -> 
     if config.perpetual_only && spot {
         return None;
     }
-    if venue_name == "kraken" && !symbol.starts_with("PF_") {
+    if venue == "kraken" && !symbol.starts_with("PF_") {
         return None;
     }
     let dated = market.expiring == Some(true) || is_dated(&symbol);
@@ -415,19 +406,19 @@ pub fn tradingview_symbol(exchange: &ExchangeName, market: &MarketFacts<'_>) -> 
             return None;
         }
     }
-    let mut ticker = to_binance(&symbol, exchange);
-    if venue_name == "krakenspot" && base == "BTC" {
-        ticker = to_binance(&ticker, &ExchangeName::Kraken);
+    let mut ticker = to_binance(&symbol, venue);
+    if venue == "krakenspot" && base == "BTC" {
+        ticker = to_binance(&ticker, "kraken");
     }
     if ticker != format!("{base}{quote}") || !alnum(&ticker) {
         return None;
     }
-    let suffix = match (spot, venue_name) {
+    let suffix = match (spot, venue) {
         (true, _) => "",
         (false, "kraken") => ".PM",
         _ => ".P",
     };
-    Some(format!("{venue}:{ticker}{suffix}"))
+    Some(format!("{feed}:{ticker}{suffix}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -536,15 +527,15 @@ fn pick(
     markets: &[MarketFacts<'_>],
     candidates: &[usize],
     query: &Query<'_>,
-    exchange: &ExchangeName,
+    venue: &str,
 ) -> Option<usize> {
     let hinted: Vec<usize> = match &query.prefix {
         Some(prefix) => candidates
             .iter()
             .copied()
             .filter(|&i| {
-                eq(prefix, name(exchange))
-                    || tradingview_symbol(exchange, &markets[i])
+                eq(prefix, venue)
+                    || tradingview_symbol(venue, &markets[i])
                         .is_some_and(|tv| tv.split(':').next() == Some(prefix.as_str()))
             })
             .collect(),
@@ -574,11 +565,11 @@ fn pick(
     })
 }
 
-fn known_exchanges_for(prefix: &str) -> Vec<ExchangeName> {
-    crate::symbol_converter::ALL_EXCHANGES
+fn known_venues_for(prefix: &str) -> Vec<&'static str> {
+    VENUES
         .iter()
-        .filter(|e| eq(prefix, name(e)) || tradingview_venue(e).is_ok_and(|tv| tv.venue == prefix))
-        .cloned()
+        .copied()
+        .filter(|v| eq(prefix, v) || tradingview_venue(v).is_ok_and(|tv| tv.venue == prefix))
         .collect()
 }
 
@@ -588,7 +579,7 @@ fn known_exchanges_for(prefix: &str) -> Vec<ExchangeName> {
 /// `None` only when nothing matches.
 pub fn resolve_market(
     input: &str,
-    exchange: &ExchangeName,
+    venue: &str,
     markets: &[MarketFacts<'_>],
     default_quote: Option<&str>,
 ) -> Option<Resolution> {
@@ -598,7 +589,7 @@ pub fn resolve_market(
     }
     let query = parse_query(raw);
     let found = |step, candidates: Vec<usize>| {
-        pick(markets, &candidates, &query, exchange).map(|index| Resolution { index, step })
+        pick(markets, &candidates, &query, venue).map(|index| Resolution { index, step })
     };
     let all = 0..markets.len();
 
@@ -617,7 +608,7 @@ pub fn resolve_market(
             let m = &markets[i];
             eq(m.symbol, ticker)
                 || eq(m.id, ticker)
-                || tradingview_symbol(exchange, m).is_some_and(|tv| {
+                || tradingview_symbol(venue, m).is_some_and(|tv| {
                     eq(
                         without_tv_suffix(&tv[tv.find(':').map_or(0, |p| p + 1)..]),
                         ticker,
@@ -629,17 +620,17 @@ pub fn resolve_market(
         return Some(hit);
     }
 
-    let mut spellings = vec![canonical_generic(ticker), canonical_of(ticker, exchange)];
+    let mut spellings = vec![canonical_generic(ticker), canonical_of(ticker, venue)];
     if let Some(prefix) = &query.prefix {
         spellings.extend(
-            known_exchanges_for(prefix)
+            known_venues_for(prefix)
                 .iter()
-                .map(|e| canonical_of(ticker, e)),
+                .map(|v| canonical_of(ticker, v)),
         );
     }
     let canonical: Vec<usize> = all
         .filter(|&i| {
-            market_canonicals(&markets[i], exchange)
+            market_canonicals(&markets[i], venue)
                 .iter()
                 .any(|c| spellings.contains(c))
         })
@@ -650,7 +641,7 @@ pub fn resolve_market(
 
     let by_base_quote = |wanted: &BaseQuote| -> Option<Resolution> {
         let by_base: Vec<usize> = (0..markets.len())
-            .filter(|&i| market_bases(&markets[i], exchange).contains(&wanted.base))
+            .filter(|&i| market_bases(&markets[i], venue).contains(&wanted.base))
             .collect();
         let quote_of = |i: usize| alias_base(markets[i].quote);
         let with_quote = |q: &str| -> Vec<usize> {

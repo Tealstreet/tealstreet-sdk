@@ -4133,6 +4133,7 @@ dependencies = [
  "safe-cex-native",
  "safe-cex-remote-signer",
  "safe-cex-store-frames",
+ "safe-cex-symbols",
  "safe-cex-venue-backpack",
  "safe-cex-venue-coinbase",
  "safe-cex-venues",
@@ -4245,6 +4246,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "safe-cex-symbols"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "safe-cex-txflow-public-wire"
 version = "0.1.0"
 dependencies = [
@@ -4260,6 +4268,7 @@ dependencies = [
  "indexmap 2.14.2",
  "quote 1.0.47",
  "ryu-js",
+ "safe-cex-symbols",
  "serde",
  "serde_json",
  "syn 3.0.9",
