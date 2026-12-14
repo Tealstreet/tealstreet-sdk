@@ -1385,7 +1385,8 @@ pub const NOTICE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const HYROTRADER_UNHOSTED: &str = "HyroTrader accounts cannot run on the hosted server: its HyroTrader endpoints are not configured. Turn hosted mode off for this account.";
 
 /// Tealstreet Demo is LOCAL only until its hosted modes are verified (TEAL-594).
-pub const PAPER_UNHOSTED: &str = "Tealstreet Demo accounts run only in the browser. Turn hosted mode off for this account.";
+pub const PAPER_UNHOSTED: &str =
+    "Tealstreet Demo accounts run only in the browser. Turn hosted mode off for this account.";
 
 /// A venue the server cannot run correctly is refused at init, never started degraded.
 pub fn refuse_unhosted(venue: &str) -> Result<(), String> {
