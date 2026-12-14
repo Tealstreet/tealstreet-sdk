@@ -162,19 +162,24 @@ close longs              # touches every long except BTCUSDT
 
 ## Symbol resolution fails closed
 
-`buy` / `sell` reject an explicit symbol token that doesn't resolve to a
-market on the connected exchange instead of silently routing the order to
-the focused symbol:
+`buy` / `sell` reject an explicit symbol token that doesn't name a market on
+the connected exchange instead of silently routing the order to the focused
+symbol:
 
 ```text
-buy $100 XBTUSD          # error: Unknown symbol "XBTUSD" (on an exchange with no XBTUSD)
+buy $100 NOPEUSDT        # error: Unknown symbol "NOPEUSDT"
+buy $100 BTCUSDX         # error: Unknown symbol "BTCUSDX" (a typo is never rounded to BTCUSDT)
 buy $100                 # OK — no symbol given, uses the focused symbol
 buy $100 BTCUSDT         # OK — explicit, resolvable symbol
 ```
 
-This catches typos like trading the wrong contract on a multi-variant
-exchange (e.g. `XBTUSD` vs `XBTUSDT`). Omitting the symbol entirely still
-falls back to the focused symbol by design. Source: `BaseBuySellCommand.ts`.
+Resolution never takes a prefix, so a typo cannot land on a nearby market. It
+does read other spellings of a real market ([Symbols](../reference/commands.md#symbols)):
+on a USDT-only account `XBTUSD` trades `BTCUSDT`, because XBT is BTC and a USD
+stablecoin stands in for an unlisted USD. Where the account lists both
+(`BTCUSD` and `BTCUSDT`), the one you wrote is the one you trade. Omitting the
+symbol entirely still falls back to the focused symbol by design. Source:
+`BaseBuySellCommand.ts`.
 
 ---
 

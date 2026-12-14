@@ -354,27 +354,33 @@ is why the web **order form** was never affected. Don't "unify" by adding the
 conversion inside an exchange's `placeOrder` — the web order path would then
 double-convert. `BuyCommand.test.ts` now covers both linear ctVal directions.
 
+## Symbol resolution is safe-cex `resolveMarket`, and nothing else
+
+Every typed symbol (order commands' `validateSymbols`, `transformSymbol`,
+`symbol`, `position`, `cancel`, and the `wait`/`if`/`when` conditions) goes
+through `utils/resolveMarketSymbol.ts`, a thin wrapper over safe-cex
+`resolveMarket` (TEAL-582) with a USDT default for a bare base and ticker
+volume for its tie-break. Do not add a local matcher beside it: the old
+base-prefix one took `SFPUSDT` and `stop` for `SUSDT`, and the old exact-only
+check in `scale` was a second policy. The webhook listener runs the same
+commands, so a TradingView `{{ticker}}` resolves here too.
+`resolveMarketSymbol.parity.test.ts` holds it to the shared resolver fixture and
+to real listings from every venue. Test fixtures need real market `id`s and a
+real venue `name`: an unknown name makes safe-cex `toBinance` return the name
+itself, so every input matches every market.
+
 ## Token detection gotcha — `validateSymbols` rejects size-shaped strings
 
-`TradingBaseCommand.transformSymbol` does fuzzy base-prefix matching:
-if `'$1000$'.startsWith(market.base)` is true for any market, that
-market is returned as the resolved symbol. This was load-bearing
-when users typed half-baked tickers like `BTC` and expected the
-resolver to find `BTCUSDT`.
+Tokens like `'1000$'` (suffix-USD size) and `'5%'` (percent) must never reach
+symbol resolution. Some chains list a coin with base `'1000'`, and the old
+prefix matcher absorbed `1000$` as that market, so `buy 1000$` reached the
+exchange with no `qty` ("orderQty is required" from Bybit).
 
-The trap: tokens like `'1000$'` (suffix-USD size) and `'5%'` (percent)
-can also accidentally prefix-match real markets. On exchanges that
-list a coin with base `'1000'` (some chains do — literal "1000"
-tokens exist) or base `'1'` / `'10'` / `'100'`, `'1000$'` gets
-absorbed by the symbol resolver. The downstream effect was `buy
-1000$` reaching the exchange with no `qty` → "orderQty is required"
-errors from Bybit.
-
-Fix is in `validateSymbols`: a `tokenLooksLikeNonSymbol` filter runs
-before `transformSymbol`. Anything that already parses as a size
-(`$N` / `N$` / `N%` / `N%bal` / `N%pos`), a signed/unsigned numeric,
-or a relative percent (`+1%` / `-1.1%`) is rejected upfront so it
-never reaches the fuzzy matcher.
+`validateSymbols` runs a `tokenLooksLikeNonSymbol` filter first. Anything that
+already parses as a size (`$N` / `N$` / `N%` / `N%bal` / `N%pos`), a
+signed/unsigned numeric, or a relative percent (`+1%` / `-1.1%`) is rejected
+upfront. It stays load-bearing with `resolveMarket`, which matches a venue's
+numeric market id exactly (Lighter's `69`).
 
 If you add a new size-shaped or price-shaped token to the user-
 facing surface, also extend `tokenLooksLikeNonSymbol` so the symbol
@@ -691,8 +697,8 @@ unconsumed number here means anything, so the magnitude test is gone.
 **The limit path skips `stop` in its trailing-symbol scan.** The market and
 `best` paths already did; this one skipped only `reduce` and `po`. So
 `buy 100$ at 0.051124 stop 0.049570` walked back from the end, hit the literal
-token `stop`, and `resolveMarketSymbol` prefix-matched `STOP` against any base
-a venue lists — reproduced in a test as an entire bracket placed on `SUSDT`
+token `stop`, and the old `resolveMarketSymbol` prefix-matched `STOP` against
+any base a venue lists — reproduced in a test as an entire bracket placed on `SUSDT`
 instead of `BTCUSDT`. Note the reproduction needs a TICKER, not just a market:
 `validateSymbol` checks `store.tickers`, which is why the default fixture hid
 this.
