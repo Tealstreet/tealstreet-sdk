@@ -52,6 +52,8 @@ const ORDER: &str = "/openApi/swap/v2/trade/order";
 pub type ReprovesRow = fn(&str, &str, &Cx<'_, Pending>) -> bool;
 const REPLACED_UNCONFIRMED: &str =
     "Order replaced. Attached protection could not be confirmed; check TP/SL.";
+const LINKED_DURING: &str = "TP/SL was seen on the order during the change";
+const UNKNOWN_DURING: &str = "an update during the change could not show its TP/SL";
 const CANCEL_ALL: &str = "/openApi/swap/v2/trade/allOpenOrders";
 const AMEND: &str = "/openApi/swap/v1/trade/amend";
 const REPLACE: &str = "/openApi/swap/v1/trade/cancelReplace";
@@ -177,6 +179,8 @@ struct Job {
     attachment_evidence: bool,
     /// The replaced order's own row proved it carried no protection (TEAL-510).
     attachment_reproved: bool,
+    /// Closed words for why protection stayed unconfirmed, shown in the warning (F94).
+    attachment_cause: Option<String>,
     // A LIMIT price move, judged against the band at admission and final Claim.
     band: Option<band::BandCheck>,
     cancelled: bool,
@@ -328,12 +332,12 @@ impl Run {
                 || error.outcome == Some(Outcome::Unknown))
         {
             error.message = if !self.native_ids.is_empty() {
-                REPLACED_UNCONFIRMED
+                self.job.replaced_unconfirmed(None)
             } else if error.outcome == Some(Outcome::Unknown) {
-                "BingX could not confirm the replacement; an order may still be open. Attached protection could not be confirmed. Check open orders and TP/SL before placing another order."
+                "BingX could not confirm the replacement; an order may still be open. Attached protection could not be confirmed. Check open orders and TP/SL before placing another order.".into()
             } else {
-                "The original order was cancelled and its replacement was not placed. Attached protection could not be confirmed. Check open orders and TP/SL."
-            }.into();
+                "The original order was cancelled and its replacement was not placed. Attached protection could not be confirmed. Check open orders and TP/SL.".into()
+            };
             error.outcome = Some(Outcome::Unknown);
             error.protection = None;
             error.presents = true;
@@ -768,6 +772,14 @@ impl Trading {
             if run.job.amend_source.as_deref() == Some(id.as_str()) {
                 run.job.attachment_unconfirmed = true;
                 run.job.attachment_evidence = true;
+                run.job.attachment_cause.get_or_insert_with(|| {
+                    if attached {
+                        LINKED_DURING
+                    } else {
+                        UNKNOWN_DURING
+                    }
+                    .into()
+                });
             }
         }
         if !attached {
@@ -1087,7 +1099,9 @@ impl Trading {
                 words = format!("{words} {detail}");
             }
             if reproving {
-                words = REPLACED_UNCONFIRMED.into();
+                words = run
+                    .job
+                    .replaced_unconfirmed(Some("the BingX re-read did not answer"));
             }
             if cx.independent_write_plan_active(&context) {
                 words = UNKNOWN_WORDS.into();
@@ -1204,6 +1218,16 @@ impl Trading {
         };
         // A lost confirmation read keeps the replaced order's TP/SL warning.
         if matches!(request.call, Call::Reprove { .. }) {
+            // The engine's deadline text; hosts classify it the same way.
+            let late = error.message.starts_with("Request timed out");
+            run.job.attachment_cause.get_or_insert_with(|| {
+                if late {
+                    "the BingX re-read did not answer in time"
+                } else {
+                    "the BingX re-read failed"
+                }
+                .into()
+            });
             let error = run.failure(unknown(format!(
                 "BingX could not re-read the replaced order: {}",
                 error.message
@@ -1844,6 +1868,9 @@ impl Trading {
                 self.unconfirmed_protection.insert(id.clone());
                 run.job.attachment_unconfirmed = true;
                 run.job.attachment_evidence = true;
+                run.job
+                    .attachment_cause
+                    .get_or_insert_with(|| "its link to its TP/SL orders is unknown".into());
             }
         }
         // The stream drops a replaced order's row before our reply, which proves
@@ -1950,13 +1977,25 @@ impl Trading {
             #[serde(borrow)]
             order: &'a serde_json::value::RawValue,
         }
+        let reply = serde_json::from_str::<Reply<'_>>(response.body).ok();
         let proven = (200..300).contains(&response.status)
-            && serde_json::from_str::<Reply<'_>>(response.body).is_ok_and(|reply| {
+            && reply.as_ref().is_some_and(|reply| {
                 reply.code == 0
                     && reply
                         .data
+                        .as_ref()
                         .is_some_and(|data| reproves(data.order.get(), id, cx))
             });
+        let cause = match &reply {
+            _ if !(200..300).contains(&response.status) => {
+                format!("the BingX re-read failed with HTTP {}", response.status)
+            }
+            Some(reply) if reply.code != 0 => {
+                format!("BingX refused the re-read with code {}", reply.code)
+            }
+            Some(_) => "the BingX re-read did not show the order free of TP/SL".into(),
+            None => "the BingX re-read was unreadable".into(),
+        };
         let Some(run) = self
             .jobs
             .get_mut(&request.command)
@@ -1968,6 +2007,8 @@ impl Trading {
         if proven && !run.job.attachment_evidence && !self.native_protection.contains(id) {
             run.job.attachment_reproved = true;
             run.job.attachment_unconfirmed = false;
+        } else if !proven {
+            run.job.attachment_cause.get_or_insert(cause);
         }
         if Self::settle_call(cx, run, &request).is_err() {
             let error = run.failure(unknown("BingX follow-up settlement refused"));

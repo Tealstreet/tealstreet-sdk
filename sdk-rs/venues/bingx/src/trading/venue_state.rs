@@ -10,7 +10,7 @@
 //! Attachment byte: 0 absent, 1 present, 2 unknown; native fences follow the rows.
 //! A final JSON string carries native placement links and pending legs.
 //! Versions 1 and 2 cannot prove absence; v1 also omits typed native originals.
-use super::{Observation, Trading, cascade, protection};
+use super::{LINKED_DURING, Observation, Trading, UNKNOWN_DURING, cascade, protection};
 use safe_cex_engine::model::OrderStatus;
 
 const VERSION: u8 = 6;
@@ -227,9 +227,19 @@ impl Trading {
                         .any(|row| row.0 == *source && row.3 == Some(false))
                 {
                     // Only a bare omission may be settled by re-reading the source.
-                    run.job.attachment_evidence |= unknown
-                        || self.native_protection.contains(source)
-                        || rows.iter().any(|row| row.0 == *source);
+                    let cause = if self.native_protection.contains(source) {
+                        Some(LINKED_DURING)
+                    } else if unknown {
+                        Some(UNKNOWN_DURING)
+                    } else if rows.iter().any(|row| row.0 == *source) {
+                        Some("the data source still listed the original")
+                    } else {
+                        None
+                    };
+                    if let Some(cause) = cause {
+                        run.job.attachment_evidence = true;
+                        run.job.attachment_cause.get_or_insert_with(|| cause.into());
+                    }
                     self.unconfirmed_protection.insert(source.clone());
                     run.job.attachment_unconfirmed = true;
                 }

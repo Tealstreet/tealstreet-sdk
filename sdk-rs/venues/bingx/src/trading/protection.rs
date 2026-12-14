@@ -359,6 +359,15 @@ impl Trading {
 }
 
 impl Job {
+    /// The placed-replacement warning, naming why protection stayed unconfirmed (F94).
+    pub(super) fn replaced_unconfirmed(&self, fallback: Option<&str>) -> String {
+        match self.attachment_cause.as_deref().or(fallback) {
+            Some(cause) => {
+                REPLACED_UNCONFIRMED.replace("; check", &format!(" because {cause}; check"))
+            }
+            None => REPLACED_UNCONFIRMED.into(),
+        }
+    }
     pub(super) fn unknown_words(&self) -> Option<String> {
         self.guard.as_ref().map(|guard| {
             format!(
