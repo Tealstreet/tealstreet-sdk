@@ -400,10 +400,14 @@ stablecoin stand-in turn `BTCUSDT` into a held `BTCPERP`. `unwhitelist` and
 those lists are shared by every account.
 
 **`whitelist` / `fatfinger` take a market only when the focused account names
-it itself** (`resolveSharedListSymbol`: step `exact`/`tradingView`, or a bare
-base); another venue's spelling is stored as typed. Translating it put the
-guard on the wrong market: `fatfinger 0.01 BTCUSDT` on a Hyperliquid focus
-capped `BTC-PERP` and left Bybit's `BTCUSDT` uncapped.
+it on its own** (`resolveSharedListSymbol`: step `exact`, a bare base, or step
+`tradingView` with a prefix naming this venue; the resolver reads a prefix only
+as a hint). Text that reads as a market here only by translation is refused
+(stored as typed it caps nothing here, as the market it may mean another
+account's); text nothing here matches is kept as typed. Translating it put the guard on the wrong market:
+`fatfinger 0.01 BTCUSDT` on a Hyperliquid focus capped `BTC-PERP` and left
+Bybit's `BTCUSDT` uncapped, and `fatfinger 10 HYPERLIQUID:BTCUSDC.P` on Bybit
+loosened the `BTCPERP` cap.
 
 If you add a new size-shaped or price-shaped token to the user-
 facing surface, also extend `tokenLooksLikeNonSymbol` so the symbol

@@ -68,12 +68,17 @@ Reduce-only orders are skipped — closing a position cannot blow it up.
 | `unfatfinger <symbol>`  | Remove for one symbol      |
 | `unfatfinger all`       | Remove every limit         |
 
-Limits are shared by every account. A symbol the focused account names itself
-(its own symbol or id, its TradingView ticker, or a bare base such as `btc`) is
-stored as that market, so `fatfinger 0.5 btc` caps `BTCUSDT` on Bybit. Anything
-else, such as another venue's spelling, is stored exactly as typed:
-`fatfinger 0.01 BTCUSDT` typed while focused on Hyperliquid caps Bybit's
-`BTCUSDT`, never Hyperliquid's `BTC-PERP`. The CLI prints what it stored. Persisted to `~/.tealstreet/fatfingers.json`.
+Limits are shared by every account, so a symbol is stored as the focused
+account's market only when it names that market on this account alone: its
+own symbol or id, a bare base such as `btc`, or a TradingView ticker prefixed
+with this venue (`BYBIT:BTCUSDC.P` on Bybit). `fatfinger 0.5 btc` caps
+`BTCUSDT` on Bybit. Text that reads as a market here only by translation
+(another venue's spelling or ticker, a stand-in quote, `BTC/USDT:USDT`) is
+refused and nothing is stored: stored as typed it would cap nothing on this
+account, and stored as the market it might be meant for another account. The
+refusal prints the command that guards the market it reads as here; to guard
+another account's market, focus that account first. Text no market here
+matches is stored as typed, for the account that lists it. Persisted to `~/.tealstreet/fatfingers.json`.
 Source: `FatfingerCommand.ts`, `TradingBaseCommand.ts:enforceFatfinger`.
 
 ---
@@ -144,8 +149,8 @@ whitelist — the guard is only for the global variants.
 
 The whitelist is shared by every account and reads symbols as fatfinger does:
 `whitelist btc` keeps the focused account's `BTCUSDT` out of `close all`, and
-another venue's spelling (`whitelist BTC-PERP` on a Bybit focus) is stored as
-typed. `unwhitelist` and `unfatfinger` remove an entry named exactly before the
+another venue's spelling (`whitelist BTC-PERP` on a Bybit focus) is refused the
+same way. `unwhitelist` and `unfatfinger` remove an entry named exactly before the
 market the text names on the focused account. Persisted to
 `~/.tealstreet/whitelist.json`. Source: `WhitelistCommand.ts`.
 

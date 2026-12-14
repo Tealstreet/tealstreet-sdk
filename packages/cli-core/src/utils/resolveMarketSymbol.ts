@@ -1,5 +1,5 @@
 import type { ExchangeName, Market } from '@tealstreet/safe-cex/src/types';
-import { baseQuote, resolveMarket } from '@tealstreet/safe-cex/src/utils/symbolResolver';
+import { baseQuote, resolveMarket, tradingViewVenue } from '@tealstreet/safe-cex/src/utils/symbolResolver';
 
 import type { ExchangeLike } from '../types';
 
@@ -61,20 +61,41 @@ export function resolveSymbolIfListed(
   return resolveMarketSymbol(exchange, input);
 }
 
+/** A TradingView ticker whose `EXCHANGE:` prefix is this venue (the resolver reads it only as a hint). */
+const namesThisVenue = (input: string, exchange: string) => {
+  const colon = input.indexOf(':');
+  if (colon <= 0) return false;
+  const prefix = input.slice(0, colon).trim().toUpperCase();
+  const venue = tradingViewVenue(exchange as ExchangeName);
+  return prefix === exchange.toUpperCase() || (typeof venue !== 'string' && prefix === venue.venue);
+};
+
 /**
- * For `whitelist` / `fatfinger`, whose lists every account reads: the focused account's market only
- * when it names that market itself (its symbol or id, its own TradingView ticker, or a bare base),
- * otherwise the text as typed, uppercased. Another venue's spelling or a stablecoin stand-in names a
- * market on some other account: `BTCUSDT` typed on a Hyperliquid focus must not cap `BTC-PERP`.
+ * For `whitelist` / `fatfinger`, whose lists every account reads. The focused account's market is
+ * stored only when the text names it on this account alone: its symbol or id, a bare base, or a
+ * TradingView ticker prefixed with this venue. Text that reads as a market here only by translation
+ * (another venue's spelling or ticker, a stand-in quote, `BTC/USDT:USDT`) gets `readsAs`, and the
+ * command refuses it: stored as typed it would cap nothing here, stored as the market it might mean
+ * another account's. Text no market here matches is kept as typed, for the account that lists it.
  */
 export function resolveSharedListSymbol(
   exchange: Pick<ExchangeLike, 'name' | 'store'> | null | undefined,
   input: string,
-): string {
+): { symbol: string; readsAs?: string } {
   const typed = input.trim().toUpperCase();
-  if (!exchange?.store?.markets?.length) return typed;
+  if (!exchange?.store?.markets?.length) return { symbol: typed };
   const { markets, hit } = resolve(exchange, input);
-  if (!hit) return typed;
-  const named = hit.step === 'exact' || hit.step === 'tradingView' || (hit.step === 'baseQuote' && isBareBase(input));
-  return named ? markets[hit.index].symbol.toUpperCase() : typed;
+  if (!hit) return { symbol: typed };
+  const market = markets[hit.index].symbol.toUpperCase();
+  const named =
+    hit.step === 'exact' ||
+    (hit.step === 'baseQuote' && isBareBase(input)) ||
+    (hit.step === 'tradingView' && namesThisVenue(input, exchange.name));
+  if (named) return { symbol: market };
+  return market === typed ? { symbol: typed } : { symbol: typed, readsAs: market };
 }
+
+/** Why a shared-list entry was refused: the text reads as another market on this account. */
+export const readsAsOtherMarket = (typed: string, exchange: string | undefined, readsAs: string, command: string) =>
+  `${typed} reads as ${readsAs} on ${exchange}, so nothing was stored. To guard ${readsAs}, run: ${command}. ` +
+  `To guard another account's ${typed}, focus that account first.`;

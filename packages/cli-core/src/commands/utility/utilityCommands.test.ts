@@ -934,15 +934,33 @@ describe('whitelist and fatfinger read symbols the way orders do', () => {
     expect(store.getFatfingers()).toEqual({ BTCPERP: 0.5 });
   });
 
-  it('stores another account\'s spelling as typed, never as the focused account\'s market', async () => {
-    // The lists are shared by every account: BTC-PERP typed on a Bybit focus means Hyperliquid's.
+  it('refuses text that reads as another market here, so no entry caps nothing or the wrong market', async () => {
+    // The lists are shared by every account: BTC-PERP typed on a Bybit focus may mean Hyperliquid's,
+    // and stored as typed it would cap nothing on Bybit, where `buy BTC-PERP` trades BTCUSDT.
     const store = new MemoryPreprocessStore();
-    store.setFatfinger('BTCUSDT', 0.5);
-    await new FatfingerCommand().execute(onBybit(['fatfinger', '10', 'BTC-PERP'], store));
-    await new WhitelistCommand().execute(onBybit(['whitelist', 'BTC-PERP'], store));
+    store.setFatfinger('BTCPERP', 0.5);
+    const attempts: [FatfingerCommand | WhitelistCommand, string[]][] = [
+      [new FatfingerCommand(), ['fatfinger', '10', 'BTC-PERP']],
+      [new FatfingerCommand(), ['fatfinger', '10', 'HYPERLIQUID:BTCUSDC.P']],
+      [new FatfingerCommand(), ['fatfinger', '0.01', 'BTC/USDT:USDT']],
+      [new WhitelistCommand(), ['whitelist', 'BTC-USDT']],
+    ];
+    for (const [cmd, args] of attempts) {
+      const r = await cmd.execute(onBybit(args, store));
+      expect(r.success, args.join(' ')).toBe(false);
+    }
+    expect(store.getFatfingers()).toEqual({ BTCPERP: 0.5 });
+    expect(store.getWhitelist()).toEqual([]);
+    const r = await new FatfingerCommand().execute(onBybit(['fatfinger', '10', 'HYPERLIQUID:BTCUSDC.P'], store));
+    expect(r.error).toBe(
+      "HYPERLIQUID:BTCUSDC.P reads as BTCPERP on bybit, so nothing was stored. To guard BTCPERP, run: fatfinger 10 BTCPERP. To guard another account's HYPERLIQUID:BTCUSDC.P, focus that account first.",
+    );
+  });
+
+  it('keeps text no market here matches as typed, for the account that lists it', async () => {
+    const store = new MemoryPreprocessStore();
     await new WhitelistCommand().execute(onBybit(['whitelist', 'nope'], store));
-    expect(store.getFatfingers()).toEqual({ BTCUSDT: 0.5, 'BTC-PERP': 10 });
-    expect(store.getWhitelist()).toEqual(['BTC-PERP', 'NOPE']);
+    expect(store.getWhitelist()).toEqual(['NOPE']);
   });
 
   it('removes the entry named exactly before the one the focused account resolves to', async () => {

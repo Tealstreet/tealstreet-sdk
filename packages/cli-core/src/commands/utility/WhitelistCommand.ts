@@ -1,6 +1,6 @@
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { resolveSharedListSymbol } from '../../utils/resolveMarketSymbol';
+import { resolveSharedListSymbol, readsAsOtherMarket } from '../../utils/resolveMarketSymbol';
 
 /**
  * `whitelist`            — list whitelisted symbols
@@ -43,7 +43,8 @@ export class WhitelistCommand extends BaseCommand {
     }
 
     // The checks compare the market symbol, so `whitelist btc` must store BTCUSDT.
-    const symbol = resolveSharedListSymbol(ctx.exchange, target);
+    const { symbol, readsAs } = resolveSharedListSymbol(ctx.exchange, target);
+    if (readsAs) return this.error(readsAsOtherMarket(symbol, ctx.exchange?.name, readsAs, `whitelist ${readsAs}`));
     if (ctx.preprocessStore.isWhitelisted(symbol)) {
       this.printInfo(ctx, `${symbol} is already whitelisted`);
       return this.success();
@@ -84,7 +85,7 @@ export class UnwhitelistCommand extends BaseCommand {
 
     // The list is shared by every account, so an entry named exactly is removed before the one the
     // focused account resolves the text to; an older CLI also stored entries as typed.
-    const symbol = resolveSharedListSymbol(ctx.exchange, target);
+    const { symbol } = resolveSharedListSymbol(ctx.exchange, target);
     const store = ctx.preprocessStore;
     const removed = [target.toUpperCase(), symbol].find((s) => store.removeFromWhitelist(s));
     if (!removed) {

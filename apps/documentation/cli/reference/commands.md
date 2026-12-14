@@ -45,6 +45,8 @@ the account you are trading, in the account's own spelling:
   Order commands never read a bare number as a symbol; it is a size.
 - **No prefixes, no guesses.** `eth` never selects `ETHFIUSDT`, and a typo such
   as `BTCUSDX` is refused rather than routed to a nearby market.
+- **`whitelist` and `fatfinger` read more strictly**, because every account
+  shares their lists: see [Fatfinger](./safety.md#fatfinger).
 
 ---
 

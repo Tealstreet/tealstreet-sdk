@@ -74,13 +74,24 @@ describe('resolveMarketSymbol', () => {
     expect(resolveMarketSymbol(listed, 'kas', (m) => m.symbol === '1000ASUSDT')).toBe('KASUSDT');
   });
 
-  it('gives a shared list the market only when this account names it itself', () => {
+  it('gives a shared list the market only when this account names it on its own', () => {
     const hyperliquid = venue('hyperliquid')([market('BTC-PERP', 'BTC', 'USDC', 'BTC')]);
-    expect(resolveSharedListSymbol(hyperliquid, 'btc')).toBe('BTC-PERP');
-    expect(resolveSharedListSymbol(hyperliquid, 'HYPERLIQUID:BTCUSDC.P')).toBe('BTC-PERP');
-    // Bybit's spelling, read by the stablecoin stand-in: it names a market on another account.
-    expect(resolveSharedListSymbol(hyperliquid, 'BTCUSDT')).toBe('BTCUSDT');
-    expect(resolveSharedListSymbol(bybit([]), 'btc')).toBe('BTC');
+    expect(resolveSharedListSymbol(hyperliquid, 'btc')).toEqual({ symbol: 'BTC-PERP' });
+    expect(resolveSharedListSymbol(hyperliquid, 'BTC-PERP')).toEqual({ symbol: 'BTC-PERP' });
+    expect(resolveSharedListSymbol(hyperliquid, 'HYPERLIQUID:BTCUSDC.P')).toEqual({ symbol: 'BTC-PERP' });
+    // Another venue's spelling, its ticker or a stand-in quote may mean another account's market.
+    expect(resolveSharedListSymbol(hyperliquid, 'BTCUSDT')).toEqual({ symbol: 'BTCUSDT', readsAs: 'BTC-PERP' });
+    expect(resolveSharedListSymbol(hyperliquid, 'BYBIT:BTCUSDC.P')).toEqual({
+      symbol: 'BYBIT:BTCUSDC.P',
+      readsAs: 'BTC-PERP',
+    });
+    expect(resolveSharedListSymbol(bybit(MARKETS), 'BTC/USDT:USDT')).toEqual({
+      symbol: 'BTC/USDT:USDT',
+      readsAs: 'BTCUSDT',
+    });
+    expect(resolveSharedListSymbol(bybit(MARKETS), 'BTCUSDC')).toEqual({ symbol: 'BTCUSDC', readsAs: 'BTCPERP' });
+    expect(resolveSharedListSymbol(bybit(MARKETS), 'nope')).toEqual({ symbol: 'NOPE' });
+    expect(resolveSharedListSymbol(bybit([]), 'btc')).toEqual({ symbol: 'BTC' });
   });
 
   it('is undefined when nothing matches', () => {
