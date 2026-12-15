@@ -198,11 +198,19 @@ pub fn auto_stop_unavailable_message_info(
 }
 
 /// TS: attachesStopOnResting. Venue and resting kind where the gate's named stop rides the entry,
-/// measured live (TEAL-478); no trigger kind is listed anywhere.
+/// measured live (TEAL-478); no trigger kind is listed anywhere. Bybit and Bybit inverse since every engine that
+/// sends their orders carries SDK #4178's `tpslMode: Partial` (2026-12-13).
 pub fn attaches_stop_on_resting(exchange_name: &str, conditional: bool) -> bool {
     let limit = matches!(
         exchange_name,
-        "hyperliquid" | "bitunix" | "blofin" | "kucoin" | "mexc" | "lighter"
+        "hyperliquid"
+            | "bitunix"
+            | "blofin"
+            | "kucoin"
+            | "mexc"
+            | "lighter"
+            | "bybit"
+            | "bybitinverse"
     );
     limit && !conditional
 }
