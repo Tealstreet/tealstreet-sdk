@@ -34,13 +34,16 @@ implementations, so nothing restates these types by hand.
   `StoredEventV1` (`stored()`) has no T1 and no push section, so amounts and
   fill tokens cannot reach `account_events`; `ConsumerEventV1`
   (`for_consumer(show_amounts)`) has no `owner`. Both envelopes' `Debug` print
-  only id and kind. The shared fields are `EventMeta`, declared once.
+  only id and kind, no T1 type derives `Debug`, and `T1`'s own prints only its
+  state, so `{:?}` cannot log an amount. The shared fields are `EventMeta`,
+  declared once.
 - **`event_id` is the one id construction** (§6.4): the box's
   `host_notify::notification_id` calls it, the hub mints `hostLost` with it,
   and the router reproduces its pinned test vector in TypeScript.
 - **`validate` is the one check**: producers run it before sending, the hub at
   ingest. It admits the router's 512-byte owner and every venue spelling the
-  gateway accepts today (`lighter-robinhood`). `WidgetClientFrame::validate` is
+  gateway accepts today (`lighter-robinhood`). A reason code is camelCase
+  with at most three digits and a letter outside a-f, so an id cannot pass as one. `WidgetClientFrame::validate` is
   the same for the device frames: the gateway runs it, not a check of its own.
 - **`sum_upnl` is the one summing rule** for rows and accounts: one currency,
   or the USD stablecoin class reported as `USD`; anything else is null.
