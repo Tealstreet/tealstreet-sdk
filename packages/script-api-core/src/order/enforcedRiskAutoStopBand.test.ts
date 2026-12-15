@@ -26,7 +26,10 @@ const priced = (result: ReturnType<typeof autoStopPrice>) => {
 };
 
 const committed = (book: EnforcedRiskBook, side: PositionSide, price: number) => {
-  const held = { ...book, orders: [...book.orders, { ...stopOrder(side, price, 0, { id: 'auto' }), symbol: 'BTCUSDT' }] };
+  const held = {
+    ...book,
+    orders: [...book.orders, { ...stopOrder(side, price, 0, { id: 'auto' }), symbol: 'BTCUSDT' }],
+  };
   const budget = readEnforcedRiskBudget(held, side);
   if (!budget) throw new Error('unread budget');
   return budget;
@@ -37,7 +40,7 @@ describe('autoStopPrice inside a venue stop band (TEAL-643)', () => {
     expect(priced(autoStopPrice(smallPosition(Long), Long))).toMatchObject({ price: TICK, clampedByVenueBand: false });
   });
 
-  it("clamps a Bybit long to its 10%-of-price floor, with headroom, and says so", () => {
+  it('clamps a Bybit long to its 10%-of-price floor, with headroom, and says so', () => {
     const book = smallPosition(Long);
     const priceBand = autoStopPriceBand('bybit', book.referencePrice);
     expect(priceBand).toEqual({ floor: 6_000 });
@@ -50,7 +53,8 @@ describe('autoStopPrice inside a venue stop band (TEAL-643)', () => {
 
   it("reads each venue's own band: a floor that follows the price, a fixed cap, or none", () => {
     expect(autoStopPriceBand('blofin', 60_000)).toEqual({ ceiling: 100_000_000 });
-    for (const venue of ['okx', 'bitget', 'bitunix', 'not-a-venue']) expect(autoStopPriceBand(venue, 60_000)).toBeUndefined();
+    for (const venue of ['okx', 'bitget', 'bitunix', 'not-a-venue'])
+      expect(autoStopPriceBand(venue, 60_000)).toBeUndefined();
   });
 
   it("clamps a short under BloFin's fixed 100,000,000 cap where the max loss lies past it", () => {
