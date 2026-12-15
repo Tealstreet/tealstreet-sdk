@@ -25,6 +25,13 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         .or_else(|| parity::cli::run(family, input))
 }
 
+const RUST_FAMILIES: [&[&str]; 4] = [
+    parity::leaf::FAMILIES,
+    parity::core::FAMILIES,
+    parity::reservations::FAMILIES,
+    parity::cli::FAMILIES,
+];
+
 const MAX_REPORTED_PER_FAMILY: usize = 5;
 
 #[test]
@@ -38,10 +45,17 @@ fn enforced_risk_matches_the_typescript_oracle() {
         ])
         .current_dir(&repo)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("node runs the TypeScript oracle (yarn install at the repo root first)");
     let stdout = oracle.stdout.take().expect("oracle stdout");
+    // drained beside stdout so a chatty oracle never blocks on a full pipe; shown only if it fails
+    let mut stderr = oracle.stderr.take().expect("oracle stderr");
+    let errors = std::thread::spawn(move || {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut stderr, &mut text).ok();
+        text
+    });
 
     let mut cases: BTreeMap<String, usize> = BTreeMap::new();
     let mut failures: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -76,7 +90,20 @@ fn enforced_risk_matches_the_typescript_oracle() {
         }
     }
     let status = oracle.wait().expect("oracle exit");
-    assert!(status.success(), "the TypeScript oracle failed: {status}");
+    let errors = errors.join().unwrap_or_default();
+    let tail: String = errors
+        .lines()
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        status.success(),
+        "the TypeScript oracle failed: {status}\n{tail}"
+    );
 
     let total: usize = cases.values().sum();
     eprintln!(
@@ -90,6 +117,19 @@ fn enforced_risk_matches_the_typescript_oracle() {
     assert!(
         unknown.is_empty(),
         "families the oracle prints but Rust does not run: {unknown:?}"
+    );
+    // a family that stops producing cases, or one only Rust knows, would otherwise pass unseen
+    let only = std::env::var("ENFORCED_RISK_PARITY_ONLY").unwrap_or_default();
+    let only: Vec<&str> = only.split(',').filter(|name| !name.is_empty()).collect();
+    let silent: Vec<&str> = RUST_FAMILIES
+        .iter()
+        .flat_map(|families| families.iter().copied())
+        .filter(|name| only.is_empty() || only.contains(name))
+        .filter(|name| !cases.contains_key(*name))
+        .collect();
+    assert!(
+        silent.is_empty(),
+        "families Rust runs but the oracle printed no case for: {silent:?}"
     );
     assert!(total > 0, "the oracle printed no cases");
     if !failures.is_empty() {

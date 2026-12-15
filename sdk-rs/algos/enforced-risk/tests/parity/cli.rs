@@ -12,6 +12,9 @@ use safe_cex_enforced_risk::port::StoreExtras;
 use safe_cex_enforced_risk::types::OrderSide;
 use safe_cex_engine::model as engine;
 
+/// Every family this runner answers: each must reach the suite with cases.
+pub const FAMILIES: &[&str] = &["gateCliAlgoStart"];
+
 pub fn run(family: &str, input: &Wire) -> Option<Wire> {
     Some(match family {
         "gateCliAlgoStart" => gate_case(input),

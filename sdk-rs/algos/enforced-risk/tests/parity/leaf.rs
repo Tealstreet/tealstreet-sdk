@@ -10,6 +10,18 @@ use safe_cex_enforced_risk::walk::{LossWalkOrder, LossWalkStart, walk_loss_direc
 use safe_cex_enforced_risk::{attached_legs, num};
 use serde::{Deserialize, Serialize};
 
+/// Every family this runner answers: each must reach the suite with cases.
+pub const FAMILIES: &[&str] = &[
+    "numbers",
+    "walkLossDirection",
+    "nativePositionSize",
+    "riskCurrency",
+    "settings",
+    "attachedLegs",
+    "venues",
+    "autoStopRefusal",
+];
+
 pub fn run(family: &str, input: &Wire) -> Option<Wire> {
     Some(match family {
         "numbers" => numbers(input),

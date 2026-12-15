@@ -740,8 +740,11 @@ fn loosens_a_stop_first_seen_tight() {
 fn own_writes_expire_after_thirty_seconds() {
     let mut maintainer = MaintainerState::default();
     maintainer.note_own_write(K, 58_000.0, T0);
-    assert!(maintainer.is_own_write(K, 58_000.0, T0 + OWN_WRITE_MS - 1.0));
-    assert!(!maintainer.is_own_write(K, 58_000.0, T0 + OWN_WRITE_MS));
+    // the TS values themselves (§15): a test reading the constant cannot see it change
+    assert_eq!(OWN_WRITE_MS, 30_000.0);
+    assert_eq!(LOOSEN_HOLD_MS, 15_000.0);
+    assert!(maintainer.is_own_write(K, 58_000.0, T0 + 29_999.0));
+    assert!(!maintainer.is_own_write(K, 58_000.0, T0 + 30_000.0));
     assert!(!maintainer.is_own_write(K, 58_100.0, T0));
     maintainer.forget_side_trigger(K);
     assert!(!maintainer.is_own_write(K, 58_000.0, T0));
