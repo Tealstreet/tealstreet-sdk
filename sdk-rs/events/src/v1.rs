@@ -330,7 +330,7 @@ pub struct ConsumerEventV1 {
 
 /// An `account_events` row: T0 only, with no T1 field and no push-only
 /// section, so amounts and fill tokens cannot be stored (§6.5).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct StoredEventV1 {
     pub owner: String,
@@ -355,6 +355,24 @@ impl std::fmt::Debug for AccountBody {
         f.debug_struct("AccountBody")
             .field("kind", &self.kind())
             .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for StoredEventV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredEventV1")
+            .field("id", &self.meta.id)
+            .field("kind", &self.body.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Stands in for a credential or a device address in `Debug` output.
+struct Redacted;
+
+impl std::fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
     }
 }
 
@@ -531,6 +549,12 @@ impl AccountKind {
             Self::Positions | Self::Account | Self::Algos => EventClass::State,
             _ => EventClass::Transition,
         }
+    }
+
+    /// The catalog's `risk.` kinds: a risk event is about the account's
+    /// state, not one device's action, so it never carries `clientPresent`.
+    pub fn is_risk(self) -> bool {
+        self.wire().starts_with("risk.")
     }
 
     /// Owner-level kinds carry `account: null`; every other kind names one.
@@ -1179,8 +1203,8 @@ pub struct PrivacyReport {
     pub profile_hash: String,
 }
 
-/// Client frames, after `rpc.auth`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Client frames, after `rpc.auth`. `Debug` never prints the push token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type")]
 pub enum WidgetClientFrame {
@@ -1222,7 +1246,8 @@ pub enum WidgetErrorCode {
     RateLimited,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `Debug` never prints the credential: it is the widget's bearer token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type")]
 pub enum WidgetServerFrame {
@@ -1246,6 +1271,61 @@ pub enum WidgetServerFrame {
         #[serde(rename = "widgetId")]
         widget_id: Option<String>,
     },
+}
+
+impl std::fmt::Debug for WidgetClientFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Register {
+                widget_id,
+                push_token,
+                accounts,
+                privacy,
+                new_credential,
+            } => f
+                .debug_struct("Register")
+                .field("widget_id", widget_id)
+                .field("push_token", &push_token.as_ref().map(|_| Redacted))
+                .field("accounts", &accounts.len())
+                .field("privacy", privacy)
+                .field("new_credential", new_credential)
+                .finish(),
+            Self::Unregister { widget_id } => f
+                .debug_struct("Unregister")
+                .field("widget_id", widget_id)
+                .finish(),
+            Self::Privacy { report } => f.debug_struct("Privacy").field("report", report).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for WidgetServerFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Registered {
+                widget_id,
+                credential,
+            } => f
+                .debug_struct("Registered")
+                .field("widget_id", widget_id)
+                .field("credential", &credential.as_ref().map(|_| Redacted))
+                .finish(),
+            Self::Unregistered { widget_id } => f
+                .debug_struct("Unregistered")
+                .field("widget_id", widget_id)
+                .finish(),
+            Self::Error {
+                code,
+                message,
+                widget_id,
+            } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("message", message)
+                .field("widget_id", widget_id)
+                .finish(),
+        }
+    }
 }
 
 /// How current one account's last value is, for this widget (§8, §10.3).
@@ -1438,12 +1518,9 @@ impl EventMeta {
                 Invalid::Stream,
             )?;
         }
-        let risk = matches!(
-            kind,
-            AccountKind::RiskAutoStopFailed | AccountKind::RiskGateRefused
-        );
         check(
-            !(risk || self.replayed && kind == AccountKind::Fill) || self.client_present.is_none(),
+            !(kind.is_risk() || self.replayed && kind == AccountKind::Fill)
+                || self.client_present.is_none(),
             Invalid::Stream,
         )?;
         if let Some(correlation) = &self.correlation {
@@ -2067,5 +2144,48 @@ mod tests {
         });
         assert_eq!(format!("{amounts:?}"), "Present(..)");
         assert!(!format!("{:?}", fill()).contains("t1"));
+    }
+
+    #[test]
+    fn debug_never_prints_a_credential_a_push_token_or_an_owner() {
+        let token = "f".repeat(43);
+        let registered = WidgetServerFrame::Registered {
+            widget_id: "a".repeat(32),
+            credential: Some(token.clone()),
+        };
+        assert!(!format!("{registered:?}").contains(&token));
+        assert!(format!("{registered:?}").contains("<redacted>"));
+        let push = "0123abcd".repeat(8);
+        let register = WidgetClientFrame::Register {
+            widget_id: "a".repeat(32),
+            push_token: Some(push.clone()),
+            accounts: vec!["b".repeat(64)],
+            privacy: PrivacyReport {
+                privacy_mode: false,
+                profile_hash: "c".repeat(64),
+            },
+            new_credential: false,
+        };
+        assert!(!format!("{register:?}").contains(&push));
+        let stored = fill().stored().expect("a fill is stored");
+        assert!(!format!("{stored:?}").contains(&stored.owner));
+    }
+
+    #[test]
+    fn every_risk_kind_refuses_client_present() {
+        let risk: Vec<_> = AccountKind::ALL
+            .iter()
+            .filter(|kind| kind.is_risk())
+            .collect();
+        assert_eq!(
+            risk,
+            [
+                &AccountKind::RiskAutoStopFailed,
+                &AccountKind::RiskGateRefused
+            ]
+        );
+        for kind in AccountKind::ALL {
+            assert_eq!(kind.is_risk(), kind.wire().starts_with("risk."), "{kind:?}");
+        }
     }
 }

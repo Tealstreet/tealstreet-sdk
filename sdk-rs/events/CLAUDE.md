@@ -38,7 +38,13 @@ implementations, so nothing restates these types by hand.
   fill tokens cannot reach `account_events`; `ConsumerEventV1`
   (`for_consumer(show_amounts)`) has no `owner`. Both envelopes' `Debug` print
   only id and kind, no T1 type derives `Debug`, and `T1`'s own prints only its
-  state, so `{:?}` cannot log an amount. The shared fields are `EventMeta`,
+  state, so `{:?}` cannot log an amount. `StoredEventV1` prints id and kind
+  (never `owner`), and the widget frames print `<redacted>` for the bearer
+  credential and the push token. Do not add a derived `Debug` to a type that
+  holds an owner, an amount or a credential.
+- **Kind groups come from the catalog.** `AccountKind::is_risk` is the
+  `risk.` namespace of the catalog spelling, so a new `risk.*` kind is covered
+  by every rule that reads it (`clientPresent`) without a second list. The shared fields are `EventMeta`,
   declared once.
 - **`event_id` is the one id construction** (§6.4): the box's
   `host_notify::notification_id` calls it, the hub mints `hostLost` with it,
