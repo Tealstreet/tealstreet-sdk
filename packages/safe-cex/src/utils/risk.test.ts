@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import { Order, OrderSide, OrderStatus, OrderType, Position, PositionMode, PositionSide } from '../types';
+import { Market, Order, OrderSide, OrderStatus, OrderType, Position, PositionMode, PositionSide, Ticker } from '../types';
 import {
+  calculateOrdersRisk,
   calculateRiskAtPrice,
   filterAndSortOrdersInLossDirection,
   filterAndSortOrdersInProfitDirection,
@@ -524,5 +525,62 @@ describe('calculateRiskAtPrice', () => {
     const result = calculateRiskAtPrice(52000, 'BTCUSDT', {}, positions, []);
 
     expect(result).toBeNull();
+  });
+
+  // A reported Hyperliquid book: a short whose stop was trailed below entry, with Last below the stop.
+  describe('short with a stop trailed below entry and Last below the stop', () => {
+    const lastPrice = 44548;
+    const positions: Position[] = [
+      createPosition({ symbol: 'BTC-PERP', side: PositionSide.Short, contracts: 0.00128, entryPrice: 46755 }),
+    ];
+    const fullStop = createOrder({
+      id: 'sl',
+      symbol: 'BTC-PERP',
+      type: OrderType.StopLoss,
+      side: OrderSide.Buy,
+      price: 45435,
+      amount: 0,
+      remaining: 0,
+      reduceOnly: true,
+    });
+    const sizedStop = { ...fullStop, amount: 0.00128, remaining: 0.00128 };
+    const riskFor = (stop: Order) =>
+      calculateOrdersRisk(
+        [{ symbol: 'BTC-PERP' } as Market],
+        [{ symbol: 'BTC-PERP', last: lastPrice } as Ticker],
+        positions,
+        [stop],
+      );
+
+    it.each([
+      ['full-position', fullStop],
+      ['sized', sizedStop],
+    ])('keeps the short open below Last, where the %s stop is never reached', (_, stop) => {
+      const result = calculateRiskAtPrice(42194, 'BTC-PERP', riskFor(stop), positions, [stop], lastPrice);
+      expect(result?.positionSize).toBe(0.00128);
+      expect(result?.positionSide).toBe(PositionSide.Short);
+      expect(result?.realizedPnl).toBe(0);
+      expect(result?.unrealizedPnl).toBeCloseTo(0.00128 * (46755 - 42194), 9);
+    });
+
+    it.each([
+      ['full-position', fullStop],
+      ['sized', sizedStop],
+    ])('keeps the short open between Last and the %s stop', (_, stop) => {
+      const result = calculateRiskAtPrice(45000, 'BTC-PERP', riskFor(stop), positions, [stop], lastPrice);
+      expect(result?.positionSize).toBe(0.00128);
+      expect(result?.realizedPnl).toBe(0);
+      expect(result?.unrealizedPnl).toBeCloseTo(0.00128 * (46755 - 45000), 9);
+    });
+
+    it.each([
+      ['full-position', fullStop],
+      ['sized', sizedStop],
+    ])('closes the short once price rises past the %s stop, even below entry', (_, stop) => {
+      const result = calculateRiskAtPrice(46000, 'BTC-PERP', riskFor(stop), positions, [stop], lastPrice);
+      expect(result?.positionSize).toBe(0);
+      expect(result?.realizedPnl).toBeCloseTo(0.00128 * (46755 - 45435), 9);
+      expect(result?.unrealizedPnl).toBeCloseTo(0, 9);
+    });
   });
 });
