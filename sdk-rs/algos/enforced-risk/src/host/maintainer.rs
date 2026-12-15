@@ -444,6 +444,8 @@ pub fn plan_side(
                 candidate: options.candidate.clone(),
                 liquidation_price: options.liquidation_price,
                 liquidation_buffer_bps: options.liquidation_buffer_bps,
+                owns_stop: options.owns_stop.clone(),
+                owns_entry_bracket: options.owns_entry_bracket.clone(),
             },
         )),
         None => pricing.auto_stop_price(&priced, side, &options),

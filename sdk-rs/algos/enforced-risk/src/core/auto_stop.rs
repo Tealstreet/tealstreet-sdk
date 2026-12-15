@@ -17,7 +17,7 @@ use crate::types::{
     AutoStopAt, AutoStopNone, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt,
     AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused, AutoStopRefused, Book, Candidate,
     Decision, GateMode, Leg, Order, OrderExtra, OrderSide, OrderStatus, OrderStopScope, OrderType,
-    PositionSide, Refusal,
+    OwnsStop, PositionSide, Refusal,
 };
 
 /// The order id `autoStopPrice` gives the whole-position stop it walks when the side has none yet.
@@ -75,6 +75,8 @@ fn with_legs(options: &AutoStopOpeningOptions, legs: Option<Vec<Leg>>) -> AutoSt
         candidate: options.candidate.clone(),
         liquidation_price: options.liquidation_price,
         liquidation_buffer_bps: options.liquidation_buffer_bps,
+        owns_stop: options.owns_stop.clone(),
+        owns_entry_bracket: options.owns_entry_bracket.clone(),
     }
 }
 
@@ -237,7 +239,7 @@ pub(crate) fn search_auto_stop(
         }
     });
     let stop_order_id = options.stop_order_id.as_deref();
-    let owned = auto_stop_owns(book, side, stop_order_id);
+    let owned = auto_stop_owns(book, side, stop_order_id, options.owns_stop.as_ref());
     // The walk prices the owned stops as one market stop, while a host move changes only a trigger:
     // a stop-limit keeps its limit (review of #4207). Unknown until the host replaces it.
     if book.orders.iter().any(|order| {
@@ -286,12 +288,20 @@ pub(crate) fn search_auto_stop(
             return fits;
         }
         let model = model_trade(
-            &auto_stop_held(book, side, price, stop_order_id, open),
+            &auto_stop_held(
+                book,
+                side,
+                price,
+                stop_order_id,
+                open,
+                options.owns_stop.as_ref(),
+            ),
             side,
             policy,
             &position,
             &ModelOptions {
                 entry_brackets_at: Some(price),
+                entry_brackets_for: options.owns_entry_bracket.clone(),
                 ..ModelOptions::default()
             },
         );
@@ -405,6 +415,7 @@ pub(crate) fn auto_stop_owns<'a>(
     book: &'a Book,
     side: PositionSide,
     stop_order_id: Option<&'a str>,
+    owns_stop: Option<&'a OwnsStop>,
 ) -> OrderPredicate<'a> {
     let is_long = side == PositionSide::Long;
     let exit_side = if is_long {
@@ -424,7 +435,8 @@ pub(crate) fn auto_stop_owns<'a>(
                         order.price < reference
                     } else {
                         order.price > reference
-                    })))
+                    }))
+                && owns_stop.is_none_or(|owns| (owns.0)(order)))
     })
 }
 
@@ -435,8 +447,9 @@ pub(crate) fn auto_stop_held(
     price: f64,
     stop_order_id: Option<&str>,
     open: bool,
+    owns_stop: Option<&OwnsStop>,
 ) -> Book {
-    let owned = auto_stop_owns(book, side, stop_order_id);
+    let owned = auto_stop_owns(book, side, stop_order_id, owns_stop);
     let is_long = side == PositionSide::Long;
     let mut orders: Vec<Rc<Order>> = book
         .orders

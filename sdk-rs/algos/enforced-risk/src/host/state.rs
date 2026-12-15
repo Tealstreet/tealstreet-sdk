@@ -20,8 +20,8 @@ use crate::settings::{
     AccountPolicy, MaxLoss, ModeSettings, frozen_max_loss_for, resolve_enforced_risk_account,
 };
 use crate::types::{
-    AutoStopOptions, Book, Market, Order, OrderSide, OrderStatus, OrderStopScope, OrderType,
-    PerSide, Position, PositionSide,
+    AutoStopOptions, Book, BracketEntry, HostFn, Market, Order, OrderSide, OrderStatus,
+    OrderStopScope, OrderType, PerSide, Position, PositionSide,
 };
 use crate::venues::{
     AutoStopKind, AutoStopVenueSupport, auto_stop_unavailable_message, auto_stop_venue_support,
@@ -1108,8 +1108,8 @@ impl AutoStopState {
         out
     }
 
-    /// TS: autoStopOptionsOf. `ownsStop`/`ownsEntryBracket` are left out: the pinned core reads
-    /// neither (`CORE_CREDITS_TRADER_STOPS`), and `AutoStopOptions` has no field for them.
+    /// TS: autoStopOptionsOf. The core asks `ownsStop`/`ownsEntryBracket` only of the book's own
+    /// rows, so both are answered from this snapshot of `orders` (by id), read when it is taken.
     pub fn auto_stop_options_of(
         &self,
         account: &str,
@@ -1119,11 +1119,34 @@ impl AutoStopState {
         side: PositionSide,
         now: f64,
     ) -> AutoStopOptions {
+        let owned: Vec<String> = orders
+            .iter()
+            .filter(|o| self.owns_auto_stop(o, orders, account, now))
+            .map(|o| o.id.clone())
+            .collect();
+        // TS: isTraderBracketedEntry: a row with a stop, neither tagged nor recorded as ours
+        let traders: Vec<String> = orders
+            .iter()
+            .filter(|o| {
+                o.stop_loss.is_some_and(|stop| stop > 0.0) && !self.is_own_entry(o, account)
+            })
+            .map(|o| o.id.clone())
+            .collect();
         AutoStopOptions {
             stop_order_id: self
                 .whole_stop_of(account, orders, symbol, side, now)
                 .map(|o| o.id.clone()),
             liquidation_price: liquidation_price_of(positions, side),
+            owns_stop: Some(HostFn(Rc::new(move |order: &Order| {
+                owned.contains(&order.id)
+            }))),
+            owns_entry_bracket: Some(HostFn(Rc::new(
+                move |entry: BracketEntry<'_>| match entry {
+                    // a working entry carries no `stopLoss`, so it is never the trader's bracketed row
+                    BracketEntry::Entry(_) => true,
+                    BracketEntry::Order(order) => !traders.contains(&order.id),
+                },
+            ))),
             ..AutoStopOptions::default()
         }
     }

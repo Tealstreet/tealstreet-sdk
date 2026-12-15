@@ -678,6 +678,40 @@ pub struct AssumedFill {
     pub trigger: Option<f64>,
 }
 
+/// A working entry as a host predicate sees it: a book row or an extra entry (TS
+/// `Order | EnforcedRiskWorkingEntry`). Compare by address to know which one it is.
+#[derive(Clone, Copy, Debug)]
+pub enum BracketEntry<'a> {
+    Order(&'a Order),
+    Entry(&'a WorkingEntry),
+}
+
+/// A host callback option, compared by identity. Not serde: a host builds it.
+pub struct HostFn<F: ?Sized>(pub Rc<F>);
+
+impl<F: ?Sized> Clone for HostFn<F> {
+    fn clone(&self) -> Self {
+        HostFn(self.0.clone())
+    }
+}
+
+impl<F: ?Sized> fmt::Debug for HostFn<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HostFn(<fn>)")
+    }
+}
+
+impl<F: ?Sized> PartialEq for HostFn<F> {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// `ownsStop`: which loss-side stops auto stop loss owns besides `stopOrderId` (TEAL-645).
+pub type OwnsStop = HostFn<dyn Fn(&Order) -> bool>;
+/// `ownsEntryBracket`: which working entries carry the auto stop as their own stop.
+pub type OwnsEntryBracket = HostFn<dyn Fn(BracketEntry<'_>) -> bool>;
+
 /// TS: EnforcedRiskAutoStopOptions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -692,6 +726,12 @@ pub struct AutoStopOptions {
     pub liquidation_price: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liquidation_buffer_bps: Option<f64>,
+    /// Omitted, every loss-side stop is owned; every other stop is the trader's, never moved.
+    #[serde(skip)]
+    pub owns_stop: Option<OwnsStop>,
+    /// Omitted, every working entry carries the price as its own stop.
+    #[serde(skip)]
+    pub owns_entry_bracket: Option<OwnsEntryBracket>,
 }
 
 /// `Omit<EnforcedRiskAutoStopOptions, 'candidateLegs'>` (`autoStopOpening`, `readEnforcedRiskBudget`).
@@ -706,6 +746,10 @@ pub struct AutoStopOpeningOptions {
     pub liquidation_price: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liquidation_buffer_bps: Option<f64>,
+    #[serde(skip)]
+    pub owns_stop: Option<OwnsStop>,
+    #[serde(skip)]
+    pub owns_entry_bracket: Option<OwnsEntryBracket>,
 }
 
 /// `Extract<EnforcedRiskAutoStop, { kind: 'price' }>` without the tag.

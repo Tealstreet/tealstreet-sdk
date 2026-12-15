@@ -8,6 +8,10 @@ use safe_cex_enforced_risk::types::{
     EntryStopAmend, GateMode, Leg, OrderSide, Position, PositionSide, StopSize,
     UnknownBracketEntry,
 };
+use safe_cex_enforced_risk::types::{
+    Book, BracketEntry, HostFn, Order, OwnsEntryBracket, OwnsStop, WorkingEntry,
+};
+use std::rc::Rc;
 
 pub fn run(family: &str, input: &Wire) -> Option<Wire> {
     Some(match family {
@@ -53,9 +57,14 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         "readEnforcedRiskBudget" => {
             let side: PositionSide = input.get("side").read();
             let assumed: Option<AssumedFill> = input.maybe("assumedFill");
-            let auto_stop: Option<AutoStopOpeningOptions> = input.maybe("autoStop");
+            let built = book::build(input.get("book"));
+            let auto_stop = input.opt("autoStop").filter(|w| !w.is_null()).map(|w| {
+                let mut options: AutoStopOpeningOptions = w.read();
+                (options.owns_stop, options.owns_entry_bracket) = ownership(&built, w);
+                options
+            });
             Wire::of(&er::read_enforced_risk_budget(
-                &book::build(input.get("book")),
+                &built,
                 side,
                 assumed.as_ref(),
                 auto_stop.as_ref(),
@@ -80,12 +89,11 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         }
         "autoStopPrice" => {
             let side: PositionSide = input.get("side").read();
-            let options: AutoStopOptions = input.get("options").read();
-            Wire::of(&er::auto_stop_price(
-                &book::build(input.get("book")),
-                side,
-                &options,
-            ))
+            let built = book::build(input.get("book"));
+            let mut options: AutoStopOptions = input.get("options").read();
+            (options.owns_stop, options.owns_entry_bracket) =
+                ownership(&built, input.get("options"));
+            Wire::of(&er::auto_stop_price(&built, side, &options))
         }
         "autoStopBook" => {
             let side: PositionSide = input.get("side").read();
@@ -98,13 +106,11 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         "autoStopOpening" => {
             let side: PositionSide = input.get("side").read();
             let legs: Vec<Leg> = input.get("legs").read();
-            let options: AutoStopOpeningOptions = input.get("options").read();
-            Wire::of(&er::auto_stop_opening(
-                &book::build(input.get("book")),
-                side,
-                &legs,
-                &options,
-            ))
+            let built = book::build(input.get("book"));
+            let mut options: AutoStopOpeningOptions = input.get("options").read();
+            (options.owns_stop, options.owns_entry_bracket) =
+                ownership(&built, input.get("options"));
+            Wire::of(&er::auto_stop_opening(&built, side, &legs, &options))
         }
         "decideEntryStopAmend" => {
             let side: PositionSide = input.get("side").read();
@@ -126,4 +132,26 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         }
         _ => return None,
     })
+}
+
+/// `families.ts`' `owned`: the ownership tables as the host predicates, an extra entry by identity.
+fn ownership(built: &Book, options: &Wire) -> (Option<OwnsStop>, Option<OwnsEntryBracket>) {
+    let Some(tables) = options.opt("ownership") else {
+        return (None, None);
+    };
+    let ids = |key: &str| -> Vec<String> { tables.get(key).read() };
+    let stops = ids("stops");
+    let entry_orders = ids("entryOrders");
+    let entry_indexes: Vec<usize> = tables.get("entryIndexes").read();
+    let entries: Vec<Rc<WorkingEntry>> = built.extra_entries.clone().unwrap_or_default();
+    let owns_stop: OwnsStop = HostFn(Rc::new(move |order: &Order| stops.contains(&order.id)));
+    let owns_entry: OwnsEntryBracket =
+        HostFn(Rc::new(move |entry: BracketEntry<'_>| match entry {
+            BracketEntry::Order(order) => entry_orders.contains(&order.id),
+            BracketEntry::Entry(entry) => entries
+                .iter()
+                .position(|known| std::ptr::eq(Rc::as_ptr(known), entry))
+                .is_some_and(|index| entry_indexes.contains(&index)),
+        }));
+    (Some(owns_stop), Some(owns_entry))
 }

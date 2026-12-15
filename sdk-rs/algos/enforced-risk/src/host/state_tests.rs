@@ -8,7 +8,7 @@ use serde_json::json;
 use super::*;
 use crate::host::fixtures::*;
 use crate::settings::{AccountOverride, MaxLoss};
-use crate::types::{Literal, OrderExtra};
+use crate::types::{BracketEntry, Literal, OrderExtra};
 
 fn percent(value: f64) -> MaxLoss {
     MaxLoss::PercentOfAdjustedBalance { value }
@@ -735,4 +735,40 @@ fn reads_a_known_liquidation_price_of_an_open_side() {
     );
     row.liquidation_price = Some(0.0);
     assert_eq!(liquidation_price_of(&[row], PositionSide::Long), None);
+}
+
+// TS: "owns a recorded entry's bracket as it owns a tagged one, and leaves the trader's alone"
+// (enforcedRiskAutoStop.traderStops.test.ts), with `ownsStop` beside it
+#[test]
+fn owns_a_recorded_entrys_bracket_as_a_tagged_one_and_leaves_the_traders_alone() {
+    let mut state = state();
+    let bracketed = |order: Order| Order {
+        stop_loss: Some(59_269.2),
+        ..order
+    };
+    let untagged_entry = bracketed(entry("e1", None));
+    let tag = stop("tagged", 59_000.0).client_order_id;
+    let tagged_entry = bracketed(entry("e2", tag.as_deref()));
+    let own_stop = stop("own", 59_000.0);
+    let traders_stop = untagged(stop("manual", 59_000.0));
+    let orders = rcs(vec![
+        untagged_entry.clone(),
+        tagged_entry.clone(),
+        own_stop.clone(),
+        traders_stop.clone(),
+    ]);
+    let options = |state: &AutoStopState| {
+        state.auto_stop_options_of(ACCOUNT, &orders, &[], SYMBOL, PositionSide::Long, T0)
+    };
+    let owns_entry = |state: &AutoStopState, order: &Order| {
+        (options(state).owns_entry_bracket.expect("always passed").0)(BracketEntry::Order(order))
+    };
+    assert!(!owns_entry(&state, &untagged_entry));
+    assert!(owns_entry(&state, &tagged_entry));
+    state.remember_own_auto_stop_entries(&["e1".to_string()], ACCOUNT, T0);
+    assert!(owns_entry(&state, &untagged_entry));
+
+    let owns_stop = options(&state).owns_stop.expect("always passed");
+    assert!((owns_stop.0)(&own_stop));
+    assert!(!(owns_stop.0)(&traders_stop));
 }

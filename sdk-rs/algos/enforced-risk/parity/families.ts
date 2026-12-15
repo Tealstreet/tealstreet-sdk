@@ -1,5 +1,9 @@
 import type { Rng } from './generate';
 import type { Order } from '@tealstreet/safe-cex/src/types';
+import type {
+  EnforcedRiskBook,
+  EnforcedRiskWorkingEntry,
+} from '../../../../packages/script-api-core/src/order/enforcedRisk';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import {
@@ -44,6 +48,38 @@ const autoStopOptions = (rng: Rng, book: BookSpec, side: PositionSide) => {
     ...(rng.chance(0.3) ? { stopOrderId: 'enforced-risk-auto-stop' } : {}),
     ...(rng.chance(0.3) && position?.liquidationPrice ? { liquidationPrice: position.liquidationPrice } : {}),
     ...(rng.chance(0.2) ? { liquidationBufferBps: rng.pick([0, 50, 200]) } : {}),
+    ...(rng.chance(0.45) ? { ownership: ownershipOf(rng, book) } : {}),
+  };
+};
+
+/** `ownsStop`/`ownsEntryBracket` as data (TEAL-645): owned stop ids, and the entries keeping the auto price. */
+interface Ownership {
+  readonly stops: readonly string[];
+  readonly entryOrders: readonly string[];
+  readonly entryIndexes: readonly number[];
+}
+
+const ownershipOf = (rng: Rng, book: BookSpec): Ownership => {
+  const share = rng.pick([0, 0.5, 1]);
+  return {
+    stops: book.orders.filter(() => rng.chance(share)).map((o) => o.id),
+    entryOrders: book.orders.filter(() => rng.chance(share)).map((o) => o.id),
+    entryIndexes: (book.extraEntries ?? []).flatMap((_, i) => (rng.chance(share) ? [i] : [])),
+  };
+};
+
+/** The options a host passes: the ownership tables as the predicates, an extra entry known by identity. */
+const owned = <T extends { ownership?: Ownership }>(book: EnforcedRiskBook, options: T | undefined) => {
+  if (options?.ownership === undefined) return options;
+  const { ownership, ...rest } = options;
+  const entries = book.extraEntries ?? [];
+  return {
+    ...rest,
+    ownsStop: (order: Order) => ownership.stops.includes(order.id),
+    ownsEntryBracket: (entry: Order | EnforcedRiskWorkingEntry) =>
+      'status' in entry
+        ? ownership.entryOrders.includes(entry.id)
+        : ownership.entryIndexes.includes(entries.indexOf(entry)),
   };
 };
 
@@ -164,7 +200,10 @@ export const CORE_FAMILIES: Record<string, Family> = {
       side: PositionSide;
       assumedFill?: never;
       autoStop?: never;
-    }) => readEnforcedRiskBudget(buildBook(book), side, assumedFill, autoStop),
+    }) => {
+      const built = buildBook(book);
+      return readEnforcedRiskBudget(built, side, assumedFill, owned(built, autoStop));
+    },
   },
   readEnforcedRiskVenueFloor: {
     cases: 800,
@@ -221,8 +260,10 @@ export const CORE_FAMILIES: Record<string, Family> = {
         },
       };
     },
-    run: ({ book, side, options }: { book: BookSpec; side: PositionSide; options: never }) =>
-      autoStopPrice(buildBook(book), side, options),
+    run: ({ book, side, options }: { book: BookSpec; side: PositionSide; options: never }) => {
+      const built = buildBook(book);
+      return autoStopPrice(built, side, owned(built, options));
+    },
   },
   autoStopBook: {
     cases: 800,
@@ -263,8 +304,10 @@ export const CORE_FAMILIES: Record<string, Family> = {
         },
       };
     },
-    run: ({ book, side, legs, options }: { book: BookSpec; side: PositionSide; legs: never; options: never }) =>
-      autoStopOpening(buildBook(book), side, legs, options),
+    run: ({ book, side, legs, options }: { book: BookSpec; side: PositionSide; legs: never; options: never }) => {
+      const built = buildBook(book);
+      return autoStopOpening(built, side, legs, owned(built, options));
+    },
   },
   decideEntryStopAmend: {
     cases: 1500,

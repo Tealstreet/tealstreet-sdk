@@ -13,7 +13,7 @@
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use crate::types::Fill;
+use crate::types::{BracketEntry, Fill, OwnsEntryBracket};
 use crate::types::{
     Leg, Order, OrderType, PositionSide, Refusal, StopEditRefusal, StopSize, StopSlice, StopState,
     UnknownBracketEntry, WorkingEntry,
@@ -65,6 +65,15 @@ pub(crate) fn js_comparator_order(result: f64) -> Ordering {
 pub(crate) enum EntrySource {
     Order(Rc<Order>),
     Entry(Rc<WorkingEntry>),
+}
+
+impl EntrySource {
+    pub(crate) fn row(&self) -> BracketEntry<'_> {
+        match self {
+            EntrySource::Order(order) => BracketEntry::Order(order),
+            EntrySource::Entry(entry) => BracketEntry::Entry(entry),
+        }
+    }
 }
 
 impl PartialEq for EntrySource {
@@ -273,6 +282,8 @@ pub(crate) struct ModelOptions {
     pub(crate) stop_override: Option<StopOverride>,
     /// Every working entry on the side carries this as its own stop (TEAL-517).
     pub(crate) entry_brackets_at: Option<f64>,
+    /// With `entry_brackets_at`, only these working entries carry it; the rest keep their own (TEAL-645).
+    pub(crate) entry_brackets_for: Option<OwnsEntryBracket>,
     /// These unread-bracket entries carry it at the side's record (TEAL-494).
     pub(crate) unread_brackets_at: Option<EntrySet>,
 }

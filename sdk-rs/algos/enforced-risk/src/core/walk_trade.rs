@@ -1689,6 +1689,10 @@ pub(crate) fn walk_trade(
     } else {
         book.farthest_brackets.short
     };
+    let brackets_at = |source: &EntrySource| match &options.entry_brackets_for {
+        Some(owns) if !(owns.0)(source.row()) => None,
+        _ => options.entry_brackets_at,
+    };
     let unread_at = |source: &EntrySource| {
         let listed = options
             .unread_brackets_at
@@ -1750,7 +1754,7 @@ pub(crate) fn walk_trade(
             let native_size = (book.native_remaining)(order);
             let source = EntrySource::Order(order.clone());
             let read_at = unread_at(&source);
-            let (stop, known_stops, bracket_unread) = if let Some(at) = options.entry_brackets_at {
+            let (stop, known_stops, bracket_unread) = if let Some(at) = brackets_at(&source) {
                 (Some(Some(at)), Some(vec![at]), false)
             } else if let Some(at) = read_at {
                 let mut known = known_stops.clone();
@@ -1932,7 +1936,7 @@ pub(crate) fn walk_trade(
                 cancelling: false,
             };
             let read_at = unread_at(&source);
-            let (stop, known_stops, bracket_unread) = if let Some(at) = options.entry_brackets_at {
+            let (stop, known_stops, bracket_unread) = if let Some(at) = brackets_at(&source) {
                 (Some(Some(at)), Some(vec![at]), false)
             } else if let Some(at) = read_at {
                 let mut known = entry.known_stops.clone().unwrap_or_default();

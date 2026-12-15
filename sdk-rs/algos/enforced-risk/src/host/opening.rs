@@ -203,6 +203,8 @@ pub fn decide_enforced_risk_opening(
             }),
             liquidation_price: owned.liquidation_price,
             liquidation_buffer_bps: owned.liquidation_buffer_bps,
+            owns_stop: owned.owns_stop,
+            owns_entry_bracket: owned.owns_entry_bracket,
         };
         match auto_stop_opening(&core_book, side, &candidate.legs, &opening_options) {
             AutoStopOpening::Price(at) => auto_stop = Some(at),
