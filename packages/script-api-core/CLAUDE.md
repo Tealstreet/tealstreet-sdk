@@ -1508,6 +1508,18 @@ outward. Rules worth knowing:
   (`DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS`, 50). It returns
   `{kind: 'none', reason: 'liquidation'}` when that bound is already past the
   deepest entry; the host warns that the max loss cannot be expressed.
+- **The stop never leaves the venue band** (Sentry F9H). A max loss larger
+  than the trade can lose (1000 on a 45 notional) sends the search to its far
+  bound, one tick for a long, which Bybit refused ("< 10_pcnt of base") on
+  every retry and left the position with no stop. The price is clamped to
+  `AUTO_STOP_MAX_ADVERSE_MOVE_BPS` (a 75% adverse move from the reference,
+  inside Bybit's 10% and Hyperliquid's 80% bands; metadata publishes none) and
+  marked `clampedByVenueBand: true`, present only when set. Nearer only loses
+  less, so it is a safe outcome and warns nothing (`clampedByLiquidation` is
+  then false, so no near-liquidation warning either). An entry resting past
+  the band needs its stop past it too: the price is then one tick past the
+  deepest entry, the nearest the entries allow. Never `unknown`, which NX
+  does not warn on, so the side would silently keep no stop.
 - **Venue support is metadata, not a list** (`enforcedRiskAutoStopVenues.ts`):
   `supportsInfinityStops` keeps a whole stop, everything else keeps a sized
   reduce-only stop. A refusal for `reduceOrdersLockPositionSize` was removed

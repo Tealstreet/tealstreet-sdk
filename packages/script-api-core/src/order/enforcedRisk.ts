@@ -3732,6 +3732,12 @@ export type EnforcedRiskAutoStop =
       readonly price: number;
       /** The max-loss price lay at or past liquidation, so the stop sits short of it and loses less than the max. */
       readonly clampedByLiquidation: boolean;
+      /**
+       * The max-loss price lay past the venue band (`AUTO_STOP_MAX_ADVERSE_MOVE_BPS`), so the stop sits at its edge (or,
+       * with an entry resting past the band, one tick past the deepest entry) and loses less than the max. Present only
+       * when true; `clampedByLiquidation` is then false.
+       */
+      readonly clampedByVenueBand?: true;
     }
   | {
       readonly kind: 'none';
@@ -3892,22 +3898,43 @@ const searchAutoStop = (
   const near = firstTickPast(deepest, tick, isLong);
   // rounded toward the market, so the far bound is itself a tick
   const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
-  let price = searchStopTick(near, far, tick, isLong, fitsAt);
-  if (price === null) return failed(near);
+  const found = searchStopTick(near, far, tick, isLong, fitsAt);
+  if (found === null) return failed(near);
+  // nearer to the market is nearer on both sides: a long's stop is higher, a short's lower
+  const past = (at: number, bound: number) => (isLong ? at < bound : at > bound);
+  let price = found;
+  let clampedByLiquidation = false;
   const liquidation =
     open && candidate && validPrice(options.liquidationPrice)
       ? liquidationAfter(book, candidate, position, options.liquidationPrice, isLong)
       : options.liquidationPrice;
-  if (!open || !validPrice(liquidation)) return { kind: 'price', price, clampedByLiquidation: false };
-  const buffer = (options.liquidationBufferBps ?? DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS) / 10_000;
-  // the nearest tick that stays the buffer short of liquidation, toward the market
-  const bound = isLong
-    ? roundUpToMultiple(liquidation * (1 + buffer), tick)
-    : roundDownToMultiple(liquidation * (1 - buffer), tick);
-  if (isLong ? price >= bound : price <= bound) return { kind: 'price', price, clampedByLiquidation: false };
-  if (isLong ? bound > near : bound < near) return none('liquidation');
-  price = bound;
-  return fitsAt(price) ? { kind: 'price', price, clampedByLiquidation: true } : failed(price);
+  if (open && validPrice(liquidation)) {
+    const buffer = (options.liquidationBufferBps ?? DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS) / 10_000;
+    // the nearest tick that stays the buffer short of liquidation, toward the market
+    const bound = isLong
+      ? roundUpToMultiple(liquidation * (1 + buffer), tick)
+      : roundDownToMultiple(liquidation * (1 - buffer), tick);
+    if (past(price, bound)) {
+      if (past(near, bound)) return none('liquidation');
+      price = bound;
+      clampedByLiquidation = true;
+    }
+  }
+  // Sentry F9H: a max loss larger than the trade can lose sends the search to its far bound (one tick for a long),
+  // which every venue refuses as outside its price band, so the side is left with no stop at all.
+  // An entry resting past the band needs its stop past it too: then the nearest stop the entries allow, one tick past
+  // the deepest, so the side is never left silently without one (the venue answers that stop visibly).
+  const band = autoStopVenueBand(reference, tick, isLong);
+  const bandBound = past(near, band) ? near : band;
+  let clampedByVenueBand = false;
+  if (past(price, bandBound)) {
+    price = bandBound;
+    clampedByVenueBand = true;
+    // the band, not liquidation, sets the price: the stop sits short of the liquidation clamp, not at it
+    clampedByLiquidation = false;
+  }
+  if (price !== found && !fitsAt(price)) return failed(price);
+  return { kind: 'price', price, clampedByLiquidation, ...(clampedByVenueBand ? { clampedByVenueBand } : {}) };
 };
 
 /**
@@ -3962,6 +3989,20 @@ const autoStopHeld = (
       : kept,
     plannedStops: open ? book.plannedStops : { ...book.plannedStops, [isLong ? 'long' : 'short']: price },
   };
+};
+
+/**
+ * The farthest auto stop from the reference price, as a fraction of it in basis points. Venues refuse a trigger far
+ * from their reference (Bybit: a long's stop under 10% of the base price; Hyperliquid: more than 80% from the
+ * oracle), and market metadata publishes no band, so the stop stays within a 75% adverse move on every venue. A
+ * nearer stop only loses less, so the clamp never takes the trade past its max loss.
+ */
+export const AUTO_STOP_MAX_ADVERSE_MOVE_BPS = 7_500;
+
+/** The farthest tick an auto stop may sit at: `AUTO_STOP_MAX_ADVERSE_MOVE_BPS` from `reference`, toward the market. */
+const autoStopVenueBand = (reference: number, tick: number, isLong: boolean) => {
+  const move = AUTO_STOP_MAX_ADVERSE_MOVE_BPS / 10_000;
+  return isLong ? roundUpToMultiple(reference * (1 - move), tick) : roundDownToMultiple(reference * (1 + move), tick);
 };
 
 /** A protective stop guarding `side`: a stop-loss or trailing stop that closes, or an entry's attached child. */
