@@ -363,7 +363,7 @@ router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), s
 - **Its runtime imports are import-free modules only** (`order/orderTokens.ts`,
   `commands/parseArgs.ts`, `preprocess/tokenize.ts`), held by
   `orderCommandPurity.test.ts`. Do not import safe-cex, script-api-core or the
-  registry there; the Worker bundle is about 9 KB.
+  registry there; the Worker bundle is about 11 KB.
 - **The token grammar has one home, `orderTokens.ts`.** `parseSizeAndConvertIfUsd`,
   `processPrice`, the non-symbol filter, `CloseCommand`'s size detector and selectors,
   `BaseBuySellCommand`'s modifiers and the preprocessor's price anchors all read it.

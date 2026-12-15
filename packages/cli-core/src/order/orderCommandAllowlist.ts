@@ -157,8 +157,8 @@ export const UNCARRIED_ORDER_COMMANDS: ReadonlySet<string> = new Set([
 const CLOSE_KEYWORDS: ReadonlySet<string> = new Set(CLOSE_SELECTOR_WORDS);
 
 // The router's `valid_symbol` (sdk-rs/events/src/v1.rs), which every
-// `trigger.*` event's `symbolInput` must pass, plus a letter so that math like
-// `100/2` is never read as a symbol.
+// `trigger.*` event's `symbolInput` must pass. `isSymbolCandidate` also needs a
+// letter, so that math like `100/2` is never read as a symbol.
 const SYMBOL_RE = /^[A-Za-z0-9\-_/.:]{1,40}$/;
 
 class Refused extends Error {

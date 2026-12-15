@@ -277,7 +277,7 @@ const focusOf = (actions: ClassifiedOrderAction[]): string => {
  * buys POUSDT, and `close BTCUSDT long` also closes LONGUSDT. Only ever excuses a trigger's refusal.
  */
 function keywordAsMarket(line: string): boolean {
-  const [verb, ...rest] = line.split(' ');
+  const [verb, ...rest] = line.split(/[ \t]+/);
   const listed = (token: string) => resolveCompleteMarketSymbol(MARKETS, token) !== undefined;
   if (['close', 'c'].includes(verb.toLowerCase())) {
     return rest.some((token, index) => index >= 1 && CLOSE_SELECTOR_WORDS.includes(token) && listed(token));
@@ -322,6 +322,9 @@ function generator(seed: number) {
   };
   return <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)];
 }
+
+// Thousands of CLI runs: past vitest's 5 s default on a loaded CI runner (5.3 s, run 49633128672).
+const GENERATED_CORPUS_TIMEOUT_MS = 60_000;
 
 const VERBS = ['buy', 'sell', 'b', 's', 'close', 'c', 'BUY', 'Sell', 'Close'];
 const HUGE = '9'.repeat(320);
@@ -423,102 +426,110 @@ describe('classifier and CLI agree', () => {
   });
 
   // Token soup: mostly refusals, which must be the CLI's refusals too.
-  it('on generated token soup', async () => {
-    const pick = generator(566);
-    const failures: string[] = [];
-    for (let i = 0; i < 1500; i++) {
-      const verb = pick(VERBS);
-      const vocabulary = verb === 'close' || verb === 'c' ? CLOSE_TOKENS : BUY_SELL_TOKENS;
-      const length = 1 + pick([0, 1, 2, 3, 4, 5, 6]);
-      const line = [verb, ...Array.from({ length }, () => pick(vocabulary))].join(' ');
-      const failure = await compare(line, pick(ACCOUNT_NAMES));
-      if (failure) failures.push(failure);
-    }
-    expect(failures).toEqual([]);
-  });
+  it(
+    'on generated token soup',
+    async () => {
+      const pick = generator(566);
+      const failures: string[] = [];
+      for (let i = 0; i < 1500; i++) {
+        const verb = pick(VERBS);
+        const vocabulary = verb === 'close' || verb === 'c' ? CLOSE_TOKENS : BUY_SELL_TOKENS;
+        const length = 1 + pick([0, 1, 2, 3, 4, 5, 6]);
+        const line = [verb, ...Array.from({ length }, () => pick(vocabulary))].join(' ');
+        const failure = await compare(line, pick(ACCOUNT_NAMES));
+        if (failure) failures.push(failure);
+      }
+      expect(failures).toEqual([]);
+    },
+    GENERATED_CORPUS_TIMEOUT_MS,
+  );
 
   // Well-formed parts in random order, then sometimes one mutation: mostly acceptances.
-  it('on generated orders', async () => {
-    const pick = generator(656);
-    const failures: string[] = [];
-    let classified = 0;
-    const prices = [
-      '49000',
-      '51000',
-      '$49500.5',
-      '+100',
-      '2%',
-      '$last',
-      '$last -1%',
-      '$bid +5',
-      '$ask -0.5%',
-      '$mark',
-      '$index +1%',
-      '$last -100%',
-      '$ask -60000',
-      `$bid +${HUGE}%`,
-    ];
-    for (let i = 0; i < 2000; i++) {
-      const buySell = pick([true, true, false]);
-      const parts: string[][] = [];
-      let head: string[];
-      if (buySell) {
-        head = [pick(['buy', 'sell', 'b', 's'])];
-        const size = pick(['$100', '100$', '$2500', '20%', '20%bal', '50%pos', '+5%', '+5%bal', '+5%pos']);
-        const symbol = pick(['BTCUSDT', 'BTCUSDT', 'ETHUSDT', 'REDUCE', 'Po', 'POUSDT']);
-        const leading = pick([true, false]);
-        if (leading) head.push(symbol, size);
-        else head.push(size);
-        const entry = pick(['market', 'at', 'best']);
-        if (entry === 'at') parts.push(['at', pick(prices)]);
-        if (entry === 'best') parts.push(['best']);
-        if (entry !== 'market' && pick([true, false])) parts.push(['po']);
-        const reduce = pick([false, false, true]);
-        if (reduce) parts.push(['reduce']);
-        // Mostly without legs on a reduce-only order, which the CLI refuses: keep that refusal sampled.
-        const legs = !reduce || pick([false, false, false, false, true]);
-        if (legs && pick([true, false])) parts.push(['stop', pick(prices)]);
-        if (legs && pick([true, false, false])) parts.push(['tp', pick(prices)]);
-        if (!leading) parts.push([symbol]);
-      } else {
-        head = [pick(['close', 'c'])];
-        const selector = pick([
-          '',
-          'long',
-          'short',
-          'longs',
-          'shorts',
-          'all',
-          'allpos',
-          'LONG',
-          'Short',
-          'LONGS',
-          'All',
-        ]);
-        if (selector) head.push(selector);
-        if (!['longs', 'shorts', 'all', 'allpos'].includes(selector.toLowerCase()) || pick([false, false, true]))
-          parts.push([pick(['BTCUSDT', 'BTCUSDT', 'LONG', 'short', 'SHORT', 'ALL'])]);
-        if (pick([true, false])) parts.push([pick(['$100', '50%', '200%', '25%pos', '30%bal'])]);
+  it(
+    'on generated orders',
+    async () => {
+      const pick = generator(656);
+      const failures: string[] = [];
+      let classified = 0;
+      const prices = [
+        '49000',
+        '51000',
+        '$49500.5',
+        '+100',
+        '2%',
+        '$last',
+        '$last -1%',
+        '$bid +5',
+        '$ask -0.5%',
+        '$mark',
+        '$index +1%',
+        '$last -100%',
+        '$ask -60000',
+        `$bid +${HUGE}%`,
+      ];
+      for (let i = 0; i < 2000; i++) {
+        const buySell = pick([true, true, false]);
+        const parts: string[][] = [];
+        let head: string[];
+        if (buySell) {
+          head = [pick(['buy', 'sell', 'b', 's'])];
+          const size = pick(['$100', '100$', '$2500', '20%', '20%bal', '50%pos', '+5%', '+5%bal', '+5%pos']);
+          const symbol = pick(['BTCUSDT', 'BTCUSDT', 'ETHUSDT', 'REDUCE', 'Po', 'POUSDT']);
+          const leading = pick([true, false]);
+          if (leading) head.push(symbol, size);
+          else head.push(size);
+          const entry = pick(['market', 'at', 'best']);
+          if (entry === 'at') parts.push(['at', pick(prices)]);
+          if (entry === 'best') parts.push(['best']);
+          if (entry !== 'market' && pick([true, false])) parts.push(['po']);
+          const reduce = pick([false, false, true]);
+          if (reduce) parts.push(['reduce']);
+          // Mostly without legs on a reduce-only order, which the CLI refuses: keep that refusal sampled.
+          const legs = !reduce || pick([false, false, false, false, true]);
+          if (legs && pick([true, false])) parts.push(['stop', pick(prices)]);
+          if (legs && pick([true, false, false])) parts.push(['tp', pick(prices)]);
+          if (!leading) parts.push([symbol]);
+        } else {
+          head = [pick(['close', 'c'])];
+          const selector = pick([
+            '',
+            'long',
+            'short',
+            'longs',
+            'shorts',
+            'all',
+            'allpos',
+            'LONG',
+            'Short',
+            'LONGS',
+            'All',
+          ]);
+          if (selector) head.push(selector);
+          if (!['longs', 'shorts', 'all', 'allpos'].includes(selector.toLowerCase()) || pick([false, false, true]))
+            parts.push([pick(['BTCUSDT', 'BTCUSDT', 'LONG', 'short', 'SHORT', 'ALL'])]);
+          if (pick([true, false])) parts.push([pick(['$100', '50%', '200%', '25%pos', '30%bal'])]);
+        }
+        for (let j = parts.length - 1; j > 0; j--) {
+          const k = Math.floor(pick([0, 0.2, 0.4, 0.6, 0.8, 0.99]) * (j + 1));
+          [parts[j], parts[k]] = [parts[k], parts[j]];
+        }
+        const tokens = [...head, ...parts.flat()];
+        const mutation = pick(['none', 'none', 'none', 'drop', 'duplicate', 'junk']);
+        if (mutation !== 'none' && tokens.length > 1) {
+          const at = 1 + Math.floor(pick([0, 0.25, 0.5, 0.75, 0.99]) * (tokens.length - 1));
+          if (mutation === 'drop') tokens.splice(at, 1);
+          if (mutation === 'duplicate') tokens.splice(at, 0, tokens[at]);
+          if (mutation === 'junk')
+            tokens.splice(at, 0, pick(['10', 'foo', '-5', 'po', 'at', 'ETHUSDT', '$last', 'REDUCE', 'Po', 'TP']));
+        }
+        const line = tokens.join(' ');
+        if (classifyOrderCommand(line).ok) classified++;
+        const failure = await compare(line, pick(ACCOUNT_NAMES));
+        if (failure) failures.push(failure);
       }
-      for (let j = parts.length - 1; j > 0; j--) {
-        const k = Math.floor(pick([0, 0.2, 0.4, 0.6, 0.8, 0.99]) * (j + 1));
-        [parts[j], parts[k]] = [parts[k], parts[j]];
-      }
-      const tokens = [...head, ...parts.flat()];
-      const mutation = pick(['none', 'none', 'none', 'drop', 'duplicate', 'junk']);
-      if (mutation !== 'none' && tokens.length > 1) {
-        const at = 1 + Math.floor(pick([0, 0.25, 0.5, 0.75, 0.99]) * (tokens.length - 1));
-        if (mutation === 'drop') tokens.splice(at, 1);
-        if (mutation === 'duplicate') tokens.splice(at, 0, tokens[at]);
-        if (mutation === 'junk')
-          tokens.splice(at, 0, pick(['10', 'foo', '-5', 'po', 'at', 'ETHUSDT', '$last', 'REDUCE', 'Po', 'TP']));
-      }
-      const line = tokens.join(' ');
-      if (classifyOrderCommand(line).ok) classified++;
-      const failure = await compare(line, pick(ACCOUNT_NAMES));
-      if (failure) failures.push(failure);
-    }
-    expect(failures).toEqual([]);
-    expect(classified).toBeGreaterThan(600);
-  });
+      expect(failures).toEqual([]);
+      expect(classified).toBeGreaterThan(600);
+    },
+    GENERATED_CORPUS_TIMEOUT_MS,
+  );
 });
