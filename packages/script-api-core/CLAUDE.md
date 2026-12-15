@@ -1527,6 +1527,25 @@ outward. Rules worth knowing:
   it was sized down. `liquidation` and `unknown` are never sized down: the
   first does not depend on size, the second cannot be priced. The search is
   bounded (`MAX_AUTO_STOP_CAP_PROBES`) and refuses past it.
+- **The stop never goes past what the venue accepts (TEAL-643).** A max loss
+  larger than the position can lose sent the search to its far bound (one tick,
+  0.1 for BTC), which Bybit refuses (`StopLoss(0):1000 < 10_pcnt of base`), and
+  the host retried that price forever with the position unstopped.
+  `options.priceBand` (absolute `floor`/`ceiling`) bounds the search, and a stop
+  the band clamps sits `AUTO_STOP_BAND_HEADROOM` (5%) inside it and says so
+  (`clampedByVenueBand`). It is always nearer the market than the max-loss
+  price, so the loss stays under the max. A resting owned stop still inside the
+  band, at most twice the headroom in, is kept while it fits, so a band that
+  follows the market does not move it every tick. A band that leaves no
+  accepted stop past the deepest entry is `unknown`. The bands are
+  `enforcedRiskAutoStopVenues.ts`'s `STOP_PRICE_BANDS`, each with how it is
+  known: Bybit's 10%-of-base long floor (its refusal), BloFin's fixed
+  100,000,000 cap, and OKX, Bitget and Bitunix measured with none (2026-12-15:
+  0.1 and >20,000x mark accepted). Bybit's short ceiling is unknown.
+  `autoStopBandAfterRejection` turns a refusal into a band strictly inside the
+  refused price: Bybit's names its band exactly; any other price-out-of-range
+  refusal halves the distance to the market while the stop is more than 50%
+  away, never nearer, and anything else is undefined (the host backs off).
 - **`noFit` is the order's, `pastMaxLoss` the trade's (TEAL-608).** A failed
   search is `pastMaxLoss` when the side has no stop within its max loss even
   without `candidateLegs` (the position and its working entries alone), so no

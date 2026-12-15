@@ -3708,7 +3708,27 @@ export interface EnforcedRiskAutoStopOptions {
   /** The side's liquidation price, when the venue reports one: the stop stays short of it. */
   readonly liquidationPrice?: number;
   readonly liquidationBufferBps?: number;
+  /**
+   * The stop prices the venue accepts for this side right now (TEAL-643), from `autoStopPriceBand` and any band a
+   * rejection taught the host (`autoStopBandAfterRejection`). The search never goes past it.
+   */
+  readonly priceBand?: AutoStopPriceBand;
 }
+
+/**
+ * The trigger prices a venue accepts for a loss stop, absolute: a long's stop at or above `floor`, a short's at or
+ * below `ceiling`. Bybit refuses a long stop under 10% of its base price (`StopLoss(0):1000 < 10_pcnt of base`).
+ */
+export interface AutoStopPriceBand {
+  readonly floor?: number;
+  readonly ceiling?: number;
+}
+
+/**
+ * How far inside the venue's band a clamped stop sits, as a fraction of the band's bound: the band moves with the
+ * market, so a stop right on it would be refused after a small move, and re-priced on every tick.
+ */
+export const AUTO_STOP_BAND_HEADROOM = 0.05;
 
 export type EnforcedRiskAutoStop =
   | {
@@ -3716,6 +3736,11 @@ export type EnforcedRiskAutoStop =
       readonly price: number;
       /** The max-loss price lay at or past liquidation, so the stop sits short of it and loses less than the max. */
       readonly clampedByLiquidation: boolean;
+      /**
+       * The max-loss price lay past what the venue accepts (`priceBand`), so the stop sits inside the band and loses
+       * less than the max (TEAL-643).
+       */
+      readonly clampedByVenueBand: boolean;
     }
   | {
       readonly kind: 'none';
@@ -3857,20 +3882,63 @@ const searchAutoStop = (
   };
   const near = firstTickPast(deepest, tick, isLong);
   // rounded toward the market, so the far bound is itself a tick
-  const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
+  const searchFar = isLong ? tick : roundDownToMultiple(reference * 100, tick);
+  const band = venueBandBound(options.priceBand, isLong, tick);
+  const banded = band !== undefined && (isLong ? band.clamp > searchFar : band.clamp < searchFar);
+  // a band that leaves no accepted price past the deepest entry: no stop the venue takes covers every entry
+  if (banded && (isLong ? band.edge > near : band.edge < near)) return none('unknown');
+  const far = banded ? (isLong ? Math.min(band.clamp, near) : Math.max(band.clamp, near)) : searchFar;
   let price = searchStopTick(near, far, tick, isLong, fitsAt);
   if (price === null) return none(unknown ? 'unknown' : 'noFit');
+  // clamped when the band, not the max loss, stopped the search: the next tick out would still have fitted
+  let clampedByVenueBand = false;
+  if (banded && price === far) {
+    const beyond = roundToNearestMultiple(isLong ? far - tick : far + tick, tick);
+    clampedByVenueBand = beyond > 0 && fitsAt(beyond);
+    // a stop already resting inside the band stays put while it fits, so a band that follows the market does not
+    // move it on every tick; it is re-priced once the market leaves it outside the band or past the headroom twice
+    const resting = book.orders.find((order) => order.id === options.stopOrderId)?.price;
+    if (clampedByVenueBand && validPrice(resting) && keepsRestingStop(resting, band, isLong) && fitsAt(resting)) {
+      price = resting;
+    }
+  }
   const liquidation = options.liquidationPrice;
-  if (!open || !validPrice(liquidation)) return { kind: 'price', price, clampedByLiquidation: false };
+  if (!open || !validPrice(liquidation))
+    return { kind: 'price', price, clampedByLiquidation: false, clampedByVenueBand };
   const buffer = (options.liquidationBufferBps ?? DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS) / 10_000;
   // the nearest tick that stays the buffer short of liquidation, toward the market
   const bound = isLong
     ? roundUpToMultiple(liquidation * (1 + buffer), tick)
     : roundDownToMultiple(liquidation * (1 - buffer), tick);
-  if (isLong ? price >= bound : price <= bound) return { kind: 'price', price, clampedByLiquidation: false };
+  if (isLong ? price >= bound : price <= bound) {
+    return { kind: 'price', price, clampedByLiquidation: false, clampedByVenueBand };
+  }
   if (isLong ? bound > near : bound < near) return none('liquidation');
   price = bound;
-  return fitsAt(price) ? { kind: 'price', price, clampedByLiquidation: true } : none(unknown ? 'unknown' : 'noFit');
+  return fitsAt(price)
+    ? { kind: 'price', price, clampedByLiquidation: true, clampedByVenueBand: false }
+    : none(unknown ? 'unknown' : 'noFit');
+};
+
+/**
+ * The side's bound in a venue band, on ticks: `edge` is the farthest tick the venue accepts, `clamp` the one a clamped
+ * stop takes, `AUTO_STOP_BAND_HEADROOM` inside it. Undefined where the band does not bound the side.
+ */
+const venueBandBound = (band: AutoStopPriceBand | undefined, isLong: boolean, tick: number) => {
+  const bound = isLong ? band?.floor : band?.ceiling;
+  if (!validPrice(bound)) return undefined;
+  return isLong
+    ? { edge: roundUpToMultiple(bound, tick), clamp: roundUpToMultiple(bound * (1 + AUTO_STOP_BAND_HEADROOM), tick) }
+    : {
+        edge: roundDownToMultiple(bound, tick),
+        clamp: roundDownToMultiple(bound * (1 - AUTO_STOP_BAND_HEADROOM), tick),
+      };
+};
+
+/** A resting clamped stop the band still accepts, no farther inside it than twice the headroom. */
+const keepsRestingStop = (resting: number, band: { edge: number; clamp: number }, isLong: boolean) => {
+  const inner = band.edge + 2 * (band.clamp - band.edge);
+  return isLong ? resting >= band.edge && resting <= inner : resting <= band.edge && resting >= inner;
 };
 
 export type EnforcedRiskAutoStopOpening =

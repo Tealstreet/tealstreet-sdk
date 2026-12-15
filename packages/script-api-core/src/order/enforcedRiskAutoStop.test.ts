@@ -102,6 +102,7 @@ describe('autoStopOpening', () => {
         kind: 'price',
         price: result.price,
         clampedByLiquidation: result.clampedByLiquidation,
+        clampedByVenueBand: result.clampedByVenueBand,
       });
       const more = [{ ...legs[0], nativeSize: result.sentSize + (book.lotStep ?? 1) }];
       expect(autoStopPrice(book, side, { candidateLegs: more })).toEqual({ kind: 'none', reason: 'noFit' });
@@ -294,7 +295,7 @@ describe('autoStopPrice', () => {
     const position = openPosition(Long, 0.1, 60_000, undefined, { liquidationPrice: 59_500 });
     const book = enforcedRiskBook({ positions: [position] });
     const result = autoStopPrice(book, Long, { liquidationPrice: 59_500 });
-    expect(result).toEqual({ kind: 'price', price: 59_797.5, clampedByLiquidation: true });
+    expect(result).toEqual({ kind: 'price', price: 59_797.5, clampedByLiquidation: true, clampedByVenueBand: false });
     const pastLiquidation = enforcedRiskBook({ positions: [position], orders: [limitEntry(Long, 59_700, 0.01)] });
     expect(autoStopPrice(pastLiquidation, Long, { liquidationPrice: 59_500 })).toEqual({
       kind: 'none',
