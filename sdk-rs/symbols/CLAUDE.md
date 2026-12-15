@@ -18,7 +18,11 @@ unknown venue name is refused before any input is read, because the conversions 
 unknown name generically and every input then matched the first market. A dated contract
 is a candidate only for the exact and TradingView steps, which need its own symbol or id;
 the canonical and base+quote steps drop the expiry, and once let a bare base whose
-default-quote listings were all dated pick a future over a perp on another quote.
+default-quote listings were all dated pick a future over a perp on another quote. The
+same holds the other way: an input naming an expiry (`BTCUSDT-26JUN26`, `BTCUSDZ26`,
+`BTCUSD_260327`) that no listed contract has is refused, not read as the perp. A market is
+dated by the venue's `expiring` flag when it gives one, and by its symbol only when unflagged,
+since a perp can be spelled like a month code (`M87`).
 
 `tests/fixtures/symbol-resolution.json` runs here (`tests/symbol_resolution.rs`) and
 against the TS parity copy `packages/safe-cex/src/utils/symbolResolver.ts`; change all

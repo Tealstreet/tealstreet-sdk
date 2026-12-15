@@ -63,7 +63,8 @@ and the fixture together. A copy rather than wasm, because these are synchronous
 and mobile, position-alerts and the command bar load no wasm engine.
 `resolveMarket` returns a `ResolveRefusal` (`isResolveRefusal`), never `null`: an unknown
 `exchange` string is refused by name before any input is read, and a dated contract resolves
-only from its own symbol or id (TEAL-676); see `sdk-rs/symbols/CLAUDE.md`.
+only from its own symbol or id, as does an input naming an expiry (TEAL-676); see
+`sdk-rs/symbols/CLAUDE.md`.
 
 - Multipliers are instruments, not aliases: `1000PEPE` never matches `PEPE` (a 1000x price).
   A venue `base` is trusted over its symbol only for the `k` marker (Bitunix lists `1000PEPEUSDT`
@@ -79,7 +80,7 @@ only from its own symbol or id (TEAL-676); see `sdk-rs/symbols/CLAUDE.md`.
 | BTC      | XBT   | kraken, kucoin |
 | DOGE     | XDG   | krakenspot     |
 
-`resolveMarket` refuses only when nothing matches. Before splitting off a quote it reads a
+Past an unknown exchange, `resolveMarket` refuses only when nothing matches. Before splitting off a quote it reads a
 bare ticker that is itself a listed base whole (`TUSD` is TrueUSD, not `T`/`USD`); a
 separator or `EXCHANGE:` prefix names a pair (`T/USD`, `KRAKEN:TUSD`), so those split first
 and read whole only as a fallback (`FX:EURUSD`). A TradingView ticker (`AUSD` for Kraken's

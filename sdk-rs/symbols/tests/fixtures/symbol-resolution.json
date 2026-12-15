@@ -1011,6 +1011,35 @@
         "active": true,
         "isExpiring": true,
         "volume24h": 30000000
+      },
+      {
+        "id": "ETHUSDT-25JUN27",
+        "symbol": "ETHUSDT-25JUN27",
+        "base": "ETH",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 10000000
+      }
+    ],
+    "lighterMonthCodePerp": [
+      {
+        "id": "M87",
+        "symbol": "M87",
+        "base": "M87",
+        "quote": "USDC",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 1000000
+      },
+      {
+        "id": "M87/USDC",
+        "symbol": "M87/USDC",
+        "base": "M87",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": true,
+        "isExpiring": false,
+        "volume24h": 5000000
       }
     ]
   },
@@ -2897,6 +2926,61 @@
       "symbol": null,
       "step": null,
       "refused": "unknownExchange"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "ETHUSDT-25JUN27",
+      "symbol": "ETHUSDT-25JUN27",
+      "step": "exact",
+      "_why": "no isExpiring flag: the symbol marks it dated"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "BTCUSDT-26JUN26",
+      "defaultQuote": "USDT",
+      "symbol": null,
+      "step": null,
+      "_why": "an expiry no listed contract has is refused, never read as the perp"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BTCUSDT-26JUN26",
+      "symbol": null,
+      "step": null
+    },
+    {
+      "exchange": "bybitinverse",
+      "markets": "bybitinverse",
+      "input": "BTCUSDZ26",
+      "symbol": null,
+      "step": null,
+      "_why": "an unlisted month code is refused, not read as BTCUSD"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverse",
+      "input": "BTCUSD_260327",
+      "symbol": null,
+      "step": null,
+      "_why": "an unlisted COIN-M delivery date is refused, not read as BTCUSD_PERP"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighterMonthCodePerp",
+      "input": "M87USDC",
+      "symbol": "M87",
+      "step": "canonical",
+      "_why": "the venue flags M87 a perp although its symbol reads like a month code"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighterMonthCodePerp",
+      "input": "M87-PERP",
+      "symbol": "M87",
+      "step": "baseQuote"
     }
   ]
 }

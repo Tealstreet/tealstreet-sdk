@@ -529,8 +529,23 @@ fn eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// The venue's own flag when it gives one: a perp may be spelled like a dated
+/// contract (`M87`, a month code). Only an unflagged market is judged by its symbol.
 fn is_dated_market(market: &MarketFacts<'_>) -> bool {
-    market.expiring == Some(true) || is_dated(&market.symbol.to_ascii_uppercase())
+    market
+        .expiring
+        .unwrap_or_else(|| is_dated(&market.symbol.to_ascii_uppercase()))
+}
+
+/// A written ticker naming an expiry: `-27DEC26`, a month code `Z26`, or a
+/// `_260327`/`-260327` delivery date (Binance COIN-M, Kraken, OKX).
+fn names_expiry(ticker: &str) -> bool {
+    let upper = ticker.to_ascii_uppercase();
+    let b = upper.as_bytes();
+    let n = b.len();
+    let delivery_date =
+        n > 7 && matches!(b[n - 7], b'-' | b'_') && b[n - 6..].iter().all(u8::is_ascii_digit);
+    is_dated(&upper) || delivery_date
 }
 
 fn kind_rank(market: &MarketFacts<'_>, spot_explicit: bool) -> u8 {
@@ -600,8 +615,9 @@ fn known_venues_for(prefix: &str) -> Vec<&'static str> {
 /// Resolves any written symbol to one of the account's own markets, success first
 /// (TEAL-566): exact `symbol`/`id`; TradingView form (prefix is a hint, never a
 /// filter); canonical spelling; then base + quote, a bare base on `default_quote`.
-/// A dated contract is reached only by its own symbol or id (TEAL-676): the later
-/// steps drop the expiry, so they would trade a future for a perp the input meant.
+/// A dated contract is reached only by its own symbol or id, and an input naming an
+/// expiry only that way (TEAL-676): the later steps drop the expiry, so they would
+/// trade a future for a perp, or a perp for a future.
 /// Refuses an unknown `venue` before reading any input, and otherwise only when
 /// nothing matches.
 pub fn resolve_market(
@@ -662,6 +678,11 @@ fn resolve_known(
         .collect();
     if let Some(hit) = found(MatchStep::TradingView, tradingview) {
         return Some(hit);
+    }
+    // An expiry no listed contract has is refused: the later steps drop it and would
+    // trade the perp for the future the input asked for.
+    if names_expiry(ticker) {
+        return None;
     }
 
     let mut spellings = vec![canonical_generic(ticker), canonical_of(ticker, venue)];

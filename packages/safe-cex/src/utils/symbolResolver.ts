@@ -273,7 +273,13 @@ export interface MarketFacts {
 }
 
 const isDated = (symbol: string) => /(?:-\d{2}[A-Z]{3}\d{2}|[FGHJKMNQUVXZ]\d{2})$/.test(symbol);
-const isDatedMarket = (market: MarketFacts) => market.isExpiring === true || isDated(upper(market.symbol));
+/**
+ * The venue's own flag when it gives one: a perp may be spelled like a dated contract (`M87`, a month
+ * code). Only an unflagged market is judged by its symbol.
+ */
+const isDatedMarket = (market: MarketFacts) => market.isExpiring ?? isDated(upper(market.symbol));
+/** A written ticker naming an expiry: `-27DEC26`, a month code `Z26`, or a `_260327`/`-260327` delivery date. */
+const namesExpiry = (ticker: string) => isDated(upper(ticker)) || /.[-_]\d{6}$/.test(ticker);
 const alnum = (s: string) => /^[A-Z0-9]+$/.test(s);
 
 /**
@@ -447,9 +453,9 @@ function exchangesFor(prefix: string): ExchangeName[] {
 /**
  * Resolves any written symbol to one of the account's own markets, success first (TEAL-566): exact
  * `symbol`/`id`; TradingView form (prefix is a hint, never a filter); canonical spelling; then base +
- * quote, a bare base on `defaultQuote`. A dated contract is reached only by its own symbol or id
- * (TEAL-676): the later steps drop the expiry, so they would trade a future for a perp the input
- * meant. Refuses an unknown `exchange` before reading any input, and otherwise only when nothing
+ * quote, a bare base on `defaultQuote`. A dated contract is reached only by its own symbol or id, and
+ * an input naming an expiry only that way (TEAL-676): the later steps drop the expiry, so they would
+ * trade a future for a perp, or a perp for a future. Refuses an unknown `exchange` before reading any input, and otherwise only when nothing
  * matches.
  */
 export function resolveMarket(
@@ -494,6 +500,9 @@ function resolveKnown(
     }),
   );
   if (tradingView) return tradingView;
+  // An expiry no listed contract has is refused: the later steps drop it and would trade the perp
+  // for the future the input asked for.
+  if (namesExpiry(ticker)) return null;
 
   const spellings = [canonicalGeneric(ticker), canonicalOf(ticker, exchange)];
   if (query.prefix !== null) spellings.push(...exchangesFor(query.prefix).map((e) => canonicalOf(ticker, e)));
