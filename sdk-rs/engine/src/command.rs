@@ -1869,6 +1869,31 @@ mod tests {
     }
 
     #[test]
+    fn attached_stop_scope_survives_the_command_boundary() {
+        use crate::model::AttachedStopScope;
+        let command = decode_command(r#"{"op":"placeOrders","command":42,"orders":[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90},{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90,"attachedStopScope":"position"},{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90,"attachedStopScope":"order"}]}"#).unwrap();
+        let Command::PlaceOrders { orders, .. } = command else {
+            panic!("place orders")
+        };
+        let scopes: Vec<_> = orders.iter().map(|o| o.attached_stop_scope).collect();
+        assert_eq!(
+            scopes,
+            [
+                None,
+                Some(AttachedStopScope::Position),
+                Some(AttachedStopScope::Order)
+            ]
+        );
+        // Like every optional engine enum, null reads as absent; the DELEGATED schema refuses it.
+        for scope in [r#""full""#, r#""Position""#, "1"] {
+            let json = format!(
+                r#"{{"op":"placeOrders","command":43,"orders":[{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"attachedStopScope":{scope}}}]}}"#
+            );
+            assert!(decode_command(&json).is_err(), "{scope}");
+        }
+    }
+
+    #[test]
     #[cfg(not(feature = "command-options"))]
     fn option_json_queries_are_absent_from_unrelated_venue_parsers() {
         for json in [

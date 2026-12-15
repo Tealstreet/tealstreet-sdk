@@ -723,6 +723,16 @@ pub fn sort_candles_by_time(rows: &mut [Candle]) {
     rows.sort_by(|a, b| a.timestamp.total_cmp(&b.timestamp));
 }
 
+/// Which quantity an entry's attached stop-loss/take-profit covers once the entry fills
+/// (TEAL-644). `Position` asks for one whole-position stop that each fill replaces; `Order`
+/// covers only that order. Only Bybit linear/inverse reads it; every other venue ignores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttachedStopScope {
+    Position,
+    Order,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitBbo {
@@ -776,6 +786,12 @@ pub struct PlaceOrderOpts {
     pub bybit_slippage_tolerance_ticks: Option<f64>,
     #[serde(default)]
     pub implied_volatility: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "replayed_enum::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attached_stop_scope: Option<AttachedStopScope>,
 }
 
 impl PlaceOrderOpts {

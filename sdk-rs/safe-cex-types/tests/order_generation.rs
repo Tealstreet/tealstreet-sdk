@@ -1,6 +1,6 @@
 use safe_cex_types::{
-    Order, OrderRejectReason, OrderSide, OrderStatus, OrderStopTriggerType, OrderTimeInForce,
-    OrderType, PlaceOrderOpts, UpdateOrderOpts,
+    AttachedStopScope, Order, OrderRejectReason, OrderSide, OrderStatus, OrderStopTriggerType,
+    OrderTimeInForce, OrderType, PlaceOrderOpts, UpdateOrderOpts,
 };
 use std::path::Path;
 use ts_rs::{Config, TS};
@@ -26,6 +26,32 @@ fn order_contract_bindings_are_generated_from_the_live_rust_model() {
     check::<OrderTimeInForce>("OrderTimeInForce");
     check::<OrderStopTriggerType>("OrderStopTriggerType");
     check::<OrderRejectReason>("OrderRejectReason");
+    check::<AttachedStopScope>("AttachedStopScope");
+}
+
+#[test]
+fn placement_attached_stop_scope_is_a_closed_optional_union() {
+    let minimal = serde_json::json!({"symbol":"BTC", "type":"limit", "side":"buy", "amount":1.});
+    let absent: PlaceOrderOpts = serde_json::from_value(minimal.clone()).unwrap();
+    assert_eq!(absent.attached_stop_scope, None);
+    for (text, scope) in [
+        ("position", AttachedStopScope::Position),
+        ("order", AttachedStopScope::Order),
+    ] {
+        let mut scoped = minimal.clone();
+        scoped["attachedStopScope"] = serde_json::json!(text);
+        let parsed: PlaceOrderOpts = serde_json::from_value(scoped).unwrap();
+        assert_eq!(parsed.attached_stop_scope, Some(scope));
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap()["attachedStopScope"],
+            text
+        );
+    }
+    for value in [serde_json::json!("full"), serde_json::Value::Null] {
+        let mut invalid = minimal.clone();
+        invalid["attachedStopScope"] = value;
+        assert!(serde_json::from_value::<PlaceOrderOpts>(invalid).is_err());
+    }
 }
 
 #[test]

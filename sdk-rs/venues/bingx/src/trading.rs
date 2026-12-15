@@ -2519,6 +2519,7 @@ impl Trading {
                 bybit_bbo: None,
                 bybit_slippage_tolerance_ticks: None,
                 implied_volatility: None,
+                attached_stop_scope: None,
             };
             let mut replacement = self.format(cx, &opts)?;
             for step in &mut replacement {
