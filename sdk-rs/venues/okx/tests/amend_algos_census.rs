@@ -581,3 +581,47 @@ fn venue_51291_on_a_join_is_not_an_ended_stop_edit() {
     assert_eq!(error.outcome, Some(Outcome::Rejected));
     assert_eq!(error.cause_code, None, "{error:?}");
 }
+
+/// F9N's 51291 as OKX's whole-envelope refusal, with no rows, is the same ended stop.
+#[test]
+fn an_edit_of_a_gone_algo_refused_by_the_whole_envelope_is_the_same_expected_refusal() {
+    let (mut e, business) = live();
+    frame(
+        &mut e,
+        business,
+        &full("conditional", "36000", "", 1_000),
+        5.0,
+    );
+    e.handle(
+        6.0,
+        Event::Command(Command::AmendOrder {
+            command: 1,
+            id: "77_sl".into(),
+            price: Some(35_000.0),
+            amount: None,
+        }),
+    );
+    let write = the_write(&prepared(&mut e, 6.0));
+    let out = respond(
+        &mut e,
+        &write,
+        200,
+        r#"{"code":"51291","msg":"The bot doesn't exist or has already stopped","data":[]}"#,
+        7.0,
+    );
+    let error = failed(&out).expect("a refused edit");
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::error::ErrorCause::OrderGone),
+        "{error:?}"
+    );
+    assert!(
+        !error.message.contains("your stop is unchanged"),
+        "{error:?}"
+    );
+    let pages = census(&fire(&mut e, timer_at(&out, 257.0), 257.0));
+    assert!(!pages.is_empty(), "a census at 250 ms: {out:?}");
+    answer(&mut e, pages, None, 260.0);
+    assert!(ids(&e).is_empty(), "{:?}", ids(&e));
+}
