@@ -316,7 +316,8 @@ pub struct MarketFacts<'a> {
 fn is_dated(symbol: &str) -> bool {
     let b = symbol.as_bytes();
     let n = b.len();
-    // `-27DEC26` (Bybit/OKX dated) or a futures month code `U26`.
+    // `-27DEC26` (Bybit dated), a futures month code `U26`, or a `_261225`/`-261225`
+    // delivery date (Binance COIN-M, OKX, Kraken `FF_`), which those venues leave unflagged.
     let dash_date = n >= 8
         && b[n - 8] == b'-'
         && b[n - 7..n - 5].iter().all(u8::is_ascii_digit)
@@ -324,7 +325,9 @@ fn is_dated(symbol: &str) -> bool {
         && b[n - 2..].iter().all(u8::is_ascii_digit);
     let month_code =
         n >= 3 && b"FGHJKMNQUVXZ".contains(&b[n - 3]) && b[n - 2..].iter().all(u8::is_ascii_digit);
-    dash_date || month_code
+    let delivery_date =
+        n > 7 && matches!(b[n - 7], b'-' | b'_') && b[n - 6..].iter().all(u8::is_ascii_digit);
+    dash_date || month_code || delivery_date
 }
 
 fn alnum(s: &str) -> bool {
@@ -445,6 +448,27 @@ pub struct Resolution {
     pub step: MatchStep,
 }
 
+/// Why `resolve_market` named no market; each variant carries the input it refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveRefusal {
+    /// `exchange` is no `ExchangeName` wire string (`VENUES`). Its spelling cannot be
+    /// read, and reading it as some other venue would match the wrong market.
+    UnknownExchange { exchange: String },
+    /// No market of the account matches `input`.
+    NoMatch { input: String },
+}
+
+impl std::fmt::Display for ResolveRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownExchange { exchange } => write!(f, "unknown exchange {exchange:?}"),
+            Self::NoMatch { input } => write!(f, "no market matches {input:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ResolveRefusal {}
+
 struct Query<'a> {
     raw: &'a str,
     /// The `EXCHANGE` before the first `:`, uppercased.
@@ -508,10 +532,17 @@ fn eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// The venue's own flag when it gives one: a perp may be spelled like a dated
+/// contract (`M87`, a month code). Only an unflagged market is judged by its symbol.
+fn is_dated_market(market: &MarketFacts<'_>) -> bool {
+    market
+        .expiring
+        .unwrap_or_else(|| is_dated(&market.symbol.to_ascii_uppercase()))
+}
+
 fn kind_rank(market: &MarketFacts<'_>, spot_explicit: bool) -> u8 {
     let spot = market.spot == Some(true);
-    let dated = market.expiring == Some(true) || is_dated(&market.symbol.to_ascii_uppercase());
-    match (spot, dated) {
+    match (spot, is_dated_market(market)) {
         (true, _) if spot_explicit => 2,
         (true, _) => 0,
         (false, false) if spot_explicit => 1,
@@ -576,14 +607,34 @@ fn known_venues_for(prefix: &str) -> Vec<&'static str> {
 /// Resolves any written symbol to one of the account's own markets, success first
 /// (TEAL-566): exact `symbol`/`id`; TradingView form (prefix is a hint, never a
 /// filter); canonical spelling; then base + quote, a bare base on `default_quote`.
-/// `None` only when nothing matches.
+/// A dated contract is reached only by its own symbol or id, and an input naming an
+/// expiry only that way (TEAL-676): the later steps drop the expiry, so they would
+/// trade a future for a perp, or a perp for a future.
+/// Refuses an unknown `venue` before reading any input, and otherwise only when
+/// nothing matches.
 pub fn resolve_market(
     input: &str,
     venue: &str,
     markets: &[MarketFacts<'_>],
     default_quote: Option<&str>,
-) -> Option<Resolution> {
+) -> Result<Resolution, ResolveRefusal> {
+    if !VENUES.contains(&venue) {
+        return Err(ResolveRefusal::UnknownExchange {
+            exchange: venue.into(),
+        });
+    }
     let raw = trim_input(input);
+    resolve_known(raw, venue, markets, default_quote).ok_or_else(|| ResolveRefusal::NoMatch {
+        input: input.into(),
+    })
+}
+
+fn resolve_known(
+    raw: &str,
+    venue: &str,
+    markets: &[MarketFacts<'_>],
+    default_quote: Option<&str>,
+) -> Option<Resolution> {
     if raw.is_empty() {
         return None;
     }
@@ -592,6 +643,7 @@ pub fn resolve_market(
         pick(markets, &candidates, &query, venue).map(|index| Resolution { index, step })
     };
     let all = 0..markets.len();
+    let undated = |i: &usize| !is_dated_market(&markets[*i]);
 
     let exact: Vec<usize> = all
         .clone()
@@ -619,6 +671,11 @@ pub fn resolve_market(
     if let Some(hit) = found(MatchStep::TradingView, tradingview) {
         return Some(hit);
     }
+    // An expiry no listed contract has is refused: the later steps drop it and would
+    // trade the perp for the future the input asked for.
+    if is_dated(&ticker.to_ascii_uppercase()) {
+        return None;
+    }
 
     let mut spellings = vec![canonical_generic(ticker), canonical_of(ticker, venue)];
     if let Some(prefix) = &query.prefix {
@@ -629,6 +686,7 @@ pub fn resolve_market(
         );
     }
     let canonical: Vec<usize> = all
+        .filter(undated)
         .filter(|&i| {
             market_canonicals(&markets[i], venue)
                 .iter()
@@ -641,6 +699,7 @@ pub fn resolve_market(
 
     let by_base_quote = |wanted: &BaseQuote| -> Option<Resolution> {
         let by_base: Vec<usize> = (0..markets.len())
+            .filter(undated)
             .filter(|&i| market_bases(&markets[i], venue).contains(&wanted.base))
             .collect();
         let quote_of = |i: usize| alias_base(markets[i].quote);
