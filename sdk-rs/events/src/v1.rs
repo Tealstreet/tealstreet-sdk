@@ -188,7 +188,7 @@ pub struct Causation {
 
 /// A T1 section: absent when nobody registered T1 interest, `null` when it was
 /// asked for and not captured (§6.5), never zeros.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default)]
 pub enum T1<T> {
     #[default]
     Absent,
@@ -205,6 +205,17 @@ impl<T> T1<T> {
             T1::Present(value) => Some(value),
             _ => None,
         }
+    }
+}
+
+/// Says which state, never the amounts: the T1 types derive no `Debug`.
+impl<T> std::fmt::Debug for T1<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            T1::Absent => "Absent",
+            T1::NotCaptured => "NotCaptured",
+            T1::Present(_) => "Present(..)",
+        })
     }
 }
 
@@ -619,7 +630,7 @@ pub struct FillPush {
     pub fill_tokens: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct FillT1 {
@@ -638,7 +649,7 @@ pub struct OrderT0 {
     pub order_type: OrderType,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct OrderT1 {
@@ -706,7 +717,7 @@ pub struct PositionChangedT0 {
     pub verb: PositionVerb,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct PositionChangedT1 {
@@ -743,7 +754,7 @@ pub struct PositionsT0 {
     pub row_count: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct PositionRowT1 {
@@ -755,7 +766,7 @@ pub struct PositionRowT1 {
     pub liquidation_price: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct Totals {
@@ -765,7 +776,7 @@ pub struct Totals {
 }
 
 /// Index-aligned with `PositionsT0::rows`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct PositionsT1 {
@@ -800,7 +811,7 @@ pub struct AccountStateT0 {
     pub key: KeyState,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AccountStateT1 {
@@ -862,7 +873,7 @@ pub struct AlgosT0 {
     pub accounts: Vec<AlgoAccountT0>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AlgoJobT1 {
@@ -872,7 +883,7 @@ pub struct AlgoJobT1 {
 }
 
 /// Index-aligned with `AlgosT0::accounts[*].jobs`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AlgosT1 {
@@ -888,7 +899,7 @@ pub struct AlgoStartedT0 {
     pub side: StepSide,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AlgoStartedT1 {
@@ -921,7 +932,7 @@ pub struct AlgoStoppedT0 {
     pub side: Option<StepSide>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AlgoStoppedT1 {
@@ -938,7 +949,7 @@ pub struct RiskAutoStopFailedT0 {
     pub reason: ReasonCode,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RiskAutoStopFailedT1 {
@@ -953,7 +964,7 @@ pub struct RiskGateRefusedT0 {
     pub reason: ReasonCode,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RiskGateRefusedT1 {
@@ -1340,11 +1351,17 @@ pub fn valid_owner(owner: &str) -> bool {
     !owner.is_empty() && owner.len() <= MAX_OWNER_BYTES && !owner.chars().any(char::is_control)
 }
 
+/// A camelCase code (`noClient48h`): at most three digits and a letter outside
+/// a-f, so a hex id can never pass as one.
 pub fn valid_reason(reason: &str) -> bool {
-    let mut bytes = reason.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
-        && reason.len() <= 48
-        && bytes.all(|b| b.is_ascii_alphanumeric())
+    let bytes = reason.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_lowercase)
+        && bytes.len() <= 48
+        && bytes.iter().all(u8::is_ascii_alphanumeric)
+        && bytes.iter().filter(|b| b.is_ascii_digit()).count() <= 3
+        && bytes
+            .iter()
+            .any(|b| b.is_ascii_alphabetic() && !b.is_ascii_hexdigit())
 }
 
 pub fn valid_digest(digest: &str) -> bool {
@@ -2004,5 +2021,31 @@ mod tests {
             serde_json::from_value::<MarketEventV1>(wire).unwrap(),
             event
         );
+    }
+
+    #[test]
+    fn a_reason_code_cannot_be_a_hex_id() {
+        for code in ["noClient48h", "proxyTokenExpired", "venueRejected", "x"] {
+            assert!(valid_reason(code), "{code}");
+        }
+        for id in [
+            "deadbeefdeadbeefdeadbeefdeadbeef",
+            "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+            "abc1234",
+            "NoClient",
+            "",
+        ] {
+            assert!(!valid_reason(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn debug_never_prints_an_amount() {
+        let amounts: T1<PositionsT1> = T1::Present(PositionsT1 {
+            rows: Vec::new(),
+            totals: Some(sum_upnl([(Some(123.45), Some("USDT"))])),
+        });
+        assert_eq!(format!("{amounts:?}"), "Present(..)");
+        assert!(!format!("{:?}", fill()).contains("t1"));
     }
 }
