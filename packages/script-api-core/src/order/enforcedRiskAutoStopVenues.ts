@@ -18,7 +18,7 @@ export type AutoStopVenueSupport =
   | {
       readonly supported: false;
       readonly why: string;
-      readonly reason?: 'unknownVenue' | 'noGaplessReplace' | 'locksPositionSize';
+      readonly reason?: 'unknownVenue' | 'noGaplessReplace';
     };
 
 const NO_GAPLESS_REPLACE: Readonly<Partial<Record<ExchangeName, string>>> = {
@@ -36,15 +36,10 @@ export const autoStopVenueSupport = (exchangeName: string): AutoStopVenueSupport
   if (!metadata) return { supported: false, why: 'it is not a known venue', reason: 'unknownVenue' };
   const refused = NO_GAPLESS_REPLACE[exchangeName as ExchangeName];
   if (refused) return { supported: false, why: refused, reason: 'noGaplessReplace' };
+  // Bitget, the one venue whose resting closes hold position size (`reduceOrdersLockPositionSize`), keeps a whole
+  // stop, which holds none; a refusal for that flag was unreachable and went in TEAL-621. A venue with the flag and
+  // sized stops fails `enforcedRiskAutoStop.test.ts` until someone decides it.
   if (metadata.supportsInfinityStops) return { supported: true, stop: 'whole' };
-  // a second sized stop beside the first cannot be placed where resting closes hold the position's size
-  if (metadata.reduceOrdersLockPositionSize) {
-    return {
-      supported: false,
-      reason: 'locksPositionSize',
-      why: 'its stops hold the position size, so a replacement cannot rest beside the old one',
-    };
-  }
   return { supported: true, stop: 'sized' };
 };
 
