@@ -583,4 +583,64 @@ describe('calculateRiskAtPrice', () => {
       expect(result?.unrealizedPnl).toBeCloseTo(0, 9);
     });
   });
+
+  // calculateOrdersRisk puts an order exactly at Last on the profit side of the walk.
+  describe('take profit exactly at Last', () => {
+    const riskFor = (position: Position, takeProfit: Order, last: number) =>
+      calculateOrdersRisk(
+        [{ symbol: 'BTCUSDT' } as Market],
+        [{ symbol: 'BTCUSDT', last } as Ticker],
+        [position],
+        [takeProfit],
+      );
+
+    it('closes a long once price rises past it, and not below it', () => {
+      const position = createPosition({ side: PositionSide.Long, contracts: 1, entryPrice: 100 });
+      const takeProfit = createOrder({
+        id: 'tp',
+        type: OrderType.TakeProfit,
+        side: OrderSide.Sell,
+        price: 110,
+        remaining: 1,
+        reduceOnly: true,
+      });
+      const ordersRisk = riskFor(position, takeProfit, 110);
+
+      expect(calculateRiskAtPrice(115, 'BTCUSDT', ordersRisk, [position], [takeProfit], 110)).toMatchObject({
+        positionSize: 0,
+        realizedPnl: 10,
+        unrealizedPnl: 0,
+      });
+      expect(calculateRiskAtPrice(105, 'BTCUSDT', ordersRisk, [position], [takeProfit], 110)).toMatchObject({
+        positionSize: 1,
+        realizedPnl: 0,
+        unrealizedPnl: 5,
+      });
+    });
+
+    it('closes a short once price falls past it, and not above it', () => {
+      const position = createPosition({ side: PositionSide.Short, contracts: 1, entryPrice: 100 });
+      const takeProfit = createOrder({
+        id: 'tp',
+        type: OrderType.TakeProfit,
+        side: OrderSide.Buy,
+        price: 90,
+        remaining: 1,
+        reduceOnly: true,
+      });
+      const ordersRisk = riskFor(position, takeProfit, 90);
+
+      expect(calculateRiskAtPrice(85, 'BTCUSDT', ordersRisk, [position], [takeProfit], 90)).toMatchObject({
+        positionSize: 0,
+        realizedPnl: 10,
+        unrealizedPnl: 0,
+      });
+      expect(calculateRiskAtPrice(95, 'BTCUSDT', ordersRisk, [position], [takeProfit], 90)).toMatchObject({
+        positionSize: 1,
+        realizedPnl: 0,
+        unrealizedPnl: 5,
+      });
+    });
+  });
 });
+
