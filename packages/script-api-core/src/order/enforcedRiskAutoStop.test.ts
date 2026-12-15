@@ -4,7 +4,7 @@ import type { EnforcedRiskBook, EnforcedRiskCandidate, EnforcedRiskLeg } from '.
 import { describe, expect, it } from 'vitest';
 
 import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
-import { OrderSide, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import {
   AUTO_STOP_MAX_ADVERSE_MOVE_BPS,
   autoStopOpening,
@@ -541,6 +541,157 @@ describe('autoStopPrice', () => {
     // the band is the exception: a book whose max loss is far above what it can lose
     expect(banded).toBeLessThan(priced / 10);
   }, 120_000);
+});
+
+// TEAL-645: auto stop loss owns one stop per side, by tag. A trader's stop is never moved, so the price credits it where
+// it rests: the oracle keeps it at its own trigger and size beside the owned whole stop at the returned price.
+describe('autoStopPrice with stop ownership', () => {
+  const ownsStop = (order: Order) => order.id.startsWith('auto');
+  const sign = (side: PositionSide) => (side === Long ? -1 : 1);
+  const at = (side: PositionSide, distance: number) => round(60_000 + sign(side) * distance);
+
+  /** The venue's book once auto stop loss holds `price`: only its own stop and entries move; the trader's stay put. */
+  const heldOwned = (
+    book: EnforcedRiskBook,
+    side: PositionSide,
+    price: number,
+    ownsEntry: (order: Order) => boolean = () => true,
+  ): EnforcedRiskBook => {
+    const entrySide = side === Long ? OrderSide.Buy : OrderSide.Sell;
+    const orders: Order[] = book.orders
+      .filter((o) => !ownsStop(o))
+      .map((o) => (o.side === entrySide && !o.reduceOnly && ownsEntry(o) ? { ...o, stopLoss: price } : o));
+    return {
+      ...book,
+      orders: [...orders, { ...stopOrder(side, price, 0, { id: 'auto' }), symbol: book.ctx.market.symbol }],
+    };
+  };
+  const withinOwned = (
+    book: EnforcedRiskBook,
+    side: PositionSide,
+    price: number,
+    ownsEntry?: (o: Order) => boolean,
+  ) => {
+    const budget = readEnforcedRiskBudget(heldOwned(book, side, price, ownsEntry), side);
+    return budget !== null && budget.committedLoss <= budget.maxLoss + 1e-9;
+  };
+  const priceOf = (result: ReturnType<typeof autoStopPrice>) => {
+    if (result.kind !== 'price') throw new Error(`expected a price, got ${JSON.stringify(result)}`);
+    return result.price;
+  };
+  const traderStop = (side: PositionSide, price: number, size: number, overrides: Partial<Order> = {}) => ({
+    ...stopOrder(side, price, size, { id: 'trader', ...overrides }),
+    symbol: 'BTCUSDT',
+  });
+
+  for (const side of [Long, Short]) {
+    const position = openPosition(side, 0.1, 60_000);
+    const alone = enforcedRiskBook({ positions: [position] });
+    const autoStop = { ...stopOrder(side, at(side, 500), 0, { id: 'auto-whole' }), symbol: 'BTCUSDT' };
+
+    it(`credits a trader's nearer partial stop at its own trigger, farther yet within the max loss (${side})`, () => {
+      const book = enforcedRiskBook({
+        positions: [position],
+        orders: [autoStop, traderStop(side, at(side, 100), 0.05)],
+      });
+      const loneOwned = priceOf(autoStopPrice(alone, side, { ownsStop }));
+      const credited = priceOf(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop }));
+      expect(sign(side) * (credited - loneOwned)).toBeGreaterThan(0);
+      expect(withinOwned(book, side, credited)).toBe(true);
+      expect(withinOwned(book, side, round(credited + sign(side) * TICK))).toBe(false);
+      // cancelling the trader's stop tightens the price back
+      const cancelled = enforcedRiskBook({ positions: [position], orders: [autoStop] });
+      expect(priceOf(autoStopPrice(cancelled, side, { stopOrderId: 'auto-whole', ownsStop }))).toBe(loneOwned);
+    });
+
+    it(`credits a trader's stop farther than the price without loosening past the max loss (${side})`, () => {
+      const loneOwned = priceOf(autoStopPrice(alone, side, { ownsStop }));
+      const book = enforcedRiskBook({
+        positions: [position],
+        orders: [autoStop, traderStop(side, round(loneOwned + sign(side) * 500), 0.05)],
+      });
+      const credited = priceOf(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop }));
+      expect(credited).toBe(loneOwned);
+      expect(withinOwned(book, side, credited)).toBe(true);
+      expect(withinOwned(book, side, round(credited + sign(side) * TICK))).toBe(false);
+    });
+
+    it(`omitting ownsStop keeps today's price, every loss-side stop owned (${side})`, () => {
+      const book = enforcedRiskBook({
+        positions: [position],
+        orders: [autoStop, traderStop(side, at(side, 100), 0.05)],
+      });
+      const today = autoStopPrice(book, side, { stopOrderId: 'auto-whole' });
+      expect(today).toEqual(autoStopPrice(alone, side));
+      expect(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop: undefined })).toEqual(today);
+      expect(withinAt(book, side, priceOf(today), [])).toBe(true);
+    });
+
+    it(`walks a trader's stop-limit normally rather than calling the price unknown (${side})`, () => {
+      const limit = { extra: { conditionalOrderPrice: at(side, 150) } };
+      const book = enforcedRiskBook({
+        positions: [position],
+        orders: [autoStop, traderStop(side, at(side, 100), 0.05, limit)],
+      });
+      expect(autoStopPrice(book, side, { stopOrderId: 'auto-whole' })).toEqual({ kind: 'none', reason: 'unknown' });
+      const credited = priceOf(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop }));
+      expect(withinOwned(book, side, credited)).toBe(true);
+      expect(withinOwned(book, side, round(credited + sign(side) * TICK))).toBe(false);
+      // an owned stop-limit is still unknown: a move keeps its limit
+      const ownedLimit = enforcedRiskBook({
+        positions: [position],
+        orders: [{ ...autoStop, extra: { conditionalOrderPrice: at(side, 600) } }],
+      });
+      expect(autoStopPrice(ownedLimit, side, { stopOrderId: 'auto-whole', ownsStop })).toEqual({
+        kind: 'none',
+        reason: 'unknown',
+      });
+    });
+
+    it(`never owns a profit-side take profit that ownsStop accepts (${side})`, () => {
+      // an own entry's reduce-only TP leg (BloFin) is accepted by the host's tag check; it is not a stop to move
+      const ownTakeProfit = {
+        ...stopOrder(side, at(side, -1_000), 0.05, {
+          id: 'auto-tp',
+          type: OrderType.TakeProfit,
+          extra: { conditionalOrderPrice: at(side, -1_000) },
+        }),
+        symbol: 'BTCUSDT',
+      };
+      const book = enforcedRiskBook({ positions: [position], orders: [autoStop, ownTakeProfit] });
+      const without = enforcedRiskBook({ positions: [position], orders: [autoStop] });
+      expect(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop })).toEqual(
+        autoStopPrice(without, side, { stopOrderId: 'auto-whole', ownsStop }),
+      );
+    });
+
+    it(`keeps a trader entry's own stop where ownsEntryBracket declines it (${side})`, () => {
+      // flat first (a take profit), the trader's entry fills and its own far stop is all that closes it
+      const traderEntry = limitEntry(side, at(side, 200), 0.05, { id: 'trader-entry', stopLoss: at(side, 1_500) });
+      const book = enforcedRiskBook({ positions: [openPosition(side, 0.05, 60_000)], orders: [autoStop, traderEntry] });
+      const ownsEntryBracket = (entry: Order | { id?: string }) => entry.id !== 'trader-entry';
+      const ownsEntry = (o: Order) => o.id !== 'trader-entry';
+      const moved = priceOf(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop }));
+      expect(withinOwned(book, side, moved)).toBe(true);
+      // kept, no auto stop price can hold that entry within the max loss: the venue would not be either
+      expect(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop, ownsEntryBracket })).toEqual({
+        kind: 'none',
+        reason: 'pastMaxLoss',
+      });
+      expect(withinOwned(book, side, moved, ownsEntry)).toBe(false);
+      // a near bracket of its own fits, and the oracle agrees with the entry keeping it (the budget's listed worlds
+      // also credit that bracket closing its entry first, which the search's walk does not: it may sit a little nearer)
+      const near = enforcedRiskBook({
+        positions: [openPosition(side, 0.05, 60_000)],
+        orders: [autoStop, { ...traderEntry, stopLoss: at(side, 300) }],
+      });
+      const kept = priceOf(autoStopPrice(near, side, { stopOrderId: 'auto-whole', ownsStop, ownsEntryBracket }));
+      expect(withinOwned(near, side, kept, ownsEntry)).toBe(true);
+      expect(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop, ownsEntryBracket: () => true })).toEqual(
+        autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop }),
+      );
+    });
+  }
 });
 
 describe('frozenMaxLossFor', () => {
