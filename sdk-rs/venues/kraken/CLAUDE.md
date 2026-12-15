@@ -16,3 +16,7 @@ Kraken permission: Balance needs `Funds permissions - Query`, OpenOrders needs
 `WebSocket interface - On`. The original native error text and event codes remain
 available to NX diagnostic consumers. Retry, deactivation and write policies stay
 independent of this diagnostic context. See the venue README for source links.
+
+A write refused for cancel-only mode (native `cancelOnly` error, or a `marketIsCancelOnly`
+send/edit status) is a definite `Rejected` refusal reading "Kraken is in cancel-only mode;
+new orders are paused", never Unknown. Only these two documented refusals are mapped.
