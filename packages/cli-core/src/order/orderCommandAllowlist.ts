@@ -53,13 +53,14 @@ export type PriceSpec =
       offset?: { kind: 'percent'; percent: number } | { kind: 'amount'; amount: number };
     };
 
+/** `best` is a limit at the best bid for a buy or the best ask for a sell, else the last price (`handleBestOrder`). */
 export type OrderEntry = { kind: 'market' } | { kind: 'limit'; price: PriceSpec } | { kind: 'best' };
 
 export type ClassifiedOrderAction =
   | {
       kind: 'order';
       side: 'buy' | 'sell';
-      /** As written, for the resident's resolver (§13.7). */
+      /** As written, for the resident's resolver (§13.7): data, never a lookup key (`__proto__` classifies). */
       symbol: string;
       size: OrderSize;
       entry: OrderEntry;
@@ -76,7 +77,10 @@ export type ClassifiedOrderAction =
         | { kind: 'longs' }
         | { kind: 'shorts' }
         | { kind: 'symbol'; symbol: string; side?: 'long' | 'short' };
-      /** Absent: the whole position. The resident caps it at the position, as `CloseCommand.capCloseAmount` does. */
+      /**
+       * Absent: the whole position. The resident caps it at the position (`CloseCommand.capCloseAmount`),
+       * and refuses a sized close without a side on a symbol holding both legs, as `CloseCommand` does.
+       */
       size?: OrderSize;
     };
 
@@ -349,12 +353,38 @@ function priceOf(arg: Arg | undefined, keyword: string): PriceSpec {
 
 const BUY_SELL_KEYWORDS: ReadonlySet<string> = new Set(BUY_SELL_MODIFIERS);
 
+type BuySellModifier = (typeof BUY_SELL_MODIFIERS)[number];
+type ModifierMeaning = 'reduceOnly' | 'postOnly' | 'best' | 'limit' | 'stopLoss' | 'takeProfit';
+
+/**
+ * What each shared modifier means in an action. A modifier added to `BUY_SELL_MODIFIERS` fails
+ * typecheck here until it has a meaning, and a new meaning fails `classifyBuySell` until it is read.
+ */
+export const BUY_SELL_MODIFIER_MEANINGS = {
+  reduce: 'reduceOnly',
+  po: 'postOnly',
+  best: 'best',
+  at: 'limit',
+  stop: 'stopLoss',
+  tp: 'takeProfit',
+} as const satisfies Record<BuySellModifier, ModifierMeaning>;
+
+const meaningOf = (token: string): ModifierMeaning | undefined =>
+  Object.hasOwn(BUY_SELL_MODIFIER_MEANINGS, token) ? BUY_SELL_MODIFIER_MEANINGS[token as BuySellModifier] : undefined;
+
+const takesPrice = (meaning: ModifierMeaning): boolean =>
+  meaning === 'limit' || meaning === 'stopLoss' || meaning === 'takeProfit';
+
 /** `BaseBuySellCommand.execute`, with the symbol taken as written rather than resolved. */
 function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderAction {
   const texts = args.map((arg) => arg.text);
   const keys = texts.slice(1).map((text) => text.split('=')[0]);
-  for (const group of [['reduce'], ['po'], ['best', 'at'], ['stop'], ['tp']]) {
-    const found = keys.filter((key) => group.includes(key));
+  const groups: ModifierMeaning[][] = [['reduceOnly'], ['postOnly'], ['best', 'limit'], ['stopLoss'], ['takeProfit']];
+  for (const group of groups) {
+    const found = keys.filter((key) => {
+      const meaning = meaningOf(key);
+      return meaning !== undefined && group.includes(meaning);
+    });
     if (found.length > 1) {
       throw new Refused(
         'duplicateModifier',
@@ -363,19 +393,24 @@ function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderActi
       );
     }
   }
-  const has = (keyword: string) => texts.includes(keyword);
-  if (has('po') && !has('at') && !has('best')) {
+  // Each meaning's first position: a duplicate was refused above.
+  const modifiers = new Map<ModifierMeaning, number>();
+  texts.forEach((text, index) => {
+    const meaning = index > 0 ? meaningOf(text) : undefined;
+    if (meaning !== undefined && !modifiers.has(meaning)) modifiers.set(meaning, index);
+  });
+  if (modifiers.has('postOnly') && !modifiers.has('limit') && !modifiers.has('best')) {
     throw new Refused(
       'conflictingModifiers',
       'po requires a limit order: use at PRICE or best. Nothing was sent.',
-      'po',
+      texts[modifiers.get('postOnly')!],
     );
   }
-  if (has('reduce') && (has('stop') || has('tp'))) {
+  if (modifiers.has('reduceOnly') && (modifiers.has('stopLoss') || modifiers.has('takeProfit'))) {
     throw new Refused(
       'conflictingModifiers',
       "A stop-loss or take-profit can't be attached to a reduce-only order. Place it as its own order.",
-      'reduce',
+      texts[modifiers.get('reduceOnly')!],
     );
   }
 
@@ -390,20 +425,17 @@ function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderActi
 
   const leading = isSymbolCandidate(args[1], BUY_SELL_KEYWORDS);
   const consumed = new Set(leading ? [1, 2] : [1]);
-  for (const keyword of BUY_SELL_MODIFIERS) {
-    if (keyword === 'at' && has('best')) continue;
-    const index = texts.indexOf(keyword);
-    if (index > 0) {
-      consumed.add(index);
-      if (keyword === 'at' || keyword === 'stop' || keyword === 'tp') {
-        if (index + 1 < args.length) consumed.add(index + 1);
-      }
-    }
+  // `best` sets the price, so the CLI leaves an `at` beside it unconsumed (and the group above refuses it).
+  const limitIndex = modifiers.has('best') ? undefined : modifiers.get('limit');
+  for (const [meaning, index] of modifiers) {
+    if (meaning === 'limit' && limitIndex === undefined) continue;
+    consumed.add(index);
+    if (takesPrice(meaning) && index + 1 < args.length) consumed.add(index + 1);
   }
   let symbolIndex = leading ? 1 : -1;
   if (!leading) {
     // A size-first limit takes its symbol after the price, as the CLI does.
-    const symbolAfter = has('at') && !has('best') ? texts.indexOf('at') + 1 : 1;
+    const symbolAfter = limitIndex === undefined ? 1 : limitIndex + 1;
     for (let i = args.length - 1; i > symbolAfter; i--) {
       if (consumed.has(i) || !isSymbolCandidate(args[i], BUY_SELL_KEYWORDS)) continue;
       symbolIndex = i;
@@ -421,31 +453,52 @@ function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderActi
     throw new Refused('missingSymbol', 'Name the market, such as "buy $100 BTCUSDT": a trigger has no focused symbol.');
   }
   const symbol = symbolAsWritten(texts[symbolIndex]);
-  const reduceOnly = has('reduce');
-  const sizeToken = texts[leading ? 2 : 1];
+  const sizeIndex = leading ? 2 : 1;
+  const sizeToken = texts[sizeIndex];
   // The CLI reads a token it cannot class as a size or price as a symbol (`findUnknownSymbolToken`),
   // so a signed `+5%bal` is refused there although its size parser would take it.
-  if (sizeToken !== undefined && !args[leading ? 2 : 1].anchor && !looksLikeNonSymbolToken(sizeToken)) {
+  if (sizeToken !== undefined && !args[sizeIndex].anchor && !looksLikeNonSymbolToken(sizeToken)) {
     throw unknownArgument(sizeToken);
   }
-  const size = sizeOf(sizeToken, reduceOnly ? 'position' : 'balance');
+  const size = sizeOf(sizeToken, modifiers.has('reduceOnly') ? 'position' : 'balance');
 
-  let entry: OrderEntry = { kind: 'market' };
-  if (has('best')) entry = { kind: 'best' };
-  else if (has('at')) entry = { kind: 'limit', price: priceOf(args[texts.indexOf('at') + 1], 'at') };
-  const stopIndex = texts.indexOf('stop');
-  const tpIndex = texts.indexOf('tp');
-  return {
+  const action: Extract<ClassifiedOrderAction, { kind: 'order' }> = {
     kind: 'order',
     side,
     symbol,
     size,
-    entry,
-    reduceOnly,
-    postOnly: has('po'),
-    ...(stopIndex > 0 ? { stopLoss: priceOf(args[stopIndex + 1], 'stop') } : {}),
-    ...(tpIndex > 0 ? { takeProfit: priceOf(args[tpIndex + 1], 'tp') } : {}),
+    entry: { kind: 'market' },
+    reduceOnly: false,
+    postOnly: false,
   };
+  for (const [meaning, index] of modifiers) {
+    const price = () => priceOf(args[index + 1], texts[index]);
+    switch (meaning) {
+      case 'reduceOnly':
+        action.reduceOnly = true;
+        break;
+      case 'postOnly':
+        action.postOnly = true;
+        break;
+      case 'best':
+        action.entry = { kind: 'best' };
+        break;
+      case 'limit':
+        if (limitIndex !== undefined) action.entry = { kind: 'limit', price: price() };
+        break;
+      case 'stopLoss':
+        action.stopLoss = price();
+        break;
+      case 'takeProfit':
+        action.takeProfit = price();
+        break;
+      default: {
+        const unread: never = meaning;
+        throw new Refused('unknownArgument', `Modifier "${unread}" is not carried by a trigger.`);
+      }
+    }
+  }
+  return action;
 }
 
 /** `CloseCommand.execute`, with the symbol taken as written rather than resolved. */
