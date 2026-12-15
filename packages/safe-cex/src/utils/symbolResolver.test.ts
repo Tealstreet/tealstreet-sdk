@@ -57,10 +57,7 @@ describe('symbol resolution fixture (TS parity of safe-cex-types)', () => {
       const hit = isResolveRefusal(outcome) ? null : outcome;
       // A null `symbol` without `refused` is a no-match; each refusal names what it refused.
       const refused = row.refused ?? (row.symbol === null ? 'noMatch' : null);
-      expect(
-        refusal,
-        JSON.stringify(row),
-      ).toEqual(
+      expect(refusal, JSON.stringify(row)).toEqual(
         refused === null
           ? null
           : refused === 'unknownExchange'
