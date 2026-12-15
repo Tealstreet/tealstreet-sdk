@@ -156,7 +156,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    *  must have already verified `looksLikeSize`. */
   protected parseUsdAmount(size: string): number {
     const amount = usdSizeAmount(size);
-    if (amount === undefined) throw new Error(`Invalid USD size: ${size}`);
+    if (amount === undefined || !Number.isFinite(amount)) throw new Error(`Invalid USD size: ${size}`);
     return amount;
   }
 

@@ -36,7 +36,11 @@ export type { OrderSize, PercentScope, TickerAnchor };
  */
 export const MAX_ORDER_COMMAND_LENGTH = 4096;
 
-/** A price the resident resolves against the order's own market at execution. */
+/**
+ * A price the resident resolves against the order's own market at execution.
+ * Offsets are finite and a percent offset is above -100%; an amount offset can
+ * still resolve to zero or below, which the resident must refuse.
+ */
 export type PriceSpec =
   | { kind: 'absolute'; price: number }
   | {
@@ -209,6 +213,10 @@ export function classifyOrderCommand(text: string): OrderCommandClassification {
 
 function classifySegment(command: string): ClassifiedOrderAction {
   const tokens = tokenize(command);
+  const placeholder = tokens.find((token) => token.includes('{{') || token.includes('}}'));
+  if (placeholder !== undefined) {
+    throw new Refused('unfilledPlaceholder', `"${placeholder}" was not filled in by the sender.`, placeholder);
+  }
   const verb = tokens[0]?.toLowerCase() ?? '';
   const canonical = Object.hasOwn(CARRIED_ORDER_COMMANDS, verb) ? CARRIED_ORDER_COMMANDS[verb] : undefined;
   if (canonical === undefined) {
@@ -225,10 +233,6 @@ function classifySegment(command: string): ClassifiedOrderAction {
       );
     }
     throw new Refused('notOrderCommand', `"${tokens[0]}" is not an order command.`, tokens[0]);
-  }
-  const placeholder = tokens.find((token) => token.includes('{{') || token.includes('}}'));
-  if (placeholder !== undefined) {
-    throw new Refused('unfilledPlaceholder', `"${placeholder}" was not filled in by the sender.`, placeholder);
   }
   const args = foldPriceAnchors(tokens);
   for (const arg of args.slice(1)) {
@@ -280,7 +284,8 @@ function isSymbolCandidate(arg: Arg | undefined, keywords: ReadonlySet<string>):
   if (!arg || arg.anchor) return false;
   const token = arg.text;
   if (keywords.has(token) || looksLikeNonSymbolToken(token) || token.startsWith('$')) return false;
-  return /[A-Za-z]/.test(token);
+  // Symbol characters (and a list's commas) with a letter: `+5%bal` is a malformed size, not a market.
+  return /^[A-Za-z0-9\-_/.:,]+$/.test(token) && /[A-Za-z]/.test(token);
 }
 
 function symbolAsWritten(token: string): string {
@@ -302,6 +307,18 @@ function sizeOf(token: string | undefined, defaultPercentScope: PercentScope): O
   return parsed.size;
 }
 
+type PriceOffset = NonNullable<Extract<PriceSpec, { kind: 'relative' }>['offset']>;
+
+/** A digit run too long for a double, or a percent that leaves no price, never reaches the resident. */
+function relative(anchor: TickerAnchor, offset: PriceOffset, text: string): PriceSpec {
+  const value = offset.kind === 'percent' ? offset.percent : offset.amount;
+  if (!Number.isFinite(value)) throw new Refused('invalidPrice', `Price ${text} is too large.`, text);
+  if (offset.kind === 'percent' && value <= -100) {
+    throw new Refused('invalidPrice', `Price ${text} is zero or below.`, text);
+  }
+  return { kind: 'relative', anchor, offset };
+}
+
 function priceOf(arg: Arg | undefined, keyword: string): PriceSpec {
   if (arg === undefined) throw new Refused('missingPrice', `"${keyword}" must be followed by a price.`, keyword);
   if (arg.anchor) {
@@ -316,19 +333,17 @@ function priceOf(arg: Arg | undefined, keyword: string): PriceSpec {
     const offset = arg.anchor.offset;
     if (offset === undefined) return { kind: 'relative', anchor };
     const value = parseFloat(offset);
-    return {
-      kind: 'relative',
+    return relative(
       anchor,
-      offset: offset.endsWith('%') ? { kind: 'percent', percent: value } : { kind: 'amount', amount: value },
-    };
+      offset.endsWith('%') ? { kind: 'percent', percent: value } : { kind: 'amount', amount: value },
+      arg.text,
+    );
   }
   const parsed = parsePriceToken(arg.text);
   if (!parsed) throw new Refused('invalidPrice', `Price ${arg.text} does not look like a price.`, arg.text);
   // `processPrice`: a percent or a signed amount is relative to the market's last price.
-  if (parsed.kind === 'percent')
-    return { kind: 'relative', anchor: 'last', offset: { kind: 'percent', percent: parsed.percent } };
-  if (parsed.kind === 'offset')
-    return { kind: 'relative', anchor: 'last', offset: { kind: 'amount', amount: parsed.amount } };
+  if (parsed.kind === 'percent') return relative('last', { kind: 'percent', percent: parsed.percent }, arg.text);
+  if (parsed.kind === 'offset') return relative('last', { kind: 'amount', amount: parsed.amount }, arg.text);
   if (!Number.isFinite(parsed.price) || parsed.price <= 0) {
     throw new Refused('invalidPrice', `Price ${arg.text} must be positive.`, arg.text);
   }
@@ -401,7 +416,13 @@ function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderActi
   }
   const symbol = symbolAsWritten(texts[symbolIndex]);
   const reduceOnly = has('reduce');
-  const size = sizeOf(texts[leading ? 2 : 1], reduceOnly ? 'position' : 'balance');
+  const sizeToken = texts[leading ? 2 : 1];
+  // The CLI reads a token it cannot class as a size or price as a symbol (`findUnknownSymbolToken`),
+  // so a signed `+5%bal` is refused there although its size parser would take it.
+  if (sizeToken !== undefined && !args[leading ? 2 : 1].anchor && !looksLikeNonSymbolToken(sizeToken)) {
+    throw unknownArgument(sizeToken);
+  }
+  const size = sizeOf(sizeToken, reduceOnly ? 'position' : 'balance');
 
   let entry: OrderEntry = { kind: 'market' };
   if (has('best')) entry = { kind: 'best' };
