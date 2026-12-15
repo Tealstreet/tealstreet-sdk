@@ -272,14 +272,16 @@ export interface MarketFacts {
   volume24h?: number | null;
 }
 
-const isDated = (symbol: string) => /(?:-\d{2}[A-Z]{3}\d{2}|[FGHJKMNQUVXZ]\d{2})$/.test(symbol);
+/**
+ * `-27DEC26` (Bybit dated), a futures month code `U26`, or a `_261225`/`-261225` delivery date (Binance
+ * COIN-M, OKX, Kraken `FF_`), which those venues leave unflagged.
+ */
+const isDated = (symbol: string) => /(?:-\d{2}[A-Z]{3}\d{2}|[FGHJKMNQUVXZ]\d{2}|.[-_]\d{6})$/.test(symbol);
 /**
  * The venue's own flag when it gives one: a perp may be spelled like a dated contract (`M87`, a month
  * code). Only an unflagged market is judged by its symbol.
  */
 const isDatedMarket = (market: MarketFacts) => market.isExpiring ?? isDated(upper(market.symbol));
-/** A written ticker naming an expiry: `-27DEC26`, a month code `Z26`, or a `_260327`/`-260327` delivery date. */
-const namesExpiry = (ticker: string) => isDated(upper(ticker)) || /.[-_]\d{6}$/.test(ticker);
 const alnum = (s: string) => /^[A-Z0-9]+$/.test(s);
 
 /**
@@ -502,7 +504,7 @@ function resolveKnown(
   if (tradingView) return tradingView;
   // An expiry no listed contract has is refused: the later steps drop it and would trade the perp
   // for the future the input asked for.
-  if (namesExpiry(ticker)) return null;
+  if (isDated(upper(ticker))) return null;
 
   const spellings = [canonicalGeneric(ticker), canonicalOf(ticker, exchange)];
   if (query.prefix !== null) spellings.push(...exchangesFor(query.prefix).map((e) => canonicalOf(ticker, e)));

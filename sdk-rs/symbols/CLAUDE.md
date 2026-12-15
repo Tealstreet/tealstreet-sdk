@@ -21,8 +21,10 @@ the canonical and base+quote steps drop the expiry, and once let a bare base who
 default-quote listings were all dated pick a future over a perp on another quote. The
 same holds the other way: an input naming an expiry (`BTCUSDT-26JUN26`, `BTCUSDZ26`,
 `BTCUSD_260327`) that no listed contract has is refused, not read as the perp. A market is
-dated by the venue's `expiring` flag when it gives one, and by its symbol only when unflagged,
-since a perp can be spelled like a month code (`M87`).
+dated by the venue's `expiring` flag when it gives one, and by its symbol only when unflagged
+(`-DDMMMYY`, a month code, or a `_YYMMDD`/`-YYMMDD` delivery date, which Binance COIN-M, OKX
+and Kraken leave unflagged and bahamut never sets), since a perp can be spelled like a month
+code (`M87`).
 
 `tests/fixtures/symbol-resolution.json` runs here (`tests/symbol_resolution.rs`) and
 against the TS parity copy `packages/safe-cex/src/utils/symbolResolver.ts`; change all

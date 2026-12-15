@@ -316,7 +316,8 @@ pub struct MarketFacts<'a> {
 fn is_dated(symbol: &str) -> bool {
     let b = symbol.as_bytes();
     let n = b.len();
-    // `-27DEC26` (Bybit/OKX dated) or a futures month code `U26`.
+    // `-27DEC26` (Bybit dated), a futures month code `U26`, or a `_261225`/`-261225`
+    // delivery date (Binance COIN-M, OKX, Kraken `FF_`), which those venues leave unflagged.
     let dash_date = n >= 8
         && b[n - 8] == b'-'
         && b[n - 7..n - 5].iter().all(u8::is_ascii_digit)
@@ -324,7 +325,9 @@ fn is_dated(symbol: &str) -> bool {
         && b[n - 2..].iter().all(u8::is_ascii_digit);
     let month_code =
         n >= 3 && b"FGHJKMNQUVXZ".contains(&b[n - 3]) && b[n - 2..].iter().all(u8::is_ascii_digit);
-    dash_date || month_code
+    let delivery_date =
+        n > 7 && matches!(b[n - 7], b'-' | b'_') && b[n - 6..].iter().all(u8::is_ascii_digit);
+    dash_date || month_code || delivery_date
 }
 
 fn alnum(s: &str) -> bool {
@@ -537,17 +540,6 @@ fn is_dated_market(market: &MarketFacts<'_>) -> bool {
         .unwrap_or_else(|| is_dated(&market.symbol.to_ascii_uppercase()))
 }
 
-/// A written ticker naming an expiry: `-27DEC26`, a month code `Z26`, or a
-/// `_260327`/`-260327` delivery date (Binance COIN-M, Kraken, OKX).
-fn names_expiry(ticker: &str) -> bool {
-    let upper = ticker.to_ascii_uppercase();
-    let b = upper.as_bytes();
-    let n = b.len();
-    let delivery_date =
-        n > 7 && matches!(b[n - 7], b'-' | b'_') && b[n - 6..].iter().all(u8::is_ascii_digit);
-    is_dated(&upper) || delivery_date
-}
-
 fn kind_rank(market: &MarketFacts<'_>, spot_explicit: bool) -> u8 {
     let spot = market.spot == Some(true);
     match (spot, is_dated_market(market)) {
@@ -681,7 +673,7 @@ fn resolve_known(
     }
     // An expiry no listed contract has is refused: the later steps drop it and would
     // trade the perp for the future the input asked for.
-    if names_expiry(ticker) {
+    if is_dated(&ticker.to_ascii_uppercase()) {
         return None;
     }
 

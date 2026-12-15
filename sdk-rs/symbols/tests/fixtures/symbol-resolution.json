@@ -1041,6 +1041,35 @@
         "isExpiring": false,
         "volume24h": 5000000
       }
+    ],
+    "binanceinverseDatedUnflagged": [
+      {
+        "id": "BTCUSD_261225",
+        "symbol": "BTCUSD_261225",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 900000000
+      },
+      {
+        "id": "BTCUSD_270326",
+        "symbol": "BTCUSD_270326",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 400000000
+      },
+      {
+        "id": "BTCUSD_PERP",
+        "symbol": "BTCUSD_PERP",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 300000000
+      }
     ]
   },
   "venueToCanonical": [
@@ -1878,6 +1907,20 @@
         "isSpot": true,
         "volume24h": 40000
       }
+    },
+    {
+      "exchange": "binanceinverse",
+      "market": {
+        "id": "BTCUSD_261225",
+        "symbol": "BTCUSD_261225",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 0
+      },
+      "tv": null,
+      "_why": "an unflagged COIN-M delivery date is dated: it never maps to the perp's BINANCE:BTCUSD.P"
     }
   ],
   "resolve": [
@@ -2981,6 +3024,51 @@
       "input": "M87-PERP",
       "symbol": "M87",
       "step": "baseQuote"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BTC",
+      "defaultQuote": "USD",
+      "symbol": "BTCUSD_PERP",
+      "step": "baseQuote",
+      "_why": "no isExpiring flag (bahamut's facts): the _YYMMDD delivery date marks the contract dated"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BTCUSD",
+      "symbol": "BTCUSD_PERP",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BTC/USD",
+      "symbol": "BTCUSD_PERP",
+      "step": "canonical"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BINANCE:BTCUSD.P",
+      "symbol": "BTCUSD_PERP",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BTCUSD_270326",
+      "symbol": "BTCUSD_270326",
+      "step": "exact"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BTCUSD_280331",
+      "symbol": null,
+      "step": null,
+      "_why": "an unlisted delivery date is refused, not read as the perp"
     }
   ]
 }
