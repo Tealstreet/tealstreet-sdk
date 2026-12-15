@@ -1111,6 +1111,20 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
             rejected(ErrorKind::Rejected),
             "Kraken placement rejected or incomplete: insufficientAvailableFunds",
         ),
+        // TEALSTREET-NEXT-F9W: Kraken's cancel-only mode refuses the order, as the
+        // envelope error and as the send status; both are definite, never Unknown.
+        (
+            200,
+            r#"{"result":"error","error":"cancelOnly"}"#.to_owned(),
+            rejected(ErrorKind::Rejected),
+            "Kraken is in cancel-only mode; new orders are paused",
+        ),
+        (
+            200,
+            send("marketIsCancelOnly"),
+            rejected(ErrorKind::Rejected),
+            "Kraken is in cancel-only mode; new orders are paused",
+        ),
         (
             200,
             send("partiallyFilled"),
@@ -1209,6 +1223,8 @@ fn edit_and_cancel_statuses_never_claim_a_refusal_after_an_effect() {
         // These cancel the resting order, possibly after fills.
         ("postWouldExecute", Some(Outcome::Unknown)),
         ("iocWouldNotExecute", Some(Outcome::Unknown)),
+        // A cancel-only refusal of an edit leaves the resting order as it was.
+        ("marketIsCancelOnly", Some(Outcome::Rejected)),
     ] {
         let (mut e, _) = ready();
         inject(&mut e, "old", OrderType::Limit, None);
