@@ -273,6 +273,7 @@ export interface MarketFacts {
 }
 
 const isDated = (symbol: string) => /(?:-\d{2}[A-Z]{3}\d{2}|[FGHJKMNQUVXZ]\d{2})$/.test(symbol);
+const isDatedMarket = (market: MarketFacts) => market.isExpiring === true || isDated(upper(market.symbol));
 const alnum = (s: string) => /^[A-Z0-9]+$/.test(s);
 
 /**
@@ -333,6 +334,23 @@ export interface Resolution {
   step: MatchStep;
 }
 
+/** Why `resolveMarket` named no market; each carries the input it refused (Rust `ResolveRefusal`). */
+export type ResolveRefusal =
+  /**
+   * `exchange` is no `ExchangeName`. Its spelling cannot be read, and reading it as some other venue
+   * would match the wrong market.
+   */
+  | { refused: 'unknownExchange'; exchange: string }
+  /** No market of the account matches `input`. */
+  | { refused: 'noMatch'; input: string };
+
+export const isResolveRefusal = (outcome: Resolution | ResolveRefusal): outcome is ResolveRefusal =>
+  'refused' in outcome;
+
+const isExchangeName = (name: string): name is ExchangeName =>
+  // `TRADINGVIEW_VENUES` is typed `Record<ExchangeName, …>`, so its keys are exactly `ExchangeName`.
+  Object.prototype.hasOwnProperty.call(TRADINGVIEW_VENUES, name);
+
 interface Query {
   raw: string;
   prefix: string | null;
@@ -380,9 +398,8 @@ const eq = (a: string, b: string) => upper(a) === upper(b);
 
 function kindRank(market: MarketFacts, spotExplicit: boolean): number {
   const spot = market.isSpot === true;
-  const dated = market.isExpiring === true || isDated(upper(market.symbol));
   if (spot) return spotExplicit ? 2 : 0;
-  if (!dated) return spotExplicit ? 1 : 2;
+  if (!isDatedMarket(market)) return spotExplicit ? 1 : 2;
   return spotExplicit ? 0 : 1;
 }
 
@@ -430,15 +447,27 @@ function exchangesFor(prefix: string): ExchangeName[] {
 /**
  * Resolves any written symbol to one of the account's own markets, success first (TEAL-566): exact
  * `symbol`/`id`; TradingView form (prefix is a hint, never a filter); canonical spelling; then base +
- * quote, a bare base on `defaultQuote`. `null` only when nothing matches.
+ * quote, a bare base on `defaultQuote`. A dated contract is reached only by its own symbol or id
+ * (TEAL-676): the later steps drop the expiry, so they would trade a future for a perp the input
+ * meant. Refuses an unknown `exchange` before reading any input, and otherwise only when nothing
+ * matches.
  */
 export function resolveMarket(
   input: string,
+  exchange: string,
+  markets: readonly MarketFacts[],
+  defaultQuote?: string | null,
+): Resolution | ResolveRefusal {
+  if (!isExchangeName(exchange)) return { refused: 'unknownExchange', exchange };
+  return resolveKnown(trimInput(input), exchange, markets, defaultQuote) ?? { refused: 'noMatch', input };
+}
+
+function resolveKnown(
+  raw: string,
   exchange: ExchangeName,
   markets: readonly MarketFacts[],
   defaultQuote?: string | null,
 ): Resolution | null {
-  const raw = trimInput(input);
   if (!raw) return null;
   const query = parseQuery(raw);
   const found = (step: MatchStep, candidates: number[]): Resolution | null => {
@@ -446,6 +475,7 @@ export function resolveMarket(
     return index === null ? null : { index, step };
   };
   const all = markets.map((_, i) => i);
+  const undated = all.filter((i) => !isDatedMarket(markets[i]));
 
   const exact = found(
     'exact',
@@ -469,12 +499,12 @@ export function resolveMarket(
   if (query.prefix !== null) spellings.push(...exchangesFor(query.prefix).map((e) => canonicalOf(ticker, e)));
   const canonical = found(
     'canonical',
-    all.filter((i) => marketCanonicals(markets[i], exchange).some((c) => spellings.includes(c))),
+    undated.filter((i) => marketCanonicals(markets[i], exchange).some((c) => spellings.includes(c))),
   );
   if (canonical) return canonical;
 
   const byBaseQuote = (wanted: BaseQuote): Resolution | null => {
-    const byBase = all.filter((i) => marketBases(markets[i], exchange).includes(wanted.base));
+    const byBase = undated.filter((i) => marketBases(markets[i], exchange).includes(wanted.base));
     const quoteOf = (i: number) => aliasBase(markets[i].quote);
     const withQuote = (q: string) => byBase.filter((i) => quoteOf(i) === q);
     const defaulted = defaultQuote ? withQuote(aliasBase(defaultQuote)) : [];

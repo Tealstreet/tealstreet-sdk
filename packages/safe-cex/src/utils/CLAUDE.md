@@ -61,6 +61,9 @@ Canonical is the Binance spelling from `toBinance`. Both languages run
 `sdk-rs/symbols/tests/fixtures/symbol-resolution.json`; change the Rust module, this file
 and the fixture together. A copy rather than wasm, because these are synchronous hot-path helpers
 and mobile, position-alerts and the command bar load no wasm engine.
+`resolveMarket` returns a `ResolveRefusal` (`isResolveRefusal`), never `null`: an unknown
+`exchange` string is refused by name before any input is read, and a dated contract resolves
+only from its own symbol or id (TEAL-676); see `sdk-rs/symbols/CLAUDE.md`.
 
 - Multipliers are instruments, not aliases: `1000PEPE` never matches `PEPE` (a 1000x price).
   A venue `base` is trusted over its symbol only for the `k` marker (Bitunix lists `1000PEPEUSDT`

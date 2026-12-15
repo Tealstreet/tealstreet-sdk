@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { fromBinance, toBinance } from './symbolConverter';
-import { baseQuote, resolveMarket, tradingViewSymbol } from './symbolResolver';
+import { baseQuote, isResolveRefusal, resolveMarket, tradingViewSymbol } from './symbolResolver';
 
 // The fixture is owned by the Rust module (sdk-rs/symbols/src/resolver.rs) and
 // runs there too (tests/symbol_resolution.rs). A row that fails here and passes there is drift.
@@ -52,7 +52,21 @@ describe('symbol resolution fixture (TS parity of safe-cex-types)', () => {
   it('resolves inputs to an account market', () => {
     for (const row of rows('resolve')) {
       const markets: MarketFacts[] = fixture.marketSets[row.markets];
-      const hit = resolveMarket(row.input, row.exchange, markets, row.defaultQuote);
+      const outcome = resolveMarket(row.input, row.exchange, markets, row.defaultQuote);
+      const refusal = isResolveRefusal(outcome) ? outcome : null;
+      const hit = isResolveRefusal(outcome) ? null : outcome;
+      // A null `symbol` without `refused` is a no-match; each refusal names what it refused.
+      const refused = row.refused ?? (row.symbol === null ? 'noMatch' : null);
+      expect(
+        refusal,
+        JSON.stringify(row),
+      ).toEqual(
+        refused === null
+          ? null
+          : refused === 'unknownExchange'
+            ? { refused, exchange: row.exchange }
+            : { refused, input: row.input },
+      );
       expect(hit && markets[hit.index].symbol, JSON.stringify(row)).toBe(row.symbol);
       expect(hit?.step ?? null, JSON.stringify(row)).toBe(row.step);
       if (row.id) expect(hit && markets[hit.index].id, JSON.stringify(row)).toBe(row.id);
