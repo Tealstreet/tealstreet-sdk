@@ -365,13 +365,15 @@ router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), s
   `orderCommandPurity.test.ts`. Do not import safe-cex, script-api-core or the
   registry there; the Worker bundle is about 9 KB.
 - **The token grammar has one home, `orderTokens.ts`.** `parseSizeAndConvertIfUsd`,
-  `processPrice`, the non-symbol filter, `CloseCommand`'s size detector and the
-  preprocessor's price anchors all read it. Change a size or price form there.
+  `processPrice`, the non-symbol filter, `CloseCommand`'s size detector and selectors,
+  `BaseBuySellCommand`'s modifiers and the preprocessor's price anchors all read it.
+  Change a size, price, modifier or close selector there, and both sides follow.
 - **Argument placement mirrors `BaseBuySellCommand` and `CloseCommand`**, with the
   symbol taken as written (the resident resolves it). `orderCommandAllowlist.cliParity.test.ts`
   drives generated commands through `preprocessCommand` + `executeCommand` and
   fails if a classified command places different orders, or if a grammar refusal
-  is one the CLI accepts. Change either grammar and that test tells you.
+  is one the CLI accepts. It lists markets spelled like modifiers and close selectors,
+  because a keyword read as a market is the misparse it exists to catch.
 - It is stricter than the CLI on purpose: no focused symbol, one market per action,
   only the `$last`/`$bid`/`$ask`/`$mark`/`$index` anchors (read from the ORDER's
   market, since a trigger has no focus), and only `;` chains. `webhook/webhookGuard.ts`

@@ -13,7 +13,31 @@ export type PercentScope = 'position' | 'balance';
 /** The modifiers `buy` / `sell` take. Matched exactly: a case variant is never one. */
 export const BUY_SELL_MODIFIERS = ['reduce', 'po', 'best', 'at', 'stop', 'tp'] as const;
 
-/** A parsed size token. Converting it to contracts needs live market data. */
+/** A `close` selector: one side of a symbol, or a sweep of every matching position. */
+export type CloseSelector =
+  { kind: 'side'; side: 'long' | 'short' } | { kind: 'global'; target: 'all' | 'longs' | 'shorts' };
+
+const CLOSE_SELECTORS: Readonly<Record<string, CloseSelector>> = {
+  long: { kind: 'side', side: 'long' },
+  short: { kind: 'side', side: 'short' },
+  longs: { kind: 'global', target: 'longs' },
+  shorts: { kind: 'global', target: 'shorts' },
+  allpos: { kind: 'global', target: 'all' },
+  all: { kind: 'global', target: 'all' },
+};
+
+export const CLOSE_SELECTOR_WORDS: readonly string[] = Object.keys(CLOSE_SELECTORS);
+
+/** `close` selectors match in any case, unlike the buy/sell modifiers. */
+export function closeSelectorOf(token: string | undefined): CloseSelector | undefined {
+  const key = token?.toLowerCase();
+  return key !== undefined && Object.hasOwn(CLOSE_SELECTORS, key) ? CLOSE_SELECTORS[key] : undefined;
+}
+
+/**
+ * A parsed size token. Converting it to contracts needs live market data, and a
+ * size that converts to zero or a non-finite amount (`buy 1000000%`) is refused there.
+ */
 export type OrderSize =
   | { kind: 'usd'; usd: number }
   | {

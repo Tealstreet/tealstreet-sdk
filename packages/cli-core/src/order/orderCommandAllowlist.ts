@@ -17,6 +17,8 @@ import { isDashToken, tokenize } from '../commands/parseArgs';
 import { splitChain } from '../preprocess/tokenize';
 import {
   BUY_SELL_MODIFIERS,
+  CLOSE_SELECTOR_WORDS,
+  closeSelectorOf,
   isAnchorOffsetToken,
   isPriceAnchorToken,
   looksLikeNonSymbolToken,
@@ -148,13 +150,7 @@ export const UNCARRIED_ORDER_COMMANDS: ReadonlySet<string> = new Set([
   'terminate',
 ]);
 
-const CLOSE_GLOBAL_TARGETS: Readonly<Record<string, 'all' | 'longs' | 'shorts'>> = {
-  longs: 'longs',
-  shorts: 'shorts',
-  allpos: 'all',
-  all: 'all',
-};
-const CLOSE_KEYWORDS = new Set(['long', 'short', ...Object.keys(CLOSE_GLOBAL_TARGETS)]);
+const CLOSE_KEYWORDS: ReadonlySet<string> = new Set(CLOSE_SELECTOR_WORDS);
 
 // The router's `valid_symbol` (sdk-rs/events/src/v1.rs), which every
 // `trigger.*` event's `symbolInput` must pass, plus a letter so that math like
@@ -456,15 +452,12 @@ function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderActi
 function classifyClose(args: Arg[]): ClassifiedOrderAction {
   const texts = args.map((arg) => arg.text);
   refuseAssignments(args);
-  const selector = texts[1]?.toLowerCase();
-  const sideFilter = selector === 'long' || selector === 'short' ? selector : undefined;
-  if (sideFilter && texts.length === 3 && ['long', 'short'].includes(texts[2].toLowerCase())) {
+  const selector = closeSelectorOf(texts[1]);
+  const sideFilter = selector?.kind === 'side' ? selector.side : undefined;
+  if (sideFilter && texts.length === 3 && closeSelectorOf(texts[2])?.kind === 'side') {
     throw new Refused('conflictingModifiers', 'Cannot have both long and short closing requests', texts[2]);
   }
-  const global =
-    selector !== undefined && Object.hasOwn(CLOSE_GLOBAL_TARGETS, selector)
-      ? CLOSE_GLOBAL_TARGETS[selector]
-      : undefined;
+  const global = selector?.kind === 'global' ? selector.target : undefined;
   const sizeIndex = texts.findIndex((text, index) => index > 0 && !args[index].anchor && isSizeToken(text));
   const consumed = new Set(sizeIndex > 0 ? [sizeIndex] : []);
   if (global || sideFilter) consumed.add(1);

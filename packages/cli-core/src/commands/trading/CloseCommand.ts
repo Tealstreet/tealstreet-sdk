@@ -3,7 +3,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
 import { OrderSide, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
-import { isSizeToken } from '../../order/orderTokens';
+import { closeSelectorOf, isSizeToken } from '../../order/orderTokens';
 
 /**
  * Close command - closes positions, optionally partial.
@@ -63,14 +63,14 @@ export class CloseCommand extends TradingBaseCommand {
     const args = this.getRawArgs(ctx);
     const assignment = this.refuseOrderAssignments(ctx);
     if (assignment) return assignment;
-    const selector = args[1]?.toLowerCase();
-    const onlyLongs = selector === 'long';
-    const onlyShorts = selector === 'short';
-    if ((onlyLongs || onlyShorts) && args.length === 3 && ['long', 'short'].includes(args[2].toLowerCase())) {
+    const selector = closeSelectorOf(args[1]);
+    const onlyLongs = selector?.kind === 'side' && selector.side === 'long';
+    const onlyShorts = selector?.kind === 'side' && selector.side === 'short';
+    if ((onlyLongs || onlyShorts) && args.length === 3 && closeSelectorOf(args[2])?.kind === 'side') {
       if (this.validateSymbols(exchange, [args[2]]).length > 0) this.refuseAmbiguousOrderToken(args[2]);
       return this.error('Cannot have both long and short closing requests');
     }
-    const global = ['longs', 'shorts', 'allpos', 'all'].includes(args[1]?.toLowerCase());
+    const global = selector?.kind === 'global';
     const size = this.findSizeToken(args);
     const consumed = size ? [args.indexOf(size)] : [];
     if (global || onlyLongs || onlyShorts) consumed.push(1);
@@ -92,9 +92,8 @@ export class CloseCommand extends TradingBaseCommand {
     // before the per-symbol path below so a `longs` / `shorts` / `allpos`
     // / `all` head doesn't fall into the symbol-resolution code that
     // assumes a single focused symbol.
-    const head = (args[1] ?? '').toLowerCase();
-    if (head === 'longs' || head === 'shorts' || head === 'allpos' || head === 'all') {
-      return this.executeGlobalClose(ctx, exchange, args, head);
+    if (global) {
+      return this.executeGlobalClose(ctx, exchange, args, args[1].toLowerCase());
     }
 
     // Detect a partial-close size token. It can appear as args[1] or
