@@ -312,9 +312,15 @@ pub struct AccountEventV1 {
     pub owner: String,
     #[serde(flatten)]
     pub meta: EventMeta,
-    /// `kind`, `t0`, `t1` and any push-only section, typed per kind.
+    /// `kind`, `t0` and `t1`, typed per kind.
     #[serde(flatten)]
     pub body: AccountBody,
+    /// Push-only data, a fill's TEAL-160 tokens, for the push adapter, which
+    /// reads this type. `ConsumerEventV1` and `StoredEventV1` have no such
+    /// field, so a device, a feed or a stored row cannot carry it (§6.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub push: Option<FillPush>,
 }
 
 /// What a device, a feed or a webhook receives: no `owner` (§18). Amounts are
@@ -430,9 +436,9 @@ pub fn event_id(owner: &str, account_digest: &str, kind: AccountKind, key: &str)
 macro_rules! account_catalog {
     ($(
         $(#[doc = $doc:literal])*
-        $variant:ident = $tag:literal { t0: $t0:ty $(, t1: $t1:ty)? $(, push: $push:ty)? }
+        $variant:ident = $tag:literal { t0: $t0:ty $(, t1: $t1:ty)? }
     ),* $(,)?) => {
-        /// The wire body: `kind`, `t0`, the optional `t1` and push-only section.
+        /// The wire body: `kind`, `t0` and the optional `t1`.
         #[derive(Clone, PartialEq, Serialize, Deserialize)]
         #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
         #[serde(tag = "kind")]
@@ -446,11 +452,6 @@ macro_rules! account_catalog {
                         #[serde(default, skip_serializing_if = "T1::is_absent")]
                         #[cfg_attr(feature = "ts", ts(optional = nullable))]
                         t1: T1<$t1>,
-                    )?
-                    $(
-                        #[serde(default, skip_serializing_if = "Option::is_none")]
-                        #[cfg_attr(feature = "ts", ts(optional))]
-                        push: Option<$push>,
                     )?
                 },
             )*
@@ -523,7 +524,7 @@ macro_rules! account_catalog {
 }
 
 account_catalog! {
-    Fill = "fill" { t0: FillT0, t1: FillT1, push: FillPush },
+    Fill = "fill" { t0: FillT0, t1: FillT1 },
     OrderAccepted = "order.accepted" { t0: OrderT0, t1: OrderT1 },
     OrderRejected = "order.rejected" { t0: OrderRejectedT0, t1: OrderT1 },
     OrderCancelled = "order.cancelled" { t0: OrderCancelledT0 },
@@ -1485,6 +1486,11 @@ impl AccountEventV1 {
         check(valid_owner(&self.owner), Invalid::Owner)?;
         let kind = self.body.kind().ok_or(Invalid::UnknownKind)?;
         self.meta.validate(kind)?;
+        if let Some(push) = &self.push {
+            check(kind == AccountKind::Fill, Invalid::Bounds)?;
+            check(push.fill_tokens.len() <= MAX_FILL_TOKENS, Invalid::Bounds)?;
+            check(push.fill_tokens.iter().all(|t| hex(t, 32)), Invalid::Hex)?;
+        }
         self.body.validate()
     }
 }
@@ -1547,12 +1553,9 @@ impl AccountBody {
         let symbol = |s: &str| check(valid_symbol(s), Invalid::Symbol);
         let reason = |r: &str| check(valid_reason(r), Invalid::Reason);
         match self {
-            Self::Fill { t0, push, .. } => {
+            Self::Fill { t0, .. } => {
                 symbol(&t0.symbol)?;
-                check(hex(&t0.fill_key, 64), Invalid::Hex)?;
-                let tokens = push.as_ref().map_or(&[][..], |push| &push.fill_tokens);
-                check(tokens.len() <= MAX_FILL_TOKENS, Invalid::Bounds)?;
-                check(tokens.iter().all(|t| hex(t, 32)), Invalid::Hex)
+                check(hex(&t0.fill_key, 64), Invalid::Hex)
             }
             Self::OrderAccepted { t0, .. } => symbol(&t0.symbol),
             Self::OrderRejected { t0, .. } => {
@@ -1755,8 +1758,8 @@ mod tests {
                     placed_here: true,
                 },
                 t1: T1::Absent,
-                push: None,
             },
+            push: None,
         }
     }
 
@@ -1779,6 +1782,7 @@ mod tests {
                 },
                 t1,
             },
+            push: None,
         }
     }
 
@@ -1937,6 +1941,7 @@ mod tests {
                 },
                 t1: T1::Absent,
             },
+            push: None,
         };
         let owner_only = Stream {
             epoch: None,
@@ -1977,17 +1982,17 @@ mod tests {
     #[test]
     fn a_stored_row_holds_no_amounts_no_tokens_and_only_stored_kinds() {
         let mut event = fill();
-        if let AccountBody::Fill { t1, push, .. } = &mut event.body {
+        if let AccountBody::Fill { t1, .. } = &mut event.body {
             *t1 = T1::Present(FillT1 {
                 quantity: Some(2.0),
                 average_price: Some(3.0),
                 fee: None,
                 realized_pnl: None,
             });
-            *push = Some(FillPush {
-                fill_tokens: vec!["e".repeat(32)],
-            });
         }
+        event.push = Some(FillPush {
+            fill_tokens: vec!["e".repeat(32)],
+        });
         event.validate().unwrap();
         let stored = serde_json::to_value(event.stored().unwrap()).unwrap();
         assert_eq!(stored["kind"], "fill");
@@ -2187,5 +2192,33 @@ mod tests {
         for kind in AccountKind::ALL {
             assert_eq!(kind.is_risk(), kind.wire().starts_with("risk."), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn fill_tokens_reach_the_push_adapter_only() {
+        let mut event = fill();
+        let token = "e".repeat(32);
+        event.push = Some(FillPush {
+            fill_tokens: vec![token.clone()],
+        });
+        event.validate().unwrap();
+        let link = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            link["push"]["fillTokens"][0], token,
+            "the push adapter reads them"
+        );
+        for show_amounts in [false, true] {
+            let consumer = serde_json::to_string(&event.for_consumer(show_amounts)).unwrap();
+            assert!(!consumer.contains(&token), "{consumer}");
+        }
+        let stored = serde_json::to_string(&event.stored().unwrap()).unwrap();
+        assert!(!stored.contains(&token));
+        let mut not_a_fill = positions(T1::Absent);
+        not_a_fill.push = event.push.clone();
+        assert_eq!(
+            not_a_fill.validate(),
+            Err(Invalid::Bounds),
+            "only a fill carries push"
+        );
     }
 }

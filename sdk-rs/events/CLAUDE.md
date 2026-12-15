@@ -36,7 +36,10 @@ implementations, so nothing restates these types by hand.
   `AccountEventV1` (owner and T1) is the link and ingest type only;
   `StoredEventV1` (`stored()`) has no T1 and no push section, so amounts and
   fill tokens cannot reach `account_events`; `ConsumerEventV1`
-  (`for_consumer(show_amounts)`) has no `owner`. Both envelopes' `Debug` print
+  (`for_consumer(show_amounts)`) has no `owner` and no `push`. The push
+  section (a fill's tokens) is a field of `AccountEventV1` alone, which the
+  push adapter reads; it is not in the catalog body, so no projection of the
+  body can carry it. Both envelopes' `Debug` print
   only id and kind, no T1 type derives `Debug`, and `T1`'s own prints only its
   state, so `{:?}` cannot log an amount. `StoredEventV1` prints id and kind
   (never `owner`), and the widget frames print `<redacted>` for the bearer
