@@ -1935,6 +1935,11 @@ Never select a translation by parsing English or by the broad decision reason
 alone: `stopNotFound`, for example, describes several distinct stop-limit messages.
 `autoStopUnavailableMessageInfo` provides the same contract for known venue
 availability reasons; custom support records retain their existing English.
+An `openingRefused` with `closing: 'none'` and an `overRisked` reason ends with
+"Reducing or closing the position still works." when the order's side holds a
+position (TEAL-629); a side whose risk is all resting entries has nothing to
+reduce. Its metadata has no field for the sentence, so a translating host adds
+it under the same two conditions.
 
 Flat-book unread-entry blockers use `openingUnreadBlockers`, separate from verified
 `riskReason` cancellation advice. A repair-only stop offer uses `openingEntryStopRepair`;
