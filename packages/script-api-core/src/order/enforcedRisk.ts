@@ -726,6 +726,8 @@ interface ModelOptions {
    * stop loss sends and amends toward, where each entry's attached stop sits at the side's one stop price (TEAL-517).
    */
   readonly entryBracketsAt?: number;
+  /** With `entryBracketsAt`, only these working entries carry it; the rest keep their own bracket (TEAL-645). */
+  readonly entryBracketsFor?: (source: EntrySource) => boolean;
   /**
    * These working entries, whose bracket cannot be read, carry it at the side's record, the farthest it may be: the
    * world where that bracket exists (TEAL-494). Without a readable record they stay unread.
@@ -1034,6 +1036,8 @@ const walkTrade = (
   const recorded = isLong ? book.farthestBrackets?.long : book.farthestBrackets?.short;
   const unreadAt = (source: EntrySource) =>
     options.unreadBracketsAt?.has(source) && validPrice(recorded) ? recorded : undefined;
+  const bracketsAt = (source: EntrySource) =>
+    options.entryBracketsFor === undefined || options.entryBracketsFor(source) ? options.entryBracketsAt : undefined;
   for (const order of book.orders) {
     if (order.side === entrySide) {
       if (options.withoutWorkingEntries) continue;
@@ -1058,7 +1062,7 @@ const walkTrade = (
             : knownStops.reduce((far, known) => fartherOf(side, known, far) as number, shown);
       const worstFill = book.worstFillOf?.(order);
       const nativeSize = book.nativeRemaining(order);
-      const { entryBracketsAt } = options;
+      const entryBracketsAt = bracketsAt(order);
       const readAt = unreadAt(order);
       restingEntries.push({
         price: validPrice(limit) ? limit : order.price,
@@ -1154,7 +1158,7 @@ const walkTrade = (
         nativeSize: entry.nativeSize,
         ...(entry.filled ? { filled: true as const } : {}),
       };
-      const { entryBracketsAt } = options;
+      const entryBracketsAt = bracketsAt(entry);
       const { bracketUnread: _unread, ...known } = entry;
       const readAt = unreadAt(entry);
       restingEntries.push({
@@ -3773,6 +3777,13 @@ export interface EnforcedRiskAutoStopOptions {
   /** The side's liquidation price, when the venue reports one: the stop stays short of it. */
   readonly liquidationPrice?: number;
   readonly liquidationBufferBps?: number;
+  /**
+   * Which loss-side stops auto stop loss owns, besides `stopOrderId` (its tag, TEAL-645). Every other stop is the
+   * trader's, never moved, and walked at its own trigger and size. Omitted, every loss-side stop is owned.
+   */
+  readonly ownsStop?: (order: Order) => boolean;
+  /** Which working entries carry the price as their own stop; the rest keep their own bracket. Omitted, every one. */
+  readonly ownsEntryBracket?: (entry: Order | EnforcedRiskWorkingEntry) => boolean;
 }
 
 export type EnforcedRiskAutoStop =
@@ -3902,7 +3913,7 @@ const searchAutoStop = (
     (deep, price) => (isLong ? Math.min(deep, price) : Math.max(deep, price)),
     reference,
   );
-  const owned = autoStopOwns(book, side, options.stopOrderId);
+  const owned = autoStopOwns(book, side, options.stopOrderId, options.ownsStop);
   // The walk prices the owned stops as one market stop at the price, while a host move changes only a trigger: a
   // stop-limit would keep its limit, exit there or rest unfilled past the market (review of #4207). Unknown until
   // the host replaces it with a market stop.
@@ -3934,8 +3945,10 @@ const searchAutoStop = (
       decisions.set(price, decision);
       return decision.kind === 'allow' || decision.kind === 'fits';
     }
-    const model = modelTrade(autoStopHeld(book, side, price, options.stopOrderId, open), side, policy, position, {
+    const held = autoStopHeld(book, side, price, options.stopOrderId, open, options.ownsStop);
+    const model = modelTrade(held, side, policy, position, {
       entryBracketsAt: price,
+      ...(options.ownsEntryBracket ? { entryBracketsFor: options.ownsEntryBracket } : {}),
     });
     if (model.unknown) unknownAt.add(price);
     return (
@@ -3998,11 +4011,17 @@ const searchAutoStop = (
 };
 
 /**
- * The maintainer's world (TEAL-517): every loss-side stop on the side is auto stop loss's and moved to the price, so
- * none is walked at its own trigger (a closer one would let the search run past the max loss once the host moves it
- * too, review of #4207); open, they are one whole stop there, flat the planned stop is.
+ * The maintainer's world (TEAL-517): every stop auto stop loss owns is moved to the price, so none is walked at its own
+ * trigger (a closer one would let the search run past the max loss once the host moves it too, review of #4207); open,
+ * they are one whole stop there, flat the planned stop is. Without `ownsStop` every loss-side stop on the side is owned;
+ * with it only the host's loss-side ones are, and the trader's are walked where they rest (TEAL-645).
  */
-const autoStopOwns = (book: EnforcedRiskBook, side: PositionSide, stopOrderId: string | undefined) => {
+const autoStopOwns = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  stopOrderId: string | undefined,
+  ownsStop?: (order: Order) => boolean,
+) => {
   const isLong = side === PositionSide.Long;
   const exitSide = isLong ? OrderSide.Sell : OrderSide.Buy;
   const reference = book.referencePrice ?? NaN;
@@ -4012,7 +4031,9 @@ const autoStopOwns = (book: EnforcedRiskBook, side: PositionSide, stopOrderId: s
       order.type !== OrderType.Limit &&
       order.type !== OrderType.Market &&
       (order.reduceOnly || order.close === true || order.amount === 0) &&
-      !(validPrice(order.price) && !(isLong ? order.price < reference : order.price > reference)));
+      // loss-side only, tag or not: an owned take profit's limit would otherwise read as an owned stop-limit (unknown)
+      !(validPrice(order.price) && !(isLong ? order.price < reference : order.price > reference)) &&
+      (ownsStop === undefined || ownsStop(order)));
 };
 
 const autoStopHeld = (
@@ -4021,8 +4042,9 @@ const autoStopHeld = (
   price: number,
   stopOrderId: string | undefined,
   open: boolean,
+  ownsStop?: (order: Order) => boolean,
 ): EnforcedRiskBook => {
-  const owned = autoStopOwns(book, side, stopOrderId);
+  const owned = autoStopOwns(book, side, stopOrderId, ownsStop);
   const isLong = side === PositionSide.Long;
   const kept = book.orders.filter((order) => !owned(order));
   return {
