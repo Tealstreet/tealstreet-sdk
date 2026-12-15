@@ -1546,7 +1546,15 @@ outward. Rules worth knowing:
   `autoStopBook`, with the price as the order's attached stop. `autoStopBook`
   is the book the host's send reads once its tighten has landed: every open
   loss stop on the side looser than the price (an entry's attached child
-  included) moved there at its own size, tighter ones left, nothing placed.
+  included) moved there at its own size, tighter ones left. Where every
+  standalone stop on an open side is a sized position stop
+  (`stopScope: 'position'`, a Bybit Partial) and they leave part of the
+  position uncovered, it also holds a reduce-only stop at the price for the
+  rest (`AUTO_STOP_REMAINDER_ORDER_ID`): NX's pre-entry tighten places that gap
+  stop before the send (TEAL-563). Without it every add on such a side was
+  refused `notFullyStopped` at every price, so the host never reached its
+  gap-stop branch. A side with no stop yet, a whole stop, or a stop of any
+  other scope gets nothing, as the host places nothing there.
   NX's previews decide on that same function. Entries' own brackets, unread
   brackets, the `farthestBrackets` record, reservations, a one-way order's
   closing part (`options.candidate`) and the exact rounding are therefore read
@@ -1555,6 +1563,19 @@ outward. Rules worth knowing:
   (`enforcedRiskAutoStop.gateParity.test.ts`, whose oracle is a copy of NX's
   tighten plus a separate loss walk). Without an order, the maintainer's price
   still walks one whole stop and every entry at the price (`entryBracketsAt`).
+  - **The search asks the gate only whether an order fits**
+    (`decideWithBracketOnly`'s `verdictOnly`): an order too big is
+    `exceedsMaxLoss` without solving the size the gate would cap it to, a
+    bisection of walks run for every price and size tried. Only a cap or
+    `exceedsMaxLoss` is cut short: any other refusal the venue's listed worlds
+    may clear (`EXACT_OPENING_CLEARS`) still runs the exact walk, since it can
+    turn into a cap, which the search reads as "too big", not as the refusal. The size search
+    probes each size at its nearest tick alone, then searches the chosen size
+    in full, galloping out from that tick (where a maximised size's stop sits);
+    if that full search disagrees (a fit not monotonic in distance) every size
+    is searched in full. An oversized order took ~80 ms before this, on every
+    render of the order form's views, against ~4 ms on master and ~2.4 ms after
+    it (SDK #4321 review).
   - **A refusal no size changes is returned as the gate's**
     (`{kind: 'refused', price, reason}`): an entry with no readable stop, a
     stop past the market, a side with no stop yet. The host sends with

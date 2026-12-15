@@ -2306,12 +2306,17 @@ const decideWithBracketOnly = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
   mode: EnforcedRiskGateMode = 'cap',
+  /**
+   * Only whether the order fits as it is: an order too big is refused `exceedsMaxLoss` without solving the size it
+   * caps to, which costs a bisection of walks (auto stop loss's search asks this of every price and size it tries).
+   */
+  verdictOnly = false,
 ): {
   readonly decision: EnforcedRiskDecision;
   readonly bracketStop?: number | null;
   readonly refusalAdvice?: string;
 } => {
-  const decision = exactOpening(book, candidate, decideOpening(book, candidate, mode));
+  const decision = exactOpening(book, candidate, decideOpening(book, candidate, mode, verdictOnly), verdictOnly);
   if (decision.kind !== 'fits' && decision.kind !== 'cap') return { decision };
   if (validPrice(candidate.attachedStop)) return { decision, bracketStop: candidate.attachedStop };
   const side = sideOfOrder(candidate.side);
@@ -2422,6 +2427,7 @@ const decideOpening = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
   mode: EnforcedRiskGateMode = 'cap',
+  verdictOnly = false,
 ): EnforcedRiskDecision => {
   const { policy, ctx } = book;
   if (policy.kind === 'off') return { kind: 'allow', why: 'modeOff' };
@@ -2551,6 +2557,7 @@ const decideOpening = (
 
   const lotStep = book.lotStep;
   if (!validPrice(lotStep)) return refusal('unknownSize', exposure, beforeRead);
+  if (verdictOnly) return refusal('exceedsMaxLoss', exposure, beforeRead);
   const availableSize = solveAvailableSize(exposure.openingSize, lotStep, after.maxLoss, before.committedLoss, (size) =>
     withCandidate(scaleLegs(openingLegs, size / exposure.openingSize)),
   );
@@ -2584,6 +2591,7 @@ const exactOpening = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
   decision: EnforcedRiskDecision,
+  verdictOnly = false,
 ): EnforcedRiskDecision => {
   const { policy, ctx } = book;
   if (decision.kind !== 'cap' && !(decision.kind === 'refuse' && EXACT_OPENING_CLEARS.has(decision.reason))) {
@@ -2614,7 +2622,9 @@ const exactOpening = (
   if (whole && whole.loss <= whole.maxLoss + LOSS_EPSILON) {
     return { kind: 'fits', ...pickSizes(exposure), committedLoss: whole.loss, maxLoss: whole.maxLoss };
   }
-  if (budget.steps <= 0) return decision;
+  // a cap or an order too big stays one at every size the walk below could find; another refusal may become a cap
+  const tooBig = decision.kind === 'cap' || (decision.kind === 'refuse' && decision.reason === 'exceedsMaxLoss');
+  if ((verdictOnly && tooBig) || budget.steps <= 0) return decision;
   const lotStep = book.lotStep;
   if (!validPrice(lotStep)) return decision;
   const sizeOf = (lots: number) => roundToNearestMultipleDown(lots * lotStep, lotStep);
@@ -3687,10 +3697,33 @@ const searchStopTick = (
   tick: number,
   isLong: boolean,
   fitsAt: (price: number) => boolean,
+  /** The answer is expected next to `near` (a size just maximised): gallop out from it instead of in from `far`. */
+  fromNear = false,
 ): number | null => {
   let near = nearBound;
   let far = farBound;
   if (!(near > 0) || !fitsAt(near)) return null;
+  if (fromNear) {
+    // whole ticks out from `near`, doubling, until one does not fit; then bisect between the last fit and it
+    const ticksToFar = Math.round(Math.abs(far - near) / tick);
+    const at = (ticks: number) =>
+      roundToNearestMultiple(isLong ? nearBound - ticks * tick : nearBound + ticks * tick, tick);
+    let fit = 0;
+    let fail = -1;
+    for (let step = 1; fail < 0; step *= 2) {
+      const ticks = Math.min(fit + step, ticksToFar);
+      if (fitsAt(at(ticks))) {
+        fit = ticks;
+        if (ticks === ticksToFar) return at(ticks);
+      } else fail = ticks;
+    }
+    while (fail - fit > 1) {
+      const mid = Math.floor((fit + fail) / 2);
+      if (fitsAt(at(mid))) fit = mid;
+      else fail = mid;
+    }
+    return at(fit);
+  }
   if (fitsAt(far)) return far;
   for (let i = 0; i < 100 && Math.abs(near - far) > tick / 10; i++) {
     const mid = (near + far) / 2;
@@ -3800,7 +3833,8 @@ const withNoFitReason = <R extends EnforcedRiskAutoStop | EnforcedRiskAutoStopRe
   const bare = (): R => (result.kind === 'none' ? ({ kind: 'none', reason: result.reason } as R) : result);
   if (!ownRoom) return bare();
   if ((options.candidateLegs ?? []).length === 0) return { kind: 'none', reason: 'pastMaxLoss' };
-  const alone = searchAutoStop(book, side, { ...options, candidateLegs: undefined });
+  // whether the trade alone has room, not where its stop is: its nearest tick settles it
+  const alone = searchAutoStop(book, side, { ...options, candidateLegs: undefined }, true);
   return alone.kind === 'none' && alone.reason === 'noFit' ? { kind: 'none', reason: 'pastMaxLoss' } : bare();
 };
 
@@ -3809,6 +3843,13 @@ const searchAutoStop = (
   book: EnforcedRiskBook,
   side: PositionSide,
   options: EnforcedRiskAutoStopOptions,
+  /**
+   * Whether any stop fits, not where the farthest one is: only the nearest tick is tried, so a `price` answer is that
+   * tick. Where the fit is monotonic in distance it answers `price` exactly when the full search does.
+   */
+  nearestOnly = false,
+  /** The farthest stop is expected next to the nearest tick (a size just maximised), so the search starts there. */
+  fromNear = false,
 ): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused => {
   const none = (reason: Extract<EnforcedRiskAutoStop, { kind: 'none' }>['reason']): EnforcedRiskAutoStop => ({
     kind: 'none',
@@ -3867,10 +3908,12 @@ const searchAutoStop = (
   const unknownAt = new Set<number>();
   const fitsAt = (price: number) => {
     if (candidate) {
-      const { decision } = decideWithBracketOnly(autoStopTightened(book, side, price), {
-        ...candidate,
-        attachedStop: price,
-      });
+      const { decision } = decideWithBracketOnly(
+        autoStopBook(book, side, price),
+        { ...candidate, attachedStop: price },
+        'cap',
+        true,
+      );
       decisions.set(price, decision);
       return decision.kind === 'allow' || decision.kind === 'fits';
     }
@@ -3898,7 +3941,7 @@ const searchAutoStop = (
   const near = firstTickPast(deepest, tick, isLong);
   // rounded toward the market, so the far bound is itself a tick
   const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
-  const found = searchStopTick(near, far, tick, isLong, fitsAt);
+  const found = nearestOnly ? (fitsAt(near) ? near : null) : searchStopTick(near, far, tick, isLong, fitsAt, fromNear);
   if (found === null) return failed(near);
   // nearer to the market is nearer on both sides: a long's stop is higher, a short's lower
   const past = (at: number, bound: number) => (isLong ? at < bound : at > bound);
@@ -4023,14 +4066,62 @@ const autoStopTightened = (book: EnforcedRiskBook, side: PositionSide, price: nu
   };
 };
 
+/** The stop a host's tighten places for the part of an open position its sized stops leave uncovered. */
+export const AUTO_STOP_REMAINDER_ORDER_ID = 'enforced-risk-auto-stop-remainder';
+
 /**
  * The book an opening is priced on (TEAL-621): the book as the send gate reads it once the host's tighten has landed.
  * Every working loss stop on the side looser than `price` (an entry's attached child included) sits at `price`, at its
- * own size; a tighter one stays where it is; nothing is placed. `enforceOpeningRisk` on it, with the legs
- * `autoStopOpening` returned and `price` as their `attachedStop`, sends them unchanged. A host's previews decide on it.
+ * own size; a tighter one stays where it is. An open side its standalone stops only partly cover, with no whole stop,
+ * gets a position stop at `price` for the rest when every one is a sized position stop: the host stops that part before
+ * the send (its gap stop), and without it every add there would be refused as not fully stopped (re-review of #11614). `enforceOpeningRisk` on
+ * it, with the legs `autoStopOpening` returned and `price` as their `attachedStop`, sends them unchanged. A host's
+ * previews decide on it.
  */
-export const autoStopBook = (book: EnforcedRiskBook, side: PositionSide, price: number): EnforcedRiskBook =>
-  autoStopTightened(book, side, price);
+export const autoStopBook = (book: EnforcedRiskBook, side: PositionSide, price: number): EnforcedRiskBook => {
+  const tightened = autoStopTightened(book, side, price);
+  const position = sidePosition(book, side);
+  if (!position || !(position.nativeSize > 0)) return tightened;
+  const standalone = tightened.orders.filter(
+    (order) => order.symbol === book.ctx.market.symbol && guardsSide(order, side) && order.parentId === undefined,
+  );
+  // the host stops the rest only beside sized position stops (its gap stop); a side with no stop yet, a whole stop, a
+  // native conditional stop or one of unknown scope gets none, and the gate judges it as it stands
+  if (
+    standalone.length === 0 ||
+    !standalone.every((order) => order.extra?.stopScope === 'position' && order.close !== true && order.amount !== 0)
+  )
+    return tightened;
+  let covered = 0;
+  for (const order of standalone) {
+    const size = book.nativeRemaining(order);
+    // an unreadable size is left to the gate, which refuses it as unknown
+    if (!(Number.isFinite(size) && size >= 0)) return tightened;
+    covered += size;
+  }
+  const rest = position.nativeSize - covered;
+  if (!(rest > EPSILON)) return tightened;
+  const remainder: Order = {
+    id: AUTO_STOP_REMAINDER_ORDER_ID,
+    status: OrderStatus.Open,
+    symbol: book.ctx.market.symbol,
+    type: OrderType.StopLoss,
+    side: side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
+    price,
+    amount: rest,
+    filled: 0,
+    remaining: rest,
+    reduceOnly: true,
+    lastUpdate: 0,
+    // it goes with the position, as the host's gap stop does: it protects no entry that fills after a flat
+    extra: { stopScope: 'position' },
+  } as Order;
+  return {
+    ...tightened,
+    orders: [...tightened.orders, remainder],
+    nativeRemaining: (order) => (order.id === AUTO_STOP_REMAINDER_ORDER_ID ? rest : book.nativeRemaining(order)),
+  };
+};
 
 /**
  * Where liquidation sits once the order's opening part fills (TEAL-621), assuming the add posts margin at the
@@ -4101,7 +4192,8 @@ export const autoStopOpening = (
 ): EnforcedRiskAutoStopOpening => {
   const requestedSize = legs.reduce((total, leg) => total + leg.nativeSize, 0);
   // the probes only ask whether a size fits; why the whole order did not is named once, below
-  const at = (candidateLegs: readonly EnforcedRiskLeg[]) => searchAutoStop(book, side, { ...options, candidateLegs });
+  const at = (candidateLegs: readonly EnforcedRiskLeg[], nearestOnly = false, fromNear = false) =>
+    searchAutoStop(book, side, { ...options, candidateLegs }, nearestOnly, fromNear);
   const raw = at(legs);
   const whole = withNoFitReason(book, side, { ...options, candidateLegs: legs }, raw);
   if (whole.kind === 'price') return { ...whole, legs, requestedSize, sentSize: requestedSize };
@@ -4138,22 +4230,35 @@ export const autoStopOpening = (
   // smaller size than the whole order, so it is a candidate; a whole-lot order's is the order itself, which failed.
   const floorLots = Math.round(roundToNearestMultipleDown(requestedSize, lotStep) / lotStep);
   // the closing part needs no stop, so every size up to it is known to go: the search is over the opening part
-  let lo = Math.min(floorLots, Math.floor(closing / lotStep + 1e-9));
-  let hi = sizeOf(floorLots) < requestedSize * (1 - 1e-9) ? floorLots : floorLots - 1;
-  let best: Extract<EnforcedRiskAutoStop, { kind: 'price' }> | undefined;
-  let bestLegs: readonly EnforcedRiskLeg[] = [];
-  // past the probe cap the best size found so far is sent: it fits, only it may not be the largest that does
-  for (let probes = 0; lo < hi && probes < MAX_AUTO_STOP_CAP_PROBES; probes++) {
-    const mid = Math.ceil((lo + hi) / 2);
-    const tried = scaled(mid);
-    const result = tried.every((leg) => leg.nativeSize > 0) ? at(tried) : undefined;
-    if (result?.kind === 'price') {
-      lo = mid;
-      best = result;
-      bestLegs = tried;
-    } else hi = mid - 1;
-  }
-  if (!best) return closing > 0 ? closeOnly() : whole;
+  const fromLots = Math.min(floorLots, Math.floor(closing / lotStep + 1e-9));
+  const toLots = sizeOf(floorLots) < requestedSize * (1 - 1e-9) ? floorLots : floorLots - 1;
+  const largest = (nearestOnly: boolean) => {
+    let lo = fromLots;
+    let hi = toLots;
+    let best: Extract<EnforcedRiskAutoStop, { kind: 'price' }> | undefined;
+    let bestLegs: readonly EnforcedRiskLeg[] = [];
+    // past the probe cap the best size found so far is sent: it fits, only it may not be the largest that does
+    for (let probes = 0; lo < hi && probes < MAX_AUTO_STOP_CAP_PROBES; probes++) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const tried = scaled(mid);
+      const result = tried.every((leg) => leg.nativeSize > 0) ? at(tried, nearestOnly) : undefined;
+      if (result?.kind === 'price') {
+        lo = mid;
+        best = result;
+        bestLegs = tried;
+      } else hi = mid - 1;
+    }
+    return best && { best, bestLegs };
+  };
+  // A size is probed at its nearest tick alone (one gate decision, not a search over ticks: SDK #4321 review), then
+  // the size found is searched in full, out from that tick, where its stop sits once the size is the largest that
+  // fits. Where the fit is not monotonic in distance the two can disagree; then every size is searched in full, as
+  // before. Either way the legs returned are ones a full search priced.
+  const probed = largest(true);
+  const full = probed && at(probed.bestLegs, false, true);
+  const found = probed && full?.kind === 'price' ? { best: full, bestLegs: probed.bestLegs } : probed && largest(false);
+  if (!found) return closing > 0 ? closeOnly() : whole;
+  const { best, bestLegs } = found;
   const sentSize = bestLegs.reduce((total, leg) => total + leg.nativeSize, 0);
   return { ...best, legs: bestLegs, requestedSize, sentSize };
 };

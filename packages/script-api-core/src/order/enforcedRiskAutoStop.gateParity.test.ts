@@ -8,8 +8,16 @@ import type {
 
 import { describe, expect, it } from 'vitest';
 
-import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import {
+  OrderSide,
+  OrderStatus,
+  OrderStopScope,
+  OrderType,
+  PositionMode,
+  PositionSide,
+} from '@tealstreet/safe-cex/src/types';
+import {
+  AUTO_STOP_REMAINDER_ORDER_ID,
   autoStopBook,
   autoStopOpening,
   autoStopPrice,
@@ -43,7 +51,9 @@ type Options = Omit<EnforcedRiskAutoStopOptions, 'candidateLegs'>;
 
 /**
  * NX's tighten (`withTightenedStops`, `apps/web/src/order/enforcedRiskOpening.ts`): every open loss stop on the side
- * (a stop-loss or trailing stop that closes, or an entry's attached child) looser than the price moves there.
+ * (a stop-loss or trailing stop that closes, or an entry's attached child) looser than the price moves there. Where the
+ * side's standalone stops are all sized position stops that leave part of the position uncovered, NX's pre-entry tighten
+ * places a reduce-only stop for the rest at the price (`uncoveredSize` / `placeGapStop`, TEAL-563) before the send.
  */
 const hostTightened = (book: EnforcedRiskBook, side: PositionSide, price: number): EnforcedRiskBook => {
   const sell = side === Long;
@@ -54,7 +64,42 @@ const hostTightened = (book: EnforcedRiskBook, side: PositionSide, price: number
     (o.reduceOnly || o.close === true || o.amount === 0 || o.parentId !== undefined) &&
     (o.side === OrderSide.Sell) === sell;
   const looser = (o: Order) => !(o.price > 0) || (sell ? o.price < price : o.price > price);
-  return { ...book, orders: book.orders.map((o) => (lossStop(o) && looser(o) ? { ...o, price } : o)) };
+  const orders = book.orders.map((o) => (lossStop(o) && looser(o) ? { ...o, price } : o));
+  const tightened = { ...book, orders };
+  const size = book.positions
+    .filter((p) => p.side === side)
+    .reduce((sum, p) => sum + (p.extra?.contractsNative ?? 0), 0);
+  const standalone = orders.filter((o) => lossStop(o) && o.parentId === undefined);
+  const sized = (o: Order) => o.extra?.stopScope === OrderStopScope.Position && o.close !== true && o.amount !== 0;
+  if (!(size > 0) || standalone.length === 0 || !standalone.every(sized)) return tightened;
+  const rest = size - standalone.reduce((sum, o) => sum + book.nativeRemaining(o), 0);
+  if (!(rest > 1e-9)) return tightened;
+  const gap = {
+    id: AUTO_STOP_REMAINDER_ORDER_ID,
+    status: OrderStatus.Open,
+    symbol: book.ctx.market.symbol,
+    type: OrderType.StopLoss,
+    side: sell ? OrderSide.Sell : OrderSide.Buy,
+    price,
+    amount: rest,
+    filled: 0,
+    remaining: rest,
+    reduceOnly: true,
+    lastUpdate: 0,
+    extra: { stopScope: OrderStopScope.Position },
+  } as Order;
+  return {
+    ...tightened,
+    orders: [...orders, gap],
+    nativeRemaining: (o) => (o.id === gap.id ? rest : book.nativeRemaining(o)),
+  };
+};
+
+/** The core's book is the host's: the same orders, each at the same native size. */
+const expectHostBook = (core: EnforcedRiskBook, held: EnforcedRiskBook) => {
+  expect(core.orders).toEqual(held.orders);
+  for (const order of held.orders) expect(core.nativeRemaining(order)).toBeCloseTo(held.nativeRemaining(order), 12);
+  expect({ ...core, orders: [], nativeRemaining: null }).toEqual({ ...held, orders: [], nativeRemaining: null });
 };
 
 const candidateOf = (side: PositionSide, options: Options, legs: readonly EnforcedRiskLeg[], price: number) =>
@@ -76,7 +121,7 @@ const gateOf = (
   if (auto.kind === 'none') return { auto };
   const held = hostTightened(book, side, auto.price);
   // the core's book is the host's, so a host may decide its previews on it
-  expect(autoStopBook(book, side, auto.price)).toEqual(held);
+  expectHostBook(autoStopBook(book, side, auto.price), held);
   const candidate = candidateOf(side, options, auto.kind === 'price' ? auto.legs : legs, auto.price);
   return {
     auto,
@@ -363,6 +408,42 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
     });
   });
 
+  describe('7. a partly stopped side: the host stops the rest before the send (TEAL-563)', () => {
+    const partial = (size: number, price: number, id: string) =>
+      stopOrder(Long, price, size, { id, extra: { stopScope: OrderStopScope.Position } });
+
+    it('prices an add beside a sized position stop the position outgrew, rather than refusing it', () => {
+      // a Bybit Partial stop of 0.001 left behind by a chase fill: the position grew to 0.002
+      const book = enforcedRiskBook({
+        positions: [openPosition(Long, 0.002, 60_000)],
+        orders: [partial(0.001, 59_500, 'partial')],
+      });
+      const result = gateOf(book, Long, marketAt(60_000, 0.001));
+      expectSentUnchanged(result);
+      const stopped = autoStopBook(book, Long, result.auto.kind === 'price' ? result.auto.price : NaN);
+      const gap = stopped.orders.find((o) => o.id === AUTO_STOP_REMAINDER_ORDER_ID);
+      expect(gap).toMatchObject({ reduceOnly: true, extra: { stopScope: OrderStopScope.Position } });
+      expect(stopped.nativeRemaining(gap!)).toBeCloseTo(0.001, 12);
+    });
+
+    it('tops up only beside sized position stops: a stop of unknown scope still refuses as not fully stopped', () => {
+      const book = enforcedRiskBook({
+        positions: [openPosition(Long, 0.002, 60_000)],
+        orders: [stopOrder(Long, 59_500, 0.001, { id: 'unscoped' })],
+      });
+      expectGateRefusal(gateOf(book, Long, marketAt(60_000, 0.001)), 'notFullyStopped');
+    });
+
+    it('adds nothing where the sized stops already cover the position, or a whole stop does', () => {
+      const covered = enforcedRiskBook({
+        positions: [openPosition(Long, 0.002, 60_000)],
+        orders: [partial(0.001, 59_500, 'a'), partial(0.001, 59_400, 'b')],
+      });
+      expect(autoStopBook(covered, Long, 59_600).orders.map((o) => o.id)).toEqual(['a', 'b']);
+      expectSentUnchanged(gateOf(covered, Long, marketAt(60_000, 0.001)));
+    });
+  });
+
   it('a separate walk: the stop and size it returns lose no more than the max loss', () => {
     let checked = 0;
     for (let run = 0; run < 120; run++) {
@@ -410,7 +491,11 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
         });
         if (random() < 0.8) {
           const sized = random() < 0.25 ? lots(0.001 + random() * 0.1) : 0;
-          orders.push(stopOrder(side, round(reference + sign * (100 + random() * 3_000)), sized, { id: 'whole' }));
+          // half the sized stops are a venue's sized position stop (Bybit Partial), which the host's gap stop tops up
+          const scope = sized > 0 && run % 2 === 0 ? { extra: { stopScope: OrderStopScope.Position } } : {};
+          orders.push(
+            stopOrder(side, round(reference + sign * (100 + random() * 3_000)), sized, { id: 'whole', ...scope }),
+          );
         }
       }
       // one-way, a position on the other side: the order closes it first
