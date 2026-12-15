@@ -1520,6 +1520,14 @@ outward. Rules worth knowing:
   the band needs its stop past it too: the price is then one tick past the
   deepest entry, the nearest the entries allow. Never `unknown`, which NX
   does not warn on, so the side would silently keep no stop.
+- **A venue that refuses the band's edge teaches a nearer band** (TEAL-643). Bybit's short ceiling is unknown
+  and other venues may be tighter than 75%, so `autoStopMoveAfterRefusal` (`enforcedRiskAutoStopRefusal.ts`)
+  reads a refusal into `maxAdverseMoveBps`, which only tightens the band. It is a move from the reference, never
+  a price, so it still holds after the market moves. It reads only the refusal's words: Bybit's
+  `N_pcnt of base` for the side the refusal names, Hyperliquid's `N% away`, otherwise a price-distance refusal
+  (not count, precision, size or liquidation) halves the refused distance, never nearer than 25%. A named bound
+  needs no refused price; a refused price inside it teaches nothing. Every answer is nearer than both the band and
+  the refused price, so the host never resends a refused price and stops learning in a few steps.
 - **Venue support is metadata, not a list** (`enforcedRiskAutoStopVenues.ts`):
   `supportsInfinityStops` keeps a whole stop, `reduceOrdersLockPositionSize`
   cannot hold a replacement beside the old stop, everything else keeps a
