@@ -16,6 +16,7 @@
 import { isDashToken, tokenize } from '../commands/parseArgs';
 import { splitChain } from '../preprocess/tokenize';
 import {
+  BUY_SELL_MODIFIERS,
   isAnchorOffsetToken,
   isPriceAnchorToken,
   looksLikeNonSymbolToken,
@@ -38,8 +39,9 @@ export const MAX_ORDER_COMMAND_LENGTH = 4096;
 
 /**
  * A price the resident resolves against the order's own market at execution.
- * Offsets are finite and a percent offset is above -100%; an amount offset can
- * still resolve to zero or below, which the resident must refuse.
+ * Offsets are finite and a percent offset is above -100%, but an amount offset can
+ * still resolve to zero or below and a huge percent to Infinity: the resident
+ * refuses any resolved price that is not finite and positive.
  */
 export type PriceSpec =
   | { kind: 'absolute'; price: number }
@@ -72,7 +74,7 @@ export type ClassifiedOrderAction =
         | { kind: 'longs' }
         | { kind: 'shorts' }
         | { kind: 'symbol'; symbol: string; side?: 'long' | 'short' };
-      /** Absent: the whole position. */
+      /** Absent: the whole position. The resident caps it at the position, as `CloseCommand.capCloseAmount` does. */
       size?: OrderSize;
     };
 
@@ -146,7 +148,6 @@ export const UNCARRIED_ORDER_COMMANDS: ReadonlySet<string> = new Set([
   'terminate',
 ]);
 
-const BUY_SELL_MODIFIERS = ['reduce', 'po', 'best', 'at', 'stop', 'tp'] as const;
 const CLOSE_GLOBAL_TARGETS: Readonly<Record<string, 'all' | 'longs' | 'shorts'>> = {
   longs: 'longs',
   shorts: 'shorts',
@@ -380,6 +381,15 @@ function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderActi
       "A stop-loss or take-profit can't be attached to a reduce-only order. Place it as its own order.",
       'reduce',
     );
+  }
+
+  // A modifier in another case (`REDUCE`, `Po`) is never a symbol after the leading slot: the CLI
+  // refuses it as ambiguous or unknown (`assertUnambiguousOrderModifiers`), so a typo cannot pick a market.
+  const variant = args.findIndex(
+    (arg, index) => index >= 2 && arg.text !== arg.text.toLowerCase() && BUY_SELL_KEYWORDS.has(arg.text.toLowerCase()),
+  );
+  if (variant !== -1) {
+    throw unknownArgument(texts[variant], `Modifiers are lower case; use "${texts[variant].toLowerCase()}".`);
   }
 
   const leading = isSymbolCandidate(args[1], BUY_SELL_KEYWORDS);

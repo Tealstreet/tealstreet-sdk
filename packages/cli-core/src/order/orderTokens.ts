@@ -10,6 +10,9 @@
 
 export type PercentScope = 'position' | 'balance';
 
+/** The modifiers `buy` / `sell` take. Matched exactly: a case variant is never one. */
+export const BUY_SELL_MODIFIERS = ['reduce', 'po', 'best', 'at', 'stop', 'tp'] as const;
+
 /** A parsed size token. Converting it to contracts needs live market data. */
 export type OrderSize =
   | { kind: 'usd'; usd: number }
