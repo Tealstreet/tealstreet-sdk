@@ -438,6 +438,8 @@ export const calculateRiskAtPrice = (
   ordersRisk: { [orderId: string]: OrderRiskProfile[] },
   positions: Position[],
   orders: Order[],
+  /** Where `calculateOrdersRisk` starts an open position's walk; without it the walk is pivoted at entry. */
+  lastPrice?: number,
 ): {
   positionSize: number;
   positionSide: PositionSide;
@@ -469,6 +471,10 @@ export const calculateRiskAtPrice = (
     positionSize = position.contracts;
   }
 
+  // An open position's orders are walked outward from Last, so only orders between Last and the
+  // cursor have been reached; a stop trailed past entry sits between the two and must not count below Last.
+  const walkStart = positionSize !== 0 && lastPrice && lastPrice > 0 ? lastPrice : undefined;
+
   // handle case where position is not open yet
   if (positionSize === 0) {
     const lowestSellOrder = orders
@@ -499,21 +505,22 @@ export const calculateRiskAtPrice = (
   let realizedPnl = 0;
   let referencePrice = entryPrice;
   let offsetPnl = 0;
+  const pivot = walkStart ?? entryPrice;
 
   const closestOrder = orders
     ?.filter(
       (o) =>
         o.status === OrderStatus.Open &&
         o.symbol === symbol &&
-        // if we are above position we are in a profit long or loss short and only want orders below position, else opposite
-        (price > entryPrice ? o.price > entryPrice : o.price < entryPrice) &&
-        // if we are above position we are in a profit long or loss short and only want orders below us, else opposite
-        (price > entryPrice ? o.price <= price : o.price >= price) &&
+        // above the pivot we only want orders above it, else opposite
+        (price > pivot ? o.price > pivot : o.price < pivot) &&
+        // above the pivot we only want orders below us, else opposite
+        (price > pivot ? o.price <= price : o.price >= price) &&
         // order risk needs to exist to pivot off of, otherwise could be stacked stops etc that are already 0
         ordersRisk?.[o.id]?.[0],
     )
     // if above we sort from high to low to get highest order below us, else opposite
-    .sort((a, b) => (price > entryPrice ? b.price - a.price : a.price - b.price))[0];
+    .sort((a, b) => (price > pivot ? b.price - a.price : a.price - b.price))[0];
 
   if (closestOrder) {
     const orderRisk = ordersRisk?.[closestOrder.id]?.[0];

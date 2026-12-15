@@ -1799,7 +1799,10 @@ layer, and refuse rather than answer until someone measures it.
 `utils/risk.ts` (`calculateOrdersRisk`, `calculateRiskAtPrice`,
 `buildOrdersRiskMaps`) is the engine. `OrdersRiskProfilePostprocessor` writes
 its output to `store.ordersRisk`, and the chart's `OrderLineManager`,
-`RiskIndicator` and the module API read it.
+`RiskIndicator` and the module API read it. It walks an open position outward
+from Last, so `calculateRiskAtPrice` needs that `lastPrice` to know which orders
+the cursor has passed: pivoting at entry counted a short's stop trailed below
+entry as already hit anywhere below Last.
 
 Six other places compute PnL-at-price independently:
 `apps/web/src/components/riskProfiler/riskProfiler.calculations.ts` (flagged as
