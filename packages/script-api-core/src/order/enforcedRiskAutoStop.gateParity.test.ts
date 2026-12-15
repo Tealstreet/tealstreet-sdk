@@ -270,6 +270,54 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
       }
     });
 
+    // review of 9fa427f7: the close-only answer itself, where no opening lot fits at any stop
+    const expectCloseOnly = (
+      result: ReturnType<typeof gateOf>,
+      closing: number,
+      label: string,
+      reason = 'exceedsMaxLoss',
+    ) => {
+      expect(result.auto, label).toMatchObject({ kind: 'refused', reason });
+      expect(result.refuse!.send, label).toBe(false);
+      expect(result.cap!.decision, label).toMatchObject({ kind: 'refuse', reason });
+      expect(result.cap!.send, label).toBe(true);
+      if (!result.cap!.send) return;
+      expect(result.cap!.nativeSize, label).toBeCloseTo(closing, 9);
+      expect(
+        result.cap!.sends.reduce((total, part) => total + part.nativeSize, 0),
+        label,
+      ).toBeCloseTo(closing, 9);
+    };
+
+    it('answers a flip whose opening fits no lot with its close alone (B1, no lot fits)', () => {
+      const flip = () =>
+        enforcedRiskBook({ ...withStop(Short, 0.5, 60_000, 61_000), maxLoss: { kind: 'amount', value: 0.05 } });
+      const buy = { candidate: { side: OrderSide.Buy } };
+      for (const size of [0.6, 0.7, 1]) {
+        expectCloseOnly(gateOf(flip(), Long, marketAt(60_000, size), buy), 0.5, `${size}`);
+      }
+    });
+
+    it('answers a flip whose opening side is already past its max loss with its close alone (B1, pastMaxLoss)', () => {
+      // a resting buy alone costs the long side more than its $0.05 max loss at any stop (its fees), so the trade is
+      // past its max loss before the order adds anything (`pastMaxLoss`); it closes 0.2 of the short first, so the
+      // order's own close is the other 0.3
+      const flip = () =>
+        enforcedRiskBook({
+          ...withStop(Short, 0.5, 60_000, 61_000),
+          orders: [
+            stopOrder(Short, 61_000, 0, { id: 'whole' }),
+            limitEntry(Long, 59_000, 0.2, { id: 'deep', stopLoss: 40_000 }),
+          ],
+          maxLoss: { kind: 'amount', value: 0.05 },
+        });
+      const buy = { candidate: { side: OrderSide.Buy } };
+      // at the nearest stop the gate's own reason: the trade is over its max loss before this order
+      for (const size of [0.6, 1]) {
+        expectCloseOnly(gateOf(flip(), Long, marketAt(60_000, size), buy), 0.3, `${size}`, 'overRisked');
+      }
+    });
+
     it('prices no stop for an order that only closes (review A2, B3)', () => {
       expect(autoStopOpening(book(), Short, marketAt(60_000, 0.05), { candidate })).toEqual({
         kind: 'none',
