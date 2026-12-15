@@ -460,19 +460,22 @@ attached Partial stop: an unfilled entry's stop is an order attribute until it f
 
 ## Partial position-mode switch
 
-`/v5/position/switch-mode` answers retCode 0 with "Partial symbols switched
-successfully, excluding symbols with open orders or positions." when some
-symbols kept their old mode. The reply names none, so the engine takes the
-symbols it sees with a working order or a non-zero position as kept.
+The switch request always names linear USDT. `/v5/position/switch-mode`
+answers retCode 0 with "Partial symbols switched successfully, excluding
+symbols with open orders or positions." when some of those symbols kept their
+old mode. The reply names none, so the engine treats the linear USDT symbols
+it sees with a working order or a non-zero position as kept.
 
 - A frame-fed engine (LOCAL page, COSIGNED, DELEGATED) sets and holds the new
-  mode only on the symbols that moved. A kept symbol keeps the mode it had and
-  its data source keeps speaking for it, so a later order or stop edit there
-  sends that symbol's own `positionIdx` (TEALSTREET-NEXT-ETK: a stop amend sent
-  `positionIdx` 1 to a one-way symbol and Bybit refused it with 10001).
-- A keyed engine re-reads positions and reads each flat symbol's mode before
-  its next write, as after any switch.
-- The command succeeds and a `setting.caution` warning names the kept symbols
-  (five, then a count) and why, in place of Bybit's text as a command error
-  (TEALSTREET-NEXT-E5Z).
-
+  mode only on the symbols that moved. A kept symbol keeps the mode it had,
+  and its data source keeps speaking for it, so a later order or stop edit
+  there sends that symbol's own `positionIdx`. In TEALSTREET-NEXT-ETK a stop
+  amend sent `positionIdx` 1 to a one-way symbol and was refused with 10001.
+  An already-set reply (110025) leaves out the same symbols, because it proves
+  nothing about the ones Bybit would skip.
+- A keyed engine re-reads positions, and reads each flat symbol's mode before
+  its next write, as it does after any switch.
+- The command succeeds. Its command error names the kept symbols (the first
+  five, then a count) and why, in place of Bybit's own text
+  (TEALSTREET-NEXT-E5Z). A Warn notice would only reach the app's log, not a
+  toast.

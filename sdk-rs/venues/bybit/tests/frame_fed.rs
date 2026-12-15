@@ -646,24 +646,38 @@ fn a_stop_amend_after_a_partial_switch_uses_the_symbols_own_mode() {
 #[test]
 fn a_partial_switch_names_the_symbols_that_kept_their_mode() {
     let h = partially_switched_to_hedge();
-    assert!(h.command_errors.is_empty(), "{:?}", h.command_errors);
-    let warning = h
-        .notices
-        .iter()
-        .find_map(|notice| match notice {
-            safe_cex_engine::Notice::Event(event)
-                if event.code == safe_cex_engine::log::code::SETTING_CAUTION =>
-            {
-                Some(event)
-            }
-            _ => None,
-        })
-        .expect("a setting caution");
-    assert_eq!(warning.level, safe_cex_engine::Level::Warn);
     assert_eq!(
-        warning.message,
-        "Hedge mode is on, except for BTCUSDT: Bybit keeps a symbol's position mode while it has open orders or a position. Close them, then switch again."
+        h.command_errors,
+        [(
+            1,
+            "Hedge mode is on, except for BTCUSDT: Bybit keeps a symbol's position mode while it has open orders or a position. Close them, then switch again.".to_owned()
+        )]
     );
+}
+
+// Asked again while BTCUSDT still has its position: "not modified" proves nothing about it.
+#[test]
+fn an_already_set_switch_does_not_claim_a_symbol_with_a_position() {
+    let mut h = frame_fed();
+    load(&mut h);
+    h.engine
+        .apply_frame(h.now, &one_way_position_frame(), true)
+        .unwrap();
+    h.collect();
+    h.command(Command::SetPositionMode {
+        command: 1,
+        hedged: true,
+        symbol: None,
+    });
+    let request = h.take("/v5/position/switch-mode");
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":110025,"retMsg":"Position mode is not modified","result":{}}"#,
+    );
+    assert!(matches!(h.result(1), Some(Ok(_))), "{:?}", h.result(1));
+    assert_eq!(placed_index_on(&mut h, 2, "BTCUSDT"), "0");
+    assert_eq!(placed_index_on(&mut h, 3, "ETHUSDT"), "1");
 }
 
 /// A real keyed source: public startup answered, account info loaded.

@@ -824,12 +824,17 @@ impl BybitLinear {
             .collect()
     }
 
-    /// What a partial switch left on its old mode: Bybit skips a symbol with
-    /// open orders or a position. Sorted, for the notice.
+    /// What a switch may have left on its old mode: Bybit skips a linear USDT
+    /// symbol (the only ones the request names) with open orders or a position.
     pub(crate) fn mode_switch_kept(&self, cx: &Cx<'_, Pending>) -> Vec<String> {
-        let mut kept: Vec<String> = self
-            .mode_switch_symbols(cx)
-            .into_iter()
+        let mut kept: Vec<String> = cx
+            .store
+            .markets()
+            .iter()
+            .filter(|market| {
+                self.category_for(&market.symbol) == Category::Linear && market.quote == "USDT"
+            })
+            .map(|market| market.symbol.clone())
             .filter(|symbol| {
                 cx.store.orders().iter().any(|order| {
                     order.symbol == *symbol

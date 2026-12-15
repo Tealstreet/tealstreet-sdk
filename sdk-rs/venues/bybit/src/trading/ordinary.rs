@@ -2639,7 +2639,11 @@ impl BybitLinear {
     fn satisfied_effects(&mut self, cx: &mut Cx<'_, Pending>, call: &Call) {
         match call {
             Call::Leverage { symbol, leverage } => self.apply_leverage(cx, symbol, *leverage),
-            Call::PositionMode { hedged } => self.apply_position_mode(cx, *hedged, &[]),
+            // Bybit's "not modified" proves nothing about symbols it would skip.
+            Call::PositionMode { hedged } => {
+                let kept = self.mode_switch_kept(cx);
+                self.apply_position_mode(cx, *hedged, &kept);
+            }
             Call::MarginMode { isolated } => self.apply_margin_mode(cx, *isolated),
             Call::PartialStop { .. } => self.schedule_partial_stop_refresh(cx),
             // Already gone when we canceled it: a refused replacement never puts it back.
@@ -3167,10 +3171,9 @@ impl BybitLinear {
                 };
                 self.apply_position_mode(cx, *hedged, &kept);
                 if partial {
-                    cx.notice(
-                        safe_cex_engine::Level::Warn,
-                        safe_cex_engine::log::code::SETTING_CAUTION,
-                        partial_mode_switch_notice(*hedged, &kept),
+                    cx.command_error(
+                        context_command(context),
+                        partial_mode_switch_message(*hedged, &kept),
                     );
                 }
                 Decision::Next(Vec::new())
@@ -3208,7 +3211,7 @@ impl BybitLinear {
 
 /// Bybit's partial reply names no symbols; the kept ones are what this
 /// engine saw with open orders or a position.
-fn partial_mode_switch_notice(hedged: bool, kept: &[String]) -> String {
+fn partial_mode_switch_message(hedged: bool, kept: &[String]) -> String {
     const NAMED: usize = 5;
     let mode = if hedged { "Hedge" } else { "One-way" };
     let except = match kept.len() {

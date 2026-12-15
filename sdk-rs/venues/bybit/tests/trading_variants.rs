@@ -4613,7 +4613,7 @@ fn legacy_position_mode_switch_uses_linear_usdt_even_with_an_inverse_symbol() {
 }
 
 // B4: retCode 0, but symbols with open orders or positions kept the old mode
-// (TEALSTREET-NEXT-E5Z): a warning naming them, not a command error.
+// (TEALSTREET-NEXT-E5Z): the command error names them and says why, not Bybit's text.
 #[test]
 fn a_partial_position_mode_switch_names_the_symbols_it_kept() {
     let mut h = ready(Variant::Demo);
@@ -4632,24 +4632,11 @@ fn a_partial_position_mode_switch_names_the_symbols_it_kept() {
         r#"{"retCode":0,"retMsg":"Partial symbols switched successfully, excluding symbols with open orders or positions.","result":{}}"#,
     );
     assert!(matches!(h.result(1), Some(Ok(_))), "{:?}", h.result(1));
-    assert!(h.command_errors.is_empty(), "{:?}", h.command_errors);
-    let warnings: Vec<_> = h
-        .notices
-        .iter()
-        .filter_map(|notice| match notice {
-            safe_cex_engine::Notice::Event(event)
-                if event.code == safe_cex_engine::log::code::SETTING_CAUTION =>
-            {
-                Some((event.level, event.message.as_str()))
-            }
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        warnings,
+        h.command_errors,
         [(
-            safe_cex_engine::Level::Warn,
-            "Hedge mode is on, except for BTCUSDT: Bybit keeps a symbol's position mode while it has open orders or a position. Close them, then switch again."
+            1,
+            "Hedge mode is on, except for BTCUSDT: Bybit keeps a symbol's position mode while it has open orders or a position. Close them, then switch again.".to_owned()
         )]
     );
     // The re-read after the switch finds BTCUSDT still one-way.
