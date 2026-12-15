@@ -374,6 +374,10 @@ router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), s
   fails if a classified command places different orders, or if a grammar refusal
   is one the CLI accepts. It lists markets spelled like modifiers and close selectors,
   because a keyword read as a market is the misparse it exists to catch.
+- **A price amount offset adds with safe-math `add` on both CLI paths**: `processPrice`
+  (`at +0.005`) and the preprocessor's anchor fold (`$last +0.005`). The two forms
+  share one `PriceSpec`, and float addition at a half tick rounds a whole tick away,
+  so neither path, nor the resident, may add the offset with plain `+`.
 - It is stricter than the CLI on purpose: no focused symbol, one market per action,
   only the `$last`/`$bid`/`$ask`/`$mark`/`$index` anchors (read from the ORDER's
   market, since a trigger has no focus), and only `;` chains. `webhook/webhookGuard.ts`

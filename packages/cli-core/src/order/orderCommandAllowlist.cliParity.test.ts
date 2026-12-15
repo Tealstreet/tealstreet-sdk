@@ -13,6 +13,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../com
 import { TradingBaseCommand } from '../commands/trading/TradingBaseCommand';
 import { MemoryPreprocessStore } from '../preprocess/memoryStore';
 import { preprocessCommand } from '../preprocess/preprocess';
+import { add } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { prepareCliOrder } from './prepareCliOrder';
 import { BUY_SELL_MODIFIERS, CLOSE_SELECTOR_WORDS } from './orderTokens';
 import { resolveCompleteMarketSymbol } from '../utils/resolveMarketSymbol';
@@ -47,6 +48,8 @@ const TICKERS: Record<string, { symbol: string; last: number; bid: number; ask: 
     SHORTUSDT: { symbol: 'SHORTUSDT', last: 1, bid: 0.99, ask: 1.01, mark: 1, index: 1 },
     ALLUSDT: { symbol: 'ALLUSDT', last: 1, bid: 0.99, ask: 1.01, mark: 1, index: 1 },
     LONGSUSDT: { symbol: 'LONGSUSDT', last: 1, bid: 0.99, ask: 1.01, mark: 1, index: 1 },
+    // A half-tick offset here rounds a tick apart under float and decimal addition.
+    TICKUSDT: { symbol: 'TICKUSDT', last: 0.03, bid: 0.03, ask: 0.04, mark: 0.03, index: 0.03 },
   };
 
 function position(side: PositionSide, contracts: number, positionMode = PositionMode.OneWay): Position {
@@ -76,6 +79,7 @@ const MARKETS = [
     quote: 'USDT',
     precision: { amount: 1, price: 0.0001 },
   })),
+  { symbol: 'TICKUSDT', base: 'TICK', quote: 'USDT', precision: { amount: 1, price: 0.01 } },
 ] as unknown as Market[];
 
 /** The resident's resolver stands in as the CLI's: the symbol as written, matched to a listed market. */
@@ -169,7 +173,7 @@ function resolvePrice(spec: PriceSpec, symbol: string): number {
     ? base
     : offset.kind === 'percent'
       ? base + base * (offset.percent / 100)
-      : base + offset.amount;
+      : add(base, offset.amount);
   if (!(price > 0) || !Number.isFinite(price)) throw new Error(`price ${price} is not positive`);
   return price;
 }
@@ -421,6 +425,10 @@ describe('classifier and CLI agree', () => {
     'close all 200%',
     'buy BTCUSDT 0.01',
     'buy $100 BTCUSDT stop -1%',
+    'buy TICKUSDT $100 at +0.005',
+    'buy TICKUSDT $100 at $last +0.005',
+    'sell TICKUSDT $100 stop $last +0.005 tp $bid -0.005',
+    'sell TICKUSDT $100 stop +0.005 tp -0.005',
   ])('%s', async (line) => {
     for (const account of Object.keys(ACCOUNTS)) expect(await compare(line, account)).toBeUndefined();
   });

@@ -313,7 +313,8 @@ export function substituteTokens(
     }
 
     // Price anchor with offset → combine. Absolute offsets (`+100`,
-    // `-50.5`) add directly; percent offsets (`+1%`, `-1.1%`) resolve
+    // `-50.5`) add decimal-safely, as `processPrice` does for `at +100`;
+    // percent offsets (`+1%`, `-1.1%`) resolve
     // as anchor * (1 + pct/100). Both shapes collapse to a single
     // absolute price token so downstream command parsers see one
     // number, not a price + a stray offset. Applies to $entry-family
@@ -322,14 +323,12 @@ export function substituteTokens(
     if (PRICE_ANCHOR_CONSTANTS.has(tok) && i + 1 < tokens.length && isAnchorOffsetToken(tokens[i + 1])) {
       const base = resolvePriceAnchor(tok, ctx);
       const next = tokens[i + 1];
-      let offset: number;
       if (next.endsWith('%')) {
         const pct = parseFloat(next.slice(0, -1));
-        offset = base * (pct / 100);
+        out.push(String(base + base * (pct / 100)));
       } else {
-        offset = parseFloat(next);
+        out.push(String(add(base, parseFloat(next))));
       }
-      out.push(String(base + offset));
       i++;
       continue;
     }

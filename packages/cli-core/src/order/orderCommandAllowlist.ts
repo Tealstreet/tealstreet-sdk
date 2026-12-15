@@ -43,7 +43,9 @@ export const MAX_ORDER_COMMAND_LENGTH = 4096;
  * A price the resident resolves against the order's own market at execution.
  * Offsets are finite and a percent offset is above -100%, but an amount offset can
  * still resolve to zero or below and a huge percent to Infinity: the resident
- * refuses any resolved price that is not finite and positive.
+ * refuses any resolved price that is not finite and positive. As in the CLI, an
+ * amount offset adds with safe-math `add` and a percent is `anchor + anchor * pct / 100`:
+ * at a half tick, float addition rounds a tick away.
  */
 export type PriceSpec =
   | { kind: 'absolute'; price: number }
