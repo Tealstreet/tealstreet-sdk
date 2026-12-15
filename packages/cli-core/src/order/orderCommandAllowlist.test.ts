@@ -1,0 +1,327 @@
+import { describe, expect, it } from 'vitest';
+import {
+  ACCOUNT_CHANGE_COMMANDS,
+  CARRIED_ORDER_COMMANDS,
+  MAX_ORDER_COMMAND_LENGTH,
+  UNCARRIED_ORDER_COMMANDS,
+  classifyOrderCommand,
+  type ClassifiedOrderAction,
+  type OrderCommandRefusalReason,
+} from './orderCommandAllowlist';
+import { commandRegistry } from '../commands/CommandRegistry';
+import { ensureCommandsRegistered } from '../commands/CommandExecutor';
+import { CommandCategory } from '../commands/Command';
+import { refusedOrderToken } from '../commands/parseArgs';
+
+const actions = (text: string): ClassifiedOrderAction[] => {
+  const result = classifyOrderCommand(text);
+  if (!result.ok) throw new Error(`refused: ${JSON.stringify(result.refusal)}`);
+  return result.actions;
+};
+const refusal = (text: string) => {
+  const result = classifyOrderCommand(text);
+  if (result.ok) throw new Error(`classified: ${JSON.stringify(result.actions)}`);
+  return result.refusal;
+};
+
+const usd = (amount: number) => ({ kind: 'usd', usd: amount }) as const;
+const market = { kind: 'market' } as const;
+const order = (side: 'buy' | 'sell', symbol: string, extra: Partial<ClassifiedOrderAction> = {}) => ({
+  kind: 'order',
+  side,
+  symbol,
+  size: usd(100),
+  entry: market,
+  reduceOnly: false,
+  postOnly: false,
+  ...extra,
+});
+
+// TEAL-566's copyable TradingView messages, as TradingView sends them once it
+// has filled `{{ticker}}`, `{{close}}` and `{{strategy.order.action}}`.
+describe('TEAL-566 examples', () => {
+  const tickers = ['BTCUSDT.P', 'BINANCE:BTCUSDT.P', 'BTCUSDT', 'BYBIT:BTCUSDT.P'];
+
+  it.each(tickers)('buy $100 {{ticker}} with %s', (ticker) => {
+    expect(actions(`buy $100 ${ticker}`)).toEqual([order('buy', ticker)]);
+  });
+
+  it.each(tickers)('sell $100 {{ticker}} with %s', (ticker) => {
+    expect(actions(`sell $100 ${ticker}`)).toEqual([order('sell', ticker)]);
+  });
+
+  it.each(['buy', 'sell'] as const)('{{strategy.order.action}} $100 {{ticker}} filled as %s', (side) => {
+    expect(actions(`${side} $100 BTCUSDT.P`)).toEqual([order(side, 'BTCUSDT.P')]);
+  });
+
+  it('close longs; buy $500 {{ticker}}', () => {
+    expect(actions('close longs; buy $500 BTCUSDT.P')).toEqual([
+      { kind: 'close', target: { kind: 'longs' } },
+      order('buy', 'BTCUSDT.P', { size: usd(500) }),
+    ]);
+  });
+
+  // The CLI refuses a symbol between a size and `at` ("Unknown argument",
+  // unknownOrderArguments.test.ts: `buy $500 SOLUSDT at 75800`), so the two
+  // limit examples as TEAL-566 writes them are refused here too. The orders
+  // the CLI does take, with the symbol first or after the price, classify.
+  it.each(['buy $100 BTCUSDT.P at 48210.5 po', 'buy $100 BTCUSDT.P at 48210.5 po stop $last -1%'])(
+    'refuses %s exactly as the CLI does',
+    (text) => {
+      expect(refusal(text)).toMatchObject({ reason: 'unknownArgument', token: 'BTCUSDT.P', segment: 0 });
+    },
+  );
+
+  it.each(['buy BTCUSDT.P $100 at 48210.5 po', 'buy $100 at 48210.5 po BTCUSDT.P'])('classifies %s', (text) => {
+    expect(actions(text)).toEqual([
+      order('buy', 'BTCUSDT.P', {
+        entry: { kind: 'limit', price: { kind: 'absolute', price: 48210.5 } },
+        postOnly: true,
+      }),
+    ]);
+  });
+
+  it.each(['buy BTCUSDT.P $100 at 48210.5 po stop $last -1%', 'buy $100 at 48210.5 po stop $last -1% BTCUSDT.P'])(
+    'classifies %s with a stop relative to the order market',
+    (text) => {
+      expect(actions(text)).toEqual([
+        order('buy', 'BTCUSDT.P', {
+          entry: { kind: 'limit', price: { kind: 'absolute', price: 48210.5 } },
+          postOnly: true,
+          stopLoss: { kind: 'relative', anchor: 'last', offset: { kind: 'percent', percent: -1 } },
+        }),
+      ]);
+    },
+  );
+
+  // The issue description's `buy {{ticker}} 0.01`: the CLI takes no bare sizes.
+  it('refuses a bare size like the CLI', () => {
+    expect(refusal('buy BTCUSDT.P 0.01')).toMatchObject({
+      reason: 'invalidSize',
+      token: '0.01',
+      message: 'Invalid size "0.01". Use $1000, 1000$, or NN% (or NN%bal / NN%pos).',
+    });
+  });
+
+  it('refuses a placeholder TradingView did not fill', () => {
+    expect(refusal('buy $100 {{ticker}}')).toMatchObject({ reason: 'unfilledPlaceholder', token: '{{ticker}}' });
+  });
+});
+
+describe('size forms', () => {
+  it.each([
+    ['buy $100 BTCUSDT', usd(100)],
+    ['buy 100$ BTCUSDT', usd(100)],
+    ['buy $12.5 BTCUSDT', usd(12.5)],
+    ['buy 50% BTCUSDT', { kind: 'percent', percent: 50, scope: 'balance', defaultScope: 'balance' }],
+    ['buy +5% BTCUSDT', { kind: 'percent', percent: 5, scope: 'balance', defaultScope: 'balance' }],
+    ['buy 50%bal BTCUSDT', { kind: 'percent', percent: 50, scope: 'balance', defaultScope: 'balance' }],
+    ['buy 50%pos BTCUSDT', { kind: 'percent', percent: 50, scope: 'position', defaultScope: 'balance' }],
+    ['buy 50% BTCUSDT reduce', { kind: 'percent', percent: 50, scope: 'position', defaultScope: 'position' }],
+    ['sell 25%bal BTCUSDT reduce', { kind: 'percent', percent: 25, scope: 'balance', defaultScope: 'position' }],
+  ])('%s', (text, size) => {
+    const [action] = actions(text);
+    expect(action).toMatchObject({ kind: 'order', size });
+  });
+
+  it.each([
+    ['close 50% BTCUSDT', { kind: 'percent', percent: 50, scope: 'position', defaultScope: 'position' }],
+    ['close $250 BTCUSDT', usd(250)],
+    ['close longs 50%bal', { kind: 'percent', percent: 50, scope: 'balance', defaultScope: 'position' }],
+  ])('%s', (text, size) => {
+    expect(actions(text)[0]).toMatchObject({ kind: 'close', size });
+  });
+
+  it.each(['buy -5% BTCUSDT', 'buy 0% BTCUSDT', 'buy $0 BTCUSDT', `buy $${'9'.repeat(400)} BTCUSDT`, 'buy 5 BTCUSDT'])(
+    'refuses %s',
+    (text) => {
+      expect(['invalidSize', 'unknownArgument']).toContain(refusal(text).reason);
+    },
+  );
+});
+
+describe('price forms', () => {
+  const stopOf = (operand: string) => {
+    const [action] = actions(`buy $100 BTCUSDT stop ${operand}`);
+    return action.kind === 'order' ? action.stopLoss : undefined;
+  };
+
+  it.each([
+    ['47000', { kind: 'absolute', price: 47000 }],
+    ['$47000.5', { kind: 'absolute', price: 47000.5 }],
+    ['1%', { kind: 'relative', anchor: 'last', offset: { kind: 'percent', percent: 1 } }],
+    ['+100', { kind: 'relative', anchor: 'last', offset: { kind: 'amount', amount: 100 } }],
+    ['$last', { kind: 'relative', anchor: 'last' }],
+    ['$last -1%', { kind: 'relative', anchor: 'last', offset: { kind: 'percent', percent: -1 } }],
+    ['$bid +5', { kind: 'relative', anchor: 'bid', offset: { kind: 'amount', amount: 5 } }],
+    ['$ask -0.5%', { kind: 'relative', anchor: 'ask', offset: { kind: 'percent', percent: -0.5 } }],
+    ['$mark', { kind: 'relative', anchor: 'mark' }],
+    ['$index +1%', { kind: 'relative', anchor: 'index', offset: { kind: 'percent', percent: 1 } }],
+  ])('stop %s', (operand, spec) => {
+    expect(stopOf(operand)).toEqual(spec);
+  });
+
+  it('carries at, best, tp, po and reduce', () => {
+    expect(actions('sell BTCUSDT $100 at 52000 tp 48000 stop 53000')[0]).toEqual(
+      order('sell', 'BTCUSDT', {
+        entry: { kind: 'limit', price: { kind: 'absolute', price: 52000 } },
+        stopLoss: { kind: 'absolute', price: 53000 },
+        takeProfit: { kind: 'absolute', price: 48000 },
+      }),
+    );
+    expect(actions('buy $100 best po BTCUSDT')[0]).toEqual(
+      order('buy', 'BTCUSDT', { entry: { kind: 'best' }, postOnly: true }),
+    );
+    expect(actions('sell $100 BTCUSDT reduce')[0]).toEqual(order('sell', 'BTCUSDT', { reduceOnly: true }));
+  });
+
+  it.each([
+    ['buy $100 BTCUSDT stop -1%', 'unknownArgument'],
+    ['buy $100 BTCUSDT stop', 'missingPrice'],
+    ['buy $100 BTCUSDT stop 0', 'invalidPrice'],
+    ['buy BTCUSDT $100 at 50000 stop po', 'invalidPrice'],
+    ['buy $100 BTCUSDT stop $entry -1%', 'unsupportedPrice'],
+    ['buy $100 BTCUSDT stop $mid', 'unsupportedPrice'],
+    ['buy $100 BTCUSDT stop $roe25', 'unsupportedPrice'],
+    ['buy $100 BTCUSDT stop $last 1%', 'unknownArgument'],
+    ['buy $100 BTCUSDT $last', 'unknownArgument'],
+    ['buy $100 at BTCUSDT', 'missingSymbol'],
+  ] as const)('refuses %s as %s', (text, reason) => {
+    expect(refusal(text).reason).toBe(reason);
+  });
+});
+
+describe('close forms', () => {
+  it.each([
+    ['close longs', { kind: 'longs' }],
+    ['close SHORTS', { kind: 'shorts' }],
+    ['close allpos', { kind: 'all' }],
+    ['close all', { kind: 'all' }],
+    ['c longs', { kind: 'longs' }],
+    ['close BTCUSDT', { kind: 'symbol', symbol: 'BTCUSDT' }],
+    ['close long BTCUSDT', { kind: 'symbol', symbol: 'BTCUSDT', side: 'long' }],
+    ['close short BINANCE:BTCUSDT.P 50%', { kind: 'symbol', symbol: 'BINANCE:BTCUSDT.P', side: 'short' }],
+  ])('%s', (text, target) => {
+    expect(actions(text)[0]).toMatchObject({ kind: 'close', target });
+  });
+
+  it.each([
+    ['close', 'missingSymbol'],
+    ['close 50%', 'missingSymbol'],
+    ['close long', 'missingSymbol'],
+    ['close long short', 'conflictingModifiers'],
+    ['close longs BTCUSDT', 'unknownArgument'],
+    ['close BTCUSDT ETHUSDT', 'symbolList'],
+    ['close BTCUSDT,ETHUSDT', 'symbolList'],
+    ['close BTCUSDT 50% 25%', 'unknownArgument'],
+    ['close BTCUSDT sl=1', 'unknownArgument'],
+    ['close BTCUSDT -5', 'unknownArgument'],
+  ] as const)('refuses %s as %s', (text, reason) => {
+    expect(refusal(text).reason).toBe(reason);
+  });
+});
+
+describe('refusals are typed', () => {
+  it.each([
+    ['', 'empty'],
+    [' ; ; ', 'empty'],
+    ['x'.repeat(MAX_ORDER_COMMAND_LENGTH + 1), 'tooLarge'],
+    ['buy $100 BTCUSDT & sell $100 BTCUSDT', 'notOrderCommand'],
+    ['repeat 2 (buy $100 BTCUSDT)', 'notOrderCommand'],
+    ['@o = buy $100 BTCUSDT', 'notOrderCommand'],
+    ['buy @size BTCUSDT', 'notOrderCommand'],
+    ['buy $size BTCUSDT', 'notOrderCommand'],
+    ['buy "$100" BTCUSDT', 'notOrderCommand'],
+    ['sleep 5s; buy $100 BTCUSDT', 'notOrderCommand'],
+    ['set ro; buy $100 BTCUSDT', 'notOrderCommand'],
+    ['loop longs: close', 'notOrderCommand'],
+    ['myalias', 'notOrderCommand'],
+    ['accounts list', 'notOrderCommand'],
+    ['retry 3 buy $100 BTCUSDT', 'resends'],
+    ['lev 50 BTCUSDT', 'accountChange'],
+    ['marginmode isolated BTCUSDT', 'accountChange'],
+    ['twap buy $500 BTCUSDT into 5 over 10', 'notCarried'],
+    ['cancel all', 'notCarried'],
+    ['buy $100', 'missingSymbol'],
+    ['buy BTCUSDT', 'missingSize'],
+    ['buy BTCUSDT,ETHUSDT $100', 'symbolList'],
+    ['buy $100 BTC%USDT', 'invalidSymbol'],
+    [`buy $100 ${'A'.repeat(41)}`, 'invalidSymbol'],
+    ['buy $100 BTCUSDT po', 'conflictingModifiers'],
+    ['buy $100 BTCUSDT reduce stop 1%', 'conflictingModifiers'],
+    ['buy $100 BTCUSDT tp 1 tp 2', 'duplicateModifier'],
+    ['buy $100 best at 5 BTCUSDT', 'duplicateModifier'],
+    ['buy $100 BTCUSDT 48000', 'unknownArgument'],
+    ['buy $100 BTCUSDT --force', 'unknownArgument'],
+    ['buy $100 BTCUSDT tp=51000', 'unknownArgument'],
+  ] as [string, OrderCommandRefusalReason][])('%s -> %s', (text, reason) => {
+    const refused = refusal(text);
+    expect(refused.reason).toBe(reason);
+    expect(typeof refused.message).toBe('string');
+  });
+
+  it('names the refused segment and refuses the whole chain', () => {
+    expect(refusal('buy $100 BTCUSDT; lev 5; sell $100 BTCUSDT')).toMatchObject({
+      reason: 'accountChange',
+      segment: 1,
+      token: 'lev',
+    });
+  });
+
+  it('refuses a non-string without throwing', () => {
+    expect(classifyOrderCommand(undefined as unknown as string)).toMatchObject({
+      ok: false,
+      refusal: { reason: 'empty' },
+    });
+  });
+});
+
+// The allowlist names commands by hand, so it is pinned to the registry.
+describe('the allowlist matches the command registry', () => {
+  ensureCommandsRegistered();
+  const namesOf = (name: string) => {
+    const command = commandRegistry.find(name);
+    if (!command) throw new Error(`${name} is not registered`);
+    return [command.name, ...command.aliases].map((alias) => alias.toLowerCase());
+  };
+  // Trading commands that only read. A new trading command must be placed in one of these sets.
+  const READ_ONLY = [
+    'orders',
+    'positions',
+    'position',
+    'margin',
+    'max',
+    'last-price',
+    'mark-price',
+    'index-price',
+    'chart',
+    'chasers',
+  ];
+
+  it('carries buy, sell and close under every registered name', () => {
+    const expected = Object.fromEntries(
+      ['buy', 'sell', 'close'].flatMap((name) => namesOf(name).map((alias) => [alias, name])),
+    );
+    expect(CARRIED_ORDER_COMMANDS).toEqual(expected);
+  });
+
+  it('refuses leverage and margin mode under every registered name', () => {
+    expect([...ACCOUNT_CHANGE_COMMANDS].sort()).toEqual([...namesOf('leverage'), ...namesOf('marginmode')].sort());
+  });
+
+  it('classifies every registered trading command', () => {
+    const uncarried = new Set<string>();
+    for (const command of commandRegistry.getByCategory(CommandCategory.Trading)) {
+      const name = command.name.toLowerCase();
+      if (name in CARRIED_ORDER_COMMANDS || ACCOUNT_CHANGE_COMMANDS.has(name) || READ_ONLY.includes(name)) continue;
+      namesOf(name).forEach((alias) => uncarried.add(alias));
+    }
+    // `kill` is a utility command that stops running algos, so it is refused with them.
+    namesOf('kill').forEach((alias) => uncarried.add(alias));
+    expect([...UNCARRIED_ORDER_COMMANDS].sort()).toEqual([...uncarried].sort());
+  });
+
+  it('refuses dash tokens for every carried command, as the executor does', () => {
+    for (const name of ['buy', 'sell', 'close']) expect(refusedOrderToken(name, `${name} -1`)).toBeDefined();
+  });
+});

@@ -7,12 +7,7 @@ import { buildSubstituteOperandResolver, tryEvalMathToken } from './math';
 import { evaluateLiveVarSource } from './reactiveVars';
 import { resolveTrackedVar } from './trackedVars';
 import type { PreprocessContext } from './types';
-import {
-  POSITION_PRICE_ANCHORS,
-  TICKER_PRICE_ANCHORS,
-  isAnchorOffsetToken,
-  isRoeToken,
-} from '../order/orderTokens';
+import { POSITION_PRICE_ANCHORS, TICKER_PRICE_ANCHORS, isAnchorOffsetToken, isRoeToken } from '../order/orderTokens';
 
 /**
  * Commands with special substitution rules:
