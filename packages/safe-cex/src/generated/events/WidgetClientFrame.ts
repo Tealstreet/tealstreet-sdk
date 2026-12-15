@@ -2,7 +2,7 @@
 import type { PrivacyReport } from "./PrivacyReport";
 
 /**
- * Client frames, after `rpc.auth`.
+ * Client frames, after `rpc.auth`. `Debug` never prints the push token.
  */
 export type WidgetClientFrame = { "type": "widget.register", 
 /**
