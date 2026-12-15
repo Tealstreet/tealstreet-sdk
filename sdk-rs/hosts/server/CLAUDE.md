@@ -273,6 +273,9 @@ An actualMode `delegated` confirmation also carries boolean `returnsInPlace`
 (`Account.link.is_some()`): true means a Cosigned choice returns the account in place
 with its algos running (AGT-383); false means it is released and rebuilt. Cosigned
 confirmations omit it; clients treat absence (older boxes) as false.
+Every confirmation carries `accountDigest`, `notify_scope().account_digest`: the
+id realtime events and host notifications name the account by (the REALTIME_EVENTS_v1
+Phase 0 account join). Clients keep it with their account; absence means an older box.
 A `releaseInPlaceOnly` init (the page promised the algos keep running) refuses a
 resident with no link with transient `mode_transition_changed` and changes nothing.
 Socket handover and possession verification precede any transition. A verified

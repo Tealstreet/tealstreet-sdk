@@ -1190,7 +1190,8 @@ async fn a_delegated_confirmation_says_whether_a_cosigned_choice_returns_the_acc
                 signing_modes(&frames),
                 vec![
                     json!({"version":1,"requestedMode":"delegated","actualMode":"delegated",
-                    "attached":true,"reason":"requested","returnsInPlace":true})
+                    "attached":true,"reason":"requested","returnsInPlace":true,
+                    "accountDigest":f.account.notify_scope().account_digest})
                 ]
             );
 
@@ -1217,7 +1218,8 @@ async fn a_delegated_confirmation_says_whether_a_cosigned_choice_returns_the_acc
                 after
                     .iter()
                     .all(|data| data["actualMode"] == "cosigned"
-                        && data.get("returnsInPlace").is_none()),
+                        && data.get("returnsInPlace").is_none()
+                        && data["accountDigest"] == joined.notify_scope().account_digest),
                 "a Cosigned confirmation carries no returnsInPlace: {after:?}"
             );
             registry.dispose(&joined, Disposal::PageDisposed);
@@ -1263,7 +1265,8 @@ async fn an_account_built_delegated_says_a_cosigned_choice_does_not_return_it_in
                 signing_modes(&frames),
                 vec![
                     json!({"version":1,"requestedMode":"delegated","actualMode":"delegated",
-                    "attached":true,"reason":"requested","returnsInPlace":false})
+                    "attached":true,"reason":"requested","returnsInPlace":false,
+                    "accountDigest":account.notify_scope().account_digest})
                 ]
             );
             registry.dispose(&account, Disposal::PageDisposed);
