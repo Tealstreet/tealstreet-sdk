@@ -527,7 +527,7 @@ describe('calculateRiskAtPrice', () => {
     expect(result).toBeNull();
   });
 
-  // Ryan's Hyperliquid book: a short whose stop was trailed below entry, with Last below the stop.
+  // A reported Hyperliquid book: a short whose stop was trailed below entry, with Last below the stop.
   describe('short with a stop trailed below entry and Last below the stop', () => {
     const lastPrice = 44548;
     const positions: Position[] = [
