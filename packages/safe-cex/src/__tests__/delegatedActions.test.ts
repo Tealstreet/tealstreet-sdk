@@ -377,6 +377,14 @@ describe('DELEGATED versioned actions', () => {
       box.close();
     }
   });
+  it('accepts only the closed attached stop scopes on a placement', () => {
+    // TEAL-644: Auto SL entries ask Bybit for one whole-position stop.
+    const entry = { symbol: 'BTCUSDT', type: 'limit', side: 'buy', amount: 0.001, price: 50000, stopLoss: 49000 };
+    for (const attachedStopScope of ['position', 'order'])
+      expect(isDelegatedAction({ kind: 'place', orders: [{ ...entry, attachedStopScope }] })).toBe(true);
+    for (const attachedStopScope of ['Position', 'full', '', 1, null])
+      expect(isDelegatedAction({ kind: 'place', orders: [{ ...entry, attachedStopScope }] })).toBe(false);
+  });
   it('does not accept a placement receipt, wrong version or another action result', async () => {
     const f = setup();
     const box = await DelegatedOutbox.open(f.options);

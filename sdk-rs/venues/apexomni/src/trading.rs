@@ -486,6 +486,7 @@ fn replacement(
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
     };
     if let Some(price) = price {
         if target.parent_id.is_some() || id != base_id {

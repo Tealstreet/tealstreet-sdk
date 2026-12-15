@@ -78,6 +78,10 @@ DELEGATED receipts carry it too (`DELEGATED_LEG_ROLES` on since the router accep
 Hosted `callMethod:done` errors already forward the engine error with roles, so readers of
 those frames must stay lenient: an unknown `role` drops only itself, never the leg or list.
 
+`PlaceOrderOpts.attachedStopScope` (`'position' | 'order'`, TEAL-644) asks for an entry's attached
+stop to cover the whole position or only that order. Only Bybit linear/inverse acts on it; every other
+venue ignores it, and absent keeps each venue's default. DELEGATED placements accept it.
+
 `Market.reduceOnlyMarket` (TEAL-477) is required in Rust and optional in TypeScript, so
 callers' existing Market literals stay valid; absent reads false. Read it per market with
 `reduceOnlyMarket(market)`, not from a host venue table. Venue/API evidence and

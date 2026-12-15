@@ -1324,6 +1324,7 @@ impl PhemexPerpetuals {
             bybit_bbo: None,
             bybit_slippage_tolerance_ticks: None,
             implied_volatility: None,
+            attached_stop_scope: None,
         };
         let stop = self.stop_protect(cx, &opts, parent, child, original_tp, original_sl)?;
         let mut replacement = self.place_plan(cx, vec![opts])?;

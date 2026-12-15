@@ -34,8 +34,9 @@ place and expired options stay inactive (TEAL-425). See
 [`README.md`](README.md#option-listing-teal-425).
 
 Linear and inverse entries send attached legs as `tpslMode: Partial` on every lot, so each
-stop covers only its own order; HyroTrader ignores `tpslMode` and stays Full. See
-[`README.md`](README.md#attached-stops-are-order-scoped-teal-478).
+stop covers only its own order, unless the caller sets `attachedStopScope: 'position'`
+(TEAL-644), which sends them Full on the first lot and remainder only; HyroTrader ignores
+`tpslMode` and stays Full. See [`README.md`](README.md#attached-stops-are-order-scoped-teal-478).
 
 Bybit positional TP/SL uses Set Trading Stop, which has no orderLinkId field. Entry-attached SL/TP has
 no independently selectable child ID; the create-order orderLinkId belongs to the entry. Other adapters'

@@ -411,6 +411,7 @@ pub fn order() -> safe_cex_engine::model::PlaceOrderOpts {
         max_slippage_pct: None,
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
+        attached_stop_scope: None,
     }
 }
 
