@@ -1217,8 +1217,9 @@ pub enum WidgetClientFrame {
         /// The WidgetKit push token (iOS 26+), lowercase hex; null before iOS 26.
         #[serde(rename = "pushToken")]
         push_token: Option<String>,
-        /// The account digests the widget shows (the Phase 0 account join).
-        accounts: Vec<String>,
+        /// The accounts the widget shows: the Phase 0 account join's digest and
+        /// the venue, so the summary can name an account no box has reported yet.
+        accounts: Vec<AccountRef>,
         privacy: PrivacyReport,
         /// Mint a new credential, revoking the old one.
         #[serde(rename = "newCredential", default)]
@@ -1389,7 +1390,10 @@ impl WidgetClientFrame {
                     Invalid::Hex,
                 )?;
                 check(accounts.len() <= MAX_ACCOUNTS, Invalid::Bounds)?;
-                check(accounts.iter().all(|d| valid_digest(d)), Invalid::Account)?;
+                for account in accounts {
+                    check(valid_digest(&account.digest), Invalid::Account)?;
+                    check(valid_venue(&account.venue), Invalid::Venue)?;
+                }
                 privacy.validate()
             }
             Self::Unregister { widget_id } => check(hex(widget_id, 32), Invalid::Id),
@@ -2068,7 +2072,7 @@ mod tests {
     fn widget_frames_use_the_gateway_socket_shape_and_validate() {
         let register: WidgetClientFrame = serde_json::from_value(json!({
             "type": "widget.register", "widgetId": "0".repeat(32), "pushToken": null,
-            "accounts": ["b".repeat(64)], "privacy": {"privacyMode": false, "profileHash": "d".repeat(64)}
+            "accounts": [{"digest": "b".repeat(64), "venue": "bybit"}], "privacy": {"privacyMode": false, "profileHash": "d".repeat(64)}
         }))
         .unwrap();
         assert!(matches!(
@@ -2085,6 +2089,23 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(bad.validate(), Err(Invalid::Id));
+        for (account, refusal) in [
+            (
+                json!({"digest": "B".repeat(64), "venue": "bybit"}),
+                Invalid::Account,
+            ),
+            (
+                json!({"digest": "b".repeat(64), "venue": "Bybit"}),
+                Invalid::Venue,
+            ),
+        ] {
+            let frame: WidgetClientFrame = serde_json::from_value(json!({
+                "type": "widget.register", "widgetId": "0".repeat(32), "pushToken": null,
+                "accounts": [account], "privacy": {"privacyMode": false, "profileHash": "d".repeat(64)}
+            }))
+            .unwrap();
+            assert_eq!(frame.validate(), Err(refusal));
+        }
         let privacy: WidgetClientFrame = serde_json::from_value(json!({
             "type": "device.privacy", "privacyMode": true, "profileHash": "d".repeat(64)
         }))
@@ -2164,7 +2185,10 @@ mod tests {
         let register = WidgetClientFrame::Register {
             widget_id: "a".repeat(32),
             push_token: Some(push.clone()),
-            accounts: vec!["b".repeat(64)],
+            accounts: vec![AccountRef {
+                digest: "b".repeat(64),
+                venue: "bybit".into(),
+            }],
             privacy: PrivacyReport {
                 privacy_mode: false,
                 profile_hash: "c".repeat(64),
