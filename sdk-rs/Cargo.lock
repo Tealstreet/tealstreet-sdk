@@ -4140,6 +4140,7 @@ dependencies = [
  "sentry",
  "serde",
  "serde_json",
+ "tealstreet-events",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "x25519-dalek",
@@ -5347,6 +5348,18 @@ name = "target-tuple"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
+
+[[package]]
+name = "tealstreet-events"
+version = "0.1.0"
+dependencies = [
+ "safe-cex-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tealstreet-events",
+ "ts-rs",
+]
 
 [[package]]
 name = "termcolor"
