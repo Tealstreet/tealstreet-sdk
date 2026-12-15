@@ -326,6 +326,8 @@ function generator(seed: number) {
 const VERBS = ['buy', 'sell', 'b', 's', 'close', 'c', 'BUY', 'Sell', 'Close'];
 const HUGE = '9'.repeat(320);
 const BUY_SELL_TOKENS = [
+  // Every shared modifier, so one added to the CLI is generated here without a hand edit.
+  ...BUY_SELL_MODIFIERS,
   'BTCUSDT',
   'BTCUSDT',
   'ETHUSDT',

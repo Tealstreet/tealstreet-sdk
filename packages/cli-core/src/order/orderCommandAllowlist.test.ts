@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ACCOUNT_CHANGE_COMMANDS,
   CARRIED_ORDER_COMMANDS,
+  BUY_SELL_MODIFIER_MEANINGS,
   MAX_ORDER_COMMAND_LENGTH,
   UNCARRIED_ORDER_COMMANDS,
   classifyOrderCommand,
@@ -12,6 +13,7 @@ import { commandRegistry } from '../commands/CommandRegistry';
 import { ensureCommandsRegistered } from '../commands/CommandExecutor';
 import { CommandCategory } from '../commands/Command';
 import { refusedOrderToken } from '../commands/parseArgs';
+import { BUY_SELL_MODIFIERS } from './orderTokens';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -310,6 +312,21 @@ describe('refusals are typed', () => {
     expect(actions('buy REDUCE $500')).toEqual([order('buy', 'REDUCE', { size: usd(500) })]);
   });
 
+  it.each([
+    // Arithmetic is not a market: a symbol needs a letter.
+    ['buy $100 100/2', 'unknownArgument'],
+    ['close 100/2', 'unknownArgument'],
+    ['buy $100 }}', 'unfilledPlaceholder'],
+  ] as [string, OrderCommandRefusalReason][])('refuses %s as %s', (text, reason) => {
+    expect(refusal(text).reason).toBe(reason);
+  });
+
+  it('reads verbs in any case, as the registry does', () => {
+    expect(actions('BUY $100 BTCUSDT')).toEqual([order('buy', 'BTCUSDT')]);
+    expect(actions('Sell $100 BTCUSDT')).toEqual([order('sell', 'BTCUSDT')]);
+    expect(actions('CLOSE longs')).toEqual([{ kind: 'close', target: { kind: 'longs' } }]);
+  });
+
   it('names the refused segment and refuses the whole chain', () => {
     expect(refusal('buy $100 BTCUSDT; lev 5; sell $100 BTCUSDT')).toMatchObject({
       reason: 'accountChange',
@@ -369,6 +386,11 @@ describe('the allowlist matches the command registry', () => {
     // `kill` is a utility command that stops running algos, so it is refused with them.
     namesOf('kill').forEach((alias) => uncarried.add(alias));
     expect([...UNCARRIED_ORDER_COMMANDS].sort()).toEqual([...uncarried].sort());
+  });
+
+  // Typecheck already refuses a modifier with no meaning; this holds it where only tests run.
+  it('gives every shared buy/sell modifier a meaning', () => {
+    expect(Object.keys(BUY_SELL_MODIFIER_MEANINGS).sort()).toEqual([...BUY_SELL_MODIFIERS].sort());
   });
 
   it('refuses dash tokens for every carried command, as the executor does', () => {
