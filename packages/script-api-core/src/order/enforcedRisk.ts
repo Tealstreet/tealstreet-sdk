@@ -4014,7 +4014,7 @@ const searchAutoStop = (
  * The maintainer's world (TEAL-517): every stop auto stop loss owns is moved to the price, so none is walked at its own
  * trigger (a closer one would let the search run past the max loss once the host moves it too, review of #4207); open,
  * they are one whole stop there, flat the planned stop is. Without `ownsStop` every loss-side stop on the side is owned;
- * with it only the host's are, and the trader's are walked where they rest (TEAL-645).
+ * with it only the host's loss-side ones are, and the trader's are walked where they rest (TEAL-645).
  */
 const autoStopOwns = (
   book: EnforcedRiskBook,
@@ -4031,9 +4031,9 @@ const autoStopOwns = (
       order.type !== OrderType.Limit &&
       order.type !== OrderType.Market &&
       (order.reduceOnly || order.close === true || order.amount === 0) &&
-      (ownsStop
-        ? ownsStop(order)
-        : !(validPrice(order.price) && !(isLong ? order.price < reference : order.price > reference))));
+      // loss-side only, tag or not: an owned take profit's limit would otherwise read as an owned stop-limit (unknown)
+      !(validPrice(order.price) && !(isLong ? order.price < reference : order.price > reference)) &&
+      (ownsStop === undefined || ownsStop(order)));
 };
 
 const autoStopHeld = (

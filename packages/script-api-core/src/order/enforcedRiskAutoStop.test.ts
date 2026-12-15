@@ -4,7 +4,7 @@ import type { EnforcedRiskBook, EnforcedRiskCandidate, EnforcedRiskLeg } from '.
 import { describe, expect, it } from 'vitest';
 
 import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
-import { OrderSide, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import {
   AUTO_STOP_MAX_ADVERSE_MOVE_BPS,
   autoStopOpening,
@@ -646,6 +646,23 @@ describe('autoStopPrice with stop ownership', () => {
         kind: 'none',
         reason: 'unknown',
       });
+    });
+
+    it(`never owns a profit-side take profit that ownsStop accepts (${side})`, () => {
+      // an own entry's reduce-only TP leg (BloFin) is accepted by the host's tag check; it is not a stop to move
+      const ownTakeProfit = {
+        ...stopOrder(side, at(side, -1_000), 0.05, {
+          id: 'auto-tp',
+          type: OrderType.TakeProfit,
+          extra: { conditionalOrderPrice: at(side, -1_000) },
+        }),
+        symbol: 'BTCUSDT',
+      };
+      const book = enforcedRiskBook({ positions: [position], orders: [autoStop, ownTakeProfit] });
+      const without = enforcedRiskBook({ positions: [position], orders: [autoStop] });
+      expect(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop })).toEqual(
+        autoStopPrice(without, side, { stopOrderId: 'auto-whole', ownsStop }),
+      );
     });
 
     it(`keeps a trader entry's own stop where ownsEntryBracket declines it (${side})`, () => {

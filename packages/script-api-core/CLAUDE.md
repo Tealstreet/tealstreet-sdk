@@ -1494,7 +1494,9 @@ outward. Rules worth knowing:
   equivalent to an order-scoped one for this feature.
 - **Auto stop loss owns one stop per side, by tag; every other stop is the
   trader's and never moves** (Sam, TEAL-645, 2026-12-15). Hosts pass
-  `ownsStop` (with `stopOrderId`): owned stops are dropped and the one whole
+  `ownsStop` (with `stopOrderId`), which only narrows the loss-side stops (a
+  profit-side take profit it accepts is never owned, or its limit would read
+  as an owned stop-limit): owned stops are dropped and the one whole
   stop walked at `p`, while the trader's stay in the walk at their own trigger
   and size, so a nearer partial one lets `p` sit farther within the max loss.
   `ownsEntryBracket` likewise limits `entryBracketsAt` to the entries auto stop
