@@ -354,6 +354,29 @@ is why the web **order form** was never affected. Don't "unify" by adding the
 conversion inside an exchange's `placeOrder` — the web order path would then
 double-convert. `BuyCommand.test.ts` now covers both linear ctVal directions.
 
+## The trigger order-command allowlist (`src/order/orderCommandAllowlist.ts`)
+
+`classifyOrderCommand(text)` turns a webhook trigger's command into typed actions
+(`buy`/`sell`/`close`, sizes and prices left unconverted) or one typed refusal. The
+router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), so:
+
+- **Its runtime imports are import-free modules only** (`order/orderTokens.ts`,
+  `commands/parseArgs.ts`, `preprocess/tokenize.ts`), held by
+  `orderCommandPurity.test.ts`. Do not import safe-cex, script-api-core or the
+  registry there; the Worker bundle is about 9 KB.
+- **The token grammar has one home, `orderTokens.ts`.** `parseSizeAndConvertIfUsd`,
+  `processPrice`, the non-symbol filter, `CloseCommand`'s size detector and the
+  preprocessor's price anchors all read it. Change a size or price form there.
+- **Argument placement mirrors `BaseBuySellCommand` and `CloseCommand`**, with the
+  symbol taken as written (the resident resolves it). `orderCommandAllowlist.cliParity.test.ts`
+  drives generated commands through `preprocessCommand` + `executeCommand` and
+  fails if a classified command places different orders, or if a grammar refusal
+  is one the CLI accepts. Change either grammar and that test tells you.
+- It is stricter than the CLI on purpose: no focused symbol, one market per action,
+  only the `$last`/`$bid`/`$ask`/`$mark`/`$index` anchors (read from the ORDER's
+  market, since a trigger has no focus), and only `;` chains. `webhook/webhookGuard.ts`
+  is a different thing, the CLI REPL's denylist for relayed commands, and stays.
+
 ## Token detection gotcha — `validateSymbols` rejects size-shaped strings
 
 `TradingBaseCommand.transformSymbol` does fuzzy base-prefix matching:
