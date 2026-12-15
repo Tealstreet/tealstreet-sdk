@@ -228,6 +228,13 @@ export interface EnforcedRiskBook {
    * opens (TEAL-517), so the stop does not chase the balance's unrealized PnL. Not positive and finite: the policy's.
    */
   readonly frozenMaxLoss?: { readonly long?: number; readonly short?: number };
+  /**
+   * Per side, a nearer auto stop band than `AUTO_STOP_MAX_ADVERSE_MOVE_BPS`, as the farthest adverse move from the
+   * reference in basis points: what a venue's refusal of a stop past it taught (`autoStopMoveAfterRefusal`, TEAL-643).
+   * On the book, like `frozenMaxLoss`, so every pricing of the side (the host's maintainer, its gate and previews)
+   * uses it. Only ever tightens the band; a value that is not a positive number, or is wider, is ignored.
+   */
+  readonly autoStopMaxAdverseMoveBps?: { readonly long?: number; readonly short?: number };
 }
 
 export type EnforcedRiskRefusal =
@@ -3726,9 +3733,10 @@ export type EnforcedRiskAutoStop =
       /** The max-loss price lay at or past liquidation, so the stop sits short of it and loses less than the max. */
       readonly clampedByLiquidation: boolean;
       /**
-       * The max-loss price lay past the venue band (`AUTO_STOP_MAX_ADVERSE_MOVE_BPS`), so the stop sits at its edge (or,
-       * with an entry resting past the band, one tick past the deepest entry) and loses less than the max. Present only
-       * when true; `clampedByLiquidation` is then false.
+       * The max-loss price lay past the venue band (`AUTO_STOP_MAX_ADVERSE_MOVE_BPS`, or the book's nearer
+       * `autoStopMaxAdverseMoveBps`), so the stop sits at its edge (or, with an entry resting past the band, one tick
+       * past the deepest entry) and loses less than the max. Present only when true; `clampedByLiquidation` is then
+       * false.
        */
       readonly clampedByVenueBand?: true;
     }
@@ -3896,7 +3904,7 @@ const searchAutoStop = (
   // which every venue refuses as outside its price band, so the side is left with no stop at all.
   // An entry resting past the band needs its stop past it too: then the nearest stop the entries allow, one tick past
   // the deepest, so the side is never left silently without one (the venue answers that stop visibly).
-  const band = autoStopVenueBand(reference, tick, isLong);
+  const band = autoStopVenueBand(reference, tick, isLong, book.autoStopMaxAdverseMoveBps?.[isLong ? 'long' : 'short']);
   const bandBound = past(near, band) ? near : band;
   let clampedByVenueBand = false;
   if (past(price, bandBound)) {
@@ -3917,9 +3925,16 @@ const searchAutoStop = (
  */
 export const AUTO_STOP_MAX_ADVERSE_MOVE_BPS = 7_500;
 
-/** The farthest tick an auto stop may sit at: `AUTO_STOP_MAX_ADVERSE_MOVE_BPS` from `reference`, toward the market. */
-const autoStopVenueBand = (reference: number, tick: number, isLong: boolean) => {
-  const move = AUTO_STOP_MAX_ADVERSE_MOVE_BPS / 10_000;
+/**
+ * The farthest tick an auto stop may sit at: `AUTO_STOP_MAX_ADVERSE_MOVE_BPS` from `reference`, or a nearer learned
+ * band, toward the market.
+ */
+const autoStopVenueBand = (reference: number, tick: number, isLong: boolean, learnedBps?: number) => {
+  const bps =
+    typeof learnedBps === 'number' && learnedBps > 0 && learnedBps < AUTO_STOP_MAX_ADVERSE_MOVE_BPS
+      ? learnedBps
+      : AUTO_STOP_MAX_ADVERSE_MOVE_BPS;
+  const move = bps / 10_000;
   return isLong ? roundUpToMultiple(reference * (1 - move), tick) : roundDownToMultiple(reference * (1 + move), tick);
 };
 

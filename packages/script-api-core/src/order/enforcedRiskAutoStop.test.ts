@@ -371,6 +371,66 @@ describe('autoStopPrice', () => {
     }
   });
 
+  it("prices an opening's attached stop inside the book's learned band too (review of #11617)", () => {
+    const book = enforcedRiskBook({
+      positions: [],
+      maxLoss: { kind: 'amount', value: 1_000_000 },
+      referencePrice: 60_000,
+    });
+    const legs = [{ price: 60_000, nativeSize: 0.001, marketFilled: true }];
+    const result = autoStopOpening({ ...book, autoStopMaxAdverseMoveBps: { short: 4_500 } }, Short, legs);
+    expect(result).toMatchObject({ kind: 'price', clampedByVenueBand: true });
+    if (result.kind === 'price') expect(result.price).toBeCloseTo(87_000, 6);
+    // the other side's band does not apply
+    const long = autoStopOpening({ ...book, autoStopMaxAdverseMoveBps: { short: 4_500 } }, Long, legs);
+    if (long.kind === 'price') expect(long.price).toBeCloseTo(15_000, 6);
+  });
+
+  it('a learned band only tightens the 75% band, and never leaves the side without a stop (TEAL-643)', () => {
+    for (const side of [Long, Short]) {
+      const reference = 60_000;
+      const book = enforcedRiskBook({
+        positions: [openPosition(side, 0.001, reference)],
+        maxLoss: { kind: 'amount', value: 1_000_000 },
+        referencePrice: reference,
+      });
+      const at = (bps?: number) => {
+        const banded = { ...book, autoStopMaxAdverseMoveBps: side === Long ? { long: bps } : { short: bps } };
+        const result = autoStopPrice(banded, side);
+        if (result.kind !== 'price') throw new Error(`expected a price for ${side}`);
+        return result;
+      };
+      const learned = at(3_000);
+      expect(learned.clampedByVenueBand).toBe(true);
+      expect(learned.price).toBeCloseTo(side === Long ? 42_000 : 78_000, 6);
+      expect(withinAt(book, side, learned.price)).toBe(true);
+      // wider than the default band, zero, negative or not a number: the default band holds
+      for (const ignored of [9_000, 0, -10, Number.NaN, undefined]) expect(at(ignored).price).toBe(at().price);
+    }
+    // an entry resting past a learned band keeps the nearest stop the entries allow, never `unknown`
+    const book = enforcedRiskBook({
+      positions: [openPosition(Long, 0.001, 60_000)],
+      orders: [limitEntry(Long, 40_000, 0.001)],
+      maxLoss: { kind: 'amount', value: 1_000_000 },
+      referencePrice: 60_000,
+    });
+    const result = autoStopPrice({ ...book, autoStopMaxAdverseMoveBps: { long: 1_000 } }, Long);
+    expect(result).toMatchObject({ kind: 'price', clampedByVenueBand: true });
+    if (result.kind === 'price') expect(result.price).toBeCloseTo(40_000 - TICK, 9);
+  });
+
+  it('a nearer learned band can price the same stop, so the host compares the price itself (review of #4328)', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(Long, 0.001, 60_000)],
+      orders: [limitEntry(Long, 40_000, 0.001)],
+      maxLoss: { kind: 'amount', value: 1_000_000 },
+      referencePrice: 60_000,
+    });
+    const at = (bps: number) => autoStopPrice({ ...book, autoStopMaxAdverseMoveBps: { long: bps } }, Long);
+    // 3,000 bps learns 2,500 after a generic refusal, yet the entry keeps the stop one tick past it
+    expect(at(2_500)).toEqual(at(3_000));
+  });
+
   it('names the band, not liquidation, when the band is nearer than the liquidation clamp', () => {
     const position = openPosition(Long, 0.001, 60_000, undefined, { liquidationPrice: 1_000 });
     const book = enforcedRiskBook({ positions: [position], maxLoss: { kind: 'amount', value: 1_000_000 } });
