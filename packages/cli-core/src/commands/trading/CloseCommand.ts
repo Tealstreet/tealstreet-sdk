@@ -3,6 +3,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
 import { OrderSide, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
+import { isSizeToken } from '../../order/orderTokens';
 
 /**
  * Close command - closes positions, optionally partial.
@@ -167,8 +168,7 @@ export class CloseCommand extends TradingBaseCommand {
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
       if (!a) continue;
-      if (this.looksLikeSize(a)) return a;
-      if (/^\d+(\.\d+)?(%|%bal|%pos)$/.test(a)) return a;
+      if (isSizeToken(a)) return a;
     }
     return null;
   }
