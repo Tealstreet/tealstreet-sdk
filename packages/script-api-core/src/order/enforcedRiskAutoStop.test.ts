@@ -419,6 +419,18 @@ describe('autoStopPrice', () => {
     if (result.kind === 'price') expect(result.price).toBeCloseTo(40_000 - TICK, 9);
   });
 
+  it('a nearer learned band can price the same stop, so the host compares the price itself (review of #4328)', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(Long, 0.001, 60_000)],
+      orders: [limitEntry(Long, 40_000, 0.001)],
+      maxLoss: { kind: 'amount', value: 1_000_000 },
+      referencePrice: 60_000,
+    });
+    const at = (bps: number) => autoStopPrice({ ...book, autoStopMaxAdverseMoveBps: { long: bps } }, Long);
+    // 3,000 bps learns 2,500 after a generic refusal, yet the entry keeps the stop one tick past it
+    expect(at(2_500)).toEqual(at(3_000));
+  });
+
   it('names the band, not liquidation, when the band is nearer than the liquidation clamp', () => {
     const position = openPosition(Long, 0.001, 60_000, undefined, { liquidationPrice: 1_000 });
     const book = enforcedRiskBook({ positions: [position], maxLoss: { kind: 'amount', value: 1_000_000 } });

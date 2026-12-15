@@ -13,7 +13,8 @@ import { AUTO_STOP_MAX_ADVERSE_MOVE_BPS } from './enforcedRisk';
  *   something else (`NOT_DISTANCE`); it halves the refused price's distance, never nearer than `MIN_GUESSED_BPS`.
  *
  * Undefined when the refusal is not about distance, or teaches nothing nearer than both the band the stop was priced in
- * and the refused price: the caller then backs off as for any refusal, so no price loops.
+ * and the refused price: the caller then backs off as for any refusal, so no price loops. A nearer band can still price
+ * the same stop (an entry resting past it), so the caller compares the final price with the refused one before resending.
  */
 export const autoStopMoveAfterRefusal = (input: {
   readonly isLong: boolean;
@@ -69,11 +70,14 @@ const learnedMove = (isLong: boolean, message: string, refused: number | undefin
     // a long's stop refused for sitting under the bound, a short's for sitting over it; anything else is not ours
     if (bybit[1] !== (isLong ? '<' : '>')) return undefined;
     const share = Number(bybit[2]) / 100;
-    const allowed = (isLong ? 1 - share : share - 1) * 10_000;
-    return allowed > 0 ? allowed * STATED_BOUND_SHARE : undefined;
+    return withinStatedBound((isLong ? 1 - share : share - 1) * 10_000, refused);
   }
   const away = PERCENT_AWAY.exec(message);
-  if (away) return Number(away[1]) * 100 * STATED_BOUND_SHARE;
+  if (away) return withinStatedBound(Number(away[1]) * 100, refused);
   if (refused === undefined || !DISTANCE_REFUSAL.test(message) || NOT_DISTANCE.test(message)) return undefined;
   return Math.max(refused / 2, MIN_GUESSED_BPS);
 };
+
+/** Headroom inside a stated bound; a refused price inside the bound itself cannot be the one the venue refused. */
+const withinStatedBound = (bound: number, refused: number | undefined): number | undefined =>
+  bound > 0 && (refused === undefined || refused >= bound) ? bound * STATED_BOUND_SHARE : undefined;

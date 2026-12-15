@@ -3734,10 +3734,9 @@ export type EnforcedRiskAutoStop =
       readonly clampedByLiquidation: boolean;
       /**
        * The max-loss price lay past the venue band (`AUTO_STOP_MAX_ADVERSE_MOVE_BPS`, or the book's nearer
-       * `autoStopMaxAdverseMoveBps`),
-       * so the stop sits at its edge (or,
-       * with an entry resting past the band, one tick past the deepest entry) and loses less than the max. Present only
-       * when true; `clampedByLiquidation` is then false.
+       * `autoStopMaxAdverseMoveBps`), so the stop sits at its edge (or, with an entry resting past the band, one tick
+       * past the deepest entry) and loses less than the max. Present only when true; `clampedByLiquidation` is then
+       * false.
        */
       readonly clampedByVenueBand?: true;
     }

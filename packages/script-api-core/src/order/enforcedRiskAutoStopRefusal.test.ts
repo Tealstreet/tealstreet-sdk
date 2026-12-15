@@ -26,6 +26,13 @@ describe('autoStopMoveAfterRefusal (TEAL-643)', () => {
     expect(
       autoStopMoveAfterRefusal({ isLong: false, reference: REFERENCE, message: 'StopLoss(0):1 < 50_pcnt of base:6' }),
     ).toBeUndefined();
+    // the wrong direction with a bound that would teach the side a band: still nothing (review of #4328)
+    expect(
+      autoStopMoveAfterRefusal({ isLong: true, reference: REFERENCE, message: 'StopLoss(0):1 > 50_pcnt of base:6' }),
+    ).toBeUndefined();
+    expect(
+      autoStopMoveAfterRefusal({ isLong: false, reference: REFERENCE, message: 'StopLoss(0):1 < 150_pcnt of base:6' }),
+    ).toBeUndefined();
   });
 
   it('takes a named bound from the refusal alone; a refused price inside that bound was not the one refused', () => {
@@ -39,13 +46,23 @@ describe('autoStopMoveAfterRefusal (TEAL-643)', () => {
     expect(
       autoStopMoveAfterRefusal({ isLong: false, reference: REFERENCE, message, rejectedPrice: 70_000 }),
     ).toBeUndefined();
+    // inside the 150% ceiling (90,000) though past its headroom: still not the price refused (review of #4328)
+    expect(
+      autoStopMoveAfterRefusal({ isLong: false, reference: REFERENCE, message, rejectedPrice: 88_200 }),
+    ).toBeUndefined();
   });
 
-  it("reads Hyperliquid's stated distance", () => {
+  it("reads Hyperliquid's stated distance; a refused price inside it was not the one refused", () => {
     const message = 'Order price cannot be more than 60% away from the reference price';
+    for (const rejectedPrice of [undefined, LONG_AT_BAND])
+      expect(autoStopMoveAfterRefusal({ isLong: true, reference: REFERENCE, message, rejectedPrice })).toBeCloseTo(
+        5_400,
+        6,
+      );
+    // a 57% move is inside the stated 60% (review of #4328)
     expect(
-      autoStopMoveAfterRefusal({ isLong: true, reference: REFERENCE, message, rejectedPrice: LONG_AT_BAND }),
-    ).toBeCloseTo(5_400, 6);
+      autoStopMoveAfterRefusal({ isLong: true, reference: REFERENCE, message, rejectedPrice: REFERENCE * 0.43 }),
+    ).toBeUndefined();
   });
 
   it('halves a distance refusal that names no bound, never nearer than a 25% move, and needs the refused price', () => {
@@ -75,6 +92,22 @@ describe('autoStopMoveAfterRefusal (TEAL-643)', () => {
         autoStopMoveAfterRefusal({ isLong: true, reference: REFERENCE, message, rejectedPrice: LONG_AT_BAND }),
         message,
       ).toBeUndefined();
+  });
+
+  it('excludes refusals worded like distance that are about something else (review of #4328)', () => {
+    for (const message of [
+      'Order price precision is out of range',
+      'Trigger price tick size is out of range',
+      'Stop price decimal places out of range',
+      'Trigger price is too far beyond the liquidation price',
+      'Order price deviates from the allowed qty step',
+    ]) {
+      expect(autoStopRefusedForDistance(message), message).toBe(false);
+      expect(
+        autoStopMoveAfterRefusal({ isLong: true, reference: REFERENCE, message, rejectedPrice: LONG_AT_BAND }),
+        message,
+      ).toBeUndefined();
+    }
   });
 
   it('names a distance refusal even when it teaches nothing nearer, and nothing else', () => {

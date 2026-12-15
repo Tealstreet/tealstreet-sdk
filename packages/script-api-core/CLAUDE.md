@@ -1527,8 +1527,10 @@ outward. Rules worth knowing:
   a price, so it still holds after the market moves. It reads only the refusal's words: Bybit's
   `N_pcnt of base` for the side the refusal names, Hyperliquid's `N% away`, otherwise a price-distance refusal
   (not count, precision, size or liquidation) halves the refused distance, never nearer than 25%. A named bound
-  needs no refused price; a refused price inside it teaches nothing. Every answer is nearer than both the band and
-  the refused price, so the host never resends a refused price and stops learning in a few steps.
+  needs no refused price; a refused price inside the bound itself (before headroom) teaches nothing. Every answer is
+  nearer than both the band and the refused price, so learning stops in a few steps. A nearer band does not by
+  itself move the stop: an entry resting past it keeps the stop one tick past that entry. So the host compares the
+  final price with the refused one, never resends it, and warns that the side is unprotected while it re-plans.
 - **Venue support is metadata, not a list** (`enforcedRiskAutoStopVenues.ts`):
   `supportsInfinityStops` keeps a whole stop, `reduceOrdersLockPositionSize`
   cannot hold a replacement beside the old stop, everything else keeps a
