@@ -4,7 +4,9 @@ What the iOS widget and its app do with the hub (news-gateway). The **shapes are
 not restated here**: they are the Rust types in [`src/v1.rs`](src/v1.rs), and
 TypeScript generated from them is in
 `packages/safe-cex/src/generated/events/` (`WidgetClientFrame.ts`,
-`WidgetServerFrame.ts`, `WidgetSummaryV1.ts` and their imports). This file is
+`WidgetServerFrame.ts`, `WidgetSummaryV1.ts` and their imports), with
+`fixtures/WidgetSummaryV1.json` beside them: every widget state serialized from
+Rust, for the Swift decoder's test. This file is
 the behaviour around them. Design: `docs/plans/REALTIME_EVENTS_v1.md` in
 tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D1.
 
@@ -18,10 +20,13 @@ tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D
   not (it is null before iOS 26 and rotates).
 - `pushToken` is the WidgetKit push token (iOS 26+, delivered to the widget
   extension by `WidgetPushHandler`), lowercase hex, or null.
-- `accounts` are account digests from the Phase 0 account join (the box's
-  `account-signing-mode` acknowledgement), at most 64, in display order. Labels
-  never go to the server; the widget maps digests to labels itself.
+- `accounts` are account digests from the Phase 0 account join: the
+  `accountDigest` field of the box's `account-signing-mode` acknowledgement, 64
+  lowercase hex, at most 64, in display order. Labels never go to the server;
+  the widget maps digests to labels itself.
 - `privacy` is the device's report (below).
+- The server checks every frame with `WidgetClientFrame::validate` and answers
+  `widget.error` `invalid` when it fails.
 
 ## The widget credential
 
@@ -38,6 +43,15 @@ tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D
   registration of the same `widgetId` by another login revokes the previous
   login's credential (owner change). Minting a new one revokes the old one.
   A revoked credential reads 401.
+- **Sign-out without a session** (the socket already dropped, or offline):
+  `DELETE /widget/v1/credential` with `Authorization: Bearer <credential>`
+  revokes that credential and its registration. Send it from the app's sign-out
+  path whenever `widget.unregister` could not be sent; it answers 204, and 401
+  for a credential already revoked.
+- **Every credential expires 30 days after the last authed `widget.register`
+  that kept it.** That bounds every revocation the server never heard (an
+  uninstall, an offline sign-out, an iOS before 26 with no dead-token signal):
+  the app re-registers on every authed socket, so an app in use never sees it.
 
 ## The read (widget extension)
 
@@ -55,12 +69,17 @@ true`, server-side, below) or when the box sent no amounts. Show `****`, never
   zeros. `positions` (symbols and sides) is always T0 and always shown.
 - Totals are the box's (`Totals`): one currency, or `USD` for a mix of USD
   stablecoins, else null.
-- Errors: **401** revoked or unknown credential (fall back to the app's
-  snapshot until the app registers again), **429** over 30 reads a minute,
+- Errors: **401** revoked, expired or unknown credential (fall back to the
+  app's snapshot until the app registers again), **429** over 30 reads a minute,
   **503** the hub cannot answer yet. Treat any non-200 as unreachable and keep
   the app snapshot's rule: whichever value is newer by its own `observedAt`.
 
 ## Privacy mode (§18)
+
+- **No fallback shows amounts while the device's privacy mode is on**: not the
+  app snapshot after a non-200 (401 included), and not a cached summary. Mask
+  cached amounts when rendering, or clear them when the privacy change is
+  applied; either way the snapshot and `observedAt` rules above still hold.
 
 - The device reports its active profile's `trade.privacyMode` and a SHA-256 of
   that profile's name: inside `widget.register`, and as `device.privacy` at

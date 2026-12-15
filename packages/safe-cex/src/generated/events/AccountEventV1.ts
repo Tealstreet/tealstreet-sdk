@@ -12,6 +12,7 @@ import type { AlgosT1 } from "./AlgosT1";
 import type { Causation } from "./Causation";
 import type { Correlation } from "./Correlation";
 import type { EventClass } from "./EventClass";
+import type { FillPush } from "./FillPush";
 import type { FillT0 } from "./FillT0";
 import type { FillT1 } from "./FillT1";
 import type { KeyRefusedT0 } from "./KeyRefusedT0";
@@ -34,15 +35,19 @@ import type { TriggerRefusedT0 } from "./TriggerRefusedT0";
 import type { TriggerT0 } from "./TriggerT0";
 import type { V1 } from "./V1";
 
-export type AccountEventV1 = { v: V1, 
 /**
- * 64 lowercase hex, deterministic (§6.4).
+ * The envelope a producer sends on the link and the hub admits: the only
+ * type that holds both `owner` and T1.
+ */
+export type AccountEventV1 = { 
+/**
+ * The full prefixed subject. Never in a consumer payload (`ConsumerEventV1`).
+ */
+owner: string, v: V1, 
+/**
+ * 64 lowercase hex, deterministic (§6.4): `event_id`.
  */
 id: string, class: EventClass, 
-/**
- * The full prefixed subject. Never in a consumer payload.
- */
-owner: string, 
 /**
  * `null`: an owner-level event (`algos`, `alert.fired`).
  */
@@ -54,8 +59,12 @@ occurredAt?: number,
 /**
  * The producer's clock.
  */
-observedAt: number, source: Source, correlation?: Correlation, causation?: Causation, replayed?: true, clientPresent?: boolean, 
+observedAt: number, source: Source, correlation?: Correlation, causation?: Causation, replayed?: true, 
+/**
+ * Absent on `risk.*` and on replayed fills.
+ */
+clientPresent?: boolean, 
 /**
  * Salted per user before any push, as today.
  */
-collapseKey?: string, } & ({ "kind": "fill", t0: FillT0, t1?: FillT1 | null, } | { "kind": "order.accepted", t0: OrderT0, t1?: OrderT1 | null, } | { "kind": "order.rejected", t0: OrderRejectedT0, t1?: OrderT1 | null, } | { "kind": "order.cancelled", t0: OrderCancelledT0, } | { "kind": "position.changed", t0: PositionChangedT0, t1?: PositionChangedT1 | null, } | { "kind": "positions", t0: PositionsT0, t1?: PositionsT1 | null, } | { "kind": "account", t0: AccountStateT0, t1?: AccountStateT1 | null, } | { "kind": "algos", t0: AlgosT0, t1?: AlgosT1 | null, } | { "kind": "algo.started", t0: AlgoStartedT0, t1?: AlgoStartedT1 | null, } | { "kind": "algo.stopped", t0: AlgoStoppedT0, t1?: AlgoStoppedT1 | null, } | { "kind": "risk.autoStop.failed", t0: RiskAutoStopFailedT0, t1?: RiskAutoStopFailedT1 | null, } | { "kind": "risk.gate.refused", t0: RiskGateRefusedT0, t1?: RiskGateRefusedT1 | null, } | { "kind": "account.keyRefused", t0: KeyRefusedT0, } | { "kind": "delegated.shutdownWarning", t0: ShutdownT0, } | { "kind": "delegated.shutdown", t0: ShutdownT0, } | { "kind": "trigger.executed", t0: TriggerT0, } | { "kind": "trigger.refused", t0: TriggerRefusedT0, } | { "kind": "alert.fired", t0: AlertFiredT0, });
+collapseKey?: string, } & ({ "kind": "fill", t0: FillT0, t1?: FillT1 | null, push?: FillPush, } | { "kind": "order.accepted", t0: OrderT0, t1?: OrderT1 | null, } | { "kind": "order.rejected", t0: OrderRejectedT0, t1?: OrderT1 | null, } | { "kind": "order.cancelled", t0: OrderCancelledT0, } | { "kind": "position.changed", t0: PositionChangedT0, t1?: PositionChangedT1 | null, } | { "kind": "positions", t0: PositionsT0, t1?: PositionsT1 | null, } | { "kind": "account", t0: AccountStateT0, t1?: AccountStateT1 | null, } | { "kind": "algos", t0: AlgosT0, t1?: AlgosT1 | null, } | { "kind": "algo.started", t0: AlgoStartedT0, t1?: AlgoStartedT1 | null, } | { "kind": "algo.stopped", t0: AlgoStoppedT0, t1?: AlgoStoppedT1 | null, } | { "kind": "risk.autoStop.failed", t0: RiskAutoStopFailedT0, t1?: RiskAutoStopFailedT1 | null, } | { "kind": "risk.gate.refused", t0: RiskGateRefusedT0, t1?: RiskGateRefusedT1 | null, } | { "kind": "account.keyRefused", t0: KeyRefusedT0, } | { "kind": "delegated.shutdownWarning", t0: ShutdownT0, } | { "kind": "delegated.shutdown", t0: ShutdownT0, } | { "kind": "trigger.executed", t0: TriggerT0, } | { "kind": "trigger.refused", t0: TriggerRefusedT0, } | { "kind": "alert.fired", t0: AlertFiredT0, });

@@ -8,4 +8,10 @@ export type PositionRowT0 = { symbol: string, side: PositionSide,
 /**
  * The currency the row's uPnL is in (quote, or base on an inverse market).
  */
-upnlCurrency: string | null, };
+upnlCurrency: string | null, 
+/**
+ * The unit T1's `size` is in, as the app's positions list shows it (the
+ * SDK's `getSizeCurrency`): `BTC` for 0.25 BTC. Null: a bare count of the
+ * venue's contracts, not a named asset.
+ */
+sizeCurrency: string | null, };

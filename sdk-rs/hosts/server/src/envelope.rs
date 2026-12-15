@@ -1304,6 +1304,39 @@ mod tests {
     }
 }
 
+/// `KeyRefusedT0.reasonClass` restates this vocabulary for the events crate's
+/// self-contained gateway copy. Both directions are exhaustive, so a variant
+/// added on either side fails to compile, and a respelling fails here.
+#[cfg(test)]
+#[test]
+fn key_reason_classes_are_the_events_crates() {
+    use tealstreet_events::v1::KeyReasonClass as Theirs;
+    let forward = |ours: InitRefusalReasonClass| match ours {
+        InitRefusalReasonClass::KeyRejectedIpOrPermissions => Theirs::KeyRejectedIpOrPermissions,
+        InitRefusalReasonClass::KeyInvalid => Theirs::KeyInvalid,
+        InitRefusalReasonClass::VenueUnavailable => Theirs::VenueUnavailable,
+        InitRefusalReasonClass::Unknown => Theirs::Unknown,
+    };
+    let backward = |theirs: Theirs| match theirs {
+        Theirs::KeyRejectedIpOrPermissions => InitRefusalReasonClass::KeyRejectedIpOrPermissions,
+        Theirs::KeyInvalid => InitRefusalReasonClass::KeyInvalid,
+        Theirs::VenueUnavailable => InitRefusalReasonClass::VenueUnavailable,
+        Theirs::Unknown => InitRefusalReasonClass::Unknown,
+    };
+    for ours in [
+        InitRefusalReasonClass::KeyRejectedIpOrPermissions,
+        InitRefusalReasonClass::KeyInvalid,
+        InitRefusalReasonClass::VenueUnavailable,
+        InitRefusalReasonClass::Unknown,
+    ] {
+        assert_eq!(
+            serde_json::to_value(ours).unwrap(),
+            serde_json::to_value(forward(ours)).unwrap()
+        );
+        assert_eq!(backward(forward(ours)), ours);
+    }
+}
+
 #[cfg(test)]
 mod mode_state_tests {
     use super::*;
