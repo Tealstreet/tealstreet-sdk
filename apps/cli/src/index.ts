@@ -30,7 +30,8 @@ import { formatAccountKeyLine } from './account-key-display';
 import { cleanupStaleUpdate } from './windows-update';
 import { fireCheckin } from './checkin';
 import { getAuthState, login, logout, showAuthStatus } from './auth';
-import { emitJsonAndExit, enterJsonMode, isJsonMode } from './jsonMode';
+import { emitJsonAndExit, enterJsonMode, isJsonMode, jsonExitCode } from './jsonMode';
+import { endQuietlyOnClosedOutput } from './broken-pipe';
 import { initCliSentry, captureCliError, flushCliSentry } from './sentry';
 
 // Start console interception early to catch all logs
@@ -93,6 +94,8 @@ process.on('uncaughtException', (error: Error) => {
   // want to see is the one that never gets reported.
   void flushCliSentry().finally(() => process.exit(1));
 });
+
+endQuietlyOnClosedOutput(() => (JSON_MODE ? jsonExitCode() : 0));
 
 process.on('unhandledRejection', (reason: unknown) => {
   const message = reason instanceof Error ? reason.message : String(reason);
