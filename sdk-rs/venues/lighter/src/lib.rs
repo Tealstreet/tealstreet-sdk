@@ -1812,10 +1812,18 @@ impl Venue for Lighter {
         };
         let status = serde_json::from_str::<Status<'_>>(response.body);
         if !(200..300).contains(&response.status) || status.as_ref().is_ok_and(|s| s.code != 200) {
+            let edge_throttle = status.is_err() && matches!(response.status, 405 | 429);
             let error = status.ok().map_or_else(
                 || format!("Lighter HTTP {}", response.status),
                 |s| format!("Lighter {}: {}", s.code, s.message),
             );
+            // Lighter's edge answers a throttled read with a 405 or 429 page, not API JSON:
+            // RateLimited, like the account and trading paths (TEALSTREET-NEXT-E81).
+            if edge_throttle && matches!(pending, Pending::Candles { .. }) {
+                let error = VenueError::new(error).kind(ErrorKind::RateLimited);
+                self.on_sign_error(cx, pending, error);
+                return;
+            }
             self.public_failed(cx, pending, &error);
             return;
         }

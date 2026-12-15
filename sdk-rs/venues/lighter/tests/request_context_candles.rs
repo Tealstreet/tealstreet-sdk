@@ -558,3 +558,52 @@ fn invalid_command_entry_clock_has_one_typed_read_refusal_and_no_owner() {
         preparation(&engine.drain_actions().collect::<Vec<_>>());
     }
 }
+
+/// TEALSTREET-NEXT-E81/EX2: Lighter's edge (CloudFront/WAF) answers a candle read with a
+/// 405 or 429 page, not API JSON. It is throttling, typed RateLimited like the account
+/// and trading paths, never an unclassified chart failure.
+#[test]
+fn an_edge_throttle_page_on_a_candle_read_is_rate_limited() {
+    for status in [405, 429] {
+        let (mut engine, _) = started(Options::default());
+        fetch(&mut engine, NOW, 501);
+        let actions: Vec<_> = engine.drain_actions().collect();
+        let (token, _) = preparation(&actions);
+        let request = release(&mut engine, token, NOW + 1.);
+        reply_at(
+            &mut engine,
+            NOW + 2.,
+            &request,
+            status,
+            "<html>Human Verification</html>",
+        );
+        let results = terminal(&engine.drain_actions().collect::<Vec<_>>(), 501);
+        let [Err(error)] = results.as_slice() else {
+            panic!("{status}: {results:?}")
+        };
+        assert_eq!(
+            error.kind,
+            Some(ErrorKind::RateLimited),
+            "{status}: {error:?}"
+        );
+        assert_eq!(error.message, format!("Lighter HTTP {status}"));
+    }
+    // A JSON refusal and other statuses keep their own classification.
+    let (mut engine, _) = started(Options::default());
+    fetch(&mut engine, NOW, 502);
+    let actions: Vec<_> = engine.drain_actions().collect();
+    let (token, _) = preparation(&actions);
+    let request = release(&mut engine, token, NOW + 1.);
+    reply_at(
+        &mut engine,
+        NOW + 2.,
+        &request,
+        500,
+        "<html>Bad gateway</html>",
+    );
+    let results = terminal(&engine.drain_actions().collect::<Vec<_>>(), 502);
+    let [Err(error)] = results.as_slice() else {
+        panic!("{results:?}")
+    };
+    assert_ne!(error.kind, Some(ErrorKind::RateLimited), "{error:?}");
+}

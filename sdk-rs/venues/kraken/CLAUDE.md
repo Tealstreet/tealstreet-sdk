@@ -16,3 +16,8 @@ Kraken permission: Balance needs `Funds permissions - Query`, OpenOrders needs
 `WebSocket interface - On`. The original native error text and event codes remain
 available to NX diagnostic consumers. Retry, deactivation and write policies stay
 independent of this diagnostic context. See the venue README for source links.
+
+A reconciliation read Kraken refuses with `cancelOnly` (HTTP 409, the venue pausing new orders) is
+`venueUnavailable`, reads "Kraken is in cancel-only mode; new orders are paused" and keeps its venue
+code; the 5 s poll and heal backoff recover once Kraken leaves it (TEALSTREET-NEXT-F9W). The Futures
+order code table has no `cancelOnly` row: without documented proof an order refused that way stays Unknown.
