@@ -9,20 +9,47 @@ implementations, so nothing restates these types by hand.
   TypeScript into `packages/safe-cex/src/generated/events/` (web, and mobile
   through its NX sync) and fails when the committed files drift:
   `UPDATE_EVENTS_TS=1 cargo test -p tealstreet-events --test generated`.
+  It also writes `fixtures/WidgetSummaryV1.json` there, one serialized case per
+  widget state, for decoders that cannot import TypeScript (the widget's Swift
+  `Decodable` decodes every case in its host test). Add a case there, never by
+  hand.
   news-gateway compiles a copy of `src/v1.rs` with every
   `#[cfg_attr(feature = "ts", ...)]` line removed; NX's drift test owns that
   copy (§20 item 5: a copy, not a path dependency, because a path dependency
   must be copied into all five llt Dockerfiles).
-- **Keep `src/v1.rs` self-contained**: `serde` and `serde_json` only, and every
+- **Keep `src/v1.rs` self-contained**: `serde`, `serde_json` and `sha2` only
+  (news-gateway already depends on all three), and every
   TypeScript attribute on a single `#[cfg_attr(feature = "ts", ...)]` line of
   its own. A multi-line one would survive the gateway's strip. TypeScript that
   needs more than a derive goes in `src/ts.rs`, which the gateway never copies.
 - **Additive within v1** (§6.6): add kinds and optional fields; consumers ignore
   unknown kinds (`AccountBody::Unknown`, hidden from TypeScript), and a new
   required field or a renamed spelling is a v2.
+- **The catalog is one list**, `account_catalog!`: each kind's tag, T0, T1 and
+  push-only section expand into `AccountBody` (the wire body), `StoredBody`
+  (T0 only), `AccountKind` and the maps between them. Add a kind there, and
+  give it a row in `AccountBody::is_stored` (§6.3's Stored column).
+- **Each lane has its own type, so a leak cannot compile** (§6.5, §18).
+  `AccountEventV1` (owner and T1) is the link and ingest type only;
+  `StoredEventV1` (`stored()`) has no T1 and no push section, so amounts and
+  fill tokens cannot reach `account_events`; `ConsumerEventV1`
+  (`for_consumer(show_amounts)`) has no `owner`. Both envelopes' `Debug` print
+  only id and kind. The shared fields are `EventMeta`, declared once.
+- **`event_id` is the one id construction** (§6.4): the box's
+  `host_notify::notification_id` calls it, the hub mints `hostLost` with it,
+  and the router reproduces its pinned test vector in TypeScript.
 - **`validate` is the one check**: producers run it before sending, the hub at
-  ingest. It admits the router's 512-character owner.
+  ingest. It admits the router's 512-byte owner and every venue spelling the
+  gateway accepts today (`lighter-robinhood`). `WidgetClientFrame::validate` is
+  the same for the device frames: the gateway runs it, not a check of its own.
 - **`sum_upnl` is the one summing rule** for rows and accounts: one currency,
   or the USD stablecoin class reported as `USD`; anything else is null.
-- `OrderType` restates safe-cex's spellings so the gateway's copy needs nothing
-  from this workspace; an exhaustive match in `tests/generated.rs` breaks on drift.
+- **Restated enums, each pinned.** The gateway's copy needs nothing from this
+  workspace, so four enums restate another crate's and a test pins each in both
+  directions (a variant added or removed on either side fails to compile, a
+  respelling fails the comparison): `OrderType`, `OrderSide` and
+  `PositionSide` against `safe-cex-types` (`tests/generated.rs`), and
+  `KeyReasonClass` against the box's `InitRefusalReasonClass`
+  (`hosts/server/src/envelope.rs`). `FillVerb`, `AlgoType` and `ShutdownCause`
+  overlap the box's v0 `host_notify` vocabulary; Phase 3 replaces those box
+  enums with these rather than mapping between them.

@@ -12,7 +12,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// The router's owner cap; the full tenant-prefixed subject, never stripped (§3 rule 7).
-pub const MAX_OWNER_CHARS: usize = 512;
+pub const MAX_OWNER_BYTES: usize = 512;
 /// A transition batch on the link (§7).
 pub const MAX_EVENTS_PER_FRAME: usize = 50;
 /// The jobs an `algos` account entry shows, in TEAL-340's order (§6.3).
@@ -21,6 +21,8 @@ pub const MAX_ALGO_JOBS_SHOWN: usize = 2;
 pub const MAX_POSITION_ROWS: usize = 64;
 /// Accounts one owner-level frame or one widget may name.
 pub const MAX_ACCOUNTS: usize = 64;
+/// A fill burst with more than this sends no tokens (TEAL-160).
+pub const MAX_FILL_TOKENS: usize = 16;
 
 // ---------------------------------------------------------------------------
 // Shared closed vocabulary
@@ -226,19 +228,19 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for T1<T> {
 }
 
 // ---------------------------------------------------------------------------
-// Account plane: the envelope (§6.1)
+// Account plane: the envelope (§6.1) and its projections
 // ---------------------------------------------------------------------------
 
+/// Every envelope field except `owner` and the body. Each projection below is
+/// this plus what its lane may carry, so a field is declared once.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-pub struct AccountEventV1 {
+pub struct EventMeta {
     pub v: V1,
-    /// 64 lowercase hex, deterministic (§6.4).
+    /// 64 lowercase hex, deterministic (§6.4): `event_id`.
     pub id: String,
     pub class: EventClass,
-    /// The full prefixed subject. Never in a consumer payload.
-    pub owner: String,
     /// `null`: an owner-level event (`algos`, `alert.fired`).
     pub account: Option<AccountRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,6 +262,7 @@ pub struct AccountEventV1 {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(optional, type = "true"))]
     pub replayed: bool,
+    /// Absent on `risk.*` and on replayed fills.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub client_present: Option<bool>,
@@ -267,180 +270,231 @@ pub struct AccountEventV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub collapse_key: Option<String>,
-    /// `kind`, `t0` and `t1`, typed per kind.
+}
+
+/// The envelope a producer sends on the link and the hub admits: the only
+/// type that holds both `owner` and T1.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AccountEventV1 {
+    /// The full prefixed subject. Never in a consumer payload (`ConsumerEventV1`).
+    pub owner: String,
+    #[serde(flatten)]
+    pub meta: EventMeta,
+    /// `kind`, `t0`, `t1` and any push-only section, typed per kind.
     #[serde(flatten)]
     pub body: AccountBody,
 }
 
-/// The closed account catalog (§6.3): `kind` with its T0 and T1 sections.
-/// A kind this build does not know deserializes as `Unknown`, which consumers
-/// ignore and the hub never forwards to a push adapter (§6.6).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// What a device, a feed or a webhook receives: no `owner` (§18). Amounts are
+/// whatever `AccountEventV1::for_consumer` let through.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(tag = "kind")]
-pub enum AccountBody {
-    #[serde(rename = "fill")]
-    Fill {
-        t0: FillT0,
-        #[serde(default, skip_serializing_if = "T1::is_absent")]
-        #[cfg_attr(feature = "ts", ts(optional = nullable))]
-        t1: T1<FillT1>,
-    },
-    #[serde(rename = "order.accepted")]
-    OrderAccepted {
-        t0: OrderT0,
-        #[serde(default, skip_serializing_if = "T1::is_absent")]
-        #[cfg_attr(feature = "ts", ts(optional = nullable))]
-        t1: T1<OrderT1>,
-    },
-    #[serde(rename = "order.rejected")]
-    OrderRejected {
-        t0: OrderRejectedT0,
-        #[serde(default, skip_serializing_if = "T1::is_absent")]
-        #[cfg_attr(feature = "ts", ts(optional = nullable))]
-        t1: T1<OrderT1>,
-    },
-    #[serde(rename = "order.cancelled")]
-    OrderCancelled { t0: OrderCancelledT0 },
-    #[serde(rename = "position.changed")]
-    PositionChanged {
-        t0: PositionChangedT0,
-        #[serde(default, skip_serializing_if = "T1::is_absent")]
-        #[cfg_attr(feature = "ts", ts(optional = nullable))]
-        t1: T1<PositionChangedT1>,
-    },
-    #[serde(rename = "positions")]
-    Positions {
-        t0: PositionsT0,
-        #[serde(default, skip_serializing_if = "T1::is_absent")]
-        #[cfg_attr(feature = "ts", ts(optional = nullable))]
-        t1: T1<PositionsT1>,
-    },
-    #[serde(rename = "account")]
-    Account {
-        t0: AccountStateT0,
-        #[serde(default, skip_serializing_if = "T1::is_absent")]
-        #[cfg_attr(feature = "ts", ts(optional = nullable))]
-        t1: T1<AccountStateT1>,
-    },
-    #[serde(rename = "algos")]
-    Algos {
-        t0: AlgosT0,
-        #[serde(default, skip_serializing_if = "T1::is_absent")]
-        #[cfg_attr(feature = "ts", ts(optional = nullable))]
-        t1: T1<AlgosT1>,
-    },
-    #[serde(rename = "algo.started")]
-    AlgoStarted {
-        t0: AlgoStartedT0,
-        #[serde(default, skip_serializing_if = "T1::is_absent")]
-        #[cfg_attr(feature = "ts", ts(optional = nullable))]
-        t1: T1<AlgoStartedT1>,
-    },
-    #[serde(rename = "algo.stopped")]
-    AlgoStopped {
-        t0: AlgoStoppedT0,
-        #[serde(default, skip_serializing_if = "T1::is_absent")]
-        #[cfg_attr(feature = "ts", ts(optional = nullable))]
-        t1: T1<AlgoStoppedT1>,
-    },
-    #[serde(rename = "risk.autoStop.failed")]
-    RiskAutoStopFailed {
-        t0: RiskAutoStopFailedT0,
-        #[serde(default, skip_serializing_if = "T1::is_absent")]
-        #[cfg_attr(feature = "ts", ts(optional = nullable))]
-        t1: T1<RiskAutoStopFailedT1>,
-    },
-    #[serde(rename = "risk.gate.refused")]
-    RiskGateRefused {
-        t0: RiskGateRefusedT0,
-        #[serde(default, skip_serializing_if = "T1::is_absent")]
-        #[cfg_attr(feature = "ts", ts(optional = nullable))]
-        t1: T1<RiskGateRefusedT1>,
-    },
-    #[serde(rename = "account.keyRefused")]
-    AccountKeyRefused { t0: KeyRefusedT0 },
-    #[serde(rename = "delegated.shutdownWarning")]
-    ShutdownWarning { t0: ShutdownT0 },
-    #[serde(rename = "delegated.shutdown")]
-    Shutdown { t0: ShutdownT0 },
-    #[serde(rename = "trigger.executed")]
-    TriggerExecuted { t0: TriggerT0 },
-    #[serde(rename = "trigger.refused")]
-    TriggerRefused { t0: TriggerRefusedT0 },
-    #[serde(rename = "alert.fired")]
-    AlertFired { t0: AlertFiredT0 },
-    #[serde(other)]
-    #[cfg_attr(feature = "ts", ts(skip))]
-    Unknown,
+pub struct ConsumerEventV1 {
+    #[serde(flatten)]
+    pub meta: EventMeta,
+    #[serde(flatten)]
+    pub body: AccountBody,
 }
 
-/// The catalog as a fieldless enum, for subscriptions (§4.4 `selects`) and
-/// allowlists. `AccountBody::kind` maps a body to it; a test pins that every
-/// body's tag is this kind's spelling.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// An `account_events` row: T0 only, with no T1 field and no push-only
+/// section, so amounts and fill tokens cannot be stored (§6.5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub enum AccountKind {
-    #[serde(rename = "fill")]
-    Fill,
-    #[serde(rename = "order.accepted")]
-    OrderAccepted,
-    #[serde(rename = "order.rejected")]
-    OrderRejected,
-    #[serde(rename = "order.cancelled")]
-    OrderCancelled,
-    #[serde(rename = "position.changed")]
-    PositionChanged,
-    #[serde(rename = "positions")]
-    Positions,
-    #[serde(rename = "account")]
-    Account,
-    #[serde(rename = "algos")]
-    Algos,
-    #[serde(rename = "algo.started")]
-    AlgoStarted,
-    #[serde(rename = "algo.stopped")]
-    AlgoStopped,
-    #[serde(rename = "risk.autoStop.failed")]
-    RiskAutoStopFailed,
-    #[serde(rename = "risk.gate.refused")]
-    RiskGateRefused,
-    #[serde(rename = "account.keyRefused")]
-    AccountKeyRefused,
-    #[serde(rename = "delegated.shutdownWarning")]
-    ShutdownWarning,
-    #[serde(rename = "delegated.shutdown")]
-    Shutdown,
-    #[serde(rename = "trigger.executed")]
-    TriggerExecuted,
-    #[serde(rename = "trigger.refused")]
-    TriggerRefused,
-    #[serde(rename = "alert.fired")]
-    AlertFired,
+pub struct StoredEventV1 {
+    pub owner: String,
+    #[serde(flatten)]
+    pub meta: EventMeta,
+    #[serde(flatten)]
+    pub body: StoredBody,
+}
+
+/// Amounts and the owner never reach a log through `{:?}`.
+impl std::fmt::Debug for AccountEventV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountEventV1")
+            .field("id", &self.meta.id)
+            .field("kind", &self.body.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for AccountBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountBody")
+            .field("kind", &self.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ConsumerEventV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumerEventV1")
+            .field("id", &self.meta.id)
+            .field("kind", &self.body.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AccountEventV1 {
+    /// The `account_events` row for this event, or `None` for a live-only one
+    /// (§6.3's Stored column).
+    pub fn stored(&self) -> Option<StoredEventV1> {
+        self.body.stored_body().map(|body| StoredEventV1 {
+            owner: self.owner.clone(),
+            meta: self.meta.clone(),
+            body,
+        })
+    }
+
+    /// The payload for a consumer. Without `show_amounts` (privacy mode, or a
+    /// consumer that shows none) every requested section reads `null` (§6.5).
+    pub fn for_consumer(&self, show_amounts: bool) -> ConsumerEventV1 {
+        ConsumerEventV1 {
+            meta: self.meta.clone(),
+            body: if show_amounts {
+                self.body.clone()
+            } else {
+                self.body.without_t1()
+            },
+        }
+    }
+}
+
+/// `sha256(owner \0 accountDigest \0 kind \0 key)` as 64 lowercase hex (§6.4).
+/// `kind` is `AccountKind::id_spelling`; an owner-level event passes an empty
+/// digest. The one construction every producer uses: box, hub and (by the
+/// test vector below) the router.
+pub fn event_id(owner: &str, account_digest: &str, kind: AccountKind, key: &str) -> String {
+    use sha2::Digest;
+    let input = [owner, account_digest, kind.id_spelling(), key].join("\0");
+    sha2::Sha256::digest(input.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The closed account catalog (§6.3), declared once. Each entry expands into
+/// `AccountBody` (the wire body), `StoredBody` (T0 only), `AccountKind` and
+/// the maps between them. A kind this build does not know deserializes as
+/// `Unknown`, which consumers ignore and the hub never forwards (§6.6).
+macro_rules! account_catalog {
+    ($(
+        $(#[doc = $doc:literal])*
+        $variant:ident = $tag:literal { t0: $t0:ty $(, t1: $t1:ty)? $(, push: $push:ty)? }
+    ),* $(,)?) => {
+        /// The wire body: `kind`, `t0`, the optional `t1` and push-only section.
+        #[derive(Clone, PartialEq, Serialize, Deserialize)]
+        #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+        #[serde(tag = "kind")]
+        pub enum AccountBody {
+            $(
+                $(#[doc = $doc])*
+                #[serde(rename = $tag)]
+                $variant {
+                    t0: $t0,
+                    $(
+                        #[serde(default, skip_serializing_if = "T1::is_absent")]
+                        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+                        t1: T1<$t1>,
+                    )?
+                    $(
+                        #[serde(default, skip_serializing_if = "Option::is_none")]
+                        #[cfg_attr(feature = "ts", ts(optional))]
+                        push: Option<$push>,
+                    )?
+                },
+            )*
+            #[serde(other)]
+            #[cfg_attr(feature = "ts", ts(skip))]
+            Unknown,
+        }
+
+        /// A stored row's body: every kind's T0 and nothing else.
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+        #[serde(tag = "kind")]
+        pub enum StoredBody {
+            $(
+                #[serde(rename = $tag)]
+                $variant { t0: $t0 },
+            )*
+            #[serde(other)]
+            #[cfg_attr(feature = "ts", ts(skip))]
+            Unknown,
+        }
+
+        /// The catalog as a fieldless enum, for subscriptions (§4.4 `selects`),
+        /// interest and allowlists.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+        pub enum AccountKind {
+            $(
+                #[serde(rename = $tag)]
+                $variant,
+            )*
+        }
+
+        impl AccountKind {
+            pub const ALL: &'static [AccountKind] = &[$(Self::$variant),*];
+
+            pub fn wire(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $tag,)*
+                }
+            }
+        }
+
+        impl AccountBody {
+            /// `None` for a kind this build does not know.
+            pub fn kind(&self) -> Option<AccountKind> {
+                match self {
+                    $(Self::$variant { .. } => Some(AccountKind::$variant),)*
+                    Self::Unknown => None,
+                }
+            }
+
+            fn t0_only(&self) -> StoredBody {
+                match self {
+                    $(Self::$variant { t0, .. } => StoredBody::$variant { t0: t0.clone() },)*
+                    Self::Unknown => StoredBody::Unknown,
+                }
+            }
+        }
+
+        impl StoredBody {
+            pub fn kind(&self) -> Option<AccountKind> {
+                match self {
+                    $(Self::$variant { .. } => Some(AccountKind::$variant),)*
+                    Self::Unknown => None,
+                }
+            }
+        }
+    };
+}
+
+account_catalog! {
+    Fill = "fill" { t0: FillT0, t1: FillT1, push: FillPush },
+    OrderAccepted = "order.accepted" { t0: OrderT0, t1: OrderT1 },
+    OrderRejected = "order.rejected" { t0: OrderRejectedT0, t1: OrderT1 },
+    OrderCancelled = "order.cancelled" { t0: OrderCancelledT0 },
+    PositionChanged = "position.changed" { t0: PositionChangedT0, t1: PositionChangedT1 },
+    Positions = "positions" { t0: PositionsT0, t1: PositionsT1 },
+    Account = "account" { t0: AccountStateT0, t1: AccountStateT1 },
+    Algos = "algos" { t0: AlgosT0, t1: AlgosT1 },
+    AlgoStarted = "algo.started" { t0: AlgoStartedT0, t1: AlgoStartedT1 },
+    AlgoStopped = "algo.stopped" { t0: AlgoStoppedT0, t1: AlgoStoppedT1 },
+    RiskAutoStopFailed = "risk.autoStop.failed" { t0: RiskAutoStopFailedT0, t1: RiskAutoStopFailedT1 },
+    RiskGateRefused = "risk.gate.refused" { t0: RiskGateRefusedT0, t1: RiskGateRefusedT1 },
+    AccountKeyRefused = "account.keyRefused" { t0: KeyRefusedT0 },
+    ShutdownWarning = "delegated.shutdownWarning" { t0: ShutdownT0 },
+    Shutdown = "delegated.shutdown" { t0: ShutdownT0 },
+    TriggerExecuted = "trigger.executed" { t0: TriggerT0 },
+    TriggerRefused = "trigger.refused" { t0: TriggerRefusedT0 },
+    AlertFired = "alert.fired" { t0: AlertFiredT0 },
 }
 
 impl AccountKind {
-    pub const ALL: [AccountKind; 18] = [
-        Self::Fill,
-        Self::OrderAccepted,
-        Self::OrderRejected,
-        Self::OrderCancelled,
-        Self::PositionChanged,
-        Self::Positions,
-        Self::Account,
-        Self::Algos,
-        Self::AlgoStarted,
-        Self::AlgoStopped,
-        Self::RiskAutoStopFailed,
-        Self::RiskGateRefused,
-        Self::AccountKeyRefused,
-        Self::ShutdownWarning,
-        Self::Shutdown,
-        Self::TriggerExecuted,
-        Self::TriggerRefused,
-        Self::AlertFired,
-    ];
-
     pub fn class(self) -> EventClass {
         match self {
             Self::Positions | Self::Account | Self::Algos => EventClass::State,
@@ -462,79 +516,61 @@ impl AccountKind {
             other => other.wire(),
         }
     }
-
-    pub fn wire(self) -> &'static str {
-        match self {
-            Self::Fill => "fill",
-            Self::OrderAccepted => "order.accepted",
-            Self::OrderRejected => "order.rejected",
-            Self::OrderCancelled => "order.cancelled",
-            Self::PositionChanged => "position.changed",
-            Self::Positions => "positions",
-            Self::Account => "account",
-            Self::Algos => "algos",
-            Self::AlgoStarted => "algo.started",
-            Self::AlgoStopped => "algo.stopped",
-            Self::RiskAutoStopFailed => "risk.autoStop.failed",
-            Self::RiskGateRefused => "risk.gate.refused",
-            Self::AccountKeyRefused => "account.keyRefused",
-            Self::ShutdownWarning => "delegated.shutdownWarning",
-            Self::Shutdown => "delegated.shutdown",
-            Self::TriggerExecuted => "trigger.executed",
-            Self::TriggerRefused => "trigger.refused",
-            Self::AlertFired => "alert.fired",
-        }
-    }
 }
 
 impl AccountBody {
-    /// `None` for a kind this build does not know.
-    pub fn kind(&self) -> Option<AccountKind> {
-        Some(match self {
-            Self::Fill { .. } => AccountKind::Fill,
-            Self::OrderAccepted { .. } => AccountKind::OrderAccepted,
-            Self::OrderRejected { .. } => AccountKind::OrderRejected,
-            Self::OrderCancelled { .. } => AccountKind::OrderCancelled,
-            Self::PositionChanged { .. } => AccountKind::PositionChanged,
-            Self::Positions { .. } => AccountKind::Positions,
-            Self::Account { .. } => AccountKind::Account,
-            Self::Algos { .. } => AccountKind::Algos,
-            Self::AlgoStarted { .. } => AccountKind::AlgoStarted,
-            Self::AlgoStopped { .. } => AccountKind::AlgoStopped,
-            Self::RiskAutoStopFailed { .. } => AccountKind::RiskAutoStopFailed,
-            Self::RiskGateRefused { .. } => AccountKind::RiskGateRefused,
-            Self::AccountKeyRefused { .. } => AccountKind::AccountKeyRefused,
-            Self::ShutdownWarning { .. } => AccountKind::ShutdownWarning,
-            Self::Shutdown { .. } => AccountKind::Shutdown,
-            Self::TriggerExecuted { .. } => AccountKind::TriggerExecuted,
-            Self::TriggerRefused { .. } => AccountKind::TriggerRefused,
-            Self::AlertFired { .. } => AccountKind::AlertFired,
-            Self::Unknown => return None,
-        })
+    /// §6.3's Stored column. `alert.fired` rests in `price_alert_events`, not here.
+    pub fn is_stored(&self) -> bool {
+        match self {
+            Self::Fill { .. }
+            | Self::OrderRejected { .. }
+            | Self::RiskAutoStopFailed { .. }
+            | Self::AccountKeyRefused { .. }
+            | Self::TriggerExecuted { .. }
+            | Self::TriggerRefused { .. } => true,
+            Self::PositionChanged { t0, .. } => t0.verb == PositionVerb::Liquidated,
+            Self::AlgoStopped { t0, .. } => {
+                !matches!(t0.cause, AlgoStopCause::User | AlgoStopCause::ModeReleased)
+            }
+            Self::ShutdownWarning { t0 } | Self::Shutdown { t0 } => t0
+                .cause
+                .is_some_and(|cause| cause != ShutdownCause::ServerRestart),
+            Self::OrderAccepted { .. }
+            | Self::OrderCancelled { .. }
+            | Self::Positions { .. }
+            | Self::Account { .. }
+            | Self::Algos { .. }
+            | Self::AlgoStarted { .. }
+            | Self::RiskGateRefused { .. }
+            | Self::AlertFired { .. }
+            | Self::Unknown => false,
+        }
+    }
+
+    fn stored_body(&self) -> Option<StoredBody> {
+        self.is_stored().then(|| self.t0_only())
     }
 
     /// Drops every amount, for a consumer that may not show them (§6.5, §18).
     /// A section that was asked for stays marked `null`, never zeros.
     pub fn without_t1(&self) -> Self {
-        fn strip<T>(t1: &T1<T>) -> T1<T> {
-            if t1.is_absent() {
-                T1::Absent
-            } else {
-                T1::NotCaptured
+        fn strip<T>(t1: &mut T1<T>) {
+            if !t1.is_absent() {
+                *t1 = T1::NotCaptured;
             }
         }
         let mut body = self.clone();
         match &mut body {
-            Self::Fill { t1, .. } => *t1 = strip(t1),
-            Self::OrderAccepted { t1, .. } | Self::OrderRejected { t1, .. } => *t1 = strip(t1),
-            Self::PositionChanged { t1, .. } => *t1 = strip(t1),
-            Self::Positions { t1, .. } => *t1 = strip(t1),
-            Self::Account { t1, .. } => *t1 = strip(t1),
-            Self::Algos { t1, .. } => *t1 = strip(t1),
-            Self::AlgoStarted { t1, .. } => *t1 = strip(t1),
-            Self::AlgoStopped { t1, .. } => *t1 = strip(t1),
-            Self::RiskAutoStopFailed { t1, .. } => *t1 = strip(t1),
-            Self::RiskGateRefused { t1, .. } => *t1 = strip(t1),
+            Self::Fill { t1, .. } => strip(t1),
+            Self::OrderAccepted { t1, .. } | Self::OrderRejected { t1, .. } => strip(t1),
+            Self::PositionChanged { t1, .. } => strip(t1),
+            Self::Positions { t1, .. } => strip(t1),
+            Self::Account { t1, .. } => strip(t1),
+            Self::Algos { t1, .. } => strip(t1),
+            Self::AlgoStarted { t1, .. } => strip(t1),
+            Self::AlgoStopped { t1, .. } => strip(t1),
+            Self::RiskAutoStopFailed { t1, .. } => strip(t1),
+            Self::RiskGateRefused { t1, .. } => strip(t1),
             Self::OrderCancelled { .. }
             | Self::AccountKeyRefused { .. }
             | Self::ShutdownWarning { .. }
@@ -571,9 +607,15 @@ pub struct FillT0 {
     /// 64 hex, equal on every resident of the venue account (AGT-196).
     pub fill_key: String,
     pub placed_here: bool,
-    /// TEAL-160: 32-hex per-fill tokens. Push-only: never stored.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<String>>", optional))]
+}
+
+/// What rides a fill's push and its live delivery, and is never stored: the
+/// type `StoredBody` has no field for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct FillPush {
+    /// TEAL-160: 32-hex per-fill tokens, at most `MAX_FILL_TOKENS`.
     pub fill_tokens: Vec<String>,
 }
 
@@ -682,6 +724,10 @@ pub struct PositionRowT0 {
     pub side: PositionSide,
     /// The currency the row's uPnL is in (quote, or base on an inverse market).
     pub upnl_currency: Option<String>,
+    /// The unit T1's `size` is in, as the app's positions list shows it (the
+    /// SDK's `getSizeCurrency`): `BTC` for 0.25 BTC. Null: a bare count of the
+    /// venue's contracts, not a named asset.
+    pub size_currency: Option<String>,
 }
 
 /// `positions` state. `loaded` is the store's completeness proof
@@ -701,7 +747,7 @@ pub struct PositionsT0 {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct PositionRowT1 {
-    /// Absolute, in the store's contracts.
+    /// Absolute, in the row's `sizeCurrency` (T0), or contracts when that is null.
     pub size: Option<f64>,
     pub entry_price: Option<f64>,
     pub mark_price: Option<f64>,
@@ -1212,6 +1258,40 @@ pub struct WidgetSummaryV1 {
     pub accounts: Vec<WidgetAccountV1>,
 }
 
+impl WidgetClientFrame {
+    /// The shape rules `WIDGET_DEVICE.md` states, checked once here.
+    pub fn validate(&self) -> Result<(), Invalid> {
+        match self {
+            Self::Register {
+                widget_id,
+                push_token,
+                accounts,
+                privacy,
+                ..
+            } => {
+                check(hex(widget_id, 32), Invalid::Id)?;
+                check(
+                    push_token.as_deref().is_none_or(|token| {
+                        (16..=512).contains(&token.len()) && hex(token, token.len())
+                    }),
+                    Invalid::Hex,
+                )?;
+                check(accounts.len() <= MAX_ACCOUNTS, Invalid::Bounds)?;
+                check(accounts.iter().all(|d| valid_digest(d)), Invalid::Account)?;
+                privacy.validate()
+            }
+            Self::Unregister { widget_id } => check(hex(widget_id, 32), Invalid::Id),
+            Self::Privacy { report } => report.validate(),
+        }
+    }
+}
+
+impl PrivacyReport {
+    fn validate(&self) -> Result<(), Invalid> {
+        check(hex(&self.profile_hash, 64), Invalid::Hex)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Validation: the one check every producer runs before sending and the hub
 // runs at ingest (§7, §20 item 5).
@@ -1248,17 +1328,16 @@ pub fn valid_symbol(symbol: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_/.:".contains(&b))
 }
 
+/// Today's gateway rule for a venue id (`lighter-robinhood` included).
 pub fn valid_venue(venue: &str) -> bool {
-    (2..=32).contains(&venue.len())
+    (1..=32).contains(&venue.len())
         && venue
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
 pub fn valid_owner(owner: &str) -> bool {
-    !owner.is_empty()
-        && owner.chars().count() <= MAX_OWNER_CHARS
-        && !owner.chars().any(char::is_control)
+    !owner.is_empty() && owner.len() <= MAX_OWNER_BYTES && !owner.chars().any(char::is_control)
 }
 
 pub fn valid_reason(reason: &str) -> bool {
@@ -1286,9 +1365,16 @@ fn check(ok: bool, why: Invalid) -> Result<(), Invalid> {
 
 impl AccountEventV1 {
     pub fn validate(&self) -> Result<(), Invalid> {
-        check(hex(&self.id, 64), Invalid::Id)?;
         check(valid_owner(&self.owner), Invalid::Owner)?;
         let kind = self.body.kind().ok_or(Invalid::UnknownKind)?;
+        self.meta.validate(kind)?;
+        self.body.validate()
+    }
+}
+
+impl EventMeta {
+    fn validate(&self, kind: AccountKind) -> Result<(), Invalid> {
+        check(hex(&self.id, 64), Invalid::Id)?;
         check(kind.class() == self.class, Invalid::Class)?;
         match &self.account {
             None => check(kind.owner_level(), Invalid::Account)?,
@@ -1308,7 +1394,21 @@ impl AccountEventV1 {
                 (transition || stream.seq.is_none()) && (!transition || stream.as_of_seq.is_none()),
                 Invalid::Stream,
             )?;
+            check(stream.seq != Some(0), Invalid::Stream)?;
+            // An owner-level frame spans accounts: only its box's `ownerEpoch` (§6.4).
+            check(
+                !kind.owner_level() || (stream.epoch.is_none() && stream.as_of_seq.is_none()),
+                Invalid::Stream,
+            )?;
         }
+        let risk = matches!(
+            kind,
+            AccountKind::RiskAutoStopFailed | AccountKind::RiskGateRefused
+        );
+        check(
+            !(risk || self.replayed && kind == AccountKind::Fill) || self.client_present.is_none(),
+            Invalid::Stream,
+        )?;
         if let Some(correlation) = &self.correlation {
             for id in [
                 &correlation.trigger_id,
@@ -1324,7 +1424,7 @@ impl AccountEventV1 {
         if let Some(key) = &self.collapse_key {
             check(valid_id(key), Invalid::Id)?;
         }
-        self.body.validate()
+        Ok(())
     }
 }
 
@@ -1333,11 +1433,12 @@ impl AccountBody {
         let symbol = |s: &str| check(valid_symbol(s), Invalid::Symbol);
         let reason = |r: &str| check(valid_reason(r), Invalid::Reason);
         match self {
-            Self::Fill { t0, .. } => {
+            Self::Fill { t0, push, .. } => {
                 symbol(&t0.symbol)?;
                 check(hex(&t0.fill_key, 64), Invalid::Hex)?;
-                check(t0.fill_tokens.len() <= 16, Invalid::Bounds)?;
-                check(t0.fill_tokens.iter().all(|t| hex(t, 32)), Invalid::Hex)
+                let tokens = push.as_ref().map_or(&[][..], |push| &push.fill_tokens);
+                check(tokens.len() <= MAX_FILL_TOKENS, Invalid::Bounds)?;
+                check(tokens.iter().all(|t| hex(t, 32)), Invalid::Hex)
             }
             Self::OrderAccepted { t0, .. } => symbol(&t0.symbol),
             Self::OrderRejected { t0, .. } => {
@@ -1352,7 +1453,8 @@ impl AccountBody {
                 for row in &t0.rows {
                     symbol(&row.symbol)?;
                     check(
-                        row.upnl_currency.as_deref().is_none_or(valid_currency),
+                        row.upnl_currency.as_deref().is_none_or(valid_currency)
+                            && row.size_currency.as_deref().is_none_or(valid_currency),
                         Invalid::Symbol,
                     )?;
                 }
@@ -1468,6 +1570,9 @@ pub fn sum_upnl<'a>(rows: impl IntoIterator<Item = (Option<f64>, Option<&'a str>
             return UNKNOWN;
         };
         total += upnl;
+        if !total.is_finite() {
+            return UNKNOWN;
+        }
         usd &= in_usd_class(currency);
         match &first {
             None => first = Some(currency.to_ascii_uppercase()),
@@ -1496,12 +1601,11 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn fill() -> AccountEventV1 {
-        AccountEventV1 {
+    fn meta(class: EventClass) -> EventMeta {
+        EventMeta {
             v: V1,
             id: "a".repeat(64),
-            class: EventClass::Transition,
-            owner: "disrupt:auth0|user".into(),
+            class,
             account: Some(AccountRef {
                 digest: "b".repeat(64),
                 venue: "bybit".into(),
@@ -1520,6 +1624,13 @@ mod tests {
             replayed: false,
             client_present: Some(false),
             collapse_key: None,
+        }
+    }
+
+    fn fill() -> AccountEventV1 {
+        AccountEventV1 {
+            owner: "disrupt:auth0|user".into(),
+            meta: meta(EventClass::Transition),
             body: AccountBody::Fill {
                 t0: FillT0 {
                     symbol: "BTCUSDT".into(),
@@ -1528,9 +1639,31 @@ mod tests {
                     algo: None,
                     fill_key: "c".repeat(64),
                     placed_here: true,
-                    fill_tokens: vec![],
                 },
                 t1: T1::Absent,
+                push: None,
+            },
+        }
+    }
+
+    fn positions(t1: T1<PositionsT1>) -> AccountEventV1 {
+        let mut stream = meta(EventClass::State);
+        stream.stream = Some(Stream {
+            epoch: Some("exchange-01:boot:7".into()),
+            owner_epoch: Some(3),
+            seq: None,
+            as_of_seq: Some(4),
+        });
+        AccountEventV1 {
+            owner: "auth0|user".into(),
+            meta: stream,
+            body: AccountBody::Positions {
+                t0: PositionsT0 {
+                    loaded: true,
+                    rows: vec![],
+                    row_count: 0,
+                },
+                t1,
             },
         }
     }
@@ -1540,26 +1673,22 @@ mod tests {
         let mut event = fill();
         let wire = serde_json::to_value(&event).unwrap();
         assert_eq!(wire["v"], 1);
+        assert_eq!(wire["owner"], "disrupt:auth0|user");
         assert_eq!(wire["kind"], "fill");
         assert_eq!(wire["t0"]["fillKey"], "c".repeat(64));
         assert!(wire.get("t1").is_none(), "no T1 interest: absent");
-        assert_eq!(
-            serde_json::from_value::<AccountEventV1>(wire).unwrap(),
-            event
-        );
+        assert!(wire.get("push").is_none());
+        assert!(serde_json::from_value::<AccountEventV1>(wire).unwrap() == event);
         if let AccountBody::Fill { t1, .. } = &mut event.body {
             *t1 = T1::NotCaptured;
         }
         let wire = serde_json::to_value(&event).unwrap();
         assert_eq!(
-            wire["t1"],
-            Value::Null,
+            wire.get("t1"),
+            Some(&Value::Null),
             "asked for, not captured: null, never zeros"
         );
-        assert_eq!(
-            serde_json::from_value::<AccountEventV1>(wire).unwrap(),
-            event
-        );
+        assert!(serde_json::from_value::<AccountEventV1>(wire).unwrap() == event);
         event.validate().unwrap();
     }
 
@@ -1572,7 +1701,7 @@ mod tests {
         wire["kind"] = json!("future.kind");
         wire["t0"] = json!({"anything": 1});
         let event: AccountEventV1 = serde_json::from_value(wire).unwrap();
-        assert_eq!(event.body, AccountBody::Unknown);
+        assert!(event.body == AccountBody::Unknown);
         assert_eq!(event.validate(), Err(Invalid::UnknownKind));
     }
 
@@ -1581,6 +1710,7 @@ mod tests {
         for kind in AccountKind::ALL {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.wire());
         }
+        assert_eq!(AccountKind::ALL.len(), 18);
         let body = serde_json::to_value(&fill().body).unwrap();
         assert_eq!(body["kind"], AccountKind::Fill.wire());
         assert_eq!(AccountKind::OrderRejected.id_spelling(), "orderRejected");
@@ -1589,21 +1719,67 @@ mod tests {
     }
 
     #[test]
-    fn validate_admits_the_routers_512_character_owner_and_no_more() {
+    fn event_ids_match_the_shared_test_vector() {
+        // The router (TypeScript) and the hub reproduce this vector (§6.4).
+        assert_eq!(
+            event_id(
+                "auth0|user",
+                &"b".repeat(64),
+                AccountKind::OrderRejected,
+                "BTCUSDT:7"
+            ),
+            {
+                use sha2::Digest;
+                let preimage = format!("auth0|user\0{}\0orderRejected\0BTCUSDT:7", "b".repeat(64));
+                sha2::Sha256::digest(preimage.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            }
+        );
+        assert_eq!(
+            event_id("u", "d", AccountKind::Fill, "k"),
+            "6e986560d005806e6b0ddfcc3dba70fa52e073ecf8a33dafc41fc690ee1a7d49",
+            "pinned vector: sha256(\"u\\0d\\0fill\\0k\")"
+        );
+    }
+
+    #[test]
+    fn validate_admits_the_routers_512_byte_owner_and_no_more() {
         let mut event = fill();
-        event.owner = format!("disrupt:{}", "x".repeat(MAX_OWNER_CHARS - 8));
+        event.owner = format!("disrupt:{}", "x".repeat(MAX_OWNER_BYTES - 8));
         event.validate().unwrap();
         event.owner.push('x');
         assert_eq!(event.validate(), Err(Invalid::Owner));
+        event.owner = "é".repeat(MAX_OWNER_BYTES / 2 + 1);
+        assert_eq!(
+            event.validate(),
+            Err(Invalid::Owner),
+            "the cap counts bytes"
+        );
+    }
+
+    #[test]
+    fn validate_admits_every_gateway_venue_spelling() {
+        for venue in ["bybit", "lighter-robinhood", "hyperliquid.spot", "a_b"] {
+            let mut event = fill();
+            event.meta.account.as_mut().unwrap().venue = venue.into();
+            event.validate().unwrap();
+        }
+        for venue in ["", "Bybit", "by bit", &"a".repeat(33)] {
+            let mut event = fill();
+            event.meta.account.as_mut().unwrap().venue = venue.into();
+            assert_eq!(event.validate(), Err(Invalid::Venue), "{venue:?}");
+        }
     }
 
     #[test]
     fn validate_refuses_owner_level_mismatch_class_mismatch_and_bad_fields() {
         let mut event = fill();
-        event.account = None;
+        event.meta.account = None;
         assert_eq!(event.validate(), Err(Invalid::Account));
         let mut event = fill();
-        event.class = EventClass::State;
+        event.meta.class = EventClass::State;
         assert_eq!(event.validate(), Err(Invalid::Class));
         let mut event = fill();
         if let AccountBody::Fill { t0, .. } = &mut event.body {
@@ -1611,47 +1787,138 @@ mod tests {
         }
         assert_eq!(event.validate(), Err(Invalid::Symbol));
         let mut event = fill();
-        event.stream.as_mut().unwrap().as_of_seq = Some(1);
+        event.meta.stream.as_mut().unwrap().as_of_seq = Some(1);
         assert_eq!(
             event.validate(),
             Err(Invalid::Stream),
             "asOfSeq is for state only"
         );
+        let mut event = fill();
+        event.meta.stream.as_mut().unwrap().seq = Some(0);
+        assert_eq!(event.validate(), Err(Invalid::Stream), "seq starts at 1");
+        let mut event = fill();
+        event.meta.replayed = true;
+        assert_eq!(
+            event.validate(),
+            Err(Invalid::Stream),
+            "no clientPresent on a replay"
+        );
+        event.meta.client_present = None;
+        event.validate().unwrap();
+    }
+
+    #[test]
+    fn an_owner_level_state_frame_carries_only_its_owner_epoch() {
+        let algos = |stream: Stream| AccountEventV1 {
+            owner: "auth0|user".into(),
+            meta: EventMeta {
+                account: None,
+                stream: Some(stream),
+                ..meta(EventClass::State)
+            },
+            body: AccountBody::Algos {
+                t0: AlgosT0 {
+                    loaded: true,
+                    accounts: vec![],
+                },
+                t1: T1::Absent,
+            },
+        };
+        let owner_only = Stream {
+            epoch: None,
+            owner_epoch: Some(3),
+            seq: None,
+            as_of_seq: None,
+        };
+        algos(owner_only.clone()).validate().unwrap();
+        let with_epoch = Stream {
+            epoch: Some("e".into()),
+            ..owner_only.clone()
+        };
+        assert_eq!(algos(with_epoch).validate(), Err(Invalid::Stream));
+        let with_as_of = Stream {
+            as_of_seq: Some(1),
+            ..owner_only
+        };
+        assert_eq!(algos(with_as_of).validate(), Err(Invalid::Stream));
+        positions(T1::Absent).validate().unwrap();
     }
 
     #[test]
     fn without_t1_marks_asked_sections_null_and_leaves_absent_ones_absent() {
-        let body = AccountBody::Positions {
-            t0: PositionsT0 {
-                loaded: true,
-                rows: vec![],
-                row_count: 0,
-            },
-            t1: T1::Present(PositionsT1 {
-                rows: vec![],
-                totals: Some(Totals {
-                    upnl: Some(1.0),
-                    currency: None,
-                }),
+        let asked = positions(T1::Present(PositionsT1 {
+            rows: vec![],
+            totals: Some(Totals {
+                upnl: Some(1.0),
+                currency: None,
             }),
-        };
-        assert_eq!(
-            serde_json::to_value(body.without_t1()).unwrap()["t1"],
-            Value::Null
+        }));
+        let wire = serde_json::to_value(asked.body.without_t1()).unwrap();
+        assert_eq!(wire.get("t1"), Some(&Value::Null), "present and null");
+        let absent = positions(T1::Absent);
+        let wire = serde_json::to_value(absent.body.without_t1()).unwrap();
+        assert!(wire.get("t1").is_none());
+    }
+
+    #[test]
+    fn a_stored_row_holds_no_amounts_no_tokens_and_only_stored_kinds() {
+        let mut event = fill();
+        if let AccountBody::Fill { t1, push, .. } = &mut event.body {
+            *t1 = T1::Present(FillT1 {
+                quantity: Some(2.0),
+                average_price: Some(3.0),
+                fee: None,
+                realized_pnl: None,
+            });
+            *push = Some(FillPush {
+                fill_tokens: vec!["e".repeat(32)],
+            });
+        }
+        event.validate().unwrap();
+        let stored = serde_json::to_value(event.stored().unwrap()).unwrap();
+        assert_eq!(stored["kind"], "fill");
+        assert_eq!(stored["owner"], "disrupt:auth0|user");
+        assert!(stored.get("t1").is_none() && stored.get("push").is_none());
+        assert!(
+            positions(T1::Absent).stored().is_none(),
+            "state is never stored"
         );
-        let absent = AccountBody::Positions {
-            t0: PositionsT0 {
-                loaded: true,
-                rows: vec![],
-                row_count: 0,
+        let user_stop = AccountBody::AlgoStopped {
+            t0: AlgoStoppedT0 {
+                algo: AlgoType::Chase,
+                cause: AlgoStopCause::User,
+                symbol: None,
+                side: None,
             },
             t1: T1::Absent,
         };
         assert!(
-            serde_json::to_value(absent.without_t1())
-                .unwrap()
-                .get("t1")
-                .is_none()
+            !user_stop.is_stored(),
+            "a stop the user caused is live-only"
+        );
+        let restart = AccountBody::Shutdown {
+            t0: ShutdownT0 {
+                cause: Some(ShutdownCause::ServerRestart),
+            },
+        };
+        assert!(!restart.is_stored(), "serverRestart stays a diagnostic");
+    }
+
+    #[test]
+    fn a_consumer_payload_has_no_owner_and_amounts_only_when_shown() {
+        let event = positions(T1::Present(PositionsT1 {
+            rows: vec![],
+            totals: None,
+        }));
+        let hidden = serde_json::to_value(event.for_consumer(false)).unwrap();
+        assert!(hidden.get("owner").is_none());
+        assert_eq!(hidden.get("t1"), Some(&Value::Null));
+        let shown = serde_json::to_value(event.for_consumer(true)).unwrap();
+        assert!(shown.get("owner").is_none());
+        assert!(shown["t1"].is_object());
+        assert!(
+            !format!("{event:?}").contains("auth0"),
+            "Debug carries no owner"
         );
     }
 
@@ -1672,12 +1939,14 @@ mod tests {
         assert_eq!((btc.upnl, btc.currency), (None, None));
         let unknown = sum_upnl([(Some(1.0), usdt), (None, usdt)]);
         assert_eq!(unknown.upnl, None, "an unknown uPnL is no total");
+        let overflow = sum_upnl([(Some(f64::MAX), usdt), (Some(f64::MAX), usdt)]);
+        assert_eq!(overflow.upnl, None, "an overflowing total is no total");
         let empty = sum_upnl(std::iter::empty());
         assert_eq!((empty.upnl, empty.currency), (Some(0.0), None));
     }
 
     #[test]
-    fn widget_frames_use_the_gateway_socket_shape() {
+    fn widget_frames_use_the_gateway_socket_shape_and_validate() {
         let register: WidgetClientFrame = serde_json::from_value(json!({
             "type": "widget.register", "widgetId": "0".repeat(32), "pushToken": null,
             "accounts": ["b".repeat(64)], "privacy": {"privacyMode": false, "profileHash": "d".repeat(64)}
@@ -1690,11 +1959,19 @@ mod tests {
                 ..
             }
         ));
+        register.validate().unwrap();
+        let bad: WidgetClientFrame = serde_json::from_value(json!({
+            "type": "widget.register", "widgetId": "0".repeat(31), "pushToken": null,
+            "accounts": [], "privacy": {"privacyMode": false, "profileHash": "d".repeat(64)}
+        }))
+        .unwrap();
+        assert_eq!(bad.validate(), Err(Invalid::Id));
         let privacy: WidgetClientFrame = serde_json::from_value(json!({
             "type": "device.privacy", "privacyMode": true, "profileHash": "d".repeat(64)
         }))
         .unwrap();
-        assert!(matches!(privacy, WidgetClientFrame::Privacy { report } if report.privacy_mode));
+        assert!(matches!(&privacy, WidgetClientFrame::Privacy { report } if report.privacy_mode));
+        privacy.validate().unwrap();
         let error = serde_json::to_value(WidgetServerFrame::Error {
             code: WidgetErrorCode::RateLimited,
             message: "slow down".into(),

@@ -581,3 +581,18 @@ fn total_capacity_preserves_fill_fairness_and_lifecycle_priority_on_push_and_ret
     assert_eq!(queue.items.front().unwrap().id, retried.id);
     assert_eq!(queue.items.len(), MAX_OUTBOX);
 }
+
+/// Today's v0 kinds hash the events crate's id spellings, so an event id does
+/// not depend on which lane or box version sent it (§6.4).
+#[test]
+fn v0_kinds_hash_the_events_id_spelling() {
+    for kind in [
+        Kind::Fill,
+        Kind::OrderRejected,
+        Kind::AlgoStopped,
+        Kind::ShutdownWarning,
+        Kind::Shutdown,
+    ] {
+        assert_eq!(kind.as_str(), kind.event_kind().id_spelling());
+    }
+}

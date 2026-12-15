@@ -4140,6 +4140,7 @@ dependencies = [
  "sentry",
  "serde",
  "serde_json",
+ "tealstreet-events",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "x25519-dalek",
@@ -5355,6 +5356,7 @@ dependencies = [
  "safe-cex-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tealstreet-events",
  "ts-rs",
 ]

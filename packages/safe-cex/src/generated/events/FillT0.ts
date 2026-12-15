@@ -7,8 +7,4 @@ export type FillT0 = { symbol: string, side: OrderSide, verb: FillVerb, algo?: A
 /**
  * 64 hex, equal on every resident of the venue account (AGT-196).
  */
-fillKey: string, placedHere: boolean, 
-/**
- * TEAL-160: 32-hex per-fill tokens. Push-only: never stored.
- */
-fillTokens?: Array<string>, };
+fillKey: string, placedHere: boolean, };

@@ -2,6 +2,6 @@
 
 export type PositionRowT1 = { 
 /**
- * Absolute, in the store's contracts.
+ * Absolute, in the row's `sizeCurrency` (T0), or contracts when that is null.
  */
 size: number | null, entryPrice: number | null, markPrice: number | null, upnl: number | null, liquidationPrice: number | null, };
