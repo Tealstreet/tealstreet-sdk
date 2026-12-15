@@ -506,6 +506,8 @@ export const calculateRiskAtPrice = (
   let referencePrice = entryPrice;
   let offsetPnl = 0;
   const pivot = walkStart ?? entryPrice;
+  // The walk counts an order exactly at Last on the profit side: reached on a rise for a long, a fall for a short.
+  const tieReachedOnRise = walkStart === undefined ? undefined : side === PositionSide.Long;
 
   const closestOrder = orders
     ?.filter(
@@ -513,7 +515,9 @@ export const calculateRiskAtPrice = (
         o.status === OrderStatus.Open &&
         o.symbol === symbol &&
         // above the pivot we only want orders above it, else opposite
-        (price > pivot ? o.price > pivot : o.price < pivot) &&
+        (price > pivot
+          ? o.price > pivot || (tieReachedOnRise === true && o.price === pivot)
+          : o.price < pivot || (tieReachedOnRise === false && o.price === pivot)) &&
         // above the pivot we only want orders below us, else opposite
         (price > pivot ? o.price <= price : o.price >= price) &&
         // order risk needs to exist to pivot off of, otherwise could be stacked stops etc that are already 0
