@@ -501,3 +501,83 @@ fn an_unclear_join_or_leg_deletion_is_unknown_and_never_resent() {
         );
     }
 }
+
+/// TEALSTREET-NEXT-F9N: an edit of a stop whose algo already triggered or was
+/// cancelled. OKX answers 51291 ("The bot doesn't exist or has already stopped"):
+/// an expected refusal that changed nothing, and the census it asks for takes the
+/// dead stop out of the book, since its own frame never came.
+#[test]
+fn an_edit_of_a_stop_whose_algo_is_gone_is_an_expected_refusal_that_clears_it() {
+    let (mut e, business) = live();
+    frame(
+        &mut e,
+        business,
+        &full("conditional", "36000", "", 1_000),
+        5.0,
+    );
+    assert_eq!(ids(&e), ["77_sl"]);
+    e.handle(
+        6.0,
+        Event::Command(Command::AmendOrder {
+            command: 1,
+            id: "77_sl".into(),
+            price: Some(35_000.0),
+            amount: None,
+        }),
+    );
+    let write = the_write(&prepared(&mut e, 6.0));
+    let out = respond(
+        &mut e,
+        &write,
+        200,
+        r#"{"code":"1","msg":"","data":[{"algoId":"77","algoClOrdId":"","reqId":"","sCode":"51291","sMsg":"The bot doesn't exist or has already stopped"}]}"#,
+        7.0,
+    );
+    let error = failed(&out).expect("a refused edit");
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+    assert_eq!(error.venue_code.as_deref(), Some("51291"));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::error::ErrorCause::OrderGone),
+        "{error:?}"
+    );
+    // The stop is gone, not standing unchanged.
+    assert!(
+        !error.message.contains("your stop is unchanged"),
+        "{error:?}"
+    );
+    let pages = census(&fire(&mut e, timer_at(&out, 257.0), 257.0));
+    assert!(!pages.is_empty(), "a census at 250 ms: {out:?}");
+    answer(&mut e, pages, None, 260.0);
+    assert!(ids(&e).is_empty(), "{:?}", ids(&e));
+}
+
+/// 51291 on a join is a refused placement, not an edit of an ended stop.
+#[test]
+fn venue_51291_on_a_join_is_not_an_ended_stop_edit() {
+    let (mut e, business) = live();
+    frame(
+        &mut e,
+        business,
+        &full("conditional", "36000", "", 1_000),
+        5.0,
+    );
+    e.handle(
+        6.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![serde_json::from_str(FULL_TP).unwrap()],
+        }),
+    );
+    let write = the_write(&prepared(&mut e, 6.0));
+    let out = respond(
+        &mut e,
+        &write,
+        200,
+        r#"{"code":"1","msg":"","data":[{"algoId":"77","sCode":"51291","sMsg":"The bot doesn't exist or has already stopped"}]}"#,
+        7.0,
+    );
+    let error = failed(&out).expect("a refused join");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.cause_code, None, "{error:?}");
+}
