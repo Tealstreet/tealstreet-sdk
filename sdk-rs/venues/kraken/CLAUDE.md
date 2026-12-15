@@ -19,5 +19,7 @@ independent of this diagnostic context. See the venue README for source links.
 
 A reconciliation read Kraken refuses with `cancelOnly` (HTTP 409, the venue pausing new orders) is
 `venueUnavailable`, reads "Kraken is in cancel-only mode; new orders are paused" and keeps its venue
-code; the 5 s poll and heal backoff recover once Kraken leaves it (TEALSTREET-NEXT-F9W). The Futures
-order code table has no `cancelOnly` row: without documented proof an order refused that way stays Unknown.
+code; the 5 s poll and heal backoff recover once Kraken leaves it (TEALSTREET-NEXT-F9W). A status that
+already decides the kind (401, 403, 408, 429, 5xx) keeps it and the generic wording. The Futures docs
+also give `cancelOnly` on `sendorder` and `marketIsCancelOnly` as a send status; neither is in the order
+tables yet, so such an order still reads Unknown. Classifying them is a separate order-path follow-up.

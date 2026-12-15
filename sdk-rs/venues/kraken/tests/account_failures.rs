@@ -59,6 +59,8 @@ fn reconciliation_refusals_keep_http_status_and_native_code_on_direct_and_stream
                 (200, "invalidArgument", "rejected", "request.failed"),
                 // TEALSTREET-NEXT-F9W: Kraken's cancel-only mode is the venue pausing new orders.
                 (409, "cancelOnly", "venueUnavailable", "request.failed"),
+                // Kraken documents it as an HTTP 200 error reply too.
+                (200, "cancelOnly", "venueUnavailable", "request.failed"),
             ] {
                 let (mut e, socket) = ready();
                 let request = read(&mut e, socket, path);

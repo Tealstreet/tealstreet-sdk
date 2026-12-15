@@ -2011,7 +2011,7 @@ fn read_error(response: Response<'_>) -> VenueError {
     } else {
         format!(", Kraken code {native}")
     };
-    let summary = if native == "cancelOnly" {
+    let summary = if native == "cancelOnly" && kind == ErrorKind::VenueUnavailable {
         "Kraken is in cancel-only mode; new orders are paused"
     } else {
         "Kraken account reconciliation failed"

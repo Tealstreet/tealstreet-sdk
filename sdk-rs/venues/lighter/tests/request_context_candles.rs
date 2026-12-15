@@ -588,7 +588,26 @@ fn an_edge_throttle_page_on_a_candle_read_is_rate_limited() {
         );
         assert_eq!(error.message, format!("Lighter HTTP {status}"));
     }
-    // A JSON refusal and other statuses keep their own classification.
+    // A Lighter JSON refusal on a 405 is the API's own answer, not the edge's page.
+    let (mut engine, _) = started(Options::default());
+    fetch(&mut engine, NOW, 503);
+    let actions: Vec<_> = engine.drain_actions().collect();
+    let (token, _) = preparation(&actions);
+    let request = release(&mut engine, token, NOW + 1.);
+    reply_at(
+        &mut engine,
+        NOW + 2.,
+        &request,
+        405,
+        r#"{"code":20001,"message":"invalid param"}"#,
+    );
+    let results = terminal(&engine.drain_actions().collect::<Vec<_>>(), 503);
+    let [Err(error)] = results.as_slice() else {
+        panic!("{results:?}")
+    };
+    assert_ne!(error.kind, Some(ErrorKind::RateLimited), "{error:?}");
+    assert_eq!(error.message, "Lighter 20001: invalid param");
+    // Other statuses keep their own classification.
     let (mut engine, _) = started(Options::default());
     fetch(&mut engine, NOW, 502);
     let actions: Vec<_> = engine.drain_actions().collect();
