@@ -206,6 +206,25 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
       expect(sentSize).toBeLessThan(50);
     });
 
+    it('sends the close of a flip whose opening fits at no size (re-review B1)', () => {
+      const flip = () =>
+        enforcedRiskBook({ ...withStop(Short, 0.5, 60_000, 61_000), maxLoss: { kind: 'amount', value: 20 } });
+      const buy = { candidate: { side: OrderSide.Buy } };
+      expectSentUnchanged(gateOf(flip(), Long, marketAt(60_000, 0.6), buy), '0.6');
+      for (const size of [0.7, 1, 5]) {
+        const result = gateOf(flip(), Long, marketAt(60_000, size), buy);
+        if (result.auto.kind === 'price') {
+          expectSentUnchanged(result, `${size}`);
+          expect(result.auto.sentSize, `${size}`).toBeGreaterThanOrEqual(0.5);
+          continue;
+        }
+        // no opening size fits: the gate, at the nearest stop, sends the close and says why the rest did not go
+        expect(result.auto, `${size}`).toMatchObject({ kind: 'refused', reason: 'exceedsMaxLoss' });
+        expect(result.cap!.send, `${size}`).toBe(true);
+        if (result.cap!.send) expect(result.cap!.nativeSize, `${size}`).toBeCloseTo(0.5, 9);
+      }
+    });
+
     it('prices no stop for an order that only closes (review A2, B3)', () => {
       expect(autoStopOpening(book(), Short, marketAt(60_000, 0.05), { candidate })).toEqual({
         kind: 'none',
@@ -450,6 +469,10 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
         },
       };
       const result = gateOf(book, side, legs, options);
+      // a flip's close always goes (re-review B1): it is never refused whole for its opening part
+      if (flip && result.auto.kind === 'none') {
+        expect(['flat', 'unknown', 'liquidation'], `run ${run} ${result.auto.reason}`).toContain(result.auto.reason);
+      }
       if (result.auto.kind === 'refused') {
         refused++;
         expectGateRefusal(result, result.auto.reason, `run ${run}`);

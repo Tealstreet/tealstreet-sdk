@@ -3745,6 +3745,13 @@ export type EnforcedRiskAutoStop =
       readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation';
     };
 
+/** A search's `noFit`, with the nearest tick a stop could sit at, where even that failed. Never returned. */
+interface NoFitAt {
+  readonly kind: 'none';
+  readonly reason: 'noFit';
+  readonly nearest: number;
+}
+
 /**
  * Auto stop loss's one stop price for a side (TEAL-517): the farthest tick where the trade loses no more than its max
  * loss in the world auto stop loss keeps, with the position and every working entry on the side (and `candidateLegs`)
@@ -3783,10 +3790,12 @@ const withNoFitReason = <R extends EnforcedRiskAutoStop | EnforcedRiskAutoStopRe
   const ownRoom =
     (result.kind === 'none' && result.reason === 'noFit') ||
     (result.kind === 'refused' && TRADE_ROOM_REFUSALS.has(result.reason));
-  if (!ownRoom) return result;
+  // a search's `nearest` stays inside the core
+  const bare = (): R => (result.kind === 'none' ? ({ kind: 'none', reason: result.reason } as R) : result);
+  if (!ownRoom) return bare();
   if ((options.candidateLegs ?? []).length === 0) return { kind: 'none', reason: 'pastMaxLoss' };
   const alone = searchAutoStop(book, side, { ...options, candidateLegs: undefined });
-  return alone.kind === 'none' && alone.reason === 'noFit' ? { kind: 'none', reason: 'pastMaxLoss' } : result;
+  return alone.kind === 'none' && alone.reason === 'noFit' ? { kind: 'none', reason: 'pastMaxLoss' } : bare();
 };
 
 /** `autoStopPrice`'s search, whose every failure to fit is `noFit`: the reason is named by `withNoFitReason`. */
@@ -3876,7 +3885,9 @@ const searchAutoStop = (
     if (decision?.kind === 'refuse' && decision.reason !== 'exceedsMaxLoss') {
       return { kind: 'refused', price: at, reason: decision.reason };
     }
-    return none(unknownAt.has(at) ? 'unknown' : 'noFit');
+    if (unknownAt.has(at)) return none('unknown');
+    const noFit: NoFitAt = { kind: 'none', reason: 'noFit', nearest: at };
+    return noFit;
   };
   const near = firstTickPast(deepest, tick, isLong);
   // rounded toward the market, so the far bound is itself a tick
@@ -4050,12 +4061,25 @@ export const autoStopOpening = (
   const requestedSize = legs.reduce((total, leg) => total + leg.nativeSize, 0);
   // the probes only ask whether a size fits; why the whole order did not is named once, below
   const at = (candidateLegs: readonly EnforcedRiskLeg[]) => searchAutoStop(book, side, { ...options, candidateLegs });
-  const whole = withNoFitReason(book, side, { ...options, candidateLegs: legs }, at(legs));
+  const raw = at(legs);
+  const whole = withNoFitReason(book, side, { ...options, candidateLegs: legs }, raw);
   if (whole.kind === 'price') return { ...whole, legs, requestedSize, sentSize: requestedSize };
+  // A one-way flip always sends its close (R3); only its opening part is sized. Where no opening size fits, the gate
+  // decides the whole order at the nearest stop, which caps it to the closing part and says why the rest was not sent.
+  const exposure =
+    legs.length > 0 ? exposureOf(book, { side: entrySideOf(side), ...options.candidate, legs }) : undefined;
+  const closing = exposure && !exposure.unknown ? exposure.reducingSize : 0;
+  const closeOnly = (): EnforcedRiskAutoStopOpening => {
+    if (raw.kind === 'refused') return raw;
+    return 'nearest' in raw && typeof raw.nearest === 'number'
+      ? { kind: 'refused', price: raw.nearest, reason: 'exceedsMaxLoss' }
+      : whole;
+  };
+  if (whole.kind === 'none' && whole.reason === 'pastMaxLoss' && closing > 0) return closeOnly();
   // a trade past its max loss fits no size, so it is not searched
   if (whole.reason !== 'noFit') return whole;
   const lotStep = book.lotStep;
-  if (!validPrice(lotStep) || !(requestedSize > 0)) return whole;
+  if (!validPrice(lotStep) || !(requestedSize > 0)) return closing > 0 ? closeOnly() : whole;
   const sizeOf = (lots: number) => roundToNearestMultipleDown(lots * lotStep, lotStep);
   // every leg keeps at least one lot (never more than it asked for): a leg rounding to zero would make a smaller
   // try fail where a larger one fit, and the search needs a fit that only grows with size (review of #4219)
@@ -4072,7 +4096,8 @@ export const autoStopOpening = (
   // lo: the most lots known to fit (0 for none); hi: the most that might. An off-lot order's own lot floor is a
   // smaller size than the whole order, so it is a candidate; a whole-lot order's is the order itself, which failed.
   const floorLots = Math.round(roundToNearestMultipleDown(requestedSize, lotStep) / lotStep);
-  let lo = 0;
+  // the closing part needs no stop, so every size up to it is known to go: the search is over the opening part
+  let lo = Math.min(floorLots, Math.floor(closing / lotStep + 1e-9));
   let hi = sizeOf(floorLots) < requestedSize * (1 - 1e-9) ? floorLots : floorLots - 1;
   let best: Extract<EnforcedRiskAutoStop, { kind: 'price' }> | undefined;
   let bestLegs: readonly EnforcedRiskLeg[] = [];
@@ -4087,7 +4112,7 @@ export const autoStopOpening = (
       bestLegs = tried;
     } else hi = mid - 1;
   }
-  if (!best) return whole;
+  if (!best) return closing > 0 ? closeOnly() : whole;
   const sentSize = bestLegs.reduce((total, leg) => total + leg.nativeSize, 0);
   return { ...best, legs: bestLegs, requestedSize, sentSize };
 };

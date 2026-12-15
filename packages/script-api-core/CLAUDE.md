@@ -1552,6 +1552,14 @@ outward. Rules worth knowing:
     `exceedsMaxLoss` at the deciding price are `noFit`, which is sized down;
     `overRisked` or no stop yet with no room for the trade alone is still
     `pastMaxLoss`. An order that only closes is `flat`: it needs no stop.
+  - **A one-way flip always sends its close; only its opening part is
+    sized.** The size search starts at the closing part (sizes up to it are
+    `flat`, which must never count as "no fit"). Where no opening size fits,
+    even with the trade past its max loss, the answer is `refused`
+    (`exceedsMaxLoss`) at the nearest stop: the gate decides the whole order
+    there in `cap` and sends the closing part (R3), saying why the rest did
+    not go. Counting `flat` as a miss refused such flips whole, close
+    included, with "even the smallest size".
   - **The liquidation clamp, with an order, assumes the add posts margin at
     the position's leverage**: today's distance to liquidation as a share of
     the average entry, kept from the new average entry, never farther from the
