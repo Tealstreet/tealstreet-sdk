@@ -1215,11 +1215,9 @@ async fn a_delegated_confirmation_says_whether_a_cosigned_choice_returns_the_acc
             let after = signing_modes(&tab);
             assert!(!after.is_empty());
             assert!(
-                after
-                    .iter()
-                    .all(|data| data["actualMode"] == "cosigned"
-                        && data.get("returnsInPlace").is_none()
-                        && data["accountDigest"] == joined.notify_scope().account_digest),
+                after.iter().all(|data| data["actualMode"] == "cosigned"
+                    && data.get("returnsInPlace").is_none()
+                    && data["accountDigest"] == joined.notify_scope().account_digest),
                 "a Cosigned confirmation carries no returnsInPlace: {after:?}"
             );
             registry.dispose(&joined, Disposal::PageDisposed);
