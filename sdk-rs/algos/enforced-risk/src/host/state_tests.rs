@@ -1,0 +1,738 @@
+//! Ports of `enforcedRiskAutoStop.test.ts` (state) and the ownership rules the maintainer tests
+//! pin; each test names the TS test it ports.
+
+use std::rc::Rc;
+
+use serde_json::json;
+
+use super::*;
+use crate::host::fixtures::*;
+use crate::settings::{AccountOverride, MaxLoss};
+use crate::types::{Literal, OrderExtra};
+
+fn percent(value: f64) -> MaxLoss {
+    MaxLoss::PercentOfAdjustedBalance { value }
+}
+
+fn rcs(orders: Vec<Order>) -> Vec<Rc<Order>> {
+    orders.into_iter().map(Rc::new).collect()
+}
+
+// TS: "runs only with the mode on, the switch on, a perp and a venue that can keep it"
+#[test]
+fn runs_only_with_the_mode_and_switch_on_a_perp_and_a_venue() {
+    let mut state = state();
+    let market = market();
+    state.mode.enabled = false;
+    assert!(!state.auto_stop_active(ACCOUNT, Some(&market), "bybit"));
+    state.mode.enabled = true;
+    state.mode.auto_stop_loss = false;
+    assert!(!state.auto_stop_active(ACCOUNT, Some(&market), "bybit"));
+    state.mode.auto_stop_loss = true;
+    assert!(state.auto_stop_active(ACCOUNT, Some(&market), "bybit"));
+    let spot = Market {
+        is_spot: Some(true),
+        ..market.clone()
+    };
+    assert!(!state.auto_stop_active(ACCOUNT, Some(&spot), "bybit"));
+    assert!(!state.auto_stop_active(ACCOUNT, Some(&market), "binance"));
+    assert!(!state.auto_stop_active(ACCOUNT, None, "bybit"));
+    // TS: "uses the maintainer predicate for supported, unsupported, exempt and disabled accounts"
+    state.mode.account_overrides.insert(
+        ACCOUNT.into(),
+        AccountOverride::Exempt {
+            exempt: Literal,
+            max_loss_by_kind: None,
+        },
+    );
+    assert!(!state.auto_stop_active(ACCOUNT, Some(&market), "bybit"));
+}
+
+// TS: "names an unavailable venue and stays quiet where it runs"
+#[test]
+fn names_an_unavailable_venue() {
+    assert!(
+        auto_stop_unavailable("binanceinverse", Some("Binance Inverse"))
+            .unwrap()
+            .starts_with("Auto stop loss isn't available on Binance Inverse yet: ")
+    );
+    assert_eq!(auto_stop_unavailable("bybit", Some("Bybit")), None);
+}
+
+// TS: "owns only tagged stops: an untagged stop is the trader's (TEAL-645)"
+#[test]
+fn owns_only_tagged_stops() {
+    let state = state();
+    let sl = stop("stop", 59_000.0);
+    let tp = Order {
+        id: "tp".into(),
+        order_type: crate::types::OrderType::TakeProfit,
+        price: 61_000.0,
+        ..sl.clone()
+    };
+    let entry = entry("entry", None);
+    assert!(is_loss_stop_for(&sl, SYMBOL, PositionSide::Long));
+    assert!(!is_loss_stop_for(&sl, SYMBOL, PositionSide::Short));
+    assert!(!is_loss_stop_for(&tp, SYMBOL, PositionSide::Long));
+    assert!(!is_loss_stop_for(&entry, SYMBOL, PositionSide::Long));
+    let manual = Order {
+        id: "manual".into(),
+        ..untagged(sl.clone())
+    };
+    let whole = |orders: Vec<Order>| {
+        state
+            .whole_stop_of(ACCOUNT, &rcs(orders), SYMBOL, PositionSide::Long, T0)
+            .map(|o| o.id.clone())
+    };
+    assert_eq!(whole(vec![manual]), None);
+    assert_eq!(whole(vec![entry, tp, sl.clone()]), Some("stop".into()));
+    let attached = Order {
+        parent_id: Some("entry".into()),
+        ..sl
+    };
+    assert_eq!(whole(vec![attached]), None);
+}
+
+// TS: "keeps the same Full stop on every device: the position slot, then the lowest venue id"
+#[test]
+fn keeps_the_same_whole_stop_on_every_device() {
+    let state = state();
+    let numbered = |id: &str| stop(id, 58_000.0);
+    let whole = |orders: Vec<Order>| {
+        state
+            .whole_stop_of(ACCOUNT, &rcs(orders), SYMBOL, PositionSide::Long, T0)
+            .map(|o| o.id.clone())
+    };
+    // numeric ids by value, else by text
+    assert_eq!(
+        whole(vec![numbered("100"), numbered("99")]),
+        Some("99".into())
+    );
+    assert_eq!(whole(vec![numbered("b"), numbered("a")]), Some("a".into()));
+    let slot = Order {
+        extra: Some(OrderExtra {
+            stop_scope: Some(crate::types::OrderStopScope::Position),
+            conditional_order_price: None,
+        }),
+        ..numbered("z")
+    };
+    assert_eq!(whole(vec![numbered("a"), slot]), Some("z".into()));
+}
+
+// TS: "labels a stop as auto only while auto stop loss runs there"
+#[test]
+fn labels_a_stop_as_auto_only_while_it_runs() {
+    let mut state = state();
+    let market = market();
+    let order = stop("stop", 59_000.0);
+    state.mode.auto_stop_loss = false;
+    assert!(!state.is_auto_stop_order(&order, ACCOUNT, Some(&market), Some("bybit"), &[], T0));
+    state.mode.auto_stop_loss = true;
+    assert!(state.is_auto_stop_order(&order, ACCOUNT, Some(&market), Some("bybit"), &[], T0));
+    assert!(!state.is_auto_stop_order(
+        &untagged(order.clone()),
+        ACCOUNT,
+        Some(&market),
+        Some("bybit"),
+        &[],
+        T0
+    ));
+    assert!(!state.is_auto_stop_order(&order, ACCOUNT, Some(&market), None, &[], T0));
+    // TS: "labels its stops as the trader's, and lets the trader move them" (an excluded side)
+    state.set_auto_stop_exclusions(&[SideRef {
+        account: ACCOUNT.into(),
+        symbol: SYMBOL.into(),
+        side: PositionSide::Long,
+    }]);
+    assert!(!state.is_auto_stop_order(&order, ACCOUNT, Some(&market), Some("bybit"), &[], T0));
+}
+
+// TS: "freezes when the trade opens, keeps it while open, and forgets it when flat"
+#[test]
+fn freezes_on_open_keeps_while_open_forgets_when_flat() {
+    let mut state = state();
+    let max_loss = percent(1.0);
+    let note = |state: &mut AutoStopState, trade, resolved| {
+        state.note_auto_stop_trade(
+            ACCOUNT,
+            SYMBOL,
+            PositionSide::Long,
+            Some(trade),
+            &max_loss,
+            Some(resolved),
+            false,
+        )
+    };
+    note(&mut state, AutoStopTradeState::Open, 100.0);
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .long,
+        Some(100.0)
+    );
+    note(&mut state, AutoStopTradeState::Open, 140.0);
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .long,
+        Some(100.0)
+    );
+    note(&mut state, AutoStopTradeState::Flat, 140.0);
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .long,
+        None
+    );
+    assert_eq!(state.frozen(), &json!({}));
+}
+
+// TS: "re-freezes when the max loss setting changes"
+#[test]
+fn refreezes_when_the_setting_changes() {
+    let mut state = state();
+    state.note_auto_stop_trade(
+        ACCOUNT,
+        SYMBOL,
+        PositionSide::Long,
+        Some(AutoStopTradeState::Open),
+        &percent(1.0),
+        Some(100.0),
+        false,
+    );
+    let raised = percent(2.0);
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &raised, false)
+            .long,
+        None
+    );
+    state.note_auto_stop_trade(
+        ACCOUNT,
+        SYMBOL,
+        PositionSide::Long,
+        Some(AutoStopTradeState::Open),
+        &raised,
+        Some(200.0),
+        false,
+    );
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &raised, false)
+            .long,
+        Some(200.0)
+    );
+}
+
+// TS: "applies to the book only while auto stop loss is on"
+#[test]
+fn applies_the_frozen_max_loss_only_while_auto_stop_loss_is_on() {
+    let mut state = state();
+    let max_loss = percent(1.0);
+    state.note_auto_stop_trade(
+        ACCOUNT,
+        SYMBOL,
+        PositionSide::Long,
+        Some(AutoStopTradeState::Open),
+        &max_loss,
+        Some(100.0),
+        false,
+    );
+    let live = book(&[], max_loss);
+    state.mode.auto_stop_loss = false;
+    assert_eq!(
+        state
+            .with_frozen_max_loss(&live, ACCOUNT, SYMBOL, false)
+            .frozen_max_loss,
+        None
+    );
+    state.mode.auto_stop_loss = true;
+    let frozen = state
+        .with_frozen_max_loss(&live, ACCOUNT, SYMBOL, false)
+        .frozen_max_loss;
+    assert_eq!(
+        frozen,
+        Some(crate::types::PerSide {
+            long: Some(100.0),
+            short: None
+        })
+    );
+}
+
+// TS (flatSide): "never amends the entry stop because the balance moved" / "prices the position at its fill
+// from the current max loss": a resting record counts only for the entry stops, and is replaced at the fill
+#[test]
+fn a_resting_record_prices_only_entry_stops_and_is_replaced_at_the_fill() {
+    let mut state = state();
+    let max_loss = percent(1.0);
+    let note = |state: &mut AutoStopState, trade, resolved, renew| {
+        state.note_auto_stop_trade(
+            ACCOUNT,
+            SYMBOL,
+            PositionSide::Long,
+            Some(trade),
+            &max_loss,
+            resolved,
+            renew,
+        )
+    };
+    note(&mut state, AutoStopTradeState::Resting, Some(100.0), false);
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true)
+            .long,
+        Some(100.0)
+    );
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .long,
+        None
+    );
+    note(&mut state, AutoStopTradeState::Resting, Some(120.0), false);
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true)
+            .long,
+        Some(100.0)
+    );
+    // TS: "prices a new entry on that side from the current max loss" (renew)
+    note(&mut state, AutoStopTradeState::Resting, Some(130.0), true);
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true)
+            .long,
+        Some(130.0)
+    );
+    note(&mut state, AutoStopTradeState::Open, Some(150.0), false);
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .long,
+        Some(150.0)
+    );
+    // TS: "drops the closed trade's record when the add's budget cannot be read on the closing pass"
+    note(&mut state, AutoStopTradeState::Resting, None, false);
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true)
+            .long,
+        None
+    );
+    // TS: "keeps an open trade's record while positions are not loaded yet"
+    note(&mut state, AutoStopTradeState::Open, Some(150.0), false);
+    state.note_auto_stop_trade(
+        ACCOUNT,
+        SYMBOL,
+        PositionSide::Long,
+        None,
+        &max_loss,
+        Some(1.0),
+        false,
+    );
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .long,
+        Some(150.0)
+    );
+}
+
+// TS: forgetFrozenMaxLossBeyond — a symbol with no pass is forgotten so its next trade is priced afresh
+#[test]
+fn forgets_frozen_records_of_symbols_outside_the_live_set() {
+    let mut state = state();
+    let max_loss = percent(1.0);
+    for symbol in [SYMBOL, "ETHUSDT"] {
+        state.note_auto_stop_trade(
+            ACCOUNT,
+            symbol,
+            PositionSide::Long,
+            Some(AutoStopTradeState::Open),
+            &max_loss,
+            Some(100.0),
+            false,
+        );
+    }
+    state.forget_frozen_max_loss_beyond(ACCOUNT, &[SYMBOL.to_owned()].into_iter().collect());
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .long,
+        Some(100.0)
+    );
+    assert_eq!(
+        state
+            .frozen_max_loss_of(ACCOUNT, "ETHUSDT", &max_loss, false)
+            .long,
+        None
+    );
+}
+
+// TS: "hands the slot to the trader by id, and only on the trader's account"
+#[test]
+fn hands_the_slot_to_the_trader_by_id_on_their_account_only() {
+    let mut state = state();
+    state.set_stored_owned(&json!({ "ids": { ACCOUNT: { "full": 1 } }, "fresh": true }));
+    let full_stop = Order {
+        extra: Some(OrderExtra {
+            stop_scope: Some(crate::types::OrderStopScope::Position),
+            conditional_order_price: None,
+        }),
+        ..untagged(stop("full", 59_000.0))
+    };
+    let whole = |state: &AutoStopState| {
+        state
+            .whole_stop_of(
+                ACCOUNT,
+                &rcs(vec![full_stop.clone()]),
+                SYMBOL,
+                PositionSide::Long,
+                T0,
+            )
+            .map(|o| o.id.clone())
+    };
+    assert_eq!(whole(&state), Some("full".into()));
+    let elsewhere = Order {
+        id: "elsewhere".into(),
+        ..full_stop.clone()
+    };
+    state.note_trader_full_stop(
+        "other",
+        &rcs(vec![elsewhere]),
+        SYMBOL,
+        PositionSide::Long,
+        "bybit",
+        T0,
+    );
+    state.note_trader_full_stop(
+        "other",
+        &rcs(vec![full_stop.clone()]),
+        SYMBOL,
+        PositionSide::Long,
+        "bybit",
+        T0,
+    );
+    assert_eq!(whole(&state), Some("full".into()));
+    let handed = state.note_trader_full_stop(
+        ACCOUNT,
+        &rcs(vec![full_stop.clone()]),
+        SYMBOL,
+        PositionSide::Long,
+        "bybit",
+        T0,
+    );
+    assert_eq!(handed, vec!["full".to_owned()]);
+    assert_eq!(whole(&state), None);
+    // TS: "gives the slot to the trader ... and back on its own placement": a later own record wins again
+    state.remember_own_auto_stop("full", ACCOUNT, T0);
+    assert_eq!(whole(&state), Some("full".into()));
+}
+
+// TS: "sends every change of the record to the server as it is made"
+#[test]
+fn sends_every_record_change() {
+    let mut state = state();
+    state.remember_own_auto_stop("placed", ACCOUNT, T0);
+    let changes = state.take_owned_changes();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0].to_json(),
+        json!({ "ids": { ACCOUNT: { "placed": T0 } } })
+    );
+    // an id already recorded at that time or later writes nothing
+    state.remember_own_auto_stop("placed", ACCOUNT, T0);
+    assert!(state.take_owned_changes().is_empty());
+}
+
+// TS: "keeps its long-lived stop recorded while newer placements fill the record"
+#[test]
+fn keeps_its_long_lived_stop_recorded() {
+    let mut state = state();
+    state.remember_own_auto_stop("old", ACCOUNT, T0);
+    for i in 0..150 {
+        state.remember_own_auto_stop(&format!("new{i}"), ACCOUNT, T0 + 1.0 + f64::from(i));
+    }
+    let old = rcs(vec![stop("old", 58_000.0)]);
+    state.keep_own_auto_stops_recorded(ACCOUNT, &old, T0 + 1_000.0);
+    for i in 150..300 {
+        state.remember_own_auto_stop(&format!("new{i}"), ACCOUNT, T0 + 2_000.0 + f64::from(i));
+    }
+    assert!(state.owns_auto_stop(&untagged(stop("old", 58_000.0)), &[], ACCOUNT, T0 + 3_000.0));
+}
+
+// TS: "adopts the older build's untagged whole stop: moves it and places no second one"
+#[test]
+fn adopts_the_older_builds_whole_stop_within_the_window() {
+    let mut state = state();
+    let orders = rcs(vec![untagged(stop("legacy", 57_000.0))]);
+    state.adopt_legacy_auto_stops(ACCOUNT, "mexc", &orders, true, T0);
+    assert!(state.owns_auto_stop(&orders[0], &orders, ACCOUNT, T0));
+    // TS: "still adopts on an account first seen within the window"
+    let second = rcs(vec![Order {
+        id: "legacy2".into(),
+        ..untagged(stop("legacy2", 57_000.0))
+    }]);
+    state.adopt_legacy_auto_stops(
+        "second",
+        "mexc",
+        &second,
+        true,
+        T0 + LEGACY_ADOPTION_WINDOW_MS,
+    );
+    assert!(state.owns_auto_stop(&second[0], &second, "second", T0));
+    // TS: "adopts nothing on an account first seen past the adoption window"
+    state.adopt_legacy_auto_stops(
+        "late",
+        "mexc",
+        &second,
+        true,
+        T0 + LEGACY_ADOPTION_WINDOW_MS + 1.0,
+    );
+    assert!(!state.owns_auto_stop(&second[0], &second, "late", T0));
+}
+
+// TS: markAutoStopOwnershipFresh — turned on in this build, nothing already there is adopted
+#[test]
+fn a_fresh_record_adopts_nothing() {
+    let mut state = state();
+    state.mark_auto_stop_ownership_fresh();
+    let orders = rcs(vec![untagged(stop("legacy", 57_000.0))]);
+    state.adopt_legacy_auto_stops(ACCOUNT, "mexc", &orders, true, T0);
+    assert!(!state.owns_auto_stop(&orders[0], &orders, ACCOUNT, T0));
+}
+
+// TS: "owns a Partial at %s: %s" (CHANGES of 73801665, #2): leg memory and ids are per account
+#[test]
+fn owns_a_legs_partial_only_on_its_own_account() {
+    let partial_at = |price| Order {
+        extra: Some(OrderExtra {
+            stop_scope: Some(crate::types::OrderStopScope::Position),
+            conditional_order_price: None,
+        }),
+        amount: 0.001,
+        remaining: 0.001,
+        ..untagged(stop("theirs", price))
+    };
+    for (account, owned) in [("other", false), (ACCOUNT, true)] {
+        let mut state = state();
+        state.set_stored_owned(&json!({ "entries": { account: { "e1": 1 } }, "fresh": true }));
+        let entry = Order {
+            order_type: crate::types::OrderType::Limit,
+            side: crate::types::OrderSide::Buy,
+            ..untagged(stop("e1", 60_000.0))
+        };
+        let leg = leg("e1__stop_loss", "e1", 57_000.0);
+        state.note_own_attached_legs(account, "bybit", &rcs(vec![entry, leg]), T0);
+        let theirs = partial_at(57_000.0);
+        assert_eq!(
+            state.owns_auto_stop(&theirs, &[], ACCOUNT, T0),
+            owned,
+            "{account}"
+        );
+    }
+}
+
+// TS: "keeps the one a market entry left, whose leg no pass ever saw, across a reload" and
+// "forgets a trade's legs once its side is seen flat, so the next trade's trader stop at that trigger stays theirs"
+#[test]
+fn hyrotrader_legs_own_the_full_row_until_the_side_is_seen_flat() {
+    let mut state = state();
+    state.mark_auto_stop_ownership_fresh();
+    state.remember_own_auto_stop_leg(
+        ACCOUNT,
+        "hyrotrader",
+        SYMBOL,
+        PositionSide::Long,
+        57_000.0,
+        T0,
+    );
+    let full_row = Order {
+        close: Some(true),
+        ..untagged(stop("row", 57_000.0))
+    };
+    assert!(state.owns_auto_stop(&full_row, &[], ACCOUNT, T0 + 1.0));
+    state.forget_own_auto_stop_legs(ACCOUNT, "hyrotrader", SYMBOL, PositionSide::Long, T0 + 2.0);
+    assert!(!state.owns_auto_stop(&full_row, &[], ACCOUNT, T0 + 3.0));
+    // only a leg it retires writes the flat key
+    let changes = state.take_owned_changes().len();
+    state.forget_own_auto_stop_legs(ACCOUNT, "hyrotrader", SYMBOL, PositionSide::Long, T0 + 4.0);
+    assert_eq!(state.take_owned_changes().len(), 0);
+    assert!(changes > 0);
+}
+
+// TS: autoStopOwnershipPending — settles once a read started 12 s after the stop appeared, or gives up at 30 s
+#[test]
+fn ownership_settles_on_a_late_enough_read_or_gives_up() {
+    let mut state = state();
+    state.mark_auto_stop_ownership_fresh();
+    state.set_auto_stop_owned_reader(true);
+    let order = untagged(stop("x", 57_000.0));
+    assert_eq!(
+        state.auto_stop_ownership_pending(&order, ACCOUNT, "mexc", T0),
+        Some(OWNERSHIP_SETTLE_MS)
+    );
+    assert!(state.take_ownership_reads().is_empty());
+    let pending =
+        state.auto_stop_ownership_pending(&order, ACCOUNT, "mexc", T0 + OWNERSHIP_SETTLE_MS);
+    assert_eq!(pending, Some(500.0));
+    let reads = state.take_ownership_reads();
+    assert_eq!(reads.len(), 1);
+    state.fold_server_record(reads[0], Some(&json!({})));
+    assert_eq!(
+        state.auto_stop_ownership_pending(&order, ACCOUNT, "mexc", T0 + OWNERSHIP_SETTLE_MS + 1.0),
+        None
+    );
+    // with no reader the wait runs to the give-up
+    let mut state = super::super::fixtures::state();
+    state.mark_auto_stop_ownership_fresh();
+    assert!(
+        state
+            .auto_stop_ownership_pending(&order, ACCOUNT, "mexc", T0)
+            .is_some()
+    );
+    assert!(
+        state
+            .auto_stop_ownership_pending(&order, ACCOUNT, "mexc", T0 + OWNERSHIP_GIVE_UP_MS - 1.0)
+            .is_some()
+    );
+    assert_eq!(
+        state.auto_stop_ownership_pending(&order, ACCOUNT, "mexc", T0 + OWNERSHIP_GIVE_UP_MS),
+        None
+    );
+    // a tagged stop, or Hyperliquid's (they carry their tag), is never pending
+    assert_eq!(
+        state.auto_stop_ownership_pending(&stop("t", 57_000.0), ACCOUNT, "mexc", T0),
+        None
+    );
+    assert_eq!(
+        state.auto_stop_ownership_pending(&order, ACCOUNT, "hyperliquid", T0),
+        None
+    );
+}
+
+// TS: "runs auto stop loss on the other side only, and shows the chip only while auto stop loss is on"
+#[test]
+fn an_excluded_side_runs_auto_stop_loss_off() {
+    let mut state = state();
+    let market = market();
+    state.set_auto_stop_exclusions(&[SideRef {
+        account: ACCOUNT.into(),
+        symbol: SYMBOL.into(),
+        side: PositionSide::Long,
+    }]);
+    assert!(!state.auto_stop_active_for_side(ACCOUNT, Some(&market), "bybit", PositionSide::Long));
+    assert!(state.auto_stop_active_for_side(ACCOUNT, Some(&market), "bybit", PositionSide::Short));
+    assert!(state.shows_auto_stop_excluded(ACCOUNT, SYMBOL, PositionSide::Long));
+    assert!(!state.shows_auto_stop_excluded(ACCOUNT, SYMBOL, PositionSide::Short));
+    state.mode.auto_stop_loss = false;
+    assert!(!state.shows_auto_stop_excluded(ACCOUNT, SYMBOL, PositionSide::Long));
+}
+
+// TS: "forgets one side, all marks, and every mark when the mode turns off"
+#[test]
+fn forgets_one_side_then_every_mark() {
+    let mut state = state();
+    let side = |symbol: &str, side| SideRef {
+        account: ACCOUNT.into(),
+        symbol: symbol.into(),
+        side,
+    };
+    state.set_auto_stop_exclusions(&[
+        side(SYMBOL, PositionSide::Long),
+        side(SYMBOL, PositionSide::Short),
+        side("ETHUSDT", PositionSide::Long),
+    ]);
+    state.forget_auto_stop_exclusion(ACCOUNT, SYMBOL, PositionSide::Long);
+    assert!(!state.is_auto_stop_excluded(ACCOUNT, SYMBOL, PositionSide::Long));
+    assert!(state.is_auto_stop_excluded(ACCOUNT, SYMBOL, PositionSide::Short));
+    state.forget_auto_stop_exclusions();
+    assert!(!state.is_auto_stop_excluded(ACCOUNT, SYMBOL, PositionSide::Short));
+    assert!(state.excluded().is_empty());
+}
+
+// TS: "keeps the marks of an earlier turn-on, and tells the trader only about new ones" /
+// "drops a mark left by an aborted turn-on when turning on from off"
+#[test]
+fn marks_add_while_on_and_replace_while_off() {
+    let mut state = state();
+    let side = |symbol: &str| SideRef {
+        account: ACCOUNT.into(),
+        symbol: symbol.into(),
+        side: PositionSide::Long,
+    };
+    assert_eq!(
+        state.set_auto_stop_exclusions(&[side("A")]),
+        vec![side("A")]
+    );
+    assert_eq!(
+        state.set_auto_stop_exclusions(&[side("A"), side("B")]),
+        vec![side("B")]
+    );
+    assert_eq!(
+        state.auto_stop_excluded_symbols(ACCOUNT),
+        vec!["A".to_owned(), "B".to_owned()]
+    );
+    state.mode.auto_stop_loss = false;
+    state.set_auto_stop_exclusions(&[side("C")]);
+    assert_eq!(
+        state.auto_stop_excluded_symbols(ACCOUNT),
+        vec!["C".to_owned()]
+    );
+}
+
+// TS: coreBookOf — "drops only the trader's exit stops from the core's book, never auto stop loss's own"
+#[test]
+fn the_core_book_drops_only_the_traders_exit_stops() {
+    let state = state();
+    let orders = rcs(vec![
+        stop("ours", 57_000.0),
+        untagged(stop("theirs", 56_000.0)),
+        entry("entry", None),
+    ]);
+    let live = book(&orders, percent(1.0));
+    let core = state.core_book_of(&live, ACCOUNT, SYMBOL, PositionSide::Long, None, T0);
+    let ids: Vec<_> = core.orders.iter().map(|o| o.id.clone()).collect();
+    assert_eq!(ids, vec!["ours".to_owned(), "entry".to_owned()]);
+    assert!(Rc::ptr_eq(&core.orders[0], &orders[0]));
+    // TS (CHANGES of 73801665): "keeps the trader's Full slot on a Full-stop venue"
+    let slot = rcs(vec![full("slot", 56_000.0)]);
+    let mut fresh = super::super::fixtures::state();
+    fresh.mark_auto_stop_ownership_fresh();
+    let kept = fresh.core_book_of(
+        &book(&slot, percent(1.0)),
+        ACCOUNT,
+        SYMBOL,
+        PositionSide::Long,
+        Some("bybit"),
+        T0,
+    );
+    assert_eq!(kept.orders.len(), 1);
+    let hidden = fresh.core_book_of(
+        &book(&slot, percent(1.0)),
+        ACCOUNT,
+        SYMBOL,
+        PositionSide::Long,
+        None,
+        T0,
+    );
+    assert!(hidden.orders.is_empty());
+    const { assert!(!CORE_CREDITS_TRADER_STOPS) };
+}
+
+// TS: liquidationPriceOf / knownLiquidationPrice
+#[test]
+fn reads_a_known_liquidation_price_of_an_open_side() {
+    let mut row = long(1.0);
+    row.liquidation_price = Some(50_000.0);
+    assert_eq!(
+        liquidation_price_of(&[row.clone()], PositionSide::Long),
+        Some(50_000.0)
+    );
+    assert_eq!(
+        liquidation_price_of(&[row.clone()], PositionSide::Short),
+        None
+    );
+    row.liquidation_price = Some(0.0);
+    assert_eq!(liquidation_price_of(&[row], PositionSide::Long), None);
+}

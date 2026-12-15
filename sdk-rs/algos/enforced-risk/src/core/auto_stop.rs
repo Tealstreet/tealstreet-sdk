@@ -1,0 +1,863 @@
+//! TS: enforcedRisk.ts, from `AUTO_STOP_ORDER_ID` through `autoStopOpening`: auto stop loss's one
+//! stop price per side (TEAL-517), its book and its capped opening (TEAL-621).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::budget::{first_tick_past, search_stop_tick, ungoverned_market};
+use super::decide::{decide_with_bracket_only, exposure_of, scale_legs};
+use super::exposure::{
+    conversion_ready, costs_ready, covers_every_entry, entry_side_of, is_working_opening_order,
+    model_trade, side_position, sum_sizes, valid_price,
+};
+use super::{EPSILON, LOSS_EPSILON, ModelOptions, SidePosition};
+use crate::num;
+use crate::settings::AccountPolicy;
+use crate::types::{
+    AutoStopAt, AutoStopNone, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt,
+    AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused, AutoStopRefused, Book, Candidate,
+    Decision, GateMode, Leg, Order, OrderExtra, OrderSide, OrderStatus, OrderStopScope, OrderType,
+    PositionSide, Refusal,
+};
+
+/// The order id `autoStopPrice` gives the whole-position stop it walks when the side has none yet.
+pub const AUTO_STOP_ORDER_ID: &str = "enforced-risk-auto-stop";
+
+/// How far short of liquidation the auto stop stays, in basis points of the liquidation price.
+pub const DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS: f64 = 50.0;
+
+/// The farthest auto stop from the reference price, as an adverse move in basis points.
+pub const AUTO_STOP_MAX_ADVERSE_MOVE_BPS: f64 = 7_500.0;
+
+/// The stop a host's tighten places for the part of an open position its sized stops leave uncovered.
+pub const AUTO_STOP_REMAINDER_ORDER_ID: &str = "enforced-risk-auto-stop-remainder";
+
+/// The most `autoStopOpening` probes.
+pub(crate) const MAX_AUTO_STOP_CAP_PROBES: usize = 32;
+
+/// Gate refusals that are the trade's own lack of room, checked like a `noFit` (TEAL-621).
+pub(crate) const TRADE_ROOM_REFUSALS: [Refusal; 4] = [
+    Refusal::OverRisked,
+    Refusal::NoStop,
+    Refusal::NotFullyStopped,
+    Refusal::NeedsAttachedStop,
+];
+
+/// `searchAutoStop`'s result: a `none` may carry the search's `nearest` tick (TS: NoFitAt), which
+/// stays inside the core.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SearchedAutoStop {
+    Price(AutoStopAt),
+    None {
+        reason: AutoStopNoneReason,
+        nearest: Option<f64>,
+    },
+    Refused(AutoStopRefused),
+}
+
+impl SearchedAutoStop {
+    fn none(reason: AutoStopNoneReason) -> Self {
+        SearchedAutoStop::None {
+            reason,
+            nearest: None,
+        }
+    }
+}
+
+fn none_of(reason: AutoStopNoneReason) -> AutoStopOrRefused {
+    AutoStopOrRefused::None(AutoStopNone { reason })
+}
+
+fn with_legs(options: &AutoStopOpeningOptions, legs: Option<Vec<Leg>>) -> AutoStopOptions {
+    AutoStopOptions {
+        stop_order_id: options.stop_order_id.clone(),
+        candidate_legs: legs,
+        candidate: options.candidate.clone(),
+        liquidation_price: options.liquidation_price,
+        liquidation_buffer_bps: options.liquidation_buffer_bps,
+    }
+}
+
+/// `{ side: entrySide, ...options.candidate, legs }`.
+fn candidate_of(options: &AutoStopOptions, entry_side: OrderSide, legs: Vec<Leg>) -> Candidate {
+    match &options.candidate {
+        Some(head) => Candidate {
+            side: head.side,
+            legs,
+            reduce_only: head.reduce_only,
+            closes_position: head.closes_position,
+            position_side: head.position_side,
+            attached_stop: None,
+        },
+        None => Candidate {
+            side: entry_side,
+            legs,
+            reduce_only: None,
+            closes_position: None,
+            position_side: None,
+            attached_stop: None,
+        },
+    }
+}
+
+/// TS: autoStopPrice. TS default: `options` `{}`.
+pub fn auto_stop_price(
+    book: &Book,
+    side: PositionSide,
+    options: &AutoStopOptions,
+) -> AutoStopOrRefused {
+    with_no_fit_reason(
+        book,
+        side,
+        options,
+        search_auto_stop(book, side, options, false, false),
+    )
+}
+
+/// TS: withNoFitReason. A `noFit` names whose it is (TEAL-608); `nearest` is dropped.
+pub(crate) fn with_no_fit_reason(
+    book: &Book,
+    side: PositionSide,
+    options: &AutoStopOptions,
+    result: SearchedAutoStop,
+) -> AutoStopOrRefused {
+    let own_room = match &result {
+        SearchedAutoStop::None { reason, .. } => *reason == AutoStopNoneReason::NoFit,
+        SearchedAutoStop::Refused(refused) => TRADE_ROOM_REFUSALS.contains(&refused.reason),
+        SearchedAutoStop::Price(_) => false,
+    };
+    // a search's `nearest` stays inside the core
+    let bare = match result {
+        SearchedAutoStop::Price(at) => AutoStopOrRefused::Price(at),
+        SearchedAutoStop::None { reason, .. } => none_of(reason),
+        SearchedAutoStop::Refused(refused) => AutoStopOrRefused::Refused(refused),
+    };
+    if !own_room {
+        return bare;
+    }
+    if options
+        .candidate_legs
+        .as_ref()
+        .is_none_or(|legs| legs.is_empty())
+    {
+        return none_of(AutoStopNoneReason::PastMaxLoss);
+    }
+    // whether the trade alone has room, not where its stop is: its nearest tick settles it
+    let alone_options = AutoStopOptions {
+        candidate_legs: None,
+        ..options.clone()
+    };
+    match search_auto_stop(book, side, &alone_options, true, false) {
+        SearchedAutoStop::None {
+            reason: AutoStopNoneReason::NoFit,
+            ..
+        } => none_of(AutoStopNoneReason::PastMaxLoss),
+        _ => bare,
+    }
+}
+
+/// JS `Map`/`Set` number keys: SameValueZero.
+fn same_key(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+/// TS: searchAutoStop. TS defaults: `nearestOnly` false, `fromNear` false.
+// ports JS `!(a > b)`, which NaN satisfies
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+pub(crate) fn search_auto_stop(
+    book: &Book,
+    side: PositionSide,
+    options: &AutoStopOptions,
+    nearest_only: bool,
+    from_near: bool,
+) -> SearchedAutoStop {
+    use AutoStopNoneReason as Reason;
+    let ctx = &book.ctx;
+    let policy = match &book.policy {
+        AccountPolicy::Enforced(policy) if !ungoverned_market(&ctx.market) => policy,
+        _ => return SearchedAutoStop::none(Reason::NotEnforced),
+    };
+    if !book.positions_loaded || !valid_price(book.reference_price) || !conversion_ready(ctx) {
+        return SearchedAutoStop::none(Reason::Unknown);
+    }
+    if !costs_ready(ctx, policy) {
+        return SearchedAutoStop::none(Reason::Unknown);
+    }
+    let position = side_position(book, side);
+    let tick = ctx.market.precision.price;
+    let Some(position) = position.filter(|_| valid_price(Some(tick))) else {
+        return SearchedAutoStop::none(Reason::Unknown);
+    };
+    let reference = book.reference_price.unwrap_or(f64::NAN);
+    let is_long = side == PositionSide::Long;
+    let entry_side = entry_side_of(side);
+    let legs: &[Leg] = options.candidate_legs.as_deref().unwrap_or(&[]);
+    // every price an entry on the side may fill or activate at
+    let mut entry_prices: Vec<f64> = Vec::new();
+    for order in &book.orders {
+        if !is_working_opening_order(order, entry_side, book.leg_of.as_ref())
+            || (book.native_remaining)(order) == 0.0
+        {
+            continue;
+        }
+        entry_prices.push(order.price);
+        let limit = order
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.conditional_order_price);
+        if order.order_type != OrderType::Limit
+            && order.order_type != OrderType::Market
+            && valid_price(limit)
+        {
+            entry_prices.extend(limit);
+        }
+    }
+    for entry in book.extra_entries.iter().flatten() {
+        if entry.side != entry_side || entry.close_only || entry.native_size == 0.0 {
+            continue;
+        }
+        entry_prices.push(entry.price);
+        entry_prices.extend(entry.trigger);
+    }
+    for leg in legs {
+        entry_prices.push(leg.price);
+        entry_prices.extend(leg.trigger);
+    }
+    if position.native_size <= 0.0 && entry_prices.is_empty() {
+        return SearchedAutoStop::none(Reason::Flat);
+    }
+    if entry_prices.iter().any(|price| !valid_price(Some(*price))) {
+        return SearchedAutoStop::none(Reason::Unknown);
+    }
+    let deepest = entry_prices.iter().fold(reference, |deep, &price| {
+        if is_long {
+            num::min(deep, price)
+        } else {
+            num::max(deep, price)
+        }
+    });
+    let stop_order_id = options.stop_order_id.as_deref();
+    let owned = auto_stop_owns(book, side, stop_order_id);
+    // The walk prices the owned stops as one market stop, while a host move changes only a trigger:
+    // a stop-limit keeps its limit (review of #4207). Unknown until the host replaces it.
+    if book.orders.iter().any(|order| {
+        owned(order)
+            && valid_price(
+                order
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.conditional_order_price),
+            )
+    }) {
+        return SearchedAutoStop::none(Reason::Unknown);
+    }
+    let open = position.native_size > 0.0;
+    // An opening is priced by the gate's own decision on `autoStopBook` (TEAL-621); with no order,
+    // the walk prices the world the maintainer keeps: one whole stop at the price, every bracket there.
+    let candidate = (!legs.is_empty()).then(|| candidate_of(options, entry_side, legs.to_vec()));
+    if let Some(candidate) = &candidate {
+        let exposure = exposure_of(book, candidate);
+        // an order that only closes needs no stop of its own: it is not priced (the gate sends it)
+        if !exposure.unknown && !(exposure.opening_size > 0.0) {
+            return SearchedAutoStop::none(Reason::Flat);
+        }
+    }
+    let decisions: RefCell<Vec<(f64, Decision)>> = RefCell::new(Vec::new());
+    let unknown_at: RefCell<Vec<f64>> = RefCell::new(Vec::new());
+    let fits_at = |price: f64| -> bool {
+        if let Some(candidate) = &candidate {
+            let priced = Candidate {
+                attached_stop: Some(price),
+                ..candidate.clone()
+            };
+            let decision = decide_with_bracket_only(
+                &auto_stop_book(book, side, price),
+                &priced,
+                GateMode::Cap,
+                true,
+            )
+            .decision;
+            let fits = matches!(decision, Decision::Allow { .. } | Decision::Fits(_));
+            let mut decisions = decisions.borrow_mut();
+            match decisions.iter_mut().find(|(at, _)| same_key(*at, price)) {
+                Some(row) => row.1 = decision,
+                None => decisions.push((price, decision)),
+            }
+            return fits;
+        }
+        let model = model_trade(
+            &auto_stop_held(book, side, price, stop_order_id, open),
+            side,
+            policy,
+            &position,
+            &ModelOptions {
+                entry_brackets_at: Some(price),
+                ..ModelOptions::default()
+            },
+        );
+        if model.unknown.is_some() {
+            let mut unknown_at = unknown_at.borrow_mut();
+            if !unknown_at.iter().any(|at| same_key(*at, price)) {
+                unknown_at.push(price);
+            }
+        }
+        covers_every_entry(&model)
+            && model.committed_loss.is_finite()
+            && model.committed_loss <= model.max_loss + LOSS_EPSILON
+    };
+    // Only the price that decides the answer names why nothing fit; a gate refusal no size changes
+    // is returned as the gate's, so the host shows the gate's own message and actions.
+    let failed = |at: f64| -> SearchedAutoStop {
+        let decisions = decisions.borrow();
+        let decision = decisions
+            .iter()
+            .find(|(price, _)| same_key(*price, at))
+            .map(|(_, decision)| decision);
+        if let Some(Decision::Refuse(refuse)) = decision
+            && refuse.reason != Refusal::ExceedsMaxLoss
+        {
+            return SearchedAutoStop::Refused(AutoStopRefused {
+                price: at,
+                reason: refuse.reason,
+            });
+        }
+        if unknown_at.borrow().iter().any(|price| same_key(*price, at)) {
+            return SearchedAutoStop::none(Reason::Unknown);
+        }
+        SearchedAutoStop::None {
+            reason: Reason::NoFit,
+            nearest: Some(at),
+        }
+    };
+    let near = first_tick_past(deepest, tick, is_long);
+    // rounded toward the market, so the far bound is itself a tick
+    let far = if is_long {
+        tick
+    } else {
+        num::round_down_to_multiple(reference * 100.0, tick)
+    };
+    let found = if nearest_only {
+        fits_at(near).then_some(near)
+    } else {
+        search_stop_tick(near, far, tick, is_long, &fits_at, from_near)
+    };
+    let Some(found) = found else {
+        return failed(near);
+    };
+    // nearer to the market is nearer on both sides: a long's stop is higher, a short's lower
+    let past = |at: f64, bound: f64| if is_long { at < bound } else { at > bound };
+    let mut price = found;
+    let mut clamped_by_liquidation = false;
+    let liquidation = match (&candidate, options.liquidation_price) {
+        (Some(candidate), Some(liquidation)) if open && valid_price(Some(liquidation)) => Some(
+            liquidation_after(book, candidate, &position, liquidation, is_long),
+        ),
+        _ => options.liquidation_price,
+    };
+    if let Some(liquidation) = liquidation.filter(|&at| open && valid_price(Some(at))) {
+        let buffer = options
+            .liquidation_buffer_bps
+            .unwrap_or(DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS)
+            / 10_000.0;
+        // the nearest tick that stays the buffer short of liquidation, toward the market
+        let bound = if is_long {
+            num::round_up_to_multiple(liquidation * (1.0 + buffer), tick)
+        } else {
+            num::round_down_to_multiple(liquidation * (1.0 - buffer), tick)
+        };
+        if past(price, bound) {
+            if past(near, bound) {
+                return SearchedAutoStop::none(Reason::Liquidation);
+            }
+            price = bound;
+            clamped_by_liquidation = true;
+        }
+    }
+    // Sentry F9H: a max loss larger than the trade can lose sends the search to its far bound, which
+    // every venue refuses; an entry resting past the band needs its stop one tick past the deepest.
+    let learned = book
+        .auto_stop_max_adverse_move_bps
+        .and_then(|bps| if is_long { bps.long } else { bps.short });
+    let band = auto_stop_venue_band(reference, tick, is_long, learned);
+    let band_bound = if past(near, band) { near } else { band };
+    let mut clamped_by_venue_band = false;
+    if past(price, band_bound) {
+        price = band_bound;
+        clamped_by_venue_band = true;
+        // the band, not liquidation, sets the price
+        clamped_by_liquidation = false;
+    }
+    if price != found && !fits_at(price) {
+        return failed(price);
+    }
+    SearchedAutoStop::Price(AutoStopAt {
+        price,
+        clamped_by_liquidation,
+        clamped_by_venue_band,
+    })
+}
+
+/// A row predicate a helper returns (TS returns the closure).
+pub(crate) type OrderPredicate<'a> = Box<dyn Fn(&Rc<Order>) -> bool + 'a>;
+
+/// TS: autoStopOwns. The maintainer's world: which rows are auto stop loss's own stops.
+pub(crate) fn auto_stop_owns<'a>(
+    book: &'a Book,
+    side: PositionSide,
+    stop_order_id: Option<&'a str>,
+) -> OrderPredicate<'a> {
+    let is_long = side == PositionSide::Long;
+    let exit_side = if is_long {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    let reference = book.reference_price.unwrap_or(f64::NAN);
+    Box::new(move |order: &Rc<Order>| {
+        stop_order_id.is_some_and(|id| order.id == id)
+            || (order.side == exit_side
+                && order.order_type != OrderType::Limit
+                && order.order_type != OrderType::Market
+                && (order.reduce_only || order.close == Some(true) || order.amount == 0.0)
+                && !(valid_price(Some(order.price))
+                    && !(if is_long {
+                        order.price < reference
+                    } else {
+                        order.price > reference
+                    })))
+    })
+}
+
+/// TS: autoStopHeld.
+pub(crate) fn auto_stop_held(
+    book: &Book,
+    side: PositionSide,
+    price: f64,
+    stop_order_id: Option<&str>,
+    open: bool,
+) -> Book {
+    let owned = auto_stop_owns(book, side, stop_order_id);
+    let is_long = side == PositionSide::Long;
+    let mut orders: Vec<Rc<Order>> = book
+        .orders
+        .iter()
+        .filter(|order| !owned(order))
+        .cloned()
+        .collect();
+    // flat, no whole-position stop can rest: each entry's own stop at the price is what the venue holds
+    let planned_stops = if open {
+        orders.push(Rc::new(Order {
+            id: stop_order_id.unwrap_or(AUTO_STOP_ORDER_ID).to_string(),
+            parent_id: None,
+            status: OrderStatus::Open,
+            symbol: book.ctx.market.symbol.clone(),
+            order_type: OrderType::StopLoss,
+            side: if is_long {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            },
+            price,
+            amount: 0.0,
+            filled: 0.0,
+            remaining: 0.0,
+            reduce_only: true,
+            close: Some(true),
+            client_order_id: None,
+            last_update: 0.0,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        }));
+        book.planned_stops
+    } else {
+        let mut planned = book.planned_stops.unwrap_or_default();
+        if is_long {
+            planned.long = Some(price);
+        } else {
+            planned.short = Some(price);
+        }
+        Some(planned)
+    };
+    Book {
+        orders,
+        planned_stops,
+        ..book.clone()
+    }
+}
+
+/// TS: autoStopVenueBand. The farthest tick an auto stop may sit at.
+pub(crate) fn auto_stop_venue_band(
+    reference: f64,
+    tick: f64,
+    is_long: bool,
+    learned_bps: Option<f64>,
+) -> f64 {
+    let bps = match learned_bps {
+        Some(bps) if bps > 0.0 && bps < AUTO_STOP_MAX_ADVERSE_MOVE_BPS => bps,
+        _ => AUTO_STOP_MAX_ADVERSE_MOVE_BPS,
+    };
+    let adverse = bps / 10_000.0;
+    if is_long {
+        num::round_up_to_multiple(reference * (1.0 - adverse), tick)
+    } else {
+        num::round_down_to_multiple(reference * (1.0 + adverse), tick)
+    }
+}
+
+/// TS: guardsSide. A protective stop guarding `side`.
+pub(crate) fn guards_side(order: &Order, side: PositionSide) -> bool {
+    order.status == OrderStatus::Open
+        && (order.order_type == OrderType::StopLoss
+            || order.order_type == OrderType::TrailingStopLoss)
+        && (order.reduce_only
+            || order.close == Some(true)
+            || order.amount == 0.0
+            || order.parent_id.is_some())
+        && order.side
+            == if side == PositionSide::Long {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            }
+}
+
+/// TS: autoStopTightened.
+pub(crate) fn auto_stop_tightened(book: &Book, side: PositionSide, price: f64) -> Book {
+    let is_long = side == PositionSide::Long;
+    let looser = |order: &Order| {
+        !valid_price(Some(order.price))
+            || if is_long {
+                order.price < price
+            } else {
+                order.price > price
+            }
+    };
+    let symbol = &book.ctx.market.symbol;
+    let orders = book
+        .orders
+        .iter()
+        .map(|order| {
+            if &order.symbol == symbol && guards_side(order, side) && looser(order) {
+                Rc::new(Order {
+                    price,
+                    ..Order::clone(order)
+                })
+            } else {
+                order.clone()
+            }
+        })
+        .collect();
+    Book {
+        orders,
+        ..book.clone()
+    }
+}
+
+/// TS: autoStopBook. The book an opening is priced on once the host's tighten has landed (TEAL-621).
+// ports JS `!(a > b)`, which NaN satisfies
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+pub fn auto_stop_book(book: &Book, side: PositionSide, price: f64) -> Book {
+    let tightened = auto_stop_tightened(book, side, price);
+    let Some(position) = side_position(book, side).filter(|position| position.native_size > 0.0)
+    else {
+        return tightened;
+    };
+    let symbol = &book.ctx.market.symbol;
+    let standalone: Vec<&Rc<Order>> = tightened
+        .orders
+        .iter()
+        .filter(|order| {
+            &order.symbol == symbol && guards_side(order, side) && order.parent_id.is_none()
+        })
+        .collect();
+    // the host stops the rest only beside sized position stops (its gap stop); anything else the
+    // gate judges as it stands
+    if standalone.is_empty()
+        || !standalone.iter().all(|order| {
+            order
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.stop_scope)
+                .is_some_and(|scope| scope == OrderStopScope::Position)
+                && order.close != Some(true)
+                && order.amount != 0.0
+        })
+    {
+        return tightened;
+    }
+    let mut covered = 0.0;
+    for order in &standalone {
+        let size = (book.native_remaining)(order);
+        // an unreadable size is left to the gate, which refuses it as unknown
+        if !(size.is_finite() && size >= 0.0) {
+            return tightened;
+        }
+        covered += size;
+    }
+    let rest = position.native_size - covered;
+    if !(rest > EPSILON) {
+        return tightened;
+    }
+    let remainder = Rc::new(Order {
+        id: AUTO_STOP_REMAINDER_ORDER_ID.to_string(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: book.ctx.market.symbol.clone(),
+        order_type: OrderType::StopLoss,
+        side: if side == PositionSide::Long {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        },
+        price,
+        amount: rest,
+        filled: 0.0,
+        remaining: rest,
+        reduce_only: true,
+        close: None,
+        client_order_id: None,
+        last_update: 0.0,
+        take_profit: None,
+        stop_loss: None,
+        // it goes with the position, as the host's gap stop does
+        extra: Some(OrderExtra {
+            stop_scope: Some(OrderStopScope::Position),
+            conditional_order_price: None,
+        }),
+    });
+    let mut orders = tightened.orders.clone();
+    orders.push(remainder);
+    let inner = book.native_remaining.clone();
+    Book {
+        orders,
+        native_remaining: Rc::new(move |order: &Rc<Order>| {
+            if order.id == AUTO_STOP_REMAINDER_ORDER_ID {
+                rest
+            } else {
+                inner(order)
+            }
+        }),
+        ..tightened
+    }
+}
+
+/// TS: liquidationAfter. Where liquidation sits once the order's opening part fills.
+// ports JS `!(a > b)`, which NaN satisfies
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+pub(crate) fn liquidation_after(
+    book: &Book,
+    candidate: &Candidate,
+    position: &SidePosition,
+    liquidation: f64,
+    is_long: bool,
+) -> f64 {
+    let exposure = exposure_of(book, candidate);
+    if exposure.unknown || !(exposure.opening_size > 0.0) {
+        return liquidation;
+    }
+    let added = scale_legs(
+        &candidate.legs,
+        exposure.opening_size / sum_sizes(&candidate.legs),
+    );
+    let average_of = |lots: &[(f64, f64)]| {
+        lots.iter()
+            .fold(0.0, |total, (size, price)| total + size * price)
+            / lots.iter().fold(0.0, |total, (size, _)| total + size)
+    };
+    let mut lots: Vec<(f64, f64)> = position
+        .lots
+        .iter()
+        .map(|lot| (lot.size, lot.price))
+        .collect();
+    let before = average_of(&lots);
+    lots.extend(added.iter().map(|leg| (leg.native_size, leg.price)));
+    let after = average_of(&lots);
+    if !valid_price(Some(before)) || !valid_price(Some(after)) {
+        return liquidation;
+    }
+    let moved = after * (liquidation / before);
+    if is_long {
+        num::max(liquidation, moved)
+    } else {
+        num::min(liquidation, moved)
+    }
+}
+
+/// `autoStopOpening`'s probes: the largest size found and the legs it was priced with.
+struct Sized {
+    best: AutoStopAt,
+    legs: Vec<Leg>,
+}
+
+/// TS: autoStopOpening. The auto stop price with the legs included, capped to the largest whole-lot
+/// size that fits. TS default: `options` `{}`.
+pub fn auto_stop_opening(
+    book: &Book,
+    side: PositionSide,
+    legs: &[Leg],
+    options: &AutoStopOpeningOptions,
+) -> AutoStopOpening {
+    let requested_size = legs.iter().fold(0.0, |total, leg| total + leg.native_size);
+    // the probes only ask whether a size fits; why the whole order did not is named once, below
+    let at = |candidate_legs: &[Leg], nearest_only: bool, from_near: bool| {
+        search_auto_stop(
+            book,
+            side,
+            &with_legs(options, Some(candidate_legs.to_vec())),
+            nearest_only,
+            from_near,
+        )
+    };
+    let raw = at(legs, false, false);
+    let whole = with_no_fit_reason(
+        book,
+        side,
+        &with_legs(options, Some(legs.to_vec())),
+        raw.clone(),
+    );
+    let whole = match whole {
+        AutoStopOrRefused::Price(found) => {
+            return AutoStopOpening::Price(AutoStopOpeningAt {
+                price: found.price,
+                clamped_by_liquidation: found.clamped_by_liquidation,
+                clamped_by_venue_band: found.clamped_by_venue_band,
+                legs: legs.to_vec(),
+                requested_size,
+                sent_size: requested_size,
+            });
+        }
+        AutoStopOrRefused::None(none) => AutoStopOpening::None(none),
+        AutoStopOrRefused::Refused(refused) => AutoStopOpening::Refused(refused),
+    };
+    // A one-way flip always sends its close (R3); only its opening part is sized. Where no opening
+    // size fits, the gate decides the whole order at the nearest stop, which caps it to the close.
+    let closing = if legs.is_empty() {
+        0.0
+    } else {
+        let candidate = candidate_of(
+            &with_legs(options, None),
+            entry_side_of(side),
+            legs.to_vec(),
+        );
+        let exposure = exposure_of(book, &candidate);
+        if exposure.unknown {
+            0.0
+        } else {
+            exposure.reducing_size
+        }
+    };
+    let close_only = || -> AutoStopOpening {
+        match &raw {
+            SearchedAutoStop::Refused(refused) => AutoStopOpening::Refused(refused.clone()),
+            SearchedAutoStop::None {
+                nearest: Some(nearest),
+                ..
+            } => AutoStopOpening::Refused(AutoStopRefused {
+                price: *nearest,
+                reason: Refusal::ExceedsMaxLoss,
+            }),
+            _ => whole.clone(),
+        }
+    };
+    let whole_reason = match &whole {
+        AutoStopOpening::None(none) => Some(none.reason),
+        _ => None,
+    };
+    if whole_reason == Some(AutoStopNoneReason::PastMaxLoss) && closing > 0.0 {
+        return close_only();
+    }
+    // a trade past its max loss fits no size, so it is not searched
+    if whole_reason != Some(AutoStopNoneReason::NoFit) {
+        return whole;
+    }
+    let lot_step = match book.lot_step {
+        Some(lot_step) if valid_price(Some(lot_step)) && requested_size > 0.0 => lot_step,
+        _ => return if closing > 0.0 { close_only() } else { whole },
+    };
+    let size_of = |lots: f64| num::round_to_nearest_multiple_down(lots * lot_step, lot_step);
+    // every leg keeps at least one lot (never more than it asked for), so a fit only grows with
+    // size (review of #4219)
+    let scaled = |lots: f64| -> Vec<Leg> {
+        let factor = size_of(lots) / requested_size;
+        legs.iter()
+            .map(|leg| Leg {
+                native_size: num::min(
+                    leg.native_size,
+                    num::max(
+                        lot_step,
+                        num::round_to_nearest_multiple_down(leg.native_size * factor, lot_step),
+                    ),
+                ),
+                ..leg.clone()
+            })
+            .collect()
+    };
+    // lo: the most lots known to fit (0 for none); hi: the most that might
+    let floor_lots =
+        num::round(num::round_to_nearest_multiple_down(requested_size, lot_step) / lot_step);
+    // the closing part needs no stop, so every size up to it is known to go
+    let from_lots = num::min(floor_lots, (closing / lot_step + 1e-9).floor());
+    let to_lots = if size_of(floor_lots) < requested_size * (1.0 - 1e-9) {
+        floor_lots
+    } else {
+        floor_lots - 1.0
+    };
+    let largest = |nearest_only: bool| -> Option<Sized> {
+        let mut lo = from_lots;
+        let mut hi = to_lots;
+        let mut best: Option<Sized> = None;
+        // past the probe cap the best size found so far is sent: it fits, only it may not be the largest
+        let mut probes = 0;
+        while lo < hi && probes < MAX_AUTO_STOP_CAP_PROBES {
+            let mid = ((lo + hi) / 2.0).ceil();
+            let tried = scaled(mid);
+            let result = if tried.iter().all(|leg| leg.native_size > 0.0) {
+                Some(at(&tried, nearest_only, false))
+            } else {
+                None
+            };
+            if let Some(SearchedAutoStop::Price(found)) = result {
+                lo = mid;
+                best = Some(Sized {
+                    best: found,
+                    legs: tried,
+                });
+            } else {
+                hi = mid - 1.0;
+            }
+            probes += 1;
+        }
+        best
+    };
+    // A size is probed at its nearest tick alone (SDK #4321 review), then the size found is searched
+    // in full, out from that tick; where the two disagree every size is searched in full.
+    let found = match largest(true) {
+        None => None,
+        Some(probed) => match at(&probed.legs, false, true) {
+            SearchedAutoStop::Price(full) => Some(Sized {
+                best: full,
+                legs: probed.legs,
+            }),
+            _ => largest(false),
+        },
+    };
+    let Some(Sized {
+        best,
+        legs: best_legs,
+    }) = found
+    else {
+        return if closing > 0.0 { close_only() } else { whole };
+    };
+    let sent_size = best_legs
+        .iter()
+        .fold(0.0, |total, leg| total + leg.native_size);
+    AutoStopOpening::Price(AutoStopOpeningAt {
+        price: best.price,
+        clamped_by_liquidation: best.clamped_by_liquidation,
+        clamped_by_venue_band: best.clamped_by_venue_band,
+        legs: best_legs,
+        requested_size,
+        sent_size,
+    })
+}

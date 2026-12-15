@@ -1,0 +1,1096 @@
+//! Ports of `enforcedRiskAutoStop.maintainer.test.ts`. TS mocks the core's price there
+//! (`autoPrice`), so these use `FixedPrice`; each test names the TS test it ports.
+
+use super::*;
+use crate::host::fixtures::*;
+use crate::settings::MaxLoss;
+use crate::types::OrderExtra;
+
+fn sized(id: &str, size: f64, price: f64) -> Order {
+    Order {
+        amount: size,
+        remaining: size,
+        ..stop(id, price)
+    }
+}
+
+fn placed_ids(world: &World) -> Vec<String> {
+    world.amends().into_iter().map(|(id, _, _)| id).collect()
+}
+
+fn fail(message: &str) -> SendResult {
+    SendResult::Failed {
+        message: message.into(),
+        may_have_taken_effect: false,
+    }
+}
+
+// TS: "sends every move through the binding the pass captured"
+#[test]
+fn moves_every_own_stop_to_the_auto_price() {
+    let mut world = World::new();
+    world.pass();
+    assert_eq!(
+        world.amends(),
+        vec![
+            ("a".into(), Some(58_000.0), None),
+            ("b".into(), Some(58_000.0), None)
+        ]
+    );
+}
+
+// TS: "places a missing whole stop through the same binding"
+#[test]
+fn places_a_missing_whole_stop() {
+    let mut world = World::new();
+    world.set_orders(Vec::new());
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+    assert!(matches!(
+        &world.sent[0],
+        Action::PlaceStop { side: OrderSide::Sell, symbol, .. } if symbol == SYMBOL
+    ));
+}
+
+// TS: "stops quietly when the account changes mid-pass"
+#[test]
+fn stops_quietly_when_the_account_changes() {
+    let mut world = World::new();
+    world.venue = Box::new(|_, _| SendResult::AccountChanged);
+    world.pass();
+    assert_eq!(world.sent.len(), 1);
+    assert!(world.placed().is_empty());
+    assert!(world.warnings().is_empty());
+}
+
+// TS: "re-plans before each move, so a later stop gets the price as it is then"
+#[test]
+fn replans_before_each_move() {
+    let mut world = World::new();
+    // the pass's plan and the first stop's re-plan at 58,000; the first amend moved the price
+    *world.pricing.once.borrow_mut() = vec![58_000.0, 58_000.0];
+    world.pricing.price.set(58_500.0);
+    world.pass();
+    let prices: Vec<_> = world.amends().into_iter().map(|(_, p, _)| p).collect();
+    assert_eq!(prices, vec![Some(58_000.0), Some(58_500.0)]);
+}
+
+// TS: "moves only its own stop, never an untagged whole or attached one"
+#[test]
+fn moves_only_its_own_stop() {
+    let mut world = World::new();
+    let manual = untagged(stop("manual", 56_000.0));
+    let attached = Order {
+        id: "child".into(),
+        parent_id: Some("entry".into()),
+        ..manual.clone()
+    };
+    world.set_orders(vec![manual, attached, stop("ours", 57_000.0)]);
+    world.pass();
+    assert_eq!(placed_ids(&world), vec!["ours".to_owned()]);
+    assert!(world.cancelled().is_empty());
+}
+
+// TS: "never moves the stop on the trader's own entry, looser or tighter than the auto price"
+#[test]
+fn never_moves_the_stop_on_the_traders_own_entry() {
+    let mut world = World::new();
+    for price in [57_000.0, 59_000.0] {
+        world.set_orders(vec![entry("e1", None), leg("e1__stop_loss", "e1", price)]);
+        world.pass();
+    }
+    assert!(!placed_ids(&world).contains(&"e1__stop_loss".to_owned()));
+}
+
+// TS: "moves the stop on an entry auto stop loss tagged"
+#[test]
+fn moves_the_stop_on_a_tagged_entry() {
+    let mut world = World::new();
+    world.set_orders(vec![
+        entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+        leg("e1__stop_loss", "e1", 59_000.0),
+    ]);
+    world.pass();
+    assert_eq!(
+        world.amends()[0],
+        ("e1__stop_loss".into(), Some(58_000.0), None)
+    );
+}
+
+// TS: "never moves or cancels the trader's standalone stop, and places auto stop loss's own beside it"
+#[test]
+fn places_beside_the_traders_standalone_stop() {
+    let mut world = World::new();
+    world.set_orders(vec![untagged(stop("mine", 57_000.0))]);
+    world.pass();
+    assert!(world.amends().is_empty());
+    assert!(world.cancelled().is_empty());
+    assert_eq!(world.placed().len(), 1);
+}
+
+// TS: "cancels the Partials beside a Full stop at its price, keeping the Full one (Sam's 0.951 BTC long)"
+#[test]
+fn cancels_partials_beside_the_full_stop_once_settled() {
+    let mut world = World::new();
+    let price = 44_538.2;
+    world.pricing.price.set(price);
+    world.positions = vec![long(0.951)];
+    world.set_orders(vec![
+        partial("p1", 0.103, price),
+        partial("p2", 0.038, price),
+        full("f", price),
+    ]);
+    world.pass();
+    assert!(world.cancelled().is_empty());
+    assert_eq!(world.recheck(), Some(CONSOLIDATE_SETTLE_MS));
+    world.advance(3_500.0);
+    world.pass();
+    assert_eq!(world.cancelled(), vec!["p1".to_owned(), "p2".to_owned()]);
+    assert!(world.placed().is_empty() && world.amends().is_empty());
+    // a lagging frame still shows them: not cancelled twice
+    world.pass();
+    assert_eq!(world.cancelled().len(), 2);
+}
+
+// TS: "keeps a stop nearer the market than the Full one: it fires first, so it is not redundant"
+#[test]
+fn keeps_a_stop_nearer_than_the_full_one() {
+    let mut world = World::new();
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![
+        full("f", 58_000.0),
+        partial("near", 0.001, 59_000.0),
+        partial("far", 0.001, 57_000.0),
+    ]);
+    world.pass();
+    world.advance(3_500.0);
+    world.pass();
+    assert!(!world.cancelled().contains(&"f".to_owned()));
+    assert!(!world.cancelled().contains(&"near".to_owned()));
+}
+
+// TS: "places one Full stop where an add outgrew the Partial, never a sized stop for the added part"
+#[test]
+fn places_one_full_stop_and_cancels_the_partial_once_it_shows() {
+    let mut world = World::new();
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![partial("p1", 0.001, 58_000.0)]);
+    // Bybit's Set Trading Stop answers with no order id
+    world.venue = Box::new(|_, _| SendResult::Done { ids: Vec::new() });
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+    assert!(world.cancelled().is_empty());
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    world.set_orders(vec![
+        partial("p1", 0.001, 58_000.0),
+        full("venue-full", 58_000.0),
+    ]);
+    world.pass();
+    world.advance(3_500.0);
+    world.pass();
+    assert_eq!(world.cancelled(), vec!["p1".to_owned()]);
+    assert_eq!(world.placed().len(), 1);
+}
+
+// TS: "places the Full stop even where the Partials cover the position: one stop per side"
+#[test]
+fn places_the_full_stop_beside_covering_partials() {
+    let mut world = World::new();
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![
+        partial("p1", 0.001, 58_000.0),
+        partial("p2", 0.001, 58_000.0),
+    ]);
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+    assert!(world.cancelled().is_empty());
+}
+
+// TS: "only re-prices the Full stop as a chase or TWAP fills, placing nothing"
+#[test]
+fn only_reprices_the_full_stop_as_fills_land() {
+    let mut world = World::new();
+    world.set_orders(vec![full("f", 57_000.0)]);
+    let mut asked = Vec::new();
+    for size in [0.001, 0.002, 0.003, 0.004] {
+        world.positions = vec![long(size)];
+        let price = 57_000.0 + size * 100_000.0;
+        world.pricing.price.set(price);
+        asked.push(Some(price));
+        world.pass();
+        world.set_orders(vec![full("f", price)]);
+    }
+    assert!(world.placed().is_empty() && world.cancelled().is_empty());
+    let prices: Vec<_> = world.amends().into_iter().map(|(_, p, _)| p).collect();
+    assert_eq!(prices, asked);
+}
+
+// TS: "backs off a refused Full stop rather than resend it every pass, and keeps the warning up"
+#[test]
+fn backs_off_a_refused_full_stop() {
+    let mut world = World::new();
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![partial("p1", 0.001, 58_000.0)]);
+    world.venue = Box::new(|_, _| fail("full refused"));
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    for _ in 0..5 {
+        world.pass();
+    }
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.warnings().len(), 1);
+    assert!(world.warnings()[0].contains("full refused"));
+    assert!(
+        !world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+    world.advance(10_500.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 2);
+}
+
+// TS: "backs off a refused consolidating cancel and says so: the side stays over-covered"
+#[test]
+fn backs_off_a_refused_consolidating_cancel() {
+    let mut world = World::new();
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![full("f", 58_000.0), partial("p1", 0.001, 58_000.0)]);
+    world.venue = Box::new(|action, _| match action {
+        Action::Cancel { .. } => fail("cancel refused"),
+        _ => SendResult::Done { ids: Vec::new() },
+    });
+    world.pass();
+    world.advance(3_500.0);
+    world.pass();
+    assert_eq!(world.cancelled().len(), 1);
+    assert_eq!(world.warnings().len(), 1);
+    assert!(world.warnings()[0].contains("cancel refused"));
+    world.pass();
+    assert_eq!(world.cancelled().len(), 1);
+    // the first retry waits 10 s, the next twice that
+    world.advance(10_500.0);
+    world.pass();
+    assert_eq!(world.cancelled().len(), 2);
+    world.advance(10_500.0);
+    world.pass();
+    assert_eq!(world.cancelled().len(), 2);
+    world.advance(10_000.0);
+    world.pass();
+    assert_eq!(world.cancelled().len(), 3);
+    // the cancel lands: the warning goes
+    world.venue = Box::new(ok_venue);
+    world.advance(40_500.0);
+    world.pass();
+    assert_eq!(world.cancelled().len(), 4);
+    world.set_orders(vec![full("f", 58_000.0)]);
+    world.pass();
+    assert!(
+        world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+}
+
+// TS: "never cancels the trader's untagged Partial beside the Full stop"
+#[test]
+fn never_cancels_the_traders_untagged_partial() {
+    let mut world = World::new();
+    world
+        .state
+        .set_stored_owned(&serde_json::json!({ "ids": { ACCOUNT: ["f"] }, "fresh": true }));
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![
+        full("f", 58_000.0),
+        untagged(partial("theirs", 0.001, 58_000.0)),
+        partial("ours", 0.001, 58_000.0),
+    ]);
+    world.pass();
+    world.advance(3_500.0);
+    world.pass();
+    assert_eq!(world.cancelled(), vec!["ours".to_owned()]);
+}
+
+// TS: "cancels Sam's untagged Partials at the Full stop's trigger, carried from the build before the record"
+#[test]
+fn adopts_the_older_builds_partials_at_the_full_trigger() {
+    let mut world = World::new();
+    let price = 44_538.2;
+    world.pricing.price.set(price);
+    world.positions = vec![long(0.951)];
+    world.set_orders(vec![
+        untagged(partial("103", 0.103, price)),
+        untagged(partial("38", 0.038, price)),
+        full("f", price),
+    ]);
+    world.pass();
+    world.advance(3_500.0);
+    world.pass();
+    assert_eq!(world.cancelled(), vec!["103".to_owned(), "38".to_owned()]);
+    assert!(world.placed().is_empty() && world.amends().is_empty());
+}
+
+// TS: "never takes over a Full stop that was in the slot when auto stop loss was turned on, nor adds a Partial"
+#[test]
+fn leaves_the_traders_full_slot_and_says_when_it_sits_past() {
+    let mut world = World::new();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![full("theirs", 55_000.0)]);
+    world.pass();
+    // unrecorded: it may be another session's own stop, so nothing is said or placed yet
+    assert!(world.warnings().is_empty() && world.placed().is_empty());
+    world.advance(30_000.0);
+    world.pass();
+    assert!(world.amends().is_empty() && world.placed().is_empty());
+    assert_eq!(
+        world.warnings(),
+        vec![messages::side_message(
+            SYMBOL,
+            "long",
+            &messages::auto_trader_full_stop_past(58_000.0)
+        )]
+    );
+}
+
+// TS: "places nothing beside an unrecorded whole stop until the record can be read, then gives up after 30 s"
+#[test]
+fn waits_out_an_unrecorded_whole_stop_then_gives_up() {
+    let mut world = World::new();
+    world.exchange = "mexc".into();
+    world.state.set_auto_stop_owned_reader(true);
+    world.state.mark_auto_stop_ownership_fresh();
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![untagged(stop("unknown", 57_000.0))]);
+    world.pass();
+    world.advance(12_000.0);
+    world.pass();
+    let reads = world.state.take_ownership_reads();
+    assert!(!reads.is_empty());
+    // the read failed (offline)
+    for read in reads {
+        world.state.fold_server_record(read, None);
+    }
+    world.advance(13_000.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(6_000.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+}
+
+// TS: "waits out the give-up beside an unrecorded whole stop even with no reader"
+#[test]
+fn waits_out_the_give_up_with_no_reader() {
+    let mut world = World::new();
+    world.exchange = "mexc".into();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![untagged(stop("unknown", 57_000.0))]);
+    world.pass();
+    world.advance(25_000.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(6_000.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+}
+
+// TS: "keeps its whole stop as the side stop even where the row does not read as Full: no placement loop"
+#[test]
+fn keeps_a_whole_stop_that_does_not_read_as_full() {
+    let mut world = World::new();
+    world.exchange = "mexc".into();
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![partial("p1", 0.002, 58_000.0)]);
+    for _ in 0..3 {
+        world.pass();
+        world.advance(11_000.0);
+    }
+    assert!(world.placed().is_empty());
+}
+
+// TS: "grows the one stop to the position first, and cancels the fill stops once a frame shows it covering"
+#[test]
+fn sized_venue_grows_the_one_stop_then_cancels_fill_stops() {
+    let mut world = World::new();
+    world.exchange = "kraken".into();
+    world.positions = vec![long(0.003)];
+    world.set_orders(vec![
+        sized("amain", 0.001, 58_000.0),
+        sized("fill1", 0.001, 58_000.0),
+        sized("fill2", 0.001, 58_000.0),
+    ]);
+    world.pass();
+    assert_eq!(world.amends(), vec![("amain".into(), None, Some(0.003))]);
+    assert!(world.cancelled().is_empty());
+    world.set_orders(vec![
+        sized("amain", 0.003, 58_000.0),
+        sized("fill1", 0.001, 58_000.0),
+        sized("fill2", 0.001, 58_000.0),
+    ]);
+    world.pass();
+    assert!(world.cancelled().is_empty());
+    world.advance(3_500.0);
+    world.pass();
+    assert_eq!(
+        world.cancelled(),
+        vec!["fill1".to_owned(), "fill2".to_owned()]
+    );
+    assert!(world.placed().is_empty());
+}
+
+// TS: "never cancels a fill stop while the position may still be catching up"
+#[test]
+fn sized_venue_waits_for_the_picture_to_settle() {
+    let mut world = World::new();
+    world.exchange = "kraken".into();
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![
+        sized("amain", 0.002, 58_000.0),
+        sized("fill", 0.001, 58_000.0),
+    ]);
+    world.pass();
+    world.advance(1_000.0);
+    world.positions = vec![long(0.003)];
+    world.pass();
+    world.advance(3_500.0);
+    world.pass();
+    assert!(world.cancelled().is_empty());
+    assert_eq!(
+        world.amends().last(),
+        Some(&("amain".into(), None, Some(0.003)))
+    );
+}
+
+// TS: "never cancels the trader's untagged stop, whatever its size"
+#[test]
+fn sized_venue_never_cancels_the_traders_stop() {
+    let mut world = World::new();
+    world.exchange = "kraken".into();
+    world.positions = vec![long(0.003)];
+    world.set_orders(vec![
+        sized("amain", 0.003, 58_000.0),
+        untagged(sized("theirs", 0.001, 58_000.0)),
+    ]);
+    world.pass();
+    world.advance(3_500.0);
+    world.pass();
+    assert!(world.cancelled().is_empty());
+}
+
+// TS: "replaces a Hyperliquid whole stop before cancelling so its fresh cloid retains the tag"
+#[test]
+fn hyperliquid_replaces_before_cancelling() {
+    let mut world = World::new();
+    world.exchange = "hyperliquid".into();
+    world.set_orders(vec![stop("a", 57_000.0)]);
+    world.pass();
+    assert!(matches!(
+        &world.sent[..],
+        [Action::PlaceStop { price, amount, side: OrderSide::Sell, .. }, Action::Cancel { orders }]
+            if *price == 58_000.0 && *amount == 0.0 && orders[0].id == "a"
+    ));
+    assert!(world.amends().is_empty());
+}
+
+fn bitrue() -> World {
+    let mut world = World::new();
+    world.exchange = "bitrue".into();
+    world.positions = Vec::new();
+    world.set_orders(vec![sized("a", 1.0, 57_000.0)]);
+    world
+}
+
+// TS: "places the new stop before cancelling the old one"
+#[test]
+fn bitrue_places_before_cancelling() {
+    let mut world = bitrue();
+    world.pass();
+    assert!(matches!(
+        &world.sent[..],
+        [Action::PlaceStop { price, amount, .. }, Action::Cancel { orders }]
+            if *price == 58_000.0 && *amount == 1.0 && orders[0].id == "a"
+    ));
+    assert!(world.amends().is_empty());
+}
+
+// TS: "keeps the old stop and warns persistently when the venue refuses a second stop"
+#[test]
+fn bitrue_keeps_the_old_stop_when_a_second_is_refused() {
+    let mut world = bitrue();
+    world.venue = Box::new(|_, _| fail("refused"));
+    world.pass();
+    assert!(world.cancelled().is_empty() && world.amends().is_empty());
+    assert_eq!(world.warnings().len(), 1);
+    assert!(world.warnings()[0].contains("current stop is kept"));
+}
+
+// TS: "keeps an entry's attached stop instead of using its cancel-then-place amend"
+#[test]
+fn bitrue_keeps_an_attached_stop() {
+    let mut world = bitrue();
+    world.set_orders(vec![Order {
+        parent_id: Some("entry".into()),
+        ..sized("a", 1.0, 57_000.0)
+    }]);
+    world.pass();
+    assert!(world.sent.is_empty());
+    assert_eq!(
+        world.warnings(),
+        vec![messages::auto_move_failed(
+            SYMBOL,
+            "long",
+            58_000.0,
+            &format!(" ({})", messages::auto_attached_move_unsupported())
+        )]
+    );
+}
+
+// TS: "says both stops rest when the old one is not cancelled, then only retries the cancel"
+#[test]
+fn bitrue_says_both_stops_rest_then_retries_only_the_cancel() {
+    let mut world = bitrue();
+    let failed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let once = failed.clone();
+    world.venue = Box::new(move |action, orders| match action {
+        Action::Cancel { .. } if !once.replace(true) => fail("cancel refused"),
+        other => ok_venue(other, orders),
+    });
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert!(world.warnings()[0].contains("could not cancel the old one"));
+    assert!(!world.warnings()[0].contains("current stop is kept"));
+    world.set_orders(vec![sized("a", 1.0, 57_000.0), sized("new", 1.0, 58_000.0)]);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.cancelled(), vec!["a".to_owned(), "a".to_owned()]);
+}
+
+// TS: "treats a refused cancel of a stop already gone as done"
+#[test]
+fn bitrue_treats_a_refused_cancel_of_a_gone_stop_as_done() {
+    let mut world = bitrue();
+    world.venue = Box::new(|action, orders| match action {
+        Action::Cancel { .. } => {
+            orders.clear();
+            fail("order not found")
+        }
+        other => ok_venue(other, orders),
+    });
+    world.pass();
+    assert!(world.warnings().is_empty());
+}
+
+// TS: "backs off consecutive definite first-stop refusals, capped at three minutes"
+#[test]
+fn backs_off_first_stop_refusals_capped_at_three_minutes() {
+    let mut world = bitrue();
+    world.positions = vec![long(1.0)];
+    world.set_orders(Vec::new());
+    world.venue = Box::new(|_, _| fail("timeout wording, definitely refused"));
+    world.pass();
+    let mut attempt = world.now;
+    for delay in [
+        10_000.0, 20_000.0, 40_000.0, 80_000.0, 160_000.0, 180_000.0, 180_000.0,
+    ] {
+        let count = world.placed().len();
+        world.now = attempt + delay - 1.0;
+        world.pass();
+        assert_eq!(world.placed().len(), count);
+        assert_eq!(world.recheck(), Some(delay));
+        world.now = attempt + delay;
+        world.pass();
+        assert_eq!(world.placed().len(), count + 1);
+        attempt = world.now;
+    }
+}
+
+// TS: "does not loosen a stop another session has just tightened for an add it cannot see"
+#[test]
+fn holds_loosening_after_another_session_tightens() {
+    let mut world = World::new();
+    let buy_stop = |id: &str, price: f64| Order {
+        side: OrderSide::Buy,
+        ..stop(id, price)
+    };
+    world.positions = vec![HostPosition {
+        position: crate::types::Position {
+            side: PositionSide::Short,
+            contracts: 0.022,
+            notional: Some(1_057.0),
+            ..long(0.022).position
+        },
+        liquidation_price: None,
+    }];
+    let (k, m) = ("short-k", "short-m");
+    world.pricing.price.set(93_414.3);
+    world.set_orders(vec![buy_stop("sl", 93_414.3)]);
+    world.pass_on(PositionSide::Short, k, m);
+    assert!(world.amends().is_empty());
+    // the other session's tighten lands in this session's frame
+    world.set_orders(vec![buy_stop("sl", 89_570.3)]);
+    world.pass_on(PositionSide::Short, k, m);
+    assert!(world.amends().is_empty());
+    world.advance(14_000.0);
+    world.pass_on(PositionSide::Short, k, m);
+    assert!(world.amends().is_empty());
+    // the window ends: the side looks again by itself and the stop goes back
+    world.advance(1_500.0);
+    world.pass_on(PositionSide::Short, k, m);
+    assert_eq!(world.amends(), vec![("sl".into(), Some(93_414.3), None)]);
+}
+
+// TS: "holds a recent tightening, then reprices without needing another frame"
+#[test]
+fn holds_loosening_after_this_sessions_tighten() {
+    let mut world = World::new();
+    world.set_orders(vec![stop("a", 59_000.0)]);
+    world.maintainer.hold_loosening(K, world.now);
+    world.pass();
+    assert!(world.amends().is_empty());
+    assert_eq!(world.recheck(), Some(LOOSEN_HOLD_MS));
+    world.advance(16_000.0);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+}
+
+// TS: "sees a tighten behind a nearer stop on the side, and holds loosening for it"
+#[test]
+fn sees_a_tighten_behind_a_nearer_stop() {
+    let mut world = World::new();
+    world.pricing.price.set(57_000.0);
+    world.set_orders(vec![stop("near", 59_000.0), stop("auto", 57_000.0)]);
+    world.pass();
+    world.clear();
+    world.set_orders(vec![stop("near", 59_000.0), stop("auto", 58_000.0)]);
+    world.pass();
+    world.advance(14_000.0);
+    world.pass();
+    assert!(world.amends().is_empty());
+}
+
+// TS: "sees a replacement under a new id nearer than the side's farthest stop as a tighten"
+#[test]
+fn sees_a_replacement_under_a_new_id_as_a_tighten() {
+    let mut world = World::new();
+    world.pricing.price.set(57_000.0);
+    world.set_orders(vec![stop("near", 59_000.0), stop("auto", 57_000.0)]);
+    world.pass();
+    world.clear();
+    world.set_orders(vec![stop("near", 59_000.0), stop("replacement", 58_000.0)]);
+    world.pass();
+    world.advance(14_000.0);
+    world.pass();
+    assert!(world.amends().is_empty());
+}
+
+// TS: "does not count its own tighten: it loosens again once the side needs it, without waiting"
+#[test]
+fn does_not_count_its_own_tighten() {
+    let mut world = World::new();
+    world.pricing.price.set(57_000.0);
+    world.set_orders(vec![stop("auto", 56_000.0)]);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+    world.set_orders(vec![stop("auto", 57_000.0)]);
+    world.pricing.price.set(56_500.0);
+    world.clear();
+    world.pass();
+    assert_eq!(world.amends(), vec![("auto".into(), Some(56_500.0), None)]);
+}
+
+// TS: "does not count a new entry's attached stop as a tighten"
+#[test]
+fn a_new_entrys_attached_stop_is_no_tighten() {
+    let mut world = World::new();
+    world.pricing.price.set(57_000.0);
+    world.set_orders(vec![stop("auto", 57_000.0)]);
+    world.pass();
+    world.clear();
+    let entry = Order {
+        order_type: OrderType::Limit,
+        side: OrderSide::Buy,
+        reduce_only: false,
+        ..stop("entry2", 60_000.0)
+    };
+    world.set_orders(vec![
+        stop("auto", 57_000.0),
+        entry,
+        leg("entry2__stop_loss", "entry2", 58_000.0),
+    ]);
+    world.pass();
+    assert!(placed_ids(&world).contains(&"entry2__stop_loss".to_owned()));
+}
+
+// TS: "still loosens a stop it first sees tighter than the price, with no tighten seen"
+#[test]
+fn loosens_a_stop_first_seen_tight() {
+    let mut world = World::new();
+    world.set_orders(vec![stop("a", 59_000.0)]);
+    world.pass();
+    assert_eq!(world.amends(), vec![("a".into(), Some(58_000.0), None)]);
+}
+
+// TS: the own-write window (OWN_WRITE_MS): a write this session made is its own only for 30 s
+#[test]
+fn own_writes_expire_after_thirty_seconds() {
+    let mut maintainer = MaintainerState::default();
+    maintainer.note_own_write(K, 58_000.0, T0);
+    assert!(maintainer.is_own_write(K, 58_000.0, T0 + OWN_WRITE_MS - 1.0));
+    assert!(!maintainer.is_own_write(K, 58_000.0, T0 + OWN_WRITE_MS));
+    assert!(!maintainer.is_own_write(K, 58_100.0, T0));
+    maintainer.forget_side_trigger(K);
+    assert!(!maintainer.is_own_write(K, 58_000.0, T0));
+}
+
+// TS: "moves its own Full stop once the record shows another session only moved it"
+#[test]
+fn waits_for_a_record_read_after_another_session_moves_its_stop() {
+    let mut world = World::new();
+    world
+        .state
+        .set_stored_owned(&serde_json::json!({ "ids": { ACCOUNT: { "X": T0 } }, "fresh": true }));
+    world.state.set_auto_stop_owned_reader(true);
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![full("X", 58_000.0)]);
+    world.pass();
+    world.set_orders(vec![full("X", 57_000.0)]);
+    world.pass();
+    assert!(world.amends().is_empty());
+    world.advance(5_000.0);
+    world.pass();
+    for read in world.state.take_ownership_reads() {
+        world.state.fold_server_record(
+            read,
+            Some(&serde_json::json!({ "ids": { ACCOUNT: { "X": T0 } } })),
+        );
+    }
+    world.pass();
+    assert_eq!(
+        world.amends().last(),
+        Some(&("X".into(), Some(58_000.0), None))
+    );
+}
+
+// TS: "never moves the trader's Full stop (%s) back when another session disowned the slot's id"
+#[test]
+fn never_moves_a_stop_another_session_disowned() {
+    for at in [59_000.0, 57_000.0] {
+        let mut world = World::new();
+        world.state.set_stored_owned(
+            &serde_json::json!({ "ids": { ACCOUNT: { "X": T0 } }, "fresh": true }),
+        );
+        world.state.set_auto_stop_owned_reader(true);
+        world.positions = vec![long(0.002)];
+        world.set_orders(vec![full("X", 58_000.0)]);
+        world.pass();
+        world.set_orders(vec![full("X", at)]);
+        for _ in 0..6 {
+            world.pass();
+            for read in world.state.take_ownership_reads() {
+                let stored = serde_json::json!({
+                    "ids": { ACCOUNT: { "X": T0 } },
+                    "disowned": { ACCOUNT: { "X": T0 + 5_000.0 } },
+                });
+                world.state.fold_server_record(read, Some(&stored));
+            }
+            world.advance(5_000.0);
+        }
+        assert!(world.sent.is_empty(), "{at}: {:?}", world.sent);
+    }
+}
+
+// TS: "names the stop-limit when a market stop in its place would fit"
+#[test]
+fn names_an_own_stop_limit_the_core_cannot_price() {
+    let mut world = World::new();
+    world.set_orders(vec![Order {
+        extra: Some(OrderExtra {
+            stop_scope: None,
+            conditional_order_price: Some(56_900.0),
+        }),
+        ..stop("sl", 57_000.0)
+    }]);
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|book: &Book| {
+        if book.orders.iter().any(|o| {
+            o.extra
+                .as_ref()
+                .is_some_and(|e| e.conditional_order_price.is_some())
+        }) {
+            AutoStopOrRefused::None(crate::types::AutoStopNone {
+                reason: AutoStopNoneReason::Unknown,
+            })
+        } else {
+            AutoStopOrRefused::Price(AutoStopAt {
+                price: 58_000.0,
+                clamped_by_liquidation: false,
+                clamped_by_venue_band: false,
+            })
+        }
+    }));
+    world.pass();
+    assert!(world.sent.is_empty());
+    assert_eq!(
+        world.warnings(),
+        vec![messages::auto_stop_limit_cancel(SYMBOL, "long")]
+    );
+}
+
+// TS: "never tells a trade past its max loss to cancel its stop-limit"
+#[test]
+fn never_names_the_stop_limit_of_a_trade_past_its_max_loss() {
+    let mut world = World::new();
+    world.set_orders(vec![Order {
+        extra: Some(OrderExtra {
+            stop_scope: None,
+            conditional_order_price: Some(56_900.0),
+        }),
+        ..stop("sl", 57_000.0)
+    }]);
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|book: &Book| {
+        let reason = if book.orders.iter().any(|o| o.extra.is_some()) {
+            AutoStopNoneReason::Unknown
+        } else {
+            AutoStopNoneReason::PastMaxLoss
+        };
+        AutoStopOrRefused::None(crate::types::AutoStopNone { reason })
+    }));
+    world.pass();
+    // TS: "auto stop loss wording when no stop fits (TEAL-600)": the side has a stop, so it is kept
+    assert_eq!(
+        world.warnings(),
+        vec![messages::side_message(
+            SYMBOL,
+            "long",
+            &messages::auto_no_stop()
+        )]
+    );
+}
+
+// TS (exclusion tests): "never says the current stop is kept when the side has none"
+#[test]
+fn no_fit_wording_without_a_stop() {
+    let mut world = World::new();
+    world.set_orders(Vec::new());
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
+        AutoStopOrRefused::None(crate::types::AutoStopNone {
+            reason: AutoStopNoneReason::NoFit,
+        })
+    }));
+    world.pass();
+    assert_eq!(
+        world.warnings(),
+        vec![messages::side_message(
+            SYMBOL,
+            "long",
+            &messages::auto_no_stop_none()
+        )]
+    );
+}
+
+// TS (exclusion tests): "keeps the trader's stop untouched, even after the price recovers inside the max loss"
+#[test]
+fn an_excluded_side_is_untouched_until_seen_flat() {
+    let mut world = World::new();
+    world
+        .state
+        .set_auto_stop_exclusions(&[crate::host::state::SideRef {
+            account: ACCOUNT.into(),
+            symbol: SYMBOL.into(),
+            side: PositionSide::Long,
+        }]);
+    world.pass();
+    assert!(world.sent.is_empty());
+    // TS: "keeps its mark while the position read is unknown"
+    world.positions_complete = false;
+    world.positions = Vec::new();
+    world.pass();
+    assert!(
+        world
+            .state
+            .is_auto_stop_excluded(ACCOUNT, SYMBOL, PositionSide::Long)
+    );
+    // TS: "is forgotten once flat, and the next trade on that market gets the auto stop"
+    world.positions_complete = true;
+    world.pass();
+    assert!(
+        !world
+            .state
+            .is_auto_stop_excluded(ACCOUNT, SYMBOL, PositionSide::Long)
+    );
+    world.positions = vec![long(1.0)];
+    world.pass();
+    assert!(!world.amends().is_empty());
+}
+
+// TS: "does no maintenance or tightening with auto SL off"
+#[test]
+fn does_nothing_with_auto_stop_loss_off() {
+    let mut world = World::new();
+    world.state.mode.auto_stop_loss = false;
+    world.pass();
+    assert!(world.sent.is_empty());
+}
+
+// TS (TEAL-647): "a client on a stale revision never writes"
+#[test]
+fn sends_nothing_while_settings_are_not_current() {
+    let mut world = World::new();
+    world.settings_current = false;
+    world.pass();
+    assert!(world.sent.is_empty());
+}
+
+fn notices(world: &World) -> Vec<(f64, String)> {
+    world
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::NearLiquidation {
+                committed_loss,
+                currency,
+                ..
+            } => Some((*committed_loss, currency.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn clamped_world() -> World {
+    let world = World::new();
+    world.pricing.clamped.set(true);
+    world.pricing.committed_loss.set(Some(87.5));
+    world
+}
+
+// TS: "tells the side once it rests there, with what it risks, and raises no warning"
+#[test]
+fn tells_a_near_liquidation_clamp_once_it_rests_there() {
+    let mut world = clamped_world();
+    // the stops still rest at the old price: the risk is not yet what the venue holds
+    world.pass();
+    assert!(notices(&world).is_empty());
+    world.set_orders(vec![stop("a", 58_000.0)]);
+    for _ in 0..3 {
+        world.pass();
+    }
+    let currency =
+        crate::currency::risk_currency_of(&book(&[], MaxLoss::Amount { value: 100.0 }).ctx);
+    assert_eq!(notices(&world), vec![(87.5, currency)]);
+    assert!(world.warnings().is_empty());
+}
+
+// TS: "tells the next position on the side again once the side was seen flat"
+#[test]
+fn tells_the_next_position_again_after_flat() {
+    let mut world = clamped_world();
+    world.set_orders(vec![stop("a", 58_000.0)]);
+    world.pass();
+    assert_eq!(notices(&world).len(), 1);
+    world.positions = Vec::new();
+    world.set_orders(Vec::new());
+    world.pass();
+    world.positions = vec![long(1.0)];
+    world.set_orders(vec![stop("a", 58_000.0)]);
+    world.pass();
+    assert_eq!(notices(&world).len(), 2);
+}
+
+// TS: placementAmountOf — the native size in the order's own unit, None where it cannot convert
+#[test]
+fn converts_a_placement_amount() {
+    let order = sized("a", 2.0, 58_000.0);
+    assert_eq!(placement_amount_of(&order, None, 3.0), Some(3.0));
+    assert_eq!(placement_amount_of(&order, Some(0.0), 3.0), None);
+    let converted = placement_amount_of(&order, Some(4.0), 3.0).unwrap();
+    assert_eq!(
+        converted,
+        num::parse_number(&num::to_precision(3.0 * 2.0 / 4.0, 12))
+    );
+}
+
+// TS: samePrice / loosens
+#[test]
+fn compares_prices_within_half_a_tick() {
+    let market = market();
+    assert!(same_price(Some(58_000.04), 58_000.0, &market));
+    assert!(!same_price(Some(58_000.06), 58_000.0, &market));
+    assert!(!same_price(None, 58_000.0, &market));
+    assert!(loosens(PositionSide::Long, Some(58_000.0), 57_000.0));
+    assert!(!loosens(PositionSide::Long, Some(58_000.0), 59_000.0));
+    assert!(loosens(PositionSide::Short, Some(58_000.0), 59_000.0));
+    assert!(!loosens(PositionSide::Long, None, 57_000.0));
+}
+
+// TS tightenAutoStop: only ever tightens, and only its own stops
+#[test]
+fn a_tighten_moves_only_looser_own_stops() {
+    let mut world = World::new();
+    world.set_orders(vec![
+        stop("loose", 57_000.0),
+        stop("tight", 59_000.0),
+        stop("at", 58_000.0),
+    ]);
+    let book = book(&world.orders, MaxLoss::Amount { value: 100.0 });
+    let remaining_native = |_: &Order| None;
+    let view = StoreView {
+        exchange_name: "bybit",
+        orders: &world.orders,
+        positions: &world.positions,
+        positions_loaded: true,
+        positions_complete: true,
+        orders_loaded: true,
+        market: Some(&world.market),
+        live_book: Some(&book),
+        remaining_native: &remaining_native,
+    };
+    let legs = [Leg {
+        price: 60_000.0,
+        native_size: 0.001,
+        market_filled: true,
+        trigger: None,
+    }];
+    let plan = plan_side(
+        &world.pricing,
+        &mut world.state,
+        ACCOUNT,
+        &view,
+        SYMBOL,
+        PositionSide::Long,
+        Some(&legs),
+        T0,
+    )
+    .unwrap();
+    let ids: Vec<_> = tighten_targets(&plan, 58_000.0, PositionSide::Long)
+        .iter()
+        .map(|o| o.id.clone())
+        .collect();
+    assert_eq!(ids, vec!["loose".to_owned()]);
+    assert!(!tighten_lacks_full(Some(&plan)));
+}
+
+// TS: forgetSideTrigger on a flat side ("nothing on the side: its next trade starts with no memory of this
+// one's stop"): a tighten seen before the side went flat holds nothing on the next trade
+#[test]
+fn forgets_the_side_triggers_once_flat() {
+    let mut world = World::new();
+    world.pricing.price.set(57_000.0);
+    world.set_orders(vec![stop("auto", 57_000.0)]);
+    world.pass();
+    world.set_orders(vec![stop("auto", 58_000.0)]);
+    world.pass();
+    assert!(world.amends().is_empty());
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
+        AutoStopOrRefused::None(crate::types::AutoStopNone {
+            reason: AutoStopNoneReason::Flat,
+        })
+    }));
+    world.pass();
+    *world.pricing.answer.borrow_mut() = None;
+    world.pass();
+    assert_eq!(world.amends(), vec![("auto".into(), Some(57_000.0), None)]);
+}

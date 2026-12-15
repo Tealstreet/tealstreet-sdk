@@ -4096,6 +4096,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "safe-cex-enforced-risk"
+version = "0.1.0"
+dependencies = [
+ "ryu-js",
+ "safe-cex-algos",
+ "safe-cex-engine",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "safe-cex-engine"
 version = "0.1.0"
 dependencies = [
