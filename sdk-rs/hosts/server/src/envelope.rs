@@ -640,8 +640,17 @@ pub fn account_signing_mode(
         "actualMode": actual,
         "attached": true,
         "reason": if requested == actual { "requested" } else { "delegated-enabled-elsewhere" },
-        "accountDigest": account_digest,
     });
+    // The join's fields are the events crate's `AccountJoinV1`, so web and
+    // mobile read them through its generated type (REALTIME_EVENTS_v1 §6.1).
+    let join = tealstreet_events::v1::AccountJoinV1 {
+        account_digest: account_digest.to_owned(),
+    };
+    if let (Some(data), Ok(Value::Object(join))) =
+        (data.as_object_mut(), serde_json::to_value(join))
+    {
+        data.extend(join);
+    }
     if actual == AccountSigningMode::Delegated {
         data["returnsInPlace"] = returns_in_place.into();
     }

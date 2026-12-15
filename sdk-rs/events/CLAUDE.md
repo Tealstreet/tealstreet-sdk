@@ -12,7 +12,10 @@ implementations, so nothing restates these types by hand.
   It also writes `fixtures/WidgetSummaryV1.json` there, one serialized case per
   widget state, for decoders that cannot import TypeScript (the widget's Swift
   `Decodable` decodes every case in its host test). Add a case there, never by
-  hand.
+  hand. And it writes `accountDigest.ts` (`isAccountDigest`) from
+  `ACCOUNT_DIGEST_HEX_LEN`, the constant `valid_digest` reads, so the web's
+  digest check is not a hand-kept regex. `AccountJoinV1` is the box's
+  `account-signing-mode` join field; the box serializes it into that ack.
   news-gateway compiles a copy of `src/v1.rs` with every
   `#[cfg_attr(feature = "ts", ...)]` line removed; NX's drift test owns that
   copy (§20 item 5: a copy, not a path dependency, because a path dependency

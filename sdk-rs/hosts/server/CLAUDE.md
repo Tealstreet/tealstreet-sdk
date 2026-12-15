@@ -275,7 +275,8 @@ with its algos running (AGT-383); false means it is released and rebuilt. Cosign
 confirmations omit it; clients treat absence (older boxes) as false.
 Every confirmation carries `accountDigest`, `notify_scope().account_digest`: the
 id realtime events and host notifications name the account by (the REALTIME_EVENTS_v1
-Phase 0 account join). Clients keep it with their account; absence means an older box.
+Phase 0 account join). Its field is the events crate's `AccountJoinV1`, serialized
+into the data, so clients read it through that generated type and `isAccountDigest`. Clients keep it with their account; absence means an older box.
 A `releaseInPlaceOnly` init (the page promised the algos keep running) refuses a
 resident with no link with transient `mode_transition_changed` and changes nothing.
 Socket handover and possession verification precede any transition. A verified

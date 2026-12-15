@@ -140,6 +140,26 @@ pub struct AccountRef {
     pub venue: String,
 }
 
+/// An account digest is this many lowercase hex characters; `valid_digest`
+/// and the generated TypeScript `isAccountDigest` both read it.
+pub const ACCOUNT_DIGEST_HEX_LEN: usize = 64;
+
+/// The account join (§6.1): the fields the box adds to its
+/// `account-signing-mode` acknowledgement so a device can map the digest
+/// every event names back to its own account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AccountJoinV1 {
+    pub account_digest: String,
+}
+
+impl AccountJoinV1 {
+    pub fn validate(&self) -> Result<(), Invalid> {
+        check(valid_digest(&self.account_digest), Invalid::Account)
+    }
+}
+
 /// Where a frame sits in its account's history (§6.4).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1365,7 +1385,7 @@ pub fn valid_reason(reason: &str) -> bool {
 }
 
 pub fn valid_digest(digest: &str) -> bool {
-    hex(digest, 64)
+    hex(digest, ACCOUNT_DIGEST_HEX_LEN)
 }
 
 fn valid_id(id: &str) -> bool {
