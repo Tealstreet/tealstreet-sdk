@@ -227,6 +227,9 @@ describe('close forms', () => {
     ['c longs', { kind: 'longs' }],
     ['close BTCUSDT', { kind: 'symbol', symbol: 'BTCUSDT' }],
     ['close long BTCUSDT', { kind: 'symbol', symbol: 'BTCUSDT', side: 'long' }],
+    ['close LONG BTCUSDT', { kind: 'symbol', symbol: 'BTCUSDT', side: 'long' }],
+    ['close Short BTCUSDT 50%', { kind: 'symbol', symbol: 'BTCUSDT', side: 'short' }],
+    ['close ALLPOS', { kind: 'all' }],
     ['close short BINANCE:BTCUSDT.P 50%', { kind: 'symbol', symbol: 'BINANCE:BTCUSDT.P', side: 'short' }],
   ])('%s', (text, target) => {
     expect(actions(text)[0]).toMatchObject({ kind: 'close', target });
@@ -237,6 +240,10 @@ describe('close forms', () => {
     ['close 50%', 'missingSymbol'],
     ['close long', 'missingSymbol'],
     ['close long short', 'conflictingModifiers'],
+    // Close selectors match in any case, as `CloseCommand` reads them (`closeSelectorOf`).
+    ['close long SHORT', 'conflictingModifiers'],
+    ['close Long Short', 'conflictingModifiers'],
+    ['close short LONG', 'conflictingModifiers'],
     ['close longs BTCUSDT', 'unknownArgument'],
     ['close BTCUSDT ETHUSDT', 'symbolList'],
     ['close BTCUSDT,ETHUSDT', 'symbolList'],

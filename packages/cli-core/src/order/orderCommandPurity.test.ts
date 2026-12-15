@@ -21,6 +21,7 @@ const runtimeImports = (file: string): string[] => {
     if (!match[1]) specifiers.push(match[2]);
   }
   for (const match of source.matchAll(/\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]/g)) specifiers.push(match[1]);
+  for (const match of source.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm)) specifiers.push(match[1]);
   return specifiers;
 };
 

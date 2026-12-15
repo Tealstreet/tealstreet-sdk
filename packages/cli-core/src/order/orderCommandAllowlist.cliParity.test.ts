@@ -14,7 +14,7 @@ import { TradingBaseCommand } from '../commands/trading/TradingBaseCommand';
 import { MemoryPreprocessStore } from '../preprocess/memoryStore';
 import { preprocessCommand } from '../preprocess/preprocess';
 import { prepareCliOrder } from './prepareCliOrder';
-import { BUY_SELL_MODIFIERS } from './orderTokens';
+import { BUY_SELL_MODIFIERS, CLOSE_SELECTOR_WORDS } from './orderTokens';
 import { resolveCompleteMarketSymbol } from '../utils/resolveMarketSymbol';
 import type { ExchangeLike } from '../types';
 import {
@@ -42,6 +42,11 @@ const TICKERS: Record<string, { symbol: string; last: number; bid: number; ask: 
     // Markets whose base is spelled like a buy/sell modifier, where a case slip would pick a market.
     REDUCEUSDT: { symbol: 'REDUCEUSDT', last: 2, bid: 1.99, ask: 2.01, mark: 2, index: 2 },
     POUSDT: { symbol: 'POUSDT', last: 5, bid: 4.99, ask: 5.01, mark: 5, index: 5 },
+    // And like close selectors.
+    LONGUSDT: { symbol: 'LONGUSDT', last: 1, bid: 0.99, ask: 1.01, mark: 1, index: 1 },
+    SHORTUSDT: { symbol: 'SHORTUSDT', last: 1, bid: 0.99, ask: 1.01, mark: 1, index: 1 },
+    ALLUSDT: { symbol: 'ALLUSDT', last: 1, bid: 0.99, ask: 1.01, mark: 1, index: 1 },
+    LONGSUSDT: { symbol: 'LONGSUSDT', last: 1, bid: 0.99, ask: 1.01, mark: 1, index: 1 },
   };
 
 function position(side: PositionSide, contracts: number, positionMode = PositionMode.OneWay): Position {
@@ -65,6 +70,12 @@ const MARKETS = [
   { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
   { symbol: 'REDUCEUSDT', base: 'REDUCE', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
   { symbol: 'POUSDT', base: 'PO', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
+  ...['LONG', 'SHORT', 'ALL', 'LONGS'].map((base) => ({
+    symbol: `${base}USDT`,
+    base,
+    quote: 'USDT',
+    precision: { amount: 1, price: 0.0001 },
+  })),
 ] as unknown as Market[];
 
 /** The resident's resolver stands in as the CLI's: the symbol as written, matched to a listed market. */
@@ -261,6 +272,19 @@ const focusOf = (actions: ClassifiedOrderAction[]): string => {
   return 'BTCUSDT';
 };
 
+/**
+ * A keyword the CLI reads as a listed market, where a trigger refuses rather than guess: `buy po 2%`
+ * buys POUSDT, and `close BTCUSDT long` also closes LONGUSDT. Only ever excuses a trigger's refusal.
+ */
+function keywordAsMarket(line: string): boolean {
+  const [verb, ...rest] = line.split(' ');
+  const listed = (token: string) => resolveCompleteMarketSymbol(MARKETS, token) !== undefined;
+  if (['close', 'c'].includes(verb.toLowerCase())) {
+    return rest.some((token, index) => index >= 1 && CLOSE_SELECTOR_WORDS.includes(token) && listed(token));
+  }
+  return (BUY_SELL_MODIFIERS as readonly string[]).includes(rest[0] ?? '') && listed(rest[0]);
+}
+
 async function compare(line: string, account: string): Promise<string | undefined> {
   const positions = ACCOUNTS[account];
   const classified = classifyOrderCommand(line);
@@ -283,11 +307,7 @@ async function compare(line: string, account: string): Promise<string | undefine
     return undefined;
   }
   // A refusal only has to stop an order: on a flat account `close BTCUSDT 0%` succeeds by placing nothing.
-  // The CLI reads `buy po 2%` as a buy of POUSDT when one is listed; a trigger never reads a modifier as a market.
-  const leading = line.split(' ')[1] ?? '';
-  const modifierAsMarket =
-    (BUY_SELL_MODIFIERS as readonly string[]).includes(leading) && resolveCompleteMarketSymbol(MARKETS, leading);
-  if (GRAMMAR_REFUSALS.has(classified.refusal.reason) && cli.orders.length > 0 && !modifierAsMarket) {
+  if (GRAMMAR_REFUSALS.has(classified.refusal.reason) && cli.orders.length > 0 && !keywordAsMarket(line)) {
     return `${account}: refused ${classified.refusal.reason}, CLI accepted: ${line}`;
   }
   return undefined;
@@ -460,10 +480,22 @@ describe('classifier and CLI agree', () => {
         if (!leading) parts.push([symbol]);
       } else {
         head = [pick(['close', 'c'])];
-        const selector = pick(['', 'long', 'short', 'longs', 'shorts', 'all', 'allpos']);
+        const selector = pick([
+          '',
+          'long',
+          'short',
+          'longs',
+          'shorts',
+          'all',
+          'allpos',
+          'LONG',
+          'Short',
+          'LONGS',
+          'All',
+        ]);
         if (selector) head.push(selector);
-        if (!['longs', 'shorts', 'all', 'allpos'].includes(selector) || pick([false, false, true]))
-          parts.push(['BTCUSDT']);
+        if (!['longs', 'shorts', 'all', 'allpos'].includes(selector.toLowerCase()) || pick([false, false, true]))
+          parts.push([pick(['BTCUSDT', 'BTCUSDT', 'LONG', 'short', 'SHORT', 'ALL'])]);
         if (pick([true, false])) parts.push([pick(['$100', '50%', '200%', '25%pos', '30%bal'])]);
       }
       for (let j = parts.length - 1; j > 0; j--) {
@@ -485,6 +517,6 @@ describe('classifier and CLI agree', () => {
       if (failure) failures.push(failure);
     }
     expect(failures).toEqual([]);
-    expect(classified).toBeGreaterThan(700);
+    expect(classified).toBeGreaterThan(600);
   });
 });
