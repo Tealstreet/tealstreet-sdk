@@ -3288,7 +3288,8 @@
     "enforced-risk-precheck-other": "A new entry won’t send right now.",
     "enforced-risk-enabled-over-risked_one": "Enforced risk mode is on. New entries on {{trades}} are paused: it is over your max loss or has orders without a stop. Nothing was changed.",
     "enforced-risk-enabled-over-risked_other": "Enforced risk mode is on. New entries on {{trades}} are paused: each is over your max loss or has orders without a stop. Nothing was changed.",
-    "enforced-risk-chip-over-auto-stop": "Over your max loss by {{amount}} {{currency}}. You can reduce or close.",
+    "enforced-risk-chip-over-auto-stop": "Over your max loss by {{amount}} {{currency}}.",
+    "enforced-risk-chip-over-auto-stop-position": "Over your max loss by {{amount}} {{currency}}. You can reduce or close.",
     "enforced-risk-over-limit-auto-stop": "This size is over your max loss even with the auto stop.",
     "enforced-risk-auto-sl-control-on": "{{label}}: on",
     "enforced-risk-auto-sl-control-off": "{{label}}: off"
