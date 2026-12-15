@@ -7,7 +7,6 @@ import { RESTRICTIVE_SENTRY_DATA_COLLECTION } from '@tealstreet/service-telemetr
 import { OUTGOING_REQUEST_BREADCRUMB_INTEGRATIONS } from '@tealstreet/service-telemetry/src/integrations';
 import { scrub, scrubString } from '@tealstreet/service-telemetry/src/scrub';
 import { BRAND, brandEnv } from './brand';
-import { isBrokenPipe } from './broken-pipe';
 
 const DSN = 'https://dc80fdcd175badb5f3da861273c46f93@o815347.ingest.us.sentry.io/4511874153709568';
 
@@ -123,7 +122,7 @@ export function captureCliWarning(message: string, context?: Record<string, unkn
 
 /** No-ops when telemetry is off, so callers don't need their own guard. */
 export function captureCliError(error: unknown, context?: Record<string, unknown>): void {
-  if (!isTelemetryEnabled() || isBrokenPipe(error)) return;
+  if (!isTelemetryEnabled()) return;
   try {
     Sentry.captureException(error, context ? { extra: scrub(context) as Record<string, unknown> } : undefined);
   } catch {

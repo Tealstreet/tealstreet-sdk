@@ -30,9 +30,9 @@ import { formatAccountKeyLine } from './account-key-display';
 import { cleanupStaleUpdate } from './windows-update';
 import { fireCheckin } from './checkin';
 import { getAuthState, login, logout, showAuthStatus } from './auth';
-import { emitJsonAndExit, enterJsonMode, isJsonMode } from './jsonMode';
+import { emitJsonAndExit, enterJsonMode, isJsonMode, jsonExitCode } from './jsonMode';
+import { endQuietlyOnClosedOutput } from './broken-pipe';
 import { initCliSentry, captureCliError, flushCliSentry } from './sentry';
-import { isBrokenPipe } from './broken-pipe';
 
 // Start console interception early to catch all logs
 interceptConsole();
@@ -86,8 +86,6 @@ const reportJsonCrash = (reason: unknown) => {
 };
 
 process.on('uncaughtException', (error: Error) => {
-  // The reader closed our output; writing a crash report there would only fail again.
-  if (isBrokenPipe(error)) process.exit(0);
   if (reportJsonCrash(error)) return;
   logger.error(`Uncaught exception: ${error.message}`, error.stack);
   console.error(error.message);
@@ -97,8 +95,9 @@ process.on('uncaughtException', (error: Error) => {
   void flushCliSentry().finally(() => process.exit(1));
 });
 
+endQuietlyOnClosedOutput(() => (JSON_MODE ? jsonExitCode() : 0));
+
 process.on('unhandledRejection', (reason: unknown) => {
-  if (isBrokenPipe(reason)) process.exit(0);
   const message = reason instanceof Error ? reason.message : String(reason);
   const stack = reason instanceof Error ? reason.stack : undefined;
   logger.error(`Unhandled rejection: ${message}`, stack);

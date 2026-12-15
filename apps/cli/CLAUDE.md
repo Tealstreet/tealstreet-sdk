@@ -226,6 +226,9 @@ Load-bearing details:
 - **`uncaughtException` must flush before `process.exit`.** The handler in
   `index.ts` awaits `flushCliSentry()` (2 s cap) before exiting — a bare
   `process.exit(1)` drops the crash we most want to see.
+- **A closed stdout or stderr reader is not a crash** (`tealstreet ... | head`,
+  TEALSTREET-CLI-9). `endQuietlyOnClosedOutput` (`src/broken-pipe.ts`) exits on an EPIPE
+  from those two streams only, with the `--json` document's code; nothing is printed or reported.
 - **This binary runs on user machines against their own accounts**, so the
   shared restrictive Sentry `dataCollection` baseline is used, `server_name` is
   deleted, and the HTTP/fetch integrations are filtered out (`Http` plus
