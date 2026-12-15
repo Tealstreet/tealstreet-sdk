@@ -2,7 +2,7 @@ import { AUTO_STOP_MAX_ADVERSE_MOVE_BPS } from './enforcedRisk';
 
 /**
  * TEAL-643: what a venue's refusal of an auto stop for its distance from the market teaches about the venue's band, as
- * the farthest adverse move from the reference in basis points (the `maxAdverseMoveBps` auto stop option). It is
+ * the farthest adverse move from the reference in basis points (the book's `autoStopMaxAdverseMoveBps` for the side). It is
  * relative to the reference, so a band learned before the market moves still holds after.
  *
  * Read from the refusal's own words, never from a list of venues:
@@ -21,7 +21,7 @@ export const autoStopMoveAfterRefusal = (input: {
   readonly message: string;
   /** The stop price the venue refused, when the caller knows it: required for a refusal that names no bound. */
   readonly rejectedPrice?: number;
-  /** The band the refused stop was priced in, when one was already learned. */
+  /** The band the refused stop was priced in, when one was already learned (bps). */
   readonly maxAdverseMoveBps?: number;
 }): number | undefined => {
   const { isLong, reference, message, rejectedPrice } = input;

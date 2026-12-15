@@ -371,6 +371,21 @@ describe('autoStopPrice', () => {
     }
   });
 
+  it("prices an opening's attached stop inside the book's learned band too (review of #11617)", () => {
+    const book = enforcedRiskBook({
+      positions: [],
+      maxLoss: { kind: 'amount', value: 1_000_000 },
+      referencePrice: 60_000,
+    });
+    const legs = [{ price: 60_000, nativeSize: 0.001, marketFilled: true }];
+    const result = autoStopOpening({ ...book, autoStopMaxAdverseMoveBps: { short: 4_500 } }, Short, legs);
+    expect(result).toMatchObject({ kind: 'price', clampedByVenueBand: true });
+    if (result.kind === 'price') expect(result.price).toBeCloseTo(87_000, 6);
+    // the other side's band does not apply
+    const long = autoStopOpening({ ...book, autoStopMaxAdverseMoveBps: { short: 4_500 } }, Long, legs);
+    if (long.kind === 'price') expect(long.price).toBeCloseTo(15_000, 6);
+  });
+
   it('a learned band only tightens the 75% band, and never leaves the side without a stop (TEAL-643)', () => {
     for (const side of [Long, Short]) {
       const reference = 60_000;
@@ -379,8 +394,9 @@ describe('autoStopPrice', () => {
         maxLoss: { kind: 'amount', value: 1_000_000 },
         referencePrice: reference,
       });
-      const at = (maxAdverseMoveBps?: number) => {
-        const result = autoStopPrice(book, side, { maxAdverseMoveBps });
+      const at = (bps?: number) => {
+        const banded = { ...book, autoStopMaxAdverseMoveBps: side === Long ? { long: bps } : { short: bps } };
+        const result = autoStopPrice(banded, side);
         if (result.kind !== 'price') throw new Error(`expected a price for ${side}`);
         return result;
       };
@@ -398,7 +414,7 @@ describe('autoStopPrice', () => {
       maxLoss: { kind: 'amount', value: 1_000_000 },
       referencePrice: 60_000,
     });
-    const result = autoStopPrice(book, Long, { maxAdverseMoveBps: 1_000 });
+    const result = autoStopPrice({ ...book, autoStopMaxAdverseMoveBps: { long: 1_000 } }, Long);
     expect(result).toMatchObject({ kind: 'price', clampedByVenueBand: true });
     if (result.kind === 'price') expect(result.price).toBeCloseTo(40_000 - TICK, 9);
   });

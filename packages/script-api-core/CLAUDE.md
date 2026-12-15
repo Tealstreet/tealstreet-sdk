@@ -1522,7 +1522,8 @@ outward. Rules worth knowing:
   does not warn on, so the side would silently keep no stop.
 - **A venue that refuses the band's edge teaches a nearer band** (TEAL-643). Bybit's short ceiling is unknown
   and other venues may be tighter than 75%, so `autoStopMoveAfterRefusal` (`enforcedRiskAutoStopRefusal.ts`)
-  reads a refusal into `maxAdverseMoveBps`, which only tightens the band. It is a move from the reference, never
+  reads a refusal into the book's per-side `autoStopMaxAdverseMoveBps` (beside `frozenMaxLoss`, so the
+  host's maintainer, gate and previews all price with it), which only tightens the band. It is a move from the reference, never
   a price, so it still holds after the market moves. It reads only the refusal's words: Bybit's
   `N_pcnt of base` for the side the refusal names, Hyperliquid's `N% away`, otherwise a price-distance refusal
   (not count, precision, size or liquidation) halves the refused distance, never nearer than 25%. A named bound
