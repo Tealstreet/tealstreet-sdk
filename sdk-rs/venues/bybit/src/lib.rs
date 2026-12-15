@@ -40,7 +40,7 @@ use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     Candle, DerivativeProduct, InstrumentClassification, Interval, Limits, Market, MinMax,
-    Precision, ProductKind, Ticker,
+    OrderStatus, Precision, ProductKind, Ticker,
 };
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::socket::{Config, Timeout};
@@ -787,12 +787,33 @@ impl BybitLinear {
         self.account.has_hedged() || self.products.iter().any(|state| state.account.has_hedged())
     }
 
-    /// Frame-fed: a confirmed switch sets every symbol it covers, since no
+    /// Frame-fed: a confirmed switch sets every symbol it moved, since no
     /// positions read follows to re-learn them, and holds that over the source.
-    pub(crate) fn hold_position_mode(&mut self, cx: &mut Cx<'_, Pending>, hedged: bool) {
+    /// `kept` stayed on its old mode: the source keeps speaking for it.
+    pub(crate) fn hold_position_mode(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        hedged: bool,
+        kept: &[String],
+    ) {
+        let symbols: HashSet<String> = self
+            .mode_switch_symbols(cx)
+            .into_iter()
+            .filter(|symbol| !kept.contains(symbol))
+            .collect();
+        for symbol in &symbols {
+            self.account.position_modes.insert(symbol.clone(), hedged);
+        }
         let category = self.category;
-        let symbols: Vec<String> = cx
-            .store
+        self.account.held_mode = Some(account::HeldMode { hedged, symbols });
+        cx.hold_setting(SettingKey::Hedged);
+        cx.hold_setting(mode_hold(venue_state::category_code(category)));
+    }
+
+    /// The symbols a switch of the selected category covers.
+    fn mode_switch_symbols(&self, cx: &Cx<'_, Pending>) -> Vec<String> {
+        let category = self.category;
+        cx.store
             .markets()
             .iter()
             .filter(|market| {
@@ -800,13 +821,28 @@ impl BybitLinear {
                     && switched_with_mode(venue_state::category_code(category), &market.quote)
             })
             .map(|market| market.symbol.clone())
+            .collect()
+    }
+
+    /// What a partial switch left on its old mode: Bybit skips a symbol with
+    /// open orders or a position. Sorted, for the notice.
+    pub(crate) fn mode_switch_kept(&self, cx: &Cx<'_, Pending>) -> Vec<String> {
+        let mut kept: Vec<String> = self
+            .mode_switch_symbols(cx)
+            .into_iter()
+            .filter(|symbol| {
+                cx.store.orders().iter().any(|order| {
+                    order.symbol == *symbol
+                        && !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                }) || cx
+                    .store
+                    .positions()
+                    .iter()
+                    .any(|position| position.symbol == *symbol && position.contracts != 0.0)
+            })
             .collect();
-        for symbol in symbols {
-            self.account.position_modes.insert(symbol, hedged);
-        }
-        self.account.held_mode = Some(hedged);
-        cx.hold_setting(SettingKey::Hedged);
-        cx.hold_setting(mode_hold(venue_state::category_code(category)));
+        kept.sort();
+        kept
     }
 
     fn symbol_mode(&self, symbol: &str) -> Option<bool> {
@@ -3552,21 +3588,19 @@ impl Venue for BybitLinear {
         for (category, account) in accounts {
             let category = venue_state::category_code(category);
             let key = mode_hold(category);
-            let held = account.held_mode.filter(|_| cx.setting_held(&key));
-            account.held_mode = held;
+            let held = account.held_mode.take().filter(|_| cx.setting_held(&key));
             let (mut seen, mut agrees) = (false, true);
-            // The source's modes win, except over a switch this engine holds;
-            // a mode only this engine knows stays.
+            // The source's modes win, except over a symbol this engine's switch
+            // holds; a mode only this engine knows stays.
             for ((code, symbol), hedged) in &state.modes {
                 if *code != category {
                     continue;
                 }
-                let quote = cx.store.market(symbol).map(|market| market.quote.as_str());
-                if let Some(mine) = held
-                    && quote.is_some_and(|quote| switched_with_mode(category, quote))
+                if let Some(mine) = &held
+                    && mine.symbols.contains(symbol)
                 {
                     seen = true;
-                    if *hedged != mine {
+                    if *hedged != mine.hedged {
                         agrees = false;
                         continue;
                     }
@@ -3574,8 +3608,9 @@ impl Venue for BybitLinear {
                 account.position_modes.insert(symbol.clone(), *hedged);
             }
             if held.is_some() && seen && agrees {
-                account.held_mode = None;
                 released.push(key);
+            } else {
+                account.held_mode = held;
             }
             account.position_bound = state.bound.iter().cloned().collect();
             account.trailing_profit = state.trailing_profit.iter().cloned().collect();

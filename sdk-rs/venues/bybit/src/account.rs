@@ -362,7 +362,15 @@ pub struct AccountState {
     pub trailing_profit: HashSet<String>,
     /// Frame-fed: the mode this engine switched to, held over the data source
     /// until its VENUE_STATE agrees (`SettingKey::Venue(MODE_HOLD, category)`).
-    pub held_mode: Option<bool>,
+    pub held_mode: Option<HeldMode>,
+}
+
+/// A confirmed switch and the symbols it moved; a partial one leaves out
+/// those Bybit kept on their old mode.
+#[derive(Clone)]
+pub struct HeldMode {
+    pub hedged: bool,
+    pub symbols: HashSet<String>,
 }
 
 impl Request {

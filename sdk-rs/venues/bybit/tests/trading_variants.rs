@@ -4612,10 +4612,15 @@ fn legacy_position_mode_switch_uses_linear_usdt_even_with_an_inverse_symbol() {
     assert_eq!(h.result(1), Some(&Ok("[]".into())));
 }
 
-// B4: retCode 0, but symbols with open orders or positions kept the old mode.
+// B4: retCode 0, but symbols with open orders or positions kept the old mode
+// (TEALSTREET-NEXT-E5Z): a warning naming them, not a command error.
 #[test]
-fn a_partial_position_mode_switch_reports_what_bybit_said() {
+fn a_partial_position_mode_switch_names_the_symbols_it_kept() {
     let mut h = ready(Variant::Demo);
+    h.message(
+        "/v5/private",
+        r#"{"topic":"order","data":[{"symbol":"BTCUSDT","orderId":"one","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1","leavesQty":"1","positionIdx":0}]}"#,
+    );
     h.command(Command::SetPositionMode {
         command: 1,
         hedged: true,
@@ -4626,12 +4631,38 @@ fn a_partial_position_mode_switch_reports_what_bybit_said() {
         200,
         r#"{"retCode":0,"retMsg":"Partial symbols switched successfully, excluding symbols with open orders or positions.","result":{}}"#,
     );
+    assert!(matches!(h.result(1), Some(Ok(_))), "{:?}", h.result(1));
+    assert!(h.command_errors.is_empty(), "{:?}", h.command_errors);
+    let warnings: Vec<_> = h
+        .notices
+        .iter()
+        .filter_map(|notice| match notice {
+            safe_cex_engine::Notice::Event(event)
+                if event.code == safe_cex_engine::log::code::SETTING_CAUTION =>
+            {
+                Some((event.level, event.message.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        warnings,
+        [(
+            safe_cex_engine::Level::Warn,
+            "Hedge mode is on, except for BTCUSDT: Bybit keeps a symbol's position mode while it has open orders or a position. Close them, then switch again."
+        )]
+    );
+    // The re-read after the switch finds BTCUSDT still one-way.
+    while h.has_request("/v5/position/list") {
+        h.respond("/v5/position/list", 200, EMPTY);
+    }
+    place(&mut h, 2, vec![order("BTCUSDT", 1.0)]);
+    resolve_mode(&mut h, "BTCUSDT");
+    let create = h.take("/v5/order/create");
     assert!(
-        h.command_errors
-            .iter()
-            .any(|(command, message)| *command == 1 && message.starts_with("Partial symbols")),
-        "{:?}",
-        h.command_errors
+        body(&create).contains(r#""positionIdx":0"#),
+        "{}",
+        body(&create)
     );
 }
 

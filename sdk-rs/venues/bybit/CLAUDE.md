@@ -40,3 +40,6 @@ stop covers only its own order; HyroTrader ignores `tpslMode` and stays Full. Se
 Bybit positional TP/SL uses Set Trading Stop, which has no orderLinkId field. Entry-attached SL/TP has
 no independently selectable child ID; the create-order orderLinkId belongs to the entry. Other adapters'
 protective-ID support is surveyed in packages/safe-cex/CLIENT_ORDER_IDS.md; this adapter is unchanged.
+
+A partial position-mode switch holds the new mode only on symbols that moved and warns naming
+the kept ones. See [`README.md`](README.md#partial-position-mode-switch).

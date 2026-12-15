@@ -520,6 +520,152 @@ fn a_frame_without_status_does_not_release_the_hedge_hold() {
     assert_eq!(placed_index(&mut h, 2), "1");
 }
 
+/// A one-way BTCUSDT long with a position-bound stop `sl-1`; ETHUSDT is flat
+/// and, like BTCUSDT, reported one-way.
+fn one_way_position_frame() -> Vec<u8> {
+    use safe_cex_engine::model::{
+        Order, OrderSide, OrderStatus, OrderType, Position, PositionMode, PositionSide,
+    };
+    let mut source = safe_cex_engine::Store::default();
+    source.set_positions(vec![Position {
+        id: "BTCUSDT".into(),
+        symbol: "BTCUSDT".into(),
+        side: PositionSide::Long,
+        entry_price: 100.0,
+        notional: 50.0,
+        leverage: 10.0,
+        margin_type: None,
+        position_mode: Some(PositionMode::Oneway),
+        unrealized_pnl: 0.0,
+        realized_pnl: None,
+        contracts: 0.5,
+        liquidation_price: 0.0,
+        margin_size: None,
+        last_update: None,
+    }]);
+    source.set_orders(vec![Order {
+        id: "sl-1".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::StopLoss,
+        side: OrderSide::Sell,
+        price: 90.0,
+        amount: 0.0,
+        filled: 0.0,
+        remaining: 0.0,
+        reduce_only: true,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    let mut state = vec![1u8];
+    state.extend_from_slice(&2u32.to_le_bytes());
+    for symbol in ["BTCUSDT", "ETHUSDT"] {
+        state.extend_from_slice(&[0, 0]);
+        state.extend_from_slice(&(symbol.len() as u16).to_le_bytes());
+        state.extend_from_slice(symbol.as_bytes());
+    }
+    state.extend_from_slice(&1u32.to_le_bytes());
+    state.extend_from_slice(&4u16.to_le_bytes());
+    state.extend_from_slice(b"sl-1");
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), 0.0);
+    source.write(&source.account_snapshot(), &mut writer);
+    writer.venue_state(&state);
+    writer.finish()
+}
+
+const PARTIAL_SWITCH: &str = r#"{"retCode":0,"retMsg":"Partial symbols switched successfully, excluding symbols with open orders or positions.","result":{},"retExtInfo":{},"time":1672281607343}"#;
+
+/// TEALSTREET-NEXT-E5Z: a hedge switch Bybit applied everywhere except BTCUSDT.
+fn partially_switched_to_hedge() -> Harness {
+    let mut h = frame_fed();
+    load(&mut h);
+    h.engine
+        .apply_frame(h.now, &one_way_position_frame(), true)
+        .unwrap();
+    h.collect();
+    h.command(Command::SetPositionMode {
+        command: 1,
+        hedged: true,
+        symbol: None,
+    });
+    let request = h.take("/v5/position/switch-mode");
+    h.reply(request.id, 200, PARTIAL_SWITCH);
+    assert!(matches!(h.result(1), Some(Ok(_))), "{:?}", h.result(1));
+    h
+}
+
+fn placed_index_on(h: &mut Harness, command: u32, symbol: &str) -> String {
+    let mut order = support::order();
+    order.symbol = symbol.into();
+    h.command(Command::PlaceOrders {
+        command,
+        orders: vec![order],
+    });
+    h.await_request("/v5/order/create");
+    assert_eq!(h.requests.len(), 1, "{:?}", h.paths());
+    let body = h.take("/v5/order/create").body.clone().unwrap();
+    let at = body.find(r#""positionIdx":"#).expect("positionIdx") + 14;
+    body[at..at + 1].to_owned()
+}
+
+#[test]
+fn a_partial_switch_keeps_the_old_mode_on_a_symbol_with_a_position() {
+    let mut h = partially_switched_to_hedge();
+    // The source still reports BTCUSDT one-way, which is the truth.
+    h.engine
+        .apply_frame(h.now, &one_way_position_frame(), false)
+        .unwrap();
+    h.collect();
+    assert_eq!(placed_index_on(&mut h, 2, "BTCUSDT"), "0");
+    // A flat symbol did switch, and the source has not re-read it yet.
+    assert_eq!(placed_index_on(&mut h, 3, "ETHUSDT"), "1");
+}
+
+// TEALSTREET-NEXT-ETK: the stop amend sent positionIdx 1 to a one-way symbol (10001).
+#[test]
+fn a_stop_amend_after_a_partial_switch_uses_the_symbols_own_mode() {
+    let mut h = partially_switched_to_hedge();
+    h.command(Command::AmendOrder {
+        command: 2,
+        id: "sl-1".into(),
+        price: Some(95.0),
+        amount: None,
+    });
+    h.await_request("/v5/position/trading-stop");
+    let body = h.take("/v5/position/trading-stop").body.clone().unwrap();
+    assert!(body.contains(r#""positionIdx":0"#), "{body}");
+}
+
+#[test]
+fn a_partial_switch_names_the_symbols_that_kept_their_mode() {
+    let h = partially_switched_to_hedge();
+    assert!(h.command_errors.is_empty(), "{:?}", h.command_errors);
+    let warning = h
+        .notices
+        .iter()
+        .find_map(|notice| match notice {
+            safe_cex_engine::Notice::Event(event)
+                if event.code == safe_cex_engine::log::code::SETTING_CAUTION =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .expect("a setting caution");
+    assert_eq!(warning.level, safe_cex_engine::Level::Warn);
+    assert_eq!(
+        warning.message,
+        "Hedge mode is on, except for BTCUSDT: Bybit keeps a symbol's position mode while it has open orders or a position. Close them, then switch again."
+    );
+}
+
 /// A real keyed source: public startup answered, account info loaded.
 fn source() -> Harness {
     let mut h = Harness::started(Options {

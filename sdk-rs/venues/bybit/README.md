@@ -457,3 +457,22 @@ larger than the position flattened it, and in the same millisecond Bybit deactiv
 became, a Partial stop set through trading-stop and the Full `StopLoss`. A standalone
 reduce-only `Stop` survived, as did both resting limit buys, one of them still carrying its
 attached Partial stop: an unfilled entry's stop is an order attribute until it fills.
+
+## Partial position-mode switch
+
+`/v5/position/switch-mode` answers retCode 0 with "Partial symbols switched
+successfully, excluding symbols with open orders or positions." when some
+symbols kept their old mode. The reply names none, so the engine takes the
+symbols it sees with a working order or a non-zero position as kept.
+
+- A frame-fed engine (LOCAL page, COSIGNED, DELEGATED) sets and holds the new
+  mode only on the symbols that moved. A kept symbol keeps the mode it had and
+  its data source keeps speaking for it, so a later order or stop edit there
+  sends that symbol's own `positionIdx` (TEALSTREET-NEXT-ETK: a stop amend sent
+  `positionIdx` 1 to a one-way symbol and Bybit refused it with 10001).
+- A keyed engine re-reads positions and reads each flat symbol's mode before
+  its next write, as after any switch.
+- The command succeeds and a `setting.caution` warning names the kept symbols
+  (five, then a count) and why, in place of Bybit's text as a command error
+  (TEALSTREET-NEXT-E5Z).
+
