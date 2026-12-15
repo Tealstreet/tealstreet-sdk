@@ -144,7 +144,29 @@ fn a_cancel_only_refusal_says_new_orders_are_paused() {
     assert_eq!(
         event.message,
         "Kraken is in cancel-only mode; new orders are paused (HTTP 409, Kraken code cancelOnly)"
-    );
+    ); // A status that decides another kind keeps the generic wording; a 5xx is the venue unavailable either way.
+    for (status, wording) in [
+        (429, "Kraken account reconciliation failed"),
+        (401, "Kraken account reconciliation failed"),
+        (503, "Kraken is in cancel-only mode; new orders are paused"),
+    ] {
+        let (mut e, socket) = ready();
+        let request = read(&mut e, socket, "openorders");
+        reply_at(
+            &mut e,
+            NOW + 1001.0,
+            &request,
+            status,
+            r#"{"result":"error","error":"cancelOnly"}"#,
+        );
+        let actions: Vec<_> = e.drain_actions().collect();
+        let events = notices(&actions);
+        assert!(
+            events.iter().any(|event| event.message
+                == format!("{wording} (HTTP {status}, Kraken code cancelOnly)")),
+            "{status}: {events:?}"
+        );
+    }
 }
 
 #[test]
