@@ -287,6 +287,22 @@ describe('refusals are typed', () => {
     expect(typeof refused.message).toBe('string');
   });
 
+  // The CLI refuses a modifier in another case after the leading slot, so a typo never names a market.
+  it.each([
+    'buy $500 REDUCE',
+    'buy $100 at 49000 PO',
+    'buy $100 TP',
+    'buy $100 BEST',
+    'buy $500 at 75800 Stop',
+    'buy BTCUSDT $100 Po',
+  ])('refuses a case variant of a modifier: %s', (text) => {
+    expect(refusal(text).reason).toBe('unknownArgument');
+  });
+
+  it('reads a leading case variant as the symbol, as the CLI does', () => {
+    expect(actions('buy REDUCE $500')).toEqual([order('buy', 'REDUCE', { size: usd(500) })]);
+  });
+
   it('names the refused segment and refuses the whole chain', () => {
     expect(refusal('buy $100 BTCUSDT; lev 5; sell $100 BTCUSDT')).toMatchObject({
       reason: 'accountChange',

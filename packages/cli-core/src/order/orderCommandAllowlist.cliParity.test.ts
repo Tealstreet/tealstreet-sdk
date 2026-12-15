@@ -4,6 +4,7 @@ import {
   OrderSide,
   PositionMode,
   PositionSide,
+  type Market,
   type PlaceOrderOpts,
   type Position,
 } from '@tealstreet/safe-cex/src/types';
@@ -13,6 +14,8 @@ import { TradingBaseCommand } from '../commands/trading/TradingBaseCommand';
 import { MemoryPreprocessStore } from '../preprocess/memoryStore';
 import { preprocessCommand } from '../preprocess/preprocess';
 import { prepareCliOrder } from './prepareCliOrder';
+import { BUY_SELL_MODIFIERS } from './orderTokens';
+import { resolveCompleteMarketSymbol } from '../utils/resolveMarketSymbol';
 import type { ExchangeLike } from '../types';
 import {
   classifyOrderCommand,
@@ -28,13 +31,17 @@ import {
  *  - a classified command must place exactly the orders its actions describe;
  *  - a command refused for its grammar must be refused by the CLI too.
  * Refusals a trigger adds on purpose (no focused symbol, one market per action,
- * the anchors and commands it does not carry) are stricter than the CLI.
+ * the anchors and commands it does not carry, a lowercase modifier word read as
+ * the leading market) are stricter than the CLI.
  */
 
 const TICKERS: Record<string, { symbol: string; last: number; bid: number; ask: number; mark: number; index: number }> =
   {
     BTCUSDT: { symbol: 'BTCUSDT', last: 50_000, bid: 49_990, ask: 50_010, mark: 50_005, index: 50_001 },
     ETHUSDT: { symbol: 'ETHUSDT', last: 3_000, bid: 2_999, ask: 3_001, mark: 3_000.5, index: 3_000.25 },
+    // Markets whose base is spelled like a buy/sell modifier, where a case slip would pick a market.
+    REDUCEUSDT: { symbol: 'REDUCEUSDT', last: 2, bid: 1.99, ask: 2.01, mark: 2, index: 2 },
+    POUSDT: { symbol: 'POUSDT', last: 5, bid: 4.99, ask: 5.01, mark: 5, index: 5 },
   };
 
 function position(side: PositionSide, contracts: number, positionMode = PositionMode.OneWay): Position {
@@ -53,14 +60,25 @@ function position(side: PositionSide, contracts: number, positionMode = Position
   } as Position;
 }
 
+const MARKETS = [
+  { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+  { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+  { symbol: 'REDUCEUSDT', base: 'REDUCE', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
+  { symbol: 'POUSDT', base: 'PO', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
+] as unknown as Market[];
+
+/** The resident's resolver stands in as the CLI's: the symbol as written, matched to a listed market. */
+const resolveSymbol = (written: string): string => {
+  const symbol = resolveCompleteMarketSymbol(MARKETS, written);
+  if (symbol === undefined) throw new Error(`noMarket ${written}`);
+  return symbol;
+};
+
 function makeExchange(positions: Position[]): ExchangeLike {
   return {
     name: 'binance',
     store: {
-      markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
-      ],
+      markets: MARKETS,
       tickers: Object.values(TICKERS),
       orders: [],
       positions,
@@ -124,9 +142,10 @@ class SizeConverter extends TradingBaseCommand {
     return this.success();
   }
   convert(exchange: ExchangeLike, symbol: string, size: OrderSize, side: PositionSide | undefined, price?: number) {
-    const token = size.kind === 'usd' ? `$${size.usd}` : `${size.percent}${size.scope === 'balance' ? '%bal' : '%pos'}`;
-    const defaultScope = size.kind === 'percent' ? size.defaultScope : 'balance';
-    return this.parseSizeAndConvertIfUsd(exchange, symbol, token, true, side, defaultScope, price);
+    // A USD size goes straight to the notional conversion: `${usd}` turns exponential at 1e21.
+    if (size.kind === 'usd') return this.notionalToSize(exchange, symbol, size.usd, price);
+    const token = `${size.percent}${size.scope === 'balance' ? '%bal' : '%pos'}`;
+    return this.parseSizeAndConvertIfUsd(exchange, symbol, token, true, side, size.defaultScope, price);
   }
 }
 const converter = new SizeConverter();
@@ -147,9 +166,6 @@ function resolvePrice(spec: PriceSpec, symbol: string): number {
 /** The orders a classification describes, on this account. */
 function expectedOrders(actions: ClassifiedOrderAction[], positions: Position[]): PlacedOrder[] {
   const exchange = makeExchange(positions);
-  const listed = (symbol: string) => {
-    if (!exchange.store?.markets?.some((m) => m.symbol === symbol)) throw new Error(`noMarket ${symbol}`);
-  };
   const positive = (amount: number) => {
     if (!(amount > 0)) throw new Error('size rounds to zero');
     return amount;
@@ -158,17 +174,16 @@ function expectedOrders(actions: ClassifiedOrderAction[], positions: Position[])
   const prepared = (order: PlacedOrder) =>
     project(prepareCliOrder(exchange, order as unknown as PlaceOrderOpts) as unknown as PlacedOrder);
   return actions.flatMap((action): PlacedOrder[] => {
-    if (action.kind === 'close' && action.target.kind === 'symbol') listed(action.target.symbol);
     if (action.kind === 'order') {
-      listed(action.symbol);
+      const symbol = resolveSymbol(action.symbol);
       const side = action.side === 'buy' ? OrderSide.Buy : OrderSide.Sell;
       const price =
         action.entry.kind === 'limit'
-          ? resolvePrice(action.entry.price, action.symbol)
+          ? resolvePrice(action.entry.price, symbol)
           : action.entry.kind === 'best'
             ? side === OrderSide.Buy
-              ? TICKERS[action.symbol].bid
-              : TICKERS[action.symbol].ask
+              ? TICKERS[symbol].bid
+              : TICKERS[symbol].ask
             : undefined;
       const reduceSide = action.reduceOnly
         ? side === OrderSide.Buy
@@ -177,19 +192,22 @@ function expectedOrders(actions: ClassifiedOrderAction[], positions: Position[])
         : undefined;
       return [
         prepared({
-          symbol: action.symbol,
+          symbol,
           side,
           type: price === undefined ? 'market' : 'limit',
           reduceOnly: action.reduceOnly,
           timeInForce: action.postOnly ? 'PostOnly' : 'GoodTillCancel',
           price,
-          stopLoss: action.stopLoss && resolvePrice(action.stopLoss, action.symbol),
-          takeProfit: action.takeProfit && resolvePrice(action.takeProfit, action.symbol),
-          amount: positive(converter.convert(exchange, action.symbol, action.size, reduceSide, price)),
+          stopLoss: action.stopLoss && resolvePrice(action.stopLoss, symbol),
+          takeProfit: action.takeProfit && resolvePrice(action.takeProfit, symbol),
+          amount: positive(converter.convert(exchange, symbol, action.size, reduceSide, price)),
         }),
       ];
     }
-    const target = action.target;
+    const target =
+      action.target.kind === 'symbol'
+        ? { ...action.target, symbol: resolveSymbol(action.target.symbol) }
+        : action.target;
     const targets = positions.filter(
       (p) =>
         p.contracts !== 0 &&
@@ -235,9 +253,10 @@ const ACCOUNT_NAMES = Object.keys(ACCOUNTS);
 
 const focusOf = (actions: ClassifiedOrderAction[]): string => {
   for (const action of actions) {
-    const symbol =
+    const written =
       action.kind === 'order' ? action.symbol : action.target.kind === 'symbol' ? action.target.symbol : '';
-    if (symbol in TICKERS) return symbol;
+    const symbol = written && resolveCompleteMarketSymbol(MARKETS, written);
+    if (symbol) return symbol;
   }
   return 'BTCUSDT';
 };
@@ -264,7 +283,11 @@ async function compare(line: string, account: string): Promise<string | undefine
     return undefined;
   }
   // A refusal only has to stop an order: on a flat account `close BTCUSDT 0%` succeeds by placing nothing.
-  if (GRAMMAR_REFUSALS.has(classified.refusal.reason) && cli.orders.length > 0) {
+  // The CLI reads `buy po 2%` as a buy of POUSDT when one is listed; a trigger never reads a modifier as a market.
+  const leading = line.split(' ')[1] ?? '';
+  const modifierAsMarket =
+    (BUY_SELL_MODIFIERS as readonly string[]).includes(leading) && resolveCompleteMarketSymbol(MARKETS, leading);
+  if (GRAMMAR_REFUSALS.has(classified.refusal.reason) && cli.orders.length > 0 && !modifierAsMarket) {
     return `${account}: refused ${classified.refusal.reason}, CLI accepted: ${line}`;
   }
   return undefined;
@@ -291,6 +314,12 @@ const BUY_SELL_TOKENS = [
   'PO',
   'AT',
   'Reduce',
+  'REDUCE',
+  'Po',
+  'TP',
+  'Stop',
+  'BEST',
+  'reduceusdt',
   '$last -100%',
   '$bid -200%',
   '$ask -60000',
@@ -414,7 +443,7 @@ describe('classifier and CLI agree', () => {
       if (buySell) {
         head = [pick(['buy', 'sell', 'b', 's'])];
         const size = pick(['$100', '100$', '$2500', '20%', '20%bal', '50%pos', '+5%', '+5%bal', '+5%pos']);
-        const symbol = pick(['BTCUSDT', 'BTCUSDT', 'ETHUSDT']);
+        const symbol = pick(['BTCUSDT', 'BTCUSDT', 'ETHUSDT', 'REDUCE', 'Po', 'POUSDT']);
         const leading = pick([true, false]);
         if (leading) head.push(symbol, size);
         else head.push(size);
@@ -447,7 +476,8 @@ describe('classifier and CLI agree', () => {
         const at = 1 + Math.floor(pick([0, 0.25, 0.5, 0.75, 0.99]) * (tokens.length - 1));
         if (mutation === 'drop') tokens.splice(at, 1);
         if (mutation === 'duplicate') tokens.splice(at, 0, tokens[at]);
-        if (mutation === 'junk') tokens.splice(at, 0, pick(['10', 'foo', '-5', 'po', 'at', 'ETHUSDT', '$last']));
+        if (mutation === 'junk')
+          tokens.splice(at, 0, pick(['10', 'foo', '-5', 'po', 'at', 'ETHUSDT', '$last', 'REDUCE', 'Po', 'TP']));
       }
       const line = tokens.join(' ');
       if (classifyOrderCommand(line).ok) classified++;
