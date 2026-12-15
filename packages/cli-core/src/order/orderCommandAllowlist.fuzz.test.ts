@@ -76,6 +76,11 @@ function generator(seed: number) {
 }
 
 const TOKENS = [
+  '-100%',
+  '-250%',
+  '$bid',
+  `+${'9'.repeat(320)}`,
+  `${'9'.repeat(320)}%`,
   'buy',
   'sell',
   'close',

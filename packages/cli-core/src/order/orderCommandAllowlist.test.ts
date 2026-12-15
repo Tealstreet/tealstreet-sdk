@@ -12,6 +12,10 @@ import { commandRegistry } from '../commands/CommandRegistry';
 import { ensureCommandsRegistered } from '../commands/CommandExecutor';
 import { CommandCategory } from '../commands/Command';
 import { refusedOrderToken } from '../commands/parseArgs';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+const HUGE = '9'.repeat(320);
 
 const actions = (text: string): ClassifiedOrderAction[] => {
   const result = classifyOrderCommand(text);
@@ -105,6 +109,10 @@ describe('TEAL-566 examples', () => {
 
   it('refuses a placeholder TradingView did not fill', () => {
     expect(refusal('buy $100 {{ticker}}')).toMatchObject({ reason: 'unfilledPlaceholder', token: '{{ticker}}' });
+    expect(refusal('{{strategy.order.action}} $100 BTCUSDT')).toMatchObject({
+      reason: 'unfilledPlaceholder',
+      token: '{{strategy.order.action}}',
+    });
   });
 });
 
@@ -131,6 +139,17 @@ describe('size forms', () => {
   ])('%s', (text, size) => {
     expect(actions(text)[0]).toMatchObject({ kind: 'close', size });
   });
+
+  // The CLI's symbol check does not class a signed `%bal` / `%pos` as a size, so it refuses them.
+  it.each(['buy BTCUSDT +5%bal', 'buy BTCUSDT +5%pos', 'sell BTCUSDT +50%pos reduce', 'buy +5%bal BTCUSDT'])(
+    'refuses a signed scoped percent: %s',
+    (text) => {
+      expect(refusal(text)).toMatchObject({
+        reason: 'unknownArgument',
+        token: text.split(' ').find((t) => t.startsWith('+')),
+      });
+    },
+  );
 
   it.each(['buy -5% BTCUSDT', 'buy 0% BTCUSDT', 'buy $0 BTCUSDT', `buy $${'9'.repeat(400)} BTCUSDT`, 'buy 5 BTCUSDT'])(
     'refuses %s',
@@ -186,6 +205,14 @@ describe('price forms', () => {
     ['buy $100 BTCUSDT stop $last 1%', 'unknownArgument'],
     ['buy $100 BTCUSDT $last', 'unknownArgument'],
     ['buy $100 at BTCUSDT', 'missingSymbol'],
+    // A percent offset at or below -100% leaves no price, and a digit run too long for a double is Infinity.
+    ['buy $100 BTCUSDT stop $last -100%', 'invalidPrice'],
+    ['buy BTCUSDT $100 at $bid -200%', 'invalidPrice'],
+    ['buy $100 BTCUSDT tp $ask -100.5%', 'invalidPrice'],
+    [`buy $100 BTCUSDT tp +${HUGE}`, 'invalidPrice'],
+    [`buy BTCUSDT $100 at ${HUGE}%`, 'invalidPrice'],
+    [`buy $100 BTCUSDT stop $last +${HUGE}%`, 'invalidPrice'],
+    [`buy $100 BTCUSDT stop $last +${HUGE}`, 'invalidPrice'],
   ] as const)('refuses %s as %s', (text, reason) => {
     expect(refusal(text).reason).toBe(reason);
   });
@@ -245,7 +272,7 @@ describe('refusals are typed', () => {
     ['buy $100', 'missingSymbol'],
     ['buy BTCUSDT', 'missingSize'],
     ['buy BTCUSDT,ETHUSDT $100', 'symbolList'],
-    ['buy $100 BTC%USDT', 'invalidSymbol'],
+    ['buy $100 BTC%USDT', 'unknownArgument'],
     [`buy $100 ${'A'.repeat(41)}`, 'invalidSymbol'],
     ['buy $100 BTCUSDT po', 'conflictingModifiers'],
     ['buy $100 BTCUSDT reduce stop 1%', 'conflictingModifiers'],
@@ -323,5 +350,18 @@ describe('the allowlist matches the command registry', () => {
 
   it('refuses dash tokens for every carried command, as the executor does', () => {
     for (const name of ['buy', 'sell', 'close']) expect(refusedOrderToken(name, `${name} -1`)).toBeDefined();
+  });
+});
+
+// `SYMBOL_RE` restates the events crate's `valid_symbol`, which every `trigger.*` symbolInput must pass.
+const EVENTS_V1 = resolve(__dirname, '../../../../sdk-rs/events/src/v1.rs');
+describe.skipIf(!existsSync(EVENTS_V1))('symbols match the events crate', () => {
+  it('pins valid_symbol', () => {
+    const rust = readFileSync(EVENTS_V1, 'utf8');
+    const body = rust.slice(rust.indexOf('pub fn valid_symbol'), rust.indexOf('pub fn valid_venue'));
+    expect(body).toContain('symbol.len() <= 40');
+    expect(body).toContain('b.is_ascii_alphanumeric() || b"-_/.:".contains(&b)');
+    expect(actions(`buy $100 ${'A'.repeat(40)}`)).toHaveLength(1);
+    expect(actions('buy $100 a-_/.:Z9')).toHaveLength(1);
   });
 });
