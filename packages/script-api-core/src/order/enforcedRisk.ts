@@ -5337,8 +5337,12 @@ type ExactEntry = {
   readonly partial: boolean;
   readonly bracket?: number;
 };
-/** How a filled entry's bracket applies: closing its own size, or replacing the whole stops, earlier brackets and these sized ones. */
-type ExactScope = 'perOrder' | ReadonlySet<string>;
+/**
+ * How a filled entry's bracket applies: closing its own size (Partial), or as a Full bracket replacing the whole stops,
+ * earlier Full brackets and the sized stops in `replaces`. `keepsPartials`: earlier Partial brackets keep working beside
+ * it, as on Bybit; otherwise it replaces them too (TEAL-559).
+ */
+type ExactScope = 'perOrder' | { readonly replaces: ReadonlySet<string>; readonly keepsPartials: boolean };
 /**
  * What a flat trade drops besides position-scoped venue stops: nothing, its position-scoped (Full) brackets, or every
  * bracket (Bybit cancels Partial TP/SL with the position too, TEAL-587).
@@ -5390,9 +5394,9 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * nothing reserved at other terms, amended unanswered or filled unheard. A world is the entries the trader keeps (any
  * resting one may be cancelled, and a send in flight may never fill), the order what fills at once executes in (the
  * bracket of whichever fills last may govern every lot), how a filled entry's bracket applies (closing its own size, or
- * replacing the whole stops, earlier brackets and any set of the sized stops) and what a flat trade drops (nothing,
- * position-scoped Full brackets, or every bracket, as Bybit cancels Partial TP/SL with the position; standalone stops
- * survive). Price walks toward the stops, filling each entry it reaches
+ * replacing the whole stops, earlier Full brackets, any set of the sized stops and earlier Partial brackets unless it
+ * keeps them) and what a flat trade drops (nothing, position-scoped Full brackets, or every bracket, as Bybit cancels
+ * Partial TP/SL with the position; standalone stops survive). Price walks toward the stops, filling each entry it reaches
  * and firing each stop, and a fired stop is gone; a stop past the market fires first, at the market, and is walked only
  * where nothing fills at once. At a tied price every order of the events there is walked.
  * Normalized position scope is cancelled on flat; standalone stops survive. Missing scope supplies no new evidence.
@@ -5557,21 +5561,32 @@ const exactVenueWorlds = (
   const sizedIds = stops.flatMap((stop) => (stop.size === 'whole' ? [] : [stop.id]));
   if (sizedIds.length > MAX_EXACT_SIZED_STOPS) return undefined;
   const bracketed = entries.some((entry) => entry.bracket !== undefined);
-  const scopeChoices: ExactScope[] = ['perOrder'];
-  if (bracketed) {
-    for (let set = 0; set < 1 << sizedIds.length; set++) {
-      scopeChoices.push(new Set(sizedIds.filter((_, i) => set & (1 << i))));
-    }
-  }
+  const replacements = bracketed
+    ? Array.from({ length: 1 << sizedIds.length }, (_, set) => new Set(sizedIds.filter((_, i) => set & (1 << i))))
+    : [];
+  /** Another bracket can be live when this one applies: its entry fills at once, or is reached no later. */
+  const followsBracket = (entry: ExactEntry, filled: readonly ExactEntry[]) =>
+    filled.some(
+      (other) =>
+        other !== entry &&
+        other.bracket !== undefined &&
+        (other.price === undefined || (entry.price !== undefined && !after(other.price, entry.price))),
+    );
   const drops: readonly ExactDrop[] = bracketed ? ['none', 'position', 'all'] : ['none'];
-  function* bracketScopes(filled: readonly ExactEntry[]): Generator<ReadonlyMap<string, ExactScope>> {
-    const [entry, ...rest] = filled.filter((entry) => entry.bracket !== undefined);
-    if (entry === undefined) {
+  function* bracketScopes(filled: readonly ExactEntry[], from = 0): Generator<ReadonlyMap<string, ExactScope>> {
+    const at = filled.findIndex((each, i) => i >= from && each.bracket !== undefined);
+    if (at < 0) {
       yield new Map();
       return;
     }
-    for (const remaining of bracketScopes(rest)) {
-      for (const scope of scopeChoices) yield new Map([...remaining, [entry.id, scope]]);
+    const entry = filled[at];
+    const keeps = followsBracket(entry, filled) ? [false, true] : [false];
+    const choices: ExactScope[] = [
+      'perOrder',
+      ...replacements.flatMap((replaces) => keeps.map((keepsPartials) => ({ replaces, keepsPartials }))),
+    ];
+    for (const remaining of bracketScopes(filled, at + 1)) {
+      for (const scope of choices) yield new Map([...remaining, [entry.id, scope]]);
     }
   }
   const maxLoss = [
@@ -5611,7 +5626,11 @@ const exactVenueWorlds = (
       return scope === 'perOrder'
         ? [...live, { ...own, size: sizesOf(entry) }]
         : [
-            ...live.filter((stop) => !stop.bracket && stop.size !== 'whole' && !scope.has(stop.id)),
+            ...live.filter((stop) =>
+              stop.bracket
+                ? scope.keepsPartials && !stop.position
+                : stop.size !== 'whole' && !scope.replaces.has(stop.id),
+            ),
             { ...own, size: 'whole' as const, position: true },
           ];
     };
@@ -5744,6 +5763,38 @@ const exactVenueWorlds = (
 };
 
 /**
+ * Test seam: the venue worlds a decision on `book` lists for `side` (`exactVenueWorlds`), each with its loss and every
+ * bracketed entry's scope, or undefined where the book cannot be listed.
+ */
+export const listExactVenueWorlds = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+):
+  | readonly {
+      readonly loss: number;
+      readonly scopes: Readonly<
+        Record<string, 'perOrder' | { readonly replaces: readonly string[]; readonly keepsPartials: boolean }>
+      >;
+    }[]
+  | undefined => {
+  const { policy, ctx } = book;
+  if (policy.kind !== 'enforced' || !book.positionsLoaded || !conversionReady(ctx) || !costsReady(ctx, policy)) {
+    return undefined;
+  }
+  const position = sidePosition(book, side);
+  if (position === null) return undefined;
+  return exactVenueWorlds(book, side, policy, position)?.worlds.map((world) => ({
+    loss: world.loss,
+    scopes: Object.fromEntries(
+      [...world.scopes].map(([entry, scope]) => [
+        entry,
+        scope === 'perOrder' ? scope : { replaces: [...scope.replaces].sort(), keepsPartials: scope.keepsPartials },
+      ]),
+    ),
+  }));
+};
+
+/**
  * A stop edit the strict walk refuses passes where the venue's worlds can be listed (`exactVenueWorlds`) and none is
  * worse for it (TEAL-491). Each world after the edit is held to the same world before it (the same entries kept, order
  * of fills at once, scope and drop), at every fill size. Bounded, it loses no more than the max loss at any fill, or no
@@ -5812,7 +5863,9 @@ const exactlyAdmits = (
       order,
       [...scopes].map(([entry, scope]) => [
         entry,
-        scope === 'perOrder' ? scope : [...scope].filter((id) => was.sized.has(id) && now.sized.has(id)).sort(),
+        scope === 'perOrder'
+          ? scope
+          : [scope.keepsPartials, [...scope.replaces].filter((id) => was.sized.has(id) && now.sized.has(id)).sort()],
       ]),
       drop,
     ]);

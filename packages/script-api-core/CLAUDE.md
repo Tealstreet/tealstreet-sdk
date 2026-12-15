@@ -768,9 +768,9 @@ entries } }` names every entry the trader can cancel (working rows and
   cancels once part has filled), every order of what fills at once (the last
   one's bracket can govern every lot; `withReservations` gives reservation
   order, not execution order), each bracket scope (closing its own size, or
-  replacing the whole stops, earlier brackets and any set of the sized stops)
-  and what a flat drops (nothing, position-scoped Full brackets, or every
-  bracket), each walked in every order at each tied price, a fired stop
+  replacing the whole stops, earlier Full brackets, any set of the sized stops
+  and earlier Partial brackets unless it keeps them) and what a flat drops
+  (nothing, position-scoped Full brackets, or every bracket), each walked in every order at each tied price, a fired stop
   gone. Standalone stops survive a flat. A filled entry's per-order bracket
   may survive it or go with it: Bybit cancels Partial TP/SL when the position
   closes (TEAL-587: held 1 @ 100 beside a Full stop at 90 and a stopless buy at
@@ -823,6 +823,13 @@ entries } }` names every entry the trader can cancel (working rows and
   walk decides alone. Every bracket independently chooses its scope (the
   opening's attached stop included): Bybit's `tpslMode` is per order, and a
   Full position stop set elsewhere may sit beside our Partial brackets.
+  A later Full bracket either replaces earlier Partial brackets or leaves them
+  working beside it, as Bybit does (TEAL-559): the surviving Partial can
+  flatten the trade and take the Full bracket with the position. The choice is
+  listed only where another bracketed entry fills at once or is reached no
+  later (`listExactVenueWorlds` exposes the listing to tests). Unless the flat
+  drops every bracket, such a world often leaves a Partial standing once flat,
+  so the listing is undefined more often and the strict walk decides.
   The listing includes every combination within the same work budget; a world
   mixing scopes can refuse what uniform scopes would admit (review A of #4223, B3:
   long 0.03 @ 60,000, a whole stop at 58,700, a sized stop for 0.06 at 58,900,
@@ -892,7 +899,8 @@ entries } }` names every entry the trader can cancel (working rows and
   buys for 1 in flight stopped at 80 and 95, moving the sized stop to 85 takes
   the world where the one stopped at 80 executes last from 48 to 55. The
   oracle's `walkVenue` independently varies each bracket's replaced sized-stop
-  subset and cancellation of position-scoped Full stops on flat. It fills
+  subset, whether a Full bracket keeps earlier Partial brackets (`mixed`), and
+  cancellation of position-scoped Full stops on flat. It fills
   each entry wholly, one lot or half (the rest
   never, or later at its price), and the opening property walks the opening
   and the send in flight wholly or in part, its brackets in every order. Both

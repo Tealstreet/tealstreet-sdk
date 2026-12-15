@@ -21,6 +21,7 @@ import {
   decideStopEdit,
   enforceOpeningRisk,
   isWorkingOpeningOrder,
+  listExactVenueWorlds,
   maxLossStopPrice,
   readEnforcedRiskBudget,
   readEnforcedRiskVenueFloor,
@@ -771,7 +772,8 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * scope never invents a cancellation.
  * With `partial` (a lot), an entry may also fill only one lot or half of it, the rest never filling, or filling later
  * at its price, after anything else there (TEAL-491 review: a part can leave a sized stop flattening the trade).
- * With `mixed`, each bracket independently closes its own size or replaces any subset of sized venue stops.
+ * With `mixed`, each bracket independently closes its own size or replaces any subset of sized venue stops, and a Full
+ * bracket may leave earlier Partial brackets working beside it (TEAL-559).
  * Returns the worst loss (Infinity where size is left open), the most any order closes, and every lot any order leaves
  * open, by id.
  */
@@ -847,13 +849,34 @@ const walkVenueCore = (
           ? modes.filter((own) => own !== 'perOrder')
           : ['wholeStops']
         : modes;
-  const bracketOn = (live: VenueStop[], price: number, size: number, own: Scope = mode): VenueStop[] => {
+  /**
+   * With `mixed`, a Full bracket either replaces earlier Partial (per-order) brackets or leaves them working beside it,
+   * as Bybit does (TEAL-559); only worlds with such a bracket live differ.
+   */
+  const placements = (live: readonly VenueStop[], own: Scope): (readonly [Scope, boolean])[] =>
+    mixed && own !== 'perOrder' && own !== 'everyStop' && live.some((stop) => stop.bracket && !stop.position)
+      ? [
+          [own, false],
+          [own, true],
+        ]
+      : [[own, false]];
+  const bracketOn = (
+    live: VenueStop[],
+    price: number,
+    size: number,
+    own: Scope = mode,
+    keepsPartials = false,
+  ): VenueStop[] => {
     const bracket = { price, exit: price * (isLong ? 1 - buffer : 1 + buffer), bracket: true as const };
     if (own === 'perOrder') return [...live, { ...bracket, size }];
     const kept =
       own === 'everyStop'
         ? []
-        : live.filter((stop) => !stop.bracket && stop.size !== 'whole' && (own === 'wholeStops' || !own.has(stop)));
+        : live.filter((stop) =>
+            stop.bracket
+              ? keepsPartials && !stop.position
+              : stop.size !== 'whole' && (own === 'wholeStops' || !own.has(stop)),
+          );
     return [...kept, { ...bracket, size: 'whole', position: true }];
   };
   let loss = 0;
@@ -967,11 +990,13 @@ const walkVenueCore = (
       for (const size of sizes) {
         const left = entry.size - size;
         for (const rest of left > 1e-12 ? [[], [{ ...entry, size: left, rest: true as const }]] : [[]]) {
-          for (const own of entry.bracket === undefined ? [mode] : modesFor(entry.scope)) {
+          for (const [own, keepsPartials] of entry.bracket === undefined
+            ? [[mode, false] as const]
+            : modesFor(entry.scope).flatMap((own) => placements(live, own))) {
             walk({
               lots: [...lots.map((lot) => ({ ...lot })), { size, price: entry.price, id: entry.id }],
               closed: sum + fee * size * entry.price,
-              live: entry.bracket === undefined ? live : bracketOn(live, entry.bracket, size, own),
+              live: entry.bracket === undefined ? live : bracketOn(live, entry.bracket, size, own, keepsPartials),
               queue: [...queue.filter((other) => other !== entry), ...rest],
               events: events + 1,
               market: price,
@@ -1030,9 +1055,9 @@ const walkVenueCore = (
     }
     for (const i of allBracketOrders ? remaining.map((_, i) => i) : [0]) {
       const { price, size, scope } = remaining[i];
-      for (const own of modesFor(scope))
+      for (const [own, keepsPartials] of modesFor(scope).flatMap((own) => placements(live, own)))
         start(
-          bracketOn(live, price, size, own),
+          bracketOn(live, price, size, own, keepsPartials),
           remaining.filter((_, index) => index !== i),
         );
     }
@@ -1193,9 +1218,9 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
     'open: confirmed, timed-out and refused unread entry-stop amends count venue truth (seed %i)',
     { timeout: 600_000, meta: { testBudget: { runsEnv: 'ENTRY_STOP_RUNS', reason: 'Full unread entry-stop amendment sweep.' } } },
     (seed) => {
-      // Previously 40_000 runs took 75–105 s per seed in SDK checks (48968043239).
-      // Keep routine CI below about 60 s; ENTRY_STOP_RUNS=40000 retains the full sweep.
-      const RUNS = Number(process.env.ENTRY_STOP_RUNS ?? 10_000);
+      // 10_000 took 61–105 s in master's SDK checks and 148.8 s once TEAL-559's oracle walked kept-Partial worlds
+      // (49211713468, about 1.55x locally). Keep routine CI below about 60 s; ENTRY_STOP_RUNS=40000 is the full sweep.
+      const RUNS = Number(process.env.ENTRY_STOP_RUNS ?? 5_000);
       const stats = {
         allowed: 0,
         refused: 0,
@@ -16240,6 +16265,201 @@ describe("Luke's review (TEAL-485)", () => {
       });
     }
   });
+});
+
+describe('TEAL-559: a Partial bracket survives beside a later Full bracket', () => {
+  for (const side of [LONG, SHORT]) {
+    const isLong = side === LONG;
+    const at = (price: number) => (isLong ? price : 200 - price);
+    const entrySide = isLong ? OrderSide.Buy : OrderSide.Sell;
+    const record = (side: PositionSide, price: number) => (side === LONG ? { long: price } : { short: price });
+    const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 0.5, price: 0.01 } };
+    // Bybit: an opening for 2 whose attached stop at 86 is Partial, a Full position stop at 90, a buy for 1 at 88 whose
+    // own stop at 75 is set Full, and a buy for 1 at 86 with none. The Full stop at 90 closes the trade; the Partial
+    // bracket survives the flat. The buy at 88 fills and its Full bracket leaves that Partial working, which closes the
+    // lot at 86 and flattens the trade again. The Full bracket goes with the position, and the buy at 86 fills unstopped.
+    const world = (extra: Partial<Parameters<typeof walkVenue>[0]> = {}) =>
+      walkVenue({
+        isLong,
+        fee: 0,
+        buffer: 0,
+        held: [{ size: 2, price: 100, id: 'opening' }],
+        stops: [{ price: at(90), exit: at(90), size: 'whole', position: true }],
+        brackets: [{ price: at(86), size: 2, scope: 'order' }],
+        entries: [
+          { id: 'full', price: at(88), size: 1, bracket: at(75), scope: 'position' },
+          { id: 'bare', price: at(86), size: 1 },
+        ],
+        mode: 'wholeStops',
+        mixed: true,
+        dropOnFlat: 'brackets',
+        ...extra,
+      });
+
+    it(`${side}: the oracle walks the surviving Partial world`, () => {
+      const walked = world();
+      expect(walked.loss).toBe(Infinity);
+      expect([...walked.stranded]).toEqual(['bare']);
+      // replaced by the Full bracket, the Partial is gone and the Full bracket at 75 closes the bare buy (44); with the 88
+      // buy's own stop Partial too, that stop survives the flat and closes it (33)
+      expect(world({ mixed: false }).loss).toBe(44);
+      expect(
+        world({
+          entries: [
+            { id: 'full', price: at(88), size: 1, bracket: at(75), scope: 'order' },
+            { id: 'bare', price: at(86), size: 1 },
+          ],
+        }).loss,
+      ).toBe(33);
+      // a fill of the 88 buy in part leaves the same Partial flattening the trade
+      expect(world({ partial: 0.5 }).loss).toBe(Infinity);
+    });
+
+    it(`${side}: the listing keeps a resting Partial beside the Full bracket of an entry filling after it`, () => {
+      // Review of #4278: O (95, stop 80) fills before E (92, stop 75). E's Full bracket replaces the whole stop at 50 and
+      // leaves O's Partial working; the sized stops at 85 and 83 and the Partial at 80 flatten the trade, the Full
+      // bracket goes with the position, and the bare buy at 78 fills unstopped.
+      const book = {
+        ...enforcedRiskBook({
+          market: { ...market, precision: { amount: 1, price: 0.01 } },
+          bufferBps: 0,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 200 },
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [
+            stopOrder(side, at(85), 1, { id: 's85' }),
+            stopOrder(side, at(83), 1, { id: 's83' }),
+            stopOrder(side, at(50), 0, { id: 'whole' }),
+            limitEntry(side, at(95), 1, { id: 'O', stopLoss: at(80) }),
+            limitEntry(side, at(92), 1, { id: 'E', stopLoss: at(75) }),
+            limitEntry(side, at(78), 1, { id: 'F' }),
+          ],
+          farthestBrackets: record(side, at(75)),
+        }),
+        bracketStopOf: (order: Order) => (order.id === 'F' ? null : undefined),
+      };
+      const worlds = listExactVenueWorlds(book, side);
+      expect(worlds).toBeDefined();
+      const keeps = (world: NonNullable<typeof worlds>[number], entry: string) => {
+        const scope = world.scopes[entry];
+        return scope !== undefined && scope !== 'perOrder' && scope.keepsPartials;
+      };
+      // only the bracket that fills second may leave the first one working
+      expect(worlds!.some((world) => keeps(world, 'entry:0'))).toBe(false);
+      const survived = worlds!.find(
+        (world) =>
+          world.scopes['entry:0'] === 'perOrder' &&
+          keeps(world, 'entry:1') &&
+          (world.scopes['entry:1'] as { replaces: readonly string[] }).replaces.length === 0 &&
+          world.loss === Infinity,
+      );
+      expect(survived).toBeDefined();
+      expect(
+        walkVenue({
+          isLong,
+          fee: 0,
+          buffer: 0,
+          held: [{ size: 1, price: 100, id: 'held' }],
+          stops: [
+            { price: at(85), exit: at(85), size: 1 },
+            { price: at(83), exit: at(83), size: 1 },
+            { price: at(50), exit: at(50), size: 'whole' },
+          ],
+          entries: [
+            { id: 'O', price: at(95), size: 1, bracket: at(80), scope: 'order' },
+            { id: 'E', price: at(92), size: 1, bracket: at(75), scope: 'position' },
+            { id: 'F', price: at(78), size: 1 },
+          ],
+          mode: 'wholeStops',
+          mixed: true,
+          dropOnFlat: 'brackets',
+        }).stranded,
+      ).toEqual(new Set(['F']));
+      const add = isLong ? marketBuy(100, 1, { attachedStop: at(99) }) : marketSell(100, 1, { attachedStop: at(99) });
+      expect(decide(book, add).kind).toBe('refuse');
+    });
+
+    it(`${side}: the gate refuses an add beside that Bybit book`, () => {
+      const book = {
+        ...enforcedRiskBook({
+          market,
+          bufferBps: 0,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 200 },
+          orders: [
+            stopOrder(side, at(90), 0, { id: 'fullStop', extra: { stopScope: OrderStopScope.Position } }),
+            limitEntry(side, at(88), 1, { id: 'full', stopLoss: at(75) }),
+            limitEntry(side, at(86), 1, { id: 'bare' }),
+          ],
+          farthestBrackets: record(side, at(75)),
+          extraEntries: [
+            { side: entrySide, price: 100, nativeSize: 2, marketFilled: true, stop: at(86), filled: true },
+          ],
+        }),
+        bracketStopOf: (order: Order) => (order.id === 'bare' ? null : undefined),
+      };
+      expect(readEnforcedRiskBudget(book, side)?.committedLoss).toBe(Infinity);
+      const decision = decide(
+        book,
+        isLong ? marketBuy(100, 1, { attachedStop: at(99) }) : marketSell(100, 1, { attachedStop: at(99) }),
+      );
+      expect(decision).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+    });
+
+    it(`${side}: with a stop on every entry the gate's admission holds in every world, partial fills and cancels included`, () => {
+      const book = enforcedRiskBook({
+        market,
+        bufferBps: 0,
+        referencePrice: 100,
+        maxLoss: { kind: 'amount', value: 130 },
+        orders: [
+          stopOrder(side, at(90), 0, { id: 'fullStop', extra: { stopScope: OrderStopScope.Position } }),
+          limitEntry(side, at(88), 1, { id: 'full', stopLoss: at(75) }),
+          limitEntry(side, at(86), 1, { id: 'late', stopLoss: at(70) }),
+        ],
+        farthestBrackets: record(side, at(75)),
+        extraEntries: [{ side: entrySide, price: 100, nativeSize: 2, marketFilled: true, stop: at(86), filled: true }],
+      });
+      const decision = decide(
+        book,
+        isLong ? marketBuy(100, 2, { attachedStop: at(85) }) : marketSell(100, 2, { attachedStop: at(85) }),
+      );
+      expect(decision).toMatchObject({ kind: 'cap', availableSize: 1, committedLoss: 94 });
+      const truthAt = (admitted: number) => {
+        let truth = 0;
+        for (const opened of [0, 0.5, admitted])
+          for (const dropOnFlat of ['brackets', 'all', false] as const)
+            truth = Math.max(
+              truth,
+              walkVenue({
+                isLong,
+                fee: 0,
+                buffer: 0,
+                held: [
+                  { size: 2, price: 100, id: 'heard' },
+                  { size: opened, price: 100, id: 'opening' },
+                ],
+                stops: [{ price: at(90), exit: at(90), size: 'whole', position: true }],
+                brackets: [{ price: at(86), size: 2 }, ...(opened > 0 ? [{ price: at(85), size: opened }] : [])],
+                allBracketOrders: true,
+                entries: [
+                  { id: 'full', price: at(88), size: 1, bracket: at(75) },
+                  { id: 'late', price: at(86), size: 1, bracket: at(70) },
+                ],
+                mode: 'wholeStops',
+                mixed: true,
+                partial: 0.5,
+                cancellable: true,
+                dropOnFlat,
+              }).loss,
+            );
+        return truth;
+      };
+      // the admitted lot holds in every world, the surviving Partial's included; one lot more would not
+      expect(truthAt(1)).toBe(124);
+      expect(truthAt(1.5)).toBe(139);
+    });
+  }
 });
 
 describe('TEAL-551: the unbounded trade warning', () => {
