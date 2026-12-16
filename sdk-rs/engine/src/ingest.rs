@@ -2096,6 +2096,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mark_deltas_republish_inverse_coin_pnl_at_the_new_price() {
+        use crate::QuantityUnits;
+        let mut source = inverse_pnl_store(QuantityUnits::Base, true, 1_000.);
+        let (mut state, mut target) = (IngestState::default(), Store::default());
+        ingest(&mut source, &mut state, &mut target, true);
+        assert_eq!(target.positions()[0].unrealized_pnl, 1_000.);
+
+        source.update_ticker("BTCUSD", |t| t.last = 6_000.);
+        assert!(!ingest(&mut source, &mut state, &mut target, false).positions);
+
+        source.update_ticker("BTCUSD", |t| t.mark = 6_000.);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(target.positions()[0].unrealized_pnl, 1_500.);
+
+        let mut tickers = source.tickers().to_vec();
+        tickers[0].mark = f64::NAN;
+        source.set_tickers(tickers);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(target.positions()[0].unrealized_pnl, 500.);
+
+        let mut quote = inverse_pnl_store(QuantityUnits::ContractCount, true, 1_000.);
+        let (mut state, mut target) = (IngestState::default(), Store::default());
+        ingest(&mut quote, &mut state, &mut target, true);
+        quote.update_ticker("BTCUSD", |t| t.mark = 6_000.);
+        assert!(!ingest(&mut quote, &mut state, &mut target, false).positions);
+    }
+
+    #[test]
     fn inverse_coin_pnl_without_a_sizing_price_uses_the_mark() {
         let source = inverse_pnl_store(crate::QuantityUnits::Base, true, f64::NAN);
         assert_eq!(source.public_unrealized_pnl(0), Some(1_000.));

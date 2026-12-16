@@ -115,7 +115,8 @@ preserves the coin amount in `extra.unrealizedPnlNative`. Before that mark is
 available it retains the snapshot's `abs(notional) / abs(contracts)` valuation;
 if neither valuation is usable, the existing numeric display default is zero.
 Zero native PnL needs no price. A last trade or entry price never overrides a
-valid mark.
+valid mark. Changes to that market's mark republish position output even if
+the private position row has not changed.
 
 | SDK product                                                                                           | Venue PnL field and unit                                  | Conversion owner                                                                                  |
 | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
