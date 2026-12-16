@@ -20,6 +20,9 @@ pub struct AccountView {
     /// Position legs the trader locked (TEAL-386, only while locks are on): never reduced here.
     #[serde(default)]
     pub locked: Vec<LockedLeg>,
+    /// The account is in hedge mode, which a flat account's positions cannot show.
+    #[serde(default)]
+    pub hedged: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -278,9 +281,10 @@ pub fn plan(
                 Side::Buy => PositionSide::Short,
             };
             // on a one-way account an opening against a locked leg would reduce it first
-            let hedged = view
-                .positions(symbol)
-                .any(|position| position.position_mode == Some(PositionMode::Hedged));
+            let hedged = view.hedged
+                || view
+                    .positions(symbol)
+                    .any(|position| position.position_mode == Some(PositionMode::Hedged));
             if (!opening || !hedged) && view.is_locked(symbol, reduces) {
                 return Err(PlanSkip::Locked);
             }
@@ -357,6 +361,7 @@ pub(crate) mod fixtures {
                 vec![]
             },
             locked: vec![],
+            hedged: false,
         }
     }
 }
@@ -462,6 +467,7 @@ mod tests {
             markets: vec![market("BTCUSDT", 1.0, 0.1, Some(0.001))],
             positions: vec![],
             locked: vec![],
+            hedged: false,
         };
         let open = SpikeActionSpec::Open {
             side: Side::Buy,
@@ -491,6 +497,7 @@ mod tests {
             markets: vec![inverse],
             positions: vec![],
             locked: vec![],
+            hedged: false,
         };
         let reduce = SpikeActionSpec::ReduceOnly {
             side: Side::Sell,

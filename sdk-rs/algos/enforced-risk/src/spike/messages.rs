@@ -1,8 +1,11 @@
 //! The feed texts of `docs/plans/SPIKE_TRIGGERS_v1.md` §7, as `host::messages` builds them: each a
 //! `trade.spike-trigger-*` key, its params and the English default. Calm wording only.
 
+use serde::Serialize;
+
 use crate::host::messages::{Param, RuntimeMessage, runtime};
 
+use super::engine::NotFiredReason;
 use super::plan::{PlanSkip, PlannedExecution, SpikeAction};
 use super::rules::RuleProblem;
 use crate::types::OrderSide;
@@ -87,7 +90,7 @@ pub fn placed(order: &str) -> RuntimeMessage {
 pub fn sized(order: &str, requested: f64, sent: f64) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-sized",
-        "Spike rule: {{order}} placed, sized down from {{requested}} to {{sent}} to fit your risk limit",
+        "Spike rule: {{order}} placed for {{sent}} instead of {{requested}}",
         [
             ("order", text(order)),
             ("requested", Param::Number(requested)),
@@ -229,14 +232,52 @@ pub fn skipped(index: usize, skip: PlanSkip) -> RuntimeMessage {
     )
 }
 
-pub fn stopped(sent: usize, total: usize, reason: &str) -> RuntimeMessage {
+/// Why a firing sends nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopReason {
+    RuleChanged,
+    RuleDisarmed,
+    RuleRemoved,
+    LostLease,
+    StaleSettings,
+    PositionLate,
+    Unconfirmed,
+}
+
+fn stop_reason(reason: StopReason) -> RuntimeMessage {
+    let (key, text) = match reason {
+        StopReason::RuleChanged => ("trade.spike-trigger-stop-changed", "the rule was changed"),
+        StopReason::RuleDisarmed => ("trade.spike-trigger-stop-disarmed", "the rule was disarmed"),
+        StopReason::RuleRemoved => ("trade.spike-trigger-stop-removed", "the rule was removed"),
+        StopReason::LostLease => (
+            "trade.spike-trigger-stop-lost-lease",
+            "this device no longer runs the account",
+        ),
+        StopReason::StaleSettings => (
+            "trade.spike-trigger-stop-stale-settings",
+            "settings could not be refreshed in time",
+        ),
+        StopReason::PositionLate => (
+            "trade.spike-trigger-stop-position-late",
+            "the position did not update in time",
+        ),
+        StopReason::Unconfirmed => (
+            "trade.spike-trigger-stop-unconfirmed",
+            "an order's outcome is not confirmed",
+        ),
+    };
+    runtime(key, text, [])
+}
+
+pub fn stopped(placed: usize, total: usize, reason: StopReason) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-stopped",
         "Spike rule stopped after {{sent}} of {{total}} actions{{reason}}",
         [
-            ("sent", Param::Number(sent as f64)),
+            ("sent", Param::Number(placed as f64)),
             ("total", Param::Number(total as f64)),
-            ("reason", Param::reason(text(reason))),
+            ("reason", Param::reason(stop_reason(reason).into())),
         ],
     )
 }
@@ -252,11 +293,72 @@ pub fn done(placed: usize, total: usize) -> RuntimeMessage {
     )
 }
 
-pub fn not_fired(symbol: &str, reason: &str) -> RuntimeMessage {
+fn not_fired_reason(reason: NotFiredReason) -> RuntimeMessage {
+    let (key, text) = match reason {
+        NotFiredReason::Standby => (
+            "trade.spike-trigger-not-fired-standby",
+            "another device runs this account",
+        ),
+        NotFiredReason::Pending => (
+            "trade.spike-trigger-not-fired-pending",
+            "waiting for the account's automation lease",
+        ),
+        NotFiredReason::Fallback => (
+            "trade.spike-trigger-not-fired-fallback",
+            "the automation lease is unreachable",
+        ),
+        NotFiredReason::NoElection => (
+            "trade.spike-trigger-not-fired-no-election",
+            "no automation lease for this account",
+        ),
+        NotFiredReason::Settling => (
+            "trade.spike-trigger-not-fired-settling",
+            "this device only just took over the account",
+        ),
+        NotFiredReason::StaleSettings => (
+            "trade.spike-trigger-not-fired-stale-settings",
+            "settings could not be refreshed in time",
+        ),
+        NotFiredReason::CoolingDown => (
+            "trade.spike-trigger-not-fired-cooling-down",
+            "the rule is cooling down",
+        ),
+        NotFiredReason::Busy => (
+            "trade.spike-trigger-not-fired-busy",
+            "the rule's previous firing is still running",
+        ),
+        NotFiredReason::ClaimedElsewhere => (
+            "trade.spike-trigger-not-fired-claimed-elsewhere",
+            "another device already acted on this spike",
+        ),
+        NotFiredReason::RuleChanged => (
+            "trade.spike-trigger-not-fired-rule-changed",
+            "the rule changed on another device",
+        ),
+        NotFiredReason::AwaitingRule => (
+            "trade.spike-trigger-not-fired-awaiting-rule",
+            "the rule changed on another device and is being read again",
+        ),
+    };
+    runtime(key, text, [])
+}
+
+pub fn not_fired(symbol: &str, reason: NotFiredReason) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-not-fired",
         "{{symbol}} crossed a spike rule, but this device did not act ({{reason}})",
-        [("symbol", text(symbol)), ("reason", text(reason))],
+        [
+            ("symbol", text(symbol)),
+            ("reason", not_fired_reason(reason).into()),
+        ],
+    )
+}
+
+pub fn prices_stalled(symbol: &str) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-prices-stalled",
+        "Spike rules on {{symbol}} are not running: no price has arrived for it",
+        [("symbol", text(symbol))],
     )
 }
 

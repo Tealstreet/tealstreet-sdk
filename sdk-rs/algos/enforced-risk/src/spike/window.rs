@@ -89,6 +89,16 @@ impl PriceWindow {
         reset
     }
 
+    /// Whether any row has arrived yet.
+    pub fn has_fed(&self) -> bool {
+        self.last_feed_at.is_some()
+    }
+
+    /// When the feed counts as stalled if no row arrives first (`None` before the first row).
+    pub fn stalls_at(&self) -> Option<f64> {
+        self.last_feed_at.map(|at| at + self.max_gap_ms)
+    }
+
     /// Whether the feed has been silent past the gap at `now`.
     pub fn stalled(&self, now: f64) -> bool {
         self.last_feed_at

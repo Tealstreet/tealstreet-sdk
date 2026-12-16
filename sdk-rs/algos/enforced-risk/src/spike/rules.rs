@@ -12,17 +12,19 @@ pub const MAX_RULES_PER_ACCOUNT: usize = 20;
 pub const MIN_COOLDOWN_MS: f64 = 60_000.0;
 pub const DEFAULT_COOLDOWN_MS: f64 = 300_000.0;
 
+// Every shape refuses fields it does not know, so a field a newer editor adds (a per-action stop,
+// a trigger kind) refuses the rule on an older host instead of being dropped.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpikeRule {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The label the rule was written under: whose locks and risk policy it is held to.
     pub account: String,
-    /// The venue account's lease key (`host::lease_key`), stamped by the editor, so every label
-    /// for the same venue account runs the rule. A rule without one matches by `account` alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_key: Option<String>,
+    /// The venue account's lease key (`host::lease_key`), stamped by the editor: the engine of the
+    /// host holding that venue account runs the rule, under whatever label it gives it.
+    pub account_key: String,
     pub symbol: String,
     pub armed: bool,
     /// Epoch ms of the arming: the one-shot key a firing record names.
@@ -32,12 +34,12 @@ pub struct SpikeRule {
     #[serde(default)]
     pub repeat: Repeat,
     pub actions: Vec<SpikeActionSpec>,
-    #[serde(default)]
+    /// Epoch ms of the last edit; the claim refuses a firing of a copy older than the stored one.
     pub updated_at: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Trigger {
     pub window_ms: f64,
     pub threshold: Threshold,
@@ -46,7 +48,7 @@ pub struct Trigger {
 
 /// `absolute` is in quote units; `percent` is in percent of the window's extreme (1.5 is 1.5%).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Threshold {
     Absolute { value: f64 },
     Percent { value: f64 },
@@ -61,12 +63,19 @@ pub enum Direction {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "camelCase")]
+#[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Repeat {
     #[default]
     Once,
     #[serde(rename_all = "camelCase")]
-    Repeat { cooldown_ms: f64 },
+    Repeat {
+        #[serde(default = "default_cooldown")]
+        cooldown_ms: f64,
+    },
+}
+
+fn default_cooldown() -> f64 {
+    DEFAULT_COOLDOWN_MS
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +94,7 @@ pub enum CloseSide {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum SpikeActionSpec {
     /// Close `percent` (1 ..= 100) of the open position on `side`.
     Close {
@@ -120,7 +129,7 @@ impl SpikeActionSpec {
 /// How an order action executes. `limit` rests at the measured trigger price for `rest_ms`
 /// (default: the rule's window), then its remainder is cancelled.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "style", rename_all = "camelCase")]
+#[serde(tag = "style", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Execution {
     Market,
     Chase,
@@ -153,6 +162,8 @@ pub enum RuleProblem {
     },
     /// Armed with no `armedAt`: a once rule would have no key to be spent by.
     ArmedWithoutStamp,
+    /// No venue account key, or no edit stamp: no host could claim a firing of it.
+    Unstamped,
     DuplicateId,
     TooManyRules,
     /// The account lists no market under the rule's symbol.
@@ -172,6 +183,7 @@ impl RuleProblem {
             RuleProblem::Size { .. } => "size",
             RuleProblem::RestTime { .. } => "rest time",
             RuleProblem::ArmedWithoutStamp => "armed",
+            RuleProblem::Unstamped => "account",
             RuleProblem::DuplicateId => "id",
             RuleProblem::TooManyRules => "rules",
             RuleProblem::UnknownSymbol => "symbol",
@@ -192,8 +204,15 @@ fn positive(value: f64) -> bool {
 
 /// One rule's own fields; `parse_rules` adds the checks across rules.
 pub fn validate(rule: &SpikeRule) -> Result<(), RuleProblem> {
+    if rule.account_key.is_empty() || !positive(rule.updated_at) {
+        return Err(RuleProblem::Unstamped);
+    }
     let window = rule.trigger.window_ms;
-    if !window.is_finite() || !(MIN_WINDOW_MS..=MAX_WINDOW_MS).contains(&window) {
+    // whole milliseconds: rules with one window length share one price window
+    if !window.is_finite()
+        || window.fract() != 0.0
+        || !(MIN_WINDOW_MS..=MAX_WINDOW_MS).contains(&window)
+    {
         return Err(RuleProblem::Window);
     }
     let threshold = match rule.trigger.threshold {
@@ -243,7 +262,7 @@ pub fn validate(rule: &SpikeRule) -> Result<(), RuleProblem> {
 
 /// The setting's `rules` array, each element read and checked on its own so one bad rule refuses
 /// only itself. A repeated id refuses every copy after the first; past `MAX_RULES_PER_ACCOUNT` on one
-/// account the later rules are refused.
+/// venue account (by `accountKey`, whatever its labels) the later rules are refused.
 pub fn parse_rules(rules: &[Value]) -> Vec<Result<SpikeRule, RuleRefusal>> {
     let mut seen_ids: Vec<String> = Vec::new();
     let mut per_account: Vec<(String, usize)> = Vec::new();
@@ -264,11 +283,11 @@ pub fn parse_rules(rules: &[Value]) -> Vec<Result<SpikeRule, RuleRefusal>> {
             seen_ids.push(rule.id.clone());
             let count = match per_account
                 .iter_mut()
-                .find(|(account, _)| *account == rule.account)
+                .find(|(account, _)| *account == rule.account_key)
             {
                 Some((_, count)) => count,
                 None => {
-                    per_account.push((rule.account.clone(), 0));
+                    per_account.push((rule.account_key.clone(), 0));
                     &mut per_account.last_mut().expect("just pushed").1
                 }
             };
@@ -290,6 +309,7 @@ mod tests {
         json!({
             "id": "r1",
             "account": "Main",
+            "accountKey": "key-main",
             "symbol": "BTCUSDT",
             "armed": true,
             "armedAt": 1_765_000_000_000.0,
@@ -485,13 +505,63 @@ mod tests {
                 .iter()
                 .all(|r| r.as_ref().unwrap_err().problem == RuleProblem::TooManyRules)
         );
+        // counted per venue account: another label of the same key is still over the cap
+        let relabelled = with(
+            with(sams_rule(), &["id"], json!("y")),
+            &["account"],
+            json!("Main (2)"),
+        );
         let other = with(
             with(sams_rule(), &["id"], json!("x")),
-            &["account"],
-            json!("Other"),
+            &["accountKey"],
+            json!("key-other"),
         );
         let mut more = rules.clone();
+        more.push(relabelled);
         more.push(other);
-        assert!(parse_rules(&more)[22].is_ok());
+        let parsed = parse_rules(&more);
+        assert_eq!(
+            parsed[22].as_ref().unwrap_err().problem,
+            RuleProblem::TooManyRules
+        );
+        assert!(parsed[23].is_ok());
+    }
+
+    #[test]
+    fn unknown_fields_and_missing_stamps_refuse_the_rule() {
+        let stop = with(
+            sams_rule(),
+            &["actions", "2", "stop"],
+            json!({ "price": 1 }),
+        );
+        assert!(matches!(problem(stop), RuleProblem::Unreadable(_)));
+        let kind = with(sams_rule(), &["trigger", "kind"], json!("price"));
+        assert!(matches!(problem(kind), RuleProblem::Unreadable(_)));
+        let mut keyless = sams_rule();
+        keyless.as_object_mut().unwrap().remove("accountKey");
+        assert!(matches!(problem(keyless), RuleProblem::Unreadable(_)));
+        assert_eq!(
+            problem(with(sams_rule(), &["accountKey"], json!(""))),
+            RuleProblem::Unstamped
+        );
+        let mut unstamped = sams_rule();
+        unstamped.as_object_mut().unwrap().remove("updatedAt");
+        assert!(matches!(problem(unstamped), RuleProblem::Unreadable(_)));
+        assert_eq!(
+            problem(with(sams_rule(), &["trigger", "windowMs"], json!(10_000.5))),
+            RuleProblem::Window
+        );
+    }
+
+    #[test]
+    fn a_repeat_rule_without_a_cooldown_takes_the_default() {
+        let rule = with(sams_rule(), &["repeat"], json!({ "mode": "repeat" }));
+        let parsed = parse_rules(&[rule]).remove(0).expect("valid");
+        assert_eq!(
+            parsed.repeat,
+            Repeat::Repeat {
+                cooldown_ms: DEFAULT_COOLDOWN_MS
+            }
+        );
     }
 }
