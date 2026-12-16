@@ -116,6 +116,7 @@ fn limit(symbol: &str, side: OrderSide, amount: f64, price: f64) -> PlaceOrderOp
         max_slippage_pct: None,
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
+        attached_stop_scope: None,
     }
 }
 

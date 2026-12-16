@@ -1016,6 +1016,7 @@ fn nested_corpus(values: &[&str]) -> Vec<String> {
         ("bybitBbo", r#"{"sideType":"Queue","level":1}"#),
         ("bybitSlippageToleranceTicks", "2"),
         ("impliedVolatility", "0.5"),
+        ("attachedStopScope", r#""position""#),
     ];
     #[allow(unused_mut)]
     let mut nests: Vec<Nest> = vec![(

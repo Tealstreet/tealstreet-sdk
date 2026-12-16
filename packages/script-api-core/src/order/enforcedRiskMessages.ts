@@ -120,7 +120,7 @@ export type EnforcedRiskMessageInfo =
       readonly kind: 'autoStopUnavailable';
       readonly params: {
         readonly venueLabel: string;
-        readonly reason: 'unknownVenue' | 'noGaplessReplace' | 'locksPositionSize';
+        readonly reason: 'unknownVenue' | 'noGaplessReplace';
       };
     };
 

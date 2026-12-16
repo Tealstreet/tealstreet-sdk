@@ -14,8 +14,8 @@ use crate::sign::Body;
 use crate::wire::*;
 use crate::{BybitLinear, Category, Pending};
 use safe_cex_engine::model::{
-    Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus, OrderType,
-    PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
+    AttachedStopScope, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus,
+    OrderType, PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::{Command, CommandId, Cx, Outcome, SocketId, VenueError, num};
@@ -1086,7 +1086,10 @@ impl BybitLinear {
         // TEAL-478: without tpslMode Bybit applies an attached stop Full, to the whole position,
         // replacing the stop an earlier entry set. Partial scopes it to this lot's own qty, so
         // every lot carries its own legs. Hyro ignores tpslMode (live 2026-12-09) and keeps Full.
-        let partial_legs = !self.variant.is_spot() && !self.variant.is_hyro();
+        // TEAL-644: a caller asking for a position-scoped stop gets that Full replacement.
+        let partial_legs = !self.variant.is_spot()
+            && !self.variant.is_hyro()
+            && opts.attached_stop_scope != Some(AttachedStopScope::Position);
         let lot = |qty: f64, first: bool, category: bool| {
             let brackets = first || partial_legs;
             let mut body = Body::new();
@@ -1701,6 +1704,7 @@ impl BybitLinear {
                 max_slippage_pct: None,
                 bybit_bbo: None,
                 bybit_slippage_tolerance_ticks: None,
+                attached_stop_scope: None,
             };
             return Ok(trading_stop_job(self.trailing_stop(cx, &opts)?));
         }

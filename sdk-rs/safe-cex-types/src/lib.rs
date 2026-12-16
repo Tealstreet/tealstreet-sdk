@@ -26,9 +26,10 @@ pub use history::{
 
 pub mod order;
 pub use order::{
-    Order, OrderExtra, OrderRejectReason, OrderSide, OrderStatus, OrderStopScope,
-    OrderStopTriggerType, OrderTimeInForce, OrderType, PlaceOrderOpts, UpdateOrderOpts,
-    UpdateOrderOptsUpdate, UpdateOrderOptsUpdateVariant0, UpdateOrderOptsUpdateVariant1,
+    AttachedStopScope, Order, OrderExtra, OrderRejectReason, OrderSide, OrderStatus,
+    OrderStopScope, OrderStopTriggerType, OrderTimeInForce, OrderType, PlaceOrderOpts,
+    UpdateOrderOpts, UpdateOrderOptsUpdate, UpdateOrderOptsUpdateVariant0,
+    UpdateOrderOptsUpdateVariant1,
 };
 
 pub mod market_data;
@@ -1354,8 +1355,6 @@ pub use store_model::{
 
 pub mod extra_model;
 pub mod model_utils;
-pub mod symbol_converter;
-pub mod symbol_resolver;
 pub use extra_model::{
     PublicDataSource, PublicDataStore, READ_ONLY_ORDER_STATUSES, TIMEFRAME_TO_SECONDS, Writable,
     WritableStoreData,

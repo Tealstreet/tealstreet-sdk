@@ -435,6 +435,11 @@ stop path (`plan_partial_stop_amend`; TEAL-159).
 Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
 the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.
 
+A caller can ask for the opposite with `attachedStopScope: 'position'` (TEAL-644, Auto stop
+loss): the legs then go without `tpslMode`, so Bybit applies them Full and each fill replaces the
+side's one whole-position stop, and a split brackets only the first lot and the remainder, as
+HyroTrader does. Absent or `'order'` keeps the Partial legs above; spot and HyroTrader ignore it.
+
 ## Normalized stop scope (TEAL-528)
 
 Protective derivatives orders carry `extra.stopScope` as their lifetime: both

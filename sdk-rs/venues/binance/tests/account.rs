@@ -84,6 +84,7 @@ fn limit(side: OrderSide, amount: f64, price: f64) -> PlaceOrderOpts {
         implied_volatility: None,
         close: None,
         stp_mode: None,
+        attached_stop_scope: None,
     }
 }
 

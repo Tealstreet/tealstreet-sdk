@@ -1602,3 +1602,81 @@ fn a_read_back_that_never_shows_the_edit_is_unconfirmed_after_bounded_reads() {
     assert_eq!(limit_status(&h), safe_cex_engine::model::OrderStatus::Open);
     assert_eq!(h.e.store().order("12").unwrap().price, 60000.0);
 }
+
+/// Sentry F97: an accepted stop edit whose tpsl order left `orders-tpsl-pending` (it
+/// triggered, or was cancelled) is read once from `orders-tpsl-history` before the
+/// edit is called unconfirmed.
+fn tpsl_edit_leaves_pending(h: &mut Harness) -> safe_cex_engine::HttpRequest {
+    bracket(h);
+    amend(h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    for _ in 0..3 {
+        h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+        if h.pending
+            .iter()
+            .any(|r| r.url.contains("orders-tpsl-history"))
+        {
+            break;
+        }
+        assert!(failure(h).is_none(), "{:?}", failure(h).map(|e| e.message));
+        fire_next_timer(h);
+    }
+    let read = h.take("orders-tpsl-history");
+    assert!(
+        read.url.ends_with("instId=BTC-USDT&tpslId=500"),
+        "{}",
+        read.url
+    );
+    read
+}
+
+#[test]
+fn a_tpsl_edit_that_then_triggered_reads_as_edited_from_history() {
+    let mut h = Harness::new();
+    let read = tpsl_edit_leaves_pending(&mut h);
+    h.pending.clear();
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"effective"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(!destructive(&h));
+    assert!(
+        h.pending
+            .iter()
+            .any(|r| r.url.contains("/api/v1/trade/orders-pending")),
+        "the order list is refreshed: {:?}",
+        h.pending.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_tpsl_edit_whose_order_was_then_cancelled_says_it_is_no_longer_open() {
+    let mut h = Harness::new();
+    let read = tpsl_edit_leaves_pending(&mut h);
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"canceled"}]}"#);
+    let error = failure(&h).expect("the order ended");
+    assert!(
+        error.message.contains("no longer open") && error.message.contains("canceled"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
+    assert_eq!(error.outcome, None, "the accepted edit still took effect");
+    assert!(!destructive(&h));
+}
+
+#[test]
+fn a_tpsl_edit_missing_from_pending_and_history_keeps_the_warning() {
+    let mut h = Harness::new();
+    let read = tpsl_edit_leaves_pending(&mut h);
+    h.respond(read, r#"{"code":"0","data":[]}"#);
+    let error = failure(&h).expect("genuinely missing");
+    assert!(
+        error.message.contains("does not read as edited")
+            && error.message.contains("tpslId 500 is not listed"),
+        "{}",
+        error.message
+    );
+    assert!(!destructive(&h));
+}

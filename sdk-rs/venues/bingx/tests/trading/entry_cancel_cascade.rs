@@ -1760,7 +1760,12 @@ fn an_unrestricted_replacement_keeps_protection_for_a_racing_partial_fill() {
             h.reply(&format!(
                 r#"{{"code":0,"data":{{"cancelOrderId":"{ENTRY}","cancelResult":"SUCCESS","executedQty":"0.4","newOrderResult":"SUCCESS","newOrderId":"900"}}}}"#
             ));
-            assert!(failure(&h).contains("Order replaced"), "{}", failure(&h));
+            assert!(
+                failure(&h).contains("Order replaced")
+                    && failure(&h).contains("because its link to its TP/SL orders is unknown;"),
+                "{}",
+                failure(&h)
+            );
             let replacement = Order {
                 id: "900".into(),
                 client_order_id: Some(replacement_client.clone()),

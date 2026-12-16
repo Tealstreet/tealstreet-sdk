@@ -229,6 +229,7 @@ fn opts() -> PlaceOrderOpts {
         implied_volatility: None,
         close: None,
         stp_mode: None,
+        attached_stop_scope: None,
     }
 }
 fn command(e: &mut Engine<Grvt>, c: Command) -> Vec<Action> {

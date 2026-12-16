@@ -704,6 +704,7 @@ impl Account {
         );
         outbox(crate::envelope::account_signing_mode(
             label,
+            &self.notify_scope().account_digest,
             requested,
             actual,
             // A browser signer survives, so a Cosigned choice returns it in place (AGT-383).
@@ -715,6 +716,7 @@ impl Account {
     fn broadcast_signing_mode(&self) {
         let holders = self.holders.lock().unwrap();
         let actual = self.actual_signing_mode();
+        let digest = self.notify_scope().account_digest;
         for ((holder, label), (requested, outbox, _)) in &holders.confirmed {
             if holders
                 .labels
@@ -729,6 +731,7 @@ impl Account {
             {
                 outbox(crate::envelope::account_signing_mode(
                     label,
+                    &digest,
                     *requested,
                     actual,
                     self.link.is_some(),

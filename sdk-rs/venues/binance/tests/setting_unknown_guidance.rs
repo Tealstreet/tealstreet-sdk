@@ -128,6 +128,7 @@ fn an_order_reusing_a_settings_id_keeps_the_order_guidance() {
             implied_volatility: None,
             close: None,
             stp_mode: None,
+            attached_stop_scope: None,
         }],
     }));
     let order = h.take("/fapi/v1/order");

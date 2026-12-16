@@ -1,4 +1,4 @@
-use safe_cex_types::{ExchangeName, symbol_converter::*};
+use safe_cex_symbols::{convert_symbol, from_binance, parse_binance_symbol, to_binance};
 use serde_json::{Value, json};
 #[test]
 #[ignore = "runs current TypeScript symbol converter across all exchange pairs"]
@@ -22,17 +22,20 @@ fn symbol_conversion_typescript_differential() {
     assert_eq!(rows.len(), 54621);
     for row in rows {
         let s = row["symbol"].as_str().unwrap();
-        let from: Option<ExchangeName> = serde_json::from_value(row["from"].clone()).unwrap();
+        let from = row["from"].as_str();
         let actual = match row["op"].as_str().unwrap() {
             "parseBinanceSymbol" => {
                 let (base, quote) = parse_binance_symbol(s);
                 json!({"base":base,"quote":quote})
             }
-            "toBinance" => json!(to_binance(s, from.as_ref().unwrap())),
-            "fromBinance" => json!(from_binance(s, from.as_ref().unwrap())),
+            "toBinance" => json!(to_binance(s, from.unwrap())),
+            "fromBinance" => json!(from_binance(s, from.unwrap())),
             "convertSymbol" => {
-                let to: ExchangeName = serde_json::from_value(row["to"].clone()).unwrap();
-                json!(convert_symbol(s, from.as_ref().unwrap(), &to))
+                json!(convert_symbol(
+                    s,
+                    from.unwrap(),
+                    row["to"].as_str().unwrap()
+                ))
             }
             _ => unreachable!(),
         };
