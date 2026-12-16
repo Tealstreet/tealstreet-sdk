@@ -93,7 +93,7 @@ const times = (rng: Rng, ids: readonly string[]) =>
     ? ids.filter(() => rng.chance(0.5))
     : Object.fromEntries(ids.filter(() => rng.chance(0.4)).map((id) => [id, T0 - rng.int(0, 2 * 86_400_000)]));
 
-/** The synced ownership record: ids, disowns, entries and HyroTrader legs on this and another account. */
+/** The synced ownership record: ids, disowns, entries and legs (HyroTrader Full, Bybit Partial) on two accounts. */
 const genRecord = (rng: Rng, orders: readonly Order[]): unknown => {
   if (rng.chance(0.15)) return undefined;
   if (rng.chance(0.04)) return rng.pick(['x', [], { ids: 5 }, null]);
@@ -102,6 +102,9 @@ const genRecord = (rng: Rng, orders: readonly Order[]): unknown => {
   const legs = Object.fromEntries(
     [
       ...triggers.filter(() => rng.chance(0.3)).map((price) => `${SYMBOL}|${rng.pick(['long', 'short'])}|${price}`),
+      ...triggers
+        .filter(() => rng.chance(0.2))
+        .map((price) => `${SYMBOL}|${rng.pick(['long', 'short'])}|partial|${price}`),
       ...(rng.chance(0.2) ? [`${SYMBOL}|${rng.pick(['long', 'short'])}|flat`] : []),
     ].map((key) => [key, T0 - rng.int(0, 2 * 86_400_000)]),
   );
@@ -513,7 +516,14 @@ const maintainerCase = async (rng: Rng) => {
       stopOrder(at(price0, rng.pick([-0.4, -0.1, 0, 0, 0.1, 0.5, 2])), own, sized && rng.chance(0.7) ? size() : 0),
     );
   }
-  const events: { at: number; orders: Order[]; positions: Position[]; kind: string }[] = [];
+  const events: {
+    at: number;
+    orders: Order[];
+    positions: Position[];
+    kind: string;
+    leg?: { trigger: number; restless: boolean };
+  }[] = [];
+  let leg: { trigger: number; restless: boolean } | undefined;
   const mutate = (kind: string) => {
     const store = engine.store;
     const stops = store.orders.filter((o) => o.type === OrderType.StopLoss && o.parentId === undefined);
@@ -565,6 +575,32 @@ const maintainerCase = async (rng: Rng) => {
         ];
         break;
       }
+      case 'marketEntry': {
+        // TEAL-692: an own market entry filled at once; its stop is left as an untagged Partial of its own size,
+        // whose leg the gate recorded before the send (`rememberOwnAutoStopLeg`, stubbed with the gate)
+        const trigger = at(priced(), rng.pick([-0.6, -0.2, -0.05, 0.4]));
+        const amount = size();
+        const restless = rng.chance(0.85);
+        if (rng.chance(0.85)) {
+          leg = { trigger, restless };
+          (state.rememberOwnAutoStopLeg as (...a: unknown[]) => void)(
+            ACCOUNT,
+            venue,
+            SYMBOL,
+            sideName(side),
+            trigger,
+            getDefaultStore(),
+            restless,
+          );
+        }
+        const current = (store.positions[0]?.extra as { contractsNative?: number } | undefined)?.contractsNative ?? 0;
+        store.positions = [position(current + amount)];
+        store.orders = [
+          ...store.orders,
+          stopOrder(trigger, false, amount, venue.startsWith('bybit') ? { extra: { stopScope: 'position' } } : {}),
+        ];
+        break;
+      }
       case 'dropEntries':
         store.orders = store.orders.filter((o) => o.type !== OrderType.Limit && o.parentId === undefined);
         break;
@@ -590,6 +626,7 @@ const maintainerCase = async (rng: Rng) => {
     'replace',
     'trader',
     'entry',
+    'marketEntry',
     'dropEntries',
     'resize',
     'flat',
@@ -598,8 +635,15 @@ const maintainerCase = async (rng: Rng) => {
   const steps = rng.int(4, 10);
   for (let i = 0; i < steps; i += 1) {
     const kind = i === 0 ? 'frame' : rng.pick(KINDS);
+    leg = undefined;
     mutate(kind);
-    events.push({ at: Date.now() - T0, orders: engine.store.orders, positions: engine.store.positions, kind });
+    events.push({
+      at: Date.now() - T0,
+      orders: engine.store.orders,
+      positions: engine.store.positions,
+      kind,
+      ...(leg ? { leg } : {}),
+    });
     (maintainer.scheduleAutoStopMaintenance as (account: string) => void)(ACCOUNT);
     await clock.tickAsync(rng.pick(STEPS));
   }

@@ -349,6 +349,7 @@ struct Replay {
     state: AutoStopState,
     maintainer: MaintainerState,
     exchange: String,
+    side: PositionSide,
     market: Market,
     spec: Wire,
     orders: Vec<Rc<Order>>,
@@ -374,6 +375,7 @@ impl Replay {
             state,
             maintainer: MaintainerState::default(),
             exchange: input.get("venue").str().to_string(),
+            side: side_of(input.get("side")),
             market: input.get("market").read(),
             spec: input.get("spec").clone(),
             orders: Vec::new(),
@@ -395,6 +397,18 @@ impl Replay {
     fn run(mut self) -> Wire {
         for event in std::mem::take(&mut self.events) {
             self.fire_until(event.get("at").num());
+            // the gate's leg record for an own market entry, written as the oracle's event drew it
+            if let Some(leg) = event.opt("leg") {
+                self.state.remember_own_auto_stop_leg(
+                    ACCOUNT,
+                    &self.exchange,
+                    SYMBOL,
+                    self.side,
+                    leg.get("trigger").num(),
+                    leg.get("restless").is_true(),
+                    T0 + self.now,
+                );
+            }
             self.orders = orders_of(event.get("orders"));
             self.positions = event.get("positions").clone();
             self.schedule();

@@ -48,6 +48,8 @@ pub const OWN_LEG_MEMORY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 pub const LEGACY_ADOPTION_WINDOW_MS: f64 = 10.0 * 60_000.0;
 /// TS: LEGS_FLAT.
 const LEGS_FLAT: &str = "flat";
+/// TS: LEGS_PARTIAL. The `legs` key prefix of a Bybit market entry's Partial (TEAL-692).
+const LEGS_PARTIAL: &str = "partial";
 const SEEN_MAP_CAP: usize = 512;
 /// TS: CORE_CREDITS_TRADER_STOPS. The pinned core cannot tell the trader's stops apart (SDK #4329).
 pub const CORE_CREDITS_TRADER_STOPS: bool = false;
@@ -196,6 +198,13 @@ pub fn keeps_full_stop_on(exchange_name: &str) -> bool {
 pub fn is_position_full_stop(order: &Order) -> bool {
     order.extra.as_ref().and_then(|extra| extra.stop_scope) == Some(OrderStopScope::Position)
         && is_full_stop(order)
+}
+
+/// TS: isPositionPartialStop. A Bybit Partial, which an entry's attached stop becomes on its fill.
+pub fn is_position_partial_stop(order: &Order) -> bool {
+    order.extra.as_ref().and_then(|extra| extra.stop_scope) == Some(OrderStopScope::Position)
+        && !is_full_stop(order)
+        && order.parent_id.is_none()
 }
 
 /// TS: isFullSlotStop.
@@ -466,7 +475,9 @@ impl AutoStopState {
         self.record_ids(OwnedMap::Entries, account, ids, now);
     }
 
-    /// TS: rememberOwnAutoStopLeg. HyroTrader only.
+    /// TS: rememberOwnAutoStopLeg. HyroTrader's Full row, or on Bybit the Partial a `restless`
+    /// entry leaves (TEAL-692). TS default: `restless` false.
+    #[allow(clippy::too_many_arguments)] // the TS signature
     pub fn remember_own_auto_stop_leg(
         &mut self,
         account: &str,
@@ -474,12 +485,20 @@ impl AutoStopState {
         symbol: &str,
         side: PositionSide,
         trigger: f64,
+        restless: bool,
         now: f64,
     ) {
-        if exchange_name != "hyrotrader" || !trigger.is_finite() {
+        if !trigger.is_finite() {
             return;
         }
-        let key = format!("{symbol}|{}|{}", side_name(side), num::number_text(trigger));
+        let (side, trigger) = (side_name(side), num::number_text(trigger));
+        let key = if exchange_name == "hyrotrader" {
+            format!("{symbol}|{side}|{trigger}")
+        } else if restless && SLOT_VENUES.contains(&exchange_name) {
+            format!("{symbol}|{side}|{LEGS_PARTIAL}|{trigger}")
+        } else {
+            return;
+        };
         self.record_ids(OwnedMap::Legs, account, &[key], now);
     }
 
@@ -567,9 +586,6 @@ impl AutoStopState {
         {
             return true;
         }
-        if partial {
-            return false;
-        }
         let prefix = format!("{}|{}|", order.symbol, side_name(side));
         let Some(legs) = self.owned.legs.as_ref().and_then(|legs| legs.get(account)) else {
             return false;
@@ -578,11 +594,17 @@ impl AutoStopState {
             .get(&format!("{prefix}{LEGS_FLAT}"))
             .copied()
             .unwrap_or(f64::NEG_INFINITY);
+        // a Partial is owned only by a Partial leg and a Full row only by a Full one: the other reads as NaN
+        let kind = if partial {
+            format!("{prefix}{LEGS_PARTIAL}|")
+        } else {
+            prefix
+        };
         legs.iter().any(|(leg, at)| {
             now - at <= OWN_LEG_MEMORY_MS
                 && *at > flat_at
                 && leg
-                    .strip_prefix(&prefix)
+                    .strip_prefix(&kind)
                     .is_some_and(|trigger| same_price_loose(js_number(trigger), price))
         })
     }
@@ -596,7 +618,7 @@ impl AutoStopState {
         side: PositionSide,
         at: f64,
     ) {
-        if exchange_name != "hyrotrader" {
+        if exchange_name != "hyrotrader" && !SLOT_VENUES.contains(&exchange_name) {
             return;
         }
         let prefix = format!("{symbol}|{}|", side_name(side));
@@ -627,15 +649,20 @@ impl AutoStopState {
         orders: &[Rc<Order>],
         now: f64,
     ) {
-        if exchange_name != "hyrotrader" {
+        let hyro = exchange_name == "hyrotrader";
+        if !hyro && !SLOT_VENUES.contains(&exchange_name) {
             return;
         }
         for order in orders {
             if !is_stop_type(order) || self.recorded_ownership(account, &order.id).is_some() {
                 continue;
             }
-            if is_full_slot_stop(order, exchange_name)
-                && self.is_own_leg_after_fill(order, account, now)
+            let slot = if hyro {
+                is_full_slot_stop(order, exchange_name)
+            } else {
+                is_position_partial_stop(order)
+            };
+            if slot && self.is_own_leg_after_fill(order, account, now)
             {
                 self.remember_own_auto_stop(&order.id.clone(), account, now);
             }
@@ -1071,6 +1098,29 @@ impl AutoStopState {
             .map(|o| Rc::clone(o))
     }
 
+    /// TS: isTraderExitTrigger. The core's own "owned stop" shape (an exit-side trigger order
+    /// that closes) that auto stop loss did not set (TEAL-689).
+    pub fn is_trader_exit_trigger(
+        &self,
+        o: &Order,
+        orders: &[Rc<Order>],
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        now: f64,
+    ) -> bool {
+        let exit_side = match side {
+            PositionSide::Long => OrderSide::Sell,
+            PositionSide::Short => OrderSide::Buy,
+        };
+        o.symbol == symbol
+            && o.side == exit_side
+            && o.order_type != OrderType::Limit
+            && o.order_type != OrderType::Market
+            && (o.reduce_only || o.close == Some(true) || o.amount == 0.0)
+            && !self.owns_auto_stop(o, orders, account, now)
+    }
+
     /// TS: coreBookOf. The book without the trader's exit stops while the core cannot tell them
     /// apart; on a Full-stop venue the trader's Full slot stays in it.
     pub fn core_book_of(
@@ -1085,22 +1135,13 @@ impl AutoStopState {
         if CORE_CREDITS_TRADER_STOPS {
             return book.clone();
         }
-        let exit_side = match side {
-            PositionSide::Long => OrderSide::Sell,
-            PositionSide::Short => OrderSide::Buy,
-        };
         let orders = &book.orders;
         let slot = exchange_name
             .filter(|name| keeps_full_stop_on(name))
             .and_then(|name| self.trader_full_slot_stop(account, orders, symbol, side, name, now));
         let traders = |o: &Rc<Order>| {
             !slot.as_ref().is_some_and(|slot| Rc::ptr_eq(slot, o))
-                && o.symbol == symbol
-                && o.side == exit_side
-                && o.order_type != OrderType::Limit
-                && o.order_type != OrderType::Market
-                && (o.reduce_only || o.close == Some(true) || o.amount == 0.0)
-                && !self.owns_auto_stop(o, orders, account, now)
+                && self.is_trader_exit_trigger(o, orders, account, symbol, side, now)
         };
         if !orders.iter().any(traders) {
             return book.clone();

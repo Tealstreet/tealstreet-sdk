@@ -717,7 +717,9 @@ impl MaintainerState {
     }
 
     /// TS: consolidationExtras. Once the side's one stop covers the position, every other own
-    /// standalone loss stop at its price or farther; never one nearer the market.
+    /// standalone loss stop at its price or farther. A nearer one stays, except beside a kept Full
+    /// stop at the auto price (`price`) or nearer on a `full_slot` venue (TEAL-692).
+    #[allow(clippy::too_many_arguments)] // the TS signature
     fn consolidation_extras(
         &self,
         view: &StoreView<'_>,
@@ -725,7 +727,9 @@ impl MaintainerState {
         side: PositionSide,
         kept: &Order,
         plan: &SidePlan,
+        price: f64,
         sized: f64,
+        full_slot: bool,
     ) -> Vec<Rc<Order>> {
         let Some(at) = stop_trigger_of(kept) else {
             return Vec::new();
@@ -739,13 +743,19 @@ impl MaintainerState {
             PositionSide::Long => trigger > at + half,
             PositionSide::Short => trigger < at - half,
         };
+        // never past the max loss: a Full stop still farther than the auto price keeps every nearer stop
+        let within_max_loss = match side {
+            PositionSide::Long => at >= price - half,
+            PositionSide::Short => at <= price + half,
+        };
+        let nearer_goes = full_slot && is_full_stop(kept) && within_max_loss;
         plan.stops
             .iter()
             .filter(|o| {
                 o.id != kept.id
                     && o.parent_id.is_none()
                     && is_working(o)
-                    && stop_trigger_of(o).is_some_and(|trigger| !nearer(trigger))
+                    && stop_trigger_of(o).is_some_and(|trigger| nearer_goes || !nearer(trigger))
                     && !self.consolidate_cancelled.contains(&side_entry(k, &o.id))
             })
             .cloned()
@@ -1555,6 +1565,16 @@ impl SidePass {
         let Some(stop) = plan.stops.iter().find(|o| o.id == id).cloned() else {
             return Ok(None);
         };
+        // TEAL-692: beside the side's Full stop a standalone stop of its own size is consolidated, never moved
+        let full_kept = plan.whole.as_ref().is_some_and(|whole| is_full_stop(whole))
+            && keeps_full_stop_on(ctx.view.exchange_name);
+        if full_kept
+            && plan.whole.as_ref().is_some_and(|whole| whole.id != stop.id)
+            && stop.parent_id.is_none()
+            && !is_full_stop(&stop)
+        {
+            return Ok(None);
+        }
         let (k, now) = (self.k.clone(), ctx.now);
         // moved by another session: it may be the trader's now; not moved until a read shows
         if let Some(wait) = ctx.state.auto_stop_move_recheck(&stop, &self.account, now) {
@@ -1868,7 +1888,7 @@ impl SidePass {
         }
         let extras: Vec<Rc<Order>> = ctx
             .maintainer
-            .consolidation_extras(&view, &k, side, &kept, &plan, sized)
+            .consolidation_extras(&view, &k, side, &kept, &plan, price, sized, keeps_full)
             .into_iter()
             .filter(|o| !self.replaced.contains(&o.id))
             .collect();
