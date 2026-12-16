@@ -48,3 +48,10 @@ deleverage) has `ordType: UNSPECIFIED`, read as market. One row failing decode f
 ingestion re-asks the same window every hour, so a strict check against a field the venue never sends
 loses the account's order history for good. Unknown values (other directions, statuses, peg types) still
 fail closed.
+
+A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
+auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
+failure, and live (2026-12-16) `6012 invalid login token` answered a wrong key, a wrong secret AND an
+expired or too-distant expiry, which is our clock or signer; `6001 invalid argument` is a malformed
+request. Neither proves the user's key, so do not map 6012 to `authInvalid`. The reply text never leaves.
+An IP-whitelisted key authenticated from an unlisted IP: WS auth does not enforce the whitelist.

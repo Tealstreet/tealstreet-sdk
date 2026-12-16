@@ -562,6 +562,27 @@ struct Message<'a> {
     #[serde(default, borrow)]
     accounts_p: Option<&'a RawValue>,
 }
+/// Phemex documents no `user.auth` failure. Live, 6012 ("invalid login token") answers a wrong key
+/// or secret AND an expired or too-distant expiry (a clock fault), and 6001 a malformed request, so
+/// the code is kept as evidence and no auth kind is claimed (TEAL-806). The reply text never leaves.
+fn auth_refusal(error: Option<&RawValue>) -> safe_cex_engine::VenueError {
+    #[derive(Deserialize)]
+    struct Reply {
+        code: serde_json::Value,
+    }
+    let code = error
+        .and_then(|raw| serde_json::from_str::<Reply>(raw.get()).ok())
+        .and_then(|reply| reply.code.as_i64())
+        .filter(|code| code.unsigned_abs() < 100_000_000);
+    let mut refusal = safe_cex_engine::VenueError::new(match code {
+        Some(code) => {
+            format!("Phemex private websocket authentication rejected (Phemex code {code})")
+        }
+        None => "Phemex private websocket authentication rejected".to_owned(),
+    });
+    refusal.venue_code = code.map(|code| code.to_string());
+    refusal
+}
 fn optional_integer<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     #[derive(Deserialize)]
     struct Number(#[serde(deserialize_with = "integer")] u64);
@@ -1272,9 +1293,7 @@ impl PhemexPerpetuals {
             return Control::Auth(if success {
                 AuthEvidence::Accepted
             } else {
-                AuthEvidence::Rejected(safe_cex_engine::VenueError::new(
-                    "Phemex private websocket authentication rejected",
-                ))
+                AuthEvidence::Rejected(auth_refusal(header.error))
             });
         }
         if header.method == "server.ping" || header.result.is_some_and(|r| r.get() == r#""pong""#) {
@@ -1326,6 +1345,10 @@ impl PhemexPerpetuals {
                 self.account.authenticated = false;
                 self.account.snapshot = false;
             }
+            LifecycleEvent::AuthFailure {
+                evidence: AuthEvidence::Rejected(error),
+                ..
+            } => cx.notice_error(Level::Error, code::AUTH_REJECTED, &error),
             LifecycleEvent::AuthFailure { .. } => cx.notice(
                 Level::Error,
                 code::AUTH_REJECTED,
