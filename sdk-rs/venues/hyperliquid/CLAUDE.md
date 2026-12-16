@@ -1,5 +1,9 @@
 # Hyperliquid agent notes
 
+Perp accounts use one `openOrders` subscription (`ALL_DEXS`) for native trailing
+triggers. `orderUpdates` still owns terminal events and `frontendOpenOrders`
+still owns the REST order census. See the README's order stream guidance.
+
 Hyperliquid candle reads retain their original deadline while a requested public
 catalogue row is pending and its discovery is reading or retrying; stalled
 discovery refuses at once as unavailable. Known markets stay immediate; settled
