@@ -974,7 +974,8 @@ fn closing_limit_replacement_carries_the_native_snapshot_flags() {
     let wire: serde_json::Value = serde_json::from_str(h.body()).unwrap();
     assert_eq!(wire["positionId"].as_u64(), Some(8389765519993909001));
     assert_eq!(wire["priceProtect"], true);
-    assert_eq!(wire["stopGuaranteed"], false);
+    // EK1: a disabled guarantee is BingX's default and is no longer replayed.
+    assert!(wire.get("stopGuaranteed").is_none(), "{wire}");
     assert_eq!(wire["price"], 96.0);
 }
 
@@ -2633,6 +2634,12 @@ fn a_failed_bracket_replacement_says_the_original_was_cancelled() {
     });
     cancel_stop(&mut h);
     h.reply(r#"{"code":101204,"msg":"insufficient margin"}"#);
+    // EK1: a definite refusal puts the original back once at its old trigger (was
+    // none, #3828); refused too, the position is unprotected and nothing more is sent.
+    let restore: serde_json::Value = serde_json::from_str(h.body()).unwrap();
+    assert_eq!(restore["stopPrice"].as_f64(), Some(90.0));
+    h.reply(r#"{"code":101204,"msg":"insufficient margin"}"#);
+    assert!(h.requests.is_empty());
     let error = h.done[0].as_ref().unwrap_err();
     assert!(
         error.contains("position is unprotected") && error.contains("BingX 101204"),
@@ -3631,7 +3638,16 @@ fn a_refused_placement_after_a_confirmed_cancel_reports_unprotected() {
     edit_stop(&mut h);
     cancel_stop(&mut h);
     h.reply(r#"{"code":110411,"msg":"would immediately trigger"}"#);
-    assert!(h.requests.is_empty(), "nothing is put back or resent");
+    // EK1: the original is put back once (was none, #3828); refused too, nothing more.
+    assert_eq!(h.requests.len(), 1, "one put-back");
+    assert_eq!(h.requests[0].method, safe_cex_engine::Method::Post);
+    h.reply(r#"{"code":110411,"msg":"would immediately trigger"}"#);
+    assert!(h.requests.is_empty(), "the put-back is never resent");
+    assert!(
+        h.failures[0].message.contains("putting it back failed too"),
+        "{:?}",
+        h.failures
+    );
     let error = &h.failures[0];
     assert_eq!(
         error.protection,
@@ -4060,7 +4076,13 @@ fn native_sl_tp_both_sides_sources_and_full_close_keep_the_original_size() {
                     assert_eq!(edit["reduceOnly"], true);
                 }
                 h.reply(r#"{"code":110411,"msg":"would immediately trigger"}"#);
-                assert!(h.requests.is_empty(), "nothing is put back");
+                // EK1: the original goes back once with its own size, not the
+                // position's (was none, #3828); refused too, nothing more is sent.
+                let restore: serde_json::Value = serde_json::from_str(h.body()).unwrap();
+                assert_eq!(restore["quantity"].as_f64(), Some(2.));
+                assert_ne!(restore["stopPrice"].as_f64(), Some(new));
+                h.reply(r#"{"code":110411,"msg":"would immediately trigger"}"#);
+                assert!(h.requests.is_empty(), "the put-back is sent once");
             }
         }
     }
@@ -4343,6 +4365,12 @@ fn review_a_a_timestamp_refused_placement_is_not_resent() {
             cancel_stop(&mut h)
         }
         h.reply(r#"{"code":109400,"msg":"timestamp is invalid","data":{}}"#);
+        // EK1: a stop's original is put back once (a different order, not a resend);
+        // refused too, it stays unprotected. A closing limit has no put-back.
+        if !limit {
+            assert_eq!(h.requests.len(), 1, "one put-back");
+            h.reply(r#"{"code":109400,"msg":"timestamp is invalid","data":{}}"#);
+        }
         assert!(
             h.requests.is_empty(),
             "limit={limit}: a placement is never resent"

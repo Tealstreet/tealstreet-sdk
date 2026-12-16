@@ -41,3 +41,8 @@ Resolved proof chains compact at capacity, and proofs age with their retained
 or pending leg client. Routine confirmed moves must not exhaust global pending
 capacity; aged identity replay remains a per-client ambiguity.
 Proof membership uses per-query sets to avoid nested proof scans during import.
+
+A moved stop or take profit whose replacement BingX definitely refuses puts the original
+back once at its old trigger (protection Restored, TEALSTREET-NEXT-EK1); #3828's "no
+put-back" still holds for unclear outcomes and unconfirmed TP/SL links. Replays never send
+a disabled `stopGuaranteed`/`priceProtect`: placement never does, and its `false` drew 109400.

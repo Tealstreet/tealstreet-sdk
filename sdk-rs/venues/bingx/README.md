@@ -139,7 +139,13 @@ request says the order may have been cancelled. It is also Unknown, so the order
 are re-read, even when the code table lists the code as a definite refusal.
 Gateway codes (100xxx), stale timestamps and missing-order replies precede the
 cancel: they claim neither and keep their outcome. None is ever resent.
-Protective edits are cancel, confirm, place, with no automatic put-back (#3828).
+Protective edits are cancel, confirm, place (#3828). When BingX definitely refuses
+the replacement of a moved stop or take profit, the original goes back once at its old
+trigger, with its own size and enabled native flags, and the edit ends Rejected with
+protection Restored (TEALSTREET-NEXT-EK1). A put-back that is refused too ends
+Unprotected; an unclear replacement, or one whose TP/SL links went unconfirmed during
+the move, puts nothing back. A disabled `stopGuaranteed`/`priceProtect` is BingX's
+default and is not replayed: its JSON `false` drew 109400 after the cancel had landed.
 The cancel reply alone must prove the id, terminal status and zero fill. A local
 row that changed or filled contradicts it; a row an orders snapshot dropped after
 the cancel was sent does not (TEALSTREET-NEXT-EM6).

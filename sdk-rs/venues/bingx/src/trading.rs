@@ -169,6 +169,10 @@ struct Job {
     sets_both_hedged_sides: bool,
     // A trigger move cancels before placing; a failed placement must say so.
     replaces_cancelled: Option<(String, OrderSide, OrderType)>,
+    /// The original stop at its old trigger, sent once if BingX refuses the replacement.
+    restore: Option<Step>,
+    /// The replacement's refusal while the original is being put back.
+    restoring: Option<String>,
     // A limit's cancelReplace may cancel and then refuse the placement.
     replaces_order: Option<String>,
     guard: Option<protection::Guard>,
@@ -326,7 +330,9 @@ impl Run {
     /// Every terminal names the legs a cascade left unresolved or unchecked.
     fn failure(&self, error: VenueError) -> VenueError {
         let mut error = self.writes.failure(error);
+        // A put-back original is the stop the user had: its words stand (TEALSTREET-NEXT-EK1).
         if self.job.attachment_unconfirmed
+            && error.protection != Some(safe_cex_engine::error::Protection::Restored)
             && (self.job.cancelled
                 || !self.native_ids.is_empty()
                 || error.outcome == Some(Outcome::Unknown))
@@ -1898,23 +1904,65 @@ impl Trading {
                 role: None,
             });
         }
-        match result {
-            Ok(ids) => run.native_ids.extend(ids),
-            Err(_) if leg_refused => {}
-            Err(error) => {
-                let error = if run.job.cancelled {
-                    run.job.protection_error(error)
-                } else {
-                    error
-                };
-                if uncertain {
-                    run.abandon(&error);
+        // Only a definite refusal of the replacement puts the original back, once; an
+        // unclear one may be resting, and a second protective order is never added.
+        let refusal = result.as_ref().err().filter(|error| {
+            matches!(request.call, Call::Place)
+                && run.job.cancelled
+                && run.job.restoring.is_none()
+                // A bare put-back cannot restore links it never proved.
+                && !run.job.attachment_unconfirmed
+                && error.outcome == Some(Outcome::Rejected)
+                && error.kind != Some(ErrorKind::RateLimited)
+        });
+        if let Some(error) = refusal
+            && let Some(step) = run.job.restore.take()
+        {
+            run.job.restoring = Some(error.message.clone());
+            run.job.steps.push_front(step);
+        } else {
+            match result {
+                Ok(ids) => {
+                    if let Some(refusal) = run.job.restoring.take()
+                        && let Some((symbol, _, kind)) = &run.job.replaces_cancelled
+                    {
+                        let what = if *kind == OrderType::TakeProfit {
+                            "take profit"
+                        } else {
+                            "stop"
+                        };
+                        run.error = Some(VenueError {
+                            kind: Some(ErrorKind::Rejected),
+                            outcome: Some(Outcome::Rejected),
+                            protection: Some(safe_cex_engine::error::Protection::Restored),
+                            presents: true,
+                            ..VenueError::new(format!(
+                                "Your {symbol} {what} is unchanged: its replacement was refused, so the old {what} was put back as a new order: {refusal}"
+                            ))
+                        });
+                    }
+                    run.native_ids.extend(ids)
                 }
-                if guarded || uncertain || run.error.is_none() {
-                    run.error = Some(error);
-                }
-                if guarded || uncertain {
-                    run.job.steps.clear();
+                Err(_) if leg_refused => {}
+                Err(mut error) => {
+                    if let Some(refusal) = run.job.restoring.take() {
+                        error.message =
+                            format!("{refusal}; putting it back failed too: {}", error.message);
+                    }
+                    let error = if run.job.cancelled {
+                        run.job.protection_error(error)
+                    } else {
+                        error
+                    };
+                    if uncertain {
+                        run.abandon(&error);
+                    }
+                    if guarded || uncertain || run.error.is_none() {
+                        run.error = Some(error);
+                    }
+                    if guarded || uncertain {
+                        run.job.steps.clear();
+                    }
                 }
             }
         }
@@ -2559,7 +2607,8 @@ impl Trading {
                 .check(cx.store, &self.references, cx.now)
                 .map_err(|e| e.message)?;
             // Cancel, confirm it by its terminal status, then place; on any doubt the
-            // edit ends Unknown and nothing is resent or put back (#3828).
+            // edit ends Unknown and nothing is resent or put back (#3828). Only a definite
+            // refusal of the placement puts the original back, once (TEALSTREET-NEXT-EK1).
             if let Some(original) = meta
                 .original
                 .as_ref()
@@ -2586,11 +2635,20 @@ impl Trading {
                 }
                 replacement[0].params = params.num("stopPrice", next);
             }
+            let restore = replacement.first().map(|step| Step {
+                receipts: step.receipts.clone(),
+                method: step.method,
+                path: step.path,
+                params: step.params.clone().num("stopPrice", o.price),
+                call: Call::Place,
+                role: step.role,
+            });
             let mut job = self.cancel(cx, &[id.into()])?;
             job.amend_source = Some(id.into());
             job.guard = Some(guard);
             job.continue_on_error = false;
             job.replaces_cancelled = Some((opts.symbol.clone(), opts.side, opts.kind));
+            job.restore = restore;
             if let Some(Step {
                 call: Call::Cancel { absent_ok, .. },
                 ..
