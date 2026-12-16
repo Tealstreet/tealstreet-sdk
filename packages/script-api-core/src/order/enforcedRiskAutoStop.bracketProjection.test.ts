@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { Order } from '@tealstreet/safe-cex/src/types';
 import { OrderSide, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { autoStopBook, autoStopEntryBracketMovable, autoStopOpening, readEnforcedRiskBudget } from './enforcedRisk';
+import {
+  autoStopBook,
+  autoStopEntryBracketMovable,
+  autoStopOpening,
+  enforceOpeningRisk,
+  readEnforcedRiskBudget,
+} from './enforcedRisk';
 import { enforcedRiskBook, limitEntry, openPosition, stopOrder } from './enforcedRisk.fixtures';
 
 const Long = PositionSide.Long;
@@ -70,7 +76,25 @@ describe('Auto SL bracket projection (TEAL-736)', () => {
     const result = autoStopOpening(book, Long, [{ price: 44_535, nativeSize: 0.136, marketFilled: true }]);
     expect(result).toMatchObject({ kind: 'price', sentSize: 0.136 });
     if (result.kind !== 'price') throw new Error('expected a fit');
-    expect(autoStopBook(book, Long, result.price).orders.find((order) => order.id === 'e1')?.stopLoss).toBe(43_463.1);
+    const projected = autoStopBook(book, Long, result.price);
+    expect(projected.orders.find((order) => order.id === 'e1')?.stopLoss).toBe(43_463.1);
+    const admitted = enforceOpeningRisk(
+      projected,
+      { side: OrderSide.Buy, legs: result.legs, attachedStop: result.price },
+      'refuse',
+    );
+    expect(admitted.send).toBe(true);
+    expect(admitted.decision).toMatchObject({ committedLoss: expect.any(Number), maxLoss: 1_729.2 });
+    if ('committedLoss' in admitted.decision) expect(admitted.decision.committedLoss).toBeLessThanOrEqual(1_729.2);
+    const deepestFilled = {
+      ...book,
+      orders: book.orders.map((order) =>
+        order.id === 'e1' ? { ...order, filled: 0 } : order.id === 'e2' ? { ...order, filled: 0.1 } : order,
+      ),
+    };
+    const refused = autoStopOpening(deepestFilled, Long, [{ price: 44_535, nativeSize: 0.136, marketFilled: true }]);
+    expect(refused).toMatchObject({ kind: 'none', reason: 'noFit' });
+    expect(refused).not.toHaveProperty('blockedBy');
   });
 
   it('lists exact worlds with known stops equal to the resolved bracket, but rejects alternatives', () => {
