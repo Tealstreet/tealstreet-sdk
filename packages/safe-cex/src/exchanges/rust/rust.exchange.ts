@@ -611,6 +611,11 @@ const PAGE_CANDLE_COMMAND_TIMEOUT_MS = 25_000;
  * slow venue; a run of them kept one shared source failing every read for hours (ECB/ED8).
  */
 const PAGE_CANDLE_WEDGED_TIMEOUTS = 2;
+/**
+ * The host's closed title for a read the shared Hyperliquid `/info` budget refused before sending
+ * (`managed-http.mjs`). The source answered: a rebuild only adds discovery weight to that budget (EKR).
+ */
+const INFO_ADMISSION_REFUSAL = 'HTTP admission deadline expired';
 /** One page candle source per realm and venue configuration, shared by every mirror (AGT-299). */
 const pageCandleSources = new PageCandleSources<RustEngineExchange>();
 /** Disposes the realm's shared page candle sources at once, including lingering ones. */
@@ -4454,8 +4459,9 @@ export class RustEngineExchange extends BaseExchange {
       lease.succeeded();
       return candles;
     } catch (error) {
-      const { kind, code } = (error ?? {}) as { kind?: unknown; code?: unknown };
-      if (kind === 'timeout' || code === 'COMMAND_TIMEOUT') source.candleReadTimeouts += 1;
+      const { kind, code, outcome, message } = (error ?? {}) as Record<string, unknown>;
+      const admissionRefused = kind === 'timeout' && outcome === 'notSent' && message === INFO_ADMISSION_REFUSAL;
+      if ((kind === 'timeout' && !admissionRefused) || code === 'COMMAND_TIMEOUT') source.candleReadTimeouts += 1;
       lease.failed(source, source.candleSourceBroken);
       throw error;
     }

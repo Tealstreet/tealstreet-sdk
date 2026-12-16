@@ -30,6 +30,9 @@ fills, unread brackets, shared reservation identities and multi-term reservation
 outside this proof. The `decideStopCloser` parity family and long/short functional
 regressions cover admissions and the stranding refusals that must remain.
 
+The maintenance pass keeps a standing stop up to 5 bps closer to the market
+than the target. Clamped targets and pre-entry tightening use tick equality.
+
 ## Parity: the TypeScript is the oracle
 
 Until the TypeScript is deleted, every output must match it exactly: floats bit
