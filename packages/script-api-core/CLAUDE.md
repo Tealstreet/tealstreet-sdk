@@ -1509,7 +1509,8 @@ outward. Rules worth knowing:
   `autoStopOwns`/`autoStopHeld` and the walk's `modelTrade`: a merge that
   drops it there still typechecks and silently owns every stop again (CHANGES
   of 6e1398c2). An opening (`candidateLegs`) is priced on `autoStopBook`,
-  which reads neither option yet and moves every looser guarding stop.
+  which reads `ownsEntryBracket` but not `ownsStop`: it moves every looser
+  guarding stop, and the host puts back what it does not own.
 - **The max loss is frozen per side at trade open** (`book.frozenMaxLoss`,
   stored by the host as `trade.enforcedRiskAutoStopFrozen` through
   `frozenMaxLossFor`). A frozen value applies only while its recorded
@@ -1573,7 +1574,15 @@ outward. Rules worth knowing:
   (`stopScope: 'position'`, a Bybit Partial) and they leave part of the
   position uncovered, it also holds a reduce-only stop at the price for the
   rest (`AUTO_STOP_REMAINDER_ORDER_ID`): NX's pre-entry tighten places that gap
-  stop before the send (TEAL-563). Without it every add on such a side was
+  stop before the send (TEAL-563). **It also moves the attached stop of every
+  working entry `ownsEntryBracket` admits** (all, when omitted), as the host's
+  tighten amends it (TEAL-736): unfilled, its bracket read and not removed, and
+  carrying a bracket looser than the price. The moved entry answers
+  `bracketStopOf` and `knownStopsOf` with the price. Left at the old stop, the
+  gate priced every resting entry at it and whole-position pricing took that
+  farthest bracket, so an add on a side whose entries rest was refused at
+  every size although the tighten moved them (a 0.919 BTC long with 1.04 BTC
+  resting needed +75). Without it every add on such a side was
   refused `notFullyStopped` at every price, so the host never reached its
   gap-stop branch. A side with no stop yet, a whole stop, or a stop of any
   other scope gets nothing, as the host places nothing there.

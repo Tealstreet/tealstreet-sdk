@@ -3937,7 +3937,7 @@ const searchAutoStop = (
   const fitsAt = (price: number) => {
     if (candidate) {
       const { decision } = decideWithBracketOnly(
-        autoStopBook(book, side, price),
+        autoStopBook(book, side, price, options.ownsEntryBracket),
         { ...candidate, attachedStop: price },
         'cap',
         true,
@@ -4101,14 +4101,65 @@ const guardsSide = (order: Order, side: PositionSide) =>
   (order.reduceOnly || order.close === true || order.amount === 0 || order.parentId !== undefined) &&
   order.side === (side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy);
 
-const autoStopTightened = (book: EnforcedRiskBook, side: PositionSide, price: number): EnforcedRiskBook => {
+/**
+ * An entry's own bracket the host's tighten moves with its stops (TEAL-736): the stop it shows, or that its send or
+ * amends reserved, looser than `price`, on an unfilled entry auto stop loss owns. A host reports an entry's attached
+ * stop on its row (`stopLoss`, Bybit's leg folded in) or as a child stop row, and the tighten amends it to the price.
+ * Left at the old bracket, every whole-position pricing of the side kept the old stop, so no add fit at any price. An
+ * entry that may have filled, whose bracket an amend may have removed or nobody read, keeps its own (fail closed).
+ */
+const movesEntryBracket = (book: EnforcedRiskBook, side: PositionSide, price: number, order: Order) => {
+  const own = validOrUndefined(order.stopLoss);
+  const reserved = book.bracketStopOf?.(order);
+  const shown = own !== undefined || book.orders.some((o) => o.parentId === order.id && guardsSide(o, side));
+  if (!shown || reserved === null || book.bracketUnreadOf?.(order) || book.worstFillOf?.(order)) return false;
+  if (!(order.filled === 0 || order.filled === undefined)) return false;
+  const brackets = [own, reserved, ...(book.knownStopsOf?.(order) ?? [])];
+  return brackets.some((stop) => validPrice(stop) && (side === PositionSide.Long ? stop < price : stop > price));
+};
+
+const autoStopTightened = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  price: number,
+  ownsEntryBracket?: EnforcedRiskAutoStopOptions['ownsEntryBracket'],
+): EnforcedRiskBook => {
   const isLong = side === PositionSide.Long;
   const looser = (order: Order) => !validPrice(order.price) || (isLong ? order.price < price : order.price > price);
+  const entrySide = entrySideOf(side);
+  // each moved row answers the book's hooks as the row it replaced, its moved bracket aside
+  const originals = new Map<Order, Order>();
+  const movedEntries = new Set<Order>();
+  const original = (order: Order) => originals.get(order) ?? order;
+  const orders = book.orders.map((order) => {
+    if (order.symbol !== book.ctx.market.symbol) return order;
+    if (guardsSide(order, side) && looser(order)) {
+      const moved = { ...order, price };
+      originals.set(moved, order);
+      return moved;
+    }
+    if (
+      !isWorkingOpeningOrder(order, entrySide, book.legOf) ||
+      (ownsEntryBracket !== undefined && !ownsEntryBracket(order)) ||
+      !movesEntryBracket(book, side, price, order)
+    )
+      return order;
+    const moved = { ...order, stopLoss: price };
+    originals.set(moved, order);
+    movedEntries.add(moved);
+    return moved;
+  });
+  if (originals.size === 0) return book;
   return {
     ...book,
-    orders: book.orders.map((order) =>
-      order.symbol === book.ctx.market.symbol && guardsSide(order, side) && looser(order) ? { ...order, price } : order,
-    ),
+    orders,
+    nativeRemaining: (order) => book.nativeRemaining(original(order)),
+    bracketStopOf: (order) => (movedEntries.has(order) ? price : book.bracketStopOf?.(original(order))),
+    knownStopsOf: (order) => (movedEntries.has(order) ? [price] : book.knownStopsOf?.(original(order))),
+    bracketUnreadOf: (order) => book.bracketUnreadOf?.(original(order)) === true,
+    worstFillOf: (order) => book.worstFillOf?.(original(order)),
+    entryStopReplacementOf: (order) => book.entryStopReplacementOf?.(original(order)),
+    legOf: (order) => book.legOf?.(original(order)),
   };
 };
 
@@ -4124,8 +4175,13 @@ export const AUTO_STOP_REMAINDER_ORDER_ID = 'enforced-risk-auto-stop-remainder';
  * it, with the legs `autoStopOpening` returned and `price` as their `attachedStop`, sends them unchanged. A host's
  * previews decide on it.
  */
-export const autoStopBook = (book: EnforcedRiskBook, side: PositionSide, price: number): EnforcedRiskBook => {
-  const tightened = autoStopTightened(book, side, price);
+export const autoStopBook = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  price: number,
+  ownsEntryBracket?: EnforcedRiskAutoStopOptions['ownsEntryBracket'],
+): EnforcedRiskBook => {
+  const tightened = autoStopTightened(book, side, price, ownsEntryBracket);
   const position = sidePosition(book, side);
   if (!position || !(position.nativeSize > 0)) return tightened;
   const standalone = tightened.orders.filter(
@@ -4140,7 +4196,7 @@ export const autoStopBook = (book: EnforcedRiskBook, side: PositionSide, price: 
     return tightened;
   let covered = 0;
   for (const order of standalone) {
-    const size = book.nativeRemaining(order);
+    const size = tightened.nativeRemaining(order);
     // an unreadable size is left to the gate, which refuses it as unknown
     if (!(Number.isFinite(size) && size >= 0)) return tightened;
     covered += size;
@@ -4165,7 +4221,7 @@ export const autoStopBook = (book: EnforcedRiskBook, side: PositionSide, price: 
   return {
     ...tightened,
     orders: [...tightened.orders, remainder],
-    nativeRemaining: (order) => (order.id === AUTO_STOP_REMAINDER_ORDER_ID ? rest : book.nativeRemaining(order)),
+    nativeRemaining: (order) => (order.id === AUTO_STOP_REMAINDER_ORDER_ID ? rest : tightened.nativeRemaining(order)),
   };
 };
 
