@@ -771,6 +771,10 @@ pub enum ExchangeName {
     Okx,
     #[serde(rename = "okxdemo")]
     Okxdemo,
+    #[serde(rename = "okxspot")]
+    Okxspot,
+    #[serde(rename = "okxdemospot")]
+    Okxdemospot,
     #[serde(rename = "okxeu")]
     Okxeu,
     #[serde(rename = "okxeudemo")]
@@ -2333,6 +2337,10 @@ mod strict_codecs {
         Okx,
         #[serde(rename = "okxdemo")]
         Okxdemo,
+        #[serde(rename = "okxspot")]
+        Okxspot,
+        #[serde(rename = "okxdemospot")]
+        Okxdemospot,
         #[serde(rename = "okxeu")]
         Okxeu,
         #[serde(rename = "okxeudemo")]

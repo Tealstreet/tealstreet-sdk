@@ -246,7 +246,14 @@ pub struct FixtureOptions {
 }
 
 pub fn try_engine(
+    options: FixtureOptions,
+) -> Result<Engine<Okx>, safe_cex_engine::signing::SignError> {
+    engine_with_constructor(options, Okx::new)
+}
+
+pub fn engine_with_constructor(
     mut options: FixtureOptions,
+    construct: impl FnOnce(NativeOptions) -> Okx,
 ) -> Result<Engine<Okx>, safe_cex_engine::signing::SignError> {
     use safe_cex_crypto::signer::{LocalIdentity, LocalSetup, LocalSigner, Secret};
     use safe_cex_engine::signing::{CredentialSetupPolicy, IdentitySetupPolicy, SetupFieldPolicy};
@@ -281,7 +288,7 @@ pub fn try_engine(
     };
     let (provider, identities) =
         LocalSigner::from_setup_with_policy_and_mode(setup, policy, options.public_data_only)?;
-    let mut engine = safe_cex_engine::test_support::seeded_engine(Okx::new(NativeOptions {
+    let mut engine = safe_cex_engine::test_support::seeded_engine(construct(NativeOptions {
         testnet: options.testnet,
         eea: options.eea,
         public_data_only: options.public_data_only,

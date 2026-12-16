@@ -93,6 +93,8 @@ export type ExchangeName =
   | 'lighter-robinhood'
   | 'mexc'
   | 'okx'
+  | 'okxspot'
+  | 'okxdemospot'
   | 'okxdemo'
   | 'okxeu'
   | 'okxeudemo'

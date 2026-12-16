@@ -193,7 +193,7 @@ const isUnmergedStopClientOrderShape = (opts: PlaceOrderOpts): boolean =>
 /** OKX takes `tag` as up to 16 alphanumerics; a broker code outside that is never sent. */
 export const isValidOkxBrokerCode = (id: unknown): id is string =>
   typeof id === 'string' && /^[A-Za-z0-9]{1,16}$/.test(id);
-const okxClientOrderIdRuleFor = (brokerCode: string) =>
+const okxClientOrderIdRuleFor = (brokerCode: string, spot = false) =>
   patternClientOrderIdRule('OKX', /^[A-Za-z0-9]{1,32}$/, {
     // A stop's ID must not look like the engine's own broker-prefixed ones, which it may merge
     // into another full leg; `tag` still carries attribution. `LK` at 27 marks bracket links,
@@ -204,9 +204,11 @@ const okxClientOrderIdRuleFor = (brokerCode: string) =>
         '$1xK',
       ),
     // TEAL-550: a sized standalone stop's ID goes out as its `algoClOrdId`.
-    isHonorableShape: isUnmergedStopClientOrderShape,
+    isHonorableShape: (opts) =>
+      (spot && opts.type === OrderType.Conditional) || isUnmergedStopClientOrderShape(opts),
   });
 const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
+const okxSpotClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID, true);
 const bybitClientOrderIdRule = patternClientOrderIdRule('Bybit', /^[A-Za-z0-9_-]{1,36}$/);
 const LIGHTER_TIER_SYNC_MS = 15_000;
 /** Past a hold's `liftAfterMs`, so the source's read goes out after the write it must cover. */
@@ -293,6 +295,8 @@ const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
   bybitdemo: bybitClientOrderIdRule,
   okx: okxClientOrderIdRule,
   okxeu: okxClientOrderIdRule,
+  okxspot: okxSpotClientOrderIdRule,
+  okxdemospot: okxSpotClientOrderIdRule,
   okxdemo: okxClientOrderIdRule,
   okxeudemo: okxClientOrderIdRule,
 };
@@ -682,10 +686,14 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   // A per-account OKX sub-broker code prefixes minted IDs as the engine's `tag` does.
-  protected readonly clientOrderIdRule =
-    clientOrderIdRules[this.name] === okxClientOrderIdRule && isValidOkxBrokerCode(this.options.extra?.okxBrokerId)
-      ? okxClientOrderIdRuleFor(this.options.extra.okxBrokerId)
-      : clientOrderIdRules[this.name];
+  protected readonly clientOrderIdRule = (() => {
+    const rule = clientOrderIdRules[this.name];
+    const brokerCode = this.options.extra?.okxBrokerId;
+    if (isValidOkxBrokerCode(brokerCode) && (rule === okxClientOrderIdRule || rule === okxSpotClientOrderIdRule)) {
+      return okxClientOrderIdRuleFor(brokerCode, rule === okxSpotClientOrderIdRule);
+    }
+    return rule;
+  })();
   private readonly defaultHistoricalPositions = (this as BaseExchange).fetchHistoricalPositions;
   private host?: EngineHostType;
   private readReconnectDiagnostics?: ReturnType<typeof createEngineTransport>['reconnectDiagnostics'];

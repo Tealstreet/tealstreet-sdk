@@ -286,6 +286,7 @@ pub struct OrderRow<'a> {
     pub order_px: &'a str,
     pub ord_px: &'a str,
     pub td_mode: &'a str,
+    pub tgt_ccy: &'a str,
     pub pos_side: &'a str,
     pub tag: &'a str,
     pub active_px: &'a str,

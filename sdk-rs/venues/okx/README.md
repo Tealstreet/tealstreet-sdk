@@ -528,3 +528,31 @@ Missing, null, blank, malformed and non-finite monetary strings remain absent;
 a reported zero remains zero. Non-financial order fields, query scope, paging
 and write behavior are unchanged. Adding these fields does not promote the
 orders axis from unmeasured: an independent financial check is still required.
+
+## Global cash Spot
+
+`okxspot` and `okxdemospot` load the SPOT catalogue and use the same
+signer and broker tag as the corresponding Global swaps venue. Demo uses
+`openapi.okx.com`, `wspap.okx.com`, and `x-simulated-trading: 1`.
+Balances use trading-account cash and available amounts for each currency.
+An account push received during the balance read takes precedence for the
+currencies it contains. The Spot position section is empty.
+
+Amounts are in base units. Regular market orders use `tgtCcy=base_ccy` and
+disable OKX's automatic size reduction for insufficient funds. Use a sized
+stop-loss or take-profit for a native `conditional` order. To send a
+standalone OCO, submit a sell `conditional` with a base amount, both
+`stopLoss` and `takeProfit`, and no separate `price` or `triggerPrice`.
+Both legs trigger on the last trade and execute at market. A generic buy
+trigger requires an execution limit because OKX documents base-currency
+market buy sizing for `conditional` and regular market orders only.
+See [OKX place order](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order)
+and [OKX algo orders](https://www.okx.com/docs-v5/en/#order-book-trading-algo-trading-post-place-algo-order).
+
+From the repository root, build the family's WASM with
+`bash sdk-rs/harness/build.sh --venue okx`. Generate a lifecycle tape with
+`node sdk-rs/harness/private-tape-okx-spot.mjs --venue okxspot --out /tmp/okxspot.jsonl`
+and run `node sdk-rs/harness/gate.mjs --venue okxspot --tape /tmp/okxspot.jsonl --books '' --correctness-only`.
+Use `okxdemospot` to replay demo. The gate compares signed requests and
+the expected account and command results. It reports its missing TypeScript
+oracle marker for both Spot variants.
