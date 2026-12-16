@@ -3810,13 +3810,26 @@ export type EnforcedRiskAutoStop =
        * liquidation would cover every entry.
        */
       readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation';
+      /** Why no stop fits, on `noFit` and `pastMaxLoss` (TEAL-736). Absent on every other reason. */
+      readonly blockedBy?: EnforcedRiskAutoStopBlock;
     };
+
+/**
+ * What keeps the stop from sitting nearer, where even its nearest tick loses more than the max: one tick past the
+ * market (`market`), or past the deepest entry on the side (`entry`: a resting entry or the order's own leg), since a
+ * stop fires on a touch before an entry at its price fills. `price` is that market or entry price.
+ */
+export interface EnforcedRiskAutoStopBlock {
+  readonly kind: 'market' | 'entry';
+  readonly price: number;
+}
 
 /** A search's `noFit`, with the nearest tick a stop could sit at, where even that failed. Never returned. */
 interface NoFitAt {
   readonly kind: 'none';
   readonly reason: 'noFit';
   readonly nearest: number;
+  readonly blockedBy: EnforcedRiskAutoStopBlock;
 }
 
 /**
@@ -3858,12 +3871,17 @@ const withNoFitReason = <R extends EnforcedRiskAutoStop | EnforcedRiskAutoStopRe
     (result.kind === 'none' && result.reason === 'noFit') ||
     (result.kind === 'refused' && TRADE_ROOM_REFUSALS.has(result.reason));
   // a search's `nearest` stays inside the core
-  const bare = (): R => (result.kind === 'none' ? ({ kind: 'none', reason: result.reason } as R) : result);
+  const blockOf = (of: EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused) =>
+    of.kind === 'none' && of.blockedBy ? { blockedBy: of.blockedBy } : {};
+  const bare = (): R =>
+    result.kind === 'none' ? ({ kind: 'none', reason: result.reason, ...blockOf(result) } as R) : result;
   if (!ownRoom) return bare();
-  if ((options.candidateLegs ?? []).length === 0) return { kind: 'none', reason: 'pastMaxLoss' };
+  if ((options.candidateLegs ?? []).length === 0) return { kind: 'none', reason: 'pastMaxLoss', ...blockOf(result) };
   // whether the trade alone has room, not where its stop is: its nearest tick settles it
   const alone = searchAutoStop(book, side, { ...options, candidateLegs: undefined }, true);
-  return alone.kind === 'none' && alone.reason === 'noFit' ? { kind: 'none', reason: 'pastMaxLoss' } : bare();
+  return alone.kind === 'none' && alone.reason === 'noFit'
+    ? { kind: 'none', reason: 'pastMaxLoss', ...blockOf(alone) }
+    : bare();
 };
 
 /** `autoStopPrice`'s search, whose every failure to fit is `noFit`: the reason is named by `withNoFitReason`. */
@@ -3965,7 +3983,12 @@ const searchAutoStop = (
       return { kind: 'refused', price: at, reason: decision.reason };
     }
     if (unknownAt.has(at)) return none('unknown');
-    const noFit: NoFitAt = { kind: 'none', reason: 'noFit', nearest: at };
+    const noFit: NoFitAt = {
+      kind: 'none',
+      reason: 'noFit',
+      nearest: at,
+      blockedBy: { kind: deepest === reference ? 'market' : 'entry', price: deepest },
+    };
     return noFit;
   };
   const near = firstTickPast(deepest, tick, isLong);

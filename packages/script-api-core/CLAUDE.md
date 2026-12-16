@@ -1562,7 +1562,12 @@ outward. Rules worth knowing:
   by one factor; the host sends that size with the price as its stop and says
   it was sized down. `liquidation` and `unknown` are never sized down: the
   first does not depend on size, the second cannot be priced. The search is
-  bounded (`MAX_AUTO_STOP_CAP_PROBES`) and refuses past it.
+  bounded (`MAX_AUTO_STOP_CAP_PROBES`) and refuses past it. **A `noFit` or
+  `pastMaxLoss` answer says why** (`blockedBy`, TEAL-736): the stop can sit no
+  nearer than one tick past the market (`market`) or past the deepest entry on
+  the side (`entry`, a resting one or the order's own leg), and even there the
+  loss is over the max. `pastMaxLoss` takes it from the search without the
+  order. No other reason carries it, so a host can word the refusal from it.
 - **An opening is priced by the gate itself (TEAL-621).** With
   `candidateLegs`, each searched price asks the gate's own decision
   (`decideOpening` with `exactOpening`) whether the order fits on

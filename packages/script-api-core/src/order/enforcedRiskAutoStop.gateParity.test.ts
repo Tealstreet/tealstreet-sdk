@@ -342,6 +342,43 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
       expect(kept.orders.find((o) => o.id === 'e1')?.stopLoss).toBe(43_463.1);
       expect(kept.orders.find((o) => o.id === 'e2')?.stopLoss).toBe(43_538.6);
     });
+
+    it('names what keeps the stop from sitting nearer when nothing fits (TEAL-736)', () => {
+      const longAt = (size: number, maxLoss: number, orders: Order[] = [], reference = 50_000) =>
+        enforcedRiskBook({
+          positions: [openPosition(Long, size, 50_000)],
+          orders: [stopOrder(Long, reference - 100, 0, { id: 'whole', close: true }), ...orders],
+          referencePrice: reference,
+          maxLoss: { kind: 'amount', value: maxLoss },
+        });
+      const options = { stopOrderId: 'whole' };
+      // the order's own resting leg: a stop fires before an entry at its price fills
+      expect(autoStopOpening(longAt(0.1, 100), Long, [{ price: 49_000, nativeSize: 1 }], options)).toEqual({
+        kind: 'none',
+        reason: 'noFit',
+        blockedBy: { kind: 'entry', price: 49_000 },
+      });
+      // the trade has room, but not even one lot more fits one tick from the market
+      expect(autoStopOpening(longAt(1, 50.1), Long, marketAt(50_000, 5), options)).toEqual({
+        kind: 'none',
+        reason: 'noFit',
+        blockedBy: { kind: 'market', price: 50_000 },
+      });
+      // the trade alone has no room: past the market, or past a resting entry
+      expect(autoStopOpening(longAt(1, 1_000, [], 45_000), Long, marketAt(45_000, 0.1), options)).toEqual({
+        kind: 'none',
+        reason: 'pastMaxLoss',
+        blockedBy: { kind: 'market', price: 45_000 },
+      });
+      const resting = longAt(0.1, 100, [limitEntry(Long, 49_000, 0.5, { id: 'e', stopLoss: 48_000 })]);
+      expect(autoStopOpening(resting, Long, marketAt(50_000, 0.1), options)).toEqual({
+        kind: 'none',
+        reason: 'pastMaxLoss',
+        blockedBy: { kind: 'entry', price: 49_000 },
+      });
+      // only those two reasons carry it
+      expect(autoStopOpening(longAt(0.1, 100), Long, marketAt(50_000, 0.1), options)).not.toHaveProperty('blockedBy');
+    });
   });
 
   describe('2. a one-way order on the other side closes before it opens', () => {
@@ -517,6 +554,7 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
       expect(autoStopOpening(underwater, Long, marketAt(97_000, 0.001))).toEqual({
         kind: 'none',
         reason: 'pastMaxLoss',
+        blockedBy: { kind: 'market', price: 97_000 },
       });
     });
 
