@@ -46,6 +46,11 @@ ENFORCED_RISK_PARITY_SEED=1                               # another draw (defaul
 When a divergence comes from an input no host can produce, fix the generator
 and say why in a comment there. Never loosen the comparison.
 
+`autoStopOpening` also draws scaled TEAL-736 books with trader brackets or partly
+filled entries and large, sometimes multi-leg adds. A no-fit refusal names its
+bound only if even one lot per leg fails there with every bracket tightened;
+blaming the full request would misidentify a stuck bracket as an entry bound.
+
 **The web host's oracle lives in the monorepo.** Its TypeScript (`apps/web/src/order/`) is not on this
 mirror, so `tests/parity_web.rs` runs `parity/web/oracle.ts` from an NX checkout named by
 `ENFORCED_RISK_NX_ROOT` and holds `host/` to the real web modules the same way: the opening decision,

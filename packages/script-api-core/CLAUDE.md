@@ -1568,6 +1568,9 @@ outward. Rules worth knowing:
   the side (`entry`, a resting one or the order's own leg), and even there the
   loss is over the max. `pastMaxLoss` takes it from the search without the
   order. No other reason carries it, so a host can word the refusal from it.
+  When no smaller order fits, `noFit` takes its `blockedBy` from one lot per
+  leg, not the full request: a large add can exceed the entry bound even when
+  an unmoved bracket is what refuses the smallest size (TEAL-736 review).
   **It names the bound only where the bound binds**: with every stop and entry
   bracket on the side at that tick, the trader's and the ones the tighten
   cannot move (a partly filled, unread or removed bracket) too, the trade

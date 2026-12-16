@@ -379,6 +379,40 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
       }
     });
 
+    it('asks why of the smallest size, not of an add larger than any that fits (review of #4348)', () => {
+      // with every bracket movable 1.682 is the largest that fits; asked of 1.7 or 5 the whole order failed on size
+      // alone and blamed e2, though one lot fits with every bracket at the stop
+      const base = heldWithOwnEntries();
+      const partly = { ...base, orders: base.orders.map((o) => (o.id === 'e1' ? { ...o, filled: 0.1 } : o)) };
+      const books = [
+        { book: partly, options: { stopOrderId: 'whole' } },
+        { book: base, options: { stopOrderId: 'whole', ...tradersEntry } },
+      ];
+      for (const size of [1.7, 5]) {
+        expect(gateOf(base, Long, marketAt(44_535, size), { stopOrderId: 'whole' }).auto).toMatchObject({
+          kind: 'price',
+          sentSize: 1.682,
+        });
+        for (const { book, options } of books) {
+          const auto = gateOf(book, Long, marketAt(44_535, size), options).auto;
+          expect(auto).toMatchObject({ kind: 'none', reason: 'noFit' });
+          expect(auto).not.toHaveProperty('blockedBy');
+        }
+      }
+      // still named where even one lot does not fit with every bracket at the stop
+      const blocked = enforcedRiskBook({
+        positions: [openPosition(Long, 0.1, 50_000)],
+        orders: [stopOrder(Long, 49_900, 0, { id: 'whole', close: true })],
+        referencePrice: 50_000,
+        maxLoss: { kind: 'amount', value: 100 },
+      });
+      expect(autoStopOpening(blocked, Long, [{ price: 49_000, nativeSize: 5 }], { stopOrderId: 'whole' })).toEqual({
+        kind: 'none',
+        reason: 'noFit',
+        blockedBy: { kind: 'entry', price: 49_000 },
+      });
+    });
+
     it('names what keeps the stop from sitting nearer when nothing fits (TEAL-736)', () => {
       const longAt = (size: number, maxLoss: number, orders: Order[] = [], reference = 50_000) =>
         enforcedRiskBook({
