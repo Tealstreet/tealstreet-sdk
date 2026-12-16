@@ -641,7 +641,8 @@ fn private_read_metadata(code: i64) -> envelope::InitRefusalMetadata {
         venue_code: Some(code),
         venue_message: match code {
             33004 => Some("Your api key has expired.".into()),
-            10003 | 10004 | 10010 => Some("synthetic refusal".into()),
+            10004 => Some("Bybit request signature rejected (retCode 10004)".into()),
+            10003 | 10005 | 10010 => Some("synthetic refusal".into()),
             _ => None,
         },
         stage: Some(RefusalStage::PrivateRead),

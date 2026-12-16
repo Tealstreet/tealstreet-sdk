@@ -79,6 +79,7 @@ mod tests {
             stage: RefusalStage::PrivateRead,
             error_kind: Some(safe_cex_engine::ErrorKind::AuthPermission),
             venue_code: Some(10010),
+            venue_message: Some("synthetic-venue-message".into()),
             released: false,
             resident_limit: None,
         });
