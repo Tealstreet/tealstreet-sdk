@@ -1784,3 +1784,55 @@ fn an_attached_stop_edit_whose_entry_filled_is_not_called_filled() {
     assert!(!failure(&h).unwrap().message.contains("filled before"));
     assert!(failure(&h).unwrap().message.contains("Check Open Orders"));
 }
+
+/// An entry with attached legs that filled before its move applied, legs as stored, says so.
+#[test]
+fn an_attached_entry_move_that_lost_to_a_fill_says_the_entry_filled() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","filledSize":"10","state":"filled","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}}"#);
+    let error = failure(&h).expect("the fill ends the edit at once");
+    assert!(
+        error
+            .message
+            .contains("BTCUSDT limit order filled before BloFin applied the edit"),
+        "{}",
+        error.message
+    );
+}
+
+/// A filled entry whose protection does not read as stored keeps the warning to check, at
+/// the old price or the new one (review of #4371): its stop may be missing or altered.
+#[test]
+fn a_filled_entry_whose_protection_reads_otherwise_stays_unconfirmed() {
+    for (price, sl) in [
+        ("61000", ""),
+        ("60000", ""),
+        ("61000", "54000"),
+        ("60000", "54000"),
+    ] {
+        let mut h = Harness::new();
+        attached(&mut h, "0", "live");
+        amend(&mut h, OrderType::Limit, Some(61000.0), None);
+        h.reply("amend-order", LIVE_RACE_ACK);
+        every_read(
+            &mut h,
+            "order-detail",
+            200,
+            &format!(
+                r#"{{"code":"0","data":{{"orderId":"12","price":"{price}","size":"10","filledSize":"10","state":"filled","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"{sl}","slOrderPrice":"-1"}}}}"#
+            ),
+        );
+        let error = failure(&h).expect("an unconfirmed edit");
+        assert!(
+            error.message.contains("does not read as edited")
+                && error.message.contains("slTriggerPrice reads")
+                && error.message.contains("Check Open Orders"),
+            "{price}/{sl}: {}",
+            error.message
+        );
+        assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
+    }
+}

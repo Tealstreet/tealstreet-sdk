@@ -4205,26 +4205,31 @@ fn amend_mismatch(response: &Response<'_>, expected: &AmendCheck) -> Option<Read
     if matches!(&*row.state, "canceled" | "order_failed") {
         return Some(ReadBackFault::Ended(row.state.to_string()));
     }
-    // An order that filled as edited proves the edit; one that filled otherwise lost to the fill.
-    // A leg edit reads its entry, whose fill is not the leg's: that stays a mismatch to check.
-    let differs = |found: String| {
-        Some(if &*row.state == "filled" && expected.leg.is_none() {
-            ReadBackFault::Filled(found)
-        } else {
-            ReadBackFault::Differs(found)
-        })
-    };
+    // An order that filled as edited proves the edit. One that filled with only its edited
+    // price or size reading otherwise lost to the fill; protection reading otherwise, or a leg
+    // edit (it reads its entry, whose fill is not the leg's), stays a mismatch to check.
+    let filled = &*row.state == "filled" && expected.leg.is_none();
+    let mut lost = None;
     for (field, want) in &expected.fields {
         let got = row.field(field);
         if (got - want).abs() > want.abs() * 1e-9 + 1e-12 {
-            return differs(format!("{field} reads {got}, expected {want}"));
+            let found = format!("{field} reads {got}, expected {want}");
+            if !(filled && matches!(*field, "price" | "size")) {
+                return Some(ReadBackFault::Differs(found));
+            }
+            lost.get_or_insert(found);
         }
     }
     for (field, want) in &expected.texts {
         let got = row.text(field);
         if got != want {
-            return differs(format!("{field} reads {got:?}, expected {want:?}"));
+            return Some(ReadBackFault::Differs(format!(
+                "{field} reads {got:?}, expected {want:?}"
+            )));
         }
+    }
+    if let Some(found) = lost {
+        return Some(ReadBackFault::Filled(found));
     }
     None
 }
