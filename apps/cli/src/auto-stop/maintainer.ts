@@ -54,10 +54,11 @@ export interface MaintainedAccount {
   readonly accountConfig: ExchangeAccountConfig;
 }
 
-/** What the driver reads of the synced settings: the crate's mode, the raw exclusions and the planned stops. */
+/** What the driver reads of the synced settings: the crate's mode, ownership, exclusions and planned stops. */
 export interface AutoStopSettingsRead {
   readonly settings: EnforcedRiskModeSettings;
   readonly excluded: unknown;
+  readonly owned: unknown;
   readonly plannedStops: EnforcedRiskPlannedStops;
 }
 
@@ -234,7 +235,12 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   };
 
   const ensureCore = (read: AutoStopSettingsRead): AutoStopCore | undefined => {
-    const settings: AutoStopCoreSettings = { mode: read.settings, owned: null, frozen: null, excluded: read.excluded };
+    const settings: AutoStopCoreSettings = {
+      mode: read.settings,
+      owned: read.owned,
+      frozen: null,
+      excluded: read.excluded,
+    };
     const key = JSON.stringify(settings);
     if (core) {
       if (key !== coreSettingsKey) core.setSettings(settings);

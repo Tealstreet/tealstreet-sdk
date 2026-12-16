@@ -835,23 +835,19 @@ Read-only; change the settings in the web app.
 
 ### `autosl` {#autosl}
 
-Shows and switches [Auto SL](./safety.md#auto-sl) (automatic stop loss), the
-enforced-risk setting that keeps a stop at your max loss on every open
-position. The setting is synced: turning it on or off here turns it on or off
-on every device.
+Shows [Auto SL](./safety.md#auto-sl) (automatic stop loss) and lets you turn it
+off. Enable it in Enforced Risk settings in the web or mobile app. After setup,
+the interactive CLI can maintain stops while the app is closed.
 
 | Command         | Does                                                                                                                                                           |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `autosl`        | Same as `autosl status`                                                                                                                                        |
 | `autosl status` | The setting, then per enabled account whether this CLI maintains it, another device does, or it is waiting for the lease, and the last stop it placed or moved |
-| `autosl on`     | Turn Auto SL on for every device                                                                                                                               |
 | `autosl off`    | Turn it off for every device. Stops already placed stay where they are                                                                                         |
 
-`autosl on` / `autosl off` change your synced settings, so they can only be
-typed at the CLI prompt or run as `tealstreet autosl on|off`; a webhook body or
-a web-tab command cannot run them. If your settings changed on another device
-since the CLI last read them, the change is refused; check `risk status` and
-try again.
+Type `autosl off` at the CLI prompt or run `tealstreet autosl off` in your
+shell. If your settings changed on another device since the CLI last read
+them, check `risk status` and try again.
 
 ---
 
@@ -984,7 +980,7 @@ REPL. With a subcommand, it runs one-shot.
 | `update`                                                                              | —                     | `-c` / `--check` for check-only                                                      |
 | `logs`                                                                                | `log`                 | `-c` / `--clear`, `-n <N>` lines                                                     |
 | `commands`                                                                            | —                     | Every shell and trading command; `--json` for the full machine-readable catalog      |
-| `autosl [status\|on\|off]`                                                            | —                     | Show [Auto SL](#autosl), or turn it on or off for every device                       |
+| `autosl [status\|off]`                                                            | —                     | Show [Auto SL](#autosl), or turn it off for every device                       |
 | `risk [status]`                                                                       | —                     | Show the [enforced risk](#risk) settings the CLI applies                             |
 
 > **`tealstreet autosl status` only reads the setting.** Auto SL is

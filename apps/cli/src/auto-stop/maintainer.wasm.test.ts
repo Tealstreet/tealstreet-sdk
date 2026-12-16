@@ -113,7 +113,10 @@ afterEach(() => {
 });
 
 describe('Auto SL driver on the real crate', () => {
-  it('places the missing stop as holder, and sends nothing once another device holds the lease', async () => {
+  it.each([
+    ['maintains a position as sole holder and stops on lease loss', {}],
+    ['leaves a position excluded by app activation untouched as sole holder', { main: { BTCUSDT: { long: true } } }],
+  ])('%s', async (_description, excluded) => {
     vi.useFakeTimers();
     setEnforcedRiskPolicy((op, input) => wasm.enforcedRiskCall(op, input));
     const settings = withEnforcedRiskDefaults({
@@ -129,7 +132,7 @@ describe('Auto SL driver on the real crate', () => {
       leases,
       createCore: (coreSettings) => wrapWasmMaintainer(wasm.AutoStopMaintainer, coreSettings),
       accounts: () => [{ name: 'main', exchange: venue.exchange, accountConfig }],
-      readSettings: () => ({ settings, excluded: null, plannedStops: {} }),
+      readSettings: () => ({ settings, excluded, owned: { fresh: true }, plannedStops: {} }),
       settingsCurrent: () => true,
       owner: () => 'user-1',
       lifetime: () => 1,
@@ -147,6 +150,12 @@ describe('Auto SL driver on the real crate', () => {
       await run(2_000);
       await driver.idle();
       expect(leases.standing('main')).toBe('holder');
+      if (Object.keys(excluded).length > 0) {
+        expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+        expect(venue.exchange.updateOrder).not.toHaveBeenCalled();
+        expect(venue.exchange.cancelOrders).not.toHaveBeenCalled();
+        return;
+      }
       expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
       const placed = venue.exchange.placeOrder.mock.calls[0] as unknown as [Record<string, unknown>];
       expect(placed[0]).toMatchObject({ symbol: 'BTCUSDT', side: 'sell', reduceOnly: true, amount: 0 });

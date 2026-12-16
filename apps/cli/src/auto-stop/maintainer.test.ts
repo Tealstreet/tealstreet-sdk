@@ -204,7 +204,10 @@ const runWhileBrowserRenews = async (ms: number) => {
   }
 };
 
+const createCore = vi.fn(() => crate.core);
+
 beforeEach(() => {
+  createCore.mockClear();
   vi.useFakeTimers();
   gateway = new FakeNewsGateway();
   venue = fakeExchange();
@@ -213,9 +216,14 @@ beforeEach(() => {
   leases = createAutoStopLeases({ gateway: gateway.socket, deviceId: () => CLI });
   driver = createAutoStopDriver({
     leases,
-    createCore: () => crate.core,
+    createCore,
     accounts: () => [{ name: 'main', exchange: venue.exchange, accountConfig }],
-    readSettings: () => ({ settings: { enabled: true, autoStopLoss: true }, excluded: null, plannedStops: {} }),
+    readSettings: () => ({
+      settings: { enabled: true, autoStopLoss: true },
+      excluded: {},
+      owned: { fresh: true },
+      plannedStops: {},
+    }),
     settingsCurrent: () => settingsCurrent,
     owner: () => 'user-1',
     lifetime: () => 1,
@@ -254,6 +262,7 @@ describe('Auto SL lease key', () => {
 describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
   it('claims hidden, every 2 s, under the shared key', async () => {
     driver.start();
+    expect(createCore).toHaveBeenCalledWith(expect.objectContaining({ excluded: {}, owned: { fresh: true } }));
     await run(4_100);
     const claims = gateway.sent.filter((f) => f.type === 'lease.claim');
     expect(claims.length).toBeGreaterThanOrEqual(2);

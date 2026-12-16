@@ -94,7 +94,8 @@ High-level entry points:
 - `src/scroll-region.ts` + `src/status-line.ts` + `src/footer.ts` + `src/footer-segments.ts` — the pinned output surfaces (alert bar + status footer, both at the bottom, over one shared ANSI scroll region that always starts at row 1)
 - `src/audit-log.ts` — durable append-only write-op trail + command tracing (`audit` command)
 - `src/enforced-risk-settings.ts` + `src/auto-stop/` — the synced enforced-risk settings and the REPL's Auto SL
-  host (`risk`, `autosl` commands). Policy is the enforced-risk crate's, through the combined wasm engine
+  host (`risk`, `autosl` commands). Web/mobile prepare activation. The CLI reads the synced preparation and hosts
+  the enforced-risk crate through the combined wasm engine.
 
 Account add/import surfaces must use
 `@tealstreet/safe-cex/src/accounts/buildExchangeAccountConfig`; do not add

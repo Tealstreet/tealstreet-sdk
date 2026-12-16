@@ -19,15 +19,17 @@ import {
   readEnforcedRiskSnapshot,
   refreshEnforcedRiskSettings,
   refreshEnforcedRiskSettingsIfStale,
-  setAutoStopLoss,
+  disableAutoStopLoss,
 } from './enforced-risk-settings';
-import { getStoragePath } from './storage-context';
+import { getStoragePath, runInStorageSession, selectStorageOwner } from './storage-context';
 
 /** TEAL-471: the CLI reads the synced setting through its own login, and an outage never switches it off. */
 
 const enabledBody = {
   enforcedRiskMode: { enabled: true, maxLoss: { kind: 'amount', value: 50 }, bufferBps: 5, accountOverrides: {} },
   enforcedRiskPlannedStops: { main: { BTCUSDT: { long: 59_000 } } },
+  enforcedRiskAutoStopExcluded: {},
+  enforcedRiskAutoStopOwned: { fresh: true },
 };
 
 /** Stands in for the crate's `withEnforcedRiskDefaults` (the defaults themselves are the crate's, tested there). */
@@ -37,6 +39,7 @@ const fetchMock = vi.fn();
 const originalFetch = global.fetch;
 
 beforeEach(() => {
+  selectStorageOwner('user-1');
   rmSync(getStoragePath('enforced-risk.json'), { force: true });
   fetchMock.mockReset();
   __resetEnforcedRiskSettingsForTest();
@@ -87,6 +90,7 @@ describe('enforced risk setting', () => {
     __resetEnforcedRiskSettingsForTest();
     const snapshot = readEnforcedRiskSnapshot();
     expect(snapshot?.excluded).toEqual(excluded);
+    expect(snapshot?.owned).toEqual({ fresh: true });
     expect(snapshot?.revision).toBe(7);
   });
 
@@ -110,35 +114,83 @@ describe('enforced risk setting', () => {
     }
   });
 
-  it('turns Auto SL on through the PATCH route, naming the revision it was based on', async () => {
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ...enabledBody, revision: 9 }), { status: 200 }));
-    await refreshEnforcedRiskSettings();
+  it('blocks maintenance when the server does not send ownership evidence', async () => {
     fetchMock.mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          ...enabledBody,
-          enforcedRiskMode: { ...enabledBody.enforcedRiskMode, autoStopLoss: true },
-          revision: 10,
-        }),
-        { status: 200 },
-      ),
+      Response.json({
+        ...enabledBody,
+        enforcedRiskMode: { ...enabledBody.enforcedRiskMode, autoStopLoss: true },
+        enforcedRiskAutoStopOwned: undefined,
+        revision: 9,
+      }),
     );
-    await expect(setAutoStopLoss(true)).resolves.toEqual({ ok: true });
-    const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
-    expect(url).toBe('http://localhost:3000/api/cli/enforced-risk');
-    expect(init.method).toBe('PATCH');
-    expect(JSON.parse(String(init.body))).toEqual({ autoStopLoss: true });
-    expect((init.headers as Record<string, string>)[CRITICAL_BASE_HEADER]).toBe('9');
+    await refreshEnforcedRiskSettings();
     expect(readEnforcedRiskSnapshot()?.settings.autoStopLoss).toBe(true);
+    expect(enforcedRiskSettingsCurrent()).toBe(false);
   });
 
-  it('says plainly when the server cannot change Auto SL yet (404)', async () => {
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(enabledBody), { status: 200 }));
+  it('turns Auto SL off with its base and ignores a late read from before the write', async () => {
+    const previouslyOn = {
+      ...enabledBody,
+      enforcedRiskMode: { ...enabledBody.enforcedRiskMode, autoStopLoss: true },
+      enforcedRiskAutoStopExcluded: { main: { BTCUSDT: { long: true } } },
+      revision: 9,
+    };
+    fetchMock.mockResolvedValueOnce(Response.json(previouslyOn));
+    await refreshEnforcedRiskSettings();
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answer = resolve)));
+    const oldRead = refreshEnforcedRiskSettings();
+    fetchMock.mockResolvedValueOnce(Response.json({ ...enabledBody, revision: 10 }));
+    await expect(disableAutoStopLoss()).resolves.toEqual({ ok: true });
+    const [url, init] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(url).toBe('http://localhost:3000/api/cli/enforced-risk');
+    expect(init.method).toBe('PATCH');
+    expect(JSON.parse(String(init.body))).toEqual({ autoStopLoss: false });
+    expect((init.headers as Record<string, string>)[CRITICAL_BASE_HEADER]).toBe('9');
+    answer(Response.json(previouslyOn));
+    await oldRead;
+    expect(readEnforcedRiskSnapshot()).toMatchObject({ revision: 10, excluded: {}, owned: { fresh: true } });
+    expect(readEnforcedRiskSnapshot()?.settings.autoStopLoss).toBeUndefined();
+  });
+
+  it('does not submit a PATCH after the owner changes during its preflight read', async () => {
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answer = resolve)));
+    const pending = runInStorageSession(disableAutoStopLoss);
+    selectStorageOwner('user-2');
+    vi.mocked(getProxyTokenFromConfig).mockReturnValue('second-token');
+    answer(Response.json({ ...enabledBody, revision: 9 }));
+    await expect(pending).resolves.toEqual({
+      ok: false,
+      message: 'Your login changed while Auto SL was being turned off.',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(readEnforcedRiskSnapshot()).toBeNull();
+  });
+
+  it('does not save a PATCH response into a different owner’s cache', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ ...enabledBody, revision: 9 }));
+    await refreshEnforcedRiskSettings();
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answer = resolve)));
+    const pending = runInStorageSession(disableAutoStopLoss);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    selectStorageOwner('user-2');
+    answer(Response.json({ ...enabledBody, revision: 10 }));
+    await expect(pending).resolves.toEqual({
+      ok: false,
+      message: 'Your login changed while Auto SL was being turned off.',
+    });
+    expect(readEnforcedRiskSnapshot()).toBeNull();
+  });
+
+  it('directs the user to the app when CLI disable is unavailable', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ ...enabledBody, revision: 9 }));
     await refreshEnforcedRiskSettings();
     fetchMock.mockResolvedValueOnce(new Response('not found', { status: 404 }));
-    const result = await setAutoStopLoss(false);
+    const result = await disableAutoStopLoss();
     expect(result.ok).toBe(false);
-    expect(!result.ok && result.message).toMatch(/cannot change Auto SL from the CLI yet/);
+    expect(!result.ok && result.message).toMatch(/Turn it off in the web or mobile app/);
   });
 
   it('keeps the last good read through a failed read, an outage and an expired login', async () => {

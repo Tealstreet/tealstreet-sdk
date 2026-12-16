@@ -13,7 +13,13 @@ import {
 } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 import { getAuthState, getProxyTokenFromConfig, getTealstreetApiBaseUrl } from './auth';
 import { logger } from './logger';
-import { getStorageEpoch, getStoragePath, onStorageOwnerChange } from './storage-context';
+import {
+  captureStorageSession,
+  getStorageEpoch,
+  getStoragePath,
+  isStorageSessionCurrent,
+  onStorageOwnerChange,
+} from './storage-context';
 
 const ROUTE = '/api/cli/enforced-risk';
 const FILE = 'enforced-risk.json';
@@ -33,6 +39,8 @@ export interface EnforcedRiskPayload {
   readonly plannedStops: EnforcedRiskPlannedStops;
   /** The raw stored Auto SL exclusions; absent from servers that predate them. */
   readonly excluded: unknown;
+  /** Ownership evidence from the same read as the mode. Undefined means the server did not send it. */
+  readonly owned: Record<string, unknown> | null | undefined;
   /** The settings' critical revision, when the server publishes it. */
   readonly revision?: number;
 }
@@ -77,6 +85,10 @@ export const parseEnforcedRiskPayload = (raw: unknown): EnforcedRiskPayload | nu
       ? raw.enforcedRiskPlannedStops
       : {}) as EnforcedRiskPlannedStops,
     excluded: raw.enforcedRiskAutoStopExcluded ?? null,
+    owned:
+      raw.enforcedRiskAutoStopOwned === null || isRecord(raw.enforcedRiskAutoStopOwned)
+        ? raw.enforcedRiskAutoStopOwned
+        : undefined,
     ...(typeof raw.revision === 'number' && Number.isFinite(raw.revision) ? { revision: raw.revision } : {}),
   };
 };
@@ -108,6 +120,7 @@ const save = (stored: Stored): void => {
         enforcedRiskMode: stored.rawMode,
         enforcedRiskPlannedStops: stored.plannedStops,
         enforcedRiskAutoStopExcluded: stored.excluded,
+        enforcedRiskAutoStopOwned: stored.owned,
         ...(stored.revision !== undefined ? { revision: stored.revision } : {}),
         readAt: stored.readAt,
       },
@@ -140,12 +153,8 @@ export const readEnforcedRiskSettings = (): CliEnforcedRiskSettingsRead => {
 };
 
 /** What the Auto SL maintainer and `risk status` read: the raw stored records beside the crate's settings. */
-export interface EnforcedRiskSnapshot {
+export interface EnforcedRiskSnapshot extends EnforcedRiskPayload {
   readonly settings: EnforcedRiskModeSettings;
-  readonly rawMode: unknown;
-  readonly plannedStops: EnforcedRiskPlannedStops;
-  readonly excluded: unknown;
-  readonly revision?: number;
   readonly readAt: number;
 }
 
@@ -182,7 +191,13 @@ export const noteEnforcedRiskSettingsResync = (): void => {
  */
 export const enforcedRiskSettingsCurrent = (now = Date.now()): boolean => {
   const stored = load();
-  if (!stored || now - stored.readAt > ENFORCED_RISK_CURRENT_MS) return false;
+  if (
+    !stored ||
+    stored.owned === undefined ||
+    !isRecord(stored.excluded) ||
+    now - stored.readAt > ENFORCED_RISK_CURRENT_MS
+  )
+    return false;
   return pushed === null;
 };
 
@@ -206,20 +221,23 @@ export const __resetEnforcedRiskSettingsForTest = (): void => {
  */
 const readFailed = (reason: string, epoch: number): void => {
   logger.warn(`enforced risk: ${reason}; keeping the last read setting`);
-  if (getStorageEpoch() !== epoch || load() || warnedEpoch === epoch) return;
+  if (!isStorageSessionCurrent(epoch) || load() || warnedEpoch === epoch) return;
   warnedEpoch = epoch;
   console.warn(`Enforced risk mode setting could not be read (${reason}); it is not enforced until a read succeeds.`);
 };
 
 /** A read that landed: it clears a pushed revision it caught up with, or any push older than the read itself. */
 const landed = (payload: EnforcedRiskPayload, startedAt: number): void => {
+  const currentRevision = load()?.revision;
+  if (currentRevision !== undefined && payload.revision !== undefined && payload.revision < currentRevision) return;
+  if (pushed) {
+    const caughtUp =
+      payload.revision !== undefined && Number.isFinite(pushed.revision)
+        ? payload.revision >= pushed.revision
+        : startedAt >= pushed.at;
+    if (caughtUp) pushed = null;
+  }
   save({ ...payload, readAt: Date.now() });
-  if (!pushed) return;
-  const caughtUp =
-    payload.revision !== undefined && Number.isFinite(pushed.revision)
-      ? payload.revision >= pushed.revision
-      : startedAt >= pushed.at;
-  if (caughtUp) pushed = null;
 };
 
 /** One read from the server. A failure keeps the last good read; it never clears it. */
@@ -246,14 +264,14 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
       const payload = parseEnforcedRiskPayload(await response.json().catch(() => null));
       if (!payload) return readFailed('the server answer was unreadable', epoch);
       // a login change while the read was out belongs to the previous user
-      if (getStorageEpoch() !== epoch) return;
+      if (!isStorageSessionCurrent(epoch)) return;
       landed(payload, startedAt);
     } catch (error) {
       readFailed(error instanceof Error ? error.message : String(error), epoch);
     }
   })().finally(() => {
     if (inFlight === pending) inFlight = null;
-    if (getStorageEpoch() !== epoch) return;
+    if (!isStorageSessionCurrent(epoch)) return;
     lastSettledAt = Date.now();
     // a push that arrived while this read was out is answered by the next read, not the 20 s refresh
     if (pushed && startedAt < pushed.at) void refreshEnforcedRiskSettings();
@@ -272,20 +290,26 @@ export async function refreshEnforcedRiskSettingsIfStale(): Promise<void> {
   await (inFlight ?? refreshEnforcedRiskSettings());
 }
 
-export type SetAutoStopLossResult = { readonly ok: true } | { readonly ok: false; readonly message: string };
+type DisableAutoStopLossResult = { readonly ok: true } | { readonly ok: false; readonly message: string };
 
-/**
- * Turns the user's synced Auto SL setting on or off, through the CLI's login. The write names the revision it was
- * based on, so a change made on another device meanwhile is refused rather than overwritten.
- */
-export async function setAutoStopLoss(on: boolean): Promise<SetAutoStopLossResult> {
+const loginChanged = { ok: false, message: 'Your login changed while Auto SL was being turned off.' } as const;
+
+/** Stops Auto SL for the login that selected the command and the revision it read. */
+export async function disableAutoStopLoss(): Promise<DisableAutoStopLossResult> {
+  const session = captureStorageSession();
   const auth = getAuthState().state;
   const token = getProxyTokenFromConfig();
   if (auth === 'not_logged_in' || !token) return { ok: false, message: 'Not logged in. Run "login" first.' };
   if (auth !== 'signed_in') return { ok: false, message: 'Your login has expired. Run "login" first.' };
   await refreshEnforcedRiskSettingsIfStale();
+  if (!session.isCurrent()) return loginChanged;
   const base = load()?.revision;
-  const epoch = getStorageEpoch();
+  if (base === undefined)
+    return {
+      ok: false,
+      message: 'Could not read the synced settings revision. Turn Auto SL off in the web or mobile app.',
+    };
+  const startedAt = Date.now();
   let response: Response;
   try {
     response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
@@ -293,25 +317,27 @@ export async function setAutoStopLoss(on: boolean): Promise<SetAutoStopLossResul
       headers: {
         authorization: `Bearer ${token}`,
         'content-type': 'application/json',
-        ...(base !== undefined ? { [CRITICAL_BASE_HEADER]: String(base) } : {}),
+        [CRITICAL_BASE_HEADER]: String(base),
       },
-      body: JSON.stringify({ autoStopLoss: on }),
+      body: JSON.stringify({ autoStopLoss: false }),
       signal: AbortSignal.timeout(TIMEOUT_MS * 2),
     });
   } catch (error) {
+    if (!session.isCurrent()) return loginChanged;
     return {
       ok: false,
       message: `Auto SL could not be changed (${error instanceof Error ? error.message : String(error)}). Check "autosl status" before trying again.`,
     };
   }
-  if (getStorageEpoch() !== epoch) return { ok: false, message: 'Your login changed while Auto SL was being changed.' };
+  if (!session.isCurrent()) return loginChanged;
   if (response.status === 404)
     return {
       ok: false,
-      message: 'This server cannot change Auto SL from the CLI yet. Change it in the web app settings instead.',
+      message: 'This server cannot turn Auto SL off from the CLI yet. Turn it off in the web or mobile app.',
     };
   if (response.status === 409 || response.status === 412) {
     await refreshEnforcedRiskSettings();
+    if (!session.isCurrent()) return loginChanged;
     return {
       ok: false,
       message: 'Your enforced risk settings changed on another device. Check "risk status" and try again.',
@@ -321,10 +347,23 @@ export async function setAutoStopLoss(on: boolean): Promise<SetAutoStopLossResul
     return { ok: false, message: 'The server refused your login. Run "login" and try again.' };
   if (!response.ok)
     return { ok: false, message: `Auto SL could not be changed (the server answered ${response.status}).` };
-  // the answer may carry the new settings; either way a fresh read confirms what is stored now
   const payload = parseEnforcedRiskPayload(await response.json().catch(() => null));
-  if (payload && getStorageEpoch() === epoch) landed(payload, Date.now());
-  else await refreshEnforcedRiskSettings();
+  if (!session.isCurrent()) return loginChanged;
+  if (
+    payload?.revision === undefined ||
+    payload.owned === undefined ||
+    !isRecord(payload.excluded) ||
+    Object.keys(payload.excluded).length !== 0 ||
+    (isRecord(payload.rawMode) && payload.rawMode.autoStopLoss === true)
+  ) {
+    await refreshEnforcedRiskSettings();
+    if (!session.isCurrent()) return loginChanged;
+    return {
+      ok: false,
+      message: 'The server did not confirm Auto SL is off. Check "autosl status" or the app settings.',
+    };
+  }
+  landed(payload, startedAt);
   return { ok: true };
 }
 

@@ -297,8 +297,10 @@ never applies a different version of them.
 Auto SL (automatic stop loss) is part of enforced risk mode: while it is on,
 every open position on a governed account keeps a reduce-only stop at the
 price where it would lose your max loss, and the stop moves when the position
-changes. Turn it on or off with `autosl on` / `autosl off` (or in the web app);
-the setting is synced, so it changes on every device. `autosl status` shows it.
+changes. Enable it in Enforced Risk settings in the web or mobile app, where
+positions that are already past their max loss are excluded. The setting syncs
+across devices. Use `autosl status` to check it or `autosl off` to turn it off
+on every device.
 
 **The interactive CLI maintains Auto SL, one device at a time.** Each account
 is maintained by exactly one of your devices, chosen by the server (a lease),

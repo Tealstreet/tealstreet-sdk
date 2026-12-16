@@ -425,7 +425,7 @@ fn tighten_failed(reason: Param) -> RuntimeMessage {
 
 impl Maintainer {
     /// `{mode, owned?, frozen?, excluded?}`: the raw stored settings (`trade.enforcedRiskMode` and
-    /// its Auto SL records). The CLI reads no ownership record from the server.
+    /// its Auto SL records). The CLI supplies ownership evidence from that settings read.
     pub fn new(settings: &str) -> Res<Self> {
         let input = Wire::parse(settings)?;
         let mut state = AutoStopState::new(

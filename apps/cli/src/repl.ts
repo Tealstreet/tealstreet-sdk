@@ -1300,8 +1300,8 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command === 'autosl' || command.startsWith('autosl ')) {
     const sub = command.slice('autosl'.length).trim().toLowerCase();
     const ctxSource = getAdapterContext()?.source;
-    if ((sub === 'on' || sub === 'off') && (ctxSource === 'cmd-exec' || ctxSource === 'webhook')) {
-      throw stepFailure('"autosl on|off" changes your synced settings and can only be typed at the CLI prompt.');
+    if (sub === 'off' && (ctxSource === 'cmd-exec' || ctxSource === 'webhook')) {
+      throw stepFailure('"autosl off" changes your synced settings and can only be typed at the CLI prompt.');
     }
     // the command printed its own error
     if (!(await runAutoStopCommand(adapter, sub)))

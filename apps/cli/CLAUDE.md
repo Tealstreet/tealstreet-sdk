@@ -267,10 +267,12 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
   read or an expired login keeps it, so an outage never switches an enabled mode off; signed out, nothing is
   enforced. With no stored read, any failure (an expired login, or the 404 of a server without the route) warns
   once per login that the mode is not enforced. Read at REPL start, every 20 s, and before any command whose last read is older than 30 s.
-  cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`). The stored values are kept RAW
-  (`enforcedRiskMode`, `enforcedRiskAutoStopExcluded`, `revision`); defaults come from the crate's
-  `withEnforcedRiskDefaults` when read, never from TS. `autosl on|off` PATCHes the same route with
-  `{autoStopLoss}` and `X-Tealstreet-Critical-Base: <last read revision>` (companion NX route; a 404 says so).
+  cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`). The stored values stay raw so the
+  crate applies defaults, exclusions and ownership evidence from one snapshot. A read without the ownership field
+  cannot authorize a maintainer write. Enable Auto SL in web/mobile, whose owner-bound flow prepares exclusions and
+  ownership before saving. `autosl off` PATCHes `{autoStopLoss:false}`
+  with `X-Tealstreet-Critical-Base` from the same login. The companion NX route clears exclusions and returns the
+  committed snapshot. Older in-flight GET responses cannot roll back its revision.
 - `auto-stop-device.json` — `{deviceId}`, this install's device id for the Auto SL lease (TEAL-751), kept so a
   restarted REPL renews its own lease instead of waiting 8 s for it to lapse.
 - `cli-export.json` — Default target for the `export` / `import` REPL
@@ -312,7 +314,7 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
 - **REPL only.** `startAutoStop` is called from `startRepl` alone and `stopAutoStop` on both exits (it releases
   every lease first); a login change rebuilds it. One-shot commands never open the socket and have no maintainer,
   so `autoStopActive` is false there and the gate takes its plain path. `session.test.ts` pins the wiring.
-- `autosl on|off` is refused from a webhook body or web-tab `cmd:exec` locally in `repl.ts`; cli-core's
+- `autosl off` is refused from a webhook body or web-tab `cmd:exec` locally in `repl.ts`; cli-core's
   `webhookRefusal` list should carry `autosl` too.
 
 ### `login` / `logout` / `auth` exist as subcommands AND REPL commands

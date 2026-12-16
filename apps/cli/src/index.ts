@@ -169,7 +169,7 @@ const shellPrinter = {
 
 program
   .command('autosl [action]')
-  .description('Show Auto SL (status), or turn it on or off for every device (on|off)')
+  .description('Show Auto SL (status) or turn it off on every device (off). Enable it in the web or mobile app.')
   .action(async (action?: string) => {
     const { runAutoStopCommand } = await import('./auto-stop/commands');
     process.exit((await runAutoStopCommand(shellPrinter, action ?? '')) ? 0 : 1);

@@ -7,7 +7,7 @@ import {
   enforcedRiskSettingsCurrent,
   readEnforcedRiskSnapshot,
   refreshEnforcedRiskSettings,
-  setAutoStopLoss,
+  disableAutoStopLoss,
   type EnforcedRiskSnapshot,
 } from '../enforced-risk-settings';
 import { loadBundledRustEngine } from '../rust-engine';
@@ -124,35 +124,30 @@ export async function cmdAutoStopStatus(out: AutoStopPrinter): Promise<void> {
   }
 }
 
-export async function cmdAutoStopSet(out: AutoStopPrinter, on: boolean): Promise<boolean> {
-  const result = await setAutoStopLoss(on);
+async function cmdAutoStopOff(out: AutoStopPrinter): Promise<boolean> {
+  const result = await disableAutoStopLoss();
   if (!result.ok) {
     out.printError(result.message);
     return false;
   }
   syncAutoStop();
-  let modeOn = false;
-  try {
-    modeOn = readEnforcedRiskSnapshot()?.settings.enabled === true;
-  } catch {
-    modeOn = false;
-  }
-  if (!on) out.printSuccess('Auto SL is off on every device. Existing stops stay where they are.');
-  else if (modeOn) out.printSuccess('Auto SL is on.');
-  else
-    out.printWarning('Auto SL is on, but enforced risk mode is off, so no stop is maintained until it is turned on.');
+  out.printSuccess('Auto SL is off on every device. Existing stops stay where they are.');
   return true;
 }
 
-/** `autosl [status|on|off]`; false for an unknown subcommand. */
+/** `autosl [status|off]`; directs older `autosl on` callers to the app. */
 export async function runAutoStopCommand(out: AutoStopPrinter, args: string): Promise<boolean> {
   const sub = args.trim().toLowerCase();
   if (sub === '' || sub === 'status') {
     await cmdAutoStopStatus(out);
     return true;
   }
-  if (sub === 'on' || sub === 'off') return cmdAutoStopSet(out, sub === 'on');
-  out.printError('Usage: autosl [status|on|off]');
+  if (sub === 'on') {
+    out.printError('Enable Auto SL in Enforced Risk settings in the web or mobile app, then run "autosl status" here.');
+    return false;
+  }
+  if (sub === 'off') return cmdAutoStopOff(out);
+  out.printError('Usage: autosl [status|off]');
   return false;
 }
 

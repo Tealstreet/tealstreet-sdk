@@ -149,5 +149,5 @@ export const autoStopSessionStatus = (): AutoStopSessionStatus => {
   return { running: true, gateway: session.gateway.status(), available, accounts };
 };
 
-/** After `autosl on|off` or a login: look at the settings and accounts now rather than at the next tick. */
+/** After `autosl off` or a login: look at the settings and accounts now rather than at the next tick. */
 export const syncAutoStop = (): void => session?.driver.sync();
