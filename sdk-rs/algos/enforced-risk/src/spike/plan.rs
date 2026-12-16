@@ -17,11 +17,27 @@ pub struct AccountView {
     pub markets: Vec<Market>,
     #[serde(default)]
     pub positions: Vec<Position>,
+    /// Position legs the trader locked (TEAL-386, only while locks are on): never reduced here.
+    #[serde(default)]
+    pub locked: Vec<LockedLeg>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockedLeg {
+    pub symbol: String,
+    pub side: PositionSide,
 }
 
 impl AccountView {
     pub fn market(&self, symbol: &str) -> Option<&Market> {
         self.markets.iter().find(|market| market.symbol == symbol)
+    }
+
+    fn is_locked(&self, symbol: &str, side: PositionSide) -> bool {
+        self.locked
+            .iter()
+            .any(|leg| leg.symbol == symbol && leg.side == side)
     }
 
     fn positions<'a>(&'a self, symbol: &'a str) -> impl Iterator<Item = &'a Position> + 'a {
@@ -106,6 +122,8 @@ pub enum PlanSkip {
     SizeRoundsToZero,
     /// The market's precision or contract size is unusable.
     BadMarket,
+    /// The leg it would reduce is locked; automation never overrides a lock.
+    Locked,
 }
 
 fn order_side(side: Side) -> OrderSide {
@@ -208,6 +226,10 @@ pub fn plan(
             let mut orders = Vec::new();
             let mut skip = PlanSkip::NoPosition;
             for position in legs {
+                if view.is_locked(symbol, position.side) {
+                    skip = PlanSkip::Locked;
+                    continue;
+                }
                 let Some(native) = native_position_size(position, market) else {
                     skip = PlanSkip::UnknownPosition;
                     continue;
@@ -250,6 +272,14 @@ pub fn plan(
             execution: style,
         } => {
             let opening = matches!(spec, SpikeActionSpec::Open { .. });
+            // a reduce-only sell reduces the long leg, a buy the short one
+            let reduces = match side {
+                Side::Sell => PositionSide::Long,
+                Side::Buy => PositionSide::Short,
+            };
+            if !opening && view.is_locked(symbol, reduces) {
+                return Err(PlanSkip::Locked);
+            }
             let native = native_of_base(*size, market, measured).ok_or(PlanSkip::BadMarket)?;
             // an opening never rounds up past what was asked; a reduce-only goes to the nearest lot
             let native = if opening {
@@ -322,6 +352,7 @@ pub(crate) mod fixtures {
             } else {
                 vec![]
             },
+            locked: vec![],
         }
     }
 }
@@ -426,6 +457,7 @@ mod tests {
         let view = AccountView {
             markets: vec![market("BTCUSDT", 1.0, 0.1, Some(0.001))],
             positions: vec![],
+            locked: vec![],
         };
         let open = SpikeActionSpec::Open {
             side: Side::Buy,
@@ -454,6 +486,7 @@ mod tests {
         let view = AccountView {
             markets: vec![inverse],
             positions: vec![],
+            locked: vec![],
         };
         let reduce = SpikeActionSpec::ReduceOnly {
             side: Side::Sell,
@@ -537,6 +570,36 @@ mod tests {
                 rest_ms: 5_000.0
             }
         );
+    }
+
+    #[test]
+    fn locked_legs_are_never_reduced() {
+        let mut view = btc_view(1.0);
+        view.locked = vec![LockedLeg {
+            symbol: "BTCUSDT".into(),
+            side: PositionSide::Long,
+        }];
+        let spec = close(50.0, CloseSide::Any, Execution::Market);
+        assert_eq!(
+            plan(&spec, "BTCUSDT", 1.0, 1.0, &view),
+            Err(PlanSkip::Locked)
+        );
+        let reduce = SpikeActionSpec::ReduceOnly {
+            side: Side::Sell,
+            size: 0.5,
+            execution: Execution::Market,
+        };
+        assert_eq!(
+            plan(&reduce, "BTCUSDT", 1.0, 1.0, &view),
+            Err(PlanSkip::Locked)
+        );
+        // an opening and a reduce-only on the other leg still go
+        let buy = SpikeActionSpec::ReduceOnly {
+            side: Side::Buy,
+            size: 0.5,
+            execution: Execution::Market,
+        };
+        assert!(plan(&buy, "BTCUSDT", 1.0, 1.0, &view).is_ok());
     }
 
     #[test]

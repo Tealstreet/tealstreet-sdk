@@ -198,6 +198,11 @@ fn skip_reason(skip: PlanSkip) -> RuntimeMessage {
             "the market's size or price step is not usable",
             [],
         ),
+        PlanSkip::Locked => runtime(
+            "trade.spike-trigger-skip-locked",
+            "the position is locked",
+            [],
+        ),
     }
 }
 

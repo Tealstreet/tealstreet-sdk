@@ -19,6 +19,10 @@ pub struct SpikeRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub account: String,
+    /// The venue account's lease key (`host::lease_key`), stamped by the editor, so every label
+    /// for the same venue account runs the rule. A rule without one matches by `account` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
     pub symbol: String,
     pub armed: bool,
     /// Epoch ms of the arming: the one-shot key a firing record names.

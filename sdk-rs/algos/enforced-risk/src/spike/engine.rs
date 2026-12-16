@@ -16,7 +16,7 @@ use super::rules::{
 use super::window::{Moves, PriceWindow};
 use crate::currency::native_position_size;
 use crate::host::messages::RuntimeMessage;
-use crate::types::PositionSide;
+use crate::types::{OrderSide, PositionMode, PositionSide};
 
 /// How long a new holder waits after a takeover before it may fire (the maintainer's settle).
 pub const TAKEOVER_SETTLE_MS: f64 = 2_000.0;
@@ -71,6 +71,8 @@ pub struct Firing {
     pub id: String,
     pub rule_id: String,
     pub armed_at: f64,
+    /// The rule's `updatedAt` as this host read it: the claim refuses a rule edited since.
+    pub rule_updated_at: f64,
     pub host: String,
     pub repeat: Repeat,
     pub crossing: Crossing,
@@ -82,6 +84,8 @@ pub enum RecordResult {
     Landed,
     /// Another host claimed this spike first.
     ClaimedElsewhere,
+    /// The stored rule is no longer armed, or was edited since this host read it.
+    RuleChanged,
     Failed,
 }
 
@@ -170,6 +174,7 @@ pub enum NotFiredReason {
     CoolingDown,
     Busy,
     ClaimedElsewhere,
+    RuleChanged,
 }
 
 impl NotFiredReason {
@@ -184,6 +189,7 @@ impl NotFiredReason {
             NotFiredReason::CoolingDown => "the rule is cooling down",
             NotFiredReason::Busy => "the rule's previous firing is still running",
             NotFiredReason::ClaimedElsewhere => "another device already acted on this spike",
+            NotFiredReason::RuleChanged => "the rule changed on another device",
         }
     }
 }
@@ -281,21 +287,85 @@ struct ActiveFiring {
 #[derive(Clone, Debug)]
 struct PositionBasis {
     order: u64,
-    positions: Vec<(PositionSide, Option<f64>)>,
-    /// Set once the order is accepted; past it the close stops instead of waiting.
+    /// The legs before the order was sent (`None` while a size was unknown).
+    before: Option<Legs>,
+    /// The legs the accepted order should leave; set with `deadline` once it is accepted.
+    expected: Option<Legs>,
     deadline: Option<f64>,
 }
 
-/// The symbol's legs as the view shows them, for comparing before and after an order.
-fn positions_of(view: &AccountView, symbol: &str) -> Vec<(PositionSide, Option<f64>)> {
-    let Some(market) = view.market(symbol) else {
-        return Vec::new();
+/// A symbol's position legs in native size: long and short, absent legs as zero.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Legs {
+    long: f64,
+    short: f64,
+    hedged: bool,
+}
+
+/// The symbol's legs as the view shows them, or `None` while any size is unknown.
+fn legs_of(view: &AccountView, symbol: &str) -> Option<Legs> {
+    let market = view.market(symbol)?;
+    let mut legs = Legs {
+        long: 0.0,
+        short: 0.0,
+        hedged: false,
     };
-    view.positions
-        .iter()
-        .filter(|position| position.symbol == symbol)
-        .map(|position| (position.side, native_position_size(position, market)))
-        .collect()
+    for position in view.positions.iter().filter(|p| p.symbol == symbol) {
+        let size = native_position_size(position, market)?;
+        legs.hedged |= position.position_mode == Some(PositionMode::Hedged);
+        match position.side {
+            PositionSide::Long => legs.long += size,
+            PositionSide::Short => legs.short += size,
+        }
+    }
+    Some(legs)
+}
+
+/// The legs `sent` of `action` leaves once it fills: a hedged account moves one leg; a one-way
+/// account moves its net, and a reducing order never crosses zero.
+fn expected_after(before: Legs, action: &SpikeAction, sent: f64) -> Legs {
+    let (side, reducing, leg) = match action {
+        SpikeAction::Close {
+            side,
+            position_side,
+            ..
+        } => (*side, true, Some(*position_side)),
+        SpikeAction::ReduceOnly { side, .. } => (*side, true, None),
+        SpikeAction::Open { side, .. } => (*side, false, None),
+    };
+    let mut after = before;
+    if before.hedged {
+        let leg = leg.unwrap_or(match (side, reducing) {
+            (OrderSide::Sell, true) | (OrderSide::Buy, false) => PositionSide::Long,
+            (OrderSide::Buy, true) | (OrderSide::Sell, false) => PositionSide::Short,
+        });
+        let delta = if reducing { -sent } else { sent };
+        match leg {
+            PositionSide::Long => after.long = (after.long + delta).max(0.0),
+            PositionSide::Short => after.short = (after.short + delta).max(0.0),
+        }
+        return after;
+    }
+    let net = before.long - before.short;
+    let delta = match side {
+        OrderSide::Buy => sent,
+        OrderSide::Sell => -sent,
+    };
+    let mut moved = net + delta;
+    if reducing && (net == 0.0 || moved.signum() != net.signum()) {
+        moved = 0.0;
+    }
+    after.long = moved.max(0.0);
+    after.short = (-moved).max(0.0);
+    after
+}
+
+/// The view shows the expected legs, to within half a lot.
+fn legs_match(view: Option<Legs>, expected: Legs, lot: f64) -> bool {
+    view.is_some_and(|legs| {
+        (legs.long - expected.long).abs() <= lot / 2.0
+            && (legs.short - expected.short).abs() <= lot / 2.0
+    })
 }
 
 /// Mark the firing stopped (no more actions) and report it once.
@@ -332,6 +402,8 @@ struct RuleState {
     last_fired_at: Option<f64>,
     /// A `once` rule whose arming already fired, here or elsewhere.
     spent: bool,
+    /// A claim said the stored rule changed: this copy fires nothing until a new one is read.
+    stale: bool,
     firing: Option<ActiveFiring>,
 }
 
@@ -380,6 +452,7 @@ fn direction_word(direction: Direction) -> &'static str {
 pub struct SpikeEngine {
     host: String,
     account: String,
+    account_key: Option<String>,
     rules: Vec<RuleState>,
     windows: BTreeMap<WindowKey, PriceWindow>,
     standing: Standing,
@@ -392,12 +465,14 @@ pub struct SpikeEngine {
 }
 
 impl SpikeEngine {
-    /// `host` names this host instance in the firings it claims; `account` is the account the
-    /// engine runs (rules for other accounts are ignored).
-    pub fn new(host: &str, account: &str) -> Self {
+    /// `host` names this host instance in the firings it claims; `account` is the label the engine
+    /// runs and `account_key` its venue account's lease key. A rule runs here when its `accountKey`
+    /// is this key, or, carrying none, when its `account` is this label.
+    pub fn new(host: &str, account: &str, account_key: Option<&str>) -> Self {
         Self {
             host: host.to_owned(),
             account: account.to_owned(),
+            account_key: account_key.map(str::to_owned),
             rules: Vec::new(),
             windows: BTreeMap::new(),
             standing: Standing::Pending,
@@ -406,6 +481,13 @@ impl SpikeEngine {
             next_id: 1,
             firing_seq: 0,
             reported: BTreeSet::new(),
+        }
+    }
+
+    fn runs(&self, rule: &SpikeRule) -> bool {
+        match &rule.account_key {
+            Some(key) => self.account_key.as_ref() == Some(key),
+            None => rule.account == self.account,
         }
     }
 
@@ -433,7 +515,7 @@ impl SpikeEngine {
         let mut next: Vec<RuleState> = Vec::new();
         for parsed in parse_rules(rules) {
             let rule = match parsed {
-                Ok(rule) if rule.account == self.account => rule,
+                Ok(rule) if self.runs(&rule) => rule,
                 Ok(_) => continue,
                 Err(refusal) => {
                     self.report_refusal(&refusal, &mut steps);
@@ -464,6 +546,9 @@ impl SpikeEngine {
             let state = match previous {
                 Some(mut state) if state.rule == rule || same_run(&state.rule, &rule) => {
                     state.spent = state.spent || spent;
+                    if state.rule.updated_at != rule.updated_at {
+                        state.stale = false;
+                    }
                     state.rule = rule;
                     state
                 }
@@ -474,6 +559,7 @@ impl SpikeEngine {
                         crossed: true,
                         last_fired_at: state.last_fired_at,
                         spent,
+                        stale: false,
                         firing: state.firing.take(),
                         rule,
                     }
@@ -482,6 +568,7 @@ impl SpikeEngine {
                     crossed: true,
                     last_fired_at: None,
                     spent,
+                    stale: false,
                     firing: None,
                     rule,
                 },
@@ -583,6 +670,7 @@ impl SpikeEngine {
         now: f64,
     ) -> Vec<Step> {
         let mut steps = Vec::new();
+        self.expire(now, &mut steps);
         let mut changed: BTreeSet<WindowKey> = BTreeSet::new();
         for (key, window) in self.windows.iter_mut().filter(|(key, _)| key.0 == symbol) {
             window.feed(now);
@@ -640,7 +728,7 @@ impl SpikeEngine {
     }
 
     fn on_crossing(&mut self, index: usize, crossing: Crossing, now: f64, steps: &mut Vec<Step>) {
-        if self.rules[index].spent {
+        if self.rules[index].spent || self.rules[index].stale {
             return;
         }
         if let Err(reason) = self.eligibility(&self.rules[index], now) {
@@ -661,6 +749,7 @@ impl SpikeEngine {
             id: format!("{}:{}:{}", self.host, state.rule.id, self.firing_seq),
             rule_id: state.rule.id.clone(),
             armed_at: state.rule.armed_at.unwrap_or_default(),
+            rule_updated_at: state.rule.updated_at,
             host: self.host.clone(),
             repeat: state.rule.repeat,
             crossing,
@@ -719,23 +808,27 @@ impl SpikeEngine {
                 steps.push(Step::Event(event));
                 self.advance(index, view, now, &mut steps);
             }
-            RecordResult::ClaimedElsewhere => {
+            RecordResult::ClaimedElsewhere | RecordResult::RuleChanged => {
+                let reason = if result == RecordResult::RuleChanged {
+                    NotFiredReason::RuleChanged
+                } else {
+                    NotFiredReason::ClaimedElsewhere
+                };
                 let state = &mut self.rules[index];
                 let firing = state.firing.take().expect("claiming");
-                if state.rule.repeat == Repeat::Once {
+                if reason == NotFiredReason::RuleChanged {
+                    state.stale = true;
+                } else if state.rule.repeat == Repeat::Once {
                     state.spent = true;
                 }
                 let mut event = SpikeEvent::new(
                     SpikeEventKind::NotFired,
-                    messages::not_fired(
-                        &state.rule.symbol,
-                        NotFiredReason::ClaimedElsewhere.text(),
-                    ),
+                    messages::not_fired(&state.rule.symbol, reason.text()),
                 );
                 event.rule_id = Some(state.rule.id.clone());
                 event.firing_id = Some(firing.firing.id);
                 event.crossing = Some(firing.firing.crossing);
-                event.not_fired = Some(NotFiredReason::ClaimedElsewhere);
+                event.not_fired = Some(reason);
                 steps.push(Step::Event(event));
             }
             RecordResult::Failed => self.claim_failed(index, &mut steps),
@@ -791,7 +884,14 @@ impl SpikeEngine {
                 if matches!(spec, SpikeActionSpec::Close { .. })
                     && let Some(basis) = &active.basis
                 {
-                    if positions_of(view, &rule.symbol) != basis.positions {
+                    // size the close only once the view shows what the last market order left
+                    let lot = view
+                        .market(&rule.symbol)
+                        .map_or(0.0, |m| m.precision.amount);
+                    let shown = basis.expected.is_some_and(|expected| {
+                        legs_match(legs_of(view, &rule.symbol), expected, lot)
+                    });
+                    if shown {
                         active.basis = None;
                     } else if basis.deadline.is_some_and(|deadline| now >= deadline) {
                         stop(rule, active, "the position did not update in time", steps);
@@ -832,7 +932,8 @@ impl SpikeEngine {
             if action.execution() == PlannedExecution::Market {
                 active.basis = Some(PositionBasis {
                     order: id,
-                    positions: positions_of(view, &rule.symbol),
+                    before: legs_of(view, &rule.symbol),
+                    expected: None,
                     deadline: None,
                 });
             }
@@ -851,6 +952,7 @@ impl SpikeEngine {
     /// The account's positions changed: a firing waiting to size a `close` moves on.
     pub fn on_account(&mut self, view: &AccountView, now: f64) -> Vec<Step> {
         let mut steps = Vec::new();
+        self.expire(now, &mut steps);
         for index in 0..self.rules.len() {
             self.advance(index, view, now, &mut steps);
         }
@@ -866,6 +968,7 @@ impl SpikeEngine {
         now: f64,
     ) -> Vec<Step> {
         let mut steps = Vec::new();
+        self.expire(now, &mut steps);
         let Some(index) = self.rules.iter().position(|state| {
             state
                 .firing
@@ -888,11 +991,13 @@ impl SpikeEngine {
         let requested = order.action.size();
         let mut events: Vec<(SpikeEventKind, RuntimeMessage)> = Vec::new();
         let mut placed_action = false;
+        let mut accepted_size: Option<f64> = None;
         let mut unknown = false;
         let mut done = false;
         match (&order.pending, result) {
             (Pending::Placement, ActionResult::Placed { order_ids, sent }) => {
                 placed_action = true;
+                accepted_size = Some(sent);
                 if sent + 1e-12 < requested {
                     events.push((
                         SpikeEventKind::SizedDown,
@@ -928,6 +1033,7 @@ impl SpikeEngine {
             (Pending::Placement, ActionResult::Ended { filled, .. }) => {
                 // a market order the host reports as already filled
                 placed_action = true;
+                accepted_size = Some(filled);
                 if filled + 1e-12 < requested {
                     events.push((
                         SpikeEventKind::SizedDown,
@@ -993,7 +1099,10 @@ impl SpikeEngine {
         if let Some(basis) = firing.basis.as_mut()
             && basis.order == id
         {
-            if placed_action {
+            if let Some(size) = accepted_size {
+                basis.expected = basis
+                    .before
+                    .map(|before| expected_after(before, &order_action, size));
                 basis.deadline = Some(now + POSITION_WAIT_MS);
             } else {
                 // refused or unknown: nothing to wait for
@@ -1026,13 +1135,26 @@ impl SpikeEngine {
     /// Time passes: claim timeouts and limit expiries.
     pub fn tick(&mut self, view: &AccountView, now: f64) -> Vec<Step> {
         let mut steps = Vec::new();
+        self.expire(now, &mut steps);
+        for window in self.windows.values_mut() {
+            window.evict(now);
+        }
+        for index in 0..self.rules.len() {
+            self.advance(index, view, now, &mut steps);
+        }
+        steps
+    }
+
+    /// Claims and limits whose time is up. Every call runs it first, so a host whose timers are
+    /// throttled (a hidden tab) still meets each deadline at its next frame.
+    fn expire(&mut self, now: f64, steps: &mut Vec<Step>) {
         for index in 0..self.rules.len() {
             let Some(firing) = self.rules[index].firing.as_mut() else {
                 continue;
             };
             if let FiringStage::Claiming { deadline } = firing.stage {
                 if now >= deadline {
-                    self.claim_failed(index, &mut steps);
+                    self.claim_failed(index, steps);
                 }
                 continue;
             }
@@ -1056,13 +1178,6 @@ impl SpikeEngine {
                 }
             }
         }
-        for window in self.windows.values_mut() {
-            window.evict(now);
-        }
-        for index in 0..self.rules.len() {
-            self.advance(index, view, now, &mut steps);
-        }
-        steps
     }
 
     pub fn next_wake(&self) -> Option<f64> {
@@ -1140,5 +1255,96 @@ fn finish_if_done(state: &mut RuleState, steps: &mut Vec<Step>) {
         event.rule_id = Some(state.rule.id.clone());
         event.firing_id = Some(firing.firing.id);
         steps.push(Step::Event(event));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legs(long: f64, short: f64, hedged: bool) -> Legs {
+        Legs {
+            long,
+            short,
+            hedged,
+        }
+    }
+
+    fn action(kind: &str, side: OrderSide) -> SpikeAction {
+        let symbol = "BTCUSDT".to_owned();
+        let execution = PlannedExecution::Market;
+        match kind {
+            "reduce" => SpikeAction::ReduceOnly {
+                symbol,
+                side,
+                size: 0.0,
+                execution,
+            },
+            "open" => SpikeAction::Open {
+                symbol,
+                side,
+                size: 0.0,
+                execution,
+            },
+            _ => SpikeAction::Close {
+                symbol,
+                position_side: if side == OrderSide::Sell {
+                    PositionSide::Long
+                } else {
+                    PositionSide::Short
+                },
+                side,
+                size: 0.0,
+                execution,
+            },
+        }
+    }
+
+    #[test]
+    fn expected_legs_on_a_one_way_account() {
+        let long = legs(1.0, 0.0, false);
+        assert_eq!(
+            expected_after(long, &action("close", OrderSide::Sell), 0.4),
+            legs(0.6, 0.0, false)
+        );
+        // a reduce-only larger than the position stops at flat, never flips
+        assert_eq!(
+            expected_after(long, &action("reduce", OrderSide::Sell), 3.0),
+            legs(0.0, 0.0, false)
+        );
+        // an opening sell through a long flips it
+        assert_eq!(
+            expected_after(long, &action("open", OrderSide::Sell), 1.5),
+            legs(0.0, 0.5, false)
+        );
+        assert_eq!(
+            expected_after(legs(0.0, 0.0, false), &action("open", OrderSide::Buy), 0.5),
+            legs(0.5, 0.0, false)
+        );
+    }
+
+    #[test]
+    fn expected_legs_on_a_hedged_account() {
+        let both = legs(2.0, 1.0, true);
+        assert_eq!(
+            expected_after(both, &action("close", OrderSide::Buy), 1.0),
+            legs(2.0, 0.0, true)
+        );
+        assert_eq!(
+            expected_after(both, &action("open", OrderSide::Sell), 0.5),
+            legs(2.0, 1.5, true)
+        );
+        assert_eq!(
+            expected_after(both, &action("reduce", OrderSide::Sell), 0.5),
+            legs(1.5, 1.0, true)
+        );
+    }
+
+    #[test]
+    fn legs_match_within_half_a_lot() {
+        let expected = legs(0.5, 0.0, false);
+        assert!(legs_match(Some(legs(0.5004, 0.0, false)), expected, 0.001));
+        assert!(!legs_match(Some(legs(0.502, 0.0, false)), expected, 0.001));
+        assert!(!legs_match(None, expected, 0.001));
     }
 }
