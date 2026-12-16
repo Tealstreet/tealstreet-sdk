@@ -368,19 +368,34 @@ do not change requests, deadlines, retry policy, pacing or writes.
 
 ## Private auth refusal without a code
 
-Bybit refuses a private-WS `auth` whose `expires` has lapsed with
-`success:false` and no code (`ret_msg` "Params Error"). An auth signed before a
-frozen page or a stalled relay arrives that way (TEALSTREET-NEXT-ERM: an iOS
-freeze held it ~20 s against a 10 s expiry). A code-less refusal is therefore
-`stream.unavailable` at warn while the existing clock read and reconnect re-auth.
-It becomes `auth.rejected` only when the read after the previous refusal answered
-with Bybit's time (each refusal consumes that read, whichever product's traffic
-was selected when it settled), or on the third code-less refusal in a row whatever
-the reads did: a failed read re-auths on the same clock, which is no evidence
-against the key, but a private stream must never go silent. An accepted auth
-resets both.
-A refusal carrying a code stays `auth.rejected` at once, with its `venueCode`.
-HyroTrader keeps its own handshake rules below.
+Bybit refuses every private-WS `auth` with `success:false` and no code, live and
+Demo alike, so its words decide (probed 2026-12-16):
+
+- "Params Error" means the `expires` lapsed. Bybit checks it before reading the
+  key, so it says nothing about the key, even on a re-auth signed on Bybit's own
+  clock. An auth signed before a frozen page or a stalled relay arrives that way
+  (TEALSTREET-NEXT-ERM: an iOS freeze held it ~20 s against a 10 s expiry;
+  TEALSTREET-NEXT-ERT: Demo pages waking from sleep). It is
+  `stream.unavailable` at warn while the clock read and reconnect re-auth. The
+  third refusal in a row is reported once at error, still as
+  `stream.unavailable`, so a stream that stays down is never silent. A key that
+  is truly bad is still refused by REST with its code (10003).
+- "API key is invalid." is `auth.rejected` at once, with kind `authInvalid` and
+  no `venueCode`.
+- Any other code-less refusal is `stream.unavailable` at warn until it becomes
+  `auth.rejected`. That happens when the read after the previous refusal answered
+  with Bybit's time (each refusal consumes that read, whichever product's traffic
+  was selected when it settled), or on the third such refusal in a row whatever
+  the reads did: a failed read re-auths on the same clock, which is no evidence
+  against the key.
+
+Each code-less refusal's event carries `authRefusal` (`lapsed`, `keyInvalid` or
+`unrecognised`), never the key or account. safe-cex tags it `auth_refusal`, so
+Sentry tells the cases apart without reading the venue's words.
+
+An accepted auth resets the count. A refusal carrying a code stays
+`auth.rejected` at once, with its `venueCode`. HyroTrader keeps its own
+handshake rules below.
 
 ## HyroTrader auth refusal during admission
 

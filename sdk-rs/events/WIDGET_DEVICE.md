@@ -20,10 +20,12 @@ tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D
   not (it is null before iOS 26 and rotates).
 - `pushToken` is the WidgetKit push token (iOS 26+, delivered to the widget
   extension by `WidgetPushHandler`), lowercase hex, or null.
-- `accounts` are account digests from the Phase 0 account join: the
-  `accountDigest` field of the box's `account-signing-mode` acknowledgement, 64
-  lowercase hex, at most 64, in display order. Labels never go to the server;
-  the widget maps digests to labels itself.
+- `accounts` are `{digest, venue}` pairs, at most 64, in display order. `digest`
+  is the Phase 0 account join's `accountDigest` from the box's
+  `account-signing-mode` acknowledgement, 64 lowercase hex; `venue` is the
+  account's exchange id. The summary names an account no box has reported yet
+  with this venue; once a box reports it, the box's venue is shown. Labels never
+  go to the server; the widget maps digests to labels itself.
 - `privacy` is the device's report (below).
 - The server checks every frame with `WidgetClientFrame::validate` and answers
   `widget.error` `invalid` when it fails.
