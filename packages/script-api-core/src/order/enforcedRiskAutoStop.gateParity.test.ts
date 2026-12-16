@@ -361,6 +361,24 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
       expect(gateOf(cancelled, Long, add, options).auto).toMatchObject({ kind: 'price', sentSize: 0.136 });
     });
 
+    it("names no entry where its own partly filled entry's bracket binds: the tighten cannot move it", () => {
+      // review of #4348: auto stop loss owns every entry, but a partly filled one keeps its bracket at 43,463.1, so the
+      // stop never reaches the deepest entry; moving e2 nearer only makes it worse, cancelling it makes room
+      const add = marketAt(44_535, 0.136);
+      const options = { stopOrderId: 'whole' };
+      const base = heldWithOwnEntries();
+      for (const partly of ['e1', 'e2']) {
+        const book = { ...base, orders: base.orders.map((o) => (o.id === partly ? { ...o, filled: 0.1 } : o)) };
+        const auto = gateOf(book, Long, add, options).auto;
+        expect(auto).toMatchObject({ kind: 'none', reason: 'noFit' });
+        expect(auto).not.toHaveProperty('blockedBy');
+        const nearer = { ...book, orders: book.orders.map((o) => (o.id === 'e2' ? { ...o, price: 44_400 } : o)) };
+        expect(gateOf(nearer, Long, add, options).auto).not.toHaveProperty('blockedBy');
+        const cancelled = { ...book, orders: book.orders.filter((o) => o.id !== 'e2') };
+        expect(gateOf(cancelled, Long, add, options).auto).toMatchObject({ kind: 'price' });
+      }
+    });
+
     it('names what keeps the stop from sitting nearer when nothing fits (TEAL-736)', () => {
       const longAt = (size: number, maxLoss: number, orders: Order[] = [], reference = 50_000) =>
         enforcedRiskBook({

@@ -3983,13 +3983,22 @@ const searchAutoStop = (
     if (unknown) unknownAt.add(price);
     return fits;
   };
-  // The bound is named only where it is what binds (review of NX #11708): with every stop and entry bracket on the
-  // side at the nearest tick, the trader's too, it still loses more than the max. Where that fits, it is the stops and
-  // brackets the tighten leaves where they rest that bind, and moving or cancelling an entry for its price is no fix.
+  // The bound is named only where it is what binds (reviews of NX #11708 and #4348): with every stop and every entry
+  // bracket on the side at the nearest tick, the trader's and the ones the tighten cannot move (a partly filled or
+  // unread entry) too, it still loses more than the max. Where that fits, it is a stop or bracket left where it rests
+  // that binds, and moving or cancelling an entry for its price is no fix.
+  const fitsWithEveryBracket = (price: number) => {
+    if (!candidate) return fitsWith(price, {}).fits;
+    const { decision } = decideWithBracketOnly(
+      autoStopBookWith(book, side, price, undefined, true),
+      { ...candidate, attachedStop: price },
+      'cap',
+      true,
+    );
+    return decision.kind === 'allow' || decision.kind === 'fits';
+  };
   const blockedAt = (at: number): EnforcedRiskAutoStopBlock | undefined => {
-    if (at !== near) return undefined;
-    const ownsAll = options.ownsStop === undefined && options.ownsEntryBracket === undefined;
-    if (!ownsAll && fitsWith(at, {}).fits) return undefined;
+    if (at !== near || fitsWithEveryBracket(at)) return undefined;
     return { kind: deepest === reference ? 'market' : 'entry', price: deepest };
   };
   // Only the price that decides the answer names why nothing fit. A gate refusal no size changes is returned as the
@@ -4168,11 +4177,27 @@ const movesEntryBracket = (book: EnforcedRiskBook, side: PositionSide, price: nu
   return brackets.some((stop) => validPrice(stop) && (side === PositionSide.Long ? stop < price : stop > price));
 };
 
+/** An entry bracket the blame check moves: none shown or read, or one looser than `price`. */
+const bracketLooserOrUnshown = (book: EnforcedRiskBook, side: PositionSide, price: number, order: Order) => {
+  const brackets = [
+    validOrUndefined(order.stopLoss),
+    book.bracketStopOf?.(order) ?? undefined,
+    ...(book.knownStopsOf?.(order) ?? []),
+  ].filter((stop): stop is number => validPrice(stop));
+  return (
+    brackets.length === 0 ||
+    book.bracketUnreadOf?.(order) === true ||
+    brackets.some((stop) => (side === PositionSide.Long ? stop < price : stop > price))
+  );
+};
+
 const autoStopTightened = (
   book: EnforcedRiskBook,
   side: PositionSide,
   price: number,
   ownsEntryBracket?: EnforcedRiskAutoStopOptions['ownsEntryBracket'],
+  /** Every working entry's bracket looser than `price`, or unshown, is moved, movable or not: the blame check's world. */
+  everyEntry = false,
 ): EnforcedRiskBook => {
   const isLong = side === PositionSide.Long;
   const looser = (order: Order) => !validPrice(order.price) || (isLong ? order.price < price : order.price > price);
@@ -4188,10 +4213,11 @@ const autoStopTightened = (
       originals.set(moved, order);
       return moved;
     }
+    if (!isWorkingOpeningOrder(order, entrySide, book.legOf)) return order;
     if (
-      !isWorkingOpeningOrder(order, entrySide, book.legOf) ||
-      (ownsEntryBracket !== undefined && !ownsEntryBracket(order)) ||
-      !movesEntryBracket(book, side, price, order)
+      everyEntry
+        ? !bracketLooserOrUnshown(book, side, price, order)
+        : (ownsEntryBracket !== undefined && !ownsEntryBracket(order)) || !movesEntryBracket(book, side, price, order)
     )
       return order;
     const moved = { ...order, stopLoss: price };
@@ -4212,7 +4238,9 @@ const autoStopTightened = (
     ...(book.knownStopsOf || movedEntries.size > 0
       ? { knownStopsOf: (order: Order) => (movedEntries.has(order) ? [price] : book.knownStopsOf?.(original(order))) }
       : {}),
-    ...(bracketUnreadOf ? { bracketUnreadOf: (order: Order) => bracketUnreadOf(original(order)) } : {}),
+    ...(bracketUnreadOf
+      ? { bracketUnreadOf: (order: Order) => !movedEntries.has(order) && bracketUnreadOf(original(order)) }
+      : {}),
     ...(worstFillOf ? { worstFillOf: (order: Order) => worstFillOf(original(order)) } : {}),
     ...(entryStopReplacementOf
       ? { entryStopReplacementOf: (order: Order) => entryStopReplacementOf(original(order)) }
@@ -4238,8 +4266,16 @@ export const autoStopBook = (
   side: PositionSide,
   price: number,
   ownsEntryBracket?: EnforcedRiskAutoStopOptions['ownsEntryBracket'],
+): EnforcedRiskBook => autoStopBookWith(book, side, price, ownsEntryBracket, false);
+
+const autoStopBookWith = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  price: number,
+  ownsEntryBracket: EnforcedRiskAutoStopOptions['ownsEntryBracket'],
+  everyEntry: boolean,
 ): EnforcedRiskBook => {
-  const tightened = autoStopTightened(book, side, price, ownsEntryBracket);
+  const tightened = autoStopTightened(book, side, price, ownsEntryBracket, everyEntry);
   const position = sidePosition(book, side);
   if (!position || !(position.nativeSize > 0)) return tightened;
   const standalone = tightened.orders.filter(

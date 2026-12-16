@@ -344,15 +344,29 @@ pub(crate) fn search_auto_stop(
         fits
     };
     let near = first_tick_past(deepest, tick, is_long);
-    // The bound is named only where it is what binds (review of NX #11708): with every stop and
-    // entry bracket on the side at the nearest tick, the trader's too, it still loses more than the
-    // max. Where that fits, the stops and brackets the tighten leaves where they rest bind.
+    // The bound is named only where it is what binds (reviews of NX #11708 and #4348): with every
+    // stop and every entry bracket on the side at the nearest tick, the trader's and the ones the
+    // tighten cannot move (a partly filled or unread entry) too, it still loses more than the max.
+    // Where that fits, a stop or bracket left where it rests binds.
+    let fits_with_every_bracket = |price: f64| -> bool {
+        let Some(candidate) = &candidate else {
+            return fits_with(price, None, None).0;
+        };
+        let priced = Candidate {
+            attached_stop: Some(price),
+            ..candidate.clone()
+        };
+        let decision = decide_with_bracket_only(
+            &auto_stop_book_with(book, side, price, None, true),
+            &priced,
+            GateMode::Cap,
+            true,
+        )
+        .decision;
+        matches!(decision, Decision::Allow { .. } | Decision::Fits(_))
+    };
     let blocked_at = |at: f64| -> Option<AutoStopBlock> {
-        if at != near {
-            return None;
-        }
-        let owns_all = options.owns_stop.is_none() && options.owns_entry_bracket.is_none();
-        if !owns_all && fits_with(at, None, None).0 {
+        if at != near || fits_with_every_bracket(at) {
             return None;
         }
         Some(AutoStopBlock {
@@ -631,6 +645,37 @@ fn moves_entry_bracket(book: &Book, side: PositionSide, price: f64, order: &Rc<O
         })
 }
 
+/// TS: bracketLooserOrUnshown. An entry bracket the blame check moves: none shown or read, or one
+/// looser than `price`.
+fn bracket_looser_or_unshown(
+    book: &Book,
+    side: PositionSide,
+    price: f64,
+    order: &Rc<Order>,
+) -> bool {
+    let reserved = book.bracket_stop_of.as_ref().and_then(|of| of(order));
+    let known = book
+        .known_stops_of
+        .as_ref()
+        .and_then(|of| of(order))
+        .unwrap_or_default();
+    let brackets: Vec<f64> = valid_or_undefined(order.stop_loss)
+        .into_iter()
+        .chain(reserved.flatten())
+        .chain(known)
+        .filter(|stop| valid_price(Some(*stop)))
+        .collect();
+    brackets.is_empty()
+        || book.bracket_unread_of.as_ref().is_some_and(|of| of(order))
+        || brackets.iter().any(|stop| {
+            if side == PositionSide::Long {
+                *stop < price
+            } else {
+                *stop > price
+            }
+        })
+}
+
 type OriginalOf = Rc<dyn Fn(&Rc<Order>) -> Rc<Order>>;
 
 /// A hook the book lacks stays absent: some readers branch on whether the host supplied one.
@@ -650,6 +695,7 @@ pub(crate) fn auto_stop_tightened(
     side: PositionSide,
     price: f64,
     owns_entry_bracket: Option<&OwnsEntryBracket>,
+    every_entry: bool,
 ) -> Book {
     let is_long = side == PositionSide::Long;
     let looser = |order: &Order| {
@@ -680,10 +726,16 @@ pub(crate) fn auto_stop_tightened(
                 originals.push((moved.clone(), order.clone()));
                 return moved;
             }
-            if !is_working_opening_order(order, entry_side, book.leg_of.as_ref())
-                || owns_entry_bracket.is_some_and(|owns| !(owns.0)(BracketEntry::Order(order)))
-                || !moves_entry_bracket(book, side, price, order)
-            {
+            if !is_working_opening_order(order, entry_side, book.leg_of.as_ref()) {
+                return order.clone();
+            }
+            let moves = if every_entry {
+                bracket_looser_or_unshown(book, side, price, order)
+            } else {
+                !owns_entry_bracket.is_some_and(|owns| !(owns.0)(BracketEntry::Order(order)))
+                    && moves_entry_bracket(book, side, price, order)
+            };
+            if !moves {
                 return order.clone();
             }
             let moved = Rc::new(Order {
@@ -727,6 +779,12 @@ pub(crate) fn auto_stop_tightened(
                 }
             }) as OrderHook<Option<Option<f64>>>
         });
+    let bracket_unread_of = book.bracket_unread_of.clone().map(|inner| {
+        let original = original.clone();
+        let is_moved_entry = is_moved_entry.clone();
+        Rc::new(move |order: &Rc<Order>| !is_moved_entry(order) && inner(&original(order)))
+            as OrderHook<bool>
+    });
     let known_stops_of = (book.known_stops_of.is_some() || !moved_entries.is_empty()).then(|| {
         let inner = book.known_stops_of.clone();
         let original = original.clone();
@@ -743,7 +801,7 @@ pub(crate) fn auto_stop_tightened(
         native_remaining,
         bracket_stop_of,
         known_stops_of,
-        bracket_unread_of: remapped(&book.bracket_unread_of, &original),
+        bracket_unread_of,
         worst_fill_of: remapped(&book.worst_fill_of, &original),
         entry_stop_replacement_of: remapped(&book.entry_stop_replacement_of, &original),
         leg_of: remapped(&book.leg_of, &original),
@@ -752,15 +810,26 @@ pub(crate) fn auto_stop_tightened(
 }
 
 /// TS: autoStopBook. The book an opening is priced on once the host's tighten has landed (TEAL-621).
-// ports JS `!(a > b)`, which NaN satisfies
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn auto_stop_book(
     book: &Book,
     side: PositionSide,
     price: f64,
     owns_entry_bracket: Option<&OwnsEntryBracket>,
 ) -> Book {
-    let tightened = auto_stop_tightened(book, side, price, owns_entry_bracket);
+    auto_stop_book_with(book, side, price, owns_entry_bracket, false)
+}
+
+/// TS: autoStopBookWith.
+// ports JS `!(a > b)`, which NaN satisfies
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+fn auto_stop_book_with(
+    book: &Book,
+    side: PositionSide,
+    price: f64,
+    owns_entry_bracket: Option<&OwnsEntryBracket>,
+    every_entry: bool,
+) -> Book {
+    let tightened = auto_stop_tightened(book, side, price, owns_entry_bracket, every_entry);
     let Some(position) = side_position(book, side).filter(|position| position.native_size > 0.0)
     else {
         return tightened;
