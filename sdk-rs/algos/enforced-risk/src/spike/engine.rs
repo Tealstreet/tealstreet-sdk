@@ -39,7 +39,7 @@ pub enum Standing {
     Off,
 }
 
-/// A firing as the settings record stores it.
+/// A claimed firing, as `GET /api/spike-triggers/firings` returns a `spike_trigger_firings` row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredFiring {
@@ -51,7 +51,7 @@ pub struct StoredFiring {
     pub host: Option<String>,
 }
 
-/// `trade.spikeTriggerFirings`: per rule id, its firings.
+/// The firings read for the rules: per rule id, newest first.
 pub type Firings = BTreeMap<String, Vec<StoredFiring>>;
 
 /// What crossed: the move, the window extreme it moved from and the price of the crossing sample.
@@ -516,7 +516,7 @@ impl SpikeEngine {
         self.standing = standing;
     }
 
-    /// The stored rules (each parsed on its own) and the firing record. A rule that changed starts
+    /// The stored rules (each parsed on its own) and the firings read for them. A rule that changed starts
     /// over; one disarmed or removed mid-firing sends nothing more and cancels its resting limits.
     pub fn configure(
         &mut self,
