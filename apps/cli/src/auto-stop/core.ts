@@ -1,0 +1,165 @@
+// The Auto SL policy the CLI hosts: the enforced-risk crate's `AutoStopMaintainer` (combined wasm engine, TEAL-751;
+// `sdk-rs/algos/enforced-risk/src/js/maintainer.rs`). Every plan, price, warning and recheck is the crate's. This
+// file only types the JSON boundary and wraps the wasm class, so the driver and its tests talk to an interface.
+
+import { decodeWire, encodeWire } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
+import type {
+  CliAdmitOutcome,
+  CliGateBase,
+  CliGateOrder,
+  CliRunningChase,
+  CliRunningTwap,
+  CliTradeSpec,
+  EnforcedRiskPlannedStops,
+  EnforcedRiskReservations,
+} from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
+import type { Market, Order, OrderSide, Position } from '@tealstreet/safe-cex/src/types';
+
+export type AutoStopSide = 'long' | 'short';
+
+/** The account's store as one call reads it (crate `ViewData`). */
+export interface AutoStopStoreView {
+  readonly exchangeName: string;
+  readonly orders: readonly Order[];
+  /** The store's rows as they are; the crate reads each one's `liquidationPrice`. */
+  readonly positions: readonly Position[];
+  readonly positionsLoaded: boolean;
+  readonly positionsComplete: boolean;
+  readonly ordersLoaded: boolean;
+  readonly nativeRemaining: Readonly<Record<string, number>>;
+  /** What the store shows per symbol the call may visit; the crate builds each live book from it. */
+  readonly trades: Readonly<Record<string, CliTradeSpec>>;
+  readonly plannedStops?: EnforcedRiskPlannedStops;
+  readonly sentBrackets?: Readonly<Record<string, { readonly long?: number; readonly short?: number }>>;
+  readonly ledger?: EnforcedRiskReservations;
+  readonly chases?: readonly CliRunningChase[];
+  readonly twaps?: readonly CliRunningTwap[];
+}
+
+/** The crate's runtime message (`riskText`): the English text is what the host prints. */
+export interface AutoStopMessage {
+  readonly key: string;
+  readonly text: string;
+  readonly params?: unknown;
+}
+
+export type AutoStopAction =
+  | { readonly kind: 'amend'; readonly order: Order; readonly price?: number; readonly amount?: number }
+  | {
+      readonly kind: 'placeStop';
+      readonly symbol: string;
+      readonly side: OrderSide;
+      readonly price: number;
+      /** 0 is a Full stop. */
+      readonly amount: number;
+      readonly reduceOnly?: true;
+      /** Sent as the order's client id when the crate names one. */
+      readonly clientOrderId?: string;
+    }
+  | { readonly kind: 'cancel'; readonly orders: readonly Order[] };
+
+/** How a send ended; `poll` answers a `wait`. */
+export type AutoStopSendResult =
+  | { readonly kind: 'done'; readonly ids: readonly string[] }
+  | { readonly kind: 'failed'; readonly message: string; readonly mayHaveTakenEffect: boolean }
+  | { readonly kind: 'accountChanged' }
+  | { readonly kind: 'poll' };
+
+export type AutoStopStep =
+  | { readonly send: AutoStopAction; readonly symbol: string; readonly side: AutoStopSide }
+  /** Look at the store again this many ms later, then answer `poll`. */
+  | { readonly wait: number }
+  | {
+      readonly finished: true;
+      /** A tighten that could not move the stops: the opening is refused with this message. */
+      readonly refused?: AutoStopMessage;
+      /** The login ended while it ran. */
+      readonly retired?: true;
+    };
+
+export type AutoStopEvent =
+  | { readonly kind: 'warn'; readonly m: string; readonly message: AutoStopMessage }
+  | { readonly kind: 'clearWarning'; readonly m: string }
+  | { readonly kind: 'nearLiquidation'; readonly m: string; readonly message: AutoStopMessage }
+  | { readonly kind: 'recheckAfter'; readonly k: string; readonly delayMs: number; readonly account?: string }
+  | { readonly kind: 'cancelRecheck'; readonly k: string; readonly account?: string };
+
+/** The raw stored records the maintainer reads: the mode, and what the server keeps per side. */
+export interface AutoStopCoreSettings {
+  readonly mode: unknown;
+  readonly owned: unknown;
+  readonly frozen: unknown;
+  readonly excluded: unknown;
+}
+
+interface RunContext {
+  readonly view: AutoStopStoreView;
+  readonly now: number;
+  readonly settingsCurrent: boolean;
+}
+
+/** `owner` and `lifetime` are what the crate builds the TS-shaped side keys from (`k`, `m`). */
+interface RunOwner {
+  readonly account: string;
+  readonly owner: string;
+  readonly lifetime: number;
+}
+
+export interface AutoStopCore {
+  setSettings(settings: AutoStopCoreSettings): void;
+  /** One account round, every side planned before any applies; its first step. One run at a time. */
+  beginRound(input: RunOwner & RunContext): AutoStopStep;
+  /** `{account, market, exchangeName, side?}`: Auto SL governs that market (and side) here. */
+  active(input: {
+    readonly account: string;
+    readonly market: Market;
+    readonly exchangeName: string;
+    readonly side?: AutoStopSide;
+  }): boolean;
+  /** The pre-entry tighten for `order`, its legs priced from `trade` as `cliAdmitOrder` prices them. */
+  beginTighten(
+    input: RunOwner &
+      RunContext & {
+        readonly order: CliGateOrder;
+        readonly trade: CliTradeSpec;
+        readonly settingsBehindPush?: boolean;
+      },
+  ): AutoStopStep;
+  /** `cliAdmitOrder` under this process's Auto SL state. */
+  admitOrder(input: CliGateBase & { readonly order: CliGateOrder }): CliAdmitOutcome;
+  /** How the last step ended, and the store as it is now: the next step. */
+  resolve(input: RunContext & { readonly result: AutoStopSendResult }): AutoStopStep;
+  takeEvents(): AutoStopEvent[];
+  free(): void;
+}
+
+/** The wasm-bindgen class (`sdk-rs/hosts/wasm/js/engine.d.mts`): JSON strings both ways. */
+export interface WasmAutoStopMaintainer {
+  setSettings(json: string): void;
+  active(json: string): boolean;
+  admitOrder(json: string): string;
+  beginRound(json: string): string;
+  beginTighten(json: string): string;
+  resolve(json: string): string;
+  takeEvents(): string;
+  free(): void;
+}
+
+export type WasmAutoStopMaintainerClass = new (json: string) => WasmAutoStopMaintainer;
+
+export const wrapWasmMaintainer = (
+  Class: WasmAutoStopMaintainerClass,
+  settings: AutoStopCoreSettings,
+): AutoStopCore => {
+  const inner = new Class(encodeWire(settings));
+  return {
+    setSettings: (next) => inner.setSettings(encodeWire(next)),
+    active: (input) => inner.active(encodeWire(input)),
+    admitOrder: (input) => decodeWire(inner.admitOrder(encodeWire(input))),
+    beginRound: (input) => decodeWire(inner.beginRound(encodeWire(input))),
+    beginTighten: (input) => decodeWire(inner.beginTighten(encodeWire(input))),
+    resolve: (input) => decodeWire(inner.resolve(encodeWire(input))),
+    takeEvents: () => decodeWire(inner.takeEvents()),
+    free: () => inner.free(),
+  };
+};

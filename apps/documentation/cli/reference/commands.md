@@ -820,6 +820,39 @@ Defined in [Safety](./safety.md). Listed here:
 - `budget` — cumulative notional cap (`budget $5000` / `budget off` / `budget reset`)
 - `whitelist` / `unwhitelist`
 
+### `risk` {#risk}
+
+Shows the [enforced risk](./safety.md#enforced-risk-mode) settings the CLI
+applies to your orders: whether the mode is on, the max loss, the slippage
+buffer, whether Auto SL is on, the policy of each saved account (the global
+max loss, its own max loss, or exempt) and how long ago the settings were read.
+Read-only; change the settings in the web app.
+
+| Command       | Does                                    |
+| ------------- | --------------------------------------- |
+| `risk`        | Same as `risk status`                   |
+| `risk status` | Print the settings and how old they are |
+
+### `autosl` {#autosl}
+
+Shows and switches [Auto SL](./safety.md#auto-sl) (automatic stop loss), the
+enforced-risk setting that keeps a stop at your max loss on every open
+position. The setting is synced: turning it on or off here turns it on or off
+on every device.
+
+| Command         | Does                                                                                                                                                           |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `autosl`        | Same as `autosl status`                                                                                                                                        |
+| `autosl status` | The setting, then per enabled account whether this CLI maintains it, another device does, or it is waiting for the lease, and the last stop it placed or moved |
+| `autosl on`     | Turn Auto SL on for every device                                                                                                                               |
+| `autosl off`    | Turn it off for every device. Stops already placed stay where they are                                                                                         |
+
+`autosl on` / `autosl off` change your synced settings, so they can only be
+typed at the CLI prompt or run as `tealstreet autosl on|off`; a webhook body or
+a web-tab command cannot run them. If your settings changed on another device
+since the CLI last read them, the change is refused; check `risk status` and
+try again.
+
 ---
 
 ## Watch modes &nbsp; _(standalone-only)_
@@ -951,6 +984,12 @@ REPL. With a subcommand, it runs one-shot.
 | `update`                                                                              | —                     | `-c` / `--check` for check-only                                                      |
 | `logs`                                                                                | `log`                 | `-c` / `--clear`, `-n <N>` lines                                                     |
 | `commands`                                                                            | —                     | Every shell and trading command; `--json` for the full machine-readable catalog      |
+| `autosl [status\|on\|off]`                                                            | —                     | Show [Auto SL](#autosl), or turn it on or off for every device                       |
+| `risk [status]`                                                                       | —                     | Show the [enforced risk](#risk) settings the CLI applies                             |
+
+> **`tealstreet autosl status` only reads the setting.** Auto SL is
+> maintained by the interactive CLI (and your other devices), never by a
+> shell command, so it reports no lease standing.
 
 > **`tealstreet tasks` is different from REPL `tasks`.** Top-level reads
 > persisted task records from `~/.tealstreet/tasks.json`. REPL `tasks` lists

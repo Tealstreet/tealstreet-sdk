@@ -1,15 +1,16 @@
 // The signed-in user's synced enforced-risk setting (`trade.enforcedRiskMode`, TEAL-471), read through the CLI's
-// own login so cli-core's gate can enforce it on CLI orders. The last good read is kept on disk per user: an
-// outage or an expired login must never switch an enabled mode off, and a one-shot command runs against it.
+// own login so cli-core's gate can enforce it on CLI orders and the REPL can run Auto SL (TEAL-751). The last good
+// read is kept on disk per user: an outage or an expired login must never switch an enabled mode off, and a
+// one-shot command runs against it. Defaults are the crate's (`withEnforcedRiskDefaults`), applied when read.
 
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 
 import type { CliEnforcedRiskSettingsRead } from '@tealstreet/cli-core';
-import type {
-  EnforcedRiskModeSettings,
-  EnforcedRiskPlannedStops,
-} from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
-import { withEnforcedRiskDefaults } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
+import {
+  withEnforcedRiskDefaults,
+  type EnforcedRiskModeSettings,
+  type EnforcedRiskPlannedStops,
+} from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 import { getAuthState, getProxyTokenFromConfig, getTealstreetApiBaseUrl } from './auth';
 import { logger } from './logger';
 import { getStorageEpoch, getStoragePath, onStorageOwnerChange } from './storage-context';
@@ -18,12 +19,25 @@ const ROUTE = '/api/cli/enforced-risk';
 const FILE = 'enforced-risk.json';
 /** A command older than this re-reads first; the REPL refreshes in the background well inside it. */
 export const ENFORCED_RISK_MAX_AGE_MS = 30_000;
+/** Auto SL writes nothing on a read older than this (TEAL-647's freshness rule, as the CLI applies it). */
+export const ENFORCED_RISK_CURRENT_MS = 60_000;
 const REFRESH_MS = 20_000;
 const TIMEOUT_MS = 3_000;
+/** The companion server route's optimistic-concurrency header (TEAL-647 critical revisions). */
+export const CRITICAL_BASE_HEADER = 'X-Tealstreet-Critical-Base';
 
-interface Stored {
-  readonly settings: EnforcedRiskModeSettings;
+/** One read as the server sent it: the stored values are kept raw, so the crate applies the defaults. */
+export interface EnforcedRiskPayload {
+  /** The raw stored `trade.enforcedRiskMode`, null for a user who never saved it. */
+  readonly rawMode: unknown;
   readonly plannedStops: EnforcedRiskPlannedStops;
+  /** The raw stored Auto SL exclusions; absent from servers that predate them. */
+  readonly excluded: unknown;
+  /** The settings' critical revision, when the server publishes it. */
+  readonly revision?: number;
+}
+
+interface Stored extends EnforcedRiskPayload {
   readonly readAt: number;
 }
 
@@ -31,31 +45,39 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 let cached: { epoch: number; stored: Stored | null } | null = null;
+let parsed: { stored: Stored; settings: EnforcedRiskModeSettings } | null = null;
 /** When the last read finished, either way: a command never waits on a read while one finished this recently. */
 let lastSettledAt = 0;
 let inFlight: Promise<void> | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
+/** A revision the gateway pushed (or a resync, `Infinity`) that no landed read has caught up with yet. */
+let pushed: { revision: number; at: number } | null = null;
+const changeListeners = new Set<() => void>();
 
 onStorageOwnerChange(() => {
   cached = null;
+  parsed = null;
   lastSettledAt = 0;
+  pushed = null;
   // the previous user's read is discarded when it lands; the next command must start its own
   inFlight = null;
 });
 
 /**
- * Settings and planned stops from a response body or the stored file; defaults applied field by field. The body
- * must carry `enforcedRiskMode` (an object, or null for a user who never saved it): anything else, an error body
- * included, is not a reading and must not overwrite an enabled one.
+ * One reading from a response body or the stored file. The body must carry `enforcedRiskMode` (an object, or null
+ * for a user who never saved it): anything else, an error body included, is not a reading and must not overwrite an
+ * enabled one.
  */
-export const parseEnforcedRiskPayload = (raw: unknown): Omit<Stored, 'readAt'> | null => {
+export const parseEnforcedRiskPayload = (raw: unknown): EnforcedRiskPayload | null => {
   if (!isRecord(raw) || !('enforcedRiskMode' in raw)) return null;
   if (raw.enforcedRiskMode !== null && !isRecord(raw.enforcedRiskMode)) return null;
   return {
-    settings: withEnforcedRiskDefaults(raw.enforcedRiskMode),
+    rawMode: raw.enforcedRiskMode,
     plannedStops: (isRecord(raw.enforcedRiskPlannedStops)
       ? raw.enforcedRiskPlannedStops
       : {}) as EnforcedRiskPlannedStops,
+    excluded: raw.enforcedRiskAutoStopExcluded ?? null,
+    ...(typeof raw.revision === 'number' && Number.isFinite(raw.revision) ? { revision: raw.revision } : {}),
   };
 };
 
@@ -67,8 +89,8 @@ const load = (): Stored | null => {
     const path = getStoragePath(FILE);
     if (existsSync(path)) {
       const raw = JSON.parse(readFileSync(path, 'utf-8')) as unknown;
-      const parsed = parseEnforcedRiskPayload(raw);
-      if (parsed && isRecord(raw) && typeof raw.readAt === 'number') stored = { ...parsed, readAt: raw.readAt };
+      const payload = parseEnforcedRiskPayload(raw);
+      if (payload && isRecord(raw) && typeof raw.readAt === 'number') stored = { ...payload, readAt: raw.readAt };
     }
   } catch (error) {
     logger.warn(`enforced risk: stored setting unreadable: ${error instanceof Error ? error.message : String(error)}`);
@@ -82,27 +104,100 @@ const save = (stored: Stored): void => {
   writeFileSync(
     getStoragePath(FILE),
     JSON.stringify(
-      { enforcedRiskMode: stored.settings, enforcedRiskPlannedStops: stored.plannedStops, readAt: stored.readAt },
+      {
+        enforcedRiskMode: stored.rawMode,
+        enforcedRiskPlannedStops: stored.plannedStops,
+        enforcedRiskAutoStopExcluded: stored.excluded,
+        ...(stored.revision !== undefined ? { revision: stored.revision } : {}),
+        readAt: stored.readAt,
+      },
       null,
       2,
     ),
   );
+  for (const listener of [...changeListeners]) {
+    try {
+      listener();
+    } catch (error) {
+      logger.warn(`enforced risk: change listener threw: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+};
+
+/** The crate's settings for a stored read, parsed once per read. Throws while the engine is not loaded. */
+const settingsOf = (stored: Stored): EnforcedRiskModeSettings => {
+  if (parsed?.stored !== stored) parsed = { stored, settings: withEnforcedRiskDefaults(stored.rawMode) };
+  return parsed.settings;
 };
 
 /** What cli-core's gate reads. Never signed in, or never read for this user: off. */
 export const readEnforcedRiskSettings = (): CliEnforcedRiskSettingsRead => {
   if (getAuthState().state === 'not_logged_in') return { status: 'off' };
   const stored = load();
-  return stored ? { status: 'known', settings: stored.settings, plannedStops: stored.plannedStops } : { status: 'off' };
+  return stored
+    ? { status: 'known', settings: settingsOf(stored), plannedStops: stored.plannedStops }
+    : { status: 'off' };
 };
+
+/** What the Auto SL maintainer and `risk status` read: the raw stored records beside the crate's settings. */
+export interface EnforcedRiskSnapshot {
+  readonly settings: EnforcedRiskModeSettings;
+  readonly rawMode: unknown;
+  readonly plannedStops: EnforcedRiskPlannedStops;
+  readonly excluded: unknown;
+  readonly revision?: number;
+  readonly readAt: number;
+}
+
+export const readEnforcedRiskSnapshot = (): EnforcedRiskSnapshot | null => {
+  if (getAuthState().state === 'not_logged_in') return null;
+  const stored = load();
+  return stored ? { ...stored, settings: settingsOf(stored) } : null;
+};
+
+/** Called after every read that landed, for the current user. */
+export const onEnforcedRiskSettingsChanged = (listener: () => void): (() => void) => {
+  changeListeners.add(listener);
+  return () => changeListeners.delete(listener);
+};
+
+/** `settings.changed {revision}` from news-gateway: Auto SL holds its writes until a read at least this new lands. */
+export const noteEnforcedRiskRevisionPushed = (revision: number): void => {
+  const stored = load();
+  if (stored?.revision !== undefined && stored.revision >= revision) return;
+  if (pushed && pushed.revision >= revision) return;
+  pushed = { revision, at: Date.now() };
+  void refreshEnforcedRiskSettings();
+};
+
+/** `settings.resync`: a revision may have been missed, so the next landed read is the first current one. */
+export const noteEnforcedRiskSettingsResync = (): void => {
+  pushed = { revision: Number.POSITIVE_INFINITY, at: Date.now() };
+  void refreshEnforcedRiskSettings();
+};
+
+/**
+ * Whether Auto SL may write on the stored read (TEAL-647): one exists, landed within `ENFORCED_RISK_CURRENT_MS`,
+ * and no pushed revision is newer than it.
+ */
+export const enforcedRiskSettingsCurrent = (now = Date.now()): boolean => {
+  const stored = load();
+  if (!stored || now - stored.readAt > ENFORCED_RISK_CURRENT_MS) return false;
+  return pushed === null;
+};
+
+/** A pushed revision (or a resync) no landed read has caught up with yet. */
+export const enforcedRiskSettingsBehindPush = (): boolean => pushed !== null;
 
 let warnedEpoch: number | null = null;
 
 export const __resetEnforcedRiskSettingsForTest = (): void => {
   cached = null;
+  parsed = null;
   lastSettledAt = 0;
   inFlight = null;
   warnedEpoch = null;
+  pushed = null;
 };
 
 /**
@@ -116,6 +211,17 @@ const readFailed = (reason: string, epoch: number): void => {
   console.warn(`Enforced risk mode setting could not be read (${reason}); it is not enforced until a read succeeds.`);
 };
 
+/** A read that landed: it clears a pushed revision it caught up with, or any push older than the read itself. */
+const landed = (payload: EnforcedRiskPayload, startedAt: number): void => {
+  save({ ...payload, readAt: Date.now() });
+  if (!pushed) return;
+  const caughtUp =
+    payload.revision !== undefined && Number.isFinite(pushed.revision)
+      ? payload.revision >= pushed.revision
+      : startedAt >= pushed.at;
+  if (caughtUp) pushed = null;
+};
+
 /** One read from the server. A failure keeps the last good read; it never clears it. */
 export function refreshEnforcedRiskSettings(): Promise<void> {
   if (inFlight) return inFlight;
@@ -127,6 +233,7 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
     readFailed('your login has expired; run login', epoch);
     return Promise.resolve();
   }
+  const startedAt = Date.now();
   const pending = (async () => {
     try {
       const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
@@ -136,17 +243,20 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
       // a server that predates the route answers 404: nothing is enforced, which the trader is told like any failure
       if (response.status === 404) return readFailed('the server does not publish it yet', epoch);
       if (!response.ok) return readFailed(`the server answered ${response.status}`, epoch);
-      const parsed = parseEnforcedRiskPayload(await response.json().catch(() => null));
-      if (!parsed) return readFailed('the server answer was unreadable', epoch);
+      const payload = parseEnforcedRiskPayload(await response.json().catch(() => null));
+      if (!payload) return readFailed('the server answer was unreadable', epoch);
       // a login change while the read was out belongs to the previous user
       if (getStorageEpoch() !== epoch) return;
-      save({ ...parsed, readAt: Date.now() });
+      landed(payload, startedAt);
     } catch (error) {
       readFailed(error instanceof Error ? error.message : String(error), epoch);
     }
   })().finally(() => {
     if (inFlight === pending) inFlight = null;
-    if (getStorageEpoch() === epoch) lastSettledAt = Date.now();
+    if (getStorageEpoch() !== epoch) return;
+    lastSettledAt = Date.now();
+    // a push that arrived while this read was out is answered by the next read, not the 20 s refresh
+    if (pushed && startedAt < pushed.at) void refreshEnforcedRiskSettings();
   });
   inFlight = pending;
   return pending;
@@ -160,6 +270,62 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
 export async function refreshEnforcedRiskSettingsIfStale(): Promise<void> {
   if (Date.now() - lastSettledAt <= ENFORCED_RISK_MAX_AGE_MS) return;
   await (inFlight ?? refreshEnforcedRiskSettings());
+}
+
+export type SetAutoStopLossResult = { readonly ok: true } | { readonly ok: false; readonly message: string };
+
+/**
+ * Turns the user's synced Auto SL setting on or off, through the CLI's login. The write names the revision it was
+ * based on, so a change made on another device meanwhile is refused rather than overwritten.
+ */
+export async function setAutoStopLoss(on: boolean): Promise<SetAutoStopLossResult> {
+  const auth = getAuthState().state;
+  const token = getProxyTokenFromConfig();
+  if (auth === 'not_logged_in' || !token) return { ok: false, message: 'Not logged in. Run "login" first.' };
+  if (auth !== 'signed_in') return { ok: false, message: 'Your login has expired. Run "login" first.' };
+  await refreshEnforcedRiskSettingsIfStale();
+  const base = load()?.revision;
+  const epoch = getStorageEpoch();
+  let response: Response;
+  try {
+    response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
+      method: 'PATCH',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        ...(base !== undefined ? { [CRITICAL_BASE_HEADER]: String(base) } : {}),
+      },
+      body: JSON.stringify({ autoStopLoss: on }),
+      signal: AbortSignal.timeout(TIMEOUT_MS * 2),
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      message: `Auto SL could not be changed (${error instanceof Error ? error.message : String(error)}). Check "autosl status" before trying again.`,
+    };
+  }
+  if (getStorageEpoch() !== epoch) return { ok: false, message: 'Your login changed while Auto SL was being changed.' };
+  if (response.status === 404)
+    return {
+      ok: false,
+      message: 'This server cannot change Auto SL from the CLI yet. Change it in the web app settings instead.',
+    };
+  if (response.status === 409 || response.status === 412) {
+    await refreshEnforcedRiskSettings();
+    return {
+      ok: false,
+      message: 'Your enforced risk settings changed on another device. Check "risk status" and try again.',
+    };
+  }
+  if (response.status === 401 || response.status === 403)
+    return { ok: false, message: 'The server refused your login. Run "login" and try again.' };
+  if (!response.ok)
+    return { ok: false, message: `Auto SL could not be changed (the server answered ${response.status}).` };
+  // the answer may carry the new settings; either way a fresh read confirms what is stored now
+  const payload = parseEnforcedRiskPayload(await response.json().catch(() => null));
+  if (payload && getStorageEpoch() === epoch) landed(payload, Date.now());
+  else await refreshEnforcedRiskSettings();
+  return { ok: true };
 }
 
 /** REPL only: keep the setting fresh in the background. Unref'd, so it never holds the process open. */

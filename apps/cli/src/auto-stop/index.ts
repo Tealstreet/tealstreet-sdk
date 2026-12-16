@@ -1,0 +1,153 @@
+// The REPL's Auto SL session: one news-gateway socket (lease + settings revisions), the lease contenders and the
+// driver, built for the signed-in user. Started from `startRepl` only, like the hosted-webhook relay: one-shot
+// commands never open the socket and never maintain. A login change tears it down (releasing every lease while the
+// old login's socket is still up) and builds it again for the new user.
+
+import type { ExchangeLike, RelaySocket } from '@tealstreet/cli-core';
+import type { CliAdmitOutcome } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
+import { getProxyTokenFromConfig } from '../auth';
+import {
+  enforcedRiskSettingsBehindPush,
+  enforcedRiskSettingsCurrent,
+  noteEnforcedRiskRevisionPushed,
+  noteEnforcedRiskSettingsResync,
+  onEnforcedRiskSettingsChanged,
+  readEnforcedRiskSnapshot,
+} from '../enforced-risk-settings';
+import { loadBundledRustEngine, autoStopMaintainerClass } from '../rust-engine';
+import { getStorageEpoch, getStorageOwner, isStorageSessionCurrent, onStorageOwnerChange } from '../storage-context';
+import { wrapWasmMaintainer, type AutoStopSide } from './core';
+import { createGatewaySocket, type GatewayFrame, type GatewaySocket, type GatewayStatus } from './gateway';
+import { autoStopDeviceId, createAutoStopLeases, type AutoStopLeases } from './lease';
+import { createAutoStopDriver, type AutoStopDriver, type CliAdmitInput, type MaintainedAccount } from './maintainer';
+
+export interface AutoStopSessionOptions {
+  readonly accounts: () => MaintainedAccount[];
+  readonly warn: (text: string) => void;
+  readonly createSocket?: (url: string) => RelaySocket;
+}
+
+interface Session {
+  readonly gateway: GatewaySocket;
+  readonly leases: AutoStopLeases;
+  readonly driver: AutoStopDriver;
+  readonly dispose: () => void;
+}
+
+let session: Session | null = null;
+let lastOptions: AutoStopSessionOptions | null = null;
+
+const build = (opts: AutoStopSessionOptions): Session => {
+  const epoch = getStorageEpoch();
+  const deviceId = autoStopDeviceId();
+  const gateway = createGatewaySocket({
+    url: process.env.TEALSTREET_NEWS_WS_URL,
+    createSocket: opts.createSocket,
+    getToken: getProxyTokenFromConfig,
+  });
+  const leases = createAutoStopLeases({ gateway, deviceId: () => deviceId });
+  let engineLoad: Promise<unknown> | undefined;
+  const driver = createAutoStopDriver({
+    leases,
+    createCore: (settings) => {
+      const Class = autoStopMaintainerClass();
+      if (Class) return wrapWasmMaintainer(Class, settings);
+      if (engineLoad) return undefined;
+      engineLoad = loadBundledRustEngine().then(
+        () => driver.sync(),
+        (error: unknown) =>
+          opts.warn(`Auto stop loss could not load its engine: ${(error as Error)?.message ?? error}`),
+      );
+      return 'loading';
+    },
+    accounts: opts.accounts,
+    readSettings: readEnforcedRiskSnapshot,
+    settingsCurrent: () => enforcedRiskSettingsCurrent(),
+    settingsBehindPush: enforcedRiskSettingsBehindPush,
+    owner: () => getStorageOwner() ?? '',
+    lifetime: () => epoch,
+    sessionCurrent: () => isStorageSessionCurrent(epoch),
+    warn: opts.warn,
+  });
+  const onSettingsFrame = (frame: GatewayFrame) => {
+    if (frame.type === 'settings.changed' && typeof frame.revision === 'number')
+      noteEnforcedRiskRevisionPushed(frame.revision);
+    else if (frame.type === 'settings.resync') noteEnforcedRiskSettingsResync();
+  };
+  const onStatus = (status: GatewayStatus) => {
+    if (status === 'authed') gateway.send({ type: 'settings.subscribe' });
+  };
+  const offFrames = gateway.subscribeFrames('settings.', onSettingsFrame);
+  const offStatus = gateway.subscribeStatus(onStatus);
+  const offSettings = onEnforcedRiskSettingsChanged(() => driver.sync());
+  gateway.start();
+  driver.start();
+  return {
+    gateway,
+    leases,
+    driver,
+    dispose: () => {
+      // releases go out on the socket before it closes, so another device takes over at once
+      driver.stop();
+      leases.leaveAll();
+      leases.dispose();
+      offFrames();
+      offStatus();
+      offSettings();
+      gateway.stop();
+    },
+  };
+};
+
+/** REPL only. Signed out, the socket waits for a token; nothing is maintained without a current settings read. */
+export function startAutoStop(opts: AutoStopSessionOptions): void {
+  lastOptions = opts;
+  if (session) return;
+  session = build(opts);
+}
+
+export function stopAutoStop(): void {
+  session?.dispose();
+  session = null;
+}
+
+function restartAutoStop(): void {
+  if (!session || !lastOptions) return;
+  stopAutoStop();
+  startAutoStop(lastOptions);
+}
+
+onStorageOwnerChange(restartAutoStop);
+
+/** Whether Auto SL governs the order's side in this process. Outside the REPL (no maintainer) it is false. */
+export const autoStopActive = (exchange: ExchangeLike, account: string, symbol: string, side: AutoStopSide): boolean =>
+  session?.driver.active(exchange, account, symbol, side) ?? false;
+
+/**
+ * The gate's path for an order Auto SL governs: the pre-entry tighten (on this device, whatever its lease standing),
+ * then the crate's admission under this process's Auto SL state.
+ */
+export const tightenThenAdmitAutoStop = (request: {
+  exchange: ExchangeLike;
+  account: string;
+  input: CliAdmitInput;
+}): Promise<CliAdmitOutcome> => {
+  if (!session) return Promise.reject(new Error('auto stop loss runs only in the interactive CLI'));
+  return session.driver.tightenThenAdmit(request);
+};
+
+export interface AutoStopSessionStatus {
+  readonly running: boolean;
+  readonly gateway: GatewayStatus | 'off';
+  readonly available: boolean;
+  readonly accounts: ReturnType<AutoStopDriver['status']>['accounts'];
+}
+
+export const autoStopSessionStatus = (): AutoStopSessionStatus => {
+  if (!session) return { running: false, gateway: 'off', available: false, accounts: [] };
+  const { available, accounts } = session.driver.status();
+  return { running: true, gateway: session.gateway.status(), available, accounts };
+};
+
+/** After `autosl on|off` or a login: look at the settings and accounts now rather than at the next tick. */
+export const syncAutoStop = (): void => session?.driver.sync();

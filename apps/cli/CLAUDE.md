@@ -180,6 +180,8 @@ src/
 ├── cross-trade-store.ts     # ~/.tealstreet/cross-trade.json persistence (StoredCrossTradeConfig = safe-cex CrossTradeConfig + id/updatedAt/deletedAt; LWW + tombstones, mirrors config.ts:accounts)
 ├── commands/cross-trade.ts  # `tealstreet cross-trade list|add|enable|disable|remove|run` Commander surface
 ├── audit-log.ts             # ~/.tealstreet/audit.log append-only write-op trail (TSBUG-107; off by default, `audit` cmd)
+├── enforced-risk-settings.ts # synced enforced-risk settings read/PATCH (TEAL-471, TEAL-751)
+├── auto-stop/               # REPL Auto SL host: news-gateway socket, maintainer lease, crate-driven driver, `autosl`/`risk`
 ├── scripts-store.ts         # ~/.tealstreet/scripts/*.ts file-based loader (SPEC §5.1) + initial-load promise for the dispatcher race-fix
 ├── script-dispatcher.ts     # parseScriptInvocation — pure helper for runStep's `script:<name>` arm (SPEC §6.1)
 ├── bun-transpile.ts         # Bun.Transpiler primitive for `runScriptFromHost` (fn-ref skips it; here for forward-compat)
@@ -265,7 +267,12 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
   read or an expired login keeps it, so an outage never switches an enabled mode off; signed out, nothing is
   enforced. With no stored read, any failure (an expired login, or the 404 of a server without the route) warns
   once per login that the mode is not enforced. Read at REPL start, every 20 s, and before any command whose last read is older than 30 s.
-  cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`).
+  cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`). The stored values are kept RAW
+  (`enforcedRiskMode`, `enforcedRiskAutoStopExcluded`, `revision`); defaults come from the crate's
+  `withEnforcedRiskDefaults` when read, never from TS. `autosl on|off` PATCHes the same route with
+  `{autoStopLoss}` and `X-Tealstreet-Critical-Base: <last read revision>` (companion NX route; a 404 says so).
+- `auto-stop-device.json` — `{deviceId}`, this install's device id for the Auto SL lease (TEAL-751), kept so a
+  restarted REPL renews its own lease instead of waiting 8 s for it to lapse.
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
 - `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
@@ -275,6 +282,38 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
 - `scripts/` — User-authored custom scripts (one `.ts` file per script) plus three seeded files: `tsconfig.json` (only-if-missing), `types.d.ts` (regenerated on every CLI launch so ambient types stay in sync with the running binary's script-API surface — content comes from `@tealstreet/script-authoring`'s `script-types-bundle.ts`, see Phase 6 gotcha below), `hello.ts` (only-if-missing example). Loaded via dynamic `import()` by `src/scripts-store.ts`; the directory IS the registry (no JSON manifest). Invoked via the `script:<name>` REPL prefix — see SPEC §6.1 + `apps/documentation/cli/reference/commands.md#scripts`. REPL `script reload` re-scans. Phase 5's dispatcher arm in `repl.ts:runStep` awaits `awaitScriptsLoaded()` so a cold-REPL `script:foo` doesn't race the fire-and-forget initial load.
 - `cli.log` — User-scoped log file (appended on startup)
 - `market-data.db` — SQLite for market data snapshots
+
+### Auto SL in the REPL (`src/auto-stop/`, TEAL-751)
+
+The CLI HOSTS the enforced-risk crate's `AutoStopMaintainer` (combined wasm engine, registered with the policy
+in `rust-engine.ts`); there is no TS Auto SL policy here. `maintainer.ts` reads the store into the crate's views,
+executes the writes it asks for (reduce-only stop whose client id is the venue's `mintClientOrderId` tagged by the
+crate's `tagAutoStopClientOrderId`, none when it returns null; `updateOrder`; `cancelOrders`), schedules its
+rechecks and prints its warnings once (`console.warn`). The crate's view takes the store's positions as they are
+(flat rows with `liquidationPrice`) and one `trades[symbol]` spec per symbol (`maintainer.wasm.test.ts` drives a
+real round). `lease.ts` is the CLI's
+port of the web's `autoStopMaintainerLease.ts`; `gateway.ts` is the one authed news-gateway socket for `lease.*`
+and `settings.*` (a second socket beside the webhook relay's, which cli-core owns).
+
+- **The lease key is web's `autoStopLeaseKey`, byte for byte** (test vector in `maintainer.test.ts`), so the CLI
+  and browsers contend for one lease. The CLI claims `visible: false` every 2 s: a visible browser takes the lease
+  from it at once, and it never takes one from a browser.
+- **Background rounds write only as `holder` with an unexpired grant, checked before EVERY send step.** Stricter
+  than web: no `fallback` standing. Standby, no answer, a closed or silent socket, `lease.error`, or settings not
+  current (a pushed revision newer than the read, or a read older than 60 s) send nothing. A grant lost mid-round
+  answers the crate `accountChanged` and the round ends.
+- **The pre-entry tighten runs on the device that sends the order, whatever its standing** (as web, TEAL-648):
+  `tightenThenAdmitAutoStop` (exported from `auto-stop/index.ts` for the gate) runs the crate's tighten to its end,
+  then returns `admitOrder` under this process's Auto SL state; `autoStopActive` says when the gate takes that
+  path (false outside the REPL). It still writes only on current settings, waits up to 5 s for a running round
+  (serialized with rounds; one that waited longer is refused and never runs later).
+- **Renews only on private-stream frames** (`privateStreamLive`); 10 s without one releases once and stops
+  claiming until frames resume.
+- **REPL only.** `startAutoStop` is called from `startRepl` alone and `stopAutoStop` on both exits (it releases
+  every lease first); a login change rebuilds it. One-shot commands never open the socket and have no maintainer,
+  so `autoStopActive` is false there and the gate takes its plain path. `session.test.ts` pins the wiring.
+- `autosl on|off` is refused from a webhook body or web-tab `cmd:exec` locally in `repl.ts`; cli-core's
+  `webhookRefusal` list should carry `autosl` too.
 
 ### `login` / `logout` / `auth` exist as subcommands AND REPL commands
 
