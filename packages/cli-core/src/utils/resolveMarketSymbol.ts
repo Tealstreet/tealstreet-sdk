@@ -1,57 +1,109 @@
-import type { Market } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Market } from '@tealstreet/safe-cex/src/types';
+import {
+  baseQuote,
+  isResolveRefusal,
+  resolveMarket,
+  tradingViewVenue,
+} from '@tealstreet/safe-cex/src/utils/symbolResolver';
+
+import type { ExchangeLike } from '../types';
+
+/** A bare base means its USDT pair, as the CLI has always read `btc`. */
+const DEFAULT_QUOTE = 'USDT';
+
+/** `btc`, `kpepe`: letters and digits naming no quote and no perp tag (`BTCPERP`, `BTC-SWAP` name one). */
+const isBareBase = (input: string) => {
+  const typed = input.trim();
+  return /^[A-Za-z0-9]+$/.test(typed) && !/(PERP|SWAP)$/i.test(typed) && baseQuote(typed).quote === null;
+};
+
+const resolve = (exchange: Pick<ExchangeLike, 'name' | 'store'>, input: string) => {
+  const markets = exchange.store?.markets ?? [];
+  const volume = new Map((exchange.store?.tickers ?? []).map((ticker) => [ticker.symbol, ticker.quoteVolume]));
+  // safe-cex breaks ties between duplicate listings by 24h quote volume.
+  const facts = markets.map((market) => ({ ...market, volume24h: volume.get(market.symbol) }));
+  const name = exchange.name as ExchangeName;
+  const outcome = resolveMarket(input, name, facts, DEFAULT_QUOTE);
+  return { markets, facts, name, hit: isResolveRefusal(outcome) ? null : outcome };
+};
 
 /**
- * Resolve user input to a real market symbol.
+ * The market a typed symbol names on this exchange, through safe-cex `resolveMarket` (TEAL-582):
+ * its symbol or venue id, a TradingView `EXCHANGE:TICKER.P` (a webhook's `{{ticker}}`), another
+ * venue's spelling, base + quote, or a bare base on USDT. Never a typed prefix: the old local
+ * matcher took `SFPUSDT` for `SUSDT`. `undefined` when nothing matches.
  *
- * Traders type `btc`, not `BTCUSDT`, and the `symbol` command has always
- * advertised that ("sym BTC", "switch ETH" are its own examples). Resolution
- * lived only in `TradingBaseCommand.transformSymbol`, so `symbol btc` set the
- * session symbol to the literal `BTC` and reported success — then the next
- * order failed with "Price data is not available yet for a symbol", which
- * reads as a market-data outage rather than a symbol that was never real.
- * Reported from Discord 2026-09-28.
- *
- * Returns the input uppercased when nothing matches, so a caller can still
- * distinguish "resolved" from "left alone" by comparing.
+ * `preferred` (the markets held, for `pos btc`, which only displays) decides only for a bare base and
+ * only between listings of the same asset. Conditions never pass it: a chain's order and its
+ * condition must name one market. A written quote, perp
+ * tag, TradingView ticker, symbol or id is never traded for a held market on another quote or
+ * expiry (`BTCUSDT` is not a held `BTCPERP`, `BTC-PERP` is not a held quarterly).
  */
-export function resolveMarketSymbol(markets: Market[] | undefined, symbol: string): string {
-  const finalSymbol = symbol.trim().toUpperCase();
-  if (!finalSymbol) return finalSymbol;
-
-  const exact = markets?.find((market) => market.symbol.toUpperCase() === finalSymbol);
-  if (exact) return exact.symbol;
-
-  // The suffix decides the settlement currency, so `ETHUSD` resolves to the
-  // inverse contract rather than being rewritten to the USDT one.
-  let settle = 'USDT';
-  if (finalSymbol.endsWith('USD')) settle = 'USD';
-  if (finalSymbol.endsWith('USDC')) settle = 'USDC';
-
-  // Longest base first: otherwise `ETHFI` resolves via the `ETH` market.
-  const base = (markets ?? [])
-    .filter((market) => finalSymbol.startsWith(market.base))
-    .map((market) => market.base)
-    .sort((a, b) => b.length - a.length)[0];
-
-  if (!base) return finalSymbol;
-
-  const probable = markets?.find((market) => market.base === base && market.quote === settle);
-  return probable ? probable.symbol : finalSymbol;
+export function resolveMarketSymbol(
+  exchange: Pick<ExchangeLike, 'name' | 'store'>,
+  input: string,
+  preferred?: (market: Market) => boolean,
+): string | undefined {
+  const { markets, facts, name, hit } = resolve(exchange, input);
+  if (hit && preferred && hit.step === 'baseQuote' && isBareBase(input)) {
+    const held = facts.filter((_, i) => preferred(markets[i]));
+    const heldHit = resolveMarket(input, name, held, DEFAULT_QUOTE);
+    // Only another listing of the same asset: the `k` (1000) fallback can reach a different one.
+    if (!isResolveRefusal(heldHit) && held[heldHit.index].base === markets[hit.index].base) {
+      return held[heldHit.index].symbol;
+    }
+  }
+  return hit ? markets[hit.index].symbol : undefined;
 }
 
-/** Whether the exchange actually lists this symbol. */
-export function marketSymbolExists(markets: Market[] | undefined, symbol: string): boolean {
-  const target = symbol.trim().toUpperCase();
-  return (markets ?? []).some((market) => market.symbol.toUpperCase() === target);
+/**
+ * For `symbol`, which runs before the exchange has markets: the
+ * resolved market once markets are listed, `undefined` when they are and none matches, and the
+ * typed text uppercased while there is nothing to resolve against.
+ */
+export function resolveSymbolIfListed(
+  exchange: Pick<ExchangeLike, 'name' | 'store'> | null | undefined,
+  input: string,
+): string | undefined {
+  if (!exchange?.store?.markets?.length) return input.trim().toUpperCase();
+  return resolveMarketSymbol(exchange, input);
 }
 
-/** Resolve only a complete canonical symbol, base, or base+quote alias. */
-export function resolveCompleteMarketSymbol(markets: Market[] | undefined, input: string): string | undefined {
-  const token = input.trim().toUpperCase();
-  const resolved = resolveMarketSymbol(markets, token);
-  const market = markets?.find((m) => m.symbol === resolved);
-  if (!market) return undefined;
-  return [market.symbol, market.base, `${market.base}${market.quote}`].some((alias) => alias.toUpperCase() === token)
-    ? resolved
-    : undefined;
+/** A TradingView ticker whose `EXCHANGE:` prefix is this venue (the resolver reads it only as a hint). */
+const namesThisVenue = (input: string, exchange: string) => {
+  const colon = input.indexOf(':');
+  if (colon <= 0) return false;
+  const prefix = input.slice(0, colon).trim().toUpperCase();
+  const venue = tradingViewVenue(exchange as ExchangeName);
+  return prefix === exchange.toUpperCase() || (typeof venue !== 'string' && prefix === venue.venue);
+};
+
+/**
+ * For `whitelist` / `fatfinger`, whose lists every account reads. The focused account's market is
+ * stored only when the text names it on this account alone: its symbol or id, a bare base, or a
+ * TradingView ticker prefixed with this venue. Text that reads as a market here only by translation
+ * (another venue's spelling or ticker, a stand-in quote, `BTC/USDT:USDT`) gets `readsAs`, and the
+ * command refuses it: stored as typed it would cap nothing here, stored as the market it might mean
+ * another account's. Text no market here matches is kept as typed, for the account that lists it.
+ */
+export function resolveSharedListSymbol(
+  exchange: Pick<ExchangeLike, 'name' | 'store'> | null | undefined,
+  input: string,
+): { symbol: string; readsAs?: string } {
+  const typed = input.trim().toUpperCase();
+  if (!exchange?.store?.markets?.length) return { symbol: typed };
+  const { markets, hit } = resolve(exchange, input);
+  if (!hit) return { symbol: typed };
+  const market = markets[hit.index].symbol.toUpperCase();
+  const named =
+    hit.step === 'exact' ||
+    (hit.step === 'baseQuote' && isBareBase(input)) ||
+    (hit.step === 'tradingView' && namesThisVenue(input, exchange.name));
+  if (named) return { symbol: market };
+  return market === typed ? { symbol: typed } : { symbol: typed, readsAs: market };
 }
+
+/** Why a shared-list entry was refused: the text reads as another market on this account. */
+export const readsAsOtherMarket = (typed: string, exchange: string | undefined, readsAs: string, command: string) =>
+  `${typed} reads as ${readsAs} on ${exchange}, so nothing was stored. To guard ${readsAs}, run: ${command}. ` +
+  `To guard another account's ${typed}, focus that account first.`;

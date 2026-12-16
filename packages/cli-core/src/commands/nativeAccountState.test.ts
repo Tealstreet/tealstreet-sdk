@@ -21,7 +21,7 @@ function fixture() {
   const exchange: ExchangeLike = {
     name: 'binance',
     store: {
-      markets: [{ symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', contractSize: 1000,
+      markets: [{ id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', contractSize: 1000,
         precision: { amount: 1, price: 0.01 } } as never],
       tickers: [{ symbol: 'BTCUSDT', last: 2 } as never],
       orders: [], positions: [],

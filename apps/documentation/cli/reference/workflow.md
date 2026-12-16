@@ -87,6 +87,11 @@ wait <condition> [timeout=<dur>] [for=<dur>]
 | `wait fill <id>` / `<id1>,<id2>`           | Wait for a specific order to fill                                                  |
 | `wait @stop > 0`                           | LHS can be a user var (resolves via tracker/live/static)                           |
 
+A named symbol is read as described in [Symbols](./commands.md#symbols), the
+same way orders read it, so `buy eth; wait long eth` watches the market the buy
+traded even if you also hold another ETH market. A bare number after `fill` is
+always an order id.
+
 ### Comparators
 
 `>` `<` `>=` `<=` `==` `!=`. The exact-compare forms are rarely useful

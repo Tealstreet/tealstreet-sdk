@@ -301,7 +301,7 @@ export class CancelCommand extends TradingBaseCommand {
   }
 
   private resolveCancelMarket(exchange: ExchangeLike, input: string): string | undefined {
-    const token = input.trim().toUpperCase();
+    const token = input.trim();
     if (!token || FILTER_KEYWORDS.includes(token.toLowerCase())) return undefined;
     return this.validateSymbols(exchange, [token])[0];
   }

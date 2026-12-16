@@ -321,7 +321,7 @@ describe('complete order argument parsing', () => {
     expect(result.taskAction).toBeUndefined();
   });
 
-  describe.each(['bybit', 'binance-spot'])('complete symbols on %s', (name) => {
+  describe.each(['bybit', 'binancespot'])('complete symbols on %s', (name) => {
     it.each([
       'buy $500 surprise',
       'sell $500 at 75800 surprise',

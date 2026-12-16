@@ -16,7 +16,7 @@ import { preprocessCommand } from '../preprocess/preprocess';
 import { add } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { prepareCliOrder } from './prepareCliOrder';
 import { BUY_SELL_MODIFIERS, CLOSE_SELECTOR_WORDS } from './orderTokens';
-import { resolveCompleteMarketSymbol } from '../utils/resolveMarketSymbol';
+import { resolveMarketSymbol } from '../utils/resolveMarketSymbol';
 import type { ExchangeLike } from '../types';
 import {
   classifyOrderCommand,
@@ -69,22 +69,26 @@ function position(side: PositionSide, contracts: number, positionMode = Position
 }
 
 const MARKETS = [
-  { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-  { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
-  { symbol: 'REDUCEUSDT', base: 'REDUCE', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
-  { symbol: 'POUSDT', base: 'PO', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
+  { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+  { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+  { id: 'REDUCEUSDT', symbol: 'REDUCEUSDT', base: 'REDUCE', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
+  { id: 'POUSDT', symbol: 'POUSDT', base: 'PO', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
   ...['LONG', 'SHORT', 'ALL', 'LONGS'].map((base) => ({
+    id: `${base}USDT`,
     symbol: `${base}USDT`,
     base,
     quote: 'USDT',
     precision: { amount: 1, price: 0.0001 },
   })),
-  { symbol: 'TICKUSDT', base: 'TICK', quote: 'USDT', precision: { amount: 1, price: 0.01 } },
+  { id: 'TICKUSDT', symbol: 'TICKUSDT', base: 'TICK', quote: 'USDT', precision: { amount: 1, price: 0.01 } },
 ] as unknown as Market[];
+
+/** The listing the CLI resolves written symbols against, through the shared resolver. */
+const CATALOG = { name: 'binance', store: { markets: MARKETS } } as unknown as ExchangeLike;
 
 /** The resident's resolver stands in as the CLI's: the symbol as written, matched to a listed market. */
 const resolveSymbol = (written: string): string => {
-  const symbol = resolveCompleteMarketSymbol(MARKETS, written);
+  const symbol = resolveMarketSymbol(CATALOG, written);
   if (symbol === undefined) throw new Error(`noMarket ${written}`);
   return symbol;
 };
@@ -270,7 +274,7 @@ const focusOf = (actions: ClassifiedOrderAction[]): string => {
   for (const action of actions) {
     const written =
       action.kind === 'order' ? action.symbol : action.target.kind === 'symbol' ? action.target.symbol : '';
-    const symbol = written && resolveCompleteMarketSymbol(MARKETS, written);
+    const symbol = written && resolveMarketSymbol(CATALOG, written);
     if (symbol) return symbol;
   }
   return 'BTCUSDT';
@@ -282,7 +286,7 @@ const focusOf = (actions: ClassifiedOrderAction[]): string => {
  */
 function keywordAsMarket(line: string): boolean {
   const [verb, ...rest] = line.split(/[ \t]+/);
-  const listed = (token: string) => resolveCompleteMarketSymbol(MARKETS, token) !== undefined;
+  const listed = (token: string) => resolveMarketSymbol(CATALOG, token) !== undefined;
   if (['close', 'c'].includes(verb.toLowerCase())) {
     return rest.some((token, index) => index >= 1 && CLOSE_SELECTOR_WORDS.includes(token) && listed(token));
   }

@@ -15,9 +15,9 @@ function createMockExchange(overrides: Partial<ExchangeLike> = {}): ExchangeLike
     name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
-        { symbol: 'WIFUSDT', base: 'WIF', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'WIFUSDT', symbol: 'WIFUSDT', base: 'WIF', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
       ],
       tickers: [
         { symbol: 'BTCUSDT', last: 50000 },
@@ -776,7 +776,7 @@ describe('BuyCommand', () => {
       const exchange = createMockExchange();
       exchange.store!.markets = [
         ...exchange.store!.markets!,
-        { symbol: '1000PEPEUSDT', base: '1000PEPE', quote: 'USDT', precision: { amount: 1, price: 0.000001 } } as never,
+        { id: '1000PEPEUSDT', symbol: '1000PEPEUSDT', base: '1000PEPE', quote: 'USDT', precision: { amount: 1, price: 0.000001 } } as never,
       ];
       exchange.store!.tickers = [...exchange.store!.tickers!, { symbol: '1000PEPEUSDT', last: 0.001 } as never];
       const ctx = createMockContext(['buy', '1000$'], exchange, 'BTCUSDT');
@@ -798,7 +798,7 @@ describe('BuyCommand', () => {
       const exchange = createMockExchange();
       exchange.store!.markets = [
         ...exchange.store!.markets!,
-        { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+        { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
       exchange.store!.tickers = [...exchange.store!.tickers!, { symbol: '1000USDT', last: 0.5 } as never];
       const ctx = createMockContext(['buy', '1000$'], exchange, 'BTCUSDT');
@@ -845,7 +845,7 @@ describe('BuyCommand', () => {
       const exchange = createMockExchange();
       exchange.store!.markets = [
         ...exchange.store!.markets!,
-        { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+        { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
       exchange.store!.tickers = [...exchange.store!.tickers!, { symbol: '1000USDT', last: 0.5 } as never];
       const ctx = createMockContext(['buy', 'BTCUSDT,ETHUSDT', '1000$'], exchange);
@@ -1102,26 +1102,35 @@ describe('BuyCommand', () => {
   describe('unknown-symbol guard', () => {
     it('errors on a trailing unknown symbol instead of filling the focused symbol', async () => {
       const exchange = createMockExchange();
-      const r = await command.execute(createMockContext(['buy', '$100', 'XBTUSD'], exchange, 'BTCUSDT'));
+      const r = await command.execute(createMockContext(['buy', '$100', 'NOPEUSD'], exchange, 'BTCUSDT'));
       expect(r.success).toBe(false);
-      expect(r.error).toMatch(/Unknown symbol "XBTUSD"/);
+      expect(r.error).toMatch(/Unknown symbol "NOPEUSD"/);
       expect(exchange.placeOrder).not.toHaveBeenCalled();
     });
 
     it('errors on a leading unknown symbol', async () => {
       const exchange = createMockExchange();
-      const r = await command.execute(createMockContext(['buy', 'XBTUSD', '$100'], exchange, 'BTCUSDT'));
+      const r = await command.execute(createMockContext(['buy', 'NOPEUSD', '$100'], exchange, 'BTCUSDT'));
       expect(r.success).toBe(false);
-      expect(r.error).toMatch(/Unknown symbol "XBTUSD"/);
+      expect(r.error).toMatch(/Unknown symbol "NOPEUSD"/);
       expect(exchange.placeOrder).not.toHaveBeenCalled();
     });
 
     it('errors on an unknown symbol in a limit order', async () => {
       const exchange = createMockExchange();
-      const r = await command.execute(createMockContext(['buy', '$100', 'at', '49000', 'XBTUSD'], exchange));
+      const r = await command.execute(createMockContext(['buy', '$100', 'at', '49000', 'NOPEUSD'], exchange));
       expect(r.success).toBe(false);
-      expect(r.error).toMatch(/Unknown symbol "XBTUSD"/);
+      expect(r.error).toMatch(/Unknown symbol "NOPEUSD"/);
       expect(exchange.placeOrder).not.toHaveBeenCalled();
+    });
+
+    // TEAL-582: safe-cex resolveMarket reads XBT as BTC and lets USD stablecoins stand in for an
+    // unlisted USD, so on a USDT-only venue XBTUSD is the BTC perp rather than a typo.
+    it('resolves another venue spelling to the listed market', async () => {
+      const exchange = createMockExchange();
+      const r = await command.execute(createMockContext(['buy', '$100', 'XBTUSD'], exchange, 'ETHUSDT'));
+      expect(r.success).toBe(true);
+      expect(exchange.placeOrder).toHaveBeenCalledWith(expect.objectContaining({ symbol: 'BTCUSDT' }));
     });
 
     it('still falls back to the focused symbol when no symbol is given', async () => {
@@ -1140,9 +1149,9 @@ describe('BuyCommand', () => {
 
     it('fails closed on a comma list with an invalid leg (no partial routing)', async () => {
       const exchange = createMockExchange();
-      const r = await command.execute(createMockContext(['buy', 'BTCUSDT,XBTUSD', '$100'], exchange, 'BTCUSDT'));
+      const r = await command.execute(createMockContext(['buy', 'BTCUSDT,NOPEUSD', '$100'], exchange, 'BTCUSDT'));
       expect(r.success).toBe(false);
-      expect(r.error).toMatch(/Unknown symbol "XBTUSD"/);
+      expect(r.error).toMatch(/Unknown symbol "NOPEUSD"/);
       expect(exchange.placeOrder).not.toHaveBeenCalled();
     });
 

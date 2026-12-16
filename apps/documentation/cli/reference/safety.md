@@ -68,8 +68,18 @@ Reduce-only orders are skipped — closing a position cannot blow it up.
 | `unfatfinger <symbol>`  | Remove for one symbol      |
 | `unfatfinger all`       | Remove every limit         |
 
-Persisted to `~/.tealstreet/fatfingers.json`. Source: `FatfingerCommand.ts`,
-`TradingBaseCommand.ts:enforceFatfinger`.
+Limits are shared by every account, so a symbol is stored as the focused
+account's market only when it names that market on this account alone: its
+own symbol or id, a bare base such as `btc`, or a TradingView ticker prefixed
+with this venue (`BYBIT:BTCUSDC.P` on Bybit). `fatfinger 0.5 btc` caps
+`BTCUSDT` on Bybit. Text that reads as a market here only by translation
+(another venue's spelling or ticker, a stand-in quote, `BTC/USDT:USDT`) is
+refused and nothing is stored: stored as typed it would cap nothing on this
+account, and stored as the market it might be meant for another account. The
+refusal prints the command that guards the market it reads as here; to guard
+another account's market, focus that account first. Text no market here
+matches is stored as typed, for the account that lists it. Persisted to `~/.tealstreet/fatfingers.json`.
+Source: `FatfingerCommand.ts`, `TradingBaseCommand.ts:enforceFatfinger`.
 
 ---
 
@@ -133,11 +143,16 @@ whitelist — the guard is only for the global variants.
 | Form                  | Effect                        |
 | --------------------- | ----------------------------- |
 | `whitelist`           | List                          |
-| `whitelist BTCUSDT`   | Add (uppercased before store) |
+| `whitelist btc`       | Add the market it names       |
 | `unwhitelist BTCUSDT` | Remove                        |
 | `unwhitelist all`     | Remove every entry            |
 
-Persisted to `~/.tealstreet/whitelist.json`. Source: `WhitelistCommand.ts`.
+The whitelist is shared by every account and reads symbols as fatfinger does:
+`whitelist btc` keeps the focused account's `BTCUSDT` out of `close all`, and
+another venue's spelling (`whitelist BTC-PERP` on a Bybit focus) is refused the
+same way. `unwhitelist` and `unfatfinger` remove an entry named exactly before the
+market the text names on the focused account. Persisted to
+`~/.tealstreet/whitelist.json`. Source: `WhitelistCommand.ts`.
 
 ---
 
@@ -162,19 +177,24 @@ close longs              # touches every long except BTCUSDT
 
 ## Symbol resolution fails closed
 
-`buy` / `sell` reject an explicit symbol token that doesn't resolve to a
-market on the connected exchange instead of silently routing the order to
-the focused symbol:
+`buy` / `sell` reject an explicit symbol token that doesn't name a market on
+the connected exchange instead of silently routing the order to the focused
+symbol:
 
 ```text
-buy $100 XBTUSD          # error: Unknown symbol "XBTUSD" (on an exchange with no XBTUSD)
+buy $100 NOPEUSDT        # error: Unknown symbol "NOPEUSDT"
+buy $100 BTCUSDX         # error: Unknown symbol "BTCUSDX" (a typo is never rounded to BTCUSDT)
 buy $100                 # OK — no symbol given, uses the focused symbol
 buy $100 BTCUSDT         # OK — explicit, resolvable symbol
 ```
 
-This catches typos like trading the wrong contract on a multi-variant
-exchange (e.g. `XBTUSD` vs `XBTUSDT`). Omitting the symbol entirely still
-falls back to the focused symbol by design. Source: `BaseBuySellCommand.ts`.
+Resolution never takes a prefix, so a typo cannot land on a nearby market. It
+does read other spellings of a real market ([Symbols](../reference/commands.md#symbols)):
+on a USDT-only account `XBTUSD` trades `BTCUSDT`, because XBT is BTC and a USD
+stablecoin stands in for an unlisted USD. Where the account lists both
+(`BTCUSD` and `BTCUSDT`), the one you wrote is the one you trade. Omitting the
+symbol entirely still falls back to the focused symbol by design. Source:
+`BaseBuySellCommand.ts`.
 
 ---
 

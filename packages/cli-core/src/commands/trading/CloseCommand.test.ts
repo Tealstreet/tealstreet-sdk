@@ -18,10 +18,10 @@ function createMockExchange(
     name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
-        { symbol: 'WIFUSDT', base: 'WIF', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
-        { symbol: 'SOLUSDT', base: 'SOL', quote: 'USDT', precision: { amount: 0.1, price: 0.001 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'WIFUSDT', symbol: 'WIFUSDT', base: 'WIF', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
+        { id: 'SOLUSDT', symbol: 'SOLUSDT', base: 'SOL', quote: 'USDT', precision: { amount: 0.1, price: 0.001 } },
       ],
       tickers: [
         { symbol: 'BTCUSDT', last: 50000 },
@@ -429,7 +429,7 @@ describe('CloseCommand', () => {
       ]);
       exchange.store!.markets = [
         ...exchange.store!.markets!,
-        { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+        { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
       exchange.store!.tickers = [
         ...exchange.store!.tickers!,

@@ -13,6 +13,7 @@ import { CheckCommand } from './CheckCommand';
 const bybitStore = {
   markets: [
     {
+      id: 'BTCUSDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
       quote: 'USDT',
@@ -20,6 +21,7 @@ const bybitStore = {
       info: { symbolType: '' },
     },
     {
+      id: 'SHOPUSDT',
       symbol: 'SHOPUSDT',
       base: 'SHOP',
       quote: 'USDT',
@@ -27,6 +29,7 @@ const bybitStore = {
       info: { symbolType: 'stock', underlyingTicker: 'SHOP', marketRegion: 'US' },
     },
     {
+      id: 'XAUUSDT',
       symbol: 'XAUUSDT',
       base: 'XAU',
       quote: 'USDT',
@@ -39,6 +42,7 @@ const bybitStore = {
 const binanceStore = {
   markets: [
     {
+      id: 'BTCUSDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
       quote: 'USDT',
@@ -97,6 +101,13 @@ describe('CheckCommand', () => {
     // verbatim, pin the shape the user needs.
     expect(printed.join('\n')).toContain('BTCUSDT on binance:');
     expect(printed.join('\n')).toContain('binance');
+  });
+
+  it('reads the symbol through safe-cex, as orders do (TEAL-582)', async () => {
+    const { ctx, printed } = makeCtx('bybit', bybitStore, 'shop');
+    const result = await new CheckCommand().execute(ctx);
+    expect(result.success).toBe(true);
+    expect(printed.join('\n')).toContain('SHOPUSDT on bybit: tokenized equity (SHOP)');
   });
 
   it('rejects a symbol the exchange does not list', async () => {

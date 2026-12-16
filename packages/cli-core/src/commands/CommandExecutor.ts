@@ -70,6 +70,7 @@ import {
   WhenCommand,
 } from './utility';
 import type { PromptConfig } from '../utils/PromptFormatter';
+import { resolveMarketSymbol } from '../utils/resolveMarketSymbol';
 
 // Register all built-in commands
 let commandsRegistered = false;
@@ -270,21 +271,19 @@ export async function executeCommand(
     }
   }
 
-  // Bare-instrument shorthand: typing `BTCUSDT` (or any other known
-  // market on the active exchange) acts as `switch BTCUSDT`. Only kicks
-  // in when (a) the input is a single positional token, (b) we're
-  // connected, and (c) the token matches a market — so a typo like
-  // `buyy 100$` still falls through to "unknown command" rather than
-  // getting absorbed silently.
+  // Bare-instrument shorthand: typing `BTCUSDT`, `btc` or `BINANCE:BTCUSDT.P`
+  // (any spelling safe-cex resolves to a market on the active exchange) acts
+  // as `switch`. Only kicks in when (a) the input is a single positional
+  // token, (b) we're connected, and (c) the token names a market — so a typo
+  // like `buyy 100$` still falls through to "unknown command" rather than
+  // getting absorbed silently. A bare number is never a market here, though
+  // Lighter's ids are numbers.
   let bareInstrumentSymbol: string | null = null;
-  if (!command && positionalArgs.length === 1 && exchange) {
-    const raw = positionalArgs[0];
-    const upper = raw.toUpperCase();
-    const markets = exchange.store?.markets ?? [];
-    const hit = markets.find((m) => m.symbol === upper || m.symbol === raw);
+  if (!command && positionalArgs.length === 1 && exchange && !/^\d+$/.test(positionalArgs[0])) {
+    const hit = resolveMarketSymbol(exchange, positionalArgs[0]);
     if (hit) {
       command = commandRegistry.find('symbol');
-      bareInstrumentSymbol = hit.symbol;
+      bareInstrumentSymbol = hit;
     }
   }
 

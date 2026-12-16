@@ -3,6 +3,7 @@ import type { ExchangeName } from '@tealstreet/safe-cex/src/types';
 import { describeInstrument } from '@tealstreet/safe-cex/src/instrument-class/describe';
 import { classifyMarket } from '@tealstreet/safe-cex/src/instrument-class/resolve';
 import { BaseCommand } from '../BaseCommand';
+import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 
 /**
@@ -40,13 +41,14 @@ export class CheckCommand extends BaseCommand {
       return this.error('Usage: check <symbol>');
     }
 
-    const market = ctx.exchange.store?.markets?.find((m) => m.symbol === symbol);
+    const resolved = resolveMarketSymbol(ctx.exchange, symbol);
+    const market = ctx.exchange.store?.markets?.find((m) => m.symbol === resolved);
     if (!market) {
       return this.error(`No market "${symbol}" on ${ctx.exchange.name}`);
     }
 
     const result = classifyMarket(ctx.exchange.name as ExchangeName, market);
-    const line = describeInstrument(symbol, ctx.exchange.name, result);
+    const line = describeInstrument(market.symbol, ctx.exchange.name, result);
     this.printInfo(ctx, line);
     return this.success();
   }

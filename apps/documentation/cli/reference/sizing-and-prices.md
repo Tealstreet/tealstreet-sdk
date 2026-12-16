@@ -110,7 +110,7 @@ Source: `TradingBaseCommand.ts`, `BaseBuySellCommand.ts`.
 ### `tokenLooksLikeNonSymbol` filter
 
 Tokens that already parse as size or percent (`$100`, `100$`, `50%`) are
-**filtered out** of fuzzy symbol matching before the parser ever tries to
+**filtered out** of symbol resolution before the parser ever tries to
 resolve a market. This stops `1000$` from being absorbed when an exchange
 happens to have a base symbol of `"1000"` (some Binance memecoin pairs).
 

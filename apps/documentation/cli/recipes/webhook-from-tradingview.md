@@ -61,6 +61,9 @@ your browsers on the same login, so one defined anywhere works on whichever
 listener runs the alert.
 
 TradingView placeholders work like any other text: `buy $100 {{ticker}}`.
+A TradingView ticker such as `BINANCE:SOLUSDT.P` or `BYBIT:SOLUSDT.P` resolves
+to the same market on the listener's account, whichever venue that is (on
+Hyperliquid, `SOL-PERP`). See [Symbols](../reference/commands.md#symbols).
 
 ## Gotchas
 
