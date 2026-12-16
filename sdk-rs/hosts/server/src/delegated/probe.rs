@@ -498,6 +498,8 @@ mod tests {
                 assert_eq!(refusal.error_kind.unwrap().as_str(), kind);
                 assert_eq!(refusal.venue_code, Some(code.parse().unwrap()));
                 assert!(!format!("{refusal:?}").contains("synthetic-secret"));
+                let metadata = crate::envelope::InitRefusalMetadata::from(refusal);
+                assert!(!format!("{metadata:?}").contains("synthetic-secret"));
             }
         }
         for code in [

@@ -836,6 +836,16 @@ pub struct InitRefusalMetadata {
     pub stage: Option<InitRefusalStage>,
 }
 
+impl std::fmt::Debug for InitRefusalMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitRefusalMetadata")
+            .field("error_kind", &self.error_kind)
+            .field("venue_code", &self.venue_code)
+            .field("stage", &self.stage)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum ResidentRefusal {
