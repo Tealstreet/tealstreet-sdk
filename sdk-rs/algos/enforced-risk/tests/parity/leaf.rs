@@ -2,12 +2,17 @@
 //! native sizes, the risk currency, stored settings, attached legs, venue tables and refusal parsing.
 
 use super::wire::Wire;
+use safe_cex_enforced_risk::attached_legs;
 use safe_cex_enforced_risk::currency::{self, RiskCurrencyContext, RiskToNativeSizeOptions};
 use safe_cex_enforced_risk::settings::{self, MaxLoss, MaxLossKind, ModeSettings, PlannedStops};
 use safe_cex_enforced_risk::types::{Market, OrderSide, OrderType, Position, PositionSide};
 use safe_cex_enforced_risk::venues::{self, AutoStopRefusalInput};
 use safe_cex_enforced_risk::walk::{LossWalkOrder, LossWalkStart, walk_loss_direction};
-use safe_cex_enforced_risk::{attached_legs, num};
+use safe_cex_num::{
+    handle_rounding_error, js_number_string, js_to_fixed, js_to_precision, math_round,
+    number_from_string, round_down_to_multiple, round_to_nearest_multiple,
+    round_to_nearest_multiple_down, round_up_to_multiple,
+};
 use serde::{Deserialize, Serialize};
 
 /// Every family this runner answers: each must reach the suite with cases.
@@ -125,27 +130,27 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
 fn numbers(input: &Wire) -> Wire {
     let x = input.get("x").num();
     let m = input.get("m").num();
-    let digits = input.get("digits").num() as usize;
-    let precision = input.get("precision").num() as usize;
+    let digits = input.get("digits").num();
+    let precision = input.get("precision").num();
     obj([
-        ("round", Wire::Num(num::round(x))),
-        (
-            "handleRoundingError",
-            Wire::Num(num::handle_rounding_error(x)),
-        ),
-        ("nearest", Wire::Num(num::round_to_nearest_multiple(x, m))),
+        ("round", Wire::Num(math_round(x))),
+        ("handleRoundingError", Wire::Num(handle_rounding_error(x))),
+        ("nearest", Wire::Num(round_to_nearest_multiple(x, m))),
         (
             "nearestDown",
-            Wire::Num(num::round_to_nearest_multiple_down(x, m)),
+            Wire::Num(round_to_nearest_multiple_down(x, m)),
         ),
-        ("down", Wire::Num(num::round_down_to_multiple(x, m))),
-        ("up", Wire::Num(num::round_up_to_multiple(x, m))),
-        ("fixed", Wire::Str(num::to_fixed(x, digits))),
-        ("precision", Wire::Str(num::to_precision(x, precision))),
-        ("text", Wire::Str(num::number_text(x))),
+        ("down", Wire::Num(round_down_to_multiple(x, m))),
+        ("up", Wire::Num(round_up_to_multiple(x, m))),
+        ("fixed", Wire::Str(js_to_fixed(x, digits).unwrap())),
+        (
+            "precision",
+            Wire::Str(js_to_precision(x, precision).unwrap()),
+        ),
+        ("text", Wire::Str(js_number_string(x))),
         (
             "reparsed",
-            Wire::Num(num::parse_number(&num::to_precision(x, 12))),
+            Wire::Num(number_from_string(&js_to_precision(x, 12.0).unwrap())),
         ),
     ])
 }

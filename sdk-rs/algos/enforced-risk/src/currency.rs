@@ -1,10 +1,12 @@
 //! TS: riskCurrency.ts, with the safe-cex `sizing.ts` conversions it calls and
 //! `nativePositionSize.ts`. The quanto `diagnosticConsole.error` calls are dropped.
 
+use safe_cex_num::{
+    handle_rounding_error, js_to_fixed, number_from_string, round_to_nearest_multiple_down,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::num;
-use crate::types::{Market, Position};
+use crate::types::{Market, Position, is_positive_finite};
 
 /// TS: RiskCurrencyContext. The account facts risk math needs, resolved by the host.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -131,12 +133,12 @@ pub fn risk_to_native_size(
     stop_price: f64,
     options: &RiskToNativeSizeOptions,
 ) -> f64 {
-    if !num::is_positive_finite(entry_price) || !num::is_positive_finite(stop_price) {
+    if !is_positive_finite(entry_price) || !is_positive_finite(stop_price) {
         return 0.0;
     }
     let btc_price = btc_price_of(ctx);
     let quanto = is_quanto(&ctx.market);
-    if quanto && !btc_price.is_some_and(num::is_positive_finite) {
+    if quanto && !btc_price.is_some_and(is_positive_finite) {
         return 0.0;
     }
     let inverse = ctx.market.is_inverse == Some(true);
@@ -146,7 +148,7 @@ pub fn risk_to_native_size(
     } else {
         (entry_price - stop_price).abs()
     };
-    if !num::is_positive_finite(per_unit_loss) {
+    if !is_positive_finite(per_unit_loss) {
         return 0.0;
     }
     // a quote-held balance still loses margin currency: value the quote risk at the stop
@@ -212,7 +214,9 @@ fn round_to_default_precision(value: f64) -> f64 {
     if value.is_nan() {
         return 0.0;
     }
-    num::parse_number(&num::to_fixed(value, value_sig_digits(value)))
+    number_from_string(
+        &js_to_fixed(value, value_sig_digits(value) as f64).expect("digits are in 0..=100"),
+    )
 }
 
 /// TS: convertFromNativeSizeToQuote (sizing).
@@ -249,7 +253,7 @@ pub(crate) fn convert_size_to_margin_currency(
             return 0.0;
         };
         let size_in_usd = convert_from_native_size_to_quote(size, market, price);
-        return num::handle_rounding_error(size_in_usd / btc_price);
+        return handle_rounding_error(size_in_usd / btc_price);
     }
     if market.is_inverse == Some(true) {
         convert_from_native_size_to_base(size, market, price)
@@ -269,13 +273,13 @@ pub(crate) fn convert_from_margin_to_quote(
         let Some(btc_price) = btc_price.filter(|btc| !falsy(Some(*btc))) else {
             return 0.0;
         };
-        return num::handle_rounding_error(margin * btc_price);
+        return handle_rounding_error(margin * btc_price);
     }
     if market.is_inverse == Some(true) {
         let Some(price) = price.filter(|price| !falsy(Some(*price))) else {
             return 0.0;
         };
-        return num::handle_rounding_error(margin * price);
+        return handle_rounding_error(margin * price);
     }
     // linear already margined in quote
     margin
@@ -323,7 +327,7 @@ pub(crate) fn calculate_pnl_in_margin_currency(
     } else {
         units * (exit_price - entry_price)
     };
-    num::handle_rounding_error(if is_long { long_pnl } else { -long_pnl })
+    handle_rounding_error(if is_long { long_pnl } else { -long_pnl })
 }
 
 /// TS: convertMarginRiskToNativeSize (sizing). Floored to the lot step.
@@ -343,7 +347,7 @@ pub(crate) fn convert_margin_risk_to_native_size(
             convert_from_margin_to_quote(risk, market, Some(entry_price), btc_price);
         risk_in_quote / (entry_price - stop_price).abs() / contract_size
     };
-    num::round_to_nearest_multiple_down(raw_native, market.precision.amount)
+    round_to_nearest_multiple_down(raw_native, market.precision.amount)
 }
 
 /// TS: nativePositionSize (safe-cex). Coherent native evidence, else derived; conflicting or

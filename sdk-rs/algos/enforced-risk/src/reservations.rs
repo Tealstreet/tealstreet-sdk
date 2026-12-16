@@ -8,10 +8,10 @@
 use std::fmt;
 use std::rc::Rc;
 
+use safe_cex_num::{math_max, math_max_of, math_min};
 use serde::{Deserialize, Serialize};
 
 use crate::core::exposure::is_working_opening_order;
-use crate::num;
 use crate::types::{
     Book, EntryStopReplacementScope, Fill, Order, OrderSide, OrderStatus, OrderType,
     ReservationRef, WorkingEntry, nullable,
@@ -469,7 +469,7 @@ pub(crate) fn sum_abs(fills: &[ReservationFill]) -> f64 {
 
 /// TS: near. Float noise relative to the magnitudes compared.
 pub(crate) fn near(a: f64, b: f64, scale: f64) -> bool {
-    (a - b).abs() <= 1e-9 * num::max(1.0, scale)
+    (a - b).abs() <= 1e-9 * math_max(1.0, scale)
 }
 
 /// TS: noise. Float noise relative to a size alone.
@@ -546,9 +546,9 @@ pub(crate) fn fill_of(side: OrderSide, terms: &ReservationTerms) -> ReservationP
 /// TS: worsePrice. A buy fills worse higher, a sell lower.
 pub(crate) fn worse_price(side: OrderSide, a: f64, b: f64) -> f64 {
     if side == OrderSide::Buy {
-        num::max(a, b)
+        math_max(a, b)
     } else {
-        num::min(a, b)
+        math_min(a, b)
     }
 }
 
@@ -564,9 +564,9 @@ pub(crate) fn wider_bracket(
     match (current.flatten(), next.flatten()) {
         (Some(c), Some(n)) if valid_price(Some(c)) && valid_price(Some(n)) => {
             Some(Some(if side == OrderSide::Buy {
-                num::min(c, n)
+                math_min(c, n)
             } else {
-                num::max(c, n)
+                math_max(c, n)
             }))
         }
         _ => current,
@@ -620,8 +620,8 @@ pub(crate) fn rest_of(side: OrderSide, terms: &ReservationTerms) -> f64 {
         }
         None => terms.price,
         Some(trigger) if terms.market_filled => trigger,
-        Some(trigger) if buy => num::min(trigger, terms.price),
-        Some(trigger) => num::max(trigger, terms.price),
+        Some(trigger) if buy => math_min(trigger, terms.price),
+        Some(trigger) => math_max(trigger, terms.price),
     }
 }
 
@@ -629,8 +629,8 @@ pub(crate) fn rest_of(side: OrderSide, terms: &ReservationTerms) -> f64 {
 pub(crate) fn later_rest(side: OrderSide, a: Option<f64>, b: f64) -> f64 {
     match a {
         None => b,
-        Some(a) if side == OrderSide::Buy => num::min(a, b),
-        Some(a) => num::max(a, b),
+        Some(a) if side == OrderSide::Buy => math_min(a, b),
+        Some(a) => math_max(a, b),
     }
 }
 
@@ -762,7 +762,7 @@ pub(crate) fn with_terms(
         next.terms = terms_of(settled);
         return next;
     };
-    let native_size = num::max_of(
+    let native_size = math_max_of(
         std::iter::once(settled.native_size).chain(pending.iter().map(|a| a.terms.native_size)),
     );
     next.terms = ReservationTerms {
@@ -942,7 +942,7 @@ fn answered_by(holder: &Reservation, ack: &ReservationAck) -> Reservation {
         .collect();
     Reservation {
         venue_order_ids: union(&holder.venue_order_ids, &more),
-        read_after: Some(num::max(
+        read_after: Some(math_max(
             holder.read_after.unwrap_or(f64::NEG_INFINITY),
             ack.read_after,
         )),
@@ -974,7 +974,7 @@ pub fn acknowledge_send(state: &Reservations, id: &str, ack: &ReservationAck) ->
         native_size: if accepted {
             pending[at].terms.native_size
         } else {
-            num::max_of(
+            math_max_of(
                 std::iter::once(before.native_size)
                     .chain(settled_now.iter().map(|a| a.terms.native_size)),
             )
@@ -1090,9 +1090,9 @@ pub fn acknowledge_send(state: &Reservations, id: &str, ack: &ReservationAck) ->
 pub(crate) fn farthest_of(side: OrderSide, brackets: &[f64], from: f64) -> f64 {
     brackets.iter().fold(from, |far, stop| {
         if side == OrderSide::Buy {
-            num::min(far, *stop)
+            math_min(far, *stop)
         } else {
-            num::max(far, *stop)
+            math_max(far, *stop)
         }
     })
 }
@@ -1199,7 +1199,7 @@ pub(crate) fn blind_leg(state: &Reservations, leg: &dyn OnLeg, at: f64) -> Reser
     for journal in out.journals.iter_mut() {
         if on_leg(leg, journal) {
             journal.baseline = None;
-            journal.baseline_at = num::max(journal.baseline_at, at);
+            journal.baseline_at = math_max(journal.baseline_at, at);
         }
     }
     out
@@ -1293,11 +1293,11 @@ pub fn reserve_amend(
     let heard = held.absorbed_native + sum_abs(&own_fills(state, &held.send_id));
     // once confirmed, its size counts what the row showed filled before it was reserved
     let shown = if valid_size(amend.native_filled) {
-        num::max(0.0, amend.native_filled - unconfirmed_filled(held))
+        math_max(0.0, amend.native_filled - unconfirmed_filled(held))
     } else {
         held.terms.native_size
     };
-    let native_size = num::max(heard, shown) + amend.native_remaining;
+    let native_size = math_max(heard, shown) + amend.native_remaining;
     let mut pending = held.pending_amends.clone().unwrap_or_default();
     pending.push(ReservationPendingAmend {
         amend_id: amend.amend_id.clone(),
@@ -1486,7 +1486,7 @@ pub fn record_fill(
         baseline: if readable { baseline } else { None },
         baseline_at: match journal {
             Some(journal) if readable => journal.baseline_at,
-            _ => num::max(
+            _ => math_max(
                 journal.map_or(f64::NEG_INFINITY, |j| j.baseline_at),
                 event.heard_at,
             ),
@@ -1554,7 +1554,7 @@ pub(crate) fn unheard_range(
         let size = if unsized_close(r) {
             f64::INFINITY
         } else {
-            num::max(0.0, unexplained(state, r))
+            math_max(0.0, unexplained(state, r))
         };
         let move_ = signed_move(leg, r.side, size);
         if move_ < 0.0 {
@@ -1622,7 +1622,7 @@ pub fn absorb_fills(
         for &i in &absorbed {
             let fill = &journal.fills[i];
             baseline += fill.signed_native;
-            baseline_at = num::max(baseline_at, fill.heard_at);
+            baseline_at = math_max(baseline_at, fill.heard_at);
             if let Some(send_id) = &fill.send_id {
                 add_credit(&mut credit, send_id, fill.signed_native.abs());
             }
@@ -1800,7 +1800,7 @@ pub(crate) fn confirm_filled(state: &Reservations, r: &Reservation) -> Reservati
         filled_unconfirmed: false,
         ..r.clone()
     };
-    let keep = num::min(
+    let keep = math_min(
         r.filled_before_reserved.unwrap_or(0.0),
         r.absorbed_native + sum_abs(&own_fills(state, &r.send_id)),
     );

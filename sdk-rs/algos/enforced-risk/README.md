@@ -23,9 +23,9 @@ in later TEAL-657 rows.
 
 Until the TypeScript is deleted, every output must match it exactly: floats bit
 for bit, strings byte for byte, and members present or absent exactly as TS
-leaves them (JSON drops `undefined`; `null` is kept). `crate::num` holds the JS
-number semantics (`Math.max` NaN propagation, `toFixed`/`toPrecision` ties,
-`String(x)`).
+leaves them (JSON drops `undefined`; `null` is kept). The workspace crate `safe-cex-num` holds
+the JS number semantics (`Math.max` NaN propagation, `toFixed`/`toPrecision` ties, `String(x)`)
+and the `@tealstreet/math` step rounding this crate calls.
 
 `tests/parity.rs` spawns `node --import tsx parity/oracle.ts` from the repo
 root. The oracle draws each family's cases from a fixed seed, runs the real
@@ -69,8 +69,8 @@ ENFORCED_RISK_NX_ROOT=<nx checkout with node_modules> \
 `ENFORCED_RISK_PARITY_SCALE` and `_SEED` work as for the mirror tier. Each case starts with an empty diagnostic
 ring: `autoStopTelemetry` only records, but the ring re-redacts all of its entries on every write.
 
-A change to the web TS in NX is caught by the next SDK PR's run, and by NX's own path-filtered
-`enforced-risk-crate-parity` job once the crate is imported there.
+A change to the web TS in NX is caught by the next SDK PR's run. NX's own path-filtered job for that direction
+needs this crate imported there first, so it lands after the import (TEAL-657).
 
 `host/*_tests.rs` are functional tests ported from the web suites, each naming the TS test it comes from.
 

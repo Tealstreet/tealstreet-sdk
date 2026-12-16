@@ -3,10 +3,10 @@
 
 use std::collections::BTreeMap;
 
+use safe_cex_num::{js_number_string, math_max, math_min};
 use serde_json::Value;
 
 use crate::core::js_comparator_order;
-use crate::num;
 
 /// account -> id -> epoch ms. `BTreeMap` where TS keeps insertion order; no reader observes it.
 pub type OwnedTimes = BTreeMap<String, BTreeMap<String, f64>>;
@@ -123,7 +123,7 @@ fn account_times(value: Option<&Value>) -> BTreeMap<String, f64> {
 fn js_string(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
-        Value::Number(number) => number.as_f64().map_or_else(String::new, num::number_text),
+        Value::Number(number) => number.as_f64().map_or_else(String::new, js_number_string),
         Value::Bool(flag) => flag.to_string(),
         Value::Null => "null".into(),
         Value::Array(items) => items.iter().map(js_string).collect::<Vec<_>>().join(","),
@@ -161,7 +161,7 @@ fn merge_maps(a: Option<&OwnedTimes>, b: Option<&OwnedTimes>) -> Option<OwnedTim
         let mut merged = a.get(account).cloned().unwrap_or_default();
         for (id, at) in b.get(account).into_iter().flatten() {
             let held = merged.get(id).copied().unwrap_or(f64::NEG_INFINITY);
-            merged.insert(id.clone(), num::max(held, *at));
+            merged.insert(id.clone(), math_max(held, *at));
         }
         if !merged.is_empty() {
             out.insert(account.clone(), newest(merged));
@@ -227,7 +227,7 @@ pub fn merge_auto_stop_owned(a: &AutoStopOwned, b: &AutoStopOwned) -> Option<Aut
         out.adopted = Some(adopted);
     }
     out.adopt_from = match (a.adopt_from, b.adopt_from) {
-        (Some(x), Some(y)) => Some(num::min(x, y)),
+        (Some(x), Some(y)) => Some(math_min(x, y)),
         (x, y) => x.or(y),
     };
     out.fresh = a.fresh || b.fresh;

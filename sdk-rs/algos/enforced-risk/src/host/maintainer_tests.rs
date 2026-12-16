@@ -152,21 +152,28 @@ fn cancels_partials_beside_the_full_stop_once_settled() {
     assert_eq!(world.cancelled().len(), 2);
 }
 
-// TS: "keeps a stop nearer the market than the Full one: it fires first, so it is not redundant"
+// TS: "never cancels the Full stop itself, whatever stops sit nearer or farther" (TEAL-692 narrowed the old
+// "keeps a stop nearer the market than the Full one": beside a Full stop at the auto price an own nearer Partial goes)
 #[test]
-fn keeps_a_stop_nearer_than_the_full_one() {
+fn never_cancels_the_full_stop_itself() {
     let mut world = World::new();
+    world
+        .state
+        .set_stored_owned(&serde_json::json!({ "ids": { ACCOUNT: { "f": 1 } }, "fresh": true }));
     world.positions = vec![long(0.002)];
     world.set_orders(vec![
         full("f", 58_000.0),
         partial("near", 0.001, 59_000.0),
         partial("far", 0.001, 57_000.0),
     ]);
+    world.pricing.price.set(58_000.0);
     world.pass();
     world.advance(3_500.0);
     world.pass();
-    assert!(!world.cancelled().contains(&"f".to_owned()));
-    assert!(!world.cancelled().contains(&"near".to_owned()));
+    let mut cancelled = world.cancelled();
+    assert!(!cancelled.contains(&"f".to_owned()));
+    cancelled.sort();
+    assert_eq!(cancelled, vec!["far".to_owned(), "near".to_owned()]);
 }
 
 // TS: "places one Full stop where an add outgrew the Partial, never a sized stop for the added part"
@@ -1016,7 +1023,7 @@ fn converts_a_placement_amount() {
     let converted = placement_amount_of(&order, Some(4.0), 3.0).unwrap();
     assert_eq!(
         converted,
-        num::parse_number(&num::to_precision(3.0 * 2.0 / 4.0, 12))
+        number_from_string(&js_to_precision(3.0 * 2.0 / 4.0, 12.0).unwrap())
     );
 }
 

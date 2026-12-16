@@ -4,13 +4,14 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use safe_cex_num::{js_number_string, math_max, math_min};
+
 use super::exposure::{
     LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, is_working_opening_order, resolve_max_loss,
     taker_fee_of, valid_or_undefined, valid_price, valid_size,
 };
 use super::{EPSILON, SidePosition, StopOverride};
 use crate::currency::{pnl_in_risk_currency, position_value_in_risk_currency};
-use crate::num;
 use crate::settings::EnforcedPolicy;
 use crate::types::{Book, Leg, OrderStopScope, OrderType, PositionSide, StopSize};
 
@@ -397,15 +398,15 @@ impl WorldWalk<'_, '_> {
             }
         }
         let Some(price) = price else {
-            self.closed_most = num::max(self.closed_most, total[0]);
+            self.closed_most = math_max(self.closed_most, total[0]);
             if !Self::surely_none(&self.sum(&lots))? {
                 for held in &lots {
                     if held.sizes[0] > EPSILON {
                         match self.stranded.iter_mut().find(|(id, _)| *id == held.id) {
-                            Some(row) => row.1 = num::max(row.1, held.sizes[0]),
+                            Some(row) => row.1 = math_max(row.1, held.sizes[0]),
                             None => self
                                 .stranded
-                                .push((held.id.clone(), num::max(0.0, held.sizes[0]))),
+                                .push((held.id.clone(), math_max(0.0, held.sizes[0]))),
                         }
                     }
                 }
@@ -414,14 +415,14 @@ impl WorldWalk<'_, '_> {
             }
             let key = total
                 .iter()
-                .map(|value| num::number_text(*value))
+                .map(|value| js_number_string(*value))
                 .collect::<Vec<_>>()
                 .join(",");
             match self.leaves.iter_mut().find(|(seen, _)| *seen == key) {
                 Some(row) => row.1 = total.clone(),
                 None => self.leaves.push((key, total.clone())),
             }
-            self.worst = num::max(self.worst, affine_most(&total));
+            self.worst = math_max(self.worst, affine_most(&total));
             return Ok(());
         };
         for entry in &queue {
@@ -478,7 +479,7 @@ impl WorldWalk<'_, '_> {
                         if left <= EPSILON {
                             break;
                         }
-                        let take = num::min(lot.sizes[c], left);
+                        let take = math_min(lot.sizes[c], left);
                         sum += venue.loss(take, lot.price, stop.exit);
                         lot.sizes[c] -= take;
                         left -= take;
@@ -518,7 +519,7 @@ pub(crate) fn affine_most(values: &[f64]) -> f64 {
         .enumerate()
         .skip(1)
         .fold(values[0], |most, (_, value)| {
-            most + num::max(0.0, value - values[0])
+            most + math_max(0.0, value - values[0])
         })
 }
 
@@ -529,7 +530,7 @@ pub(crate) fn affine_least(values: &[f64]) -> f64 {
         .enumerate()
         .skip(1)
         .fold(values[0], |least, (_, value)| {
-            least + num::min(0.0, value - values[0])
+            least + math_min(0.0, value - values[0])
         })
 }
 
@@ -883,7 +884,7 @@ pub(crate) fn exact_venue_worlds(
                 .filter_map(|entry| entry.bracket.map(market_exit)),
         )
         .map(|price| resolve_max_loss(book, side, &policy.max_loss, price))
-        .reduce(num::min)
+        .reduce(math_min)
         .unwrap_or(f64::NAN);
     let entries: Vec<Rc<ExactEntry>> = entries.into_iter().map(Rc::new).collect();
     let venue = Venue {

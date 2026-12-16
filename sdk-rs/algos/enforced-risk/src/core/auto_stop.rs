@@ -4,6 +4,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use safe_cex_num::{
+    math_max, math_min, math_round, round_down_to_multiple, round_to_nearest_multiple_down,
+    round_up_to_multiple,
+};
+
 use super::budget::{first_tick_past, search_stop_tick, ungoverned_market};
 use super::decide::{decide_with_bracket_only, exposure_of, scale_legs};
 use super::exposure::{
@@ -11,7 +16,6 @@ use super::exposure::{
     model_trade, side_position, sum_sizes, valid_price,
 };
 use super::{EPSILON, LOSS_EPSILON, ModelOptions, SidePosition};
-use crate::num;
 use crate::settings::AccountPolicy;
 use crate::types::{
     AutoStopAt, AutoStopNone, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt,
@@ -233,9 +237,9 @@ pub(crate) fn search_auto_stop(
     }
     let deepest = entry_prices.iter().fold(reference, |deep, &price| {
         if is_long {
-            num::min(deep, price)
+            math_min(deep, price)
         } else {
-            num::max(deep, price)
+            math_max(deep, price)
         }
     });
     let stop_order_id = options.stop_order_id.as_deref();
@@ -344,7 +348,7 @@ pub(crate) fn search_auto_stop(
     let far = if is_long {
         tick
     } else {
-        num::round_down_to_multiple(reference * 100.0, tick)
+        round_down_to_multiple(reference * 100.0, tick)
     };
     let found = if nearest_only {
         fits_at(near).then_some(near)
@@ -371,9 +375,9 @@ pub(crate) fn search_auto_stop(
             / 10_000.0;
         // the nearest tick that stays the buffer short of liquidation, toward the market
         let bound = if is_long {
-            num::round_up_to_multiple(liquidation * (1.0 + buffer), tick)
+            round_up_to_multiple(liquidation * (1.0 + buffer), tick)
         } else {
-            num::round_down_to_multiple(liquidation * (1.0 - buffer), tick)
+            round_down_to_multiple(liquidation * (1.0 - buffer), tick)
         };
         if past(price, bound) {
             if past(near, bound) {
@@ -512,9 +516,9 @@ pub(crate) fn auto_stop_venue_band(
     };
     let adverse = bps / 10_000.0;
     if is_long {
-        num::round_up_to_multiple(reference * (1.0 - adverse), tick)
+        round_up_to_multiple(reference * (1.0 - adverse), tick)
     } else {
-        num::round_down_to_multiple(reference * (1.0 + adverse), tick)
+        round_down_to_multiple(reference * (1.0 + adverse), tick)
     }
 }
 
@@ -691,9 +695,9 @@ pub(crate) fn liquidation_after(
     }
     let moved = after * (liquidation / before);
     if is_long {
-        num::max(liquidation, moved)
+        math_max(liquidation, moved)
     } else {
-        num::min(liquidation, moved)
+        math_min(liquidation, moved)
     }
 }
 
@@ -788,18 +792,18 @@ pub fn auto_stop_opening(
         Some(lot_step) if valid_price(Some(lot_step)) && requested_size > 0.0 => lot_step,
         _ => return if closing > 0.0 { close_only() } else { whole },
     };
-    let size_of = |lots: f64| num::round_to_nearest_multiple_down(lots * lot_step, lot_step);
+    let size_of = |lots: f64| round_to_nearest_multiple_down(lots * lot_step, lot_step);
     // every leg keeps at least one lot (never more than it asked for), so a fit only grows with
     // size (review of #4219)
     let scaled = |lots: f64| -> Vec<Leg> {
         let factor = size_of(lots) / requested_size;
         legs.iter()
             .map(|leg| Leg {
-                native_size: num::min(
+                native_size: math_min(
                     leg.native_size,
-                    num::max(
+                    math_max(
                         lot_step,
-                        num::round_to_nearest_multiple_down(leg.native_size * factor, lot_step),
+                        round_to_nearest_multiple_down(leg.native_size * factor, lot_step),
                     ),
                 ),
                 ..leg.clone()
@@ -808,9 +812,9 @@ pub fn auto_stop_opening(
     };
     // lo: the most lots known to fit (0 for none); hi: the most that might
     let floor_lots =
-        num::round(num::round_to_nearest_multiple_down(requested_size, lot_step) / lot_step);
+        math_round(round_to_nearest_multiple_down(requested_size, lot_step) / lot_step);
     // the closing part needs no stop, so every size up to it is known to go
-    let from_lots = num::min(floor_lots, (closing / lot_step + 1e-9).floor());
+    let from_lots = math_min(floor_lots, (closing / lot_step + 1e-9).floor());
     let to_lots = if size_of(floor_lots) < requested_size * (1.0 - 1e-9) {
         floor_lots
     } else {

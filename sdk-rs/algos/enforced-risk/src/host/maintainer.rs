@@ -6,6 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use safe_cex_num::{
+    js_to_precision, math_max, math_max_of, math_min, math_min_of, number_from_string,
+};
+
 use super::messages;
 use super::messages::{Param, RuntimeMessage};
 use super::opening::AutoStopRefusalReason;
@@ -15,12 +19,11 @@ use super::state::{
 };
 use crate::attached_legs::is_working_opening_row;
 use crate::currency::{native_position_size, risk_currency_of};
-use crate::num;
 use crate::settings::{AccountPolicy, resolve_enforced_risk_account};
 use crate::types::{
     AutoStopAt, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningOptions, AutoStopOptions,
     AutoStopOrRefused, Book, Budget, Leg, Market, Order, OrderSide, OrderStatus, OrderType,
-    PositionSide,
+    PositionSide, is_positive_finite,
 };
 use crate::venues::{
     AutoStopKind, AutoStopVenueSupport, auto_stop_places_before_cancel, auto_stop_venue_support,
@@ -345,7 +348,7 @@ fn is_owned_stop_limit(
         && order.order_type != OrderType::Limit
         && order.order_type != OrderType::Market
         && (order.reduce_only || order.close == Some(true) || order.amount == 0.0)
-        && limit.is_some_and(num::is_positive_finite)
+        && limit.is_some_and(is_positive_finite)
         && (!(order.price > 0.0)
             || reference.is_none_or(|reference| match side {
                 PositionSide::Long => order.price < reference,
@@ -602,8 +605,8 @@ impl MaintainerState {
         };
         if let Some(before) = before.filter(|before| !before.is_empty()) {
             let farthest = match side {
-                PositionSide::Long => num::min_of(before.values().copied()),
-                PositionSide::Short => num::max_of(before.values().copied()),
+                PositionSide::Long => math_min_of(before.values().copied()),
+                PositionSide::Short => math_max_of(before.values().copied()),
             };
             let tightened = seen.iter().any(|(id, trigger)| {
                 if self.is_own_write(k, *trigger, now) {
@@ -630,7 +633,7 @@ impl MaintainerState {
 
     /// TS: tightenSeenHoldLeft. Ms a seen tighten still holds loosening.
     pub fn tighten_seen_hold_left(&self, k: &str, now: f64) -> f64 {
-        num::max(
+        math_max(
             0.0,
             self.tighten_seen_at.get(k).copied().unwrap_or(0.0) + LOOSEN_HOLD_MS - now,
         )
@@ -696,7 +699,7 @@ impl MaintainerState {
                             !full_only || is_full_stop(o)
                         } else {
                             (view.remaining_of(o) - sent.size).abs()
-                                <= 1e-9 * num::max(1.0, sent.size)
+                                <= 1e-9 * math_max(1.0, sent.size)
                         }
                 })
                 .cloned()
@@ -880,7 +883,7 @@ fn side_late_ownership_read(
         }
         if let Some(late) = state.auto_stop_late_ownership_read(o, account, view.exchange_name, now)
         {
-            wait = Some(num::min(wait.unwrap_or(late), late));
+            wait = Some(math_min(wait.unwrap_or(late), late));
         }
     }
     wait
@@ -903,7 +906,7 @@ pub fn side_ownership_pending(
         if let Some(pending) =
             state.auto_stop_ownership_pending(o, account, view.exchange_name, now)
         {
-            wait = Some(num::min(wait.unwrap_or(pending), pending));
+            wait = Some(math_min(wait.unwrap_or(pending), pending));
         }
     }
     wait
@@ -924,10 +927,10 @@ pub fn placement_amount_of(
     if current_native == order.remaining {
         return Some(native_size);
     }
-    Some(num::parse_number(&num::to_precision(
-        native_size * order.remaining / current_native,
-        12,
-    )))
+    Some(number_from_string(
+        &js_to_precision(native_size * order.remaining / current_native, 12.0)
+            .expect("precision is in 1..=100"),
+    ))
 }
 
 /// Why a pass stopped with a warning (TS's thrown errors).
@@ -1370,7 +1373,7 @@ impl SidePass {
             Stage::AwaitExtras(extras) => match result {
                 SendResult::Failed { message, .. } => {
                     // the extras still rest beside the one stop: over-covered, never uncovered
-                    let delay = num::min(
+                    let delay = math_min(
                         ctx.maintainer
                             .consolidate_retry
                             .get(&m)
@@ -1418,7 +1421,7 @@ impl SidePass {
                             },
                         );
                     } else {
-                        let delay = num::min(
+                        let delay = math_min(
                             ctx.maintainer
                                 .first_stop_refusals
                                 .get(&m)
@@ -1608,7 +1611,7 @@ impl SidePass {
                 .copied()
                 .unwrap_or(now);
             ctx.maintainer
-                .recheck_after(&k, num::max(until - now, hold_left));
+                .recheck_after(&k, math_max(until - now, hold_left));
             return Ok(None);
         }
         if places_before_cancel(ctx.view.exchange_name) {
@@ -1675,7 +1678,7 @@ impl SidePass {
                         && !self.claimed.contains(&o.id)
                         && same_price(stop_trigger_of(o), uncertain.price, &plan.market)
                         && (view.remaining_of(o) - uncertain.size).abs()
-                            <= 1e-9 * num::max(1.0, uncertain.size)
+                            <= 1e-9 * math_max(1.0, uncertain.size)
                 })
                 .cloned();
             if let Some(landed) = landed {
@@ -1845,7 +1848,7 @@ impl SidePass {
             .filter_map(|o| ctx.state.auto_stop_move_recheck(o, &account, now))
             .collect();
         if !moved.is_empty() {
-            ctx.maintainer.recheck_after(&k, num::min_of(moved));
+            ctx.maintainer.recheck_after(&k, math_min_of(moved));
             return self.done(ctx);
         }
         let maintainer = &mut *ctx.maintainer;

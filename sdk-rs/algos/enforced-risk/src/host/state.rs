@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use safe_cex_num::{js_number_string, math_max, math_min, number_from_string};
 use serde_json::{Map, Value};
 
 use super::client_order_id::is_auto_stop_client_order_id;
@@ -14,13 +15,12 @@ use super::owned_record::{
     read_auto_stop_owned, recorded_at,
 };
 use crate::attached_legs::is_working_opening_row;
-use crate::num;
 use crate::settings::{
     AccountPolicy, MaxLoss, ModeSettings, frozen_max_loss_for, resolve_enforced_risk_account,
 };
 use crate::types::{
     AutoStopOptions, Book, BracketEntry, HostFn, Market, Order, OrderSide, OrderStatus,
-    OrderStopScope, OrderType, PerSide, Position, PositionSide,
+    OrderStopScope, OrderType, PerSide, Position, PositionSide, is_positive_finite,
 };
 use crate::venues::{
     AutoStopKind, AutoStopVenueSupport, auto_stop_unavailable_message, auto_stop_venue_support,
@@ -174,7 +174,7 @@ pub fn is_loss_stop_for(order: &Order, symbol: &str, side: PositionSide) -> bool
 
 /// TS: stopTriggerOf.
 pub fn stop_trigger_of(order: &Order) -> Option<f64> {
-    num::is_positive_finite(order.price).then_some(order.price)
+    is_positive_finite(order.price).then_some(order.price)
 }
 
 /// TS: isFullStop.
@@ -217,7 +217,7 @@ pub fn is_full_slot_stop(order: &Order, exchange_name: &str) -> bool {
 }
 
 fn same_price_loose(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-9 * num::max(a.abs(), b.abs())
+    (a - b).abs() <= 1e-9 * math_max(a.abs(), b.abs())
 }
 
 fn slot_key(account: &str, symbol: &str, side: PositionSide) -> String {
@@ -234,7 +234,7 @@ pub fn auto_stop_unavailable(exchange_name: &str, pretty_name: Option<&str>) -> 
 
 /// TS: knownLiquidationPrice.
 fn known_liquidation_price(value: Option<f64>) -> Option<f64> {
-    value.filter(|price| num::is_positive_finite(*price))
+    value.filter(|price| is_positive_finite(*price))
 }
 
 /// TS: liquidationPriceOf.
@@ -405,7 +405,7 @@ impl AutoStopState {
             .unwrap_or(&empty);
         // an own record lands after any disown of the id, even in the same millisecond
         let at_for = |id: &str| match map {
-            OwnedMap::Ids => num::max(
+            OwnedMap::Ids => math_max(
                 at,
                 recorded_at(record, OwnedMap::Disowned, account, id).unwrap_or(f64::NEG_INFINITY)
                     + 1.0,
@@ -491,7 +491,7 @@ impl AutoStopState {
         if !trigger.is_finite() {
             return;
         }
-        let (side, trigger) = (side_name(side), num::number_text(trigger));
+        let (side, trigger) = (side_name(side), js_number_string(trigger));
         let key = if exchange_name == "hyrotrader" {
             format!("{symbol}|{side}|{trigger}")
         } else if restless && SLOT_VENUES.contains(&exchange_name) {
@@ -662,8 +662,7 @@ impl AutoStopState {
             } else {
                 is_position_partial_stop(order)
             };
-            if slot && self.is_own_leg_after_fill(order, account, now)
-            {
+            if slot && self.is_own_leg_after_fill(order, account, now) {
                 self.remember_own_auto_stop(&order.id.clone(), account, now);
             }
         }
@@ -925,7 +924,7 @@ impl AutoStopState {
             self.page = merge_auto_stop_owned(&self.page, &read_auto_stop_owned(stored))
                 .unwrap_or_default();
             self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
-            self.folded_read_started_at = num::max(self.folded_read_started_at, read.started_at);
+            self.folded_read_started_at = math_max(self.folded_read_started_at, read.started_at);
         }
         self.read_in_flight = false;
     }
@@ -974,16 +973,16 @@ impl AutoStopState {
         } else {
             seen
         };
-        let due = num::min(seen, changed) + OWNERSHIP_SETTLE_MS;
+        let due = math_min(seen, changed) + OWNERSHIP_SETTLE_MS;
         if self.has_reader && self.folded_read_started_at >= due {
             return None;
         }
         if now >= due {
             self.read_server_record(now, READ_INTERVAL_MS);
         }
-        Some(num::max(
+        Some(math_max(
             500.0,
-            num::min(due - now, seen + OWNERSHIP_GIVE_UP_MS - now),
+            math_min(due - now, seen + OWNERSHIP_GIVE_UP_MS - now),
         ))
     }
 
@@ -1053,10 +1052,10 @@ impl AutoStopState {
         if now >= due {
             self.read_server_record(now, RECHECK_READ_INTERVAL_MS);
         }
-        Some(num::max(
+        Some(math_max(
             500.0,
-            num::min(
-                num::max(due - now, RECHECK_READ_INTERVAL_MS),
+            math_min(
+                math_max(due - now, RECHECK_READ_INTERVAL_MS),
                 moved_at + OWNERSHIP_GIVE_UP_MS - now,
             ),
         ))
@@ -1327,7 +1326,7 @@ impl AutoStopState {
         if held.is_some() && resting_record == resting && !renew {
             return;
         }
-        let Some(resolved) = resolved.filter(|value| num::is_positive_finite(*value)) else {
+        let Some(resolved) = resolved.filter(|value| is_positive_finite(*value)) else {
             // unreadable now: a record of the other kind belongs to a trade that is over
             if held.is_some() && resting_record != resting {
                 self.patch_frozen(account, symbol, side, None);
@@ -1475,7 +1474,7 @@ fn js_number(text: &str) -> f64 {
     if trimmed.is_empty() {
         return 0.0;
     }
-    num::parse_number(trimmed)
+    number_from_string(trimmed)
 }
 
 #[cfg(test)]

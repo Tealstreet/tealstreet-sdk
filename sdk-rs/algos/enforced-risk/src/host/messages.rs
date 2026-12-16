@@ -4,9 +4,9 @@
 
 use std::collections::BTreeMap;
 
+use safe_cex_num::js_number_string;
 use serde::Serialize;
 
-use crate::num;
 use crate::types::PositionSide;
 
 /// A runtime message: TS `riskText(key, defaultValue, values)`.
@@ -39,7 +39,7 @@ impl Param {
     pub fn text(&self) -> String {
         match self {
             Param::Text(text) => text.clone(),
-            Param::Number(number) => num::number_text(*number),
+            Param::Number(number) => js_number_string(*number),
             Param::Message(message) => message.text.clone(),
             Param::Parenthesized { parenthesized } => format!(" ({})", parenthesized.text()),
         }

@@ -4,6 +4,8 @@
 
 use std::rc::Rc;
 
+use safe_cex_num::js_number_string;
+
 use super::{BeyondCause, EntrySet, EntrySource, TradeModel};
 use crate::messages::Message;
 use crate::types::{
@@ -391,7 +393,7 @@ pub(crate) fn stranded_entries_text(
             None => base.to_string(),
             Some(covering) => format!(
                 "{base} The nearest stop that keeps every entry covered is {}.",
-                crate::num::number_text(covering)
+                js_number_string(covering)
             ),
         };
     }
@@ -432,7 +434,7 @@ pub(crate) fn stranded_entries_text(
         parts.push(format!(
             "The nearest stop that keeps {} covered is {}.",
             pronoun(entries.len()),
-            crate::num::number_text(covering)
+            js_number_string(covering)
         ));
     }
     parts.join(" ")

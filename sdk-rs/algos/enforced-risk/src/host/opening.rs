@@ -3,9 +3,10 @@
 
 use std::rc::Rc;
 
+use safe_cex_num::js_number_string;
+
 use super::messages::{self, RuntimeMessage};
 use super::state::{AutoStopState, HostPosition};
-use crate::num;
 use crate::types::{
     AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions,
     AutoStopOptions, AutoStopOrRefused, Book, Candidate, CandidateHead, Decision, GateMode,
@@ -109,8 +110,8 @@ pub fn auto_stop_wording(outcome: &Outcome) -> Option<RuntimeMessage> {
                         format!(
                             "{} {} at {}",
                             order_side_text(entry.side),
-                            num::number_text(entry.native_size),
-                            num::number_text(entry.price)
+                            js_number_string(entry.native_size),
+                            js_number_string(entry.price)
                         )
                     })
                     .collect();

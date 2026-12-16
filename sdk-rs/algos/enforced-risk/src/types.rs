@@ -15,6 +15,11 @@ use crate::currency::RiskCurrencyContext;
 use crate::messages::MessageInfo;
 use crate::settings::AccountPolicy;
 
+/// A price, size or amount the policy can use: finite and above zero.
+pub(crate) fn is_positive_finite(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
 /// Serde for a TS field typed `x?: T | null`: absent is `None`, `null` is `Some(None)`. Use with
 /// `#[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]`.
 pub mod nullable {

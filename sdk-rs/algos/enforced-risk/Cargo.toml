@@ -8,10 +8,11 @@ publish.workspace = true
 name = "safe_cex_enforced_risk"
 
 [dependencies]
-ryu-js = { workspace = true }
 # the account-port interface (`AlgoStore`) and the engine model it holds, as chaser reaches them
 safe-cex-algos = { path = "../runtime", default-features = false }
 safe-cex-engine.workspace = true
+# default features would unify serde_json arbitrary_precision into the venue wasm
+safe-cex-num = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 

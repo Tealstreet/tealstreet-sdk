@@ -3,6 +3,12 @@
 
 use std::rc::Rc;
 
+use safe_cex_num::{
+    js_number_string, js_to_precision, math_max, math_max_of, math_min, math_round,
+    number_from_string, round_down_to_multiple, round_to_nearest_multiple_down,
+    round_up_to_multiple,
+};
+
 use super::budget::{first_tick_past, listed_committed_loss};
 use super::entry_stop::{
     cancellable_entries, cancellable_now, decide_entry_stop_amend, entry_stop_advice, may_rest,
@@ -21,7 +27,6 @@ use crate::messages::{
     MarketAlternativeParams, MarketAlternativeWithStopParams, Message, MessageInfo, OpeningClosing,
     OpeningRefusedParams, RiskReasonParams, UnboundedTradeParams, WhyParams, risk_message,
 };
-use crate::num;
 use crate::settings::AccountPolicy;
 use crate::types::{
     AllowWhy, Book, Candidate, CapDecision, ClassifyOptions, Decision, EntryStopAmend, Exposure,
@@ -179,9 +184,9 @@ pub(crate) fn fill_price_of(row: &Order, side: PositionSide) -> f64 {
     {
         Some(limit) if valid_price(Some(limit)) => {
             if is_long(side) {
-                num::min(row.price, limit)
+                math_min(row.price, limit)
             } else {
-                num::max(row.price, limit)
+                math_max(row.price, limit)
             }
         }
         _ => row.price,
@@ -191,9 +196,9 @@ pub(crate) fn fill_price_of(row: &Order, side: PositionSide) -> f64 {
 /// The stop one tick past `fill` on the loss side.
 pub(crate) fn stop_tick_past_fill(fill: f64, tick: f64, side: PositionSide) -> f64 {
     if is_long(side) {
-        num::round_down_to_multiple(fill - tick, tick)
+        round_down_to_multiple(fill - tick, tick)
     } else {
-        num::round_up_to_multiple(fill + tick, tick)
+        round_up_to_multiple(fill + tick, tick)
     }
 }
 
@@ -314,9 +319,9 @@ pub(crate) fn decide_with_bracket_only(
         let first = candidate.legs.first().map_or(f64::NAN, |leg| leg.price);
         let deepest = candidate.legs.iter().fold(first, |price, leg| {
             if long {
-                num::min(price, leg.price)
+                math_min(price, leg.price)
             } else {
-                num::max(price, leg.price)
+                math_max(price, leg.price)
             }
         });
         if if long {
@@ -848,7 +853,7 @@ pub(crate) fn exact_opening(
             Some(&budget),
         )?;
         Some((
-            num::max_of(exact.worlds.iter().map(|world| world.loss)),
+            math_max_of(exact.worlds.iter().map(|world| world.loss)),
             exact.max_loss,
         ))
     };
@@ -875,17 +880,17 @@ pub(crate) fn exact_opening(
     let Some(lot_step) = book.lot_step.filter(|step| valid_price(Some(*step))) else {
         return decision;
     };
-    let size_of = |lots: f64| num::round_to_nearest_multiple_down(lots * lot_step, lot_step);
+    let size_of = |lots: f64| round_to_nearest_multiple_down(lots * lot_step, lot_step);
     let mut max_loss = whole.map(|(_, max_loss)| max_loss);
     // lo: the most lots known to fit, the strict cap's included; hi: the most that might
     let mut lo = match &decision {
         Decision::Cap(cap) => {
-            num::round(num::round_to_nearest_multiple_down(cap.available_size, lot_step) / lot_step)
+            math_round(round_to_nearest_multiple_down(cap.available_size, lot_step) / lot_step)
         }
         _ => 0.0,
     };
     let mut hi =
-        num::round(num::round_to_nearest_multiple_down(exposure.opening_size, lot_step) / lot_step);
+        math_round(round_to_nearest_multiple_down(exposure.opening_size, lot_step) / lot_step);
     while lo < hi {
         let mid = ((lo + hi) / 2.0).ceil();
         let at = worst_with(scale_legs(
@@ -925,7 +930,7 @@ pub(crate) fn exact_opening(
             Decision::Refuse(refusal) => refusal.committed_loss.unwrap_or(f64::INFINITY),
             _ => f64::INFINITY,
         },
-        Some(before) => num::max_of(before.worlds.iter().map(|world| world.loss)),
+        Some(before) => math_max_of(before.worlds.iter().map(|world| world.loss)),
     };
     Decision::Cap(CapDecision {
         reducing_size: sizes.reducing_size,
@@ -971,9 +976,8 @@ pub(crate) fn solve_available_size(
     committed_before: f64,
     evaluate: &dyn Fn(f64) -> TradeModel,
 ) -> f64 {
-    let size_of = |lots: f64| num::round_to_nearest_multiple_down(lots * lot_step, lot_step);
-    let lots_of =
-        |size: f64| num::round(num::round_to_nearest_multiple_down(size, lot_step) / lot_step);
+    let size_of = |lots: f64| round_to_nearest_multiple_down(lots * lot_step, lot_step);
+    let lots_of = |size: f64| math_round(round_to_nearest_multiple_down(size, lot_step) / lot_step);
     let fits_at = |lots: f64| {
         let model = evaluate(size_of(lots));
         model.unknown.is_none()
@@ -986,9 +990,9 @@ pub(crate) fn solve_available_size(
         return 0.0;
     }
     // A zero raw budget can still fit whole lots within LOSS_EPSILON; only fitsAt decides.
-    let seed = lots_of(num::min(
+    let seed = lots_of(math_min(
         requested,
-        (requested * num::max(0.0, budget)) / cost,
+        (requested * math_max(0.0, budget)) / cost,
     ));
     let mut lo = 0.0;
     let mut hi = lots_of(requested);
@@ -1023,8 +1027,8 @@ pub(crate) fn describe_entry(entry: &UnknownBracketEntry) -> String {
     format!(
         "{} {} at {}",
         side_text(entry.side),
-        num::number_text(entry.native_size),
-        num::number_text(entry.price)
+        js_number_string(entry.native_size),
+        js_number_string(entry.price)
     )
 }
 
@@ -1188,7 +1192,7 @@ pub(crate) fn unbounded_trade_warning(
         _ => None,
     };
     let add = lone_add.map_or(String::new(), |at| {
-        format!(", or add a stop loss at {}", num::number_text(at))
+        format!(", or add a stop loss at {}", js_number_string(at))
     });
     // a resting entry the trader cannot cancel now (an anonymous reservation) leaves only a stop to offer (TEAL-540)
     let stuck =
@@ -1196,7 +1200,7 @@ pub(crate) fn unbounded_trade_warning(
     let stop_only = match lone_add {
         Some(at) => format!(
             "To protect the trade, add a stop loss at {}.",
-            num::number_text(at)
+            js_number_string(at)
         ),
         None => {
             "To protect the trade, add a readable stop loss for the unprotected size.".to_string()
@@ -1301,7 +1305,7 @@ pub(crate) fn named_entries_text(
                     "The resting entry {} has no stop loss this app can read, {} Add a stop loss at {}, or cancel it.",
                     describe_entry(entry),
                     why(false),
-                    num::number_text(entry.add_stop_at.unwrap_or(f64::NAN))
+                    js_number_string(entry.add_stop_at.unwrap_or(f64::NAN))
                 )
             })
             .collect();
@@ -1406,7 +1410,9 @@ pub(crate) fn refusal_text(reason: Refusal, entries: Option<&[UnknownBracketEntr
 
 /// TS: sizeText (`${Number(size.toPrecision(12))}`).
 pub(crate) fn size_text(size: f64) -> String {
-    num::number_text(num::parse_number(&num::to_precision(size, 12)))
+    js_number_string(number_from_string(
+        &js_to_precision(size, 12.0).expect("precision is in 1..=100"),
+    ))
 }
 
 /// TS: coveringWholeStop. A whole-position stop at the farthest stop the side already prices at.
@@ -1511,7 +1517,7 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
                 }),
                 format!(
                     "A market order needs a stop loss for the whole position: add one at {}, then send {send}.",
-                    num::number_text(stop.price)
+                    js_number_string(stop.price)
                 ),
             );
         }
@@ -1552,7 +1558,7 @@ pub(crate) fn opening_refusal_message(
             }),
             format!(
                 "Only {} fits within the max loss.",
-                num::number_text(cap.available_size)
+                js_number_string(cap.available_size)
             ),
         ),
         (_, Some(refuse)) => match (refuse.reason, blocker_advice, resting_advice) {
@@ -1898,7 +1904,7 @@ pub(crate) fn checked_opening_advice(
     let own = match &without_all {
         Decision::Cap(cap) => format!(
             "Only {} fits within the max loss.",
-            num::number_text(cap.available_size)
+            js_number_string(cap.available_size)
         ),
         Decision::Refuse(refuse) => refusal_text(refuse.reason, None),
         _ => String::new(),
@@ -2212,7 +2218,7 @@ pub(crate) fn opening_blocker_advice(
                 format!(
                     "The entry {} has no stop loss this app can read. Add a stop loss at {} to it.",
                     describe_entry(repair),
-                    num::number_text(stop_price)
+                    js_number_string(stop_price)
                 ),
             ),
             cancel: None,
