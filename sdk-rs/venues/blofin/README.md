@@ -87,6 +87,17 @@ ETHUSDT limit moves read back at another price). A read-back that differs or can
 read is repeated up to twice, 500 ms apart, before the accepted edit is reported
 unconfirmed. Nothing is re-sent or cancelled.
 
+A move that races a fill is acknowledged (`code 0`, "Order modified") and then failed
+on the orders channel (`amendResult` -1); order-detail reads the order `filled` at its
+old price (live 2026-12-16 on BTC-USDT, Sentry ETG). That read is final: it is not read
+again and reports that the order filled before the edit applied, kind Rejected, with
+the accepted write kept in the journal. An order that filled at its new price proves the
+edit. Only the edited price or size may read otherwise: an entry whose attached
+legs, execution prices or trigger references read otherwise than stored stays an
+unconfirmed edit to check, filled or not. An attached leg's edit reads its entry, and the entry filling is not the leg
+filling: that read stays an unconfirmed edit to check. The orders channel can also push a transient row showing the new price on the
+filled order before the `-1` row, so a frame is never taken as proof of an edit.
+
 An in-place edit whose read-back matches completes with the edited order's id, which
 it keeps; a DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215,
 live 2026-12-02). An accepted edit that does not read back reports no id.
