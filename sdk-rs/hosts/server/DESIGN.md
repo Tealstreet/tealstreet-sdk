@@ -1919,3 +1919,21 @@ reconcile every possible owner, validate this explicit shape, and deduplicate
 canonical accounts by source epoch without guessing between conflicting copies.
 This is the engine prerequisite for the single price activity's bounded algo
 rows; the legacy per-job proof route remains available during native migration.
+
+## Resident movement guards (TEAL-659 prerequisite)
+
+The per-user drain start additionally accepts optional boolean
+`protectResidents` (default false). With it true, an unexpired retained DELEGATED
+provider refuses the start with HTTP 409
+`{released:false,reason:"delegated-resident"}` before latch creation or conversion.
+
+The idle-release proof additionally accepts optional `purpose`, either
+`"return-home"` or `"recovery"` (the default). Return-home requests apply the same
+resident guard; recovery requests keep the current release rules. Unknown purposes
+refuse parsing. Both checks hold `User::state` through the registry/holder read and
+latch decision. Refusal does not revoke a provider, stop a job or change a latch.
+`/proof/user-drain` and the existing lease/release authorities are unchanged.
+
+The guards add no export path or transfer capability advertisement. Planned-roll
+resident migration still requires the reviewed box-to-box protocol and router
+coordinator; these prerequisites alone do not make a resident survive a restart.

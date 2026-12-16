@@ -308,6 +308,8 @@ struct UserDrainRequest {
     user_id: String,
     drain_id: Option<String>,
     cap_ms: Option<u64>,
+    #[serde(default)]
+    protect_residents: bool,
 }
 
 struct Proof {
@@ -339,6 +341,16 @@ impl Proof {
 struct IdleReleaseRequest {
     user_id: String,
     request_id: String,
+    #[serde(default)]
+    purpose: IdleReleasePurpose,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum IdleReleasePurpose {
+    #[default]
+    Recovery,
+    ReturnHome,
 }
 
 fn idle_request(body: &[u8]) -> Result<IdleReleaseRequest, StatusCode> {
@@ -376,11 +388,19 @@ async fn user_idle_release(
         Ok(request) => request,
         Err(status) => return status.into_response(),
     };
-    let (status, body) = match proof.registry.user_drains.idle_release(
-        &request.user_id,
-        &request.request_id,
-        proof.idle_release_ttl,
-    ) {
+    let answer = match request.purpose {
+        IdleReleasePurpose::Recovery => proof.registry.user_drains.idle_release(
+            &request.user_id,
+            &request.request_id,
+            proof.idle_release_ttl,
+        ),
+        IdleReleasePurpose::ReturnHome => proof.registry.return_home_release(
+            &request.user_id,
+            &request.request_id,
+            proof.idle_release_ttl,
+        ),
+    };
+    let (status, body) = match answer {
         Ok(proof) => (StatusCode::OK, proof),
         Err(crate::user_drain::IdleReleaseError::Refused(refusal)) => {
             (StatusCode::CONFLICT, refusal)
@@ -814,7 +834,18 @@ async fn user_admin_action(app: Arc<App>, request: UserDrainRequest, action: &st
                 "admin user drain start user_tag={}",
                 crate::accounts::user_tag(user)
             ));
-            axum::Json(app.registry.start_user_drain(user, cap)).into_response()
+            if request.protect_residents {
+                match app.registry.start_protected_user_drain(user, cap) {
+                    Ok(status) => axum::Json(status).into_response(),
+                    Err(reason) => (
+                        StatusCode::CONFLICT,
+                        axum::Json(json!({"released":false,"reason":reason})),
+                    )
+                        .into_response(),
+                }
+            } else {
+                axum::Json(app.registry.start_user_drain(user, cap)).into_response()
+            }
         }
         "cancel" => {
             if *app.closing.borrow()
@@ -2432,5 +2463,40 @@ mod tests {
             client_ip(&headers, edge6),
             "9.9.9.9".parse::<IpAddr>().unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod resident_movement_request_tests {
+    use super::*;
+
+    #[test]
+    fn return_home_purpose_is_explicit_and_recovery_is_the_default() {
+        let raw = br#"{"userId":"fixture","requestId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}"#;
+        assert!(matches!(
+            idle_request(raw).unwrap().purpose,
+            IdleReleasePurpose::Recovery
+        ));
+        for (purpose, valid) in [
+            ("recovery", true),
+            ("return-home", true),
+            ("unknown", false),
+        ] {
+            let raw = format!(
+                r#"{{"userId":"fixture","requestId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","purpose":"{purpose}"}}"#
+            );
+            assert_eq!(idle_request(raw.as_bytes()).is_ok(), valid);
+        }
+        assert!(
+            !user_request(br#"{"userId":"fixture"}"#)
+                .unwrap()
+                .protect_residents
+        );
+        assert!(
+            user_request(br#"{"userId":"fixture","protectResidents":true}"#)
+                .unwrap()
+                .protect_residents
+        );
+        assert!(user_request(br#"{"userId":"fixture","protectResidents":"true"}"#).is_err());
     }
 }

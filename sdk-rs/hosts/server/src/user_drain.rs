@@ -333,6 +333,16 @@ impl Users {
         request: &str,
         ttl: Duration,
     ) -> Result<Value, IdleReleaseError> {
+        self.idle_release_guarded(user, request, ttl, || false)
+    }
+
+    pub(crate) fn idle_release_guarded(
+        &self,
+        user: &str,
+        request: &str,
+        ttl: Duration,
+        has_retained_resident: impl FnOnce() -> bool,
+    ) -> Result<Value, IdleReleaseError> {
         let entry = self.get(user);
         let mut state = entry.state.lock().unwrap();
         expire_idle(&mut state);
@@ -346,7 +356,7 @@ impl Users {
         let reason = if state.spent_requests.iter().any(|spent| spent.id == request) {
             Some("request-spent")
         } else {
-            idle_refusal(&state)
+            idle_refusal(&state).or_else(|| has_retained_resident().then_some("delegated-resident"))
         };
         if let Some(reason) = reason {
             return Err(IdleReleaseError::Refused(
@@ -393,10 +403,23 @@ impl Users {
     }
 
     pub fn start(&self, user: &str, cap_ms: u64) -> Value {
+        self.start_guarded(user, cap_ms, || false)
+            .expect("an unprotected operator drain cannot refuse a resident")
+    }
+
+    pub(crate) fn start_guarded(
+        &self,
+        user: &str,
+        cap_ms: u64,
+        has_retained_resident: impl FnOnce() -> bool,
+    ) -> Result<Value, &'static str> {
         let entry = self.get(user);
         {
             let mut state = entry.state.lock().unwrap();
             expire_idle(&mut state);
+            if has_retained_resident() {
+                return Err("delegated-resident");
+            }
             // Explicit operator takeover retains the request history but never expires.
             retire_idle(&mut state);
             state.drain.get_or_insert_with(|| Drain {
@@ -410,7 +433,7 @@ impl Users {
                 idle: None,
             });
         }
-        self.status(user)
+        Ok(self.status(user))
     }
 
     pub fn status(&self, user: &str) -> Value {
@@ -1475,5 +1498,32 @@ mod tests {
                 assert_eq!(placed.load(Ordering::Relaxed), 0);
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod resident_movement_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resident_checks_hold_the_same_user_lock_as_socket_and_job_admission() {
+        let users = Users::default();
+        let entry = users.get("fixture");
+        let refusal = users.start_guarded("fixture", 1_000, || {
+            assert!(entry.state.try_lock().is_err());
+            true
+        });
+        assert_eq!(refusal, Err("delegated-resident"));
+        assert!(users.status("fixture")["drainId"].is_null());
+        let refusal =
+            users.idle_release_guarded("fixture", "request", Duration::from_secs(20), || {
+                assert!(entry.state.try_lock().is_err());
+                true
+            });
+        assert!(
+            matches!(refusal, Err(IdleReleaseError::Refused(body)) if body["reason"] == "delegated-resident")
+        );
+        assert!(users.status("fixture")["drainId"].is_null());
+        assert!(users.reserve_socket("fixture").is_ok());
     }
 }
