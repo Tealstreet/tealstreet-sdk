@@ -1,3 +1,4 @@
+import type { InfoBudgetOwner } from './hyperliquidInfoBudget';
 import type { DisposableAxiosAdapter, PreparedTunnelRequest } from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
 import type {
   AccountReconnectDiagnostics,
@@ -621,7 +622,9 @@ const httpTransport = (
     : undefined;
   let disposed = false;
   const infoBudget =
-    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidInfoBudget() : undefined;
+    exchange === 'hyperliquid' || exchange === 'hyperliquidspot'
+      ? new HyperliquidInfoBudget(undefined, infoFacts?.budgetOwner, infoFacts?.budgetEngine)
+      : undefined;
   const timing =
     infoBudget && onHttpTiming
       ? new HttpTiming(
@@ -1497,11 +1500,16 @@ export const createEngineTransport = (
   onTunnelProxyFallback?: (notice: TunnelProxyFallbackNotice) => void,
   onBybitPublicRateLimit?: (notice: BybitPublicRateLimitNotice) => void,
   onHttpTiming?: (event: EngineEvent) => void,
+  infoOwner: InfoBudgetOwner = options.workerMirror
+    ? 'page-frame-fed-writer'
+    : options.publicDataOnly
+      ? 'public-only'
+      : 'account-worker',
 ): EngineTransport => {
   options = withSecondaryReadKeyPolicy(options);
   assertEngineAccountRouting(options, exchange);
   const infoFacts =
-    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidStartupFacts() : undefined;
+    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidStartupFacts(infoOwner) : undefined;
   const provider = getTransport(options);
   const { routing, restRouting } = resolved(exchange, options, provider);
   const routes = {

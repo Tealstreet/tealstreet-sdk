@@ -2130,6 +2130,13 @@ export class RustEngineExchange extends BaseExchange {
         this.emitter.emit('log', `[${this.name}] ${message}`, LogSeverity.Error, { sendToSentry: true, sentryData });
       },
       (event) => this.receiveEvent(event),
+      this.pageCandleSource
+        ? 'page-candle-source'
+        : this.frameFedEngine
+          ? 'page-frame-fed-writer'
+          : publicDataOnly
+            ? 'public-only'
+            : 'account-worker',
     );
     this.httpStartupDiagnostics = routedTransport.startupDiagnostics;
     this.invalidateInfoCatalogue = routedTransport.invalidateCatalogue;

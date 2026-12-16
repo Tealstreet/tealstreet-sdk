@@ -660,6 +660,11 @@ test('an info admission refusal reports its closed admission state and drops any
   Object.defineProperty(error, 'admission', { value: {
     info_weight: 26, info_read_class: 'bulk', info_admission_stage: 'dispatch', info_queue_depth: 39,
     info_queue_ahead: 38, info_debt_ms: 47_999.6, info_pause_ms: 0, info_generation_changed: false,
+    info_spend_window_ms: 60_000, info_spend_truncated: false,
+    info_spend_1_owner: 'account-worker', info_spend_1_class: 'reconciliation', info_spend_1_ms: 30_000,
+    info_spend_1_count: 25, info_spend_1_weight: 500, info_spend_1_engines: 2,
+    info_spend_2_owner: 'SECRET', info_spend_2_class: 'PRIVATE', info_spend_2_ms: NaN,
+    info_spend_4_owner: 'public-only', info_spend_4_ms: 12,
     info_storage: 'fallback', info_key: 'https://api.hyperliquid.xyz|PRIVATE', info_debt_label: 'SECRET',
   } });
   const r = rig(() => { throw error; });
@@ -671,7 +676,9 @@ test('an info admission refusal reports its closed admission state and drops any
     Object.fromEntries(Object.entries(fields).filter(([name]) => name.startsWith('info_'))),
     { info_weight: 26, info_read_class: 'bulk', info_admission_stage: 'dispatch', info_queue_depth: 39,
       info_queue_ahead: 38, info_debt_ms: 47_999, info_pause_ms: 0, info_generation_changed: false,
-      info_storage: 'fallback' },
+      info_storage: 'fallback', info_spend_window_ms: 60_000, info_spend_truncated: false,
+      info_spend_1_owner: 'account-worker', info_spend_1_class: 'reconciliation', info_spend_1_ms: 30_000,
+      info_spend_1_count: 25, info_spend_1_weight: 500, info_spend_1_engines: 2 },
   );
   assert.doesNotMatch(JSON.stringify(events), /PRIVATE|SECRET/);
   r.host.dispose();

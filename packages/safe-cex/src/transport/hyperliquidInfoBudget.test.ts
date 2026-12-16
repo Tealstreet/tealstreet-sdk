@@ -2215,9 +2215,126 @@ describe('storage recovery and refusal diagnostics', () => {
       info_pause_ms: 30_000,
       info_generation_changed: false,
       info_storage: 'shared',
+      info_spend_window_ms: 60_000,
+      info_spend_truncated: false,
     };
     expect(refusal).toMatchObject({ cause: 'info_admission', admission: facts });
     expect(info).toHaveBeenCalledWith('Hyperliquid /info admission refused', facts);
     expect(JSON.stringify(info.mock.calls)).not.toContain('local-only');
+  });
+  it.each(['prepare', 'dispatch'] as const)(
+    'reports the top three mixed-class spenders at %s refusal across engines',
+    async (stage) => {
+      const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+      const backend = () => new budgetModule.IndexedInfoBudgetStorage(factory);
+      const account = new budgetModule.HyperliquidInfoBudget(backend(), 'account-worker');
+      const peer = new budgetModule.HyperliquidInfoBudget(backend(), 'account-worker');
+      const candle = new budgetModule.HyperliquidInfoBudget(backend(), 'page-candle-source');
+      const writer = new budgetModule.HyperliquidInfoBudget(backend(), 'page-frame-fed-writer');
+      const reader = client();
+      const deadline = Date.now() + 20_000;
+      const prepared = await reader.wait(ORIGIN, '{}', deadline, signal());
+      const charge = async (
+        budget: HyperliquidInfoBudget,
+        readClass: 'normal' | 'bulk' | 'critical' | 'reconciliation',
+        count: number,
+      ) => {
+        for (let i = 0; i < count; i++) {
+          const grant = await budget.wait(ORIGIN, ORDERS, deadline, signal(), readClass);
+          await budget.admitDispatch(ORIGIN, grant, deadline, signal(), () => 0);
+        }
+      };
+      await charge(candle, 'bulk', 3);
+      await charge(writer, 'normal', 2);
+      await charge(account, 'reconciliation', 20);
+      await charge(peer, 'reconciliation', 5);
+      await charge(writer, 'critical', 20);
+      const send = vi.fn();
+      const refusal = await (
+        stage === 'prepare'
+          ? reader.wait(ORIGIN, '{}', Date.now() + 1000, signal())
+          : reader.admitDispatch(ORIGIN, prepared, Date.now() + 1000, signal(), send)
+      ).catch((error: unknown) => error);
+      const facts = {
+        info_admission_stage: stage,
+        info_debt_ms: 60_000,
+        info_spend_window_ms: 60_000,
+        info_spend_truncated: false,
+        info_spend_1_owner: 'account-worker',
+        info_spend_1_class: 'reconciliation',
+        info_spend_1_count: 25,
+        info_spend_1_weight: 500,
+        info_spend_1_ms: 30_000,
+        info_spend_1_engines: 2,
+        info_spend_2_owner: 'page-frame-fed-writer',
+        info_spend_2_class: 'critical',
+        info_spend_2_count: 20,
+        info_spend_2_weight: 400,
+        info_spend_2_ms: 24_000,
+        info_spend_2_engines: 1,
+        info_spend_3_owner: 'page-candle-source',
+        info_spend_3_class: 'bulk',
+        info_spend_3_count: 3,
+        info_spend_3_weight: 60,
+        info_spend_3_ms: 3600,
+        info_spend_3_engines: 1,
+      };
+      expect(refusal).toMatchObject({ cause: 'info_admission', admission: facts });
+      expect(info).toHaveBeenCalledWith('Hyperliquid /info admission refused', expect.objectContaining(facts));
+      expect(send).not.toHaveBeenCalled();
+      expect(JSON.stringify(info.mock.calls)).not.toContain('local-only');
+      expect(Object.keys((refusal as { admission: object }).admission)).not.toContain('info_spend_4_owner');
+      await vi.advanceTimersByTimeAsync(60_000);
+      await account.response(ORIGIN, 429, 'Retry-After: 30');
+      const expired = await reader.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
+      expect((expired as { admission: object }).admission).not.toHaveProperty('info_spend_1_owner');
+    },
+  );
+
+  it('bounds engine churn and marks truncated spend without disclosing engine identities', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const deadline = Date.now() + 20_000;
+    for (let i = 0; i < 130; i++) {
+      const budget = new budgetModule.HyperliquidInfoBudget(backend, 'account-worker');
+      const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', deadline, signal());
+      await budget.admitDispatch(ORIGIN, grant, deadline, signal(), () => 0);
+    }
+    expect(await backend.update(ORIGIN, (state) => state.spend?.length)).toBe(128);
+    const reader = client();
+    await reader.response(ORIGIN, 429, 'Retry-After: 30');
+    const refusal = await reader.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({
+      admission: {
+        info_spend_truncated: true,
+        info_spend_1_count: 128,
+        info_spend_1_engines: 128,
+        info_spend_1_owner: 'account-worker',
+        info_spend_1_class: 'normal',
+        info_spend_1_ms: 15_360,
+      },
+    });
+    expect(JSON.stringify(info.mock.calls)).not.toMatch(/"engine"|spendState|dispatchRealm/);
+  });
+  it('does not attribute refunded reservations that never physically sent', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const budget = client();
+    const deadline = Date.now() + 20_000;
+    const grant = await budget.wait(ORIGIN, ORDERS, deadline, signal());
+    await expect(
+      budget.admitDispatch(
+        ORIGIN,
+        grant,
+        deadline,
+        signal(),
+        () => {
+          throw new Error('not sent');
+        },
+        () => false,
+      ),
+    ).rejects.toThrow('not sent');
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    const refusal = await budget.wait(ORIGIN, ORDERS, Date.now() + 1000, signal()).catch((error: unknown) => error);
+    expect((refusal as { admission: object }).admission).not.toHaveProperty('info_spend_1_owner');
   });
 });

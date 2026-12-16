@@ -15,6 +15,97 @@ const CHART_AGE_MS = 5000;
 const dispatchRealm = Math.random().toString(36).slice(2);
 let dispatchSequence = 0;
 export type InfoReadClass = 'critical' | 'reconciliation' | 'normal' | 'bulk';
+export type InfoBudgetOwner = 'page-candle-source' | 'page-frame-fed-writer' | 'account-worker' | 'public-only';
+const owners = new Set<InfoBudgetOwner>([
+  'page-candle-source',
+  'page-frame-fed-writer',
+  'account-worker',
+  'public-only',
+]);
+const classes = new Set<InfoReadClass>(['critical', 'reconciliation', 'normal', 'bulk']);
+const MAX_SPEND_ROWS = 128;
+let engineSequence = 0;
+export const infoBudgetEngine = () => `${dispatchRealm}:${++engineSequence}`;
+type Spend = {
+  at: number;
+  owner: InfoBudgetOwner;
+  readClass: InfoReadClass;
+  engine: string;
+  count: number;
+  weight: number;
+  ms: number;
+};
+type SpendFields = Record<`info_spend_${string}`, string | number | boolean>;
+
+// Retain at most 128 engine/class/second counters, never request bodies or account identities.
+function recordSpend(
+  state: BudgetState,
+  owner: InfoBudgetOwner,
+  engine: string,
+  readClass: InfoReadClass,
+  weight: number,
+  ms: number,
+): void {
+  const now = Date.now();
+  const at = Math.floor(now / 1000) * 1000;
+  const rows = (state.spend ?? []).filter((row) => row.at > now - BUCKET_WINDOW_MS);
+  const index = rows.findIndex(
+    (row) => row.at === at && row.owner === owner && row.engine === engine && row.readClass === readClass,
+  );
+  if (index >= 0) {
+    const row = rows[index];
+    rows[index] = { ...row, count: row.count + 1, weight: row.weight + weight, ms: row.ms + ms };
+  } else {
+    if (rows.length === MAX_SPEND_ROWS) state.spendTruncatedUntil = rows.shift()!.at + BUCKET_WINDOW_MS;
+    rows.push({ at, owner, engine, readClass, count: 1, weight, ms });
+  }
+  state.spend = rows;
+}
+
+function spendFields(state: BudgetState): SpendFields {
+  const groups = new Map<
+    string,
+    {
+      owner: InfoBudgetOwner;
+      readClass: InfoReadClass;
+      count: number;
+      weight: number;
+      ms: number;
+      engines: Set<string>;
+    }
+  >();
+  for (const row of state.spend ?? []) {
+    if (row.at <= Date.now() - BUCKET_WINDOW_MS) continue;
+    const key = `${row.owner}:${row.readClass}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { owner: row.owner, readClass: row.readClass, count: 0, weight: 0, ms: 0, engines: new Set() };
+      groups.set(key, group);
+    }
+    group.count += row.count;
+    group.weight += row.weight;
+    group.ms += row.ms;
+    group.engines.add(row.engine);
+  }
+  const fields: SpendFields = {
+    info_spend_window_ms: BUCKET_WINDOW_MS,
+    info_spend_truncated: (state.spendTruncatedUntil ?? 0) > Date.now(),
+  };
+  [...groups.values()]
+    .sort((a, b) => b.ms - a.ms)
+    .slice(0, 3)
+    .forEach((row, i) => {
+      const prefix = `info_spend_${i + 1}` as const;
+      fields[`${prefix}_owner`] = row.owner;
+      fields[`${prefix}_class`] = row.readClass;
+      fields[`${prefix}_count`] = Math.min(3_600_000, Math.round(row.count));
+      fields[`${prefix}_weight`] = Math.min(3_600_000, Math.round(row.weight));
+      fields[`${prefix}_ms`] = Math.min(3_600_000, Math.round(row.ms));
+      fields[`${prefix}_engines`] = row.engines.size;
+    });
+  return fields;
+}
+
 const rank = (readClass: InfoReadClass = 'normal') =>
   readClass === 'critical' ? 0 : readClass === 'reconciliation' ? 1 : readClass === 'normal' ? 2 : 3;
 const capacity = (readClass: InfoReadClass) =>
@@ -28,6 +119,8 @@ let indexedDBOpenedInRealm = false;
 const admissionCost = (weight: number, shared: boolean) =>
   weight * MS_PER_WEIGHT * (!shared && indexedDBOpenedInRealm ? 2 : 1);
 type BudgetState = {
+  spend?: Spend[];
+  spendTruncatedUntil?: number;
   legacyInherited?: boolean;
   nextAt: number;
   pausedUntil: number;
@@ -37,6 +130,8 @@ type BudgetState = {
 };
 const emptyState = (): BudgetState => ({ nextAt: 0, pausedUntil: 0, generation: 0, failures: 0 });
 const mergeState = (a: BudgetState, b: BudgetState): BudgetState => ({
+  spend: a.nextAt >= b.nextAt ? a.spend : b.spend,
+  spendTruncatedUntil: Math.max(a.spendTruncatedUntil ?? 0, b.spendTruncatedUntil ?? 0),
   legacyInherited: a.legacyInherited || b.legacyInherited,
   nextAt: Math.max(a.nextAt, b.nextAt),
   pausedUntil: Math.max(a.pausedUntil, b.pausedUntil),
@@ -70,6 +165,32 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
   const timestamp = (value: number | undefined, maximum: number) =>
     typeof value === 'number' && Number.isFinite(value) ? Math.max(now, Math.min(value, now + maximum)) : now;
   return {
+    spend:
+      Array.isArray(raw.spend) &&
+      raw.spend.length <= MAX_SPEND_ROWS &&
+      raw.spend.every(
+        (row) =>
+          row &&
+          owners.has(row.owner) &&
+          classes.has(row.readClass) &&
+          typeof row.engine === 'string' &&
+          /^[a-z0-9]+:[0-9]+$/.test(row.engine) &&
+          row.engine.length <= 64 &&
+          Number.isFinite(row.at) &&
+          Number.isFinite(row.count) &&
+          Number.isFinite(row.weight) &&
+          Number.isFinite(row.ms) &&
+          row.at >= 0 &&
+          row.count > 0 &&
+          row.weight > 0 &&
+          row.ms > 0,
+      )
+        ? raw.spend
+        : undefined,
+    spendTruncatedUntil:
+      typeof raw.spendTruncatedUntil === 'number' && Number.isFinite(raw.spendTruncatedUntil)
+        ? Math.min(raw.spendTruncatedUntil, now + BUCKET_WINDOW_MS)
+        : undefined,
     legacyInherited: raw.legacyInherited === true || undefined,
     dispatchQueue: Array.isArray(raw.dispatchQueue)
       ? raw.dispatchQueue
@@ -438,8 +559,10 @@ export type InfoAdmissionFacts = {
   info_pause_ms: number;
   info_generation_changed: boolean;
   info_storage: 'shared' | 'fallback' | 'memory';
+} & SpendFields;
+type AdmissionObservation = Omit<InfoAdmissionFacts, 'info_weight' | 'info_read_class' | 'info_admission_stage'> & {
+  spendState: BudgetState;
 };
-type AdmissionObservation = Omit<InfoAdmissionFacts, 'info_weight' | 'info_read_class' | 'info_admission_stage'>;
 
 function observeAdmission(
   state: BudgetState,
@@ -452,6 +575,7 @@ function observeAdmission(
   const ordered = [...queue].sort((a, b) => queueRank(a, now) - queueRank(b, now));
   const position = waiterId ? ordered.findIndex((row) => row.id === waiterId) : -1;
   return {
+    spendState: state,
     info_queue_depth: queue.length,
     info_queue_ahead: position < 0 ? ordered.length : position,
     info_debt_ms: Math.max(0, Math.round(state.nextAt - now)),
@@ -470,7 +594,8 @@ const infoAdmissionFailure = (
   if (!(error instanceof HttpPreparationError) || error.code !== 'HTTP_PREPARATION_TIMED_OUT') return error;
   const refusal = new HttpPreparationError('timedOut', 'info_admission');
   if (!observed) return refusal;
-  const admission: InfoAdmissionFacts = Object.freeze({ ...facts, ...observed });
+  const { spendState, ...observation } = observed;
+  const admission: InfoAdmissionFacts = Object.freeze({ ...facts, ...observation, ...spendFields(spendState) });
   Object.defineProperty(refusal, 'admission', { value: admission });
   try {
     diagnosticConsole.info('Hyperliquid /info admission refused', admission);
@@ -501,7 +626,11 @@ export function hyperliquidInfoBudgetKey(origin: string, endpoint?: string, tunn
 /** Admission precedes managed HTTP claim; only a physical handoff consumes tokens. */
 export class HyperliquidInfoBudget {
   private readonly inherited = new Map<string, Promise<boolean>>();
-  constructor(private readonly backend: InfoBudgetStorage = storage()) {}
+  constructor(
+    private readonly backend: InfoBudgetStorage = storage(),
+    private readonly owner: InfoBudgetOwner = 'public-only',
+    private readonly engine: string = infoBudgetEngine(),
+  ) {}
 
   private update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
     const boundary = key.indexOf('|egress=');
@@ -734,6 +863,13 @@ export class HyperliquidInfoBudget {
               reject(error);
             } finally {
               dispatched = wasSent();
+              if (dispatched) {
+                try {
+                  recordSpend(state, this.owner, this.engine, readClass, grant.weight, cost);
+                } catch {
+                  /* Diagnostics cannot affect a physical handoff. */
+                }
+              }
             }
           })
             .then((waiting) => {

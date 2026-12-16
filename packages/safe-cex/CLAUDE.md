@@ -115,6 +115,16 @@ inherit unscoped legacy debt/429 pauses once per stored bucket; memory inheritan
 is provisional until a shared legacy read and target commit succeed. Recovery
 retries unfinished inheritance without importing later direct debt after completion.
 Account data never enters a key.
+Admission refusals include the top three role/read-class spenders in the preceding
+60 seconds, with request count, weight, charged milliseconds and distinct engine
+count. Closed roles distinguish page candle sources, frame-fed writers, account
+workers and public-only engines; engine identities never leave the ledger.
+The shared ledger coalesces engine/class/second counters and retains at most 128;
+`info_spend_truncated` marks an evicted counter until its window expires. Second
+buckets can age out up to one second early. These are recent physical sends, not
+an allocation of remaining debt: 429 resets and inherited legacy debt have no
+spender. Recovery retains the ledger belonging to the maximum-debt snapshot.
+
 Same-egress peers still share admission, and a prepared request keeps its route.
 
 Hyperliquid `/info` admission falls back after bounded IndexedDB failures to
