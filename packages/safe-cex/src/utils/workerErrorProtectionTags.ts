@@ -7,13 +7,18 @@ type WorkerErrorSafetyTags = {
 const isUnprotected = (value: object): boolean => 'protection' in value && value.protection === 'unprotected';
 const isRestored = (value: object): boolean => 'protection' in value && value.protection === 'restored';
 
-// Same test as the page's `hasPartialEffect`: a batch or plan that landed part of its writes.
+// The host keeps `notSent` only for a row with no effect; anything else may have landed.
+const unsentRow = (row: unknown): boolean =>
+  row !== null && typeof row === 'object' && (row as { status?: unknown }).status === 'notSent';
+
+// A batch or plan that landed part of its writes. A plan whose rows were all unsent
+// (an amend whose order read timed out, TEAL-804) changed nothing.
 const hasPartialEffect = (value: object): boolean => {
   const { partialOrderIds, partialOrderCount, elements } = value as Record<string, unknown>;
   return (
     (Array.isArray(partialOrderIds) && partialOrderIds.length > 0) ||
     (typeof partialOrderCount === 'number' && partialOrderCount > 0) ||
-    (Array.isArray(elements) && elements.length > 0)
+    (Array.isArray(elements) && elements.some((row) => !unsentRow(row)))
   );
 };
 

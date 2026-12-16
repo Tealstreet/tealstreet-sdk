@@ -637,8 +637,9 @@ the page is visible is not counted as a hidden callback.
 `workerErrorProtectionTags` derives `worker_error_unprotected: true` from the
 closed native `protection: 'unprotected'` fact, `worker_error_restored: true` from
 `protection: 'restored'`, and `worker_error_partial: true` from
-non-empty `partialOrderIds`/`partialOrderCount`/`elements` (a write that partly landed,
-so the host never files it as a plain venue refusal; TEAL-288), before diagnostic Error cloning.
+non-empty `partialOrderIds`/`partialOrderCount`, or any `elements` row other than `notSent`
+(a write that partly landed, so the host never files it as a plain venue refusal; TEAL-288),
+before diagnostic Error cloning. All-`notSent` rows changed nothing and carry no tag (TEAL-804).
 BaseExchange and direct worker error reporting attach it to plain metadata;
 custom Error properties disappear during `postMessage` structured cloning.
 Hosts may preserve these fixed safety facts through privacy projection; the SDK
