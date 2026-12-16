@@ -1,13 +1,13 @@
 //! Runners for the leaf families in `parity/leafFamilies.ts`: number formatting and rounding, the loss walk,
 //! native sizes, the risk currency, stored settings, attached legs, venue tables and refusal parsing.
 
-use super::wire::Wire;
-use safe_cex_enforced_risk::attached_legs;
-use safe_cex_enforced_risk::currency::{self, RiskCurrencyContext, RiskToNativeSizeOptions};
-use safe_cex_enforced_risk::settings::{self, MaxLoss, MaxLossKind, ModeSettings, PlannedStops};
-use safe_cex_enforced_risk::types::{Market, OrderSide, OrderType, Position, PositionSide};
-use safe_cex_enforced_risk::venues::{self, AutoStopRefusalInput};
-use safe_cex_enforced_risk::walk::{LossWalkOrder, LossWalkStart, walk_loss_direction};
+use super::wire::{Res, Wire, obj};
+use crate::attached_legs;
+use crate::currency::{self, RiskCurrencyContext, RiskToNativeSizeOptions};
+use crate::settings::{self, MaxLoss, MaxLossKind, ModeSettings, PlannedStops};
+use crate::types::{Market, OrderSide, OrderType, Position, PositionSide};
+use crate::venues::{self, AutoStopRefusalInput};
+use crate::walk::{LossWalkOrder, LossWalkStart, walk_loss_direction};
 use safe_cex_num::{
     handle_rounding_error, js_number_string, js_to_fixed, js_to_precision, math_round,
     number_from_string, round_down_to_multiple, round_to_nearest_multiple,
@@ -27,20 +27,24 @@ pub const FAMILIES: &[&str] = &[
     "autoStopRefusal",
 ];
 
-pub fn run(family: &str, input: &Wire) -> Option<Wire> {
-    Some(match family {
-        "numbers" => numbers(input),
-        "walkLossDirection" => walk(input),
+pub fn run(family: &str, input: &Wire) -> Option<Res<Wire>> {
+    FAMILIES.contains(&family).then(|| answer(family, input))
+}
+
+fn answer(family: &str, input: &Wire) -> Res<Wire> {
+    Ok(match family {
+        "numbers" => numbers(input)?,
+        "walkLossDirection" => walk(input)?,
         "nativePositionSize" => {
-            let position: Position = input.get("position").read();
-            let market: Market = input.get("market").read();
+            let position: Position = input.get("position").read()?;
+            let market: Market = input.get("market").read()?;
             Wire::of(&currency::native_position_size(&position, &market))
         }
-        "riskCurrency" => risk_currency(input),
-        "settings" => stored_settings(input),
+        "riskCurrency" => risk_currency(input)?,
+        "settings" => stored_settings(input)?,
         "attachedLegs" => {
-            let book = super::book::build(input.get("book"));
-            let side: OrderSide = input.get("side").read();
+            let book = super::book::build(input.get("book"))?;
+            let side: OrderSide = input.get("side").read()?;
             let orders = &book.orders;
             obj([
                 (
@@ -80,8 +84,8 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
             ])
         }
         "venues" => {
-            let venue = input.get("venue").str();
-            let label = input.get("label").str();
+            let venue = input.get("venue").str()?;
+            let label = input.get("label").str()?;
             let support = venues::auto_stop_venue_support(venue);
             obj([
                 ("support", Wire::of(&support)),
@@ -111,7 +115,7 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
             ])
         }
         "autoStopRefusal" => {
-            let refusal: AutoStopRefusalInput = input.read();
+            let refusal: AutoStopRefusalInput = input.read()?;
             obj([
                 (
                     "move",
@@ -123,16 +127,16 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
                 ),
             ])
         }
-        _ => return None,
+        _ => return Err(format!("unknown family {family}")),
     })
 }
 
-fn numbers(input: &Wire) -> Wire {
-    let x = input.get("x").num();
-    let m = input.get("m").num();
-    let digits = input.get("digits").num();
-    let precision = input.get("precision").num();
-    obj([
+fn numbers(input: &Wire) -> Res<Wire> {
+    let x = input.get("x").num()?;
+    let m = input.get("m").num()?;
+    let digits = input.get("digits").num()?;
+    let precision = input.get("precision").num()?;
+    Ok(obj([
         ("round", Wire::Num(math_round(x))),
         ("handleRoundingError", Wire::Num(handle_rounding_error(x))),
         ("nearest", Wire::Num(round_to_nearest_multiple(x, m))),
@@ -142,26 +146,14 @@ fn numbers(input: &Wire) -> Wire {
         ),
         ("down", Wire::Num(round_down_to_multiple(x, m))),
         ("up", Wire::Num(round_up_to_multiple(x, m))),
-        ("fixed", Wire::Str(js_to_fixed(x, digits).unwrap())),
-        (
-            "precision",
-            Wire::Str(js_to_precision(x, precision).unwrap()),
-        ),
+        ("fixed", Wire::Str(js_to_fixed(x, digits)?)),
+        ("precision", Wire::Str(js_to_precision(x, precision)?)),
         ("text", Wire::Str(js_number_string(x))),
         (
             "reparsed",
-            Wire::Num(number_from_string(&js_to_precision(x, 12.0).unwrap())),
+            Wire::Num(number_from_string(&js_to_precision(x, 12.0)?)),
         ),
-    ])
-}
-
-pub fn obj<const N: usize>(members: [(&str, Wire); N]) -> Wire {
-    Wire::Obj(
-        members
-            .into_iter()
-            .map(|(key, value)| (key.to_string(), value))
-            .collect(),
-    )
+    ]))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -198,17 +190,17 @@ impl LossWalkOrder for WalkOrder {
     }
 }
 
-fn walk(input: &Wire) -> Wire {
+fn walk(input: &Wire) -> Res<Wire> {
     let start = input.get("start");
     let start = LossWalkStart {
-        size: start.get("size").num(),
-        entry_price: start.get("entryPrice").num(),
+        size: start.get("size").num()?,
+        entry_price: start.get("entryPrice").num()?,
     };
-    let orders: Vec<WalkOrder> = input.get("orders").read();
+    let orders: Vec<WalkOrder> = input.get("orders").read()?;
     let doubled = |order: &WalkOrder| order.amount * 2.0;
     let native = input.get("native").is_true();
     let steps = walk_loss_direction(start, &orders, if native { Some(&doubled) } else { None });
-    Wire::Arr(
+    Ok(Wire::Arr(
         steps
             .iter()
             .map(|step| {
@@ -222,20 +214,20 @@ fn walk(input: &Wire) -> Wire {
                 ])
             })
             .collect(),
-    )
+    ))
 }
 
-fn risk_currency(input: &Wire) -> Wire {
-    let ctx: RiskCurrencyContext = input.get("ctx").read();
-    let native_size = input.get("nativeSize").num();
-    let entry = input.get("entry").num();
-    let exit = input.get("exit").num();
+fn risk_currency(input: &Wire) -> Res<Wire> {
+    let ctx: RiskCurrencyContext = input.get("ctx").read()?;
+    let native_size = input.get("nativeSize").num()?;
+    let entry = input.get("entry").num()?;
+    let exit = input.get("exit").num()?;
     let is_long = input.get("isLong").is_true();
-    let amount = input.get("amount").num();
+    let amount = input.get("amount").num()?;
     let options = RiskToNativeSizeOptions {
-        risk_in_quote: input.maybe("riskInQuote"),
+        risk_in_quote: input.maybe("riskInQuote")?,
     };
-    obj([
+    Ok(obj([
         ("currency", Wire::Str(currency::risk_currency_of(&ctx))),
         (
             "isQuote",
@@ -269,25 +261,25 @@ fn risk_currency(input: &Wire) -> Wire {
                 &ctx, amount, entry, exit, &options,
             )),
         ),
-    ])
+    ]))
 }
 
-fn stored_settings(input: &Wire) -> Wire {
+fn stored_settings(input: &Wire) -> Res<Wire> {
     let raw = |key: &str| input.opt(key).map(Wire::to_json);
-    let kind: MaxLossKind = input.get("kind").read();
-    let value: Option<f64> = input.maybe("value");
-    let mode: ModeSettings = input.get("settings").read();
-    let account = input.get("account").str();
-    let planned: Option<PlannedStops> = input.maybe("planned");
-    let side: PositionSide = input.get("side").read();
-    let current: MaxLoss = input.get("current").read();
-    let balance: Option<f64> = input.maybe("balance");
+    let kind: MaxLossKind = input.get("kind").read()?;
+    let value: Option<f64> = input.maybe("value")?;
+    let mode: ModeSettings = input.get("settings").read()?;
+    let account = input.get("account").str()?;
+    let planned: Option<PlannedStops> = input.maybe("planned")?;
+    let side: PositionSide = input.get("side").read()?;
+    let current: MaxLoss = input.get("current").read()?;
+    let balance: Option<f64> = input.maybe("balance")?;
     let raw_max_loss = raw("rawMaxLoss");
     let by_kind = raw("byKind");
     let frozen = raw("frozen");
     let parsed = settings::parse_enforced_risk_max_loss(raw_max_loss.as_ref());
     let remembered = settings::with_enforced_risk_max_loss_by_kind(None, by_kind.as_ref());
-    obj([
+    Ok(obj([
         (
             "defaults",
             Wire::of(&settings::with_enforced_risk_defaults(
@@ -337,5 +329,5 @@ fn stored_settings(input: &Wire) -> Wire {
                 &current,
             )),
         ),
-    ])
+    ]))
 }

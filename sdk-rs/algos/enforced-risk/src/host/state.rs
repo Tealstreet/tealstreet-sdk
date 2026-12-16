@@ -336,6 +336,20 @@ impl AutoStopState {
         self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
     }
 
+    /// The settings' frozen max loss record changed (`trade.enforcedRiskAutoStopFrozen`).
+    pub fn set_stored_frozen(&mut self, value: &Value) {
+        self.frozen = if value.is_object() {
+            value.clone()
+        } else {
+            Value::Object(Map::new())
+        };
+    }
+
+    /// The settings' exclusions changed (`trade.enforcedRiskAutoStopExcluded`).
+    pub fn set_stored_excluded(&mut self, value: &Value) {
+        self.excluded = read_auto_stop_excluded(value);
+    }
+
     /// The record every ownership read sees (TS `readOwned`).
     pub fn owned(&self) -> &AutoStopOwned {
         &self.owned

@@ -1851,6 +1851,9 @@ impl WasmEngine {
 #[cfg(feature = "algos")]
 mod algos;
 
+#[cfg(feature = "enforced-risk")]
+mod enforced_risk;
+
 #[cfg(feature = "algos")]
 impl WasmEngine {
     /// A taken frame also reaches the algos: its fills and the store it left.

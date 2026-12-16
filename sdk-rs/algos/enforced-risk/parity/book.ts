@@ -8,7 +8,7 @@ import type {
 
 /**
  * A book as data: everything but the hooks, which are tables keyed by order id (an extra entry's
- * reservation by its index). `tests/parity/book.rs` builds the Rust book with the same rules, so a
+ * reservation by its index). `src/js/book.rs` builds the Rust book with the same rules, so a
  * hook miss means the same thing on both sides: `nativeRemaining` falls back to `remaining`.
  */
 export interface BookSpec extends Omit<

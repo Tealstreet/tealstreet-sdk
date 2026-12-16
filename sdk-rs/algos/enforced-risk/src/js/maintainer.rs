@@ -1,0 +1,1086 @@
+//! The Auto SL maintainer over JSON (the wasm `AutoStopMaintainer`): one [`Maintainer`] per signed-in
+//! process holds the web host's page state ([`AutoStopState`], [`MaintainerState`]) and runs, one at
+//! a time, the web host's account round (`scheduleAutoStopMaintenance` + `runPasses`) and pre-entry
+//! tighten (`tightenAutoStopBeforeOpening`) in the order `apps/web/src/order/enforcedRiskAutoStop.ts`
+//! calls them. Every venue write is a step the host executes and answers; timers and leases stay
+//! the host's. Shapes are documented in `sdk-rs/hosts/wasm/js/engine.d.mts`.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
+
+use serde::Deserialize;
+
+use super::trade::trade_of;
+use super::wire::{Res, Wire, obj};
+use crate::cli_gate::{
+    AutoStopHost, CliOrder, RunningChase, RunningTwap, build_cli_enforced_risk_book, leg_of,
+    messages as cli_messages, running_cli_algo_entries,
+};
+use crate::host::maintainer::{
+    Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SentSideStop,
+    SidePass, SidePlan, StoreView, TightenResult, places_before_cancel, plan_side,
+    side_ownership_pending, tighten_lacks_full, tighten_settled, tighten_targets,
+};
+use crate::host::messages::{self, Param, RuntimeMessage};
+use crate::host::state::{AutoStopState, HostPosition, keeps_full_stop_on};
+use crate::port::TradeRead;
+use crate::reservations::{
+    Reservations, RestingOptions, no_reservations, reserve_resting_entries, with_reservations,
+};
+use crate::settings::{AccountPolicy, PlannedStops, resolve_enforced_risk_account};
+use crate::types::{
+    AutoStopOrRefused, Book, Leg, Market, Order, OrderSide, PerSide, Position, PositionMode,
+    PositionSide,
+};
+
+/// TS: TIGHTEN_WAIT_MS.
+const TIGHTEN_WAIT_MS: f64 = 5_000.0;
+
+/// The account's store as one call shows it.
+struct ViewData {
+    exchange_name: String,
+    orders: Vec<Rc<Order>>,
+    positions: Vec<HostPosition>,
+    positions_loaded: bool,
+    positions_complete: bool,
+    orders_loaded: bool,
+    native: BTreeMap<String, f64>,
+    markets: BTreeMap<String, Market>,
+    books: BTreeMap<String, Book>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ViewExtras {
+    planned_stops: Option<PlannedStops>,
+    sent_brackets: BTreeMap<String, PerSide>,
+    ledger: Option<Reservations>,
+    chases: Vec<RunningChase>,
+    twaps: Vec<RunningTwap>,
+}
+
+fn host_positions(rows: &Wire) -> Res<Vec<HostPosition>> {
+    rows.arr()?
+        .iter()
+        .map(|row| {
+            Ok(HostPosition {
+                position: row.read::<Position>()?,
+                liquidation_price: match row.opt("liquidationPrice") {
+                    Some(price) => price.maybe_number()?,
+                    None => None,
+                },
+            })
+        })
+        .collect()
+}
+
+/// The CLI's live book for one trade: the gate's book (`readBook`) without its ledger write.
+fn live_book(
+    state: &AutoStopState,
+    account: &str,
+    trade: &TradeRead,
+    extras: &ViewExtras,
+    now: f64,
+) -> Option<Book> {
+    let policy = resolve_enforced_risk_account(&state.mode, account);
+    if !matches!(policy, AccountPolicy::Enforced(_)) {
+        return None;
+    }
+    let symbol = trade.market.symbol.as_str();
+    let base = build_cli_enforced_risk_book(
+        trade,
+        account,
+        policy,
+        extras.planned_stops.as_ref(),
+        extras
+            .sent_brackets
+            .get(symbol)
+            .copied()
+            .unwrap_or_default(),
+        running_cli_algo_entries(&extras.chases, &extras.twaps, symbol, trade.reference_price),
+    );
+    let hedged = base
+        .positions
+        .iter()
+        .any(|p| p.position_mode == Some(PositionMode::Hedged));
+    let ledger = extras.ledger.clone().unwrap_or_else(no_reservations);
+    let ledger = reserve_resting_entries(
+        &ledger,
+        &base,
+        account,
+        symbol,
+        &RestingOptions { at: now, hedged },
+    );
+    Some(with_reservations(&base, &ledger, account, symbol))
+}
+
+fn view_of(view: &Wire, state: &AutoStopState, account: &str, now: f64) -> Res<ViewData> {
+    let positions = host_positions(view.get("positions"))?;
+    let orders: Vec<Rc<Order>> = view
+        .get("orders")
+        .read::<Vec<Order>>()?
+        .into_iter()
+        .map(Rc::new)
+        .collect();
+    let rows: Vec<Position> = positions.iter().map(|row| row.position.clone()).collect();
+    let extras: ViewExtras = view.read()?;
+    let mut markets = BTreeMap::new();
+    let mut books = BTreeMap::new();
+    for (symbol, spec) in view.members("trades")?.into_iter().flatten() {
+        let trade = trade_of(spec, Some((&rows, &orders)))
+            .map_err(|error| format!("trades.{symbol}: {error}"))?;
+        if let Some(book) = live_book(state, account, &trade, &extras, now) {
+            books.insert(symbol.clone(), book);
+        }
+        markets.insert(symbol.clone(), trade.market);
+    }
+    Ok(ViewData {
+        exchange_name: view.get("exchangeName").str()?.to_owned(),
+        orders,
+        positions,
+        positions_loaded: view.get("positionsLoaded").is_true(),
+        positions_complete: view.get("positionsComplete").is_true(),
+        orders_loaded: view
+            .opt("ordersLoaded")
+            .is_none_or(|loaded| loaded.is_true()),
+        native: view.maybe("nativeRemaining")?.unwrap_or_default(),
+        markets,
+        books,
+    })
+}
+
+impl ViewData {
+    fn store<'a>(
+        &'a self,
+        symbol: &str,
+        remaining: &'a dyn Fn(&Order) -> Option<f64>,
+    ) -> StoreView<'a> {
+        StoreView {
+            exchange_name: &self.exchange_name,
+            orders: &self.orders,
+            positions: &self.positions,
+            positions_loaded: self.positions_loaded,
+            positions_complete: self.positions_complete,
+            orders_loaded: self.orders_loaded,
+            market: self.markets.get(symbol),
+            live_book: self.books.get(symbol),
+            remaining_native: remaining,
+        }
+    }
+}
+
+/// One step of a run, as the host reads it.
+enum Step {
+    Send {
+        action: Action,
+        symbol: String,
+        side: PositionSide,
+    },
+    Wait(f64),
+    Finished,
+    Refused(RuntimeMessage),
+    Retired,
+}
+
+/// An account round: each side's pass with its outstanding write, the first one the host's.
+struct Round {
+    pending: VecDeque<(SidePass, Action, String, PositionSide)>,
+}
+
+#[derive(Clone)]
+enum Tighten {
+    MoveRecheck {
+        deadline: f64,
+    },
+    Full {
+        placed: bool,
+        deadline: f64,
+    },
+    AwaitFull {
+        before: BTreeSet<String>,
+        deadline: f64,
+    },
+    Pass {
+        pass: Box<SidePass>,
+        moved: BTreeSet<String>,
+    },
+    Amend {
+        queue: VecDeque<Rc<Order>>,
+        moved: BTreeSet<String>,
+    },
+    Settle {
+        moved: BTreeSet<String>,
+        deadline: f64,
+    },
+}
+
+/// TS tightenAutoStop for one opening: `plan` and `price` are its first plan's.
+struct TightenRun {
+    account: String,
+    symbol: String,
+    side: PositionSide,
+    k: String,
+    m: String,
+    legs: Vec<Leg>,
+    plan: Option<SidePlan>,
+    price: f64,
+    stage: Tighten,
+}
+
+enum Run {
+    Round { account: String, round: Round },
+    Tighten(Box<TightenRun>),
+}
+
+/// The `AutoStopMaintainer`'s state: the web host's page memory for one signed-in process.
+pub struct Maintainer {
+    state: AutoStopState,
+    maintainer: MaintainerState,
+    run: Option<Run>,
+}
+
+/// TS `key` and `memoryKey`: the side's venue key and the memory key of its owner's lifetime.
+fn keys(input: &Wire, account: &str, symbol: &str, side: PositionSide) -> Res<(String, String)> {
+    let owner = input.opt("owner").map_or(Ok("cli"), Wire::str)?;
+    let lifetime = match input.opt("lifetime") {
+        Some(Wire::Num(n)) => safe_cex_num::js_number_string(*n),
+        Some(other) => other.str()?.to_owned(),
+        None => "0".to_owned(),
+    };
+    let k = format!("{owner}\u{0}{account}\u{0}{symbol}\u{0}{}", side_name(side));
+    let m = format!("{lifetime}\u{0}{k}");
+    Ok((k, m))
+}
+
+fn side_name(side: PositionSide) -> &'static str {
+    match side {
+        PositionSide::Long => "long",
+        PositionSide::Short => "short",
+    }
+}
+
+fn stop_side(side: PositionSide) -> OrderSide {
+    match side {
+        PositionSide::Long => OrderSide::Sell,
+        PositionSide::Short => OrderSide::Buy,
+    }
+}
+
+fn result_of(result: &Wire) -> Res<Option<SendResult>> {
+    Ok(match result.get("kind").str().unwrap_or("poll") {
+        "done" => Some(SendResult::Done {
+            ids: result.maybe("ids")?.unwrap_or_default(),
+        }),
+        "failed" => Some(SendResult::Failed {
+            message: result.get("message").str().unwrap_or_default().to_owned(),
+            may_have_taken_effect: result.get("mayHaveTakenEffect").is_true(),
+        }),
+        "accountChanged" => Some(SendResult::AccountChanged),
+        "poll" => None,
+        other => return Err(format!("unknown result kind {other}")),
+    })
+}
+
+fn action_wire(action: &Action) -> Wire {
+    match action {
+        Action::Amend {
+            order,
+            price,
+            amount,
+        } => {
+            let mut out = obj([
+                ("kind", Wire::Str("amend".into())),
+                ("order", Wire::of(&**order)),
+            ]);
+            if let Wire::Obj(members) = &mut out {
+                if let Some(price) = price {
+                    members.insert("price".into(), Wire::Num(*price));
+                }
+                if let Some(amount) = amount {
+                    members.insert("amount".into(), Wire::Num(*amount));
+                }
+            }
+            out
+        }
+        Action::PlaceStop {
+            symbol,
+            side,
+            price,
+            amount,
+        } => obj([
+            ("kind", Wire::Str("placeStop".into())),
+            ("symbol", Wire::Str(symbol.clone())),
+            ("side", Wire::of(side)),
+            ("price", Wire::Num(*price)),
+            ("amount", Wire::Num(*amount)),
+            ("reduceOnly", Wire::Bool(true)),
+        ]),
+        Action::Cancel { orders } => obj([
+            ("kind", Wire::Str("cancel".into())),
+            (
+                "orders",
+                Wire::Arr(orders.iter().map(|o| Wire::of(&**o)).collect()),
+            ),
+        ]),
+    }
+}
+
+fn step_wire(step: Step) -> Wire {
+    match step {
+        Step::Send {
+            action,
+            symbol,
+            side,
+        } => obj([
+            ("send", action_wire(&action)),
+            ("symbol", Wire::Str(symbol)),
+            ("side", Wire::of(&side)),
+        ]),
+        Step::Wait(ms) => obj([("wait", Wire::Num(ms))]),
+        Step::Finished => obj([("finished", Wire::Bool(true))]),
+        Step::Refused(message) => obj([
+            ("finished", Wire::Bool(true)),
+            ("refused", Wire::of(&message)),
+        ]),
+        Step::Retired => obj([
+            ("finished", Wire::Bool(true)),
+            ("retired", Wire::Bool(true)),
+        ]),
+    }
+}
+
+/// `k`'s account, symbol and side (`owner\0account\0symbol\0side`).
+fn key_parts(k: &str) -> [(&'static str, Wire); 3] {
+    let parts: Vec<&str> = k.split('\u{0}').collect();
+    let part = |i: usize| Wire::Str(parts.get(i).copied().unwrap_or_default().to_owned());
+    [("account", part(1)), ("symbol", part(2)), ("side", part(3))]
+}
+
+fn venue_key(m: &str) -> &str {
+    m.split_once('\u{0}').map_or("", |(_, k)| k)
+}
+
+fn event_wire(event: Event) -> Wire {
+    let mut out = match &event {
+        Event::Warn { m, message } => obj([
+            ("kind", Wire::Str("warn".into())),
+            ("m", Wire::Str(m.clone())),
+            ("message", Wire::of(message)),
+        ]),
+        Event::ClearWarning { m } => obj([
+            ("kind", Wire::Str("clearWarning".into())),
+            ("m", Wire::Str(m.clone())),
+        ]),
+        Event::NearLiquidation {
+            m,
+            symbol,
+            side,
+            committed_loss,
+            currency,
+        } => {
+            let risk = format!("{} {currency}", cli_messages::display_loss(*committed_loss));
+            obj([
+                ("kind", Wire::Str("nearLiquidation".into())),
+                ("m", Wire::Str(m.clone())),
+                ("committedLoss", Wire::Num(*committed_loss)),
+                ("currency", Wire::Str(currency.clone())),
+                (
+                    "message",
+                    Wire::of(&messages::auto_near_liquidation(symbol, *side, &risk)),
+                ),
+            ])
+        }
+        Event::RecheckAfter { k, delay_ms } => obj([
+            ("kind", Wire::Str("recheckAfter".into())),
+            ("k", Wire::Str(k.clone())),
+            ("delayMs", Wire::Num(*delay_ms)),
+        ]),
+        Event::CancelRecheck { k } => obj([
+            ("kind", Wire::Str("cancelRecheck".into())),
+            ("k", Wire::Str(k.clone())),
+        ]),
+    };
+    let k = match &event {
+        Event::Warn { m, .. } | Event::ClearWarning { m } | Event::NearLiquidation { m, .. } => {
+            venue_key(m).to_owned()
+        }
+        Event::RecheckAfter { k, .. } | Event::CancelRecheck { k } => k.clone(),
+    };
+    if let Wire::Obj(members) = &mut out {
+        for (key, value) in key_parts(&k) {
+            members.insert(key.to_owned(), value);
+        }
+    }
+    out
+}
+
+/// TS tightenFailedMessage: the venue's reason after the sentence, without its full stop.
+fn tighten_failed(reason: Param) -> RuntimeMessage {
+    let reason = match reason {
+        Param::Text(text) => Param::Text(text.trim_end_matches('.').to_owned()),
+        other => other,
+    };
+    messages::auto_tighten_failed(Param::reason(reason))
+}
+
+impl Maintainer {
+    /// `{mode, owned?, frozen?, excluded?}`: the raw stored settings (`trade.enforcedRiskMode` and
+    /// its Auto SL records). The CLI reads no ownership record from the server.
+    pub fn new(settings: &str) -> Res<Self> {
+        let input = Wire::parse(settings)?;
+        let mut state = AutoStopState::new(
+            crate::settings::with_enforced_risk_defaults(&super::json_at(&input, "mode")),
+            &super::json_at(&input, "owned"),
+            &super::json_at(&input, "frozen"),
+            &super::json_at(&input, "excluded"),
+        );
+        state.set_auto_stop_owned_reader(false);
+        Ok(Maintainer {
+            state,
+            maintainer: MaintainerState::default(),
+            run: None,
+        })
+    }
+
+    /// A settings read landed: the same shape as [`Maintainer::new`]; records left out are kept.
+    pub fn set_settings(&mut self, settings: &str) -> Res<()> {
+        let input = Wire::parse(settings)?;
+        self.state.mode =
+            crate::settings::with_enforced_risk_defaults(&super::json_at(&input, "mode"));
+        if let Some(owned) = input.opt("owned") {
+            self.state.set_stored_owned(&owned.to_json());
+        }
+        if let Some(frozen) = input.opt("frozen") {
+            self.state.set_stored_frozen(&frozen.to_json());
+        }
+        if let Some(excluded) = input.opt("excluded") {
+            self.state.set_stored_excluded(&excluded.to_json());
+        }
+        Ok(())
+    }
+
+    /// `{account, market, exchangeName, side?}`: TS autoStopActive (autoStopActiveForSide with `side`).
+    pub fn active(&self, input: &str) -> Res<bool> {
+        let input = Wire::parse(input)?;
+        let account = input.get("account").str()?;
+        let market: Option<Market> = input.maybe("market")?;
+        let exchange = input.get("exchangeName").str()?;
+        Ok(match input.maybe::<PositionSide>("side")? {
+            Some(side) => {
+                self.state
+                    .auto_stop_active_for_side(account, market.as_ref(), exchange, side)
+            }
+            None => self
+                .state
+                .auto_stop_active(account, market.as_ref(), exchange),
+        })
+    }
+
+    /// The events since the last drain, as a JSON array.
+    pub fn take_events(&mut self) -> String {
+        Wire::Arr(
+            self.maintainer
+                .take_events()
+                .into_iter()
+                .map(event_wire)
+                .collect(),
+        )
+        .to_text()
+    }
+
+    /// `cliAdmitOrder` under this process's Auto SL state: where Auto SL is active for the order's
+    /// side, the web gate's opening decision. Positions may carry `liquidationPrice`.
+    pub fn admit_order(&self, input: &str) -> Res<String> {
+        let input = Wire::parse(input)?;
+        let positions = host_positions(input.get("trade").get("positions"))?;
+        let host = AutoStopHost {
+            state: &self.state,
+            positions: &positions,
+            now: input.get("at").num()?,
+        };
+        Ok(super::cli::admit_order(&input, Some(&host))?.to_text())
+    }
+
+    /// `{account, owner?, lifetime?, view, now, settingsCurrent}`: the account's round, every side
+    /// planned before any applies (TS starts every pass at once). The first step.
+    pub fn begin_round(&mut self, input: &str) -> Res<String> {
+        let input = Wire::parse(input)?;
+        if self.run.is_some() {
+            return Err("a round or tighten is already running".into());
+        }
+        let account = input.get("account").str()?.to_owned();
+        let now = input.get("now").num()?;
+        let settings_current = input.get("settingsCurrent").is_true();
+        let data = view_of(input.get("view"), &self.state, &account, now)?;
+        let symbols = self.maintainer.begin_account_round(
+            &mut self.state,
+            &account,
+            &data.exchange_name,
+            &data.orders,
+            &data.positions,
+            data.positions_loaded,
+            data.positions_complete,
+            data.orders_loaded,
+            now,
+        );
+        let remaining = |order: &Order| data.native.get(&order.id).copied();
+        let mut applying = Vec::new();
+        for symbol in symbols {
+            for side in [PositionSide::Long, PositionSide::Short] {
+                let (k, m) = keys(&input, &account, &symbol, side)?;
+                let mut pass = SidePass::new(&account, &symbol, side, &k, &m);
+                let mut ctx = PassContext {
+                    pricing: &CorePricing,
+                    maintainer: &mut self.maintainer,
+                    state: &mut self.state,
+                    view: data.store(&symbol, &remaining),
+                    settings_current,
+                    now,
+                };
+                if pass.plan(&mut ctx).is_none() {
+                    applying.push((pass, symbol.clone(), side));
+                }
+            }
+        }
+        let mut pending = VecDeque::new();
+        for (mut pass, symbol, side) in applying {
+            let mut ctx = PassContext {
+                pricing: &CorePricing,
+                maintainer: &mut self.maintainer,
+                state: &mut self.state,
+                view: data.store(&symbol, &remaining),
+                settings_current,
+                now,
+            };
+            if let PassStep::Send(action) = pass.next(&mut ctx) {
+                pending.push_back((pass, action, symbol, side));
+            }
+        }
+        let step = Self::round_step(&pending);
+        if !matches!(step, Step::Finished) {
+            self.run = Some(Run::Round {
+                account,
+                round: Round { pending },
+            });
+        }
+        Ok(step_wire(step).to_text())
+    }
+
+    fn round_step(pending: &VecDeque<(SidePass, Action, String, PositionSide)>) -> Step {
+        match pending.front() {
+            Some((_, action, symbol, side)) => Step::Send {
+                action: action.clone(),
+                symbol: symbol.clone(),
+                side: *side,
+            },
+            None => Step::Finished,
+        }
+    }
+
+    /// `{result, view, now, settingsCurrent}`: how the last step's write ended (or `{kind:'poll'}`
+    /// after a wait), and the store as it is now. The next step.
+    pub fn resolve(&mut self, input: &str) -> Res<String> {
+        let input = Wire::parse(input)?;
+        let result = result_of(input.get("result"))?;
+        let now = input.get("now").num()?;
+        let settings_current = input.get("settingsCurrent").is_true();
+        if result.is_none() && matches!(self.run, Some(Run::Round { .. })) {
+            return Err("a round's step is answered with its write's result".into());
+        }
+        let Some(run) = self.run.take() else {
+            return Err("no round or tighten is running".into());
+        };
+        let account = match &run {
+            Run::Round { account, .. } => account.clone(),
+            Run::Tighten(run) => run.account.clone(),
+        };
+        let data = view_of(input.get("view"), &self.state, &account, now)?;
+        let step = match run {
+            Run::Round { account, mut round } => {
+                let Some((mut pass, _, symbol, side)) = round.pending.pop_front() else {
+                    return Ok(step_wire(Step::Finished).to_text());
+                };
+                let remaining = |order: &Order| data.native.get(&order.id).copied();
+                let mut ctx = PassContext {
+                    pricing: &CorePricing,
+                    maintainer: &mut self.maintainer,
+                    state: &mut self.state,
+                    view: data.store(&symbol, &remaining),
+                    settings_current,
+                    now,
+                };
+                let answered = result.unwrap_or(SendResult::AccountChanged);
+                if let PassStep::Send(action) = pass.resolve(&mut ctx, answered) {
+                    round.pending.push_back((pass, action, symbol, side));
+                }
+                let step = Self::round_step(&round.pending);
+                if !matches!(step, Step::Finished) {
+                    self.run = Some(Run::Round { account, round });
+                }
+                step
+            }
+            Run::Tighten(mut run) => {
+                let step = self.advance_tighten(&mut run, &data, result, settings_current, now);
+                if matches!(step, Step::Send { .. } | Step::Wait(_)) {
+                    self.run = Some(Run::Tighten(run));
+                } else {
+                    // held from when the tighten ends: the order is sent after it
+                    self.maintainer.hold_loosening(&run.k, now);
+                }
+                step
+            }
+        };
+        Ok(step_wire(step).to_text())
+    }
+
+    /// `{account, owner?, lifetime?, order, trade, view, now, settingsCurrent, settingsBehindPush?}`:
+    /// TS tightenAutoStopBeforeOpening for this order, its legs priced as `cliAdmitOrder` prices
+    /// them (`symbol, side, legs` in place of `order, trade` gives them directly). Finishes at once
+    /// for a reduce-only or close order and where Auto SL is off for the side.
+    pub fn begin_tighten(&mut self, input: &str) -> Res<String> {
+        let mut input = Wire::parse(input)?;
+        if self.run.is_some() {
+            return Ok(step_wire(Step::Refused(messages::auto_moving())).to_text());
+        }
+        let account = input.get("account").str()?.to_owned();
+        let now = input.get("now").num()?;
+        let settings_current = input.get("settingsCurrent").is_true();
+        let (symbol, side, legs) = match input.maybe::<CliOrder>("order")? {
+            Some(order) => {
+                // R3: an order that cannot open moves no stop
+                if order.reduce_only == Some(true) || order.close == Some(true) {
+                    return Ok(step_wire(Step::Finished).to_text());
+                }
+                let spec = input.get("trade").clone();
+                let trade = trade_of(&spec, None)?;
+                let side = match order.side {
+                    OrderSide::Buy => PositionSide::Long,
+                    OrderSide::Sell => PositionSide::Short,
+                };
+                // the view plans the order's trade from `trade` where it carries none of its own
+                if let Wire::Obj(members) = &mut input
+                    && let Some(Wire::Obj(view)) = members.get_mut("view")
+                {
+                    let trades = view
+                        .entry("trades".to_owned())
+                        .or_insert_with(|| Wire::Obj(BTreeMap::new()));
+                    if let Wire::Obj(trades) = trades {
+                        trades.entry(order.symbol.clone()).or_insert(spec);
+                    }
+                }
+                let legs = vec![leg_of(&trade, &order)];
+                (order.symbol, side, legs)
+            }
+            None => (
+                input.get("symbol").str()?.to_owned(),
+                input.get("side").read::<PositionSide>()?,
+                input.get("legs").read::<Vec<Leg>>()?,
+            ),
+        };
+        let data = view_of(input.get("view"), &self.state, &account, now)?;
+        let market = data.markets.get(&symbol);
+        if !self
+            .state
+            .auto_stop_active_for_side(&account, market, &data.exchange_name, side)
+        {
+            return Ok(step_wire(Step::Finished).to_text());
+        }
+        let (k, m) = keys(&input, &account, &symbol, side)?;
+        self.maintainer.hold_loosening(&k, now);
+        let mut run = Box::new(TightenRun {
+            account,
+            symbol,
+            side,
+            k,
+            m,
+            legs,
+            plan: None,
+            price: f64::NAN,
+            stage: Tighten::MoveRecheck {
+                deadline: now + TIGHTEN_WAIT_MS,
+            },
+        });
+        let step = if !settings_current {
+            Step::Refused(if input.get("settingsBehindPush").is_true() {
+                messages::auto_settings_syncing()
+            } else {
+                messages::auto_settings_unconfirmed()
+            })
+        } else {
+            match self.plan_tighten(&run, &data, now) {
+                Some(plan) => {
+                    // a stop another session moved may be the trader's now: the recheck waits for it
+                    self.maintainer.observe_side_trigger(
+                        &mut self.state,
+                        &run.k,
+                        &run.account,
+                        side,
+                        &plan.stops,
+                        &data.exchange_name,
+                        now,
+                    );
+                    run.price = price_of(&plan).unwrap_or(f64::NAN);
+                    run.plan = Some(plan);
+                    self.advance_tighten(&mut run, &data, None, settings_current, now)
+                }
+                None => Step::Finished,
+            }
+        };
+        if matches!(step, Step::Send { .. } | Step::Wait(_)) {
+            self.run = Some(Run::Tighten(run));
+        } else {
+            self.maintainer.hold_loosening(&run.k, now);
+        }
+        Ok(step_wire(step).to_text())
+    }
+
+    /// `planSide(..., legs)` with a price, or `None` (the gate then refuses with the reason).
+    fn plan_tighten(&mut self, run: &TightenRun, data: &ViewData, now: f64) -> Option<SidePlan> {
+        let remaining = |order: &Order| data.native.get(&order.id).copied();
+        let plan = plan_side(
+            &CorePricing,
+            &mut self.state,
+            &run.account,
+            &data.store(&run.symbol, &remaining),
+            &run.symbol,
+            run.side,
+            Some(&run.legs),
+            now,
+        )?;
+        matches!(plan.result, AutoStopOrRefused::Price(_)).then_some(plan)
+    }
+
+    /// TS tightenStillWanted, after its settings check.
+    fn still_wanted(&self, run: &TightenRun, data: &ViewData) -> bool {
+        self.state.auto_stop_active(
+            &run.account,
+            data.markets.get(&run.symbol),
+            &data.exchange_name,
+        ) && !self
+            .state
+            .is_auto_stop_excluded(&run.account, &run.symbol, run.side)
+    }
+
+    fn send(run: &TightenRun, action: Action) -> Step {
+        Step::Send {
+            action,
+            symbol: run.symbol.clone(),
+            side: run.side,
+        }
+    }
+
+    /// TS tightenAutoStop from its current wait or send, on the store as `data` shows it now.
+    fn advance_tighten(
+        &mut self,
+        run: &mut TightenRun,
+        data: &ViewData,
+        mut result: Option<SendResult>,
+        settings_current: bool,
+        now: f64,
+    ) -> Step {
+        if result == Some(SendResult::AccountChanged) {
+            return Step::Retired;
+        }
+        let price = run.price;
+        let side = run.side;
+        loop {
+            match run.stage.clone() {
+                Tighten::MoveRecheck { deadline } => {
+                    let Some(plan) = self.plan_tighten(run, data, now) else {
+                        return Step::Finished;
+                    };
+                    let account = run.account.clone();
+                    let rechecking = plan.stops.iter().any(|o| {
+                        self.state
+                            .auto_stop_move_recheck(o, &account, now)
+                            .is_some()
+                    });
+                    if rechecking {
+                        if now >= deadline {
+                            return Step::Refused(messages::auto_moving());
+                        }
+                        return Step::Wait(200.0);
+                    }
+                    run.price = price_of(&plan).unwrap_or(f64::NAN);
+                    let price = run.price;
+                    run.plan = Some(plan.clone());
+                    let remaining = |order: &Order| data.native.get(&order.id).copied();
+                    let view = data.store(&run.symbol, &remaining);
+                    let lacks = keeps_full_stop_on(&data.exchange_name)
+                        && tighten_lacks_full(Some(&plan))
+                        && !self.state.trader_holds_full_slot(
+                            &run.account,
+                            &data.orders,
+                            &run.symbol,
+                            side,
+                            &data.exchange_name,
+                            now,
+                        )
+                        && side_ownership_pending(
+                            &mut self.state,
+                            &run.account,
+                            &view,
+                            &run.symbol,
+                            side,
+                            now,
+                        )
+                        .is_none();
+                    if lacks {
+                        run.stage = Tighten::Full {
+                            placed: false,
+                            deadline: now + TIGHTEN_WAIT_MS,
+                        };
+                        continue;
+                    }
+                    match self.begin_moves(run, data, tighten_targets(&plan, price, side), now) {
+                        Some(step) => return step,
+                        None => continue,
+                    }
+                }
+                Tighten::Full { placed, deadline } => {
+                    let remaining = |order: &Order| data.native.get(&order.id).copied();
+                    let view = data.store(&run.symbol, &remaining);
+                    let Some(market) = data.markets.get(&run.symbol) else {
+                        return Step::Finished;
+                    };
+                    let in_flight = self.maintainer.settle_frame_waits(
+                        &mut self.state,
+                        &run.account,
+                        &run.k,
+                        &run.symbol,
+                        side,
+                        market,
+                        &view,
+                        true,
+                        now,
+                    );
+                    let current = plan_side(
+                        &CorePricing,
+                        &mut self.state,
+                        &run.account,
+                        &view,
+                        &run.symbol,
+                        side,
+                        Some(&run.legs),
+                        now,
+                    );
+                    if current.is_some() && !tighten_lacks_full(current.as_ref()) {
+                        let Some(covered) = self.plan_tighten(run, data, now) else {
+                            return Step::Finished;
+                        };
+                        match self.begin_moves(
+                            run,
+                            data,
+                            tighten_targets(&covered, price, side),
+                            now,
+                        ) {
+                            Some(step) => return step,
+                            None => continue,
+                        }
+                    }
+                    if current.is_some() && !placed && !in_flight {
+                        if !settings_current {
+                            return Step::Refused(messages::auto_settings_unconfirmed());
+                        }
+                        if !self.still_wanted(run, data) {
+                            return Step::Finished;
+                        }
+                        let before = data
+                            .orders
+                            .iter()
+                            .filter(|o| o.parent_id.is_none())
+                            .map(|o| o.id.clone())
+                            .collect();
+                        self.maintainer.note_own_write(&run.k, price, now);
+                        run.stage = Tighten::AwaitFull { before, deadline };
+                        return Self::send(
+                            run,
+                            Action::PlaceStop {
+                                symbol: run.symbol.clone(),
+                                side: stop_side(side),
+                                price,
+                                amount: 0.0,
+                            },
+                        );
+                    }
+                    if now >= deadline {
+                        return Step::Refused(messages::auto_awaiting_confirmation());
+                    }
+                    return Step::Wait(100.0);
+                }
+                Tighten::AwaitFull { before, deadline } => {
+                    let Some(answer) = result.take() else {
+                        return Step::Wait(100.0);
+                    };
+                    let failed = self.maintainer.side_stop_answered(
+                        &mut self.state,
+                        &run.account,
+                        &run.k,
+                        &run.m,
+                        SentSideStop {
+                            before,
+                            price,
+                            amount: 0.0,
+                        },
+                        &answer,
+                        now,
+                    );
+                    if let Some(message) = failed {
+                        return Step::Refused(tighten_failed(Param::Text(message)));
+                    }
+                    run.stage = Tighten::Full {
+                        placed: true,
+                        deadline,
+                    };
+                }
+                Tighten::Pass { mut pass, moved } => {
+                    let remaining = |order: &Order| data.native.get(&order.id).copied();
+                    let mut ctx = PassContext {
+                        pricing: &CorePricing,
+                        maintainer: &mut self.maintainer,
+                        state: &mut self.state,
+                        view: data.store(&run.symbol, &remaining),
+                        settings_current,
+                        now,
+                    };
+                    let step = match result.take() {
+                        Some(answer) => pass.resolve(&mut ctx, answer),
+                        None => pass.next(&mut ctx),
+                    };
+                    match step {
+                        PassStep::Send(action) => {
+                            run.stage = Tighten::Pass { pass, moved };
+                            return Self::send(run, action);
+                        }
+                        PassStep::Finished => match pass.tighten_result() {
+                            Some(TightenResult::Failed(reason)) => {
+                                return Step::Refused(tighten_failed(reason.clone()));
+                            }
+                            Some(TightenResult::Retired) => return Step::Retired,
+                            _ => {
+                                run.stage = Tighten::Settle {
+                                    moved,
+                                    deadline: now + TIGHTEN_WAIT_MS,
+                                };
+                            }
+                        },
+                    }
+                }
+                Tighten::Amend { mut queue, moved } => {
+                    if let Some(answer) = result.take() {
+                        if let SendResult::Failed { message, .. } = answer {
+                            self.maintainer.warn_once(
+                                &run.m,
+                                messages::auto_tighten_kept(&run.symbol, side, price),
+                            );
+                            return Step::Refused(tighten_failed(Param::Text(message)));
+                        }
+                        queue.pop_front();
+                    }
+                    let Some(stop) = queue.front().cloned() else {
+                        run.stage = Tighten::Settle {
+                            moved,
+                            deadline: now + TIGHTEN_WAIT_MS,
+                        };
+                        continue;
+                    };
+                    if !settings_current {
+                        return Step::Refused(messages::auto_settings_unconfirmed());
+                    }
+                    if !self.still_wanted(run, data) {
+                        return Step::Finished;
+                    }
+                    run.stage = Tighten::Amend { queue, moved };
+                    return Self::send(
+                        run,
+                        Action::Amend {
+                            order: stop,
+                            price: Some(price),
+                            amount: None,
+                        },
+                    );
+                }
+                Tighten::Settle { moved, deadline } => {
+                    let replacements = self
+                        .plan_tighten_any(run, data, now)
+                        .map(|plan| plan.stops)
+                        .unwrap_or_default();
+                    if tighten_settled(&data.orders, &moved, &replacements, price, side) {
+                        return Step::Finished;
+                    }
+                    if now >= deadline {
+                        return Step::Refused(messages::auto_awaiting_confirmation());
+                    }
+                    return Step::Wait(100.0);
+                }
+            }
+        }
+    }
+
+    /// `planSide(..., legs)` whatever it priced.
+    fn plan_tighten_any(
+        &mut self,
+        run: &TightenRun,
+        data: &ViewData,
+        now: f64,
+    ) -> Option<SidePlan> {
+        let remaining = |order: &Order| data.native.get(&order.id).copied();
+        plan_side(
+            &CorePricing,
+            &mut self.state,
+            &run.account,
+            &data.store(&run.symbol, &remaining),
+            &run.symbol,
+            run.side,
+            Some(&run.legs),
+            now,
+        )
+    }
+
+    /// The moves of a tighten: through the pass on a place-before-cancel venue, else one amend each.
+    /// `None` goes on to the first move on this same store.
+    fn begin_moves(
+        &mut self,
+        run: &mut TightenRun,
+        data: &ViewData,
+        to_move: Vec<Rc<Order>>,
+        now: f64,
+    ) -> Option<Step> {
+        if to_move.is_empty() || !self.still_wanted(run, data) {
+            return Some(Step::Finished);
+        }
+        let moved: BTreeSet<String> = to_move.iter().map(|o| o.id.clone()).collect();
+        if places_before_cancel(&data.exchange_name) {
+            let Some(plan) = run.plan.clone() else {
+                return Some(Step::Finished);
+            };
+            let pass = SidePass::tighten(
+                &run.account,
+                &run.symbol,
+                run.side,
+                &run.k,
+                &run.m,
+                plan,
+                run.legs.clone(),
+            );
+            run.stage = Tighten::Pass {
+                pass: Box::new(pass),
+                moved,
+            };
+        } else {
+            self.maintainer.note_own_write(&run.k, run.price, now);
+            run.stage = Tighten::Amend {
+                queue: to_move.into_iter().collect(),
+                moved,
+            };
+        }
+        None
+    }
+}
+
+fn price_of(plan: &SidePlan) -> Option<f64> {
+    match &plan.result {
+        AutoStopOrRefused::Price(at) => Some(at.price),
+        _ => None,
+    }
+}

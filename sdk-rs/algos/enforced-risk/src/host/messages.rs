@@ -117,7 +117,7 @@ pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{sy
 
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
 /// `riskText` default (no `en/trade.json` entry exists); other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 32] = [
+pub const RUNTIME_MESSAGES: [(&str, &str); 34] = [
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
     (AUTO_FLAT.0, AUTO_FLAT.1),
@@ -151,6 +151,8 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 32] = [
     (AUTO_MOVING.0, AUTO_MOVING.1),
     (AUTO_TIGHTEN_FAILED.0, AUTO_TIGHTEN_FAILED.1),
     (AUTO_AWAITING_CONFIRMATION.0, AUTO_AWAITING_CONFIRMATION.1),
+    (AUTO_SETTINGS_SYNCING.0, AUTO_SETTINGS_SYNCING.1),
+    (AUTO_SETTINGS_UNCONFIRMED.0, AUTO_SETTINGS_UNCONFIRMED.1),
     (SIDE_LONG.0, SIDE_LONG.1),
     (SIDE_SHORT.0, SIDE_SHORT.1),
 ];
@@ -272,6 +274,14 @@ const AUTO_TIGHTEN_FAILED: Entry = (
 const AUTO_AWAITING_CONFIRMATION: Entry = (
     "trade.enforced-risk-runtime-auto-awaiting-confirmation",
     "Not sent. Auto stop loss moved the stop for this order, but the exchange has not shown it yet. Try again in a moment.",
+);
+const AUTO_SETTINGS_SYNCING: Entry = (
+    "trade.enforced-risk-runtime-auto-settings-syncing",
+    "Not sent. Your risk settings changed on another device and have not reached this one yet. Try again in a moment.",
+);
+const AUTO_SETTINGS_UNCONFIRMED: Entry = (
+    "trade.enforced-risk-runtime-auto-settings-unconfirmed",
+    "Not sent. This device could not confirm that your risk settings are up to date. Try again in a moment.",
 );
 const SIDE_LONG: Entry = ("trade.enforced-risk-runtime-side-long", "long");
 const SIDE_SHORT: Entry = ("trade.enforced-risk-runtime-side-short", "short");
@@ -498,6 +508,16 @@ pub fn auto_awaiting_confirmation() -> RuntimeMessage {
     entry(AUTO_AWAITING_CONFIRMATION)
 }
 
+/// TS: riskMessages.autoSettingsSyncing. A pushed settings change has not been read yet (TEAL-647).
+pub fn auto_settings_syncing() -> RuntimeMessage {
+    entry(AUTO_SETTINGS_SYNCING)
+}
+
+/// TS: riskMessages.autoSettingsUnconfirmed. The settings read is too old to trust (TEAL-647).
+pub fn auto_settings_unconfirmed() -> RuntimeMessage {
+    entry(AUTO_SETTINGS_UNCONFIRMED)
+}
+
 /// TS: riskSide, through riskMessages.sideLong / sideShort.
 pub fn risk_side(side: PositionSide) -> RuntimeMessage {
     match side {
@@ -588,6 +608,8 @@ mod tests {
             auto_moving(),
             auto_tighten_failed(reason()),
             auto_awaiting_confirmation(),
+            auto_settings_syncing(),
+            auto_settings_unconfirmed(),
             risk_side(PositionSide::Long),
             risk_side(PositionSide::Short),
         ];

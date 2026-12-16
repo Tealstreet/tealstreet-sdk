@@ -4,17 +4,18 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 (TEAL-657, `docs/plans/REALTIME_EVENTS_v1.md` §14–15 in the monorepo). It is pure
 (no clock, threads or I/O: callers pass `now`), builds for wasm32, and reaches
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
-policy book from an `AlgoStore`). Nothing calls it yet. Wiring it into the venue
-wasm, switching the resident maintainer to it and deleting the TypeScript happen
-in later TEAL-657 rows.
+policy book from an `AlgoStore`). The CLI runs it through the combined wasm
+engine (TEAL-751, below); switching the web's resident maintainer to it and
+deleting the web's TypeScript happen in later TEAL-657 rows.
 
-| Module                                                                                  | TypeScript it ports                                                                                      |
-| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `core/`                                                                                 | `packages/script-api-core/src/order/enforcedRisk.ts` (gate, budgets, Auto SL pricing, entry-stop amends) |
-| `reservations.rs`                                                                       | `enforcedRiskReservations.ts`                                                                            |
-| `settings.rs`, `currency.rs`, `walk.rs`, `messages.rs`, `attached_legs.rs`, `venues.rs` | the matching `enforcedRisk*.ts` / `riskCurrency.ts` leaves                                               |
-| `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
-| `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
+| Module                                                                                  | TypeScript it ports                                                                                         |
+| --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `core/`                                                                                 | `packages/script-api-core/src/order/enforcedRisk.ts` (gate, budgets, Auto SL pricing, entry-stop amends)    |
+| `reservations.rs`                                                                       | `enforcedRiskReservations.ts`                                                                               |
+| `settings.rs`, `currency.rs`, `walk.rs`, `messages.rs`, `attached_legs.rs`, `venues.rs` | the matching `enforcedRisk*.ts` / `riskCurrency.ts` leaves                                                  |
+| `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`admitGated`, `gateCliAlgoStart`, their book and ledger reads) |
+| `js/`                                                                                   | the JSON boundary TS hosts call through the wasm engine (below)                                             |
+| `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`       |
 
 `decideStopEdit` and `decideOpeningAmend` are not ported yet. The
 `TradeModel` fields only they read carry a per-site `dead_code` allow.
@@ -30,10 +31,16 @@ and the `@tealstreet/math` step rounding this crate calls.
 `tests/parity.rs` spawns `node --import tsx parity/oracle.ts` from the repo
 root. The oracle draws each family's cases from a fixed seed, runs the real
 TypeScript on them and prints one JSON line per case. The test runs every case
-through the crate and fails on any divergence, or on a family that one side
-runs and the other does not. No case or expected value is stored anywhere:
-add a family to `parity/*Families.ts` and give it a runner arm in
-`tests/parity/*.rs`, and never copy an expected value by hand.
+through `js::call` (what the wasm export runs) and fails on any divergence, or
+on a family that one side runs and the other does not. No case or expected value
+is stored anywhere: add a family to `parity/*Families.ts` and give it a runner
+arm in `src/js/*.rs`, and never copy an expected value by hand. The tests hold
+only the oracle spawn and the comparison (`tests/parity/diff.rs`).
+
+The CLI gate's TypeScript is gone from cli-core (TEAL-751), so `parity/cli/` keeps
+it as it shipped, as the oracle of `cliFamilies.ts` only. Change it only together
+with `cli_gate.rs`, for a deliberate change of the CLI's rule. It is deleted with
+the TEAL-657 TypeScript cutover, together with the rest of the TS oracle.
 
 ```
 cargo test -p safe-cex-enforced-risk --test parity -- --nocapture
@@ -76,3 +83,22 @@ needs this crate imported there first, so it lands after the import (TEAL-657).
 
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.
+
+## The JSON boundary (`js/`, TEAL-751)
+
+TS hosts run the crate through the combined wasm engine (`sdk-rs/hosts/wasm`,
+feature `enforced-risk`): `enforcedRiskCall(op, input)` is `js::call`, and the
+`AutoStopMaintainer` class wraps `js::maintainer::Maintainer`. Every parity family is
+an op by its own name; the host ops (`cliAdmitOrder`, `cliAlgoStart`,
+`cliGovernedAccount`, `reservationOp`, `legPositions`, `isWorkingOpeningRow`,
+`withEnforcedRiskDefaults`, `tagAutoStopClientOrderId`) and the maintainer's methods
+are documented in `sdk-rs/hosts/wasm/js/engine.d.mts`. Non-finite numbers travel as
+`{"$f": …}` both ways. The adapters live here so they are tested natively
+(`js/tests.rs`); `hosts/wasm/js/enforced-risk.test.mjs` feeds every oracle case to the
+built wasm with the same comparison.
+
+The maintainer replays the web host's call order: an account round runs
+`begin_account_round`, plans every side before any applies, then answers one write
+at a time; a tighten is `tightenAutoStopBeforeOpening`'s state machine, its waits
+returned to the host as `{wait}` steps. Timers, leases and the venue calls stay the
+host's.

@@ -1,0 +1,102 @@
+//! Enforced risk and Auto SL for TS hosts (TEAL-751): the policy crate over JSON, so the CLI runs
+//! the one implementation through this engine. All logic, adapters included, lives in
+//! `safe_cex_enforced_risk::js`; these exports only cross the boundary. Shapes: `js/engine.d.mts`.
+use safe_cex_enforced_risk::js;
+use wasm_bindgen::prelude::*;
+
+/// One op of the crate: `{"ok": output}` or `{"error": message}`.
+#[wasm_bindgen(js_name = enforcedRiskCall)]
+pub fn enforced_risk_call(op: &str, input: &str) -> String {
+    js::call(op, input)
+}
+
+/// The Auto SL maintainer's page state for one signed-in process.
+#[wasm_bindgen]
+pub struct AutoStopMaintainer {
+    inner: js::maintainer::Maintainer,
+}
+
+#[wasm_bindgen]
+impl AutoStopMaintainer {
+    #[wasm_bindgen(constructor)]
+    pub fn new(settings: &str) -> Result<AutoStopMaintainer, JsError> {
+        js::maintainer::Maintainer::new(settings)
+            .map(|inner| AutoStopMaintainer { inner })
+            .map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen(js_name = setSettings)]
+    pub fn set_settings(&mut self, settings: &str) -> Result<(), JsError> {
+        self.inner
+            .set_settings(settings)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    pub fn active(&self, input: &str) -> Result<bool, JsError> {
+        self.inner
+            .active(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen(js_name = admitOrder)]
+    pub fn admit_order(&self, input: &str) -> Result<String, JsError> {
+        self.inner
+            .admit_order(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen(js_name = beginRound)]
+    pub fn begin_round(&mut self, input: &str) -> Result<String, JsError> {
+        self.inner
+            .begin_round(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen(js_name = beginTighten)]
+    pub fn begin_tighten(&mut self, input: &str) -> Result<String, JsError> {
+        self.inner
+            .begin_tighten(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    pub fn resolve(&mut self, input: &str) -> Result<String, JsError> {
+        self.inner
+            .resolve(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen(js_name = takeEvents)]
+    pub fn take_events(&mut self) -> String {
+        self.inner.take_events()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_exports_cross_to_the_crate() {
+        assert_eq!(
+            enforced_risk_call(
+                "restingSendId",
+                r#"{"account":"a","symbol":"S","venueOrderId":"1"}"#
+            ),
+            format!(
+                r#"{{"ok":{}}}"#,
+                serde_json::to_string(&safe_cex_enforced_risk::reservations::resting_send_id(
+                    "a", "S", "1"
+                ))
+                .unwrap()
+            )
+        );
+        let mut maintainer =
+            AutoStopMaintainer::new(r#"{"mode":{"enabled":true,"autoStopLoss":true}}"#).unwrap();
+        assert!(
+            !maintainer
+                .active(r#"{"account":"main","market":null,"exchangeName":"bybit"}"#)
+                .unwrap()
+        );
+        assert_eq!(maintainer.take_events(), "[]");
+    }
+}
