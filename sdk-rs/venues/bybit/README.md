@@ -389,6 +389,10 @@ Demo alike, so its words decide (probed 2026-12-16):
   the reads did: a failed read re-auths on the same clock, which is no evidence
   against the key.
 
+Each code-less refusal's event carries `authRefusal` (`lapsed`, `keyInvalid` or
+`unrecognised`), never the key or account. safe-cex tags it `auth_refusal`, so
+Sentry tells the cases apart without reading the venue's words.
+
 An accepted auth resets the count. A refusal carrying a code stays
 `auth.rejected` at once, with its `venueCode`. HyroTrader keeps its own
 handshake rules below.

@@ -158,6 +158,7 @@ fn an_unrecognised_refusal_of_a_reauth_on_bybit_clock_is_the_key_refusal() {
     assert_eq!(rejected[0].message, "[WS]auth:Request not authorized");
     assert_eq!(field(&rejected[0], "venueCode"), None, "no code was sent");
     assert_eq!(field(&rejected[0], "kind"), None, "the words prove nothing");
+    assert_eq!(field(&rejected[0], "authRefusal"), Some("unrecognised"));
     assert_eq!(
         notices(&h, code::STREAM_UNAVAILABLE).len(),
         1,
@@ -188,6 +189,12 @@ fn a_lapsed_auth_is_never_the_key_refusal_even_on_bybit_clock() {
         assert!(
             unavailable.iter().all(|notice| notice.level == Level::Warn),
             "{variant:?}: still recovering"
+        );
+        assert!(
+            unavailable
+                .iter()
+                .all(|notice| field(notice, "authRefusal") == Some("lapsed")),
+            "{variant:?}: telemetry reads the lapse without the venue's words"
         );
 
         let mut h = startup(variant, None);
@@ -234,6 +241,7 @@ fn an_invalid_key_refusal_is_the_key_refusal_at_once() {
         assert_eq!(rejected[0].level, Level::Error);
         assert_eq!(rejected[0].message, "[WS]auth:API key is invalid.");
         assert_eq!(field(&rejected[0], "kind"), Some("authInvalid"));
+        assert_eq!(field(&rejected[0], "authRefusal"), Some("keyInvalid"));
         assert_eq!(field(&rejected[0], "venueCode"), None, "none was sent");
         assert!(
             notices(&h, code::STREAM_UNAVAILABLE).is_empty(),

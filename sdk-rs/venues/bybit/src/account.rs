@@ -289,6 +289,14 @@ enum AuthRefusal {
 }
 
 impl AuthRefusal {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Lapsed => "lapsed",
+            Self::KeyInvalid => "keyInvalid",
+            Self::Unrecognised => "unrecognised",
+        }
+    }
+
     fn of(message: &str) -> Self {
         let words = message.trim().trim_end_matches('.');
         if words.eq_ignore_ascii_case("Params Error") {
@@ -2703,39 +2711,39 @@ impl BybitLinear {
                 if op == "auth" {
                     // Each refusal's own clock read decides the next one.
                     let verified = std::mem::take(&mut self.account.auth_clock_verified);
-                    match (frame.venue_code(), AuthRefusal::of(message)) {
-                        (Some(code), _) => {
-                            error = error.venue_code(code);
-                            cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
-                        }
-                        (None, AuthRefusal::KeyInvalid) => {
-                            error = error.kind(ErrorKind::AuthInvalid);
-                            cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
-                        }
-                        // A lapsed auth says nothing of the key, whatever clock signed it
-                        // (TEALSTREET-NEXT-ERT): a stream that stays down is reported once.
-                        (None, AuthRefusal::Lapsed) => {
-                            let refusals = &mut self.account.auth_refusals;
-                            *refusals = refusals.saturating_add(1);
-                            let level = if *refusals == UNVERIFIED_AUTH_REFUSALS {
-                                Level::Error
-                            } else {
-                                Level::Warn
-                            };
-                            cx.notice(level, code::STREAM_UNAVAILABLE, error.message);
-                        }
-                        // Unrecognised words: only a refused re-auth on Bybit's read clock
-                        // is the key's refusal (TEALSTREET-NEXT-ERM).
-                        (None, AuthRefusal::Unrecognised) => {
-                            let refusals = &mut self.account.auth_refusals;
-                            *refusals = refusals.saturating_add(1);
-                            if (*refusals > 1 && verified) || *refusals >= UNVERIFIED_AUTH_REFUSALS
-                            {
-                                cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
-                            } else {
-                                cx.notice(Level::Warn, code::STREAM_UNAVAILABLE, error.message);
+                    let refusal = AuthRefusal::of(message);
+                    if let Some(code) = frame.venue_code() {
+                        error = error.venue_code(code);
+                        cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
+                    } else {
+                        let refusals = &mut self.account.auth_refusals;
+                        *refusals = refusals.saturating_add(1);
+                        let refusals = *refusals;
+                        let (level, code) = match refusal {
+                            AuthRefusal::KeyInvalid => (Level::Error, code::AUTH_REJECTED),
+                            // A lapsed auth says nothing of the key, whatever clock signed it
+                            // (TEALSTREET-NEXT-ERT): a stream that stays down is reported once.
+                            AuthRefusal::Lapsed if refusals == UNVERIFIED_AUTH_REFUSALS => {
+                                (Level::Error, code::STREAM_UNAVAILABLE)
                             }
+                            AuthRefusal::Lapsed => (Level::Warn, code::STREAM_UNAVAILABLE),
+                            // Unrecognised words: only a refused re-auth on Bybit's read clock
+                            // is the key's refusal (TEALSTREET-NEXT-ERM).
+                            AuthRefusal::Unrecognised
+                                if (refusals > 1 && verified)
+                                    || refusals >= UNVERIFIED_AUTH_REFUSALS =>
+                            {
+                                (Level::Error, code::AUTH_REJECTED)
+                            }
+                            AuthRefusal::Unrecognised => (Level::Warn, code::STREAM_UNAVAILABLE),
+                        };
+                        // The closed-set reading reaches telemetry; the venue's words stay
+                        // in the message alone.
+                        let mut fields = vec![("authRefusal", refusal.as_str().into())];
+                        if matches!(refusal, AuthRefusal::KeyInvalid) {
+                            fields.push(("kind", ErrorKind::AuthInvalid.as_str().into()));
                         }
+                        cx.event(level, code, error.message, fields);
                     }
                 } else {
                     cx.notice(Level::Error, code::SUBSCRIPTION_REJECTED, error.message);
