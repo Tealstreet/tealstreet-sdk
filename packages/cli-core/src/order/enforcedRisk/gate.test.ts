@@ -5,7 +5,7 @@ import type { CliEnforcedRiskSettingsRead } from './host';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStopTriggerType, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
 import {
   enforcedRiskBook,
@@ -149,6 +149,15 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
     const sent = prepareCliOrder(exchangeWith(), marketBuy(0.01));
     expect(sent.amount).toBe(0.01);
     expect(report).not.toHaveBeenCalled();
+  });
+
+  it('uses mark for a generated stop and preserves the trigger on an explicit stop', () => {
+    const slTriggerType = OrderStopTriggerType.LastPrice;
+    const generated = prepareCliOrder(exchangeWith(), marketBuy(0.01, { slTriggerType }));
+    expect(generated).toMatchObject({ stopLoss: 59_000, slTriggerType: OrderStopTriggerType.MarkPrice });
+
+    const manual = prepareCliOrder(exchangeWith(), marketBuy(0.01, { stopLoss: 59_000, slTriggerType }));
+    expect(manual).toMatchObject({ stopLoss: 59_000, slTriggerType });
   });
 
   it('refuses with the core message when the trade has no stop', () => {
