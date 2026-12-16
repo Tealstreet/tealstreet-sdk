@@ -2313,7 +2313,10 @@ export class RustEngineExchange extends BaseExchange {
     this.restartScope = this.frameFedEngine
       ? restartStateScope(this.name, this.options.key, this.options.testnet === true)
       : undefined;
-    if (this.restartScope) restoreRestartState(host, this.restartScope);
+    if (this.restartScope) {
+      // A breadcrumb for a later "order IDs aren't known here" warning: whether this tab had any.
+      diagnosticConsole.info(`${this.name} bracket links on restart: ${restoreRestartState(host, this.restartScope)}`);
+    }
   };
 
   // Nuke and cancel-all run several engine commands in sequence on the worker.
