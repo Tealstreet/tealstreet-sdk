@@ -1744,3 +1744,23 @@ fn a_move_that_filled_at_its_new_price_is_proven() {
         failure(&h).map(|e| e.message)
     );
 }
+
+/// A partial fill at the old price leaves the rest open: it is never called filled, and
+/// stays an unconfirmed edit to check after the bounded reads.
+#[test]
+fn a_move_after_a_partial_fill_at_the_old_price_is_not_called_filled() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    every_read(
+        &mut h,
+        "order-detail",
+        200,
+        &FILLED_AT_60000
+            .replace(r#""state":"filled""#, r#""state":"partially_filled""#)
+            .replace(r#""filledSize":"10.0"#, r#""filledSize":"4.0"#),
+    );
+    unconfirmed(&h, "price reads 60000, expected 61000");
+    assert!(!failure(&h).unwrap().message.contains("filled before"));
+}
