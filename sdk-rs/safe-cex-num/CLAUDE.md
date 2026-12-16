@@ -403,3 +403,8 @@ The pure policy lives in the dependency-free `safe-cex-position-math` crate,
 re-exported through `sizing` and the native-size API. Engines and algos share
 that implementation without depending on this compatibility crate or bypassing
 the AccountPort boundary to access engine internals.
+
+`sizing`'s currency and risk conversions take any `SizingMarket`, not only
+`safe_cex_types::Market`: the enforced-risk algo crate sizes through its own
+narrow `Market` projection, so it implements the trait rather than keeping a
+second copy of the conversions or building a full `Market` per call.
