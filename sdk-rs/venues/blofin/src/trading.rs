@@ -19,6 +19,7 @@ use safe_cex_engine::{CommandWait, ErrorKind, Outcome, VenueError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 const BROKER: &str = "b3cdedc0a20880ba";
+const CALLER_ID_MERGED: &str = "BloFin would merge this full-position leg and the other one into one TP/SL order, which keeps only one caller client order ID. Nothing was placed.";
 /// Each call's own bound; the streamed Plan has no whole-job deadline.
 const CALL_MS: u32 = 20_000;
 
@@ -1026,12 +1027,18 @@ impl Blofin {
                 "trigger price",
             )?;
         }
+        // TEAL-550: a standalone SL/TP is one TP/SL order carrying `clientOrderId`, never split.
+        let caller_shape = if protective {
+            opts.trigger_price.is_none() || opts.redundant_protective_trigger()
+        } else {
+            matches!(opts.kind, OrderType::Limit | OrderType::Market)
+                && opts.trigger_price.is_none()
+        };
         if let Some(id) = &opts.client_order_id
             && (id.is_empty()
                 || id.len() > 32
                 || !id.bytes().all(|c| c.is_ascii_alphanumeric())
-                || !matches!(opts.kind, OrderType::Limit | OrderType::Market)
-                || opts.trigger_price.is_some()
+                || !caller_shape
                 || opts.stop_loss.is_some()
                 || opts.take_profit.is_some()
                 || opts.amount > m.limits.amount.max)
@@ -1745,7 +1752,7 @@ impl Blofin {
             body.tpsl_id = Some(&source.tpsl_id);
             (
                 "/api/v1/trade/amend-tpsl",
-                "/api/v1/trade/orders-tpsl-pending",
+                TPSL_PENDING,
                 ("tpslId", source.tpsl_id.clone()),
             )
         } else if leg && !source.order_id.is_empty() {
@@ -2098,7 +2105,7 @@ impl Blofin {
             placement: None,
             receipts: Vec::new(),
             orders: Vec::new(),
-            path: "/api/v1/trade/orders-tpsl-pending",
+            path: TPSL_PENDING,
             body: String::new(),
             effect: Effect::VerifyTpsl {
                 inst_id: target.inst_id.clone(),
@@ -2259,6 +2266,7 @@ impl Blofin {
             bybit_bbo: None,
             bybit_slippage_tolerance_ticks: None,
             implied_volatility: None,
+            attached_stop_scope: None,
         };
         self.placement(cx, &raw, source)
     }
@@ -2376,6 +2384,9 @@ impl Blofin {
                         if *family != 1 || order.amount != 0.0 {
                             continue;
                         }
+                        let caller = orders
+                            .iter()
+                            .any(|o| o.client_order_id.as_ref() == Some(&p.client_order_id));
                         for opposite in cx.store.orders().iter().filter(|o| {
                             !matches!(o.status, OrderStatus::Closed | OrderStatus::Canceled)
                                 && o.symbol == order.symbol
@@ -2384,6 +2395,16 @@ impl Blofin {
                                 && matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
                                 && o.kind != order.kind
                         }) {
+                            // TEAL-550: the merged row has one ID, so a caller's ID would either tag the
+                            // other leg or vanish with the cancelled row. Ours are broker-prefixed mints.
+                            if caller
+                                || opposite
+                                    .client_order_id
+                                    .as_deref()
+                                    .is_some_and(|id| !id.starts_with(BROKER))
+                            {
+                                return Err(CALLER_ID_MERGED.into());
+                            }
                             p.protection
                                 .merge_leg(opposite, self.account.sources.get(&opposite.id));
                             cancel_ids.push(opposite.id.clone());
@@ -3335,10 +3356,21 @@ impl Blofin {
             let fault = amend_mismatch(&response, check);
             // BloFin reports an amend's result on its orders channel (`amendResult`), so a
             // read straight after the ack can predate the edit (Sentry ETG): read it again.
-            if fault.is_some() && active.job.amend_reads + 1 < VERIFY_READS {
-                active.job.amend_reads += 1;
-                let next = serial(&request.step);
-                active.job.steps.push_front(request.step);
+            let again = !matches!(fault, None | Some(ReadBackFault::Ended(_)))
+                && active.job.amend_reads + 1 < VERIFY_READS;
+            // A tpsl order that triggered or was cancelled after the edit leaves the
+            // pending list; its history shows which, and the edit (Sentry F97).
+            let history = matches!(fault, Some(ReadBackFault::Unlisted(_)))
+                && request.step.path == TPSL_PENDING;
+            if again || history {
+                let mut step = request.step;
+                if again {
+                    active.job.amend_reads += 1;
+                } else {
+                    step.path = TPSL_HISTORY;
+                }
+                let next = serial(&step);
+                active.job.steps.push_front(step);
                 let plan = active.plan.clone().expect("live Plan");
                 return match cx.continue_serial_plan_after(
                     &plan,
@@ -3357,6 +3389,10 @@ impl Blofin {
             return match fault {
                 None => {
                     self.apply_proven_amend(cx, check);
+                    // Proven from history, the order has left the book since: refresh it.
+                    if request.step.path == TPSL_HISTORY {
+                        self.reconcile_orders(cx);
+                    }
                     // A DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215).
                     active.job.ids.push(check.order_id.clone());
                     self.drive(cx, active, At::Data(&request.slot, &request.context))
@@ -3372,7 +3408,12 @@ impl Blofin {
                             check.symbol
                         ))
                         .kind(ErrorKind::VenueUnavailable),
-                        ReadBackFault::Differs(found) => VenueError::new(format!(
+                        ReadBackFault::Ended(state) => VenueError::new(format!(
+                            "BloFin accepted the {} edit, but the order is no longer open (BloFin reads it {state}). Check Open Orders",
+                            check.symbol
+                        ))
+                        .kind(ErrorKind::Internal),
+                        ReadBackFault::Differs(found) | ReadBackFault::Unlisted(found) => VenueError::new(format!(
                             "BloFin accepted the {} edit, but the order does not read as edited ({found}). Check Open Orders",
                             check.symbol
                         ))
@@ -4042,7 +4083,14 @@ enum ReadBackFault {
     Unread(String),
     /// The read answered, and the order does not show the edit.
     Differs(String),
+    /// The read answered without the order.
+    Unlisted(String),
+    /// The order reads cancelled or failed since the edit.
+    Ended(String),
 }
+const TPSL_PENDING: &str = "/api/v1/trade/orders-tpsl-pending";
+/// Lists a tpsl order in every state, triggered (`effective`) and cancelled included.
+const TPSL_HISTORY: &str = "/api/v1/trade/orders-tpsl-history";
 /// The fields an amend read-back compares, across the three pending reads.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -4053,6 +4101,8 @@ struct ReadBackRow<'a> {
     tpsl_id: crate::wire::Str<'a>,
     #[serde(borrow, default)]
     algo_id: crate::wire::Str<'a>,
+    #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+    state: crate::wire::Str<'a>,
     #[serde(default, deserialize_with = "crate::wire::nullable_number")]
     tp_trigger_price: crate::wire::Number,
     #[serde(default, deserialize_with = "crate::wire::nullable_number")]
@@ -4139,8 +4189,11 @@ fn amend_mismatch(response: &Response<'_>, expected: &AmendCheck) -> Option<Read
     };
     let (key, id) = (&expected.key.0, &expected.key.1);
     let Some(row) = rows.into_iter().find(|row| row.id(key) == id.as_str()) else {
-        return Some(ReadBackFault::Differs(format!("{key} {id} is not listed")));
+        return Some(ReadBackFault::Unlisted(format!("{key} {id} is not listed")));
     };
+    if matches!(&*row.state, "canceled" | "order_failed") {
+        return Some(ReadBackFault::Ended(row.state.to_string()));
+    }
     for (field, want) in &expected.fields {
         let got = row.field(field);
         if (got - want).abs() > want.abs() * 1e-9 + 1e-12 {

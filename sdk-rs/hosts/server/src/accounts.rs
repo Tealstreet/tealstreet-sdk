@@ -704,6 +704,7 @@ impl Account {
         );
         outbox(crate::envelope::account_signing_mode(
             label,
+            &self.notify_scope().account_digest,
             requested,
             actual,
             // A browser signer survives, so a Cosigned choice returns it in place (AGT-383).
@@ -715,6 +716,7 @@ impl Account {
     fn broadcast_signing_mode(&self) {
         let holders = self.holders.lock().unwrap();
         let actual = self.actual_signing_mode();
+        let digest = self.notify_scope().account_digest;
         for ((holder, label), (requested, outbox, _)) in &holders.confirmed {
             if holders
                 .labels
@@ -729,6 +731,7 @@ impl Account {
             {
                 outbox(crate::envelope::account_signing_mode(
                     label,
+                    &digest,
                     *requested,
                     actual,
                     self.link.is_some(),
@@ -1384,10 +1387,17 @@ pub const NOTICE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// If that origin is absent, refuse instead of falling back to Bybit.
 pub const HYROTRADER_UNHOSTED: &str = "HyroTrader accounts cannot run on the hosted server: its HyroTrader endpoints are not configured. Turn hosted mode off for this account.";
 
+/// Tealstreet Demo is LOCAL only until its hosted modes are verified (TEAL-594).
+pub const PAPER_UNHOSTED: &str =
+    "Tealstreet Demo accounts run only in the browser. Turn hosted mode off for this account.";
+
 /// A venue the server cannot run correctly is refused at init, never started degraded.
 pub fn refuse_unhosted(venue: &str) -> Result<(), String> {
     if venue == "hyrotrader" && resolve::rest_base_url(venue, false).is_err() {
         return Err(HYROTRADER_UNHOSTED.into());
+    }
+    if venue == "paper" {
+        return Err(PAPER_UNHOSTED.into());
     }
     Ok(())
 }
@@ -7473,6 +7483,17 @@ pub(crate) mod tests {
     fn hosted_hyrotrader_uses_the_native_origin_gate() {
         assert_eq!(refuse_unhosted("hyrotrader"), Ok(()));
         assert_eq!(refuse_unhosted("bybit"), Ok(()));
+    }
+
+    #[test]
+    fn hosted_paper_is_refused_at_init() {
+        assert_eq!(refuse_unhosted("paper"), Err(PAPER_UNHOSTED.into()));
+        let init = InitPayload {
+            exchange_name: "paper".into(),
+            ..Default::default()
+        };
+        assert_eq!(routing_plan(&init, true).err(), Some(PAPER_UNHOSTED.into()));
+        assert!(!crate::delegated::enabled("paper"));
     }
 
     #[test]

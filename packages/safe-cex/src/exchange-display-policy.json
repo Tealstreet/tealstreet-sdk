@@ -4,6 +4,7 @@
   "bybit": true,
   "bybitdemo": true,
   "hyrotrader": true,
+  "paper": true,
   "bybitspot": true,
   "bybitinverse": true,
   "binance": true,

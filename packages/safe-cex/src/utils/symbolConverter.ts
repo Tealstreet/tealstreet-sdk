@@ -48,12 +48,15 @@ export function toBinance(symbol: string, from: ExchangeName): string {
     case 'bitunix':
     case 'asterdex':
     case 'apexomni':
-    case 'woo':
     case 'blofin':
     case 'bitgetinverse':
     case 'bybitspot':
     case 'weex':
       return symbol;
+
+    // -- WOO X: its wire symbol PERP_BTC_USDT / SPOT_BTC_USDT → BTCUSDT; app symbols pass through
+    case 'woo':
+      return symbol.replace(/^(?:PERP|SPOT)_(.+)_([A-Z0-9]+)$/, '$1$2');
 
     // -- Orderly family: AAOIUSDC_mythos (a builder-scoped listing) → AAOIUSDC
     case 'woofi':
@@ -98,7 +101,8 @@ export function toBinance(symbol: string, from: ExchangeName): string {
     // -- Bybit/BybitDemo/HyroTrader: BTCUSDT passthrough, BCHPERP → BCHUSDC -
     case 'bybit':
     case 'bybitdemo':
-    case 'hyrotrader': {
+    case 'hyrotrader':
+    case 'paper': {
       // Strip expiry date: MNTUSDT-03APR26 → MNTUSDT
       const dashIdx = symbol.indexOf('-');
       const clean = dashIdx > 0 ? symbol.slice(0, dashIdx) : symbol;
@@ -246,7 +250,9 @@ export function toBinance(symbol: string, from: ExchangeName): string {
   // Exhaustive check: if a new ExchangeName is added, this line errors:
   // "Type 'newexchange' is not assignable to type 'never'"
   const _exhaustive: never = from;
-  return _exhaustive;
+  // An untyped runtime name reads generically, as Rust `to_binance` does; returning
+  // `_exhaustive` handed back the venue name as the symbol (TEAL-676).
+  return symbol;
 }
 
 // ---------------------------------------------------------------------------
@@ -296,7 +302,8 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
     // -- Bybit/BybitDemo/HyroTrader: BCHUSDC → BCHPERP, BTCUSDT stays -------
     case 'bybit':
     case 'bybitdemo':
-    case 'hyrotrader': {
+    case 'hyrotrader':
+    case 'paper': {
       if (symbol.endsWith('USDC')) {
         return symbol.slice(0, -4) + 'PERP';
       }
@@ -412,7 +419,8 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
   }
 
   const _exhaustive: never = to;
-  return _exhaustive;
+  // As in `toBinance`: an untyped runtime name reads generically, never as the venue name.
+  return symbol;
 }
 
 // ---------------------------------------------------------------------------

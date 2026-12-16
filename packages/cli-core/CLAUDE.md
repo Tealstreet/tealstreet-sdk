@@ -367,8 +367,37 @@ check in `scale` was a second policy. The webhook listener runs the same
 commands, so a TradingView `{{ticker}}` resolves here too.
 `resolveMarketSymbol.parity.test.ts` holds it to the shared resolver fixture and
 to real listings from every venue. Test fixtures need real market `id`s and a
-real venue `name`: an unknown name makes safe-cex `toBinance` return the name
-itself, so every input matches every market.
+real venue `name`: since TEAL-676 an unknown name is refused (`unknownExchange`),
+so a fixture with an invented venue resolves nothing.
+
+## The trigger order-command allowlist (`src/order/orderCommandAllowlist.ts`)
+
+`classifyOrderCommand(text)` turns a webhook trigger's command into typed actions
+(`buy`/`sell`/`close`, sizes and prices left unconverted) or one typed refusal. The
+router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), so:
+
+- **Its runtime imports are import-free modules only** (`order/orderTokens.ts`,
+  `commands/parseArgs.ts`, `preprocess/tokenize.ts`), held by
+  `orderCommandPurity.test.ts`. Do not import safe-cex, script-api-core or the
+  registry there; the Worker bundle is about 11 KB.
+- **The token grammar has one home, `orderTokens.ts`.** `parseSizeAndConvertIfUsd`,
+  `processPrice`, the non-symbol filter, `CloseCommand`'s size detector and selectors,
+  `BaseBuySellCommand`'s modifiers and the preprocessor's price anchors all read it.
+  Change a size, price, modifier or close selector there, and both sides follow.
+- **Argument placement mirrors `BaseBuySellCommand` and `CloseCommand`**, with the
+  symbol taken as written (the resident resolves it). `orderCommandAllowlist.cliParity.test.ts`
+  drives generated commands through `preprocessCommand` + `executeCommand` and
+  fails if a classified command places different orders, or if a grammar refusal
+  is one the CLI accepts. It lists markets spelled like modifiers and close selectors,
+  because a keyword read as a market is the misparse it exists to catch.
+- **A price amount offset adds with safe-math `add` on both CLI paths**: `processPrice`
+  (`at +0.005`) and the preprocessor's anchor fold (`$last +0.005`). The two forms
+  share one `PriceSpec`, and float addition at a half tick rounds a whole tick away,
+  so neither path, nor the resident, may add the offset with plain `+`.
+- It is stricter than the CLI on purpose: no focused symbol, one market per action,
+  only the `$last`/`$bid`/`$ask`/`$mark`/`$index` anchors (read from the ORDER's
+  market, since a trigger has no focus), and only `;` chains. `webhook/webhookGuard.ts`
+  is a different thing, the CLI REPL's denylist for relayed commands, and stays.
 
 ## Token detection gotcha — `validateSymbols` rejects size-shaped strings
 

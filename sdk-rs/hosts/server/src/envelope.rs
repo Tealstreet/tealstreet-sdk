@@ -625,8 +625,11 @@ impl AccountSigningMode {
 /// An attachment acknowledgement, never a requested-mode or pending-proof hint.
 /// A Delegated one also says whether a Cosigned choice would return the account in
 /// place with its algos running (`returnsInPlace`, AGT-383) or release and rebuild it.
+/// `accountDigest` is the account's host-notify digest, the id realtime events name it
+/// by (REALTIME_EVENTS_v1 §6.1, the Phase 0 account join); clients keep it with the account.
 pub fn account_signing_mode(
     account_name: &str,
+    account_digest: &str,
     requested: AccountSigningMode,
     actual: AccountSigningMode,
     returns_in_place: bool,
@@ -638,6 +641,16 @@ pub fn account_signing_mode(
         "attached": true,
         "reason": if requested == actual { "requested" } else { "delegated-enabled-elsewhere" },
     });
+    // The join's fields are the events crate's `AccountJoinV1`, so web and
+    // mobile read them through its generated type (REALTIME_EVENTS_v1 §6.1).
+    let join = tealstreet_events::v1::AccountJoinV1 {
+        account_digest: account_digest.to_owned(),
+    };
+    if let (Some(data), Ok(Value::Object(join))) =
+        (data.as_object_mut(), serde_json::to_value(join))
+    {
+        data.extend(join);
+    }
     if actual == AccountSigningMode::Delegated {
         data["returnsInPlace"] = returns_in_place.into();
     }
@@ -1300,6 +1313,39 @@ mod tests {
     }
 }
 
+/// `KeyRefusedT0.reasonClass` restates this vocabulary for the events crate's
+/// self-contained gateway copy. Both directions are exhaustive, so a variant
+/// added on either side fails to compile, and a respelling fails here.
+#[cfg(test)]
+#[test]
+fn key_reason_classes_are_the_events_crates() {
+    use tealstreet_events::v1::KeyReasonClass as Theirs;
+    let forward = |ours: InitRefusalReasonClass| match ours {
+        InitRefusalReasonClass::KeyRejectedIpOrPermissions => Theirs::KeyRejectedIpOrPermissions,
+        InitRefusalReasonClass::KeyInvalid => Theirs::KeyInvalid,
+        InitRefusalReasonClass::VenueUnavailable => Theirs::VenueUnavailable,
+        InitRefusalReasonClass::Unknown => Theirs::Unknown,
+    };
+    let backward = |theirs: Theirs| match theirs {
+        Theirs::KeyRejectedIpOrPermissions => InitRefusalReasonClass::KeyRejectedIpOrPermissions,
+        Theirs::KeyInvalid => InitRefusalReasonClass::KeyInvalid,
+        Theirs::VenueUnavailable => InitRefusalReasonClass::VenueUnavailable,
+        Theirs::Unknown => InitRefusalReasonClass::Unknown,
+    };
+    for ours in [
+        InitRefusalReasonClass::KeyRejectedIpOrPermissions,
+        InitRefusalReasonClass::KeyInvalid,
+        InitRefusalReasonClass::VenueUnavailable,
+        InitRefusalReasonClass::Unknown,
+    ] {
+        assert_eq!(
+            serde_json::to_value(ours).unwrap(),
+            serde_json::to_value(forward(ours)).unwrap()
+        );
+        assert_eq!(backward(forward(ours)), ours);
+    }
+}
+
 #[cfg(test)]
 mod mode_state_tests {
     use super::*;
@@ -1308,7 +1354,13 @@ mod mode_state_tests {
     fn a_mode_confirmation_is_bound_to_the_attached_registration() {
         for requested in [AccountSigningMode::Cosigned, AccountSigningMode::Delegated] {
             let frame: Value = serde_json::from_str(&with_instance_id(
-                account_signing_mode("alias", requested, AccountSigningMode::Delegated, false),
+                account_signing_mode(
+                    "alias",
+                    "digest",
+                    requested,
+                    AccountSigningMode::Delegated,
+                    false,
+                ),
                 "current-registration",
             ))
             .unwrap();
@@ -1318,7 +1370,7 @@ mod mode_state_tests {
             assert_eq!(frame["d"]["instanceId"], "current-registration");
             assert_eq!(
                 frame["d"]["data"],
-                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"},"returnsInPlace":false})
+                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"},"accountDigest":"digest","returnsInPlace":false})
             );
         }
     }

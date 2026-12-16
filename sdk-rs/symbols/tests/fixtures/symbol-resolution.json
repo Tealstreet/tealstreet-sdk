@@ -1,5 +1,5 @@
 {
-  "_doc": "Shared symbol-resolution fixture (TEAL-569). Run by sdk-rs/safe-cex-types/tests/symbol_resolution.rs and packages/safe-cex/src/utils/symbolResolver.test.ts. Market rows are live public markets captured 2026-12-13 (volumes rounded). Canonical is the Binance spelling. Every row is a decided answer; a `_why` records where today's normalizers disagreed.",
+  "_doc": "Shared symbol-resolution fixture (TEAL-569). Run by sdk-rs/symbols/tests/symbol_resolution.rs and packages/safe-cex/src/utils/symbolResolver.test.ts. Market rows are live public markets captured 2026-12-13 (volumes rounded). Canonical is the Binance spelling. Every row is a decided answer; a `_why` records where today's normalizers disagreed.",
   "marketSets": {
     "bybit": [
       {
@@ -974,6 +974,102 @@
         "active": true,
         "volume24h": null
       }
+    ],
+    "bybitDatedUsdt": [
+      {
+        "id": "BTCUSDT-26MAR27",
+        "symbol": "BTCUSDT-26MAR27",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isExpiring": true,
+        "volume24h": 90000000
+      },
+      {
+        "id": "BTCUSDT-25JUN27",
+        "symbol": "BTCUSDT-25JUN27",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isExpiring": true,
+        "volume24h": 40000000
+      },
+      {
+        "id": "BTCPERP",
+        "symbol": "BTCPERP",
+        "base": "BTC",
+        "quote": "USDC",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 25197230
+      },
+      {
+        "id": "ETHUSDT-26MAR27",
+        "symbol": "ETHUSDT-26MAR27",
+        "base": "ETH",
+        "quote": "USDT",
+        "active": true,
+        "isExpiring": true,
+        "volume24h": 30000000
+      },
+      {
+        "id": "ETHUSDT-25JUN27",
+        "symbol": "ETHUSDT-25JUN27",
+        "base": "ETH",
+        "quote": "USDT",
+        "active": true,
+        "volume24h": 10000000
+      }
+    ],
+    "lighterMonthCodePerp": [
+      {
+        "id": "M87",
+        "symbol": "M87",
+        "base": "M87",
+        "quote": "USDC",
+        "active": true,
+        "isExpiring": false,
+        "volume24h": 1000000
+      },
+      {
+        "id": "M87/USDC",
+        "symbol": "M87/USDC",
+        "base": "M87",
+        "quote": "USDC",
+        "active": true,
+        "isSpot": true,
+        "isExpiring": false,
+        "volume24h": 5000000
+      }
+    ],
+    "binanceinverseDatedUnflagged": [
+      {
+        "id": "BTCUSD_261225",
+        "symbol": "BTCUSD_261225",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 900000000
+      },
+      {
+        "id": "BTCUSD_270326",
+        "symbol": "BTCUSD_270326",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 400000000
+      },
+      {
+        "id": "BTCUSD_PERP",
+        "symbol": "BTCUSD_PERP",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 300000000
+      }
     ]
   },
   "venueToCanonical": [
@@ -1103,6 +1199,27 @@
     },
     {
       "exchange": "mexc",
+      "symbol": "BTCUSDT",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "woo",
+      "symbol": "PERP_BTC_USDT",
+      "canonical": "BTCUSDT",
+      "_why": "WOO X wire symbol; publicdata's own normalize_symbol read it (TEAL-585)"
+    },
+    {
+      "exchange": "woo",
+      "symbol": "PERP_1000PEPE_USDT",
+      "canonical": "1000PEPEUSDT"
+    },
+    {
+      "exchange": "woo",
+      "symbol": "SPOT_ETH_USDC",
+      "canonical": "ETHUSDC"
+    },
+    {
+      "exchange": "woo",
       "symbol": "BTCUSDT",
       "canonical": "BTCUSDT"
     },
@@ -1516,6 +1633,12 @@
       "exchange": null,
       "base": "HYPE",
       "quote": "USD"
+    },
+    {
+      "exchange": "woo",
+      "symbol": "PERP_ZRO_USDT",
+      "base": "ZRO",
+      "quote": "USDT"
     }
   ],
   "tradingViewSymbol": [
@@ -1784,6 +1907,20 @@
         "isSpot": true,
         "volume24h": 40000
       }
+    },
+    {
+      "exchange": "binanceinverse",
+      "market": {
+        "id": "BTCUSD_261225",
+        "symbol": "BTCUSD_261225",
+        "base": "BTC",
+        "quote": "USD",
+        "active": true,
+        "isInverse": true,
+        "volume24h": 0
+      },
+      "tv": null,
+      "_why": "an unflagged COIN-M delivery date is dated: it never maps to the perp's BINANCE:BTCUSD.P"
     }
   ],
   "resolve": [
@@ -2735,6 +2872,203 @@
       "input": "EUR/USD",
       "symbol": "EURUSD",
       "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "btc",
+      "defaultQuote": "USDT",
+      "symbol": "BTCPERP",
+      "step": "baseQuote",
+      "_why": "TEAL-676: the default-quote tier held only dated contracts and picked one; a dated future is reached only by its own symbol"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "BTC",
+      "symbol": "BTCPERP",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "BTCUSDT",
+      "defaultQuote": "USDT",
+      "symbol": "BTCPERP",
+      "step": "baseQuote",
+      "_why": "the canonical spelling drops the expiry, so it never reaches a dated contract; USD stablecoins stand in for each other"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "BYBIT:BTCUSDT.P",
+      "symbol": "BTCPERP",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "BTCUSDT-25JUN27",
+      "symbol": "BTCUSDT-25JUN27",
+      "step": "exact",
+      "_why": "a dated contract named by its expiry still resolves"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "btcusdt-26mar27",
+      "symbol": "BTCUSDT-26MAR27",
+      "step": "exact"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "BYBIT:BTCUSDT-25JUN27",
+      "symbol": "BTCUSDT-25JUN27",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "ETH",
+      "defaultQuote": "USDT",
+      "symbol": null,
+      "step": null,
+      "_why": "only a dated ETH contract is listed and no expiry is written"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "ETHUSDT",
+      "symbol": null,
+      "step": null
+    },
+    {
+      "exchange": "test-exchange",
+      "markets": "bybit",
+      "input": "NOPE",
+      "symbol": null,
+      "step": null,
+      "refused": "unknownExchange",
+      "_why": "TEAL-676: an unknown exchange read every market as its own name and matched any input to the first market"
+    },
+    {
+      "exchange": "binance-spot",
+      "markets": "bybit",
+      "input": "BTCUSDT",
+      "symbol": null,
+      "step": null,
+      "refused": "unknownExchange",
+      "_why": "refused before any input is read, even one that names a listed market exactly"
+    },
+    {
+      "exchange": "",
+      "markets": "bybit",
+      "input": "BTC",
+      "defaultQuote": "USDT",
+      "symbol": null,
+      "step": null,
+      "refused": "unknownExchange"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "ETHUSDT-25JUN27",
+      "symbol": "ETHUSDT-25JUN27",
+      "step": "exact",
+      "_why": "no isExpiring flag: the symbol marks it dated"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybitDatedUsdt",
+      "input": "BTCUSDT-26JUN26",
+      "defaultQuote": "USDT",
+      "symbol": null,
+      "step": null,
+      "_why": "an expiry no listed contract has is refused, never read as the perp"
+    },
+    {
+      "exchange": "bybit",
+      "markets": "bybit",
+      "input": "BTCUSDT-26JUN26",
+      "symbol": null,
+      "step": null
+    },
+    {
+      "exchange": "bybitinverse",
+      "markets": "bybitinverse",
+      "input": "BTCUSDZ26",
+      "symbol": null,
+      "step": null,
+      "_why": "an unlisted month code is refused, not read as BTCUSD"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverse",
+      "input": "BTCUSD_260327",
+      "symbol": null,
+      "step": null,
+      "_why": "an unlisted COIN-M delivery date is refused, not read as BTCUSD_PERP"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighterMonthCodePerp",
+      "input": "M87USDC",
+      "symbol": "M87",
+      "step": "canonical",
+      "_why": "the venue flags M87 a perp although its symbol reads like a month code"
+    },
+    {
+      "exchange": "lighter",
+      "markets": "lighterMonthCodePerp",
+      "input": "M87-PERP",
+      "symbol": "M87",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BTC",
+      "defaultQuote": "USD",
+      "symbol": "BTCUSD_PERP",
+      "step": "baseQuote",
+      "_why": "no isExpiring flag (bahamut's facts): the _YYMMDD delivery date marks the contract dated"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BTCUSD",
+      "symbol": "BTCUSD_PERP",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BTC/USD",
+      "symbol": "BTCUSD_PERP",
+      "step": "canonical"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BINANCE:BTCUSD.P",
+      "symbol": "BTCUSD_PERP",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BTCUSD_270326",
+      "symbol": "BTCUSD_270326",
+      "step": "exact"
+    },
+    {
+      "exchange": "binanceinverse",
+      "markets": "binanceinverseDatedUnflagged",
+      "input": "BTCUSD_280331",
+      "symbol": null,
+      "step": null,
+      "_why": "an unlisted delivery date is refused, not read as the perp"
     }
   ]
 }

@@ -1,0 +1,110 @@
+# Widget device contract (realtime events v1, §19 D1)
+
+What the iOS widget and its app do with the hub (news-gateway). The **shapes are
+not restated here**: they are the Rust types in [`src/v1.rs`](src/v1.rs), and
+TypeScript generated from them is in
+`packages/safe-cex/src/generated/events/` (`WidgetClientFrame.ts`,
+`WidgetServerFrame.ts`, `WidgetSummaryV1.ts` and their imports), with
+`fixtures/WidgetSummaryV1.json` beside them: every widget state serialized from
+Rust, for the Swift decoder's test. This file is
+the behaviour around them. Design: `docs/plans/REALTIME_EVENTS_v1.md` in
+tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D1.
+
+## Registration (app, on the gateway socket)
+
+- Send `widget.register` after `rpc.auth` succeeds on every authed gateway
+  socket, and again whenever its push token, accounts or privacy report change.
+  The server answers `widget.registered` or `widget.error`.
+- `widgetId` names one app installation: 32 lowercase hex, random, generated
+  once and kept by the app. It is the registration's identity; the push token is
+  not (it is null before iOS 26 and rotates).
+- `pushToken` is the WidgetKit push token (iOS 26+, delivered to the widget
+  extension by `WidgetPushHandler`), lowercase hex, or null.
+- `accounts` are account digests from the Phase 0 account join: the
+  `accountDigest` field of the box's `account-signing-mode` acknowledgement, 64
+  lowercase hex, at most 64, in display order. Labels never go to the server;
+  the widget maps digests to labels itself.
+- `privacy` is the device's report (below).
+- The server checks every frame with `WidgetClientFrame::validate` and answers
+  `widget.error` `invalid` when it fails.
+
+## The widget credential
+
+- **It is a widget-only read credential, never the session or proxy token.** Its
+  only use is `GET /widget/v1/summary`. It holds no exchange key and cannot trade.
+- `widget.registered.credential` is non-null only when one was minted: on the
+  first registration of a `widgetId` for this login, after the `widgetId` moves
+  to another login, or when the frame set `newCredential: true`. It is shown
+  once; the server keeps only its SHA-256. Store it in the App Group for the
+  extension. A null credential means keep the one you have; if you have none,
+  register with `newCredential: true`.
+- **Revocation.** `widget.unregister` (send it on sign-out, while the socket is
+  still authed) deletes the registration, its push token and its credential. A
+  registration of the same `widgetId` by another login revokes the previous
+  login's credential (owner change). Minting a new one revokes the old one.
+  A revoked credential reads 401.
+- **Sign-out without a session** (the socket already dropped, or offline):
+  `DELETE /widget/v1/credential` with `Authorization: Bearer <credential>`
+  revokes that credential and its registration. Send it from the app's sign-out
+  path whenever `widget.unregister` could not be sent; it answers 204, and 401
+  for a credential already revoked.
+- **Every credential expires 30 days after the last authed `widget.register`
+  that kept it.** That bounds every revocation the server never heard (an
+  uninstall, an offline sign-out, an iOS before 26 with no dead-token signal):
+  the app re-registers on every authed socket, so an app in use never sees it.
+
+## The read (widget extension)
+
+`GET https://news.tealstreet.io/widget/v1/summary` with
+`Authorization: Bearer <credential>`, from the timeline provider and after a
+push reload. The answer is `WidgetSummaryV1`.
+
+- Accounts come back in registration order, each with its `freshness`:
+  `fresh`, `delayed` (show its rows as of `observedAt`) or `unknown` (no data
+  since the hub started). **Flat only when `fresh`, `positions.loaded` and
+  `positions.rowCount == 0`**; anything else with no rows is Delayed or Unknown,
+  never "no positions" (§8).
+- `amounts` is null when privacy mode is on for this device (`privacyMode:
+true`, server-side, below) or when the box sent no amounts. Show `****`, never
+  zeros. `positions` (symbols and sides) is always T0 and always shown.
+- Totals are the box's (`Totals`): one currency, or `USD` for a mix of USD
+  stablecoins, else null.
+- Errors: **401** revoked, expired or unknown credential (fall back to the
+  app's snapshot until the app registers again), **429** over 30 reads a minute,
+  **503** the hub cannot answer yet. Treat any non-200 as unreachable and keep
+  the app snapshot's rule: whichever value is newer by its own `observedAt`.
+
+## Privacy mode (§18)
+
+- **No fallback shows amounts while the device's privacy mode is on**: not the
+  app snapshot after a non-200 (401 included), and not a cached summary. Mask
+  cached amounts when rendering, or clear them when the privacy change is
+  applied; either way the snapshot and `observedAt` rules above still hold.
+
+- The device reports its active profile's `trade.privacyMode` and a SHA-256 of
+  that profile's name: inside `widget.register`, and as `device.privacy` at
+  connect and on every change, so a change applies before its debounced
+  settings save lands.
+- The server treats privacy mode as on for the device when its report says on,
+  when that profile's saved value says on, or when it cannot read either. It
+  then drops every amount from this device's reads (and from its other
+  on-screen consumers).
+
+## Push (iOS 26+)
+
+- The hub sends WidgetKit reload pushes straight to APNs: `apns-push-type:
+widgets`, topic `io.tealstreet.mobile.push-type.widgets`, body
+  `{"aps":{"content-changed":true}}`. A push carries no data; the reload's read
+  gets it.
+- Budget: a position opening or closing pushes at once (still counted); other
+  changes, uPnL included, at most once per 15 minutes (§10.3, tuned after
+  measuring Apple's widget budget). A quiet book is refreshed by the widget's own
+  timeline policy, not by pushes.
+- A token APNs calls dead deletes its registration's push token; the app's next
+  `widget.register` restores it.
+
+## Rollout
+
+Until the hub serves these, `widget.register` answers `widget.error` with code
+`unavailable` and the read answers 503. A mobile build that registers ships
+after the hub does (§16).

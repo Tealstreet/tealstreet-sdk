@@ -3,7 +3,6 @@ import type { EnforcedRiskMessageInfo } from './enforcedRiskMessages';
 
 import { describe, expect, it } from 'vitest';
 
-import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { OrderSide, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { decideEntryStopAmend, decideStopEdit, enforceOpeningRisk } from './enforcedRisk';
 import {
@@ -230,7 +229,7 @@ describe('enforced-risk message metadata', () => {
     const book = { ...workedExamples.linearAddMore(58_940), attachedStopOnResting: false };
     assertMessage(
       enforceOpeningRisk(book, limitBuy(59_900, 0.01), 'refuse'),
-      "Not sent. This venue can't attach a stop loss to a resting order of this type. A market order would not be sent either. Not even one lot fits within the max loss.",
+      "Not sent. This venue can't attach a stop loss to a resting order of this type. A market order would not be sent either. Even the smallest size would take this trade past its max loss.",
       {
         kind: 'openingRefused',
         params: {
@@ -328,23 +327,6 @@ describe('enforced-risk message metadata', () => {
       kind: 'autoStopUnavailable',
       params: { venueLabel: label, reason },
     });
-  });
-
-  it('describes a venue whose sized stops lock the position', () => {
-    const original = exchangeMetadata.bitget.supportsInfinityStops;
-    exchangeMetadata.bitget.supportsInfinityStops = false;
-    try {
-      const support = autoStopVenueSupport('bitget');
-      expect(autoStopUnavailableMessage('Bitget', support)).toBe(
-        "Auto stop loss isn't available on Bitget yet: its stops hold the position size, so a replacement cannot rest beside the old one.",
-      );
-      expect(autoStopUnavailableMessageInfo('Bitget', support)).toEqual({
-        kind: 'autoStopUnavailable',
-        params: { venueLabel: 'Bitget', reason: 'locksPositionSize' },
-      });
-    } finally {
-      exchangeMetadata.bitget.supportsInfinityStops = original;
-    }
   });
 
   it('leaves legacy/custom support records on their English fallback', () => {

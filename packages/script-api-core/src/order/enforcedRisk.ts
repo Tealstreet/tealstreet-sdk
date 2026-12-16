@@ -228,6 +228,13 @@ export interface EnforcedRiskBook {
    * opens (TEAL-517), so the stop does not chase the balance's unrealized PnL. Not positive and finite: the policy's.
    */
   readonly frozenMaxLoss?: { readonly long?: number; readonly short?: number };
+  /**
+   * Per side, a nearer auto stop band than `AUTO_STOP_MAX_ADVERSE_MOVE_BPS`, as the farthest adverse move from the
+   * reference in basis points: what a venue's refusal of a stop past it taught (`autoStopMoveAfterRefusal`, TEAL-643).
+   * On the book, like `frozenMaxLoss`, so every pricing of the side (the host's maintainer, its gate and previews)
+   * uses it. Only ever tightens the band; a value that is not a positive number, or is wider, is ignored.
+   */
+  readonly autoStopMaxAdverseMoveBps?: { readonly long?: number; readonly short?: number };
 }
 
 export type EnforcedRiskRefusal =
@@ -453,6 +460,8 @@ const sidePosition = (book: EnforcedRiskBook, side: PositionSide): SidePosition 
   return { nativeSize: lots.reduce((total, lot) => total + lot.size, 0), lots };
 };
 
+const holdsPositionOn = (book: EnforcedRiskBook, side: PositionSide) => (sidePosition(book, side)?.nativeSize ?? 0) > 0;
+
 export interface EnforcedRiskExposure {
   readonly reducingSize: number;
   readonly openingSize: number;
@@ -663,6 +672,11 @@ interface TradeModel {
    */
   readonly worldsUnpriced?: true;
   /**
+   * The per-order walk set aside position stops a flat may cancel first (TEAL-575): its slices omit them, so they
+   * supply no stopped-part bound.
+   */
+  readonly flatDroppedStops?: true;
+  /**
    * Open beside a venue stop: the farthest of the venue's stops and every bracket in play (an unread one at the
    * record), the candidate's excepted. A resting part riding the position is sent with it attached.
    */
@@ -712,6 +726,8 @@ interface ModelOptions {
    * stop loss sends and amends toward, where each entry's attached stop sits at the side's one stop price (TEAL-517).
    */
   readonly entryBracketsAt?: number;
+  /** With `entryBracketsAt`, only these working entries carry it; the rest keep their own bracket (TEAL-645). */
+  readonly entryBracketsFor?: (source: EntrySource) => boolean;
   /**
    * These working entries, whose bracket cannot be read, carry it at the side's record, the farthest it may be: the
    * world where that bracket exists (TEAL-494). Without a readable record they stay unread.
@@ -1020,6 +1036,8 @@ const walkTrade = (
   const recorded = isLong ? book.farthestBrackets?.long : book.farthestBrackets?.short;
   const unreadAt = (source: EntrySource) =>
     options.unreadBracketsAt?.has(source) && validPrice(recorded) ? recorded : undefined;
+  const bracketsAt = (source: EntrySource) =>
+    options.entryBracketsFor === undefined || options.entryBracketsFor(source) ? options.entryBracketsAt : undefined;
   for (const order of book.orders) {
     if (order.side === entrySide) {
       if (options.withoutWorkingEntries) continue;
@@ -1044,7 +1062,7 @@ const walkTrade = (
             : knownStops.reduce((far, known) => fartherOf(side, known, far) as number, shown);
       const worstFill = book.worstFillOf?.(order);
       const nativeSize = book.nativeRemaining(order);
-      const { entryBracketsAt } = options;
+      const entryBracketsAt = bracketsAt(order);
       const readAt = unreadAt(order);
       restingEntries.push({
         price: validPrice(limit) ? limit : order.price,
@@ -1140,7 +1158,7 @@ const walkTrade = (
         nativeSize: entry.nativeSize,
         ...(entry.filled ? { filled: true as const } : {}),
       };
-      const { entryBracketsAt } = options;
+      const entryBracketsAt = bracketsAt(entry);
       const { bracketUnread: _unread, ...known } = entry;
       const readAt = unreadAt(entry);
       restingEntries.push({
@@ -1383,6 +1401,25 @@ const walkTrade = (
     };
   const walkOrder = ordering(() => false);
   walkItems.sort(walkOrder);
+  // A flat cancels position-scoped stops, and any resting entry may be cancelled or fill in part: the trade may go flat
+  // at the first stop that closes what is surely held. Past it those stops close nothing an entry filling there opens
+  // (TEAL-575: cancelling a buy at 82 lets a stop for 1.5 flatten 1 and strand a buy at 65 below two Partial stops).
+  const sureWalk = walkToFlat<WalkItem>(
+    { size: position.nativeSize + heardSize, entryPrice: reference },
+    walkItems.filter((item) => item.role === 'stop'),
+    (item) => item.remaining,
+  ).at(-1);
+  const sureFlat = sureWalk && sureWalk.sizeAfter <= EPSILON ? sureWalk.order : undefined;
+  // a stop fires on a touch, so an entry at its price fills after it
+  const fillsAtOrPast = (price: number) => sureFlat !== undefined && !reachedAfter(sureFlat.price, price);
+  const entryPastFlat =
+    walkItems.some((item) => item.role === 'entry' && fillsAtOrPast(item.price)) ||
+    variants.some(({ places }) => places.some((place) => place !== undefined && fillsAtOrPast(place)));
+  const perOrderItems =
+    sureFlat === undefined || !entryPastFlat
+      ? walkItems
+      : walkItems.filter((item) => item.role !== 'stop' || !item.position || walkOrder(sureFlat, item) >= 0);
+  const flatDroppedStops = perOrderItems.length < walkItems.length;
   /** A stop of `size` at `price`, or at `from` where that is past it (a bracket through its fill fires there). */
   const bracketStop = (price: number, size: number, from: number, atOwnFill = false): WalkStop => {
     const at = fartherOf(side, price, from) as number;
@@ -1557,7 +1594,7 @@ const walkTrade = (
     worldCommitted: number,
     bounding = false,
   ) => {
-    const items = [...walkItems, ...entries].sort(walkOrder);
+    const items = [...perOrderItems, ...entries].sort(walkOrder);
     const ownBrackets = ownBracketsOf(items);
     const startSize = worldLots.reduce((total, lot) => total + lot.size, 0);
     const phases = (order: WalkOrder, sorted: readonly WalkItem[] = [...items].sort(order)) =>
@@ -2228,6 +2265,7 @@ const walkTrade = (
     beyondByView: { perOrder: perOrderView, wholePosition: wide?.causes ?? [] },
     ...(mixedBrackets ? { mixedBrackets } : {}),
     ...(worldsUnpriced ? { worldsUnpriced } : {}),
+    ...(flatDroppedStops ? { flatDroppedStops } : {}),
     venueFloor,
     ...(entryFills.length > 0 ? { entryFills } : {}),
   };
@@ -2281,12 +2319,17 @@ const decideWithBracketOnly = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
   mode: EnforcedRiskGateMode = 'cap',
+  /**
+   * Only whether the order fits as it is: an order too big is refused `exceedsMaxLoss` without solving the size it
+   * caps to, which costs a bisection of walks (auto stop loss's search asks this of every price and size it tries).
+   */
+  verdictOnly = false,
 ): {
   readonly decision: EnforcedRiskDecision;
   readonly bracketStop?: number | null;
   readonly refusalAdvice?: string;
 } => {
-  const decision = exactOpening(book, candidate, decideOpening(book, candidate, mode));
+  const decision = exactOpening(book, candidate, decideOpening(book, candidate, mode, verdictOnly), verdictOnly);
   if (decision.kind !== 'fits' && decision.kind !== 'cap') return { decision };
   if (validPrice(candidate.attachedStop)) return { decision, bracketStop: candidate.attachedStop };
   const side = sideOfOrder(candidate.side);
@@ -2397,6 +2440,7 @@ const decideOpening = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
   mode: EnforcedRiskGateMode = 'cap',
+  verdictOnly = false,
 ): EnforcedRiskDecision => {
   const { policy, ctx } = book;
   if (policy.kind === 'off') return { kind: 'allow', why: 'modeOff' };
@@ -2526,6 +2570,7 @@ const decideOpening = (
 
   const lotStep = book.lotStep;
   if (!validPrice(lotStep)) return refusal('unknownSize', exposure, beforeRead);
+  if (verdictOnly) return refusal('exceedsMaxLoss', exposure, beforeRead);
   const availableSize = solveAvailableSize(exposure.openingSize, lotStep, after.maxLoss, before.committedLoss, (size) =>
     withCandidate(scaleLegs(openingLegs, size / exposure.openingSize)),
   );
@@ -2559,6 +2604,7 @@ const exactOpening = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
   decision: EnforcedRiskDecision,
+  verdictOnly = false,
 ): EnforcedRiskDecision => {
   const { policy, ctx } = book;
   if (decision.kind !== 'cap' && !(decision.kind === 'refuse' && EXACT_OPENING_CLEARS.has(decision.reason))) {
@@ -2589,7 +2635,9 @@ const exactOpening = (
   if (whole && whole.loss <= whole.maxLoss + LOSS_EPSILON) {
     return { kind: 'fits', ...pickSizes(exposure), committedLoss: whole.loss, maxLoss: whole.maxLoss };
   }
-  if (budget.steps <= 0) return decision;
+  // a cap or an order too big stays one at every size the walk below could find; another refusal may become a cap
+  const tooBig = decision.kind === 'cap' || (decision.kind === 'refuse' && decision.reason === 'exceedsMaxLoss');
+  if ((verdictOnly && tooBig) || budget.steps <= 0) return decision;
   const lotStep = book.lotStep;
   if (!validPrice(lotStep)) return decision;
   const sizeOf = (lots: number) => roundToNearestMultipleDown(lots * lotStep, lotStep);
@@ -2744,7 +2792,7 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
   notFullyStopped: 'Part of the position has no stop loss.',
   needsAttachedStop: 'Every stop is sized, so new size needs its own stop loss.',
   overRisked: 'The trade already risks more than the max loss.',
-  exceedsMaxLoss: 'Not even one lot fits within the max loss.',
+  exceedsMaxLoss: 'Even the smallest size would take this trade past its max loss.',
   beyondLastStop: 'This order or a resting entry would fill past the last stop loss, with no stop to close it.',
   // adding a stop to it cannot clear it: a host attaches none to a resting order where `attachedStopOnResting` is
   // not true. `restingNeedsStopAdvice` adds only what the gate admits instead (TEAL-482)
@@ -2752,7 +2800,8 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
   unknownSize: 'A position or order size cannot be read. Retry when the data returns.',
   positionsNotLoaded: 'Positions have not loaded. Retry when they have.',
   noPrice: 'There is no price to measure the risk at. Retry when prices return.',
-  invalidFeeOrBuffer: "The market's taker fee or the safety buffer is invalid.",
+  invalidFeeOrBuffer:
+    "The market's taker fee or the safety buffer is invalid. Check the safety buffer in Trading settings.",
   unknownBracket: "A resting entry's stop loss cannot be read, so its risk cannot be measured. Cancel that entry.",
   pastMarket: 'A stop loss on this side is past the market and fires at once. Retry when the position updates.',
 };
@@ -3043,6 +3092,7 @@ const openingRefusalMessage = (
   restingAdvice?: EnforcedRiskMessage,
   blockerAdvice?: EnforcedRiskMessage,
   checkedAdvice?: string,
+  holdsPosition = false,
 ) => {
   const standard =
     decision.kind === 'cap'
@@ -3113,14 +3163,18 @@ const openingRefusalMessage = (
       `Not sent: this market takes no reduce-only market order, so this order would open if anything else closes the position first. ${why.message} Closing the position goes through.`,
     );
   }
+  // the branches above already name the close that goes through, and a side whose risk is all resting entries has
+  // nothing to reduce or close: only a plain refusal over a held position says so (TEAL-629)
+  const reduceStillWorks = holdsPosition && decision.kind === 'refuse' && decision.reason === 'overRisked';
   return riskMessage(
     { kind: 'openingRefused', params: { closing: 'none', why: why.messageInfo } },
     checked.message === WAITING_FILL_TEXT || checked.message === WAITING_ORDER_TEXT
       ? `Not sent: ${why.message}`
-      : `Not sent. ${why.message}`,
+      : `Not sent. ${why.message}${reduceStillWorks ? ` ${OVER_RISKED_WAY_OUT}` : ''}`,
   );
 };
 
+const OVER_RISKED_WAY_OUT = 'Reducing or closing the position still works.';
 const WAITING_FILL_TEXT = 'a fill is waiting for the position to update; retry once it does.';
 const WAITING_ORDER_TEXT = 'an order is still pending; retry once its outcome arrives.';
 
@@ -3409,6 +3463,7 @@ export const enforceOpeningRisk = (
         : undefined,
       'blockerAdvice' in result ? result.blockerAdvice : undefined,
       'refusalAdvice' in result ? result.refusalAdvice : undefined,
+      holdsPositionOn(book, classifyExposure(candidate, book.positions, book.ctx.market).openingSide),
     ),
   });
   if (mode === 'refuse') return refused();
@@ -3448,6 +3503,8 @@ export const readEnforcedRiskBudget = (
   book: EnforcedRiskBook,
   side: PositionSide,
   assumedFill?: Omit<EnforcedRiskLeg, 'nativeSize'>,
+  /** Auto stop loss keeps the side's stop: the available size is the one `autoStopOpening` sends (TEAL-621). */
+  autoStop?: Omit<EnforcedRiskAutoStopOptions, 'candidateLegs'>,
 ): EnforcedRiskBudget | null => {
   const { policy, ctx } = book;
   if (policy.kind !== 'enforced' || ctx.market.isSpot || ctx.market.option) return null;
@@ -3463,16 +3520,25 @@ export const readEnforcedRiskBudget = (
   let available: Pick<EnforcedRiskBudget, 'availableSize' | 'availableSizeIsLowerBound'> = {};
   if (assumedFill && validPrice(assumedFill.price)) {
     const probe = (book.lotStep ?? 1) * 1e9;
-    const { decision } = decideWithBracket(
-      book,
-      { side: entrySideOf(side), legs: [{ ...assumedFill, nativeSize: probe }], positionSide: side },
-      'cap',
-      false,
-    );
-    available = {
-      availableSize: decision.kind === 'cap' ? decision.availableSize : decision.kind === 'fits' ? probe : 0,
-      availableSizeIsLowerBound: decision.kind === 'fits',
-    };
+    const leg = { ...assumedFill, nativeSize: probe };
+    if (autoStop) {
+      const auto = autoStopOpening(book, side, [leg], autoStop);
+      available = {
+        availableSize: auto.kind === 'price' ? auto.sentSize : 0,
+        availableSizeIsLowerBound: auto.kind === 'price' && auto.sentSize >= probe,
+      };
+    } else {
+      const { decision } = decideWithBracket(
+        book,
+        { side: entrySideOf(side), legs: [leg], positionSide: side },
+        'cap',
+        false,
+      );
+      available = {
+        availableSize: decision.kind === 'cap' ? decision.availableSize : decision.kind === 'fits' ? probe : 0,
+        availableSizeIsLowerBound: decision.kind === 'fits',
+      };
+    }
   }
   return {
     side,
@@ -3570,10 +3636,11 @@ export const readEnforcedRiskVenueFloor = (book: EnforcedRiskBook, side: Positio
 
 /**
  * Partially stopped, R5 applies to the stopped part: the slices its stops close (§5.5). Unbounded through tied prices
- * the walk does not price, or term worlds that exceed the search without a bound, nothing is: Infinity.
+ * the walk does not price, term worlds that exceed the search without a bound, or position stops a flat may cancel
+ * first (TEAL-575, reviews A and B of #4302), nothing is: Infinity.
  */
 const stoppedLoss = (model: TradeModel) =>
-  Number.isFinite(model.committedLoss) || model.worldsUnpriced
+  Number.isFinite(model.committedLoss) || model.worldsUnpriced || model.flatDroppedStops
     ? model.committedLoss
     : model.slices.reduce((total, s) => total + s.loss, 0);
 
@@ -3650,10 +3717,33 @@ const searchStopTick = (
   tick: number,
   isLong: boolean,
   fitsAt: (price: number) => boolean,
+  /** The answer is expected next to `near` (a size just maximised): gallop out from it instead of in from `far`. */
+  fromNear = false,
 ): number | null => {
   let near = nearBound;
   let far = farBound;
   if (!(near > 0) || !fitsAt(near)) return null;
+  if (fromNear) {
+    // whole ticks out from `near`, doubling, until one does not fit; then bisect between the last fit and it
+    const ticksToFar = Math.round(Math.abs(far - near) / tick);
+    const at = (ticks: number) =>
+      roundToNearestMultiple(isLong ? nearBound - ticks * tick : nearBound + ticks * tick, tick);
+    let fit = 0;
+    let fail = -1;
+    for (let step = 1; fail < 0; step *= 2) {
+      const ticks = Math.min(fit + step, ticksToFar);
+      if (fitsAt(at(ticks))) {
+        fit = ticks;
+        if (ticks === ticksToFar) return at(ticks);
+      } else fail = ticks;
+    }
+    while (fail - fit > 1) {
+      const mid = Math.floor((fit + fail) / 2);
+      if (fitsAt(at(mid))) fit = mid;
+      else fail = mid;
+    }
+    return at(fit);
+  }
   if (fitsAt(far)) return far;
   for (let i = 0; i < 100 && Math.abs(near - far) > tick / 10; i++) {
     const mid = (near + far) / 2;
@@ -3679,9 +3769,21 @@ export interface EnforcedRiskAutoStopOptions {
   readonly stopOrderId?: string;
   /** Opening legs about to be sent, each carrying the auto stop as its own: tighten before adding risk. */
   readonly candidateLegs?: readonly EnforcedRiskLeg[];
+  /**
+   * The order `candidateLegs` belong to, as the gate reads it: a one-way order on the other side closes before it
+   * opens (TEAL-621). Absent, a plain opening on the side.
+   */
+  readonly candidate?: Omit<EnforcedRiskCandidate, 'legs' | 'attachedStop'>;
   /** The side's liquidation price, when the venue reports one: the stop stays short of it. */
   readonly liquidationPrice?: number;
   readonly liquidationBufferBps?: number;
+  /**
+   * Which loss-side stops auto stop loss owns, besides `stopOrderId` (its tag, TEAL-645). Every other stop is the
+   * trader's, never moved, and walked at its own trigger and size. Omitted, every loss-side stop is owned.
+   */
+  readonly ownsStop?: (order: Order) => boolean;
+  /** Which working entries carry the price as their own stop; the rest keep their own bracket. Omitted, every one. */
+  readonly ownsEntryBracket?: (entry: Order | EnforcedRiskWorkingEntry) => boolean;
 }
 
 export type EnforcedRiskAutoStop =
@@ -3690,16 +3792,32 @@ export type EnforcedRiskAutoStop =
       readonly price: number;
       /** The max-loss price lay at or past liquidation, so the stop sits short of it and loses less than the max. */
       readonly clampedByLiquidation: boolean;
+      /**
+       * The max-loss price lay past the venue band (`AUTO_STOP_MAX_ADVERSE_MOVE_BPS`, or the book's nearer
+       * `autoStopMaxAdverseMoveBps`), so the stop sits at its edge (or, with an entry resting past the band, one tick
+       * past the deepest entry) and loses less than the max. Present only when true; `clampedByLiquidation` is then
+       * false.
+       */
+      readonly clampedByVenueBand?: true;
     }
   | {
       readonly kind: 'none';
       /**
        * `notEnforced`: the mode does not govern this market. `flat`: no position and no entry, so no stop is needed.
-       * `unknown`: the book cannot be modelled. `noFit`: no stop past every entry keeps the max loss. `liquidation`: only
-       * a stop at or past liquidation would cover every entry.
+       * `unknown`: the book cannot be modelled. `pastMaxLoss`: the trade without `candidateLegs` (the position and its
+       * working entries) already has no stop within its max loss, so no new size can fit. `noFit`: the trade alone
+       * has one, but not with `candidateLegs` added: the order is too big. `liquidation`: only a stop at or past
+       * liquidation would cover every entry.
        */
-      readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'noFit' | 'liquidation';
+      readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation';
     };
+
+/** A search's `noFit`, with the nearest tick a stop could sit at, where even that failed. Never returned. */
+interface NoFitAt {
+  readonly kind: 'none';
+  readonly reason: 'noFit';
+  readonly nearest: number;
+}
 
 /**
  * Auto stop loss's one stop price for a side (TEAL-517): the farthest tick where the trade loses no more than its max
@@ -3707,13 +3825,60 @@ export type EnforcedRiskAutoStop =
  * filling, the side's whole-position stop at that price and every entry carrying that price as its own stop. It is
  * `maxLossStopPrice`'s search over the same forward function, started past the deepest entry (a stop fires on a
  * touch, before an entry at its price fills) rather than at the market. Flat with entries, the price is the one each
- * entry carries. The max loss is the book's, so a host passes `frozenMaxLoss` to hold it from trade open.
+ * entry carries. The max loss is the book's, so a host passes `frozenMaxLoss` to hold it from trade open. With
+ * `candidateLegs` each price is the gate's own decision on `autoStopBook` (TEAL-621), so the gate sends what fits here,
+ * and where the gate refuses for a reason no size changes, that refusal is returned (`refused`).
  */
 export const autoStopPrice = (
   book: EnforcedRiskBook,
   side: PositionSide,
   options: EnforcedRiskAutoStopOptions = {},
-): EnforcedRiskAutoStop => {
+): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused =>
+  withNoFitReason(book, side, options, searchAutoStop(book, side, options));
+
+/**
+ * A `noFit` search names whose it is (TEAL-608): the trade's own (`pastMaxLoss`) when the side has no stop within its
+ * max loss even without the order, else the order's. One more search, run only when the order did not fit. The gate
+ * refusing an order because the trade is over its max loss, or has no stop yet, is checked the same way (TEAL-621).
+ */
+const TRADE_ROOM_REFUSALS = new Set<EnforcedRiskRefusal>([
+  'overRisked',
+  'noStop',
+  'notFullyStopped',
+  'needsAttachedStop',
+]);
+
+const withNoFitReason = <R extends EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused>(
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  options: EnforcedRiskAutoStopOptions,
+  result: R,
+): R | Extract<EnforcedRiskAutoStop, { kind: 'none' }> => {
+  const ownRoom =
+    (result.kind === 'none' && result.reason === 'noFit') ||
+    (result.kind === 'refused' && TRADE_ROOM_REFUSALS.has(result.reason));
+  // a search's `nearest` stays inside the core
+  const bare = (): R => (result.kind === 'none' ? ({ kind: 'none', reason: result.reason } as R) : result);
+  if (!ownRoom) return bare();
+  if ((options.candidateLegs ?? []).length === 0) return { kind: 'none', reason: 'pastMaxLoss' };
+  // whether the trade alone has room, not where its stop is: its nearest tick settles it
+  const alone = searchAutoStop(book, side, { ...options, candidateLegs: undefined }, true);
+  return alone.kind === 'none' && alone.reason === 'noFit' ? { kind: 'none', reason: 'pastMaxLoss' } : bare();
+};
+
+/** `autoStopPrice`'s search, whose every failure to fit is `noFit`: the reason is named by `withNoFitReason`. */
+const searchAutoStop = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  options: EnforcedRiskAutoStopOptions,
+  /**
+   * Whether any stop fits, not where the farthest one is: only the nearest tick is tried, so a `price` answer is that
+   * tick. Where the fit is monotonic in distance it answers `price` exactly when the full search does.
+   */
+  nearestOnly = false,
+  /** The farthest stop is expected next to the nearest tick (a size just maximised), so the search starts there. */
+  fromNear = false,
+): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused => {
   const none = (reason: Extract<EnforcedRiskAutoStop, { kind: 'none' }>['reason']): EnforcedRiskAutoStop => ({
     kind: 'none',
     reason,
@@ -3748,37 +3913,152 @@ export const autoStopPrice = (
     (deep, price) => (isLong ? Math.min(deep, price) : Math.max(deep, price)),
     reference,
   );
-  const exitSide = isLong ? OrderSide.Sell : OrderSide.Buy;
-  // Every loss-side stop on the side is auto stop loss's and is moved to the price, so none is walked at its own
-  // trigger: a closer one would let the search run past the max loss once the host moves it too (review of #4207).
-  const ownedStop = (order: Order) =>
-    order.side === exitSide &&
-    order.type !== OrderType.Limit &&
-    order.type !== OrderType.Market &&
-    (order.reduceOnly || order.close === true || order.amount === 0) &&
-    !(validPrice(order.price) && !(isLong ? order.price < reference : order.price > reference));
-  const owned = (order: Order) => order.id === options.stopOrderId || ownedStop(order);
+  const owned = autoStopOwns(book, side, options.stopOrderId, options.ownsStop);
   // The walk prices the owned stops as one market stop at the price, while a host move changes only a trigger: a
   // stop-limit would keep its limit, exit there or rest unfilled past the market (review of #4207). Unknown until
   // the host replaces it with a market stop.
   if (book.orders.some((order) => owned(order) && validPrice(order.extra?.conditionalOrderPrice))) {
     return none('unknown');
   }
-  const kept = book.orders.filter((order) => !owned(order));
   const open = position.nativeSize > 0;
-  const sideKey = isLong ? 'long' : 'short';
-  const worldAt = (price: number): EnforcedRiskBook => ({
+  // An opening is priced by the gate's own decision on the book the gate reads once the host has tightened the side's
+  // stops (`autoStopBook`, TEAL-621): its exposure split, each entry's real, unread or recorded bracket, its exact
+  // rounding. A second pricing could return a size the gate then caps or refuses. With no order, the walk prices the
+  // world the maintainer keeps: one whole stop at the price, every entry's bracket there.
+  const candidate: EnforcedRiskCandidate | undefined =
+    legs.length > 0 ? { side: entrySide, ...options.candidate, legs } : undefined;
+  if (candidate) {
+    const exposure = exposureOf(book, candidate);
+    // an order that only closes needs no stop of its own: it is not priced (the gate sends it)
+    if (!exposure.unknown && !(exposure.openingSize > 0)) return none('flat');
+  }
+  const decisions = new Map<number, EnforcedRiskDecision>();
+  const unknownAt = new Set<number>();
+  const fitsAt = (price: number) => {
+    if (candidate) {
+      const { decision } = decideWithBracketOnly(
+        autoStopBook(book, side, price),
+        { ...candidate, attachedStop: price },
+        'cap',
+        true,
+      );
+      decisions.set(price, decision);
+      return decision.kind === 'allow' || decision.kind === 'fits';
+    }
+    const held = autoStopHeld(book, side, price, options.stopOrderId, open, options.ownsStop);
+    const model = modelTrade(held, side, policy, position, {
+      entryBracketsAt: price,
+      ...(options.ownsEntryBracket ? { entryBracketsFor: options.ownsEntryBracket } : {}),
+    });
+    if (model.unknown) unknownAt.add(price);
+    return (
+      coversEveryEntry(model) &&
+      Number.isFinite(model.committedLoss) &&
+      model.committedLoss <= model.maxLoss + LOSS_EPSILON
+    );
+  };
+  // Only the price that decides the answer names why nothing fit. A gate refusal no size changes is returned as the
+  // gate's, so the host shows the gate's own message and actions rather than "too big" or "data not loaded".
+  const failed = (at: number): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused => {
+    const decision = decisions.get(at);
+    if (decision?.kind === 'refuse' && decision.reason !== 'exceedsMaxLoss') {
+      return { kind: 'refused', price: at, reason: decision.reason };
+    }
+    if (unknownAt.has(at)) return none('unknown');
+    const noFit: NoFitAt = { kind: 'none', reason: 'noFit', nearest: at };
+    return noFit;
+  };
+  const near = firstTickPast(deepest, tick, isLong);
+  // rounded toward the market, so the far bound is itself a tick
+  const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
+  const found = nearestOnly ? (fitsAt(near) ? near : null) : searchStopTick(near, far, tick, isLong, fitsAt, fromNear);
+  if (found === null) return failed(near);
+  // nearer to the market is nearer on both sides: a long's stop is higher, a short's lower
+  const past = (at: number, bound: number) => (isLong ? at < bound : at > bound);
+  let price = found;
+  let clampedByLiquidation = false;
+  const liquidation =
+    open && candidate && validPrice(options.liquidationPrice)
+      ? liquidationAfter(book, candidate, position, options.liquidationPrice, isLong)
+      : options.liquidationPrice;
+  if (open && validPrice(liquidation)) {
+    const buffer = (options.liquidationBufferBps ?? DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS) / 10_000;
+    // the nearest tick that stays the buffer short of liquidation, toward the market
+    const bound = isLong
+      ? roundUpToMultiple(liquidation * (1 + buffer), tick)
+      : roundDownToMultiple(liquidation * (1 - buffer), tick);
+    if (past(price, bound)) {
+      if (past(near, bound)) return none('liquidation');
+      price = bound;
+      clampedByLiquidation = true;
+    }
+  }
+  // Sentry F9H: a max loss larger than the trade can lose sends the search to its far bound (one tick for a long),
+  // which every venue refuses as outside its price band, so the side is left with no stop at all.
+  // An entry resting past the band needs its stop past it too: then the nearest stop the entries allow, one tick past
+  // the deepest, so the side is never left silently without one (the venue answers that stop visibly).
+  const band = autoStopVenueBand(reference, tick, isLong, book.autoStopMaxAdverseMoveBps?.[isLong ? 'long' : 'short']);
+  const bandBound = past(near, band) ? near : band;
+  let clampedByVenueBand = false;
+  if (past(price, bandBound)) {
+    price = bandBound;
+    clampedByVenueBand = true;
+    // the band, not liquidation, sets the price: the stop sits short of the liquidation clamp, not at it
+    clampedByLiquidation = false;
+  }
+  if (price !== found && !fitsAt(price)) return failed(price);
+  return { kind: 'price', price, clampedByLiquidation, ...(clampedByVenueBand ? { clampedByVenueBand } : {}) };
+};
+
+/**
+ * The maintainer's world (TEAL-517): every stop auto stop loss owns is moved to the price, so none is walked at its own
+ * trigger (a closer one would let the search run past the max loss once the host moves it too, review of #4207); open,
+ * they are one whole stop there, flat the planned stop is. Without `ownsStop` every loss-side stop on the side is owned;
+ * with it only the host's loss-side ones are, and the trader's are walked where they rest (TEAL-645).
+ */
+const autoStopOwns = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  stopOrderId: string | undefined,
+  ownsStop?: (order: Order) => boolean,
+) => {
+  const isLong = side === PositionSide.Long;
+  const exitSide = isLong ? OrderSide.Sell : OrderSide.Buy;
+  const reference = book.referencePrice ?? NaN;
+  return (order: Order) =>
+    order.id === stopOrderId ||
+    (order.side === exitSide &&
+      order.type !== OrderType.Limit &&
+      order.type !== OrderType.Market &&
+      (order.reduceOnly || order.close === true || order.amount === 0) &&
+      // loss-side only, tag or not: an owned take profit's limit would otherwise read as an owned stop-limit (unknown)
+      !(validPrice(order.price) && !(isLong ? order.price < reference : order.price > reference)) &&
+      (ownsStop === undefined || ownsStop(order)));
+};
+
+const autoStopHeld = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  price: number,
+  stopOrderId: string | undefined,
+  open: boolean,
+  ownsStop?: (order: Order) => boolean,
+): EnforcedRiskBook => {
+  const owned = autoStopOwns(book, side, stopOrderId, ownsStop);
+  const isLong = side === PositionSide.Long;
+  const kept = book.orders.filter((order) => !owned(order));
+  return {
     ...book,
     // flat, no whole-position stop can rest: each entry's own stop at the price is what the venue holds
     orders: open
       ? [
           ...kept,
           {
-            id: options.stopOrderId ?? AUTO_STOP_ORDER_ID,
+            id: stopOrderId ?? AUTO_STOP_ORDER_ID,
             status: OrderStatus.Open,
-            symbol: ctx.market.symbol,
+            symbol: book.ctx.market.symbol,
             type: OrderType.StopLoss,
-            side: exitSide,
+            side: isLong ? OrderSide.Sell : OrderSide.Buy,
             price,
             amount: 0,
             filled: 0,
@@ -3789,38 +4069,141 @@ export const autoStopPrice = (
           },
         ]
       : kept,
-    plannedStops: open ? book.plannedStops : { ...book.plannedStops, [sideKey]: price },
-  });
-  let unknown = false;
-  const fitsAt = (price: number) => {
-    const model = modelTrade(worldAt(price), side, policy, position, {
-      entryBracketsAt: price,
-      ...(legs.length > 0 ? { candidateLegs: legs, attachedStop: price } : {}),
-    });
-    if (model.unknown) unknown = true;
-    return (
-      coversEveryEntry(model) &&
-      Number.isFinite(model.committedLoss) &&
-      model.committedLoss <= model.maxLoss + LOSS_EPSILON
-    );
+    plannedStops: open ? book.plannedStops : { ...book.plannedStops, [isLong ? 'long' : 'short']: price },
   };
-  const near = firstTickPast(deepest, tick, isLong);
-  // rounded toward the market, so the far bound is itself a tick
-  const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
-  let price = searchStopTick(near, far, tick, isLong, fitsAt);
-  if (price === null) return none(unknown ? 'unknown' : 'noFit');
-  const liquidation = options.liquidationPrice;
-  if (!open || !validPrice(liquidation)) return { kind: 'price', price, clampedByLiquidation: false };
-  const buffer = (options.liquidationBufferBps ?? DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS) / 10_000;
-  // the nearest tick that stays the buffer short of liquidation, toward the market
-  const bound = isLong
-    ? roundUpToMultiple(liquidation * (1 + buffer), tick)
-    : roundDownToMultiple(liquidation * (1 - buffer), tick);
-  if (isLong ? price >= bound : price <= bound) return { kind: 'price', price, clampedByLiquidation: false };
-  if (isLong ? bound > near : bound < near) return none('liquidation');
-  price = bound;
-  return fitsAt(price) ? { kind: 'price', price, clampedByLiquidation: true } : none(unknown ? 'unknown' : 'noFit');
 };
+
+/**
+ * The farthest auto stop from the reference price, as a fraction of it in basis points. Venues refuse a trigger far
+ * from their reference (Bybit: a long's stop under 10% of the base price; Hyperliquid: more than 80% from the
+ * oracle), and market metadata publishes no band, so the stop stays within a 75% adverse move on every venue. A
+ * nearer stop only loses less, so the clamp never takes the trade past its max loss.
+ */
+export const AUTO_STOP_MAX_ADVERSE_MOVE_BPS = 7_500;
+
+/**
+ * The farthest tick an auto stop may sit at: `AUTO_STOP_MAX_ADVERSE_MOVE_BPS` from `reference`, or a nearer learned
+ * band, toward the market.
+ */
+const autoStopVenueBand = (reference: number, tick: number, isLong: boolean, learnedBps?: number) => {
+  const bps =
+    typeof learnedBps === 'number' && learnedBps > 0 && learnedBps < AUTO_STOP_MAX_ADVERSE_MOVE_BPS
+      ? learnedBps
+      : AUTO_STOP_MAX_ADVERSE_MOVE_BPS;
+  const move = bps / 10_000;
+  return isLong ? roundUpToMultiple(reference * (1 - move), tick) : roundDownToMultiple(reference * (1 + move), tick);
+};
+
+/** A protective stop guarding `side`: a stop-loss or trailing stop that closes, or an entry's attached child. */
+const guardsSide = (order: Order, side: PositionSide) =>
+  order.status === OrderStatus.Open &&
+  (order.type === OrderType.StopLoss || order.type === OrderType.TrailingStopLoss) &&
+  (order.reduceOnly || order.close === true || order.amount === 0 || order.parentId !== undefined) &&
+  order.side === (side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy);
+
+const autoStopTightened = (book: EnforcedRiskBook, side: PositionSide, price: number): EnforcedRiskBook => {
+  const isLong = side === PositionSide.Long;
+  const looser = (order: Order) => !validPrice(order.price) || (isLong ? order.price < price : order.price > price);
+  return {
+    ...book,
+    orders: book.orders.map((order) =>
+      order.symbol === book.ctx.market.symbol && guardsSide(order, side) && looser(order) ? { ...order, price } : order,
+    ),
+  };
+};
+
+/** The stop a host's tighten places for the part of an open position its sized stops leave uncovered. */
+export const AUTO_STOP_REMAINDER_ORDER_ID = 'enforced-risk-auto-stop-remainder';
+
+/**
+ * The book an opening is priced on (TEAL-621): the book as the send gate reads it once the host's tighten has landed.
+ * Every working loss stop on the side looser than `price` (an entry's attached child included) sits at `price`, at its
+ * own size; a tighter one stays where it is. An open side its standalone stops only partly cover, with no whole stop,
+ * gets a position stop at `price` for the rest when every one is a sized position stop: the host stops that part before
+ * the send (its gap stop), and without it every add there would be refused as not fully stopped (re-review of #11614). `enforceOpeningRisk` on
+ * it, with the legs `autoStopOpening` returned and `price` as their `attachedStop`, sends them unchanged. A host's
+ * previews decide on it.
+ */
+export const autoStopBook = (book: EnforcedRiskBook, side: PositionSide, price: number): EnforcedRiskBook => {
+  const tightened = autoStopTightened(book, side, price);
+  const position = sidePosition(book, side);
+  if (!position || !(position.nativeSize > 0)) return tightened;
+  const standalone = tightened.orders.filter(
+    (order) => order.symbol === book.ctx.market.symbol && guardsSide(order, side) && order.parentId === undefined,
+  );
+  // the host stops the rest only beside sized position stops (its gap stop); a side with no stop yet, a whole stop, a
+  // native conditional stop or one of unknown scope gets none, and the gate judges it as it stands
+  if (
+    standalone.length === 0 ||
+    !standalone.every((order) => order.extra?.stopScope === 'position' && order.close !== true && order.amount !== 0)
+  )
+    return tightened;
+  let covered = 0;
+  for (const order of standalone) {
+    const size = book.nativeRemaining(order);
+    // an unreadable size is left to the gate, which refuses it as unknown
+    if (!(Number.isFinite(size) && size >= 0)) return tightened;
+    covered += size;
+  }
+  const rest = position.nativeSize - covered;
+  if (!(rest > EPSILON)) return tightened;
+  const remainder: Order = {
+    id: AUTO_STOP_REMAINDER_ORDER_ID,
+    status: OrderStatus.Open,
+    symbol: book.ctx.market.symbol,
+    type: OrderType.StopLoss,
+    side: side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
+    price,
+    amount: rest,
+    filled: 0,
+    remaining: rest,
+    reduceOnly: true,
+    lastUpdate: 0,
+    // it goes with the position, as the host's gap stop does: it protects no entry that fills after a flat
+    extra: { stopScope: 'position' },
+  } as Order;
+  return {
+    ...tightened,
+    orders: [...tightened.orders, remainder],
+    nativeRemaining: (order) => (order.id === AUTO_STOP_REMAINDER_ORDER_ID ? rest : book.nativeRemaining(order)),
+  };
+};
+
+/**
+ * Where liquidation sits once the order's opening part fills (TEAL-621), assuming the add posts margin at the
+ * position's leverage: today's distance to liquidation, as a share of the average entry, kept from the new average
+ * entry. Never farther from the market than today's: a resting add's stop rests before the add fills.
+ */
+const liquidationAfter = (
+  book: EnforcedRiskBook,
+  candidate: EnforcedRiskCandidate,
+  position: SidePosition,
+  liquidation: number,
+  isLong: boolean,
+): number => {
+  const exposure = exposureOf(book, candidate);
+  if (exposure.unknown || !(exposure.openingSize > 0)) return liquidation;
+  const added = scaleLegs(candidate.legs, exposure.openingSize / sumSizes(candidate.legs));
+  const averageOf = (lots: readonly { readonly size: number; readonly price: number }[]) =>
+    lots.reduce((total, lot) => total + lot.size * lot.price, 0) / lots.reduce((total, lot) => total + lot.size, 0);
+  const before = averageOf(position.lots);
+  const after = averageOf([...position.lots, ...added.map((leg) => ({ size: leg.nativeSize, price: leg.price }))]);
+  if (!validPrice(before) || !validPrice(after)) return liquidation;
+  const moved = after * (liquidation / before);
+  return isLong ? Math.max(liquidation, moved) : Math.min(liquidation, moved);
+};
+
+/**
+ * `autoStopOpening`'s answer where the gate refuses the order for a reason no size changes (TEAL-621): an entry it
+ * cannot price, a stop past the market, a trade not fully stopped, a fee or buffer it cannot read. Sent with `price`
+ * attached, the gate refuses it with its own message and actions (`enforceOpeningRisk`), which the host shows.
+ */
+export interface EnforcedRiskAutoStopRefused {
+  readonly kind: 'refused';
+  /** The nearest price a stop can sit at, where the gate refused. */
+  readonly price: number;
+  readonly reason: EnforcedRiskRefusal;
+}
 
 export type EnforcedRiskAutoStopOpening =
   | (Extract<EnforcedRiskAutoStop, { kind: 'price' }> & {
@@ -3830,7 +4213,8 @@ export type EnforcedRiskAutoStopOpening =
       readonly requestedSize: number;
       readonly sentSize: number;
     })
-  | Extract<EnforcedRiskAutoStop, { kind: 'none' }>;
+  | Extract<EnforcedRiskAutoStop, { kind: 'none' }>
+  | EnforcedRiskAutoStopRefused;
 
 /**
  * The most `autoStopOpening` probes: whole-lot bisection over a size up to a billion lots takes 30, and each probe is
@@ -3853,12 +4237,28 @@ export const autoStopOpening = (
   options: Omit<EnforcedRiskAutoStopOptions, 'candidateLegs'> = {},
 ): EnforcedRiskAutoStopOpening => {
   const requestedSize = legs.reduce((total, leg) => total + leg.nativeSize, 0);
-  const at = (candidateLegs: readonly EnforcedRiskLeg[]) => autoStopPrice(book, side, { ...options, candidateLegs });
-  const whole = at(legs);
+  // the probes only ask whether a size fits; why the whole order did not is named once, below
+  const at = (candidateLegs: readonly EnforcedRiskLeg[], nearestOnly = false, fromNear = false) =>
+    searchAutoStop(book, side, { ...options, candidateLegs }, nearestOnly, fromNear);
+  const raw = at(legs);
+  const whole = withNoFitReason(book, side, { ...options, candidateLegs: legs }, raw);
   if (whole.kind === 'price') return { ...whole, legs, requestedSize, sentSize: requestedSize };
+  // A one-way flip always sends its close (R3); only its opening part is sized. Where no opening size fits, the gate
+  // decides the whole order at the nearest stop, which caps it to the closing part and says why the rest was not sent.
+  const exposure =
+    legs.length > 0 ? exposureOf(book, { side: entrySideOf(side), ...options.candidate, legs }) : undefined;
+  const closing = exposure && !exposure.unknown ? exposure.reducingSize : 0;
+  const closeOnly = (): EnforcedRiskAutoStopOpening => {
+    if (raw.kind === 'refused') return raw;
+    return 'nearest' in raw && typeof raw.nearest === 'number'
+      ? { kind: 'refused', price: raw.nearest, reason: 'exceedsMaxLoss' }
+      : whole;
+  };
+  if (whole.kind === 'none' && whole.reason === 'pastMaxLoss' && closing > 0) return closeOnly();
+  // a trade past its max loss fits no size, so it is not searched
   if (whole.reason !== 'noFit') return whole;
   const lotStep = book.lotStep;
-  if (!validPrice(lotStep) || !(requestedSize > 0)) return whole;
+  if (!validPrice(lotStep) || !(requestedSize > 0)) return closing > 0 ? closeOnly() : whole;
   const sizeOf = (lots: number) => roundToNearestMultipleDown(lots * lotStep, lotStep);
   // every leg keeps at least one lot (never more than it asked for): a leg rounding to zero would make a smaller
   // try fail where a larger one fit, and the search needs a fit that only grows with size (review of #4219)
@@ -3875,22 +4275,36 @@ export const autoStopOpening = (
   // lo: the most lots known to fit (0 for none); hi: the most that might. An off-lot order's own lot floor is a
   // smaller size than the whole order, so it is a candidate; a whole-lot order's is the order itself, which failed.
   const floorLots = Math.round(roundToNearestMultipleDown(requestedSize, lotStep) / lotStep);
-  let lo = 0;
-  let hi = sizeOf(floorLots) < requestedSize * (1 - 1e-9) ? floorLots : floorLots - 1;
-  let best: Extract<EnforcedRiskAutoStop, { kind: 'price' }> | undefined;
-  let bestLegs: readonly EnforcedRiskLeg[] = [];
-  // past the probe cap the best size found so far is sent: it fits, only it may not be the largest that does
-  for (let probes = 0; lo < hi && probes < MAX_AUTO_STOP_CAP_PROBES; probes++) {
-    const mid = Math.ceil((lo + hi) / 2);
-    const tried = scaled(mid);
-    const result = tried.every((leg) => leg.nativeSize > 0) ? at(tried) : undefined;
-    if (result?.kind === 'price') {
-      lo = mid;
-      best = result;
-      bestLegs = tried;
-    } else hi = mid - 1;
-  }
-  if (!best) return whole;
+  // the closing part needs no stop, so every size up to it is known to go: the search is over the opening part
+  const fromLots = Math.min(floorLots, Math.floor(closing / lotStep + 1e-9));
+  const toLots = sizeOf(floorLots) < requestedSize * (1 - 1e-9) ? floorLots : floorLots - 1;
+  const largest = (nearestOnly: boolean) => {
+    let lo = fromLots;
+    let hi = toLots;
+    let best: Extract<EnforcedRiskAutoStop, { kind: 'price' }> | undefined;
+    let bestLegs: readonly EnforcedRiskLeg[] = [];
+    // past the probe cap the best size found so far is sent: it fits, only it may not be the largest that does
+    for (let probes = 0; lo < hi && probes < MAX_AUTO_STOP_CAP_PROBES; probes++) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const tried = scaled(mid);
+      const result = tried.every((leg) => leg.nativeSize > 0) ? at(tried, nearestOnly) : undefined;
+      if (result?.kind === 'price') {
+        lo = mid;
+        best = result;
+        bestLegs = tried;
+      } else hi = mid - 1;
+    }
+    return best && { best, bestLegs };
+  };
+  // A size is probed at its nearest tick alone (one gate decision, not a search over ticks: SDK #4321 review), then
+  // the size found is searched in full, out from that tick, where its stop sits once the size is the largest that
+  // fits. Where the fit is not monotonic in distance the two can disagree; then every size is searched in full, as
+  // before. Either way the legs returned are ones a full search priced.
+  const probed = largest(true);
+  const full = probed && at(probed.bestLegs, false, true);
+  const found = probed && full?.kind === 'price' ? { best: full, bestLegs: probed.bestLegs } : probed && largest(false);
+  if (!found) return closing > 0 ? closeOnly() : whole;
+  const { best, bestLegs } = found;
   const sentSize = bestLegs.reduce((total, leg) => total + leg.nativeSize, 0);
   return { ...best, legs: bestLegs, requestedSize, sentSize };
 };
@@ -4532,7 +4946,8 @@ const memoWalks = (walk: (excluded: ReadonlySet<EntrySource>) => TradeModel) => 
  * stranded (review A B2). The whole-position view of `was` never counts: it may over-read an entry as beyond, and the
  * edit can then strand it for real (round 3b). With `alone`, also each entry a view finds beyond walked on its own after the edit where the
  * same view of it on its own before did not: beside others, a view may blame entries the edit then strands in the world
- * where the others are cancelled (review A B1, round 3).
+ * where the others are cancelled (review A B1, round 3). A `was` reading with stops set aside past the flat credits nothing:
+ * it lists entries as beyond that the edit then strands for real (#4302 review B).
  */
 const newlyBeyond = (
   was: TradeModel,
@@ -4551,14 +4966,16 @@ const newlyBeyond = (
       old?.model.unknown !== undefined ||
       Object.entries(model.beyondByView ?? {}).some(
         ([view, causes]) =>
-          foundBeyond(causes, cause) && !(old && foundBeyond(old.model.beyondByView?.[view], old.cause)),
+          foundBeyond(causes, cause) &&
+          !(old && !old.model.flatDroppedStops && foundBeyond(old.model.beyondByView?.[view], old.cause)),
       );
     if (fresh) found.push(cause);
     if (firstOnly && found.length > 0) return found;
   }
   for (const [view, causes] of Object.entries(now.beyondByView ?? {})) {
     // the whole-position view may over-read an entry as beyond; that never credits it as stranded already (round 3b)
-    const before = [...already, ...(view.endsWith('wholePosition') ? [] : (was.beyondByView?.[view] ?? []))];
+    const credited = !view.endsWith('wholePosition') && !was.flatDroppedStops;
+    const before = [...already, ...(credited ? (was.beyondByView?.[view] ?? []) : [])];
     for (const cause of causes) {
       if (!before.some((old) => same(old, cause)) && !found.some((seen) => seen.source === cause.source))
         found.push(cause);
@@ -4944,7 +5361,11 @@ type ExactEntry = {
 };
 /** How a filled entry's bracket applies: closing its own size, or replacing the whole stops, earlier brackets and these sized ones. */
 type ExactScope = 'perOrder' | ReadonlySet<string>;
-type ExactDrop = 'none' | 'all';
+/**
+ * What a flat trade drops besides position-scoped venue stops: nothing, its position-scoped (Full) brackets, or every
+ * bracket (Bybit cancels Partial TP/SL with the position too, TEAL-587).
+ */
+type ExactDrop = 'none' | 'position' | 'all';
 /**
  * A quantity in each of a world's fill configurations: first every entry that may fill in part filled wholly, then each
  * such entry alone filled at one lot. With the same flattening branches, total held and each stop's closed size are
@@ -4992,7 +5413,8 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * resting one may be cancelled, and a send in flight may never fill), the order what fills at once executes in (the
  * bracket of whichever fills last may govern every lot), how a filled entry's bracket applies (closing its own size, or
  * replacing the whole stops, earlier brackets and any set of the sized stops) and what a flat trade drops (nothing,
- * or position-scoped Full stops; standalone stops and Partial brackets survive). Price walks toward the stops, filling each entry it reaches
+ * position-scoped Full brackets, or every bracket, as Bybit cancels Partial TP/SL with the position; standalone stops
+ * survive). Price walks toward the stops, filling each entry it reaches
  * and firing each stop, and a fired stop is gone; a stop past the market fires first, at the market, and is walked only
  * where nothing fills at once. At a tied price every order of the events there is walked.
  * Normalized position scope is cancelled on flat; standalone stops survive. Missing scope supplies no new evidence.
@@ -5163,7 +5585,7 @@ const exactVenueWorlds = (
       scopeChoices.push(new Set(sizedIds.filter((_, i) => set & (1 << i))));
     }
   }
-  const drops: readonly ExactDrop[] = bracketed ? ['none', 'all'] : ['none'];
+  const drops: readonly ExactDrop[] = bracketed ? ['none', 'position', 'all'] : ['none'];
   function* bracketScopes(filled: readonly ExactEntry[]): Generator<ReadonlyMap<string, ExactScope>> {
     const [entry, ...rest] = filled.filter((entry) => entry.bracket !== undefined);
     if (entry === undefined) {
@@ -5275,7 +5697,9 @@ const exactVenueWorlds = (
         });
         let rest = live.filter((other) => other !== stop);
         if (flat) {
-          rest = rest.filter((other) => !other.position || (other.bracket && drop === 'none'));
+          rest = rest.filter((other) =>
+            other.bracket ? drop === 'none' || (drop === 'position' && !other.position) : !other.position,
+          );
         }
         walk(
           held.filter((lot) => lot.sizes.some((size) => size > EPSILON)),
@@ -5327,7 +5751,10 @@ const exactVenueWorlds = (
       const filled = entries.filter((entry) => entry.index === undefined || kept & (1 << entry.index));
       for (const order of orderings(filled.filter((entry) => entry.price === undefined))) {
         for (const scopes of bracketScopes(filled)) {
-          for (const drop of drops) worlds.push(walkWorld(kept, order, filled, scopes, drop));
+          // with no per-order bracket filled, dropping every bracket is the position world again
+          const perOrder = [...scopes.values()].includes('perOrder');
+          for (const drop of drops)
+            if (drop !== 'all' || perOrder) worlds.push(walkWorld(kept, order, filled, scopes, drop));
         }
       }
     }
@@ -5904,7 +6331,8 @@ const decideStopEditModelled = (
   // that bounds it is held to the max loss as usual. A fixed quote max loss converts at the stop's exit, so the proposed
   // exit sets the cap.
   const leftUnbounded = surelyUnboundedBefore && !Number.isFinite(after.committedLoss);
-  const bound = boundBefore(before, beforeLoss);
+  // a stopped part the walk cannot price before (stops set aside past a flat) gives no headroom (round 2 of #4302)
+  const bound = boundBefore(before, Number.isFinite(beforeLoss) ? beforeLoss : -Infinity);
   if (
     keepsBound(after) &&
     Number.isFinite(stoppedLoss(after)) &&
@@ -6355,7 +6783,7 @@ const openingAmendRefusal = (
     reason === 'notOpeningOrder'
       ? riskMessage(
           { kind: 'openingAmendNotOpening', params: {} },
-          'Only an opening order is checked as an entry; a stop or close is checked as a stop edit.',
+          "This order isn't a new entry, so it can't be changed as one.",
         )
       : reason === 'orderNotFound'
         ? riskMessage(

@@ -7,6 +7,7 @@ import { buildSubstituteOperandResolver, tryEvalMathToken } from './math';
 import { evaluateLiveVarSource } from './reactiveVars';
 import { resolveTrackedVar } from './trackedVars';
 import type { PreprocessContext } from './types';
+import { POSITION_PRICE_ANCHORS, TICKER_PRICE_ANCHORS, isAnchorOffsetToken, isRoeToken } from '../order/orderTokens';
 
 /**
  * Commands with special substitution rules:
@@ -54,42 +55,13 @@ export const WHEN_COMMAND = 'when';
 export const MAX_ALIAS_DEPTH = 8;
 
 const POSITION_SIZE_CONSTANTS = new Set(['$size', '$lsize', '$ssize']);
-const POSITION_PRICE_CONSTANTS = new Set([
-  '$entry',
-  '$lentry',
-  '$sentry',
-  // `$liq` — focused-symbol position's liquidation price. Behaves
-  // like `$entry`: position-anchored, supports inline `+N` / `+N%`
-  // offsets so `stop sell at $liq +1%` is a clean "1% above liq"
-  // trailing stop. Errors when there's no open position on the
-  // focused symbol or when the exchange reports liquidationPrice = 0
-  // (some venues do that on isolated-margin positions before the
-  // engine has computed it).
-  '$liq',
-]);
-// Ticker-anchored price constants — read live from the focused
-// symbol's ticker. `$last` / `$mark` / `$index` mirror the read
-// commands of the same names; `$bid` / `$ask` give the top of book.
-// `$mid` / `$midprice` prefer the exchange-published mid when set
-// on `ticker.midPrice` (Hyperliquid's `midPx`, etc.) and fall back
-// to a synthesised `(bid + ask) / 2` otherwise.
-const TICKER_PRICE_CONSTANTS = new Set(['$bid', '$ask', '$last', '$mark', '$index', '$mid', '$midprice']);
-// Anchor tokens that accept an inline `+N` / `-N` / `+N%` / `-N%`
-// offset on the next token. Position-anchored ($entry/$lentry/$sentry)
-// and ticker-anchored ($bid/$ask/$last/$mark/$index) use the same
-// combining rules — see substituteTokens.
-/**
- * `$roe<N>` — the price at which the focused position's ROE would be N%.
- *
- * It carries its number in the token (`$roe25`, `$roe-10`, `$roe101`), so
- * unlike every other constant it cannot be a Set member. Rather than special-
- * case it at each call site, the anchor set below overrides `has` — which also
- * gets it into the math resolver, since that takes these as Sets and only ever
- * calls `.has`.
- */
-const ROE_TOKEN_RE = /^\$roe[+-]?\d+(\.\d+)?$/i;
+// The anchor sets live in `order/orderTokens.ts`, shared with the router Worker's
+// trigger classifier. `$roe<N>` is a pattern, so the set below overrides `has`,
+// which also gets it into the math resolver (it only ever calls `.has`).
+const POSITION_PRICE_CONSTANTS = POSITION_PRICE_ANCHORS;
+const TICKER_PRICE_CONSTANTS = TICKER_PRICE_ANCHORS;
 
-export const isRoeToken = (tok: string): boolean => ROE_TOKEN_RE.test(tok);
+export { isRoeToken };
 
 class PriceAnchorConstants extends Set<string> {
   override has(tok: string): boolean {
@@ -146,9 +118,8 @@ const SYNTHESIZED_CONSTANTS = new Set([
   '$random',
 ]);
 // Inline offsets accept absolute (`+100` / `-50.5`) and percent
-// (`+1%` / `-1.1%`) forms. Percent resolves at substitution time as
-// `anchor + anchor * pct/100`.
-const ENTRY_OFFSET_RE = /^[+-]\d+(\.\d+)?%?$/;
+// (`+1%` / `-1.1%`) forms (`isAnchorOffsetToken`). Percent resolves at
+// substitution time as `anchor + anchor * pct/100`.
 const UI_ONLY_CONSTANT_RE = /^\$(click|ordersize|quick([1-7]))$/;
 
 /**
@@ -342,23 +313,22 @@ export function substituteTokens(
     }
 
     // Price anchor with offset → combine. Absolute offsets (`+100`,
-    // `-50.5`) add directly; percent offsets (`+1%`, `-1.1%`) resolve
+    // `-50.5`) add decimal-safely, as `processPrice` does for `at +100`;
+    // percent offsets (`+1%`, `-1.1%`) resolve
     // as anchor * (1 + pct/100). Both shapes collapse to a single
     // absolute price token so downstream command parsers see one
     // number, not a price + a stray offset. Applies to $entry-family
     // (position-anchored) and $bid/$ask/$last/$mark/$index
     // (ticker-anchored) the same way.
-    if (PRICE_ANCHOR_CONSTANTS.has(tok) && i + 1 < tokens.length && ENTRY_OFFSET_RE.test(tokens[i + 1])) {
+    if (PRICE_ANCHOR_CONSTANTS.has(tok) && i + 1 < tokens.length && isAnchorOffsetToken(tokens[i + 1])) {
       const base = resolvePriceAnchor(tok, ctx);
       const next = tokens[i + 1];
-      let offset: number;
       if (next.endsWith('%')) {
         const pct = parseFloat(next.slice(0, -1));
-        offset = base * (pct / 100);
+        out.push(String(base + base * (pct / 100)));
       } else {
-        offset = parseFloat(next);
+        out.push(String(add(base, parseFloat(next))));
       }
-      out.push(String(base + offset));
       i++;
       continue;
     }

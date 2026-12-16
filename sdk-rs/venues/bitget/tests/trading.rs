@@ -334,7 +334,8 @@ fn bybit_controls_reject_the_whole_batch_before_any_order_write() {
 fn caller_id_rejects_brackets_stops_and_precision_induced_split() {
     for shape in [
         json!({"stopLoss":80}),
-        json!({"type":"stop_market","price":80}),
+        // A standalone stop_market carries the caller ID since TEAL-550 (caller_stop_id.rs).
+        json!({"type":"trailing_stop_market","price":80}),
     ] {
         let mut h = Harness::classic();
         let mut o = limit();

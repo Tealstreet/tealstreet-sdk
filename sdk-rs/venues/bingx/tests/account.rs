@@ -4864,6 +4864,12 @@ fn atomic_replace_with_late_unknown_keeps_accepted_identity_and_warns_about_prot
         .1;
     assert!(error.message.starts_with("Order replaced."), "{error:?}");
     assert!(
+        error
+            .message
+            .contains("because an update during the change could not show its TP/SL;"),
+        "{error:?}"
+    );
+    assert!(
         error.message.contains("protection") && error.message.contains("TP/SL"),
         "{error:?}"
     );
@@ -5110,6 +5116,12 @@ fn complete_source_link_after_sent_cancel(after_bind: bool) {
             .expect("accepted replacement must retain its attachment warning")
             .1;
         assert!(error.message.starts_with("Order replaced."), "{error:?}");
+        assert!(
+            error
+                .message
+                .contains("because TP/SL was seen on the order during the change;"),
+            "{error:?}"
+        );
         assert!(
             error.message.contains("protection") && error.message.contains("TP/SL"),
             "{error:?}"
@@ -5835,6 +5847,9 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
             r#"{"code":0,"data":{"order":{"orderId":1,"symbol":"BTC-USDT"}}}"#,
         ),
         Read::Other(500, "{}"),
+        Read::Other(503, "{}"),
+        Read::Other(429, "{}"),
+        Read::Other(404, "{}"),
         Read::Lost,
         Read::Late,
     ] {
@@ -5901,6 +5916,26 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
                 .1;
             assert!(
                 error.message.starts_with("Order replaced.") && error.message.contains("TP/SL"),
+                "{error:?}"
+            );
+            let cause = match read {
+                Read::Linked(_) => "the BingX re-read did not show the order free of TP/SL",
+                Read::Other(429, _) => "BingX asked the re-read to slow down",
+                Read::Other(500 | 503, _) => "BingX failed the re-read on its side",
+                Read::Other(404, _) => "BingX rejected the re-read",
+                Read::Other(_, body) if body.contains("80016") => {
+                    "BingX refused the re-read with code 80016"
+                }
+                Read::Other(..) => "the BingX re-read did not show the order free of TP/SL",
+                Read::Lost => "the BingX re-read failed",
+                Read::Late => "the BingX re-read did not answer in time",
+                Read::Clean(_) => unreachable!(),
+            };
+            // F94: the warning names its cause before its action.
+            assert!(
+                error
+                    .message
+                    .ends_with(&format!(" because {cause}; check TP/SL.")),
                 "{error:?}"
             );
         }

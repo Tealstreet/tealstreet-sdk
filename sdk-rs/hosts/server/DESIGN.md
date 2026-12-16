@@ -924,7 +924,7 @@ irreversibly retired for signing while its account-notification identity remains
 usable. The existing protected allocation/erasure rules remain in force.
 
 An attached session receives `msg/op=account-signing-mode` with data
-`{version:1, requestedMode, actualMode, attached:true, reason}`. Modes are
+`{version:1, requestedMode, actualMode, attached:true, reason, accountDigest}`. Modes are
 `cosigned`/`delegated`; reason is `requested` when they match, otherwise
 `delegated-enabled-elsewhere` (another session, not proof of another device).
 When actualMode is `delegated` the data also carries boolean `returnsInPlace`: true
@@ -932,6 +932,10 @@ when the account kept its browser signer link (built COSIGNED, upgraded), so a
 `releaseDelegated` join returns it in place and its algos keep running; false when
 it was built DELEGATED and a release stops and rebuilds it. It is read-only metadata
 for the client's confirm; it grants nothing and changes no dispatch.
+`accountDigest` is the account's host-notify digest (`Scope::account_digest`, a
+domain-separated hash of owner, venue and registry name): the id every realtime
+event and widget registration names the account by, which clients map back to their
+own label (REALTIME_EVENTS_v1 §6.1, Phase 0 account join). It grants nothing either.
 A client that relied on it sends `releaseInPlaceOnly: true` with the release; the
 join then refuses a resident with no link (transient `mode_transition_changed`,
 residentMode `delegated`) instead of stopping its algos, and nothing changes.

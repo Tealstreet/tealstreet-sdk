@@ -183,8 +183,114 @@ fn a_burst_of_refusals_for_one_instrument_refreshes_the_catalogue_once() {
         .filter(|a| is_get(a, "/api/v5/public/instruments?instType=SWAP"))
         .count();
     assert_eq!(reads, 1, "{out:?}");
-    // Each newly retired channel is reported once.
-    assert_eq!(rejections(&out).len(), 2, "{out:?}");
+    // One warning per instrument, not per channel (TEALSTREET-NEXT-E76).
+    assert_eq!(rejections(&out).len(), 1, "{out:?}");
+}
+
+/// TEALSTREET-NEXT-E76: OKX delisted the instrument, the first refusal's refresh
+/// dropped it, and the refusals of its other channels arrive after that.
+#[test]
+fn refusals_arriving_after_the_refresh_dropped_the_instrument_are_not_reported() {
+    let (mut e, public, _) = subscribed();
+    ws(&mut e, public, &native_refusal("tickers"));
+    let mut out = prepared(&mut e, 4.0);
+    assert_eq!(rejections(&out).len(), 1, "{out:?}");
+    let request = take_http(&mut out);
+    reply(&mut e, &request, &envelope(MARKET), 5.0);
+    let settled = prepared(&mut e, 5.0);
+    release_paced(&mut e, 5.0, settled);
+    assert!(e.store().market_by_id(RVN).is_none());
+    for channel in ["funding-rate", "mark-price", "open-interest"] {
+        ws(&mut e, public, &native_refusal(channel));
+        let out = prepared(&mut e, 6.0);
+        assert!(rejections(&out).is_empty(), "{channel}: {out:?}");
+        assert!(
+            out.iter().all(|a| !matches!(a, Action::Http(_))),
+            "{channel}: {out:?}"
+        );
+    }
+    ws(
+        &mut e,
+        public,
+        &native_refusal("index-tickers").replace(RVN, "RVN-USDT"),
+    );
+    assert!(rejections(&prepared(&mut e, 6.0)).is_empty());
+}
+
+/// A departed instrument OKX lists again streams again, and a refusal of one
+/// of its streamed topics retires and warns like any other.
+#[test]
+fn a_relisted_instruments_refusal_is_reported_again() {
+    let (mut e, public, _) = subscribed();
+    refuse_and_refresh(&mut e, public, "tickers", RVN, MARKET, 4.0);
+    assert!(e.store().market_by_id(RVN).is_none());
+    let (public, _) = reconnect_at(&mut e, public, 60_000.0);
+    let markets = format!("{MARKET},{}", MARKET.replace("BTC", "RVN"));
+    let out = refuse_and_refresh(
+        &mut e,
+        public,
+        "funding-rate",
+        "BTC-USDT-SWAP",
+        &markets,
+        70_000.0,
+    );
+    assert!(e.store().market_by_id(RVN).is_some());
+    assert!(has_topic(&out, "subscribe", "tickers", RVN), "{out:?}");
+    assert!(
+        has_topic(&out, "subscribe", "index-tickers", "RVN-USDT"),
+        "{out:?}"
+    );
+    for (channel, id) in [("tickers", RVN), ("index-tickers", "RVN-USDT")] {
+        let text = native_refusal(channel).replace(RVN, id);
+        e.handle(
+            70_002.0,
+            Event::WsMessage {
+                socket: public,
+                text: &text,
+            },
+        );
+        let out = prepared(&mut e, 70_002.0);
+        let reported = rejections(&out);
+        assert_eq!(reported.len(), 1, "{channel}: {out:?}");
+        assert_eq!(reported[0].0, Level::Warn, "{channel}");
+    }
+    // Not streamed, and no longer departed: OKX refusing it is still unexplained.
+    let text = native_refusal("books");
+    e.handle(
+        70_003.0,
+        Event::WsMessage {
+            socket: public,
+            text: &text,
+        },
+    );
+    let reported = rejections(&prepared(&mut e, 70_003.0));
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert_eq!(reported[0].0, Level::Error, "{reported:?}");
+    let (_, replay) = reconnect_at(&mut e, public, 80_000.0);
+    assert!(
+        !has_topic(&replay, "subscribe", "tickers", RVN),
+        "{replay:?}"
+    );
+    assert!(!has_topic(
+        &replay,
+        "subscribe",
+        "index-tickers",
+        "RVN-USDT"
+    ));
+    assert!(has_topic(&replay, "subscribe", "mark-price", RVN));
+}
+
+#[test]
+fn a_refusal_of_an_instrument_never_in_the_catalogue_stays_an_error() {
+    let (mut e, public, _) = subscribed();
+    ws(
+        &mut e,
+        public,
+        &native_refusal("tickers").replace(RVN, "ZZZ-USDT-SWAP"),
+    );
+    let reported = rejections(&prepared(&mut e, 4.0));
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert_eq!(reported[0].0, Level::Error, "{reported:?}");
 }
 
 #[test]

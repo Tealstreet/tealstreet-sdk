@@ -81,6 +81,7 @@ export type ExchangeName =
   | 'bybitinverse'
   | 'bybitspot'
   | 'hyrotrader'
+  | 'paper'
   | 'coinbase'
   | 'coinbasespot'
   | 'cryptocom'
@@ -201,6 +202,7 @@ export { OrderRejectReason } from './generated/OrderRejectReason';
 export { OrderStopScope } from './generated/OrderStopScope';
 export type { Order } from './generated/Order';
 export type { PlaceOrderOpts } from './generated/PlaceOrderOpts';
+export type { AttachedStopScope } from './generated/AttachedStopScope';
 export type { UpdateOrderOpts } from './generated/UpdateOrderOpts';
 
 export type DisplayedPosition = Position & {

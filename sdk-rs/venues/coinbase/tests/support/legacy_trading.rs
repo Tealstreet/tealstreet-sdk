@@ -795,6 +795,7 @@ fn opts(symbol: &str, kind: OrderType, side: OrderSide, amount: f64) -> PlaceOrd
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         stp_mode: None,
+        attached_stop_scope: None,
     }
 }
 impl Session {

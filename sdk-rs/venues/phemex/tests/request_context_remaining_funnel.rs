@@ -232,6 +232,7 @@ fn opt(id: &str) -> PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
     }
 }
 fn value(r: &HttpRequest, key: &str) -> String {

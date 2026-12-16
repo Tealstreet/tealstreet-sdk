@@ -1255,6 +1255,7 @@ impl Grvt {
                                 bybit_bbo: None,
                                 bybit_slippage_tolerance_ticks: None,
                                 implied_volatility: None,
+                                attached_stop_scope: None,
                             };
                             plan.steps.push_back(self.placement_with_maximum_check(
                                 cx,
@@ -2326,6 +2327,7 @@ impl Grvt {
                         bybit_bbo: None,
                         bybit_slippage_tolerance_ticks: None,
                         implied_volatility: None,
+                        attached_stop_scope: None,
                     };
                     let replacement = self.placement(
                         cx,
