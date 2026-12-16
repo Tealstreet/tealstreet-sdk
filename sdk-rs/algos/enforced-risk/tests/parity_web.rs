@@ -643,15 +643,14 @@ impl Replay {
     }
 }
 
+// Ignored, not skipped: a run without the NX checkout reports it as not run rather than passing.
+// nx-integration.yml runs it with `--include-ignored`.
 #[test]
+#[ignore = "needs ENFORCED_RISK_NX_ROOT (an NX checkout); CI runs it in nx-integration.yml"]
 fn host_matches_the_web_modules() {
-    let Some(nx_root) = std::env::var_os("ENFORCED_RISK_NX_ROOT") else {
-        eprintln!(
-            "parity_web: skipped. Set ENFORCED_RISK_NX_ROOT to an NX checkout (with node_modules and apps/web) to \
-             run host/ against the web modules."
-        );
-        return;
-    };
+    let nx_root = std::env::var_os("ENFORCED_RISK_NX_ROOT").expect(
+        "ENFORCED_RISK_NX_ROOT must name an NX checkout with node_modules and apps/web: host/'s oracle is the web TS",
+    );
     let web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("parity/web");
     let mut oracle = Command::new("node")
         .args(["--import", "tsx", "--import"])

@@ -49,12 +49,20 @@ and say why in a comment there. Never loosen the comparison.
 mirror, so `tests/parity_web.rs` runs `parity/web/oracle.ts` from an NX checkout named by
 `ENFORCED_RISK_NX_ROOT` and holds `host/` to the real web modules the same way: the opening decision,
 ownership, `coreBookOf`, `autoStopOptionsOf`, `pastMaxLossAlone`, the owned record and the maintainer's
-holds over seeded clock sequences, comparing message keys and params as well as text. Without that variable
-it skips and says why, so CI on this mirror does not run it. Run it before merging any `host/` change:
+holds over seeded clock sequences, comparing message keys and params as well as text.
+
+CI runs it on every SDK PR in `.github/workflows/nx-integration.yml`, against NX master with the PR
+overlaid. Elsewhere it is `#[ignore]`d, and run without `ENFORCED_RISK_NX_ROOT` it fails rather than
+passing. The shared core resolves from the checkout that holds this crate, so that checkout needs its own
+`yarn install` as well as the NX one:
 
 ```
-ENFORCED_RISK_NX_ROOT=<nx checkout with node_modules> cargo test -p safe-cex-enforced-risk --test parity_web -- --nocapture
+yarn install   # at this checkout's root, then:
+ENFORCED_RISK_NX_ROOT=<nx checkout with node_modules> \
+  cargo test -p safe-cex-enforced-risk --test parity_web -- --include-ignored --nocapture
 ```
+
+A change to the web TS in NX is caught by the next SDK PR's run, not when it lands in NX.
 
 `host/*_tests.rs` are functional tests ported from the web suites, each naming the TS test it comes from.
 

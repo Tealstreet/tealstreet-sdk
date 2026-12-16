@@ -158,6 +158,15 @@ jobs:
         id: build
         if: ${{ !cancelled() && steps.types.outcome == 'success' }}
         run: node gate/.github/scripts/nx-integration.mjs build "$GITHUB_WORKSPACE/nx" "$RUNNER_TEMP/nx-prepared.json"
+      # The enforced-risk crate's host/ ports the web's Auto SL modules, which only NX has: its parity
+      # oracle runs here, through nx-command so no private source reaches the log. Last, so a divergence
+      # never hides the steps above. `--include-ignored`: the mirror's own cargo test cannot run it.
+      - name: Check the enforced-risk crate against the web modules
+        id: enforced-risk-web
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        env:
+          ENFORCED_RISK_NX_ROOT: ${{ github.workspace }}/nx
+        run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" enforced-risk-web bash -c 'cd sdk-rs && cargo test --locked -p safe-cex-enforced-risk --test parity_web -- --include-ignored'
       # Checkout and setup failures print nothing of the gate's own; name each failed step and its kind.
       - name: Summarize the NX caller failure
         if: ${{ failure() }}

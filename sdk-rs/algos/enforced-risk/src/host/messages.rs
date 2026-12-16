@@ -115,8 +115,8 @@ fn text(value: &str) -> Param {
 pub const AUTO_STOP_LIMIT_CANCEL_KEY: &str = "trade.enforced-risk-auto-stop-limit-cancel";
 pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{symbol}} {{side}}; auto stop loss then places a market stop at your max loss.";
 
-/// Every message the crate can emit, as `(key, English default)`: what `locales/en/trade.json`
-/// must carry.
+/// Every message the crate can emit, as `(key, English default)`. The English is the web's
+/// `riskText` default (no `en/trade.json` entry exists); other locales translate these keys.
 pub const RUNTIME_MESSAGES: [(&str, &str); 32] = [
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
