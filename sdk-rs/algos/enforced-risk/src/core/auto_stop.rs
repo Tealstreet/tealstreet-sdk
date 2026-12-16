@@ -20,9 +20,9 @@ use crate::settings::AccountPolicy;
 use crate::types::{
     AutoStopAt, AutoStopBlock, AutoStopBlockKind, AutoStopNone, AutoStopNoneReason,
     AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused,
-    AutoStopRefused, Book, BracketEntry, Candidate, Decision, GateMode, Leg, Order, OrderExtra,
-    OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType, OwnsEntryBracket, OwnsStop,
-    PositionSide, Refusal,
+    AutoStopRefused, Book, BracketEntry, Candidate, Decision, EntryHook, GateMode, Leg, Order,
+    OrderExtra, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType, OwnsEntryBracket,
+    OwnsStop, PositionSide, Refusal, ReservationRef, WorkingEntry,
 };
 
 /// The order id `autoStopPrice` gives the whole-position stop it walks when the side has none yet.
@@ -356,14 +356,61 @@ pub(crate) fn search_auto_stop(
             attached_stop: Some(price),
             ..candidate.clone()
         };
+        let mut diagnostic = book.clone();
+        diagnostic.extra_entries = book.extra_entries.as_ref().map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    let brackets: Vec<f64> = entry
+                        .stop
+                        .flatten()
+                        .into_iter()
+                        .chain(entry.known_stops.clone().unwrap_or_default())
+                        .filter(|stop| valid_price(Some(*stop)))
+                        .collect();
+                    let looser = brackets.is_empty()
+                        || entry.bracket_unread
+                        || brackets.iter().any(|stop| {
+                            if is_long {
+                                *stop < price
+                            } else {
+                                *stop > price
+                            }
+                        });
+                    if entry.side == entry_side && !entry.close_only && looser {
+                        Rc::new(WorkingEntry {
+                            stop: Some(Some(price)),
+                            known_stops: Some(vec![price]),
+                            bracket_unread: false,
+                            ..WorkingEntry::clone(entry)
+                        })
+                    } else {
+                        entry.clone()
+                    }
+                })
+                .collect()
+        });
+        diagnostic.reservation_of = book.reservation_of.clone().map(|inner| {
+            let projected = diagnostic.extra_entries.clone().unwrap_or_default();
+            let originals = book.extra_entries.clone().unwrap_or_default();
+            Rc::new(move |entry: &Rc<WorkingEntry>| {
+                let original = projected
+                    .iter()
+                    .position(|row| Rc::ptr_eq(row, entry))
+                    .and_then(|index| originals.get(index))
+                    .unwrap_or(entry);
+                inner(original)
+            }) as EntryHook<Option<ReservationRef>>
+        });
         let decision = decide_with_bracket_only(
-            &auto_stop_book_with(book, side, price, None, true),
+            &auto_stop_book_with(&diagnostic, side, price, None, true),
             &priced,
             GateMode::Cap,
             true,
         )
         .decision;
-        matches!(decision, Decision::Allow { .. } | Decision::Fits(_))
+        // An unpriceable diagnostic cannot identify the binding price.
+        !matches!(decision, Decision::Refuse(ref refused) if refused.reason == Refusal::ExceedsMaxLoss)
     };
     let blocked_at = |at: f64| -> Option<AutoStopBlock> {
         if at != near || fits_with_every_bracket(at) {
@@ -598,14 +645,24 @@ pub(crate) fn guards_side(order: &Order, side: PositionSide) -> bool {
             }
 }
 
+fn entry_child_stops<'a>(book: &'a Book, side: PositionSide, order: &Order) -> Vec<&'a Rc<Order>> {
+    book.orders
+        .iter()
+        .filter(|child| {
+            child.parent_id.as_deref() == Some(order.id.as_str())
+                && child.symbol == book.ctx.market.symbol
+                && guards_side(child, side)
+                && valid_price(Some(child.price))
+        })
+        .collect()
+}
+
 /// TS: autoStopEntryBracketMovable. Whether the host's tighten moves a resting entry's own bracket
 /// with its stops (TEAL-736): unfilled, its attached stop shown (on its row or as a child stop row)
 /// and read. A host pricing an entry at the stop the tighten moved it to asks this.
 pub fn auto_stop_entry_bracket_movable(book: &Book, side: PositionSide, order: &Rc<Order>) -> bool {
     let shown = valid_or_undefined(order.stop_loss).is_some()
-        || book.orders.iter().any(|row| {
-            row.parent_id.as_deref() == Some(order.id.as_str()) && guards_side(row, side)
-        });
+        || !entry_child_stops(book, side, order).is_empty();
     if !shown
         || book.bracket_stop_of.as_ref().map(|of| of(order)) == Some(Some(None))
         || book.bracket_unread_of.as_ref().is_some_and(|of| of(order))
@@ -635,6 +692,11 @@ fn moves_entry_bracket(book: &Book, side: PositionSide, price: f64, order: &Rc<O
         .into_iter()
         .chain(reserved.flatten())
         .chain(known)
+        .chain(
+            entry_child_stops(book, side, order)
+                .into_iter()
+                .map(|child| child.price),
+        )
         .any(|stop| {
             valid_price(Some(stop))
                 && if side == PositionSide::Long {

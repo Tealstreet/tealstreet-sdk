@@ -3989,13 +3989,36 @@ const searchAutoStop = (
   // that binds, and moving or cancelling an entry for its price is no fix.
   const fitsWithEveryBracket = (price: number) => {
     if (!candidate) return fitsWith(price, {}).fits;
+    const extraEntries = book.extraEntries?.map((entry) => {
+      if (entry.side !== entrySide || entry.closeOnly) return entry;
+      const brackets = [entry.stop, ...(entry.knownStops ?? [])].filter((stop): stop is number => validPrice(stop));
+      if (
+        brackets.length > 0 &&
+        !entry.bracketUnread &&
+        !brackets.some((stop) => (isLong ? stop < price : stop > price))
+      )
+        return entry;
+      const { bracketUnread: _unread, ...known } = entry;
+      return { ...known, stop: price, knownStops: [price] };
+    });
+    const diagnostic = {
+      ...book,
+      extraEntries,
+      ...(book.reservationOf && extraEntries
+        ? {
+            reservationOf: (entry: EnforcedRiskWorkingEntry) =>
+              book.reservationOf!(book.extraEntries![extraEntries.indexOf(entry)] ?? entry),
+          }
+        : {}),
+    };
     const { decision } = decideWithBracketOnly(
-      autoStopBookWith(book, side, price, undefined, true),
+      autoStopBookWith(diagnostic, side, price, undefined, true),
       { ...candidate, attachedStop: price },
       'cap',
       true,
     );
-    return decision.kind === 'allow' || decision.kind === 'fits';
+    // An unpriceable diagnostic cannot identify the binding price.
+    return decision.kind !== 'refuse' || decision.reason !== 'exceedsMaxLoss';
   };
   const blockedAt = (at: number): EnforcedRiskAutoStopBlock | undefined => {
     if (at !== near || fitsWithEveryBracket(at)) return undefined;
@@ -4145,6 +4168,15 @@ const guardsSide = (order: Order, side: PositionSide) =>
   (order.reduceOnly || order.close === true || order.amount === 0 || order.parentId !== undefined) &&
   order.side === (side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy);
 
+const entryChildStops = (book: EnforcedRiskBook, side: PositionSide, order: Order) =>
+  book.orders.filter(
+    (child) =>
+      child.parentId === order.id &&
+      child.symbol === book.ctx.market.symbol &&
+      guardsSide(child, side) &&
+      validPrice(child.price),
+  );
+
 /**
  * Whether the host's tighten moves a resting entry's own bracket with its stops (TEAL-736): an unfilled entry whose
  * attached stop the host shows, on its row (`stopLoss`, Bybit's leg folded in) or as a child stop row, and whose
@@ -4153,9 +4185,7 @@ const guardsSide = (order: Order, side: PositionSide) =>
  * at the stop the tighten moved it to asks this, so it moves exactly the entries `autoStopBook` does.
  */
 export const autoStopEntryBracketMovable = (book: EnforcedRiskBook, side: PositionSide, order: Order): boolean => {
-  const shown =
-    validOrUndefined(order.stopLoss) !== undefined ||
-    book.orders.some((o) => o.parentId === order.id && guardsSide(o, side));
+  const shown = validOrUndefined(order.stopLoss) !== undefined || entryChildStops(book, side, order).length > 0;
   if (!shown || book.bracketStopOf?.(order) === null || book.bracketUnreadOf?.(order) || book.worstFillOf?.(order)) {
     return false;
   }
@@ -4173,6 +4203,7 @@ const movesEntryBracket = (book: EnforcedRiskBook, side: PositionSide, price: nu
     validOrUndefined(order.stopLoss),
     book.bracketStopOf?.(order),
     ...(book.knownStopsOf?.(order) ?? []),
+    ...entryChildStops(book, side, order).map((child) => child.price),
   ];
   return brackets.some((stop) => validPrice(stop) && (side === PositionSide.Long ? stop < price : stop > price));
 };
@@ -5629,7 +5660,6 @@ const exactVenueWorlds = (
       if (order.type !== OrderType.Limit || !validPrice(order.price) || !after(order.price, reference))
         return undefined;
       if (!validSize(size) || book.worstFillOf?.(order) || book.bracketUnreadOf?.(order)) return undefined;
-      if ((book.knownStopsOf?.(order) ?? []).length > 0) return undefined;
       const reserved = book.bracketStopOf?.(order);
       const rowStop = validOrUndefined(order.stopLoss);
       // the venue holds one bracket the gate can name, or surely none
@@ -5643,6 +5673,8 @@ const exactVenueWorlds = (
         if (!validPrice(reserved) || (rowStop !== undefined && rowStop !== reserved)) return undefined;
         bracket = reserved;
       }
+      // Repeated evidence of the same bracket is one stop; differing alternatives remain unlistable.
+      if ((book.knownStopsOf?.(order) ?? []).some((known) => known !== bracket)) return undefined;
       if (bracket !== undefined && !after(bracket, order.price)) return undefined;
       entries.push({
         id: `entry:${entries.length}`,
