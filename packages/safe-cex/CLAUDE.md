@@ -1402,6 +1402,9 @@ A soft-shape read (`[]` plus `commandError`) is downgraded to a warning tagged
 `aborted` and `disposed` keep their error report. The page candle source counts a
 `network` read as unanswered (no `succeeded()`, no reset of its timeout run) but not
 as a wedged engine; only `timeout` counts toward the rebuild.
+`timeout` includes this transport's own deadline expiring after send
+(`HttpPreparationError('timedOut')`, which has no own `name`); it read as `unknown`
+before TEALSTREET-NEXT-EJZ. A write's outcome is unchanged: it stays Unknown.
 
 `store.latency` is nullable: null means no measurement, including on reset.
 STATUS keeps its fixed layout and uses `LATENCY_MEASURED` to distinguish an

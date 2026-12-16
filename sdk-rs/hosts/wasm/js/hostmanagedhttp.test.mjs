@@ -55,6 +55,28 @@ test('a write disconnected before claim is preparation failure; loss after hando
   }
 });
 
+// TEALSTREET-NEXT-EJZ: the SDK engine transport's own deadline aborts a sent request with its
+// timed-out preparation error, which has no own `name`; it read as `cause: unknown`.
+test('a sent request whose transport deadline expires fails as a timeout, not an unknown cause', async () => {
+  const expired = () => Object.assign(new HttpPreparationError('timedOut'), { message: 'HTTP request timed out (class=orderWrite budget=20000ms elapsed=20001ms)' });
+  for (const handoff of ['response', 'body']) {
+    const r = rig(() => ({ bind: () => ({
+      ready: () => true,
+      dispatch: () => handoff === 'response' ? Promise.reject(expired())
+        : Promise.resolve({ status: 200, body: (async function* () { throw expired(); })() }),
+    }) }));
+    const losses = [];
+    const events = [];
+    r.host.engine.httpFailed = (_, message) => { losses.push(message); return ''; };
+    r.host.handlers.onEvent = (event) => { if (event.code === 'http.request_failed') events.push(event.fields); };
+    r.host.execute(prepare); await tick();
+    // A body that fails after the headers keeps its separate, unchanged response-body failure.
+    assert.deepEqual(losses, [handoff === 'response' ? 'HTTP transport request failed (cause: timeout)' : 'HTTP response body failed']);
+    if (handoff === 'response') assert.deepEqual(events.map(({ kind, phase }) => [kind, phase]), [['network', 'released']]);
+    r.host.dispose();
+  }
+});
+
 test('a reconciliation event reaches the existing event handler after the Unknown command retired', async () => {
   const r = rig(() => { assert.fail('no transport needed'); });
   let command;
