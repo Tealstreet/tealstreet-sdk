@@ -2978,7 +2978,7 @@ pub struct EngineOptions {
     #[cfg(feature = "bybit")]
     #[serde(default)]
     pub enable_inverse_markets: bool,
-    #[cfg(feature = "bybit")]
+    #[cfg(any(feature = "bybit", feature = "derive"))]
     #[serde(default)]
     pub enable_option_markets: bool,
     #[cfg(feature = "coinbase")]
