@@ -25,7 +25,8 @@ Until the TypeScript is deleted, every output must match it exactly: floats bit
 for bit, strings byte for byte, and members present or absent exactly as TS
 leaves them (JSON drops `undefined`; `null` is kept). The workspace crate `safe-cex-num` holds
 the JS number semantics (`Math.max` NaN propagation, `toFixed`/`toPrecision` ties, `String(x)`)
-and the `@tealstreet/math` step rounding this crate calls.
+the `@tealstreet/math` step rounding and the safe-cex `sizing.ts` conversions this crate calls;
+its `Market` implements `safe_cex_num::sizing::SizingMarket` for the latter.
 
 `tests/parity.rs` spawns `node --import tsx parity/oracle.ts` from the repo
 root. The oracle draws each family's cases from a fixed seed, runs the real
@@ -44,6 +45,11 @@ ENFORCED_RISK_PARITY_SEED=1                               # another draw (defaul
 
 When a divergence comes from an input no host can produce, fix the generator
 and say why in a comment there. Never loosen the comparison.
+
+`autoStopOpening` also draws scaled TEAL-736 books with trader brackets or partly
+filled entries and large, sometimes multi-leg adds. A no-fit refusal names its
+bound only if even one lot per leg fails there with every bracket tightened;
+blaming the full request would misidentify a stuck bracket as an entry bound.
 
 **The web host's oracle lives in the monorepo.** Its TypeScript (`apps/web/src/order/`) is not on this
 mirror, so `tests/parity_web.rs` runs `parity/web/oracle.ts` from an NX checkout named by

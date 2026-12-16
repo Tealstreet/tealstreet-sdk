@@ -1074,6 +1074,33 @@ pub fn auto_stop_opening(
     } else {
         floor_lots - 1.0
     };
+    // The refusal promises even the smallest size fails: blame that size, not the full request.
+    // A stuck bracket can refuse every size while a large request also exceeds the entry bound.
+    let smallest_no_fit = || {
+        let smallest = scaled(1.0);
+        let smallest_size = smallest
+            .iter()
+            .fold(0.0, |total, leg| total + leg.native_size);
+        if smallest_size >= requested_size * (1.0 - 1e-9) {
+            return whole.clone();
+        }
+        let why = with_no_fit_reason(
+            book,
+            side,
+            &with_legs(options, Some(smallest.clone())),
+            at(&smallest, false, false),
+        );
+        let blocked_by = match why {
+            AutoStopOrRefused::None(none) if none.reason == AutoStopNoneReason::NoFit => {
+                none.blocked_by
+            }
+            _ => None,
+        };
+        AutoStopOpening::None(AutoStopNone {
+            reason: AutoStopNoneReason::NoFit,
+            blocked_by,
+        })
+    };
     let largest = |nearest_only: bool| -> Option<Sized> {
         let mut lo = from_lots;
         let mut hi = to_lots;
@@ -1118,7 +1145,11 @@ pub fn auto_stop_opening(
         legs: best_legs,
     }) = found
     else {
-        return if closing > 0.0 { close_only() } else { whole };
+        return if closing > 0.0 {
+            close_only()
+        } else {
+            smallest_no_fit()
+        };
     };
     let sent_size = best_legs
         .iter()

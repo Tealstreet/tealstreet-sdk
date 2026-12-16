@@ -4428,6 +4428,17 @@ export const autoStopOpening = (
   // the closing part needs no stop, so every size up to it is known to go: the search is over the opening part
   const fromLots = Math.min(floorLots, Math.floor(closing / lotStep + 1e-9));
   const toLots = sizeOf(floorLots) < requestedSize * (1 - 1e-9) ? floorLots : floorLots - 1;
+  // No size fit: why is asked of the smallest size the search tries, one lot a leg, as the message promises ("even the
+  // smallest size"). Asked of the whole order, a stuck bracket that already kept every size out read as the deepest
+  // entry blocking an order larger than the all-brackets-moved maximum (review of #4348).
+  const smallestNoFit = (): EnforcedRiskAutoStopOpening => {
+    const smallest = scaled(1);
+    const smallestSize = smallest.reduce((total, leg) => total + leg.nativeSize, 0);
+    if (whole.kind !== 'none' || smallestSize >= requestedSize * (1 - 1e-9)) return whole;
+    const why = withNoFitReason(book, side, { ...options, candidateLegs: smallest }, at(smallest));
+    const blockedBy = why.kind === 'none' && why.reason === 'noFit' ? why.blockedBy : undefined;
+    return { kind: 'none', reason: whole.reason, ...(blockedBy ? { blockedBy } : {}) };
+  };
   const largest = (nearestOnly: boolean) => {
     let lo = fromLots;
     let hi = toLots;
@@ -4453,7 +4464,7 @@ export const autoStopOpening = (
   const probed = largest(true);
   const full = probed && at(probed.bestLegs, false, true);
   const found = probed && full?.kind === 'price' ? { best: full, bestLegs: probed.bestLegs } : probed && largest(false);
-  if (!found) return closing > 0 ? closeOnly() : whole;
+  if (!found) return closing > 0 ? closeOnly() : smallestNoFit();
   const { best, bestLegs } = found;
   const sentSize = bestLegs.reduce((total, leg) => total + leg.nativeSize, 0);
   return { ...best, legs: bestLegs, requestedSize, sentSize };
