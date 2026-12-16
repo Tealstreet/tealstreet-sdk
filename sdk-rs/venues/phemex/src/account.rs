@@ -567,20 +567,21 @@ struct Message<'a> {
 /// the code is kept as evidence and no auth kind is claimed (TEAL-806). The reply text never leaves.
 fn auth_refusal(error: Option<&RawValue>) -> safe_cex_engine::VenueError {
     #[derive(Deserialize)]
-    struct Reply {
-        code: serde_json::Value,
+    struct Reply<'a> {
+        #[serde(borrow)]
+        code: &'a RawValue,
     }
+    // Only a plain integer of at most eight digits; anything else carries no code.
     let code = error
-        .and_then(|raw| serde_json::from_str::<Reply>(raw.get()).ok())
-        .and_then(|reply| reply.code.as_i64())
-        .filter(|code| code.unsigned_abs() < 100_000_000);
-    let mut refusal = safe_cex_engine::VenueError::new(match code {
-        Some(code) => {
-            format!("Phemex private websocket authentication rejected (Phemex code {code})")
-        }
-        None => "Phemex private websocket authentication rejected".to_owned(),
-    });
-    refusal.venue_code = code.map(|code| code.to_string());
+        .and_then(|raw| serde_json::from_str::<Reply<'_>>(raw.get()).ok())
+        .map(|reply| reply.code.get())
+        .filter(|code| {
+            let digits = code.strip_prefix('-').unwrap_or(code);
+            (1..=8).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+        });
+    let mut refusal =
+        safe_cex_engine::VenueError::new("Phemex private websocket authentication rejected");
+    refusal.venue_code = code.map(str::to_owned);
     refusal
 }
 fn optional_integer<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
