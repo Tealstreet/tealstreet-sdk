@@ -62,16 +62,22 @@ pub enum Direction {
     Either,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Repeat {
-    #[default]
-    Once,
+    // `{}`: a unit variant would ignore unknown fields
+    Once {},
     #[serde(rename_all = "camelCase")]
     Repeat {
         #[serde(default = "default_cooldown")]
         cooldown_ms: f64,
     },
+}
+
+impl Default for Repeat {
+    fn default() -> Self {
+        Repeat::Once {}
+    }
 }
 
 fn default_cooldown() -> f64 {
@@ -131,8 +137,9 @@ impl SpikeActionSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "style", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Execution {
-    Market,
-    Chase,
+    // `{}`: a unit variant would ignore unknown fields (a future slippage bound)
+    Market {},
+    Chase {},
     #[serde(rename_all = "camelCase")]
     Limit {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +171,9 @@ pub enum RuleProblem {
     ArmedWithoutStamp,
     /// No venue account key, or no edit stamp: no host could claim a firing of it.
     Unstamped,
+    /// Written under this label for a venue account whose key has changed since (a rotated API
+    /// key, a re-added account): it runs nowhere until it is saved again.
+    KeyChanged,
     DuplicateId,
     TooManyRules,
     /// The account lists no market under the rule's symbol.
@@ -183,7 +193,7 @@ impl RuleProblem {
             RuleProblem::Size { .. } => "size",
             RuleProblem::RestTime { .. } => "rest time",
             RuleProblem::ArmedWithoutStamp => "armed",
-            RuleProblem::Unstamped => "account",
+            RuleProblem::Unstamped | RuleProblem::KeyChanged => "account",
             RuleProblem::DuplicateId => "id",
             RuleProblem::TooManyRules => "rules",
             RuleProblem::UnknownSymbol => "symbol",
@@ -274,6 +284,13 @@ pub fn parse_rules(rules: &[Value]) -> Vec<Result<SpikeRule, RuleRefusal>> {
                 rule_id: rule_id.clone(),
                 problem,
             };
+            let stamped = value
+                .get("accountKey")
+                .is_some_and(|key| key.as_str().is_some_and(|key| !key.is_empty()))
+                && value.get("updatedAt").is_some_and(Value::is_number);
+            if !stamped {
+                return Err(refuse(RuleProblem::Unstamped));
+            }
             let rule: SpikeRule = serde_json::from_value(value.clone())
                 .map_err(|error| refuse(RuleProblem::Unreadable(error.to_string())))?;
             validate(&rule).map_err(refuse)?;
@@ -345,14 +362,14 @@ mod tests {
         let rule = parse_rules(&[sams_rule()]).remove(0).expect("valid");
         assert_eq!(rule.trigger.threshold, Threshold::Absolute { value: 300.0 });
         assert_eq!(rule.trigger.direction, Direction::Either);
-        assert_eq!(rule.repeat, Repeat::Once);
+        assert_eq!(rule.repeat, Repeat::Once {});
         assert_eq!(rule.actions.len(), 3);
         assert_eq!(
             rule.actions[2],
             SpikeActionSpec::Open {
                 side: Side::Buy,
                 size: 0.5,
-                execution: Execution::Market
+                execution: Execution::Market {}
             }
         );
     }
@@ -367,7 +384,7 @@ mod tests {
             json!({ "style": "limit" }),
         );
         let rule = parse_rules(&[rule]).remove(0).expect("valid");
-        assert_eq!(rule.repeat, Repeat::Once);
+        assert_eq!(rule.repeat, Repeat::Once {});
         assert_eq!(
             *rule.actions[0].execution(),
             Execution::Limit { rest_ms: None }
@@ -539,14 +556,23 @@ mod tests {
         assert!(matches!(problem(kind), RuleProblem::Unreadable(_)));
         let mut keyless = sams_rule();
         keyless.as_object_mut().unwrap().remove("accountKey");
-        assert!(matches!(problem(keyless), RuleProblem::Unreadable(_)));
+        assert_eq!(problem(keyless), RuleProblem::Unstamped);
+        // unit-like variants refuse unknown fields too
+        let slippage = with(
+            sams_rule(),
+            &["actions", "0", "execution", "slippageBps"],
+            json!(5),
+        );
+        assert!(matches!(problem(slippage), RuleProblem::Unreadable(_)));
+        let once_cooldown = with(sams_rule(), &["repeat", "cooldownMs"], json!(60_000));
+        assert!(matches!(problem(once_cooldown), RuleProblem::Unreadable(_)));
         assert_eq!(
             problem(with(sams_rule(), &["accountKey"], json!(""))),
             RuleProblem::Unstamped
         );
         let mut unstamped = sams_rule();
         unstamped.as_object_mut().unwrap().remove("updatedAt");
-        assert!(matches!(problem(unstamped), RuleProblem::Unreadable(_)));
+        assert_eq!(problem(unstamped), RuleProblem::Unstamped);
         assert_eq!(
             problem(with(sams_rule(), &["trigger", "windowMs"], json!(10_000.5))),
             RuleProblem::Window

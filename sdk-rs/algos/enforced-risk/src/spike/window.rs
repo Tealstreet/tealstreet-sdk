@@ -81,7 +81,7 @@ impl PriceWindow {
     pub fn feed(&mut self, now: f64) -> bool {
         let reset = self
             .last_feed_at
-            .is_some_and(|at| now - at > self.max_gap_ms || now < at);
+            .is_some_and(|at| now - at >= self.max_gap_ms || now < at);
         if reset {
             self.reset();
         }
@@ -94,7 +94,8 @@ impl PriceWindow {
         self.last_feed_at.is_some()
     }
 
-    /// When the feed counts as stalled if no row arrives first (`None` before the first row).
+    /// When the feed counts as stalled (and the next row resets) if no row arrives first; `None`
+    /// before the first row.
     pub fn stalls_at(&self) -> Option<f64> {
         self.last_feed_at.map(|at| at + self.max_gap_ms)
     }
@@ -102,7 +103,7 @@ impl PriceWindow {
     /// Whether the feed has been silent past the gap at `now`.
     pub fn stalled(&self, now: f64) -> bool {
         self.last_feed_at
-            .is_none_or(|at| now - at > self.max_gap_ms)
+            .is_none_or(|at| now - at >= self.max_gap_ms)
     }
 
     fn pop_front(&mut self) {
@@ -256,8 +257,8 @@ mod tests {
     fn a_short_window_uses_half_its_length_as_the_gap() {
         let mut w = PriceWindow::new(10_000.0);
         w.feed(0.0);
-        assert!(!w.feed(5_000.0));
-        assert!(w.feed(10_001.0));
+        assert!(!w.feed(4_999.0));
+        assert!(w.feed(9_999.0));
     }
 
     #[test]

@@ -7,61 +7,91 @@ use crate::host::messages::{Param, RuntimeMessage, runtime};
 
 use super::engine::NotFiredReason;
 use super::plan::{PlanSkip, PlannedExecution, SpikeAction};
-use super::rules::RuleProblem;
+use super::rules::{Direction, RuleProblem};
 use crate::types::OrderSide;
 
 fn text(value: impl Into<String>) -> Param {
     Param::Text(value.into())
 }
 
-fn side(side: OrderSide) -> &'static str {
-    match side {
-        OrderSide::Buy => "buy",
-        OrderSide::Sell => "sell",
+fn style(execution: PlannedExecution) -> RuntimeMessage {
+    match execution {
+        PlannedExecution::Market => runtime("trade.spike-trigger-style-market", "market", []),
+        PlannedExecution::Chase => runtime("trade.spike-trigger-style-chase", "chase", []),
+        PlannedExecution::Limit { price, .. } => runtime(
+            "trade.spike-trigger-style-limit",
+            "limit at {{price}}",
+            [("price", Param::Number(price))],
+        ),
     }
 }
 
-/// "market sell 0.5 BTCUSDT reduce-only", the order an action sends, for the English default.
-pub fn order_summary(action: &SpikeAction) -> String {
-    let (kind, order_side, size, symbol, execution) = match action {
+fn side_message(side: OrderSide) -> RuntimeMessage {
+    match side {
+        OrderSide::Buy => runtime("trade.spike-trigger-side-buy", "buy", []),
+        OrderSide::Sell => runtime("trade.spike-trigger-side-sell", "sell", []),
+    }
+}
+
+/// "market sell 0.5 BTCUSDT reduce-only": the order an action sends, every word a message.
+pub fn order_summary(action: &SpikeAction) -> RuntimeMessage {
+    let (order_side, size, symbol, execution) = match action {
         SpikeAction::Close {
             side,
             size,
             symbol,
             execution,
             ..
-        } => ("close", *side, *size, symbol, *execution),
-        SpikeAction::ReduceOnly {
-            side,
-            size,
-            symbol,
-            execution,
-        } => ("reduce-only", *side, *size, symbol, *execution),
-        SpikeAction::Open {
-            side,
-            size,
-            symbol,
-            execution,
-        } => ("", *side, *size, symbol, *execution),
-    };
-    let style = match execution {
-        PlannedExecution::Market => "market".to_owned(),
-        PlannedExecution::Chase => "chase".to_owned(),
-        PlannedExecution::Limit { price, .. } => {
-            format!("limit at {}", safe_cex_num::js_number_string(price))
         }
+        | SpikeAction::ReduceOnly {
+            side,
+            size,
+            symbol,
+            execution,
+        }
+        | SpikeAction::Open {
+            side,
+            size,
+            symbol,
+            execution,
+        } => (*side, *size, symbol, *execution),
     };
-    let size = safe_cex_num::js_number_string(size);
-    if kind.is_empty() {
-        format!("{style} {} {size} {symbol}", side(order_side))
-    } else {
-        format!("{style} {} {size} {symbol} {kind}", side(order_side))
+    let params = [
+        ("style", style(execution).into()),
+        ("side", side_message(order_side).into()),
+        ("size", Param::Number(size)),
+        ("symbol", text(symbol.as_str())),
+    ];
+    match action {
+        SpikeAction::Close { .. } => runtime(
+            "trade.spike-trigger-order-close",
+            "{{style}} {{side}} {{size}} {{symbol}} close",
+            params,
+        ),
+        SpikeAction::ReduceOnly { .. } => runtime(
+            "trade.spike-trigger-order-reduce-only",
+            "{{style}} {{side}} {{size}} {{symbol}} reduce-only",
+            params,
+        ),
+        SpikeAction::Open { .. } => runtime(
+            "trade.spike-trigger-order-open",
+            "{{style}} {{side}} {{size}} {{symbol}}",
+            params,
+        ),
+    }
+}
+
+fn direction_message(direction: Direction) -> RuntimeMessage {
+    match direction {
+        Direction::Up => runtime("trade.spike-trigger-direction-up", "up", []),
+        Direction::Down => runtime("trade.spike-trigger-direction-down", "down", []),
+        Direction::Either => runtime("trade.spike-trigger-direction-either", "either way", []),
     }
 }
 
 pub fn fired(
     symbol: &str,
-    direction: &str,
+    direction: Direction,
     moved: f64,
     window_s: f64,
     price: f64,
@@ -72,117 +102,135 @@ pub fn fired(
         [
             ("symbol", text(symbol)),
             ("move", Param::Number(moved)),
-            ("direction", text(direction)),
+            ("direction", direction_message(direction).into()),
             ("window", Param::Number(window_s)),
             ("price", Param::Number(price)),
         ],
     )
 }
 
-pub fn placed(order: &str) -> RuntimeMessage {
+pub fn placed(order: &RuntimeMessage) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-placed",
         "Spike rule: {{order}} placed",
-        [("order", text(order))],
+        [("order", order.clone().into())],
     )
 }
 
-pub fn sized(order: &str, requested: f64, sent: f64) -> RuntimeMessage {
+pub fn sized(order: &RuntimeMessage, requested: f64, sent: f64) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-sized",
         "Spike rule: {{order}} placed for {{sent}} instead of {{requested}}",
         [
-            ("order", text(order)),
+            ("order", order.clone().into()),
             ("requested", Param::Number(requested)),
             ("sent", Param::Number(sent)),
         ],
     )
 }
 
-pub fn resting(order: &str, rest_s: f64) -> RuntimeMessage {
+pub fn resting(order: &RuntimeMessage, rest_s: f64) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-resting",
         "Spike rule: {{order}} resting for {{rest}} s",
-        [("order", text(order)), ("rest", Param::Number(rest_s))],
+        [
+            ("order", order.clone().into()),
+            ("rest", Param::Number(rest_s)),
+        ],
     )
 }
 
-pub fn filled(order: &str) -> RuntimeMessage {
+pub fn filled(order: &RuntimeMessage) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-filled",
         "Spike rule: {{order}} filled",
-        [("order", text(order))],
+        [("order", order.clone().into())],
     )
 }
 
-pub fn partial(order: &str, filled: f64, rest_s: f64) -> RuntimeMessage {
+pub fn partial(order: &RuntimeMessage, filled: f64, rest_s: f64) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-partial",
         "Spike rule: {{order}} filled {{filled}}, the rest was cancelled after {{rest}} s",
         [
-            ("order", text(order)),
+            ("order", order.clone().into()),
             ("filled", Param::Number(filled)),
             ("rest", Param::Number(rest_s)),
         ],
     )
 }
 
-pub fn market_partial(order: &str, filled: f64, sent: f64) -> RuntimeMessage {
+pub fn market_partial(order: &RuntimeMessage, filled: f64, sent: f64) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-market-partial",
         "Spike rule: {{order}} filled {{filled}} of {{sent}}; the rest did not fill",
         [
-            ("order", text(order)),
+            ("order", order.clone().into()),
             ("filled", Param::Number(filled)),
             ("sent", Param::Number(sent)),
         ],
     )
 }
 
-pub fn expired(order: &str, rest_s: f64) -> RuntimeMessage {
+pub fn expired(order: &RuntimeMessage, rest_s: f64) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-expired",
         "Spike rule: {{order}} did not fill within {{rest}} s and was cancelled",
-        [("order", text(order)), ("rest", Param::Number(rest_s))],
+        [
+            ("order", order.clone().into()),
+            ("rest", Param::Number(rest_s)),
+        ],
     )
 }
 
-pub fn chasing(order: &str) -> RuntimeMessage {
+pub fn chasing(order: &RuntimeMessage) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-chasing",
         "Spike rule: chasing {{order}}",
-        [("order", text(order))],
+        [("order", order.clone().into())],
     )
 }
 
-pub fn chase_ended(order: &str, filled: f64, reason: Option<&str>) -> RuntimeMessage {
+pub fn chase_ended(order: &RuntimeMessage, filled: f64, reason: Option<&str>) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-chase-ended",
         "Spike rule: chase {{order}} ended, filled {{filled}}{{reason}}",
         [
-            ("order", text(order)),
+            ("order", order.clone().into()),
             ("filled", Param::Number(filled)),
             ("reason", Param::reason(text(reason.unwrap_or_default()))),
         ],
     )
 }
 
-pub fn refused(order: &str, reason: &str) -> RuntimeMessage {
+pub fn refused(order: &RuntimeMessage, reason: &str) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-refused",
         "Spike rule: {{order}} was not placed{{reason}}",
         [
-            ("order", text(order)),
+            ("order", order.clone().into()),
             ("reason", Param::reason(text(reason))),
         ],
     )
 }
 
-pub fn unknown(order: &str) -> RuntimeMessage {
+pub fn unknown(order: &RuntimeMessage, reason: Option<&str>) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-unknown",
-        "Spike rule: {{order}} may have been placed. Check your open orders and positions before trying again; this rule sent nothing more.",
-        [("order", text(order))],
+        "Spike rule: {{order}} may have been placed{{reason}}. Check your open orders and positions before trying again; this rule sent nothing more.",
+        [
+            ("order", order.clone().into()),
+            ("reason", Param::reason(text(reason.unwrap_or_default()))),
+        ],
+    )
+}
+
+/// A cancel (or a chase stop) whose outcome is not confirmed: the order may still be working.
+pub fn cancel_unknown(order: &RuntimeMessage) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-cancel-unknown",
+        "Spike rule: stopping {{order}} was not confirmed, so it may still be working. Check your open orders; this rule sent nothing more.",
+        [("order", order.clone().into())],
     )
 }
 
@@ -370,10 +418,32 @@ pub fn record_failed() -> RuntimeMessage {
     )
 }
 
+fn field_message(problem: &RuleProblem) -> RuntimeMessage {
+    let (key, text) = match problem.field() {
+        "window" => ("trade.spike-trigger-field-window", "window"),
+        "threshold" => ("trade.spike-trigger-field-threshold", "threshold"),
+        "cooldown" => ("trade.spike-trigger-field-cooldown", "cooldown"),
+        "actions" => ("trade.spike-trigger-field-actions", "actions"),
+        "percent" => ("trade.spike-trigger-field-percent", "percent"),
+        "size" => ("trade.spike-trigger-field-size", "size"),
+        "rest time" => ("trade.spike-trigger-field-rest-time", "rest time"),
+        "armed" => ("trade.spike-trigger-field-armed", "armed switch"),
+        "id" => ("trade.spike-trigger-field-id", "id"),
+        "rules" => ("trade.spike-trigger-field-rules", "number of rules"),
+        "symbol" => ("trade.spike-trigger-field-symbol", "symbol"),
+        "account" => (
+            "trade.spike-trigger-field-account",
+            "account (save it again)",
+        ),
+        _ => ("trade.spike-trigger-field-rule", "rule"),
+    };
+    runtime(key, text, [])
+}
+
 pub fn rule_refused(problem: &RuleProblem) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-rule-refused",
         "A spike rule is not valid and will not run: check its {{field}}",
-        [("field", text(problem.field()))],
+        [("field", field_message(problem).into())],
     )
 }

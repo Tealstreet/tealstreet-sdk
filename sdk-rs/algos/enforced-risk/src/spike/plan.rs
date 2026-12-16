@@ -164,8 +164,8 @@ fn execution(
     market: &Market,
 ) -> Result<PlannedExecution, PlanSkip> {
     Ok(match execution {
-        Execution::Market => PlannedExecution::Market,
-        Execution::Chase => PlannedExecution::Chase,
+        Execution::Market {} => PlannedExecution::Market,
+        Execution::Chase {} => PlannedExecution::Chase,
         Execution::Limit { rest_ms } => {
             if !step_ok(market.precision.price) {
                 return Err(PlanSkip::BadMarket);
@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn close_half_rounds_to_the_lot() {
         let orders = plan(
-            &close(50.0, CloseSide::Any, Execution::Market),
+            &close(50.0, CloseSide::Any, Execution::Market {}),
             "BTCUSDT",
             42_000.0,
             60_000.0,
@@ -405,7 +405,7 @@ mod tests {
     #[test]
     fn a_full_close_keeps_the_reported_size() {
         let orders = plan(
-            &close(100.0, CloseSide::Long, Execution::Market),
+            &close(100.0, CloseSide::Long, Execution::Market {}),
             "BTCUSDT",
             1.0,
             1.0,
@@ -417,12 +417,12 @@ mod tests {
 
     #[test]
     fn close_skips_with_a_reason() {
-        let spec = close(50.0, CloseSide::Short, Execution::Market);
+        let spec = close(50.0, CloseSide::Short, Execution::Market {});
         assert_eq!(
             plan(&spec, "BTCUSDT", 1.0, 1.0, &btc_view(1.0)),
             Err(PlanSkip::NoPosition)
         );
-        let spec = close(1.0, CloseSide::Any, Execution::Market);
+        let spec = close(1.0, CloseSide::Any, Execution::Market {});
         assert_eq!(
             plan(&spec, "BTCUSDT", 1.0, 1.0, &btc_view(0.01)),
             Err(PlanSkip::SizeRoundsToZero)
@@ -444,7 +444,7 @@ mod tests {
             p.position_mode = Some(PositionMode::Hedged);
         }
         let orders = plan(
-            &close(50.0, CloseSide::Any, Execution::Market),
+            &close(50.0, CloseSide::Any, Execution::Market {}),
             "BTCUSDT",
             1.0,
             1.0,
@@ -472,7 +472,7 @@ mod tests {
         let open = SpikeActionSpec::Open {
             side: Side::Buy,
             size: 0.5,
-            execution: Execution::Market,
+            execution: Execution::Market {},
         };
         assert_eq!(
             plan(&open, "BTCUSDT", 42_000.0, 1.0, &view).unwrap()[0].size(),
@@ -481,7 +481,7 @@ mod tests {
         let open = SpikeActionSpec::Open {
             side: Side::Buy,
             size: 0.0004,
-            execution: Execution::Market,
+            execution: Execution::Market {},
         };
         assert_eq!(
             plan(&open, "BTCUSDT", 42_000.0, 1.0, &view),
@@ -502,7 +502,7 @@ mod tests {
         let reduce = SpikeActionSpec::ReduceOnly {
             side: Side::Sell,
             size: 0.5,
-            execution: Execution::Market,
+            execution: Execution::Market {},
         };
         // 0.5 BTC at 42,180 is 21,090 USD, 210.9 contracts of 100 USD -> 211
         assert_eq!(
@@ -517,7 +517,7 @@ mod tests {
         let open = SpikeActionSpec::Open {
             side: Side::Sell,
             size: 0.5009,
-            execution: Execution::Market,
+            execution: Execution::Market {},
         };
         assert_eq!(
             plan(&open, "BTCUSDT", 1.0, 1.0, &view).unwrap()[0].size(),
@@ -526,7 +526,7 @@ mod tests {
         let reduce = SpikeActionSpec::ReduceOnly {
             side: Side::Sell,
             size: 0.5009,
-            execution: Execution::Market,
+            execution: Execution::Market {},
         };
         assert_eq!(
             plan(&reduce, "BTCUSDT", 1.0, 1.0, &view).unwrap()[0].size(),
@@ -590,7 +590,7 @@ mod tests {
             symbol: "BTCUSDT".into(),
             side: PositionSide::Long,
         }];
-        let spec = close(50.0, CloseSide::Any, Execution::Market);
+        let spec = close(50.0, CloseSide::Any, Execution::Market {});
         assert_eq!(
             plan(&spec, "BTCUSDT", 1.0, 1.0, &view),
             Err(PlanSkip::Locked)
@@ -598,7 +598,7 @@ mod tests {
         let reduce = SpikeActionSpec::ReduceOnly {
             side: Side::Sell,
             size: 0.5,
-            execution: Execution::Market,
+            execution: Execution::Market {},
         };
         assert_eq!(
             plan(&reduce, "BTCUSDT", 1.0, 1.0, &view),
@@ -608,14 +608,14 @@ mod tests {
         let buy = SpikeActionSpec::ReduceOnly {
             side: Side::Buy,
             size: 0.5,
-            execution: Execution::Market,
+            execution: Execution::Market {},
         };
         assert!(plan(&buy, "BTCUSDT", 1.0, 1.0, &view).is_ok());
         // one-way: an open buy adds to the locked long, an open sell would reduce it
         let open = |side| SpikeActionSpec::Open {
             side,
             size: 0.5,
-            execution: Execution::Market,
+            execution: Execution::Market {},
         };
         assert!(plan(&open(Side::Buy), "BTCUSDT", 1.0, 1.0, &view).is_ok());
         assert_eq!(
@@ -631,7 +631,7 @@ mod tests {
     fn unknown_position_size_is_not_a_zero() {
         let mut view = btc_view(1.0);
         view.positions[0].contracts = f64::NAN;
-        let spec = close(50.0, CloseSide::Any, Execution::Market);
+        let spec = close(50.0, CloseSide::Any, Execution::Market {});
         assert_eq!(
             plan(&spec, "BTCUSDT", 1.0, 1.0, &view),
             Err(PlanSkip::UnknownPosition)
