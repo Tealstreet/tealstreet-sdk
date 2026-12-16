@@ -11,6 +11,7 @@ pub mod messages;
 pub mod port;
 pub mod reservations;
 pub mod settings;
+pub mod spike;
 pub mod types;
 pub mod venues;
 pub mod walk;

@@ -16,6 +16,14 @@ in later TEAL-657 rows.
 | `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
 
+`spike/` is not a port: spike triggers (TEAL-750, `docs/plans/SPIKE_TRIGGERS_v1.md` in the monorepo)
+have no TypeScript, so its functional tests are the spec and the parity oracle does not cover it.
+`SpikeEngine` is a step machine every host drives (the page and the CLI through the wasm, the
+DELEGATED resident natively): it watches last prices, claims a firing (`Step::Record`) and sends
+nothing until the host reports the claim landed, then plans one order at a time for the host's own
+gated write path. A `close` after a market order waits until the position the host shows has moved.
+Nothing hosts it yet; the wasm export and the resident's `SpikeFactory` are later phases.
+
 `decideStopEdit` and `decideOpeningAmend` are not ported yet. The
 `TradeModel` fields only they read carry a per-site `dead_code` allow.
 
