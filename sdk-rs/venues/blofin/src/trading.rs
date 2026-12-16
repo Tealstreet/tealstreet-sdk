@@ -3356,8 +3356,10 @@ impl Blofin {
             let fault = amend_mismatch(&response, check);
             // BloFin reports an amend's result on its orders channel (`amendResult`), so a
             // read straight after the ack can predate the edit (Sentry ETG): read it again.
-            let again = !matches!(fault, None | Some(ReadBackFault::Ended(_)))
-                && active.job.amend_reads + 1 < VERIFY_READS;
+            let again = !matches!(
+                fault,
+                None | Some(ReadBackFault::Ended(_) | ReadBackFault::Filled(_))
+            ) && active.job.amend_reads + 1 < VERIFY_READS;
             // A tpsl order that triggered or was cancelled after the edit leaves the
             // pending list; its history shows which, and the edit (Sentry F97).
             let history = matches!(fault, Some(ReadBackFault::Unlisted(_)))
@@ -3399,9 +3401,9 @@ impl Blofin {
                 }
                 Some(fault) => {
                     self.reconcile_orders(cx);
-                    // The edit took effect (the journal holds its accepted write, so
-                    // the outcome is never NotSent or Rejected); the kind says why
-                    // it is unconfirmed: an unread order or one that reads otherwise.
+                    // The journal holds the accepted write, so the outcome is never
+                    // NotSent or Rejected; the kind says what the read showed: no order,
+                    // one that reads otherwise, or a fill that beat the edit.
                     let error = match fault {
                         ReadBackFault::Unread(why) => VenueError::new(format!(
                             "BloFin accepted the {} edit, but it could not be read back ({why}). Check Open Orders",
@@ -3413,6 +3415,12 @@ impl Blofin {
                             check.symbol
                         ))
                         .kind(ErrorKind::Internal),
+                        // Nothing is open to check: the order filled as it was.
+                        ReadBackFault::Filled(found) => VenueError::new(format!(
+                            "Your {} filled before BloFin applied the edit; nothing was edited ({found})",
+                            check.symbol
+                        ))
+                        .kind(ErrorKind::Rejected),
                         ReadBackFault::Differs(found) | ReadBackFault::Unlisted(found) => VenueError::new(format!(
                             "BloFin accepted the {} edit, but the order does not read as edited ({found}). Check Open Orders",
                             check.symbol
@@ -4087,6 +4095,9 @@ enum ReadBackFault {
     Unlisted(String),
     /// The order reads cancelled or failed since the edit.
     Ended(String),
+    /// The order filled before the edit applied: BloFin acks the amend, then fails it on
+    /// the orders channel (`amendResult` -1, live 2026-12-16, Sentry ETG).
+    Filled(String),
 }
 const TPSL_PENDING: &str = "/api/v1/trade/orders-tpsl-pending";
 /// Lists a tpsl order in every state, triggered (`effective`) and cancelled included.
@@ -4194,20 +4205,24 @@ fn amend_mismatch(response: &Response<'_>, expected: &AmendCheck) -> Option<Read
     if matches!(&*row.state, "canceled" | "order_failed") {
         return Some(ReadBackFault::Ended(row.state.to_string()));
     }
+    // An order that filled as edited proves the edit; one that filled otherwise lost to the fill.
+    let differs = |found: String| {
+        Some(if &*row.state == "filled" {
+            ReadBackFault::Filled(found)
+        } else {
+            ReadBackFault::Differs(found)
+        })
+    };
     for (field, want) in &expected.fields {
         let got = row.field(field);
         if (got - want).abs() > want.abs() * 1e-9 + 1e-12 {
-            return Some(ReadBackFault::Differs(format!(
-                "{field} reads {got}, expected {want}"
-            )));
+            return differs(format!("{field} reads {got}, expected {want}"));
         }
     }
     for (field, want) in &expected.texts {
         let got = row.text(field);
         if got != want {
-            return Some(ReadBackFault::Differs(format!(
-                "{field} reads {got:?}, expected {want:?}"
-            )));
+            return differs(format!("{field} reads {got:?}, expected {want:?}"));
         }
     }
     None

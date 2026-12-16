@@ -1680,3 +1680,67 @@ fn a_tpsl_edit_missing_from_pending_and_history_keeps_the_warning() {
     );
     assert!(!destructive(&h));
 }
+
+/// Sentry ETG, captured live 2026-12-16 on BTC-USDT: a buy resting at the bid filled as its
+/// move was sent. BloFin answered the amend "Order modified" (code 0), then failed it on the
+/// orders channel (`amendResult` -1); order-detail reads the order filled at its old price.
+const FILLED_AT_60000: &str = r#"{"code":"0","msg":"success","data":{"orderId":"12","clientOrderId":"","instId":"BTC-USDT","marginMode":"cross","positionSide":"net","side":"buy","orderType":"limit","price":"60000.000000000000000000","size":"10.000000000000000000","reduceOnly":"false","state":"filled","filledSize":"10.000000000000000000","averagePrice":"60000.000000000000000000"}}"#;
+const LIVE_RACE_ACK: &str = r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","clientOrderId":"","requestId":"","msg":"Order modified","code":"0","ts":"1797439460610"}}"#;
+
+/// A fill that beat the edit is final: it is not read again, and it is said plainly, not
+/// as an unconfirmed edit to check.
+#[test]
+fn a_move_that_lost_to_a_fill_says_the_order_filled() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.reply("order-detail", FILLED_AT_60000);
+    let error = failure(&h).expect("the fill ends the edit at once");
+    assert!(
+        error
+            .message
+            .contains("BTCUSDT limit order filled before BloFin applied the edit")
+            && error.message.contains("nothing was edited"),
+        "{}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("Check Open Orders"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, None, "the accepted edit is never NotSent");
+    // The accepted amend keeps its journal element.
+    let outcomes = error.elements.as_ref().expect("applied edit outcome");
+    assert!(matches!(
+        &outcomes[0].result,
+        safe_cex_engine::write_plan::ElementResult::Applied { .. }
+    ));
+    assert!(!h.pending.iter().any(|r| r.url.contains("order-detail")));
+    assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+    assert!(!destructive(&h));
+    assert_eq!(h.e.store().order("12").unwrap().price, 60000.0);
+    // The census picks the fill up.
+    assert!(h.pending.iter().any(|r| r.url.contains("orders-pending")));
+}
+
+/// A move that filled at its new price is the edit, proven.
+#[test]
+fn a_move_that_filled_at_its_new_price_is_proven() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.reply(
+        "order-detail",
+        &FILLED_AT_60000.replace("60000.0", "61000.0"),
+    );
+    assert_eq!(
+        result(&h).as_deref(),
+        Some(r#"["12"]"#),
+        "{:?}",
+        failure(&h).map(|e| e.message)
+    );
+}
