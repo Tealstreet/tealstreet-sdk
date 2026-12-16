@@ -85,6 +85,11 @@ pub enum Request {
     OpenAlgoOrders {
         generation: u32,
     },
+    /// Server time after a Spot subscription's -1021, retried once per socket.
+    SpotServerTime {
+        socket: safe_cex_engine::SocketId,
+        rejected: String,
+    },
 }
 
 struct PositionsJoin {
@@ -232,6 +237,7 @@ pub struct AccountState {
     spot_subscription: Option<u64>,
     spot_heartbeat_id: Option<String>,
     spot_heartbeat_at: Option<f64>,
+    spot_clock_resynced: bool,
     last_risk_at: f64,
     position_version: u32,
     pending_position_events: bool,
@@ -834,6 +840,15 @@ impl BinanceFutures {
     ) {
         cx.startup_read_refused(&error);
         match request {
+            Request::SpotServerTime { socket, rejected } => {
+                if self.private.socket == Some(socket) {
+                    let reason = format!(
+                        "{rejected}; Binance server time unavailable: {}",
+                        error.message
+                    );
+                    self.fail_spot_stream(cx, &reason);
+                }
+            }
             Request::ListenKey => {
                 let error = prefixed(error, "Binance user data stream unavailable: ");
                 // One toast per failure streak; later attempts only log.
@@ -1140,6 +1155,9 @@ impl BinanceFutures {
                     VenueError::new(error.to_string()),
                 ),
             },
+            Request::SpotServerTime { socket, rejected } => {
+                self.on_spot_server_time(cx, socket, &rejected, body)
+            }
             Request::Keepalive => {
                 self.account.keepalive_failing = false;
                 self.account.keepalive_timer = Some(cx.set_timer(LISTEN_KEY_REFRESH_MS));
@@ -3057,10 +3075,39 @@ struct SpotEnvelope<'a> {
     status: Option<u16>,
     #[serde(default)]
     result: Option<SpotReply>,
+    #[serde(borrow, default)]
+    error: Option<ErrorBody<'a>>,
     #[serde(default)]
     subscription_id: Option<u64>,
     #[serde(borrow, default)]
     event: Option<SpotEvent<'a>>,
+}
+/// The venue's cause of a refused subscription, without the caller's IP that
+/// Binance may append (TEALSTREET-NEXT-EFC).
+fn spot_rejection(envelope: &SpotEnvelope<'_>) -> String {
+    let status = envelope.status.map_or_else(
+        || "no status".to_owned(),
+        |status| format!("status {status}"),
+    );
+    match &envelope.error {
+        Some(error) => {
+            let message = error.msg.as_ref();
+            let message = message
+                .to_ascii_lowercase()
+                .find("request ip")
+                .map_or(message, |at| &message[..at])
+                .trim_end_matches([',', ';', ' ']);
+            format!(
+                "rejected: {} {}",
+                error.code,
+                safe_cex_engine::diagnostic::scrub(message.trim())
+            )
+        }
+        None if envelope.status == Some(200) => {
+            format!("rejected: {status} without a subscription id")
+        }
+        None => format!("rejected: {status} without a Binance error"),
+    }
 }
 /// Both Spot execution and account records share the same envelope.
 #[derive(Deserialize)]
@@ -3267,6 +3314,7 @@ impl BinanceFutures {
         self.account.spot_heartbeat_at = None;
         self.account.spot_subscription = None;
         self.account.spot_heartbeat_id = None;
+        self.account.spot_clock_resynced = false;
         self.account.account_version += 1;
         cx.store.invalidate_order_snapshots();
     }
@@ -3325,6 +3373,50 @@ impl BinanceFutures {
         self.account.spot_heartbeat_id = Some(id);
         self.account.spot_heartbeat_at = Some(cx.now);
     }
+    /// A -1021 after sleep-wake is a drifted clock: read Binance's time once,
+    /// then subscribe again on the same socket (TEALSTREET-NEXT-EFC).
+    fn resync_spot_clock(&mut self, cx: &mut Cx<'_, Pending>, rejected: String) {
+        let Some(socket) = self.private.socket else {
+            return;
+        };
+        if std::mem::replace(&mut self.account.spot_clock_resynced, true) {
+            self.fail_spot_stream(cx, &rejected);
+            return;
+        }
+        self.get(
+            cx,
+            self.paths.server_time,
+            Pending::Account(Request::SpotServerTime { socket, rejected }),
+        );
+    }
+    fn on_spot_server_time(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        socket: safe_cex_engine::SocketId,
+        rejected: &str,
+        body: &str,
+    ) {
+        if self.private.socket != Some(socket) {
+            return;
+        }
+        #[derive(Deserialize)]
+        struct ServerTime {
+            #[serde(rename = "serverTime")]
+            server_time: u64,
+        }
+        let observed = serde_json::from_str::<ServerTime>(body)
+            .ok()
+            .filter(|time| time.server_time > 0 && time.server_time <= 9_007_199_254_740_991)
+            .is_some_and(|time| cx.observe_protocol_time(time.server_time as f64));
+        if observed {
+            self.subscribe_spot_account(cx);
+        } else {
+            self.fail_spot_stream(
+                cx,
+                &format!("{rejected}; Binance server time was unreadable"),
+            );
+        }
+    }
     fn fail_spot_stream(&mut self, cx: &mut Cx<'_, Pending>, reason: &str) {
         cx.notice(
             Level::Error,
@@ -3334,21 +3426,27 @@ impl BinanceFutures {
         self.retire(cx, Channel::Private, RetireReason::Authentication);
     }
     fn on_spot_user_event(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
-        let Ok(envelope) = serde_json::from_str::<SpotEnvelope<'_>>(text) else {
+        let Ok(mut envelope) = serde_json::from_str::<SpotEnvelope<'_>>(text) else {
             return;
         };
-        if let Some(id) = envelope.id {
+        if let Some(id) = envelope.id.take() {
             if self.account.spot_subscribe_id.as_deref() == Some(id.as_str()) {
                 self.account.spot_subscribe_id = None;
                 self.account.spot_subscribe_at = None;
-                let Some(SpotReply::Subscription(subscription)) = envelope.result else {
-                    self.fail_spot_stream(cx, "rejected");
-                    return;
+                let subscription = match envelope.result {
+                    Some(SpotReply::Subscription(subscription)) if envelope.status == Some(200) => {
+                        subscription
+                    }
+                    _ => {
+                        let reason = spot_rejection(&envelope);
+                        if envelope.error.as_ref().is_some_and(|e| e.code == -1021) {
+                            self.resync_spot_clock(cx, reason);
+                        } else {
+                            self.fail_spot_stream(cx, &reason);
+                        }
+                        return;
+                    }
                 };
-                if envelope.status != Some(200) {
-                    self.fail_spot_stream(cx, "rejected");
-                    return;
-                }
                 self.account.spot_subscription = Some(subscription.subscription_id);
                 self.private_ready(cx);
                 self.account.account_version += 1;
