@@ -26,14 +26,14 @@ pub fn market_facts(market: &Market, volume_24h: Option<f64>) -> MarketFacts<'_>
 
 /// `input` resolved to one of the session's `markets`, success first, with the rule
 /// that matched for the audit trail. Ties fall to the higher 24h quote volume in
-/// `tickers`. `None` only when nothing matches.
+/// `tickers`. Refuses an unknown `venue`, and otherwise only when nothing matches.
 pub fn resolve_account_market<'a>(
     input: &str,
     venue: &str,
     markets: &'a [Market],
     tickers: &[Ticker],
     default_quote: Option<&str>,
-) -> Option<(&'a Market, MatchStep)> {
+) -> Result<(&'a Market, MatchStep), ResolveRefusal> {
     let volumes: HashMap<&str, f64> = tickers
         .iter()
         .map(|t| (t.symbol.as_str(), t.quote_volume))
@@ -101,6 +101,7 @@ mod tests {
         ];
         let resolve = |input: &str, default_quote: Option<&str>| {
             resolve_account_market(input, "bybit", &markets, &[], default_quote)
+                .ok()
                 .map(|(m, step)| (m.symbol.as_str(), step))
         };
         assert_eq!(
@@ -126,6 +127,13 @@ mod tests {
         // A multiplier is a different instrument, never an alias.
         assert_eq!(resolve("PEPEUSDT", None), None);
         assert_eq!(resolve("NOPE", Some("USDT")), None);
+        // An unknown venue is refused by name, never read as some other venue.
+        assert_eq!(
+            resolve_account_market("BTCUSDT", "test-exchange", &markets, &[], None).err(),
+            Some(ResolveRefusal::UnknownExchange {
+                exchange: "test-exchange".into()
+            })
+        );
     }
 
     #[test]
