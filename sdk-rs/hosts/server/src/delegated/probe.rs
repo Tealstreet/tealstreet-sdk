@@ -72,7 +72,7 @@ impl ProbeOutcome {
 
 pub(crate) use crate::envelope::InitRefusalStage as RefusalStage;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ProbeRefusal {
     pub transient: bool,
     pub unavailable: bool,
@@ -86,6 +86,18 @@ pub(crate) struct ProbeRefusal {
     pub released: bool,
     pub resident_limit: Option<crate::envelope::ResidentRefusal>,
 }
+// Venue text is only for the addressed client frame, never a debug diagnostic.
+impl std::fmt::Debug for ProbeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeRefusal")
+            .field("transient", &self.transient)
+            .field("stage", &self.stage)
+            .field("error_kind", &self.error_kind)
+            .field("venue_code", &self.venue_code)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ProbeRefusal {
     pub const INVALID: Self = Self {
         transient: false,

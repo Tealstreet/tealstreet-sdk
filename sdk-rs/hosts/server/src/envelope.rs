@@ -828,7 +828,7 @@ pub enum InitRefusalStage {
     KeyOffer,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct InitRefusalMetadata {
     pub error_kind: Option<safe_cex_engine::ErrorKind>,
     pub venue_code: Option<i64>,
