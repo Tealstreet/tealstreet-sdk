@@ -1569,11 +1569,13 @@ outward. Rules worth knowing:
   loss is over the max. `pastMaxLoss` takes it from the search without the
   order. No other reason carries it, so a host can word the refusal from it.
   **It names the bound only where the bound binds**: with every stop and entry
-  bracket on the side at that tick, the trader's too, the trade still loses
-  more than the max. Where that probe fits, it is the trader's own stops or
-  brackets that bind, and `blockedBy` is absent: named, the trader's
-  bracketed entries read as "move the entry nearer", which only made each
-  fill nearer its unmoved bracket (review of NX #11708).
+  bracket on the side at that tick, the trader's and the ones the tighten
+  cannot move (a partly filled, unread or removed bracket) too, the trade
+  still loses more than the max. The probe always runs, owned or not
+  (`autoStopBookWith(..., everyEntry)`). Where it fits, a stop or bracket left
+  where it rests binds, and `blockedBy` is absent: named, it read as "move the
+  entry nearer", which only made each fill nearer its unmoved bracket
+  (reviews of NX #11708 and #4348).
 - **An opening is priced by the gate itself (TEAL-621).** With
   `candidateLegs`, each searched price asks the gate's own decision
   (`decideOpening` with `exactOpening`) whether the order fits on
