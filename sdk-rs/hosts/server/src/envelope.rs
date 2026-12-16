@@ -828,11 +828,22 @@ pub enum InitRefusalStage {
     KeyOffer,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct InitRefusalMetadata {
     pub error_kind: Option<safe_cex_engine::ErrorKind>,
     pub venue_code: Option<i64>,
+    pub venue_message: Option<String>,
     pub stage: Option<InitRefusalStage>,
+}
+
+impl std::fmt::Debug for InitRefusalMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitRefusalMetadata")
+            .field("error_kind", &self.error_kind)
+            .field("venue_code", &self.venue_code)
+            .field("stage", &self.stage)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -893,6 +904,9 @@ pub fn init_unverified(
         .filter(|code| code.unsigned_abs() <= 9_007_199_254_740_991)
     {
         options["venue_code"] = json!(code);
+    }
+    if let Some(message) = metadata.venue_message {
+        options["venue_message"] = json!(message);
     }
     if let Some(stage) = metadata.stage {
         options["stage"] = json!(stage);
@@ -1192,6 +1206,7 @@ mod tests {
                 InitRefusalMetadata {
                     error_kind: Some(safe_cex_engine::ErrorKind::AuthInvalid),
                     venue_code: Some(-2015),
+                    venue_message: None,
                     stage: Some(InitRefusalStage::PrivateRead),
                 },
             ),
@@ -1248,6 +1263,7 @@ mod tests {
                 InitRefusalMetadata {
                     error_kind: Some(safe_cex_engine::ErrorKind::Network),
                     venue_code: Some(code),
+                    venue_message: None,
                     stage: Some(InitRefusalStage::ProbeTimeout),
                 },
             ))

@@ -650,7 +650,7 @@ impl Session {
                 }
                 Err(refusal) => {
                     if let Some(diagnostic) = &probe.diagnostic {
-                        diagnostic.refused(refusal);
+                        diagnostic.refused(refusal.clone());
                     }
                     self.drop_early(&completed.account_name);
                     out.send(if let Some(conflict) = refusal.settings {
@@ -871,7 +871,7 @@ impl Session {
         let permit = match self.registry.probe_permit(self.user(), &init) {
             Ok(permit) => permit,
             Err(refusal) => {
-                diagnostic.refused(refusal.at(RefusalStage::Permit));
+                diagnostic.refused(refusal.clone().at(RefusalStage::Permit));
                 self.handovers.forget(&init.account_name);
                 self.drop_early(&init.account_name);
                 self.refuse_handover(&init.account_name, refusal.at(RefusalStage::Permit));
@@ -7201,6 +7201,25 @@ mod tests {
             sent.try_recv().unwrap();
             assert!(sent.try_recv().is_err(), "{event}");
         }
+    }
+
+    #[test]
+    fn a_mid_session_auth_expiry_keeps_the_classified_venue_reason() {
+        let (out, mut sent, _) = Out::channel(16);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let notice = json!({
+            "type":"event", "code":"auth.rejected", "level":"error",
+            "message":"Bybit rejected the API key (33004): Your api key has expired.",
+            "fields":{"kind":"authExpired", "venueCode":"33004", "venueMessage":"Your api key has expired."},
+        });
+
+        notice_to_msg(&out, "acct", &notice, &pending);
+
+        let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            frame["d"],
+            json!({"op":"engine-event", "accountName":"acct", "data":notice})
+        );
     }
 
     #[test]
