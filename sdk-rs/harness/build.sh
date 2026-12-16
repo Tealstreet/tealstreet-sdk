@@ -154,4 +154,4 @@ if [[ ${1:-} == --venue ]]; then family_args "$2"; fi
 if [[ $bingx_spot_replay == true ]]; then build_args+=(--features bingx-spot-replay); fi
 cargo build "${build_args[@]}"
 bind hosts/wasm/pkg/web hosts/wasm/pkg/node
-if [[ ${family:-} == bybit ]]; then build_planned_stop_policy; fi
+if [[ $# -eq 0 || ${family:-} == bybit ]]; then build_planned_stop_policy; fi
