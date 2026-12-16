@@ -19,6 +19,9 @@ in later TEAL-657 rows.
 `decideStopEdit` and `decideOpeningAmend` are not ported yet. The
 `TradeModel` fields only they read carry a per-site `dead_code` allow.
 
+The maintenance pass keeps a standing stop up to 5 bps closer to the market
+than the target. Clamped targets and pre-entry tightening use tick equality.
+
 ## Parity: the TypeScript is the oracle
 
 Until the TypeScript is deleted, every output must match it exactly: floats bit
