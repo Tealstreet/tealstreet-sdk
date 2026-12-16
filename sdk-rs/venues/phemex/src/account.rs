@@ -185,14 +185,15 @@ pub(crate) fn read_refusal(response: &Response<'_>) -> Option<safe_cex_engine::V
         })
     })
 }
+/// A Phemex `{code, msg}` reply; shared by the REST key refusal and the socket auth refusal.
+#[derive(Deserialize)]
+struct Evidence<'a> {
+    #[serde(default)]
+    code: Option<i64>,
+    #[serde(borrow, default)]
+    msg: std::borrow::Cow<'a, str>,
+}
 pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::VenueError> {
-    #[derive(Deserialize)]
-    struct Evidence<'a> {
-        #[serde(default)]
-        code: Option<i64>,
-        #[serde(borrow, default)]
-        msg: std::borrow::Cow<'a, str>,
-    }
     let evidence = serde_json::from_str::<Evidence<'_>>(response.body).ok();
     let code = evidence.as_ref().and_then(|e| e.code);
     if !matches!(response.status, 401 | 403) && !matches!(code, Some(401 | 403)) {
@@ -566,22 +567,14 @@ struct Message<'a> {
 /// or secret AND an expired or too-distant expiry (a clock fault), and 6001 a malformed request, so
 /// the code is kept as evidence and no auth kind is claimed (TEAL-806). The reply text never leaves.
 fn auth_refusal(error: Option<&RawValue>) -> safe_cex_engine::VenueError {
-    #[derive(Deserialize)]
-    struct Reply<'a> {
-        #[serde(borrow)]
-        code: &'a RawValue,
-    }
-    // Only a plain integer of at most eight digits; anything else carries no code.
+    // Only an integer code is kept, never the reply's message.
     let code = error
-        .and_then(|raw| serde_json::from_str::<Reply<'_>>(raw.get()).ok())
-        .map(|reply| reply.code.get())
-        .filter(|code| {
-            let digits = code.strip_prefix('-').unwrap_or(code);
-            (1..=8).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
-        });
+        .and_then(|raw| serde_json::from_str::<Evidence<'_>>(raw.get()).ok())
+        .and_then(|reply| reply.code)
+        .filter(|code| code.unsigned_abs() < 100_000_000);
     let mut refusal =
         safe_cex_engine::VenueError::new("Phemex private websocket authentication rejected");
-    refusal.venue_code = code.map(str::to_owned);
+    refusal.venue_code = code.map(|code| code.to_string());
     refusal
 }
 fn optional_integer<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
