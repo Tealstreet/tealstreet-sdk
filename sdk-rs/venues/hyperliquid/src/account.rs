@@ -1843,12 +1843,13 @@ impl Hyperliquid {
                 if !self.discovery_settled() {
                     account.push(DEXES_UNSETTLED);
                 }
-                let unproven = if coverage.rejected() == 0 {
+                let readable = coverage.rejected() == 0;
+                let unproven = if readable {
                     Vec::new()
                 } else {
                     vec![String::new()]
                 };
-                cx.commit_orders_read(
+                let committed = cx.commit_orders_read(
                     safe_cex_engine::order_read_cover::OrderReadScope::Account {
                         key: &dex,
                         account: &account,
@@ -1861,17 +1862,23 @@ impl Hyperliquid {
                     &unproven,
                 );
                 cx.store.set_orders_loaded();
-                if coverage.rejected() == 0 {
+                // A symbol preserved against an overlapping stream update has no new census.
+                let admitted = committed.as_deref().filter(|_| readable);
+                if let Some(refused) = admitted {
                     let symbols: Vec<_> = cx
                         .store
                         .markets()
                         .iter()
-                        .filter(|market| self.dex_of(cx, &market.symbol) == dex)
+                        .filter(|market| {
+                            in_dex(&market.symbol) && !refused.contains(&market.symbol)
+                        })
                         .map(|market| market.symbol.clone())
                         .collect();
                     for symbol in symbols {
                         cx.orders_reconciled_since(Some(&symbol), epoch);
                     }
+                }
+                if admitted.is_some_and(<[String]>::is_empty) {
                     self.account.clean_dexes.insert(dex.clone(), epoch);
                     if self.discovery_settled()
                         && let Some(epoch) =
@@ -1881,7 +1888,11 @@ impl Hyperliquid {
                         cx.orders_fence_held(None);
                     }
                 } else {
-                    cx.orders_fence_held(Some(UNREADABLE_ORDER));
+                    if readable {
+                        self.schedule_orders(cx);
+                    } else {
+                        cx.orders_fence_held(Some(UNREADABLE_ORDER));
+                    }
                     self.account.clean_dexes.remove(&dex);
                 }
                 self.account
