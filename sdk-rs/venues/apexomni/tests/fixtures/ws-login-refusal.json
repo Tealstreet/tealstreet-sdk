@@ -1,0 +1,4 @@
+{
+  "captured": "2026-12-16 (TEAL-802): ApeX Omni mainnet wss://quote.omni.apex.exchange/realtime_private, a login with a random API key. The same ret_msg answered a valid-format login with a timestamp 1h stale, 1h ahead, and a garbage args string. ApeX echoes the login args, so the key, passphrase, signature and conn_id here are placeholders; every other byte is as received.",
+  "reply": "{\"success\":false,\"ret_msg\":\"Auth not allowed\",\"conn_id\":\"fixture-conn\",\"request\":{\"op\":\"login\",\"args\":[\"{\\\"type\\\":\\\"login\\\",\\\"httpMethod\\\":\\\"GET\\\",\\\"requestPath\\\":\\\"/ws/accounts\\\",\\\"apiKey\\\":\\\"fixture-api-key\\\",\\\"passphrase\\\":\\\"fixture-passphrase\\\",\\\"timestamp\\\":1797453501060,\\\"signature\\\":\\\"fixture-signature\\\"}\"]}}"
+}
