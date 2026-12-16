@@ -25,7 +25,8 @@ Until the TypeScript is deleted, every output must match it exactly: floats bit
 for bit, strings byte for byte, and members present or absent exactly as TS
 leaves them (JSON drops `undefined`; `null` is kept). The workspace crate `safe-cex-num` holds
 the JS number semantics (`Math.max` NaN propagation, `toFixed`/`toPrecision` ties, `String(x)`)
-and the `@tealstreet/math` step rounding this crate calls.
+the `@tealstreet/math` step rounding and the safe-cex `sizing.ts` conversions this crate calls;
+its `Market` implements `safe_cex_num::sizing::SizingMarket` for the latter.
 
 `tests/parity.rs` spawns `node --import tsx parity/oracle.ts` from the repo
 root. The oracle draws each family's cases from a fixed seed, runs the real
