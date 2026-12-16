@@ -1108,3 +1108,28 @@ fn forgets_the_side_triggers_once_flat() {
     world.pass();
     assert_eq!(world.amends(), vec![("auto".into(), Some(57_000.0), None)]);
 }
+
+#[test]
+fn minimum_distance_warning_keeps_the_protection_state_explicit() {
+    for has_stop in [false, true] {
+        let mut world = World::new();
+        if !has_stop {
+            world.set_orders(Vec::new());
+        }
+        *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
+            AutoStopOrRefused::None(crate::types::AutoStopNone {
+                reason: AutoStopNoneReason::MinimumStopDistance,
+            })
+        }));
+        world.pass();
+        let warnings = world.warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].text.contains("minimum stop distance of 0.5%"));
+        assert!(warnings[0].text.contains(if has_stop {
+            "The current stop is kept."
+        } else {
+            "This position has no stop loss."
+        }));
+        assert!(world.sent.is_empty());
+    }
+}

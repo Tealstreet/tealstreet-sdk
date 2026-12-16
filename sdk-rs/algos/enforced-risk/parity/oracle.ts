@@ -2,6 +2,7 @@ import type { Family } from './families';
 
 import { writeSync } from 'node:fs';
 import { CORE_FAMILIES } from './families';
+import { MINIMUM_STOP_DISTANCE_FAMILIES } from './minimumStopDistanceFamilies';
 import { CLI_FAMILIES } from './cliFamilies';
 import { LEAF_FAMILIES } from './leafFamilies';
 import { RESERVATION_FAMILIES } from './reservationFamilies';
@@ -17,6 +18,7 @@ import { rngOf } from './generate';
 const FAMILIES: Record<string, Family> = {
   ...LEAF_FAMILIES,
   ...CORE_FAMILIES,
+  ...MINIMUM_STOP_DISTANCE_FAMILIES,
   ...RESERVATION_FAMILIES,
   ...CLI_FAMILIES,
 };
@@ -52,7 +54,7 @@ for (const [family, { cases, input, run }] of Object.entries(FAMILIES)) {
   const count = Math.max(1, Math.round(cases * scale));
   for (let i = 0; i < count; i += 1) {
     const rng = rngOf(hash(`${seed}:${family}:${i}`));
-    const drawn = input(rng);
+    const drawn = input(rng, i);
     const text = encode(drawn);
     // the oracle reads the case back from its own encoding, so both sides see the same input
     const decoded = JSON.parse(text, (_key, v: unknown) =>

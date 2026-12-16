@@ -1,0 +1,9 @@
+{
+  "ticks": [0.00000001, 0.000001, 0.0001, 0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 10, 100, 10000],
+  "offsets": [0, 0.000001, -0.000001, 0.5],
+  "scenes": [
+    { "name": "far-stop-add", "requestedSize": 1, "lot": 1 },
+    { "name": "minimum-caps-add", "requestedSize": 20, "lot": 1 },
+    { "name": "minimum-refuses-one-lot", "requestedSize": 20, "lot": 10 }
+  ]
+}

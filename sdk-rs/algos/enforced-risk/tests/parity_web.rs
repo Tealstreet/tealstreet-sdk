@@ -113,6 +113,7 @@ fn reason_text(reason: AutoStopRefusalReason) -> &'static str {
         AutoStopRefusalReason::Unknown => "unknown",
         AutoStopRefusalReason::PastMaxLoss => "pastMaxLoss",
         AutoStopRefusalReason::NoFit => "noFit",
+        AutoStopRefusalReason::MinimumStopDistance => "minimumStopDistance",
         AutoStopRefusalReason::Liquidation => "liquidation",
         AutoStopRefusalReason::StopLimit => "stopLimit",
     }

@@ -26,6 +26,7 @@ pub const FAMILIES: &[&str] = &[
     "autoStopPrice",
     "autoStopBook",
     "autoStopOpening",
+    "autoStopMinimumDistance",
     "decideEntryStopAmend",
     "unknownBracketMessage",
     "beyondUnknownMessage",
@@ -130,7 +131,7 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
                 input.get("price").num(),
             ))
         }
-        "autoStopOpening" => {
+        "autoStopOpening" | "autoStopMinimumDistance" => {
             let side: PositionSide = input.get("side").read();
             let legs: Vec<Leg> = input.get("legs").read();
             let built = book::build(input.get("book"));

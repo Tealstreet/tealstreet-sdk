@@ -101,6 +101,12 @@ pub enum AccountOverride {
         exempt: Literal<true>,
         #[serde(
             default,
+            rename = "minStopDistancePct",
+            skip_serializing_if = "Option::is_none"
+        )]
+        min_stop_distance_pct: Option<f64>,
+        #[serde(
+            default,
             rename = "maxLossByKind",
             skip_serializing_if = "Option::is_none"
         )]
@@ -109,6 +115,12 @@ pub enum AccountOverride {
     Governed {
         #[serde(rename = "maxLoss")]
         max_loss: MaxLoss,
+        #[serde(
+            default,
+            rename = "minStopDistancePct",
+            skip_serializing_if = "Option::is_none"
+        )]
+        min_stop_distance_pct: Option<f64>,
         #[serde(
             default,
             rename = "maxLossByKind",
@@ -128,6 +140,8 @@ pub struct ModeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_loss_by_kind: Option<MaxLossByKind>,
     pub buffer_bps: f64,
+    #[serde(default = "default_min_stop_distance_pct")]
+    pub min_stop_distance_pct: f64,
     pub account_overrides: BTreeMap<String, AccountOverride>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_stop_loss: bool,
@@ -167,6 +181,8 @@ pub enum AccountPolicy {
 pub struct EnforcedPolicy {
     pub max_loss: MaxLoss,
     pub buffer_bps: f64,
+    #[serde(default = "default_min_stop_distance_pct")]
+    pub min_stop_distance_pct: f64,
 }
 
 pub const DEFAULT_ENFORCED_RISK_MAX_LOSS: MaxLoss =
@@ -174,6 +190,30 @@ pub const DEFAULT_ENFORCED_RISK_MAX_LOSS: MaxLoss =
 /// First-time fixed amount: this percent of the adjusted balance, in whole quote-currency units.
 pub const DEFAULT_ENFORCED_RISK_AMOUNT_PERCENT: f64 = 1.0;
 pub const DEFAULT_ENFORCED_RISK_BUFFER_BPS: f64 = 5.0;
+/// Percent of reference price; legacy settings get the same enabled floor.
+pub const DEFAULT_MIN_STOP_DISTANCE_PCT: f64 = 0.5;
+
+pub fn default_min_stop_distance_pct() -> f64 {
+    DEFAULT_MIN_STOP_DISTANCE_PCT
+}
+
+fn valid_min_stop_distance_pct(value: f64) -> bool {
+    value.is_finite() && value > 0.0 && value < 100.0
+}
+
+fn parse_min_stop_distance_pct(raw: Option<&Value>) -> Option<f64> {
+    number(raw).filter(|value| valid_min_stop_distance_pct(*value))
+}
+
+impl EnforcedPolicy {
+    pub fn minimum_stop_distance_pct(&self) -> f64 {
+        if valid_min_stop_distance_pct(self.min_stop_distance_pct) {
+            self.min_stop_distance_pct
+        } else {
+            DEFAULT_MIN_STOP_DISTANCE_PCT
+        }
+    }
+}
 /// Generous ceiling: a buffer is a slippage allowance, not a second max loss.
 pub const MAX_ENFORCED_RISK_BUFFER_BPS: f64 = 1_000.0;
 
@@ -189,6 +229,7 @@ pub fn default_enforced_risk_mode() -> ModeSettings {
         max_loss: DEFAULT_ENFORCED_RISK_MAX_LOSS,
         max_loss_by_kind: Some(by_kind),
         buffer_bps: DEFAULT_ENFORCED_RISK_BUFFER_BPS,
+        min_stop_distance_pct: DEFAULT_MIN_STOP_DISTANCE_PCT,
         account_overrides: BTreeMap::new(),
         auto_stop_loss: false,
     }
@@ -285,6 +326,7 @@ fn parse_override(raw: &Value) -> Option<AccountOverride> {
         let remembered = max_loss_by_kind.len() > 0;
         return Some(AccountOverride::Exempt {
             exempt: Literal,
+            min_stop_distance_pct: parse_min_stop_distance_pct(raw.get("minStopDistancePct")),
             max_loss_by_kind: remembered.then_some(max_loss_by_kind),
         });
     }
@@ -295,6 +337,7 @@ fn parse_override(raw: &Value) -> Option<AccountOverride> {
     let remembered = max_loss_by_kind.len() > 1;
     Some(AccountOverride::Governed {
         max_loss,
+        min_stop_distance_pct: parse_min_stop_distance_pct(raw.get("minStopDistancePct")),
         max_loss_by_kind: remembered.then_some(max_loss_by_kind),
     })
 }
@@ -331,6 +374,8 @@ pub fn with_enforced_risk_defaults(raw: &Value) -> ModeSettings {
         max_loss,
         max_loss_by_kind: Some(max_loss_by_kind),
         buffer_bps,
+        min_stop_distance_pct: parse_min_stop_distance_pct(raw.get("minStopDistancePct"))
+            .unwrap_or(DEFAULT_MIN_STOP_DISTANCE_PCT),
         account_overrides,
         auto_stop_loss: raw.get("autoStopLoss") == Some(&Value::Bool(true)),
     }
@@ -346,8 +391,19 @@ pub fn resolve_enforced_risk_account(settings: &ModeSettings, account: &str) -> 
         Some(AccountOverride::Governed { max_loss, .. }) => max_loss.clone(),
         None => settings.max_loss.clone(),
     };
+    let per_account = match settings.account_overrides.get(account) {
+        Some(AccountOverride::Governed {
+            min_stop_distance_pct,
+            ..
+        }) => *min_stop_distance_pct,
+        _ => None,
+    };
+    let min_stop_distance_pct = per_account
+        .filter(|value| valid_min_stop_distance_pct(*value))
+        .unwrap_or(settings.min_stop_distance_pct);
     AccountPolicy::Enforced(EnforcedPolicy {
         max_loss,
+        min_stop_distance_pct,
         buffer_bps: settings.buffer_bps,
     })
 }
@@ -391,4 +447,82 @@ pub fn frozen_max_loss_for(
     let value = number(entry.get("value")).filter(|value| is_positive_finite(*value))?;
     let from = parse_enforced_risk_max_loss(entry.get("from"))?;
     (from.kind() == current.kind() && from.value() == current.value()).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn percent(settings: &ModeSettings, account: &str) -> f64 {
+        let AccountPolicy::Enforced(policy) = resolve_enforced_risk_account(settings, account)
+        else {
+            panic!("governed account");
+        };
+        policy.minimum_stop_distance_pct()
+    }
+
+    #[test]
+    fn legacy_settings_and_policy_enable_the_default_floor() {
+        let settings = with_enforced_risk_defaults(&json!({"enabled":true}));
+        assert_eq!(settings.min_stop_distance_pct, 0.5);
+        assert_eq!(percent(&settings, "main"), 0.5);
+        let policy: EnforcedPolicy = serde_json::from_value(json!({
+            "maxLoss":{"kind":"amount","value":100}, "bufferBps":0
+        }))
+        .unwrap();
+        assert_eq!(policy.minimum_stop_distance_pct(), 0.5);
+    }
+
+    #[test]
+    fn account_floor_overrides_the_global_and_survives_exemption() {
+        let settings = with_enforced_risk_defaults(&json!({
+            "enabled":true,"minStopDistancePct":0.75,
+            "accountOverrides":{
+                "custom":{"maxLoss":{"kind":"amount","value":100},"minStopDistancePct":0.25},
+                "inherited":{"maxLoss":{"kind":"amount","value":100}},
+                "exempt":{"exempt":true,"minStopDistancePct":0.1}
+            }
+        }));
+        assert_eq!(percent(&settings, "main"), 0.75);
+        assert_eq!(percent(&settings, "custom"), 0.25);
+        assert_eq!(percent(&settings, "inherited"), 0.75);
+        assert_eq!(
+            resolve_enforced_risk_account(&settings, "exempt"),
+            AccountPolicy::Exempt
+        );
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["accountOverrides"]["exempt"]["minStopDistancePct"],
+            0.1
+        );
+    }
+
+    #[test]
+    fn invalid_floors_cannot_disable_the_policy() {
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(100),
+            json!(1000),
+            json!("0.1"),
+            json!(null),
+        ] {
+            let settings = with_enforced_risk_defaults(&json!({
+                "enabled":true,"minStopDistancePct":invalid,
+                "accountOverrides":{"main":{"maxLoss":{"kind":"amount","value":100},"minStopDistancePct":invalid}}
+            }));
+            assert_eq!(percent(&settings, "main"), DEFAULT_MIN_STOP_DISTANCE_PCT);
+        }
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, 100.0] {
+            let policy = EnforcedPolicy {
+                max_loss: MaxLoss::Amount { value: 100.0 },
+                buffer_bps: 0.0,
+                min_stop_distance_pct: invalid,
+            };
+            assert_eq!(
+                policy.minimum_stop_distance_pct(),
+                DEFAULT_MIN_STOP_DISTANCE_PCT
+            );
+        }
+    }
 }

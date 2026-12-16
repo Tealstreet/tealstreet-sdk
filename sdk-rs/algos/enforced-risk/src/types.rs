@@ -775,6 +775,7 @@ pub enum AutoStopNoneReason {
     Unknown,
     PastMaxLoss,
     NoFit,
+    MinimumStopDistance,
     Liquidation,
 }
 

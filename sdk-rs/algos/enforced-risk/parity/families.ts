@@ -27,7 +27,7 @@ import { genBook, genCandidate, genLegs } from './generate';
 /** One family: how to draw an input, and what the oracle answers for it. */
 export interface Family {
   readonly cases: number;
-  readonly input: (rng: Rng) => unknown;
+  readonly input: (rng: Rng, index: number) => unknown;
   readonly run: (input: never) => unknown;
 }
 

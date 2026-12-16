@@ -338,6 +338,28 @@ pub(crate) fn first_tick_past(price: f64, tick: f64, is_long: bool) -> f64 {
     }
 }
 
+/// Round away from price even where JS-compatible step rounding snaps a near-tick value back.
+pub(crate) fn minimum_stop_tick(reference: f64, tick: f64, is_long: bool, percent: f64) -> f64 {
+    let distance = reference * percent / 100.0;
+    let bound = if is_long {
+        reference - distance
+    } else {
+        reference + distance
+    };
+    let rounded = if is_long {
+        round_down_to_multiple(bound, tick)
+    } else {
+        round_up_to_multiple(bound, tick)
+    };
+    if is_long && rounded > bound {
+        round_to_nearest_multiple(rounded - tick, tick)
+    } else if !is_long && rounded < bound {
+        round_to_nearest_multiple(rounded + tick, tick)
+    } else {
+        rounded
+    }
+}
+
 /// TS: searchStopTick. The farthest fitting tick from `near` toward `far`; null when `near` does not
 /// fit. TS default: `fromNear` false.
 // ports JS `!(a > b)`, which NaN satisfies
@@ -350,6 +372,28 @@ pub(crate) fn search_stop_tick(
     fits_at: &dyn Fn(f64) -> bool,
     from_near: bool,
 ) -> Option<f64> {
+    if !near_bound.is_finite()
+        || !far_bound.is_finite()
+        || !tick.is_finite()
+        || tick <= 0.0
+        || if is_long {
+            far_bound > near_bound
+        } else {
+            far_bound < near_bound
+        }
+    {
+        return None;
+    }
+    let fits_at = |price: f64| {
+        price.is_finite()
+            && price > 0.0
+            && if is_long {
+                price <= near_bound && price >= far_bound
+            } else {
+                price >= near_bound && price <= far_bound
+            }
+            && fits_at(price)
+    };
     let mut near = near_bound;
     let mut far = far_bound;
     if !(near > 0.0) || !fits_at(near) {
@@ -429,4 +473,65 @@ pub(crate) fn search_stop_tick(
     } else {
         price
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimum_tick_rounds_away_for_fine_coarse_and_fractional_steps() {
+        for reference in [0.000012345, 1.2345, 100.0, 60_000.0] {
+            for tick in [0.00000001, 0.0001, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0] {
+                for percent in [0.1, 0.5, 0.75, 99.0] {
+                    for is_long in [false, true] {
+                        let at = minimum_stop_tick(reference, tick, is_long, percent);
+                        let distance = reference * percent / 100.0;
+                        let bound = if is_long {
+                            reference - distance
+                        } else {
+                            reference + distance
+                        };
+                        assert!(
+                            if is_long { at <= bound } else { at >= bound },
+                            "reference={reference}, tick={tick}, percent={percent}, long={is_long}, at={at}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_never_probes_or_returns_past_its_bounds() {
+        for from_near in [false, true] {
+            for is_long in [false, true] {
+                let (near, far) = if is_long {
+                    (99.5, 0.1)
+                } else {
+                    (100.5, 10_000.0)
+                };
+                let fits = |at: f64| {
+                    assert!(if is_long {
+                        at <= near && at >= far
+                    } else {
+                        at >= near && at <= far
+                    });
+                    if is_long {
+                        at >= near - 0.05
+                    } else {
+                        at <= near + 0.05
+                    }
+                };
+                assert_eq!(
+                    search_stop_tick(near, far, 0.1, is_long, &fits, from_near),
+                    Some(near)
+                );
+            }
+        }
+        assert_eq!(
+            search_stop_tick(0.0, 0.1, 0.1, true, &|_| panic!("no positive tick"), false),
+            None
+        );
+    }
 }

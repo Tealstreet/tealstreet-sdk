@@ -111,6 +111,7 @@ fn core_book(positions: Vec<Position>, orders: Vec<Order>) -> Book {
     book.policy = AccountPolicy::Enforced(EnforcedPolicy {
         max_loss: MaxLoss::PercentOfAdjustedBalance { value: 1.0 },
         buffer_bps: 5.0,
+        min_stop_distance_pct: crate::settings::DEFAULT_MIN_STOP_DISTANCE_PCT,
     });
     book.positions = positions;
     book.lot_step = Some(0.001);
@@ -313,7 +314,7 @@ fn maps_every_auto_stop_refusal_to_its_text() {
     ];
     for (reason, text) in cases {
         assert_eq!(
-            auto_stop_refusal(reason, "BTCUSDT", PositionSide::Short),
+            auto_stop_refusal(reason, "BTCUSDT", PositionSide::Short, 0.5),
             text
         );
     }
@@ -506,4 +507,190 @@ fn a_tightened_book_puts_the_traders_stops_back() {
     );
     assert_eq!(tightened.orders[0], core.orders[0]);
     assert!(Rc::ptr_eq(&tightened.orders[1], &book.orders[1]));
+}
+
+#[test]
+fn minimum_distance_caps_adds_across_tick_sizes_and_rounding_edges() {
+    let fixtures: serde_json::Value =
+        serde_json::from_str(include_str!("../../parity/minimumStopDistanceCases.json")).unwrap();
+    for tick in fixtures["ticks"].as_array().unwrap() {
+        let tick = tick.as_f64().unwrap();
+        for offset in fixtures["offsets"].as_array().unwrap() {
+            let reference = f64::max(100.0, tick * 20_000.0) + offset.as_f64().unwrap() * tick;
+            for side in [PositionSide::Long, PositionSide::Short] {
+                for scene in fixtures["scenes"].as_array().unwrap() {
+                    let name = scene["name"].as_str().unwrap();
+                    let requested = scene["requestedSize"].as_f64().unwrap();
+                    let lot = scene["lot"].as_f64().unwrap();
+                    let mut book = core_book(
+                        vec![open_position(side, 1.0, reference)],
+                        vec![stop_order(
+                            "auto",
+                            side,
+                            reference
+                                * if side == PositionSide::Long {
+                                    0.95
+                                } else {
+                                    1.05
+                                },
+                            0.0,
+                        )],
+                    );
+                    book.reference_price = Some(reference);
+                    book.ctx.market.precision = Precision {
+                        price: tick,
+                        amount: lot,
+                    };
+                    book.ctx.market.taker_fee = Some(0.0);
+                    book.lot_step = Some(lot);
+                    book.policy = AccountPolicy::Enforced(EnforcedPolicy {
+                        max_loss: MaxLoss::Amount {
+                            value: reference * 0.05,
+                        },
+                        buffer_bps: 0.0,
+                        min_stop_distance_pct: 0.5,
+                    });
+                    let legs = vec![Leg {
+                        price: reference,
+                        native_size: requested,
+                        market_filled: true,
+                        trigger: None,
+                    }];
+                    let options = AutoStopOpeningOptions {
+                        stop_order_id: Some("auto".into()),
+                        ..Default::default()
+                    };
+                    let result = auto_stop_opening(&book, side, &legs, &options);
+                    if name == "minimum-refuses-one-lot" {
+                        assert!(
+                            matches!(
+                                result,
+                                AutoStopOpening::None(AutoStopNone {
+                                    reason: AutoStopNoneReason::MinimumStopDistance
+                                })
+                            ),
+                            "{name}, {side:?}, tick={tick}, reference={reference}, {result:?}"
+                        );
+                        continue;
+                    }
+                    let AutoStopOpening::Price(at) = result else {
+                        panic!("{name}, {side:?}, tick={tick}: {result:?}");
+                    };
+                    let boundary = reference
+                        + if side == PositionSide::Long {
+                            -reference * 0.005
+                        } else {
+                            reference * 0.005
+                        };
+                    assert!(
+                        if side == PositionSide::Long {
+                            at.price <= boundary
+                        } else {
+                            at.price >= boundary
+                        },
+                        "{side:?} tick={tick}, {at:?}"
+                    );
+                    assert_eq!((at.sent_size / lot).fract(), 0.0);
+                    if name == "far-stop-add" {
+                        assert_eq!(at.sent_size, requested);
+                        assert!((at.price - reference).abs() > reference * 0.005);
+                    } else {
+                        assert!(at.sent_size > 0.0 && at.sent_size < requested, "{at:?}");
+                        let mut next = legs.clone();
+                        next[0].native_size = at.sent_size + lot;
+                        assert!(
+                            !matches!(auto_stop_opening(&book, side, &next, &options), AutoStopOpening::Price(next) if next.sent_size > at.sent_size),
+                            "a larger lot must not fit"
+                        );
+                    }
+                    let candidate = Candidate {
+                        side: if side == PositionSide::Long {
+                            OrderSide::Buy
+                        } else {
+                            OrderSide::Sell
+                        },
+                        legs: at.legs.clone(),
+                        attached_stop: Some(at.price),
+                        ..market_buy(reference, requested)
+                    };
+                    assert!(matches!(
+                        crate::decide_enforced_risk(
+                            &auto_stop_book(&book, side, at.price),
+                            &candidate
+                        ),
+                        Decision::Fits(_) | Decision::Allow { .. }
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn minimum_distance_refusal_names_the_account_floor() {
+    let stop = Order {
+        client_order_id: Some("tsaslownaaaaaaaaaaaaaa".into()),
+        ..stop_order("auto", PositionSide::Long, 95.0, 0.0)
+    };
+    let mut book = core_book(
+        vec![open_position(PositionSide::Long, 1.0, 100.0)],
+        vec![stop],
+    );
+    book.reference_price = Some(100.0);
+    book.ctx.market.precision = Precision {
+        price: 0.01,
+        amount: 10.0,
+    };
+    book.ctx.market.taker_fee = Some(0.0);
+    book.lot_step = Some(10.0);
+    book.policy = AccountPolicy::Enforced(EnforcedPolicy {
+        max_loss: MaxLoss::Amount { value: 5.0 },
+        buffer_bps: 0.0,
+        min_stop_distance_pct: 0.75,
+    });
+    let result = decide_enforced_risk_opening(
+        &state(),
+        &book,
+        &market_buy(100.0, 1000.0),
+        GateMode::Cap,
+        true,
+        options(),
+        &[],
+        T0,
+    );
+    let OpeningDecision::Refuse { reason, message } = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(reason, AutoStopRefusalReason::MinimumStopDistance);
+    assert!(
+        message.text.contains("minimum stop distance of 0.75%"),
+        "{}",
+        message.text
+    );
+    assert_eq!(message.params["percent"], messages::Param::Number(0.75));
+    assert!(!past_max_loss_alone(&book, PositionSide::Long));
+}
+
+#[test]
+fn liquidation_cannot_pull_a_stop_inside_the_minimum() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let mut book = core_book(vec![open_position(side, 1.0, 100.0)], vec![]);
+        book.reference_price = Some(100.0);
+        book.ctx.market.precision.price = 0.01;
+        let options = AutoStopOptions {
+            liquidation_price: Some(if side == PositionSide::Long {
+                99.9
+            } else {
+                100.1
+            }),
+            liquidation_buffer_bps: Some(0.0),
+            ..Default::default()
+        };
+        assert!(matches!(
+            auto_stop_price(&book, side, &options),
+            AutoStopOrRefused::None(AutoStopNone {
+                reason: AutoStopNoneReason::Liquidation
+            })
+        ));
+    }
 }

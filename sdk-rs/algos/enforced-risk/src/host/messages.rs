@@ -506,6 +506,27 @@ pub fn risk_side(side: PositionSide) -> RuntimeMessage {
     }
 }
 
+/// An opening cannot spend more risk by pulling Auto SL inside this floor.
+pub fn auto_minimum_stop_distance(percent: f64) -> RuntimeMessage {
+    runtime(
+        "trade.enforced-risk-runtime-auto-minimum-stop-distance",
+        "Not even one lot fits within max loss at the minimum stop distance of {{percent}}% of price. Reduce the size or increase max loss.",
+        [("percent", Param::Number(percent))],
+    )
+}
+
+/// Preserve whether protection remains when a resident cannot price a stop outside the floor.
+pub fn minimum_distance_warning(percent: f64, protection: RuntimeMessage) -> RuntimeMessage {
+    runtime(
+        "trade.enforced-risk-runtime-auto-minimum-distance-warning",
+        "Auto SL cannot fit the minimum stop distance of {{percent}}% of price within max loss. {{protection}}",
+        [
+            ("percent", Param::Number(percent)),
+            ("protection", protection.into()),
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -42,6 +42,7 @@ fn runs_only_with_the_mode_and_switch_on_a_perp_and_a_venue() {
         ACCOUNT.into(),
         AccountOverride::Exempt {
             exempt: Literal,
+            min_stop_distance_pct: None,
             max_loss_by_kind: None,
         },
     );

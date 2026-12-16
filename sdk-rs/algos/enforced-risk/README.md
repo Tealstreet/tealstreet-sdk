@@ -77,3 +77,32 @@ needs this crate imported there first, so it lands after the import (TEAL-657).
 
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.
+
+## Minimum Auto SL distance (TEAL-737)
+
+`ModeSettings.minStopDistancePct` and the resolved `EnforcedPolicy` default to
+**0.5% of the current reference price**, including settings written before the
+field existed. A governed account can override it alongside max loss. Valid
+values are finite and strictly between 0 and 100; invalid stored values use the
+global setting or default. Exempt accounts retain their remembered override.
+
+The closest Auto SL tick is the farther of the tick strictly past every entry
+and the minimum-distance boundary rounded away from the reference price. The
+budget sizes openings at that boundary, including the position, working entries,
+fees and buffer. A smaller whole-lot add is sent when it fits; when even the
+smallest add would require crossing the boundary, `minimumStopDistance` names
+that refusal. It is distinct from a position already past max loss, so it does
+not mark an otherwise valid position as excluded. Liquidation cannot override
+the minimum. Existing stop-edit policy still governs the trader's manual stops.
+
+`parity/minimumStopDistanceCases.json` holds inputs shared by the Rust functional
+checks and the `autoStopMinimumDistance` TS oracle family: long/short adds with a
+far stop, capped adds, and zero-lot refusals over fine, fractional and coarse ticks,
+including values just either side of a tick. No oracle outputs are checked in.
+The family uses every fixture deterministically even when its draw count is scaled.
+
+The TS oracle must acquire the same settings field/default/override, closest-tick
+bound, refusal reason and runtime message params in NX before parity can pass.
+This SDK change deliberately leaves the TS policy untouched; the companion also
+needs settings controls and translations for the runtime messages. Run the new
+family with `ENFORCED_RISK_PARITY_ONLY=autoStopMinimumDistance`.

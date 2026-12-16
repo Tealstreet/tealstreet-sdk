@@ -1205,7 +1205,24 @@ impl SidePass {
         let has_stop = orders
             .iter()
             .any(|o| is_working(o) && is_loss_stop_for(o, symbol, side));
-        let message = if stop_limit {
+        let message = if effective_reason == AutoStopRefusalReason::MinimumStopDistance {
+            let percent = match &plan.book.policy {
+                crate::settings::AccountPolicy::Enforced(policy) => {
+                    policy.minimum_stop_distance_pct()
+                }
+                _ => crate::settings::DEFAULT_MIN_STOP_DISTANCE_PCT,
+            };
+            let protection = if has_stop {
+                messages::auto_no_stop()
+            } else {
+                messages::auto_no_stop_none()
+            };
+            Some(messages::side_message(
+                symbol,
+                side,
+                messages::minimum_distance_warning(percent, protection),
+            ))
+        } else if stop_limit {
             Some(messages::auto_stop_limit_cancel(symbol, side))
         } else {
             none_warning(effective_reason, has_stop)

@@ -9,7 +9,7 @@ use safe_cex_num::{
     round_up_to_multiple,
 };
 
-use super::budget::{first_tick_past, search_stop_tick, ungoverned_market};
+use super::budget::{first_tick_past, minimum_stop_tick, search_stop_tick, ungoverned_market};
 use super::decide::{decide_with_bracket_only, exposure_of, scale_legs};
 use super::exposure::{
     conversion_ready, costs_ready, covers_every_entry, entry_side_of, is_working_opening_order,
@@ -321,6 +321,14 @@ pub(crate) fn search_auto_stop(
     };
     // Only the price that decides the answer names why nothing fit; a gate refusal no size changes
     // is returned as the gate's, so the host shows the gate's own message and actions.
+    let nearest_entry_tick = first_tick_past(deepest, tick, is_long);
+    let minimum_tick =
+        minimum_stop_tick(reference, tick, is_long, policy.minimum_stop_distance_pct());
+    let near = if is_long {
+        math_min(nearest_entry_tick, minimum_tick)
+    } else {
+        math_max(nearest_entry_tick, minimum_tick)
+    };
     let failed = |at: f64| -> SearchedAutoStop {
         let decisions = decisions.borrow();
         let decision = decisions
@@ -335,15 +343,20 @@ pub(crate) fn search_auto_stop(
                 reason: refuse.reason,
             });
         }
+        drop(decisions);
         if unknown_at.borrow().iter().any(|price| same_key(*price, at)) {
             return SearchedAutoStop::none(Reason::Unknown);
         }
+        let minimum_limited = near != nearest_entry_tick && fits_at(nearest_entry_tick);
         SearchedAutoStop::None {
-            reason: Reason::NoFit,
+            reason: if minimum_limited {
+                Reason::MinimumStopDistance
+            } else {
+                Reason::NoFit
+            },
             nearest: Some(at),
         }
     };
-    let near = first_tick_past(deepest, tick, is_long);
     // rounded toward the market, so the far bound is itself a tick
     let far = if is_long {
         tick
@@ -351,7 +364,7 @@ pub(crate) fn search_auto_stop(
         round_down_to_multiple(reference * 100.0, tick)
     };
     let found = if nearest_only {
-        fits_at(near).then_some(near)
+        (valid_price(Some(near)) && fits_at(near)).then_some(near)
     } else {
         search_stop_tick(near, far, tick, is_long, &fits_at, from_near)
     };
@@ -785,7 +798,10 @@ pub fn auto_stop_opening(
         return close_only();
     }
     // a trade past its max loss fits no size, so it is not searched
-    if whole_reason != Some(AutoStopNoneReason::NoFit) {
+    if !matches!(
+        whole_reason,
+        Some(AutoStopNoneReason::NoFit | AutoStopNoneReason::MinimumStopDistance)
+    ) {
         return whole;
     }
     let lot_step = match book.lot_step {
@@ -864,7 +880,23 @@ pub fn auto_stop_opening(
         legs: best_legs,
     }) = found
     else {
-        return if closing > 0.0 { close_only() } else { whole };
+        return if closing > 0.0 {
+            close_only()
+        } else {
+            match with_no_fit_reason(
+                book,
+                side,
+                &with_legs(options, Some(scaled(1.0))),
+                at(&scaled(1.0), true, false),
+            ) {
+                AutoStopOrRefused::None(none)
+                    if none.reason == AutoStopNoneReason::MinimumStopDistance =>
+                {
+                    AutoStopOpening::None(none)
+                }
+                _ => whole,
+            }
+        };
     };
     let sent_size = best_legs
         .iter()

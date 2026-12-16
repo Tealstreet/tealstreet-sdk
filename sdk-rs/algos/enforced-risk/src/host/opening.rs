@@ -22,6 +22,7 @@ pub enum AutoStopRefusalReason {
     Unknown,
     PastMaxLoss,
     NoFit,
+    MinimumStopDistance,
     Liquidation,
     StopLimit,
 }
@@ -34,6 +35,7 @@ impl From<AutoStopNoneReason> for AutoStopRefusalReason {
             AutoStopNoneReason::Unknown => AutoStopRefusalReason::Unknown,
             AutoStopNoneReason::PastMaxLoss => AutoStopRefusalReason::PastMaxLoss,
             AutoStopNoneReason::NoFit => AutoStopRefusalReason::NoFit,
+            AutoStopNoneReason::MinimumStopDistance => AutoStopRefusalReason::MinimumStopDistance,
             AutoStopNoneReason::Liquidation => AutoStopRefusalReason::Liquidation,
         }
     }
@@ -44,6 +46,7 @@ pub fn auto_stop_refusal(
     reason: AutoStopRefusalReason,
     symbol: &str,
     side: PositionSide,
+    min_stop_distance_pct: f64,
 ) -> RuntimeMessage {
     match reason {
         AutoStopRefusalReason::NotEnforced => messages::auto_market(),
@@ -51,6 +54,9 @@ pub fn auto_stop_refusal(
         AutoStopRefusalReason::Unknown => messages::auto_data(),
         AutoStopRefusalReason::PastMaxLoss => messages::auto_past_max_loss(),
         AutoStopRefusalReason::NoFit => messages::auto_no_fit(),
+        AutoStopRefusalReason::MinimumStopDistance => {
+            messages::auto_minimum_stop_distance(min_stop_distance_pct)
+        }
         AutoStopRefusalReason::Liquidation => messages::auto_liquidation(),
         AutoStopRefusalReason::StopLimit => {
             messages::not_sent(messages::auto_stop_limit_cancel(symbol, side))
@@ -230,7 +236,17 @@ pub fn decide_enforced_risk_opening(
                 let reason = AutoStopRefusalReason::from(none.reason);
                 return OpeningDecision::Refuse {
                     reason,
-                    message: auto_stop_refusal(reason, symbol, side),
+                    message: auto_stop_refusal(
+                        reason,
+                        symbol,
+                        side,
+                        match &core_book.policy {
+                            crate::settings::AccountPolicy::Enforced(policy) => {
+                                policy.minimum_stop_distance_pct()
+                            }
+                            _ => crate::settings::DEFAULT_MIN_STOP_DISTANCE_PCT,
+                        },
+                    ),
                 };
             }
         }

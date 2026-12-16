@@ -164,6 +164,7 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
         policy: AccountPolicy::Enforced(EnforcedPolicy {
             max_loss,
             buffer_bps: 5.0,
+            min_stop_distance_pct: crate::settings::DEFAULT_MIN_STOP_DISTANCE_PCT,
         }),
         adjusted_balance: 10_000.0,
         positions: Vec::new(),
