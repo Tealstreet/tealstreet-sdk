@@ -4206,8 +4206,9 @@ fn amend_mismatch(response: &Response<'_>, expected: &AmendCheck) -> Option<Read
         return Some(ReadBackFault::Ended(row.state.to_string()));
     }
     // An order that filled as edited proves the edit; one that filled otherwise lost to the fill.
+    // A leg edit reads its entry, whose fill is not the leg's: that stays a mismatch to check.
     let differs = |found: String| {
-        Some(if &*row.state == "filled" {
+        Some(if &*row.state == "filled" && expected.leg.is_none() {
             ReadBackFault::Filled(found)
         } else {
             ReadBackFault::Differs(found)

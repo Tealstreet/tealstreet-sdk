@@ -1764,3 +1764,23 @@ fn a_move_after_a_partial_fill_at_the_old_price_is_not_called_filled() {
     unconfirmed(&h, "price reads 60000, expected 61000");
     assert!(!failure(&h).unwrap().message.contains("filled before"));
 }
+
+/// An attached stop is edited through its entry and read back from it: the entry filling
+/// is not the stop filling. The stop may still protect the position, so it stays an
+/// unconfirmed edit to check (review of #4371).
+#[test]
+fn an_attached_stop_edit_whose_entry_filled_is_not_called_filled() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    every_read(
+        &mut h,
+        "order-detail",
+        200,
+        r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","filledSize":"10","state":"filled","tpTriggerPrice":"65000","slTriggerPrice":"55000"}}"#,
+    );
+    unconfirmed(&h, "slTriggerPrice reads 55000, expected 56000");
+    assert!(!failure(&h).unwrap().message.contains("filled before"));
+    assert!(failure(&h).unwrap().message.contains("Check Open Orders"));
+}

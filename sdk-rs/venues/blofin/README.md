@@ -92,7 +92,8 @@ on the orders channel (`amendResult` -1); order-detail reads the order `filled` 
 old price (live 2026-12-16 on BTC-USDT, Sentry ETG). That read is final: it is not read
 again and reports that the order filled before the edit applied, kind Rejected, with
 the accepted write kept in the journal. An order that filled at its new price proves the
-edit. The orders channel can also push a transient row showing the new price on the
+edit. An attached leg's edit reads its entry, and the entry filling is not the leg
+filling: that read stays an unconfirmed edit to check. The orders channel can also push a transient row showing the new price on the
 filled order before the `-1` row, so a frame is never taken as proof of an edit.
 
 An in-place edit whose read-back matches completes with the edited order's id, which
