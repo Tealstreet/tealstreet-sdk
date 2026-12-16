@@ -22,3 +22,7 @@ a value is unchanged.
 `Options::builder_fee_exempt` (set only by the registry's `builderFeeExempt`, TEAL-571)
 drops the integrator `L2TxAttributes` and skips the fee gate's tier and approval reads.
 The signed `lbx1.` token path it replaced was removed. See `README.md` "Builder-fee exemptions".
+
+A candle read Lighter's edge (CloudFront/WAF) answers with a non-JSON 405 or 429 page is
+`RateLimited`, like the account and trading paths; the API itself answers a wrong method with 404
+(TEALSTREET-NEXT-E81/EX2).

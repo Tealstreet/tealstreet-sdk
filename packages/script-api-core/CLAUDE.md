@@ -1492,13 +1492,24 @@ outward. Rules worth knowing:
   an entry filling after that opens unprotected (round 16). Because every stop
   sits at one price, a position-scoped attached stop (Phemex, HyroTrader) is
   equivalent to an order-scoped one for this feature.
-- **Every loss-side stop on the side is walked at `p`, never its own trigger.**
-  The host moves them all there (attached children such as Bybit's
-  `__stop_loss` rows, sized and manual stops), so `autoStopPrice` drops them
-  and walks the one whole stop. Walking a closer one at its own trigger let
-  the search run outward and land past the max loss once the host moved it.
+- **Auto stop loss owns one stop per side, by tag; every other stop is the
+  trader's and never moves** (Sam, TEAL-645, 2026-12-15). Hosts pass
+  `ownsStop` (with `stopOrderId`), which only narrows the loss-side stops (a
+  profit-side take profit it accepts is never owned, or its limit would read
+  as an owned stop-limit): owned stops are dropped and the one whole
+  stop walked at `p`, while the trader's stay in the walk at their own trigger
+  and size, so a nearer partial one lets `p` sit farther within the max loss.
+  `ownsEntryBracket` likewise limits `entryBracketsAt` to the entries auto stop
+  loss sent; a trader's entry keeps its own bracket. **Omitted, every loss-side
+  stop and entry is owned** (the pre-TEAL-645 rule): a closer stop walked at its
+  own trigger let the search land past the max loss once the host moved it too.
   **An owned stop-limit makes the price `unknown`**: the walk prices one
   market stop, while a host move changes only the trigger and keeps the limit.
+  A trader's stop-limit is walked as one. Ownership is read in
+  `autoStopOwns`/`autoStopHeld` and the walk's `modelTrade`: a merge that
+  drops it there still typechecks and silently owns every stop again (CHANGES
+  of 6e1398c2). An opening (`candidateLegs`) is priced on `autoStopBook`,
+  which reads neither option yet and moves every looser guarding stop.
 - **The max loss is frozen per side at trade open** (`book.frozenMaxLoss`,
   stored by the host as `trade.enforcedRiskAutoStopFrozen` through
   `frozenMaxLossFor`). A frozen value applies only while its recorded

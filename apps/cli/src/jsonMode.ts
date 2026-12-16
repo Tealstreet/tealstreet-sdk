@@ -12,6 +12,8 @@ let documentEmitted = false;
 let pendingWrite: Promise<void> = Promise.resolve();
 let emittedFailed = false;
 export const isJsonDocumentEmitted = () => documentEmitted;
+/** The exit a run owes once its stdout is gone: a failure document already out still fails it. */
+export const jsonExitCode = () => (documentEmitted && emittedFailed ? 1 : 0);
 
 /**
  * The one document a `--json` run writes to stdout. Never routed through
