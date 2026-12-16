@@ -51,7 +51,6 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 mod managed_http;
-mod planned_stops;
 mod store_frames;
 use managed_http::{HttpPacket, HttpPhaseOut};
 

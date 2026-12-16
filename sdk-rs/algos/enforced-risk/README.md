@@ -5,8 +5,10 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 (no clock, threads or I/O: callers pass `now`), builds for wasm32, and reaches
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
 policy book from an `AlgoStore`). The web's planned-stop host uses
-`WasmPlannedStops` from the pinned venue wasm for hold decisions, resting-entry
-capabilities and page state. The host applies effects to settings and notifications.
+`WasmPlannedStops` from the standalone `planned_stop_policy` wasm for hold decisions,
+resting-entry capabilities and page state. The browser loads the policy independently
+of venue engines. Its files are carried and hash-pinned with the Bybit family.
+The host applies effects to settings and notifications.
 The full risk gate and resident maintainer cutovers remain later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                      |

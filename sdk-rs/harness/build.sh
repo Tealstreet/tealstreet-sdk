@@ -19,8 +19,8 @@ if [[ $# -eq 3 && $1 == --venue && $3 == --mutation-barriers ]]; then
   mutation_barriers=true
   set -- "$1" "$2"
 fi
-if [[ $# -gt 0 && ! ( $# -eq 2 && $1 == --venue ) && ! ( $# -eq 1 && $1 == --families ) ]]; then
-  echo "Usage: $0 [--venue VENUE [--mutation-barriers] | --families] [--bingx-spot-replay]" >&2
+if [[ $# -gt 0 && ! ( $# -eq 2 && $1 == --venue ) && ! ( $# -eq 1 && ( $1 == --families || $1 == --planned-stop-policy ) ) ]]; then
+  echo "Usage: $0 [--venue VENUE [--mutation-barriers] | --families | --planned-stop-policy] [--bingx-spot-replay]" >&2
   exit 2
 fi
 # WASM-only size profiles. Native release profiles in Cargo.toml stay unchanged.
@@ -112,11 +112,26 @@ bind() {
   optimize "$2/safe_cex_wasm_bg.wasm"
   echo '{"type":"commonjs"}' > "$2/package.json"
 }
+# Ship a separately loaded policy alongside the pinned Bybit family files.
+build_planned_stop_policy() {
+  local out=hosts/wasm/pkg/web/bybit
+  cargo build --locked --release -p safe-cex-enforced-risk --target wasm32-unknown-unknown \
+    --features wasm-host --example planned_stop_policy --config 'profile.release.opt-level="z"'
+  wasm-bindgen --remove-name-section --remove-producers-section --target web --out-dir "$out" \
+    "$target_dir/wasm32-unknown-unknown/release/examples/planned_stop_policy.wasm"
+  optimize "$out/planned_stop_policy_bg.wasm"
+  node --test harness/planned-stop-policy.integration.mjs
+}
+
 cd "$(dirname "$0")/.."
 target_dir="${CARGO_TARGET_DIR:-target}"
 # macOS strips DYLD_* from inherited environments; rust-lld needs the toolchain's libLLVM.
 if [[ $(uname) == Darwin ]]; then
   export DYLD_LIBRARY_PATH="$(rustc --print sysroot)/lib"
+fi
+if [[ ${1:-} == --planned-stop-policy ]]; then
+  build_planned_stop_policy
+  exit 0
 fi
 if [[ ${1:-} == --families ]]; then
   # Assigned first so a failing node fails the build instead of looping over nothing.
@@ -126,6 +141,7 @@ if [[ ${1:-} == --families ]]; then
     cargo build "${build_args[@]}"
     bind "hosts/wasm/pkg/web/$family" "hosts/wasm/pkg/node/$family"
   done
+  build_planned_stop_policy
   exit 0
 fi
 # safe-cex-wasm performs the fat-LTO link, so its "z" sets the whole module's
@@ -138,3 +154,4 @@ if [[ ${1:-} == --venue ]]; then family_args "$2"; fi
 if [[ $bingx_spot_replay == true ]]; then build_args+=(--features bingx-spot-replay); fi
 cargo build "${build_args[@]}"
 bind hosts/wasm/pkg/web hosts/wasm/pkg/node
+if [[ ${family:-} == bybit ]]; then build_planned_stop_policy; fi

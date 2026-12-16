@@ -68,13 +68,6 @@ export class WasmEngine implements WasmEngineLike {
   free(): void;
 }
 
-/** Pure enforced-risk decisions and planned-stop state for one page. */
-export class WasmPlannedStops {
-  constructor();
-  command(json: string): string;
-  free(): void;
-}
-
 /** Bytes of wasm linear memory currently reserved. */
 export function wasmMemoryBytes(): number;
 
