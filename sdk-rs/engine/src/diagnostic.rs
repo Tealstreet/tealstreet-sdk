@@ -191,8 +191,9 @@ fn redact_named(text: &str) -> String {
     out
 }
 
-/// Scrubs diagnostic text; the captured authentication subject is separate.
-fn scrub_text(text: &str) -> String {
+/// Scrubs plain diagnostic text without parsing it as JSON, the smaller path
+/// for wasm callers; the captured authentication subject is separate.
+pub fn scrub_text(text: &str) -> String {
     if text.contains("PRIVATE KEY-----") {
         return "[redacted private key]".into();
     }

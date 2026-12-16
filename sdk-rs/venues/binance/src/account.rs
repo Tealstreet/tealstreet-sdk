@@ -844,7 +844,7 @@ impl BinanceFutures {
                 if self.private.socket == Some(socket) {
                     let reason = format!(
                         "{rejected}; Binance server time unavailable: {}",
-                        safe_cex_engine::diagnostic::scrub(&error.message)
+                        safe_cex_engine::diagnostic::scrub_text(&error.message)
                     );
                     self.fail_spot_stream(cx, &reason);
                 }
@@ -3100,7 +3100,7 @@ fn spot_rejection(envelope: &SpotEnvelope<'_>) -> String {
             format!(
                 "rejected: {} {}",
                 error.code,
-                safe_cex_engine::diagnostic::scrub(message.trim())
+                safe_cex_engine::diagnostic::scrub_text(message.trim())
             )
         }
         None if envelope.status == Some(200) => {
