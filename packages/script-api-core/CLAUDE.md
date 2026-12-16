@@ -1574,6 +1574,20 @@ outward. Rules worth knowing:
   brackets that bind, and `blockedBy` is absent: named, the trader's
   bracketed entries read as "move the entry nearer", which only made each
   fill nearer its unmoved bracket (review of NX #11708).
+- **The auto stop keeps a minimum distance (TEAL-737).** More size moves the
+  stop closer, so with no floor a large add could pull it to a tick from the
+  market. The enforced policy's `minStopDistancePct` (setting
+  `trade.enforcedRiskMode.minStopDistancePct`, per-account override beside the
+  max loss, default 0.5, 0 to 50, 0 is none) moves the search's nearest tick to
+  that percent past the deepest of the market and the side's entries, rounded
+  away from the market. It is measured from the entry too, because that is
+  where the stop sits once the entry fills. `autoStopOpening` then caps an add
+  to the size whose stop sits at the floor, and where the floor is what binds
+  `blockedBy` is `minDistance` with the floor's tick and `percent`. **The
+  policy field is optional and absent means no floor**, so policies built
+  before it (and the core's fixtures) price as before. The default is applied
+  by `withEnforcedRiskDefaults` and `resolveEnforcedRiskAccount`, so every host
+  that resolves its policy from settings gets it on.
 - **An opening is priced by the gate itself (TEAL-621).** With
   `candidateLegs`, each searched price asks the gate's own decision
   (`decideOpening` with `exactOpening`) whether the order fits on

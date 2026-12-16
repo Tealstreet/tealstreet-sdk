@@ -791,3 +791,59 @@ describe('autoStopPrice tells a trade past its max loss from an order too big', 
     });
   });
 });
+
+// TEAL-737: more size moves the auto stop closer, so with no floor a large add could pull it to a tick from the market
+describe('auto stop loss keeps its minimum stop distance', () => {
+  const amount = { kind: 'amount' as const, value: 1_000 };
+  const floored = (book: EnforcedRiskBook, percent = 0.5): EnforcedRiskBook =>
+    book.policy.kind === 'enforced' ? { ...book, policy: { ...book.policy, minStopDistancePct: percent } } : book;
+  // 0.5% of 60,000 past the market, and of 59,000 past the entry, on the tick
+  const floorAt = { [Long]: 59_700, [Short]: 60_300 } as const;
+  const priceOf = (result: { kind: string; price?: number }) => (result.kind === 'price' ? result.price : undefined);
+
+  it.each([Long, Short])('leaves a stop already past the floor where it is (%s)', (side) => {
+    const book = enforcedRiskBook({ maxLoss: amount, ...kept(side, 0.1, 60_000) });
+    const free = autoStopPrice(book, side);
+    expect(free.kind).toBe('price');
+    expect(autoStopPrice(floored(book), side)).toEqual(free);
+  });
+
+  it.each([Long, Short])('caps an add whose stop would sit nearer than the floor (%s)', (side) => {
+    const book = enforcedRiskBook({ maxLoss: amount, ...kept(side, 0.1, 60_000) });
+    const huge = [{ price: 60_000, nativeSize: 100, marketFilled: true }];
+    const free = autoStopOpening(book, side, huge);
+    const capped = autoStopOpening(floored(book), side, huge);
+    if (free.kind !== 'price' || capped.kind !== 'price') throw new Error('expected both sized');
+    // without the floor the add takes the stop nearer than 0.5%; with it the size is cut until the stop sits there
+    expect(side === Long ? free.price > floorAt[side] : free.price < floorAt[side]).toBe(true);
+    expect(side === Long ? capped.price <= floorAt[side] : capped.price >= floorAt[side]).toBe(true);
+    expect(capped.sentSize).toBeLessThan(free.sentSize);
+    expect(capped.sentSize).toBeGreaterThan(0);
+  });
+
+  it.each([Long, Short])('names the floor where the trade alone needs a nearer stop (%s)', (side) => {
+    const book = enforcedRiskBook({ maxLoss: amount, ...kept(side, 5, 60_000) });
+    expect(autoStopPrice(book, side).kind).toBe('price');
+    const expected = {
+      kind: 'none',
+      reason: 'pastMaxLoss',
+      blockedBy: { kind: 'minDistance', price: floorAt[side], percent: 0.5 },
+    };
+    expect(autoStopPrice(floored(book), side)).toEqual(expected);
+    const oneLot = [{ price: 60_000, nativeSize: book.lotStep ?? 0.001, marketFilled: true }];
+    expect(autoStopOpening(floored(book), side, oneLot)).toEqual(expected);
+    // 0 is no floor
+    expect(autoStopPrice(floored(book, 0), side)).toEqual(autoStopPrice(book, side));
+  });
+
+  it('measures the floor from the deepest entry, where the stop sits once it fills', () => {
+    const book = enforcedRiskBook({ maxLoss: amount, orders: [limitEntry(Long, 59_000, 4, { stopLoss: 58_000 })] });
+    const free = priceOf(autoStopPrice(book, Long));
+    expect(free).toBeGreaterThan(58_705);
+    expect(autoStopPrice(floored(book), Long)).toEqual({
+      kind: 'none',
+      reason: 'pastMaxLoss',
+      blockedBy: { kind: 'minDistance', price: 58_705, percent: 0.5 },
+    });
+  });
+});

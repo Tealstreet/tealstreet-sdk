@@ -3820,12 +3820,12 @@ export type EnforcedRiskAutoStop =
 /**
  * What keeps the stop from sitting nearer, where even its nearest tick loses more than the max: one tick past the
  * market (`market`), or past the deepest entry on the side (`entry`: a resting entry or the order's own leg), since a
- * stop fires on a touch before an entry at its price fills. `price` is that market or entry price.
+ * stop fires on a touch before an entry at its price fills. `price` is that market or entry price. `minDistance`
+ * (TEAL-737): the policy's floor, `percent` past the deepest of those, sets the nearest tick; `price` is that tick.
  */
-export interface EnforcedRiskAutoStopBlock {
-  readonly kind: 'market' | 'entry';
-  readonly price: number;
-}
+export type EnforcedRiskAutoStopBlock =
+  | { readonly kind: 'market' | 'entry'; readonly price: number }
+  | { readonly kind: 'minDistance'; readonly price: number; readonly percent: number };
 
 /** A search's `noFit`, with the nearest tick a stop could sit at, where even that failed. Never returned. */
 interface NoFitAt {
@@ -3934,7 +3934,21 @@ const searchAutoStop = (
     (deep, price) => (isLong ? Math.min(deep, price) : Math.max(deep, price)),
     reference,
   );
-  const near = firstTickPast(deepest, tick, isLong);
+  // The policy's floor (TEAL-737): more size moves the stop closer, so without one an add could pull it to a tick from
+  // the market. Measured from the deepest entry too, which is where the stop sits once that entry fills.
+  const { minStopDistancePct } = policy;
+  const floorPct =
+    typeof minStopDistancePct === 'number' && validRate(minStopDistancePct) && minStopDistancePct < 100
+      ? minStopDistancePct
+      : 0;
+  const pastDeepest = firstTickPast(deepest, tick, isLong);
+  const floor =
+    floorPct > 0
+      ? isLong
+        ? roundDownToMultiple(deepest * (1 - floorPct / 100), tick)
+        : roundUpToMultiple(deepest * (1 + floorPct / 100), tick)
+      : pastDeepest;
+  const near = isLong ? Math.min(pastDeepest, floor) : Math.max(pastDeepest, floor);
   const owned = autoStopOwns(book, side, options.stopOrderId, options.ownsStop);
   // The walk prices the owned stops as one market stop at the price, while a host move changes only a trigger: a
   // stop-limit would keep its limit, exit there or rest unfilled past the market (review of #4207). Unknown until
@@ -3990,6 +4004,7 @@ const searchAutoStop = (
     if (at !== near) return undefined;
     const ownsAll = options.ownsStop === undefined && options.ownsEntryBracket === undefined;
     if (!ownsAll && fitsWith(at, {}).fits) return undefined;
+    if (near !== pastDeepest) return { kind: 'minDistance', price: near, percent: floorPct };
     return { kind: deepest === reference ? 'market' : 'entry', price: deepest };
   };
   // Only the price that decides the answer names why nothing fit. A gate refusal no size changes is returned as the

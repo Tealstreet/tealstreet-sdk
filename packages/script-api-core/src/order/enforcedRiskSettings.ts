@@ -19,7 +19,12 @@ export type EnforcedRiskMaxLossKind = EnforcedRiskMaxLoss['kind'];
 export type EnforcedRiskMaxLossByKind = Readonly<Partial<Record<EnforcedRiskMaxLossKind, number>>>;
 
 export type EnforcedRiskAccountOverride =
-  | { readonly maxLoss: EnforcedRiskMaxLoss; readonly maxLossByKind?: EnforcedRiskMaxLossByKind }
+  | {
+      readonly maxLoss: EnforcedRiskMaxLoss;
+      readonly maxLossByKind?: EnforcedRiskMaxLossByKind;
+      /** This account's auto stop floor, in place of the global one (TEAL-737). */
+      readonly minStopDistancePct?: number;
+    }
   /** An exempt account keeps its remembered values, so making it governed again restores them. */
   | { readonly exempt: true; readonly maxLossByKind?: EnforcedRiskMaxLossByKind };
 
@@ -30,6 +35,12 @@ export interface EnforcedRiskModeSettings {
   readonly maxLossByKind?: EnforcedRiskMaxLossByKind;
   /** Slippage assumed on market-filled legs, in basis points. */
   readonly bufferBps: number;
+  /**
+   * The nearest auto stop loss may sit, in percent of the price it sits past (TEAL-737): adding size moves the stop
+   * closer, and without a floor a large add could pull it to a tick from the market. 0 is no floor; absent is the
+   * default, which is on.
+   */
+  readonly minStopDistancePct?: number;
   /** Keyed by account name, like the per-account max-drawdown map. */
   readonly accountOverrides: Readonly<Record<string, EnforcedRiskAccountOverride>>;
   /**
@@ -67,12 +78,17 @@ export const DEFAULT_ENFORCED_RISK_AMOUNT_PERCENT = 1;
 export const DEFAULT_ENFORCED_RISK_BUFFER_BPS = 5;
 /** Generous ceiling: a buffer is a slippage allowance, not a second max loss. */
 export const MAX_ENFORCED_RISK_BUFFER_BPS = 1_000;
+/** On by default (TEAL-737): an add that needs its stop nearer than this is capped or refused. */
+export const DEFAULT_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT = 0.5;
+/** Inside the venue band auto stop loss already keeps (`AUTO_STOP_MAX_ADVERSE_MOVE_BPS`, 75%). */
+export const MAX_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT = 50;
 
 export const DEFAULT_ENFORCED_RISK_MODE: EnforcedRiskModeSettings = {
   enabled: false,
   maxLoss: DEFAULT_ENFORCED_RISK_MAX_LOSS,
   maxLossByKind: { [DEFAULT_ENFORCED_RISK_MAX_LOSS.kind]: DEFAULT_ENFORCED_RISK_MAX_LOSS.value },
   bufferBps: DEFAULT_ENFORCED_RISK_BUFFER_BPS,
+  minStopDistancePct: DEFAULT_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT,
   accountOverrides: {},
 };
 
@@ -94,6 +110,21 @@ export const enforcedRiskMaxLossValueError = (
   if (kind === 'percentOfAdjustedBalance' && value > 100) return 'overHundredPercent';
   return undefined;
 };
+
+export type EnforcedRiskMinStopDistanceError = 'required' | 'negative' | 'overMax';
+
+/** Why a value cannot be the auto stop floor: a percent in [0, `MAX_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT`]. */
+export const enforcedRiskMinStopDistanceError = (
+  value: number | null | undefined,
+): EnforcedRiskMinStopDistanceError | undefined => {
+  if (value === null || value === undefined || Number.isNaN(value)) return 'required';
+  if (value < 0) return 'negative';
+  if (!Number.isFinite(value) || value > MAX_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT) return 'overMax';
+  return undefined;
+};
+
+const parseMinStopDistance = (raw: unknown): number | undefined =>
+  typeof raw === 'number' && !enforcedRiskMinStopDistanceError(raw) ? raw : undefined;
 
 export const parseEnforcedRiskMaxLoss = (raw: unknown): EnforcedRiskMaxLoss | undefined => {
   if (!isRecord(raw) || typeof raw.value !== 'number') return undefined;
@@ -150,7 +181,12 @@ const parseOverride = (raw: unknown): EnforcedRiskAccountOverride | undefined =>
   if (!maxLoss) return undefined;
   // Only when it remembers the other kind too, so an override that never switched keeps its old shape
   const maxLossByKind = withEnforcedRiskMaxLossByKind(maxLoss, raw.maxLossByKind);
-  return Object.keys(maxLossByKind).length > 1 ? { maxLoss, maxLossByKind } : { maxLoss };
+  const minStopDistancePct = parseMinStopDistance(raw.minStopDistancePct);
+  return {
+    maxLoss,
+    ...(Object.keys(maxLossByKind).length > 1 ? { maxLossByKind } : {}),
+    ...(minStopDistancePct === undefined ? {} : { minStopDistancePct }),
+  };
 };
 
 /** Stored settings with defaults applied field by field; an invalid field falls back alone. */
@@ -184,6 +220,7 @@ export const withEnforcedRiskDefaults = (raw: unknown): EnforcedRiskModeSettings
     maxLoss,
     maxLossByKind: withEnforcedRiskMaxLossByKind(maxLoss, raw.maxLossByKind),
     bufferBps,
+    minStopDistancePct: parseMinStopDistance(raw.minStopDistancePct) ?? DEFAULT_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT,
     accountOverrides,
     ...(raw.autoStopLoss === true ? { autoStopLoss: true as const } : {}),
   };
@@ -193,7 +230,13 @@ export const withEnforcedRiskDefaults = (raw: unknown): EnforcedRiskModeSettings
 export type EnforcedRiskAccountPolicy =
   | { readonly kind: 'off' }
   | { readonly kind: 'exempt' }
-  | { readonly kind: 'enforced'; readonly maxLoss: EnforcedRiskMaxLoss; readonly bufferBps: number };
+  | {
+      readonly kind: 'enforced';
+      readonly maxLoss: EnforcedRiskMaxLoss;
+      readonly bufferBps: number;
+      /** Auto stop loss's floor (TEAL-737); absent is none, as for a policy built before it. */
+      readonly minStopDistancePct?: number;
+    };
 
 export const resolveEnforcedRiskAccount = (
   settings: EnforcedRiskModeSettings,
@@ -202,7 +245,13 @@ export const resolveEnforcedRiskAccount = (
   if (!settings.enabled) return { kind: 'off' };
   const override = Object.hasOwn(settings.accountOverrides, account) ? settings.accountOverrides[account] : undefined;
   if (override && 'exempt' in override) return { kind: 'exempt' };
-  return { kind: 'enforced', maxLoss: override?.maxLoss ?? settings.maxLoss, bufferBps: settings.bufferBps };
+  return {
+    kind: 'enforced',
+    maxLoss: override?.maxLoss ?? settings.maxLoss,
+    bufferBps: settings.bufferBps,
+    minStopDistancePct:
+      override?.minStopDistancePct ?? settings.minStopDistancePct ?? DEFAULT_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT,
+  };
 };
 
 export const plannedStopFor = (

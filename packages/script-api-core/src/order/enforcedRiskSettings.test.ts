@@ -4,6 +4,7 @@ import {
   DEFAULT_ENFORCED_RISK_MODE,
   enforcedRiskMaxLossValueError,
   enforcedRiskMaxLossValueFor,
+  enforcedRiskMinStopDistanceError,
   parseEnforcedRiskMaxLoss,
   plannedStopFor,
   resolveEnforcedRiskAccount,
@@ -11,12 +12,13 @@ import {
 } from './enforcedRiskSettings';
 
 describe('enforced risk settings', () => {
-  it('defaults to off at 1% of adjusted balance with a 5 bps buffer', () => {
+  it('defaults to off at 1% of adjusted balance with a 5 bps buffer and a 0.5% auto stop floor', () => {
     expect(withEnforcedRiskDefaults(undefined)).toEqual({
       enabled: false,
       maxLoss: { kind: 'percentOfAdjustedBalance', value: 1 },
       maxLossByKind: { percentOfAdjustedBalance: 1 },
       bufferBps: 5,
+      minStopDistancePct: 0.5,
       accountOverrides: {},
     });
     expect(withEnforcedRiskDefaults(null)).toBe(DEFAULT_ENFORCED_RISK_MODE);
@@ -39,6 +41,7 @@ describe('enforced risk settings', () => {
       maxLoss: { kind: 'percentOfAdjustedBalance', value: 1 },
       maxLossByKind: { percentOfAdjustedBalance: 1 },
       bufferBps: 12,
+      minStopDistancePct: 0.5,
       accountOverrides: {
         main: { maxLoss: { kind: 'amount', value: 250 } },
         scalps: { exempt: true },
@@ -147,11 +150,13 @@ describe('enforced risk settings', () => {
       kind: 'enforced',
       maxLoss: { kind: 'amount', value: 500 },
       bufferBps: 5,
+      minStopDistancePct: 0.5,
     });
     expect(resolveEnforcedRiskAccount(settings, 'renamed')).toEqual({
       kind: 'enforced',
       maxLoss: { kind: 'amount', value: 100 },
       bufferBps: 5,
+      minStopDistancePct: 0.5,
     });
   });
 
@@ -164,6 +169,33 @@ describe('enforced risk settings', () => {
     expect(JSON.parse(JSON.stringify(settings)).accountOverrides).toEqual(JSON.parse('{"__proto__":{"exempt":true}}'));
     expect(resolveEnforcedRiskAccount(settings, '__proto__')).toEqual({ kind: 'exempt' });
     expect(resolveEnforcedRiskAccount(settings, 'toString')).toMatchObject({ kind: 'enforced' });
+  });
+
+  it('reads the auto stop floor globally and per account, a bad value falling back alone (TEAL-737)', () => {
+    const settings = withEnforcedRiskDefaults({
+      enabled: true,
+      minStopDistancePct: 1.25,
+      accountOverrides: {
+        tight: { maxLoss: { kind: 'amount', value: 50 }, minStopDistancePct: 0 },
+        broken: { maxLoss: { kind: 'amount', value: 50 }, minStopDistancePct: 80 },
+      },
+    });
+    expect(settings.minStopDistancePct).toBe(1.25);
+    expect(settings.accountOverrides.broken).toEqual({ maxLoss: { kind: 'amount', value: 50 } });
+    expect(resolveEnforcedRiskAccount(settings, 'tight')).toMatchObject({ minStopDistancePct: 0 });
+    expect(resolveEnforcedRiskAccount(settings, 'broken')).toMatchObject({ minStopDistancePct: 1.25 });
+    expect(resolveEnforcedRiskAccount(settings, 'other')).toMatchObject({ minStopDistancePct: 1.25 });
+    for (const bad of [-0.1, 50.01, Infinity, Number.NaN, '1']) {
+      expect(withEnforcedRiskDefaults({ minStopDistancePct: bad }).minStopDistancePct).toBe(0.5);
+    }
+    // a settings value built before the floor existed still resolves to the default, which is on
+    const { minStopDistancePct: _, ...older } = settings;
+    expect(resolveEnforcedRiskAccount(older, 'other')).toMatchObject({ minStopDistancePct: 0.5 });
+    expect(enforcedRiskMinStopDistanceError(0)).toBeUndefined();
+    expect(enforcedRiskMinStopDistanceError(50)).toBeUndefined();
+    expect(enforcedRiskMinStopDistanceError(-1)).toBe('negative');
+    expect(enforcedRiskMinStopDistanceError(51)).toBe('overMax');
+    expect(enforcedRiskMinStopDistanceError(undefined)).toBe('required');
   });
 
   it('reads a planned stop per account, symbol and side', () => {

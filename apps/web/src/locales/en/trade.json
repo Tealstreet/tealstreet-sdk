@@ -3285,6 +3285,8 @@
     "enforced-risk-runtime-auto-past-max-loss-entry": "Not sent. This trade already uses all of its max loss: the stop can’t sit nearer than the resting entry at {{price}}. Cancelling or reducing that entry makes room, and reducing or closing still works.",
     "enforced-risk-runtime-auto-no-fit-market": "Not sent. To keep this trade within its max loss with even the smallest size of this order, the stop would have to cross the market at {{price}}.",
     "enforced-risk-runtime-auto-no-fit-entry": "Not sent. The stop can’t sit nearer than the entry at {{price}}, and even there the smallest size of this order takes this trade past its max loss. Cancelling that entry or moving it nearer the market makes room.",
+    "enforced-risk-runtime-auto-no-fit-min-distance": "Not sent. Even the smallest size of this order needs the stop closer than {{percent}}% to the price, and auto stop loss keeps it no nearer than {{price}}. The minimum stop distance is in the enforced risk settings.",
+    "enforced-risk-runtime-auto-past-max-loss-min-distance": "Not sent. This trade already uses all of its max loss with the stop {{percent}}% from the price, at {{price}}, the nearest auto stop loss keeps it. Reducing or closing still works, and the minimum stop distance is in the enforced risk settings.",
     "enforced-risk-precheck-auto-liquidation": "A new entry won’t send: with one more lot, the max-loss stop would sit past liquidation. Lower the leverage to add.",
     "enforced-risk-precheck-over-risked": "A new entry won’t send: this trade already risks more than your max loss.",
     "enforced-risk-precheck-exceeds": "A new entry won’t send: not even one more lot fits within your max loss.",
