@@ -574,6 +574,7 @@ fn auth_refusal(error: Option<&RawValue>) -> safe_cex_engine::VenueError {
 
     // Text fields do not affect admission of the code.
     let code = error
+        .filter(|raw| raw.get().starts_with('{'))
         .and_then(|raw| serde_json::from_str::<ReplyCode>(raw.get()).ok())
         .map(|reply| reply.code)
         .filter(|code| code.unsigned_abs() < 100_000_000);

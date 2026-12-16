@@ -367,6 +367,7 @@ fn rejected_auth_without_a_numeric_code_reports_no_venue_code() {
     for reply in [
         r#"{"error":{"code":"6012","message":"x"},"id":999,"result":null}"#,
         r#"{"error":{"code":12345678901,"message":"x"},"id":999,"result":null}"#,
+        r#"{"error":[6012],"id":999,"result":null}"#,
         r#"{"error":"invalid","id":999,"result":null}"#,
         r#"{"error":null,"id":999,"result":{"status":"failed"}}"#,
     ] {
