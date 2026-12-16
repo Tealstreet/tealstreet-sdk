@@ -3810,7 +3810,10 @@ export type EnforcedRiskAutoStop =
        * liquidation would cover every entry.
        */
       readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation';
-      /** Why no stop fits, on `noFit` and `pastMaxLoss` (TEAL-736). Absent on every other reason. */
+      /**
+       * Why no stop fits, on `noFit` and `pastMaxLoss` (TEAL-736), where the bound is what binds: even with every stop
+       * and entry bracket on the side at the nearest tick the trade loses more than the max. Absent otherwise.
+       */
       readonly blockedBy?: EnforcedRiskAutoStopBlock;
     };
 
@@ -3829,7 +3832,7 @@ interface NoFitAt {
   readonly kind: 'none';
   readonly reason: 'noFit';
   readonly nearest: number;
-  readonly blockedBy: EnforcedRiskAutoStopBlock;
+  readonly blockedBy?: EnforcedRiskAutoStopBlock;
 }
 
 /**
@@ -3931,6 +3934,7 @@ const searchAutoStop = (
     (deep, price) => (isLong ? Math.min(deep, price) : Math.max(deep, price)),
     reference,
   );
+  const near = firstTickPast(deepest, tick, isLong);
   const owned = autoStopOwns(book, side, options.stopOrderId, options.ownsStop);
   // The walk prices the owned stops as one market stop at the price, while a host move changes only a trigger: a
   // stop-limit would keep its limit, exit there or rest unfilled past the market (review of #4207). Unknown until
@@ -3952,28 +3956,41 @@ const searchAutoStop = (
   }
   const decisions = new Map<number, EnforcedRiskDecision>();
   const unknownAt = new Set<number>();
-  const fitsAt = (price: number) => {
+  const fitsWith = (price: number, owners: Pick<EnforcedRiskAutoStopOptions, 'ownsStop' | 'ownsEntryBracket'>) => {
     if (candidate) {
       const { decision } = decideWithBracketOnly(
-        autoStopBook(book, side, price, options.ownsEntryBracket),
+        autoStopBook(book, side, price, owners.ownsEntryBracket),
         { ...candidate, attachedStop: price },
         'cap',
         true,
       );
-      decisions.set(price, decision);
-      return decision.kind === 'allow' || decision.kind === 'fits';
+      return { fits: decision.kind === 'allow' || decision.kind === 'fits', decision, unknown: false };
     }
-    const held = autoStopHeld(book, side, price, options.stopOrderId, open, options.ownsStop);
+    const held = autoStopHeld(book, side, price, options.stopOrderId, open, owners.ownsStop);
     const model = modelTrade(held, side, policy, position, {
       entryBracketsAt: price,
-      ...(options.ownsEntryBracket ? { entryBracketsFor: options.ownsEntryBracket } : {}),
+      ...(owners.ownsEntryBracket ? { entryBracketsFor: owners.ownsEntryBracket } : {}),
     });
-    if (model.unknown) unknownAt.add(price);
-    return (
+    const fits =
       coversEveryEntry(model) &&
       Number.isFinite(model.committedLoss) &&
-      model.committedLoss <= model.maxLoss + LOSS_EPSILON
-    );
+      model.committedLoss <= model.maxLoss + LOSS_EPSILON;
+    return { fits, decision: undefined, unknown: Boolean(model.unknown) };
+  };
+  const fitsAt = (price: number) => {
+    const { fits, decision, unknown } = fitsWith(price, options);
+    if (decision) decisions.set(price, decision);
+    if (unknown) unknownAt.add(price);
+    return fits;
+  };
+  // The bound is named only where it is what binds (review of NX #11708): with every stop and entry bracket on the
+  // side at the nearest tick, the trader's too, it still loses more than the max. Where that fits, it is the stops and
+  // brackets the tighten leaves where they rest that bind, and moving or cancelling an entry for its price is no fix.
+  const blockedAt = (at: number): EnforcedRiskAutoStopBlock | undefined => {
+    if (at !== near) return undefined;
+    const ownsAll = options.ownsStop === undefined && options.ownsEntryBracket === undefined;
+    if (!ownsAll && fitsWith(at, {}).fits) return undefined;
+    return { kind: deepest === reference ? 'market' : 'entry', price: deepest };
   };
   // Only the price that decides the answer names why nothing fit. A gate refusal no size changes is returned as the
   // gate's, so the host shows the gate's own message and actions rather than "too big" or "data not loaded".
@@ -3983,15 +4000,10 @@ const searchAutoStop = (
       return { kind: 'refused', price: at, reason: decision.reason };
     }
     if (unknownAt.has(at)) return none('unknown');
-    const noFit: NoFitAt = {
-      kind: 'none',
-      reason: 'noFit',
-      nearest: at,
-      blockedBy: { kind: deepest === reference ? 'market' : 'entry', price: deepest },
-    };
+    const blockedBy = blockedAt(at);
+    const noFit: NoFitAt = { kind: 'none', reason: 'noFit', nearest: at, ...(blockedBy ? { blockedBy } : {}) };
     return noFit;
   };
-  const near = firstTickPast(deepest, tick, isLong);
   // rounded toward the market, so the far bound is itself a tick
   const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
   const found = nearestOnly ? (fitsAt(near) ? near : null) : searchStopTick(near, far, tick, isLong, fitsAt, fromNear);
@@ -4125,19 +4137,34 @@ const guardsSide = (order: Order, side: PositionSide) =>
   order.side === (side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy);
 
 /**
- * An entry's own bracket the host's tighten moves with its stops (TEAL-736): the stop it shows, or that its send or
- * amends reserved, looser than `price`, on an unfilled entry auto stop loss owns. A host reports an entry's attached
- * stop on its row (`stopLoss`, Bybit's leg folded in) or as a child stop row, and the tighten amends it to the price.
- * Left at the old bracket, every whole-position pricing of the side kept the old stop, so no add fit at any price. An
- * entry that may have filled, whose bracket an amend may have removed or nobody read, keeps its own (fail closed).
+ * Whether the host's tighten moves a resting entry's own bracket with its stops (TEAL-736): an unfilled entry whose
+ * attached stop the host shows, on its row (`stopLoss`, Bybit's leg folded in) or as a child stop row, and whose
+ * bracket is read. An entry that may have filled, whose bracket an amend may have removed or nobody read, keeps its
+ * own (fail closed). Which entries are auto stop loss's is the host's (`ownsEntryBracket`); a host pricing an entry
+ * at the stop the tighten moved it to asks this, so it moves exactly the entries `autoStopBook` does.
+ */
+export const autoStopEntryBracketMovable = (book: EnforcedRiskBook, side: PositionSide, order: Order): boolean => {
+  const shown =
+    validOrUndefined(order.stopLoss) !== undefined ||
+    book.orders.some((o) => o.parentId === order.id && guardsSide(o, side));
+  if (!shown || book.bracketStopOf?.(order) === null || book.bracketUnreadOf?.(order) || book.worstFillOf?.(order)) {
+    return false;
+  }
+  return order.filled === 0 || order.filled === undefined;
+};
+
+/**
+ * An entry's own bracket the tighten moves to `price`: a movable one (`autoStopEntryBracketMovable`) whose shown,
+ * reserved or known stop is looser. Left at the old bracket, every whole-position pricing of the side kept the old
+ * stop, so no add fit at any price.
  */
 const movesEntryBracket = (book: EnforcedRiskBook, side: PositionSide, price: number, order: Order) => {
-  const own = validOrUndefined(order.stopLoss);
-  const reserved = book.bracketStopOf?.(order);
-  const shown = own !== undefined || book.orders.some((o) => o.parentId === order.id && guardsSide(o, side));
-  if (!shown || reserved === null || book.bracketUnreadOf?.(order) || book.worstFillOf?.(order)) return false;
-  if (!(order.filled === 0 || order.filled === undefined)) return false;
-  const brackets = [own, reserved, ...(book.knownStopsOf?.(order) ?? [])];
+  if (!autoStopEntryBracketMovable(book, side, order)) return false;
+  const brackets = [
+    validOrUndefined(order.stopLoss),
+    book.bracketStopOf?.(order),
+    ...(book.knownStopsOf?.(order) ?? []),
+  ];
   return brackets.some((stop) => validPrice(stop) && (side === PositionSide.Long ? stop < price : stop > price));
 };
 
@@ -4173,16 +4200,24 @@ const autoStopTightened = (
     return moved;
   });
   if (originals.size === 0) return book;
+  // a hook the book lacks stays absent: some readers branch on whether the host supplied one
+  const { bracketUnreadOf, worstFillOf, entryStopReplacementOf, legOf } = book;
   return {
     ...book,
     orders,
     nativeRemaining: (order) => book.nativeRemaining(original(order)),
-    bracketStopOf: (order) => (movedEntries.has(order) ? price : book.bracketStopOf?.(original(order))),
-    knownStopsOf: (order) => (movedEntries.has(order) ? [price] : book.knownStopsOf?.(original(order))),
-    bracketUnreadOf: (order) => book.bracketUnreadOf?.(original(order)) === true,
-    worstFillOf: (order) => book.worstFillOf?.(original(order)),
-    entryStopReplacementOf: (order) => book.entryStopReplacementOf?.(original(order)),
-    legOf: (order) => book.legOf?.(original(order)),
+    ...(book.bracketStopOf || movedEntries.size > 0
+      ? { bracketStopOf: (order: Order) => (movedEntries.has(order) ? price : book.bracketStopOf?.(original(order))) }
+      : {}),
+    ...(book.knownStopsOf || movedEntries.size > 0
+      ? { knownStopsOf: (order: Order) => (movedEntries.has(order) ? [price] : book.knownStopsOf?.(original(order))) }
+      : {}),
+    ...(bracketUnreadOf ? { bracketUnreadOf: (order: Order) => bracketUnreadOf(original(order)) } : {}),
+    ...(worstFillOf ? { worstFillOf: (order: Order) => worstFillOf(original(order)) } : {}),
+    ...(entryStopReplacementOf
+      ? { entryStopReplacementOf: (order: Order) => entryStopReplacementOf(original(order)) }
+      : {}),
+    ...(legOf ? { legOf: (order: Order) => legOf(original(order)) } : {}),
   };
 };
 
