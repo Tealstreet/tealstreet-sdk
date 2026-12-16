@@ -844,7 +844,7 @@ impl BinanceFutures {
                 if self.private.socket == Some(socket) {
                     let reason = format!(
                         "{rejected}; Binance server time unavailable: {}",
-                        error.message
+                        safe_cex_engine::diagnostic::scrub(&error.message)
                     );
                     self.fail_spot_stream(cx, &reason);
                 }

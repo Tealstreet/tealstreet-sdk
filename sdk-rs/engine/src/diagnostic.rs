@@ -1,4 +1,4 @@
-//! Native diagnostic text shared by journal, formatting and telemetry sinks.
+//! Diagnostic text shared by journal, formatting and telemetry sinks.
 use serde::Deserialize;
 /// Key names whose value is a credential, whatever follows them.
 const SENSITIVE_KEYS: &[&str] = &[

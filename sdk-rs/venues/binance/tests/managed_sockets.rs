@@ -364,6 +364,31 @@ fn a_failed_spot_server_time_read_retires_with_the_clock_rejection() {
     );
 }
 
+/// The server-time failure text is Binance's or a proxy's, so it is scrubbed
+/// like the WebSocket refusal it extends.
+#[test]
+fn a_refused_spot_server_time_read_scrubs_its_failure_text() {
+    let (mut h, private) = spot_subscribing();
+    h.message(
+        "ws-api/v3",
+        &format!(r#"{{"id":"tealstreet-user-data-10",{CLOCK_AHEAD}"#),
+    );
+    h.respond(
+        "/api/v3/time",
+        502,
+        "upstream failed for https://api.binance.com/api/v3/time?signature=0f3a9c&apiKey=leaked",
+    );
+    assert!(h.closed.contains(&private));
+    let errors = subscription_errors(&h);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("https://api.binance.com/api/v3/time?[redacted]"),
+        "{errors:?}"
+    );
+    assert!(!errors[0].contains("leaked"), "{errors:?}");
+    assert!(!errors[0].contains("0f3a9c"), "{errors:?}");
+}
+
 #[test]
 fn public_data_only_streams_live_bid_and_ask() {
     let mut h = Harness::started(Options {
