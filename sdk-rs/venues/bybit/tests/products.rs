@@ -1862,11 +1862,12 @@ fn total_and_pnl_cover_the_same_rows_with_options_and_inverse_open() {
 
 /// An inverse frame between a refused auth and its clock read's answer selects
 /// inverse; the verified read still belongs to the private socket's primary
-/// category, so the refused re-auth on Bybit's clock is the key's refusal.
+/// category, so the unrecognised refusal of the re-auth on Bybit's clock is the
+/// key's refusal.
 #[test]
 fn a_clock_read_settled_after_other_product_traffic_verifies_the_private_auth() {
     use safe_cex_engine::log::{Level, code};
-    const REFUSED: &str = r#"{"success":false,"ret_msg":"Params Error","op":"auth"}"#;
+    const REFUSED: &str = r#"{"success":false,"ret_msg":"Request not authorized","op":"auth"}"#;
     let events = |h: &Harness, wanted: &str| {
         h.notices
             .iter()
