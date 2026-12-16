@@ -1,56 +1,55 @@
 import type { ExchangeLike } from '../../types';
 import type { Market, OrderFillEvent, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
-import type {
-  EnforcedRiskBook,
-  EnforcedRiskCandidate,
-  EnforcedRiskLeg,
-  EnforcedRiskOutcome,
-  EnforcedRiskSend,
-} from '@tealstreet/script-api-core/src/order/enforcedRisk';
-import type { EnforcedRiskAccountPolicy } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
-
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
 import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
+import type { CliEnforcedRiskHost } from './host';
+import type {
+  CliAdmitInput,
+  CliAdmitOutcome,
+  CliAlgoStartInput,
+  CliGateBase,
+  EnforcedRiskReservations,
+} from './policy';
 
-import { OrderSide, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
-import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
+import { OrderSide } from '@tealstreet/safe-cex/src/types';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
-import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
-import {
-  EnforcedRiskReservationError,
-  reserveRestingEntries,
-  withReservations,
-} from '@tealstreet/script-api-core/src/order/enforcedRiskReservations';
-import { resolveEnforcedRiskAccount } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
-import { riskCurrencyOf } from '@tealstreet/script-api-core/src/order/riskCurrency';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
-import { buildCliEnforcedRiskBook } from './book';
+import { cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
 import { cliEnforcedRiskHost } from './host';
 import {
   answerCliSend,
-  cliLedgerOf,
   hasFreshPositionsRead,
+  heldCliLedger,
   noteCliFill,
   noteCliPositions,
-  noteSentBracket,
+  noteCliSendReserved,
   releaseCliSend,
-  reserveCliSends,
   resetCliLedgers,
   scheduleCliVenueReads,
   sentBracketsOf,
+  storeSentBrackets,
   trackCliExchange,
   unansweredCliSend,
   writeCliLedger,
 } from './ledger';
-import { cliRiskMessages } from './messages';
+import {
+  cliAdmitOrder,
+  cliAlgoStart,
+  cliGovernedAccount,
+  EnforcedRiskPolicyError,
+  EnforcedRiskReservationError,
+  enforcedRiskPolicyRegistered,
+} from './policy';
+
+export type { CliAlgoStartInput } from './policy';
 
 /**
- * Enforced risk mode in the standalone CLI (TEAL-471). The trader's synced `trade.enforcedRiskMode` setting governs
- * CLI openings exactly as it governs the web app's: every opening order goes through the shared core's
- * `enforceOpeningRisk` in `'cap'` mode (Sam, 2026-12-11), so an order too big for the max loss is sized down to
- * the largest size that fits and refused only when nothing fits, below the market minimum, or for the reasons a
- * web order is refused. A sized-down order is never silent. Reduce-only orders and closes always pass (R3), and
- * cancels never reach this file. Inert unless the CLI registered a host (`setCliEnforcedRiskHost`).
+ * Enforced risk mode in the standalone CLI (TEAL-471, TEAL-751). The trader's synced `trade.enforcedRiskMode`
+ * setting governs CLI openings exactly as it governs the web app's, and the crate decides every one
+ * (`cliAdmitOrder`, `cliAlgoStart`): this file only reads the store into data, keeps the per-account ledgers,
+ * and applies the answer (the sent order, its reservation, the line to print). Where the REPL's Auto SL is active
+ * for an opening's side, the opening is admitted at send time after the maintainer's tighten, as on web. Inert
+ * unless the CLI registered a host (`setCliEnforcedRiskHost`); with a host but no policy, a governed opening refuses.
  */
 
 /** A refusal under the mode: nothing was sent. */
@@ -66,77 +65,122 @@ const refuse = (message: string): never => {
   throw new EnforcedRiskRefusalError(message);
 };
 
-// the core's wording where the CLI, not the venue, is what cannot attach the stop (it never attaches one to a resting order)
-const CORE_RESTING_NEEDS_STOP = "This venue can't attach a stop loss to a resting order of this type.";
-const FLIP_REFUSED_PREFIX = 'Not sent: this order would flip the position, and its opening part is refused. ';
-const FLIP_REFUSED_SUFFIX = ' A reduce-only close of the existing position goes through.';
+// host failures, not policy: the crate could not be asked, or the Auto SL host could not answer
+const unavailable = (reason: string, algo?: 'chase' | 'TWAP') =>
+  algo
+    ? `Not started. Enforced risk mode could not check this ${algo}: ${reason}.`
+    : `Not sent. Enforced risk mode could not check this order: ${reason}.`;
+const autoStopFailed = (reason: string) => `Not sent. Auto SL could not admit this order: ${reason}`;
+const scriptResized = (reason: string) =>
+  `Not sent. ${reason} Under Auto SL a script order is sent only at the size and stop it is admitted with.`;
 
-/** The core's refusal as the CLI says it. */
-const refusalText = (message: string) => message.replace(CORE_RESTING_NEEDS_STOP, cliRiskMessages.restingNeedsStop());
+const isPolicyFailure = (error: unknown): error is Error =>
+  error instanceof EnforcedRiskPolicyError || error instanceof EnforcedRiskReservationError;
 
-/** Only the reason a flip's opening part was refused: the close-only line already says what was sent. */
-const flipRefusalReason = (message: string) =>
-  message.startsWith(FLIP_REFUSED_PREFIX) && message.endsWith(FLIP_REFUSED_SUFFIX)
-    ? message.slice(FLIP_REFUSED_PREFIX.length, message.length - FLIP_REFUSED_SUFFIX.length)
-    : message;
-
-const positive = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0;
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
- * The account's policy for an order on this market, or undefined when the mode does not govern it (spot, options,
- * no host, mode off or exempt). Throws when the mode governs but the order's account cannot be named.
+ * The crate's answer. When it could not be asked, an opening refuses NotSent and a close passes unchecked
+ * (undefined): a host failure never blocks a close (R3).
  */
-const governedPolicy = (
-  exchange: ExchangeLike,
-  market: Pick<Market, 'isSpot' | 'option'>,
-  algo?: 'chase' | 'TWAP',
-):
-  | {
-      account: string;
-      policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>;
-      host: NonNullable<ReturnType<typeof cliEnforcedRiskHost>>;
-    }
-  | undefined => {
-  const host = cliEnforcedRiskHost();
-  if (!host || market.isSpot || market.option) return undefined;
-  const read = host.readSettings();
-  if (read.status === 'off' || !read.settings.enabled) return undefined;
-  const account = host.accountOf(exchange);
-  if (!account) return refuse(cliRiskMessages.accountUnknown());
-  const policy = resolveEnforcedRiskAccount(read.settings, account);
-  if (policy.kind !== 'enforced') return undefined;
-  // no fresh positions read and no countable fills: a send could never be released, and would count twice
-  if (!hasFreshPositionsRead(exchange) && fillEventUnits(exchange.name) === undefined)
-    return refuse(cliRiskMessages.cannotConfirmFills(exchange.name, algo));
-  return { account, policy, host };
+const decide = <T>(run: () => T, opening: boolean, algo?: 'chase' | 'TWAP'): T | undefined => {
+  try {
+    return run();
+  } catch (error) {
+    if (!isPolicyFailure(error)) throw error;
+    if (!opening) return undefined;
+    return refuse(unavailable(error.message, algo));
+  }
 };
 
-const plannedStopsOf = () => {
-  const read = cliEnforcedRiskHost()?.readSettings();
-  return read?.status === 'known' ? read.plannedStops : {};
-};
-
-/** The market's minimum order size in native units, or 0 (web's `nativeMinimumOf`; MEXC publishes base coins). */
-const nativeMinimumOf = (market: Market, exchangeName: string): number => {
-  const min = market.limits?.amount?.min;
-  if (!positive(min)) return 0;
-  if (exchangeName !== 'mexc') return min;
-  return positive(market.contractSize) ? min / market.contractSize : 0;
-};
-
-const isHedged = (book: EnforcedRiskBook) => book.positions.some((p) => p.positionMode === PositionMode.Hedged);
-
-interface ReadBook {
-  readonly book: EnforcedRiskBook;
-  readonly hedged: boolean;
+interface Gate {
+  readonly host: CliEnforcedRiskHost;
+  readonly account: string | undefined;
 }
+
+/**
+ * The host and account an order is read for, or undefined when nothing could govern it: no host, the mode never
+ * read or off. With the mode on and no policy registered, an opening refuses (fail closed); closes pass (R3).
+ */
+const gateFor = (exchange: ExchangeLike, opening: boolean, algo?: 'chase' | 'TWAP'): Gate | undefined => {
+  const host = cliEnforcedRiskHost();
+  if (!host) return undefined;
+  const read = host.readSettings();
+  if (read.status === 'off') return undefined;
+  if (!enforcedRiskPolicyRegistered()) {
+    if (!read.settings.enabled || !opening) return undefined;
+    return refuse(unavailable('the enforced risk engine is not loaded', algo));
+  }
+  return { host, account: host.accountOf(exchange) || undefined };
+};
+
+let sendSeq = 0;
+
+/** Feed the evidence the store already holds to the account's ledger before a gate reads it. */
+const feedEvidence = (exchange: ExchangeLike, market: Market, account: string | undefined): void => {
+  exchange.syncAccountState?.();
+  if (!account) return;
+  settleAlgoStarts(account);
+  noteCliPositions(account, exchange, market.symbol);
+};
+
+/** Everything the crate reads for one trade. */
+const baseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase => {
+  const { account } = gate;
+  return {
+    settings: gate.host.readSettings(),
+    ...(account ? { account } : {}),
+    freshPositionsRead: hasFreshPositionsRead(exchange),
+    trade: cliTradeSpec(exchange, market),
+    chases: runningCliChases(exchange, market.symbol),
+    twaps: runningCliTwaps(exchange, market.symbol),
+    ledger: account ? heldCliLedger(account) : null,
+    sentBrackets: account ? sentBracketsOf(account, market.symbol) : {},
+    at: Date.now(),
+  };
+};
+
+const admitInputOf = (
+  exchange: ExchangeLike,
+  market: Market,
+  gate: Gate,
+  order: PlaceOrderOpts,
+  sendId: string,
+): CliAdmitInput => {
+  feedEvidence(exchange, market, gate.account);
+  return {
+    ...baseOf(exchange, market, gate),
+    sendId,
+    order: {
+      symbol: order.symbol,
+      side: order.side,
+      type: order.type,
+      amount: order.amount,
+      ...(order.price !== undefined ? { price: order.price } : {}),
+      ...(order.triggerPrice !== undefined ? { triggerPrice: order.triggerPrice } : {}),
+      ...(order.stopLoss !== undefined ? { stopLoss: order.stopLoss } : {}),
+      ...(order.reduceOnly ? { reduceOnly: true } : {}),
+      ...(order.close ? { close: true } : {}),
+    },
+  };
+};
+
+/** The crate answered for a governed account: hold its ledger and keep reading until the evidence releases it. */
+const holdLedger = (account: string | undefined, exchange: ExchangeLike, ledger: EnforcedRiskReservations): string => {
+  if (!account) return refuse(unavailable('the engine admitted an order for no saved account'));
+  writeCliLedger(account, ledger);
+  // a resting reservation is released only by a venue read that no longer shows its order
+  trackCliExchange(account, exchange);
+  scheduleCliVenueReads(account);
+  return account;
+};
 
 /** A TWAP admitted at its gate that its manager does not show yet: its reservation stands in for it. */
 interface PendingAlgoStart {
   readonly account: string;
   readonly exchange: ExchangeLike;
   readonly symbol: string;
-  readonly side: OrderSide;
+  readonly side: PlaceOrderOpts['side'];
   readonly sendId: string;
   readonly at: number;
   /** The TWAP ids running when it was admitted: the new one is the one not among them. */
@@ -180,132 +224,6 @@ export const resetCliEnforcedRiskLedgers = (): void => {
   resetCliLedgers();
 };
 
-/** The core's book with this process's reservations, every resting opening order reserved first (as web does). */
-const readBook = (
-  exchange: ExchangeLike,
-  account: string,
-  market: Market,
-  policy: EnforcedRiskAccountPolicy,
-): ReadBook => {
-  exchange.syncAccountState?.();
-  settleAlgoStarts(account);
-  noteCliPositions(account, exchange, market.symbol);
-  const base = buildCliEnforcedRiskBook({
-    exchange,
-    account,
-    market,
-    policy,
-    plannedStops: plannedStopsOf(),
-    sentBrackets: sentBracketsOf(account, market.symbol),
-  });
-  const hedged = isHedged(base);
-  writeCliLedger(
-    account,
-    reserveRestingEntries(cliLedgerOf(account), base, account, market.symbol, { at: Date.now(), hedged }),
-  );
-  // a resting reservation is released only by a venue read that no longer shows its order
-  trackCliExchange(account, exchange);
-  scheduleCliVenueReads(account);
-  return { book: withReservations(base, cliLedgerOf(account), account, market.symbol), hedged };
-};
-
-/** Flat, the planned stop the decision uses is the farther of the plan and the stop the order carries. */
-const withOwnStop = (book: EnforcedRiskBook, side: OrderSide, own: number | undefined): EnforcedRiskBook => {
-  if (own === undefined) return book;
-  const planned = book.plannedStops ?? {};
-  return {
-    ...book,
-    plannedStops:
-      side === OrderSide.Buy
-        ? { ...planned, long: planned.long === undefined ? own : Math.min(planned.long, own) }
-        : { ...planned, short: planned.short === undefined ? own : Math.max(planned.short, own) },
-  };
-};
-
-interface Sizing {
-  readonly requested: number;
-  readonly sent: number;
-  readonly reason: string;
-  readonly maxLoss?: number;
-  readonly currency: string;
-}
-
-/** What a capped outcome reports: requested and sent opening size and why. Undefined when nothing was sized down. */
-const sizingOf = (
-  book: EnforcedRiskBook,
-  candidate: EnforcedRiskCandidate,
-  outcome: Extract<EnforcedRiskOutcome, { send: true }>,
-  sends: readonly EnforcedRiskSend[],
-): Sizing | undefined => {
-  const { decision } = outcome;
-  if (!outcome.capped || decision.kind === 'allow') return undefined;
-  const currency = riskCurrencyOf(book.ctx);
-  const requested = decision.openingSize;
-  const sent = sends.filter((part) => !part.reduceOnly).reduce((total, part) => total + part.nativeSize, 0);
-  const maxLoss = decision.maxLoss;
-  let reason: string;
-  if (sent > 0 && maxLoss !== undefined) reason = cliRiskMessages.sizedDown(requested, sent, maxLoss, currency);
-  else if (sent > 0) reason = cliRiskMessages.sizedDownMode(requested, sent);
-  else {
-    // a capped flip whose new size fits not at all still sends its closing part (R3), and says why
-    const refused = enforceOpeningRisk(book, candidate, 'refuse');
-    reason = cliRiskMessages.closeOnly(
-      decision.reducingSize,
-      requested,
-      refused.send ? '' : ` ${refusalText(flipRefusalReason(refused.message))}`,
-    );
-  }
-  return { requested, sent, reason, currency, ...(maxLoss !== undefined ? { maxLoss } : {}) };
-};
-
-const assertAboveMinimum = (sizing: Sizing | undefined, market: Market, exchangeName: string): void => {
-  if (!sizing || !(sizing.sent > 0)) return;
-  const minimum = nativeMinimumOf(market, exchangeName);
-  if (sizing.sent < minimum * (1 - 1e-9))
-    refuse(
-      cliRiskMessages.belowMinimum(
-        sizing.maxLoss === undefined
-          ? cliRiskMessages.mode()
-          : cliRiskMessages.maxLossDescription(sizing.maxLoss, sizing.currency),
-        sizing.sent,
-        minimum,
-      ),
-    );
-};
-
-const tickerOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.tickers?.find((t) => t.symbol === symbol);
-
-/** Where a market order is assumed to fill: the far touch, else the last price. */
-const marketFillPrice = (exchange: ExchangeLike, symbol: string, side: OrderSide): number => {
-  const ticker = tickerOf(exchange, symbol);
-  const touch = side === OrderSide.Buy ? ticker?.ask : ticker?.bid;
-  if (positive(touch)) return touch;
-  return positive(ticker?.last) ? ticker.last : NaN;
-};
-
-const legOf = (exchange: ExchangeLike, order: PlaceOrderOpts): EnforcedRiskLeg => {
-  if (order.type === OrderType.Market)
-    return { price: marketFillPrice(exchange, order.symbol, order.side), nativeSize: order.amount, marketFilled: true };
-  if (order.type === OrderType.Limit && order.triggerPrice === undefined)
-    return { price: order.price ?? NaN, nativeSize: order.amount, marketFilled: false };
-  // a trigger entry: it rests at its trigger, then fills at its limit or the market
-  const trigger = order.triggerPrice ?? order.price ?? NaN;
-  const limit = order.type === OrderType.Limit ? order.price : undefined;
-  return limit !== undefined
-    ? { price: limit, nativeSize: order.amount, marketFilled: false, trigger }
-    : { price: trigger, nativeSize: order.amount, marketFilled: true, trigger };
-};
-
-/** An order the gate reserved and has not seen dispatched yet. */
-interface PendingSend {
-  readonly account: string;
-  readonly sendIds: readonly string[];
-  readonly exchange: ExchangeLike;
-}
-
-const pendingSends = new WeakMap<PlaceOrderOpts, PendingSend>();
-let sendSeq = 0;
-
 interface Admitted {
   readonly sent: PlaceOrderOpts;
   readonly account: string;
@@ -315,135 +233,193 @@ interface Admitted {
   readonly sizing?: OpeningOrderSizing;
 }
 
-/**
- * One governed opening, decided and reserved. Undefined when the mode does not govern the order (R3: a reduce-only
- * order or close always passes and reserves nothing). Throws `EnforcedRiskRefusalError` when nothing may be sent.
- */
-const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpts): Admitted | undefined => {
-  if (order.reduceOnly || order.close) return undefined;
-  const governed = governedPolicy(exchange, market);
-  if (!governed) return undefined;
-  const { account, policy, host } = governed;
-  const { book, hedged } = readBook(exchange, account, market, policy);
-  const own = positive(order.stopLoss) ? order.stopLoss : undefined;
-  const decisionBook = withOwnStop(book, order.side, own);
-  const leg = legOf(exchange, order);
-  const candidate: EnforcedRiskCandidate = { side: order.side, legs: [leg] };
-  const outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
-  if (!outcome.send) return refuse(refusalText(outcome.message));
-  // one order in, one order out: a flip the core would split into a close and a new order is refused, as on web
-  if (outcome.sends.length !== 1) return refuse(cliRiskMessages.flipRefused());
-  const [part] = outcome.sends;
-  let stopLoss = order.stopLoss;
-  if (part.bracketStop === null && own !== undefined) refuse(cliRiskMessages.stopSlot());
-  if (typeof part.bracketStop === 'number') {
-    if (own !== undefined && own !== part.bracketStop) refuse(cliRiskMessages.stopSlot());
-    stopLoss = part.bracketStop;
-  }
-  const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
-  assertAboveMinimum(sizing, market, exchange.name);
+/** An Auto SL opening whose admission waits for the send: tighten, then admit, as web does. */
+interface Deferred {
+  readonly deferred: true;
+  readonly market: Market;
+  readonly order: PlaceOrderOpts;
+}
 
+/** Apply the crate's answer for `order`: the same for a synchronous admission and an Auto SL one at send time. */
+const applyAdmission = (
+  gate: Gate,
+  exchange: ExchangeLike,
+  order: PlaceOrderOpts,
+  sendId: string,
+  outcome: CliAdmitOutcome,
+): Admitted | undefined => {
+  if (outcome.kind === 'ungoverned') return undefined;
+  if (outcome.kind === 'refused') {
+    // a refusal after the book was read keeps the resting reservations it wrote
+    if (outcome.ledger && gate.account) writeCliLedger(gate.account, outcome.ledger);
+    return refuse(outcome.message);
+  }
+  const account = holdLedger(gate.account, exchange, outcome.ledger);
+  storeSentBrackets(account, order.symbol, outcome.sentBrackets);
+  if (outcome.reserved) noteCliSendReserved(account, exchange, sendId, order.symbol);
+  const stopLoss = outcome.stopLoss ?? order.stopLoss;
   const sent: PlaceOrderOpts = {
     ...order,
-    amount: part.nativeSize,
-    ...(part.reduceOnly ? { reduceOnly: true } : {}),
+    amount: outcome.amount,
+    ...(outcome.reduceOnly ? { reduceOnly: true } : {}),
     ...(stopLoss !== undefined ? { stopLoss } : {}),
   };
-  const sendIds: string[] = [];
-  if (part.reserve) {
-    const sendId = `cli-send:${++sendSeq}`;
-    try {
-      reserveCliSends(account, exchange, [
-        {
-          sendId,
-          clientIds: [],
-          account,
-          symbol: order.symbol,
-          side: order.side,
-          leg: !hedged ? 'net' : order.side === OrderSide.Buy ? 'long' : 'short',
-          price: leg.price,
-          nativeSize: part.nativeSize,
-          marketFilled: leg.marketFilled,
-          ...(leg.trigger !== undefined ? { trigger: leg.trigger } : {}),
-          ...(part.reserve === 'close' ? { closeOnly: true as const } : {}),
-          ...(part.bracketStop !== undefined ? { bracketStop: part.bracketStop } : {}),
-        },
-      ]);
-    } catch (error) {
-      if (error instanceof EnforcedRiskReservationError) refuse(cliRiskMessages.notSent(error.message));
-      throw error;
-    }
-    sendIds.push(sendId);
-  }
-  if (!part.reduceOnly && typeof part.bracketStop === 'number')
-    noteSentBracket(account, order.symbol, order.side, part.bracketStop);
   // past every refusal: the order goes, so say what it was sized down to
-  if (sizing) host.report(sizing.reason);
+  if (outcome.sizing) gate.host.report(outcome.sizing.reason);
   return {
     sent,
     account,
-    sendIds,
-    ...(sizing
-      ? {
-          sizing: {
-            symbol: order.symbol,
-            requestedSize: sizing.requested,
-            sentSize: sizing.sent,
-            ...(sizing.maxLoss !== undefined ? { maxLoss: sizing.maxLoss } : {}),
-            currency: sizing.currency,
-            reason: sizing.reason,
-          },
-        }
-      : {}),
+    sendIds: outcome.reserved ? [sendId] : [],
+    ...(outcome.sizing ? { sizing: outcome.sizing } : {}),
   };
+};
+
+const autoStopActive = (gate: Gate, exchange: ExchangeLike, order: PlaceOrderOpts): boolean =>
+  gate.host.autoStop !== undefined &&
+  gate.account !== undefined &&
+  gate.host.autoStop.active(exchange, gate.account, order.symbol, order.side === OrderSide.Buy ? 'long' : 'short');
+
+/**
+ * One order, decided by the crate and reserved, or deferred to its send where Auto SL is active for its side.
+ * Undefined when the mode does not govern it (R3: a reduce-only order or close always passes and reserves nothing).
+ * Throws `EnforcedRiskRefusalError` when nothing may be sent.
+ */
+const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpts): Admitted | Deferred | undefined => {
+  const opening = !(order.reduceOnly || order.close);
+  const gate = gateFor(exchange, opening);
+  if (!gate) return undefined;
+  if (opening && autoStopActive(gate, exchange, order)) return { deferred: true, market, order };
+  const sendId = `cli-send:${++sendSeq}`;
+  const outcome = decide(() => cliAdmitOrder(admitInputOf(exchange, market, gate, order, sendId)), opening);
+  return outcome && applyAdmission(gate, exchange, order, sendId, outcome);
+};
+
+/** An Auto SL opening at its send: the maintainer tightens, then admits; the answer applies as a synchronous one. */
+const admitAtSend = async (exchange: ExchangeLike, { market, order }: Deferred): Promise<Admitted | undefined> => {
+  const gate = gateFor(exchange, true);
+  if (!gate) return undefined;
+  const sendId = `cli-send:${++sendSeq}`;
+  const input = decide(() => admitInputOf(exchange, market, gate, order, sendId), true)!;
+  const { autoStop } = gate.host;
+  let outcome: CliAdmitOutcome | undefined;
+  if (autoStop && gate.account) {
+    try {
+      outcome = await autoStop.tightenThenAdmit({ exchange, account: gate.account, input });
+    } catch (error) {
+      if (error instanceof EnforcedRiskRefusalError) throw error;
+      return refuse(autoStopFailed(messageOf(error)));
+    }
+  } else outcome = decide(() => cliAdmitOrder(input), true);
+  return applyAdmission(gate, exchange, order, sendId, outcome!);
+};
+
+/** An order the gate reserved, or deferred, and has not seen dispatched yet. */
+interface PendingSend {
+  readonly account?: string;
+  readonly sendIds: readonly string[];
+  readonly exchange: ExchangeLike;
+  readonly deferred?: Deferred;
+}
+
+const pendingSends = new WeakMap<PlaceOrderOpts, PendingSend>();
+
+const pendingOf = (exchange: ExchangeLike, held: Admitted): PendingSend => ({
+  account: held.account,
+  sendIds: held.sendIds,
+  exchange,
+});
+
+/** A deferred send admitted now: the order to send and the reservation to settle (none when ungoverned). */
+const resolvePending = async (
+  exchange: ExchangeLike,
+  order: PlaceOrderOpts,
+  pending: PendingSend | undefined,
+): Promise<{ order: PlaceOrderOpts; pending: PendingSend | undefined }> => {
+  if (!pending?.deferred) return { order, pending };
+  const held = await admitAtSend(exchange, pending.deferred);
+  return held ? { order: held.sent, pending: pendingOf(exchange, held) } : { order, pending: undefined };
 };
 
 /**
  * The enforced-risk step of `prepareCliOrder`, on the already rounded and clamped order. Returns the order to send:
  * unchanged when the mode does not govern it, otherwise sized to fit and carrying the stop it was checked against.
  * Throws `EnforcedRiskRefusalError` when nothing may be sent. The caller must read `exchange.placeOrder` after
- * this returns: the first reservation on an exchange installs the settlement wrapper.
+ * this returns: the first reservation (or deferred Auto SL admission) on an exchange installs the wrapper.
  */
 export const gateCliOrder = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpts): PlaceOrderOpts => {
   const admitted = admitGated(exchange, market, order);
   if (!admitted) return order;
-  const { sent, account, sendIds } = admitted;
-  if (sendIds.length > 0) {
-    pendingSends.set(sent, { account, sendIds, exchange });
+  if ('deferred' in admitted) {
+    // a fresh object, so this exact order is the one the wrapper finds
+    const sent = { ...order };
+    pendingSends.set(sent, { sendIds: [], exchange, deferred: { ...admitted, order: sent } });
+    installCliEnforcedRiskSettlement(exchange);
+    return sent;
+  }
+  if (admitted.sendIds.length > 0) {
+    pendingSends.set(admitted.sent, pendingOf(exchange, admitted));
     installCliEnforcedRiskSettlement(exchange);
   }
-  return sent;
+  return admitted.sent;
 };
 
 /**
  * `HostBindings.admitOpeningOrders` for the CLI's script adapter (TEAL-471): a script's `placeOrder` /
  * `placeOrders` is gated exactly as a command's order is, each opening reserved before the next is priced. The
- * adapter re-prepares the orders before dispatch, so the sends settle through `reserve`, not the wrapper.
+ * adapter re-prepares the orders before dispatch, so the sends settle through `reserve`, not the wrapper. An Auto
+ * SL opening is admitted in `beforeSend`; the adapter has already read its terms, so it goes only unchanged.
  * Undefined when nothing in the call is governed.
  */
 export const admitCliOpeningOrders = (
   exchange: ExchangeLike,
   orders: readonly PlaceOrderOpts[],
 ): HostOpeningAdmission | undefined => {
-  const admitted: (Admitted | undefined)[] = [];
+  const admitted: (Admitted | Deferred | undefined)[] = [];
+  const releaseAll = (slots: readonly (PendingSend | undefined)[]) => {
+    for (const slot of slots) for (const sendId of slot?.sendIds ?? []) releaseCliSend(slot!.account!, sendId);
+  };
   try {
     for (const order of orders) {
       const market = exchange.store?.markets?.find((m) => m.symbol === order.symbol);
       admitted.push(market ? admitGated(exchange, market, order) : undefined);
     }
   } catch (error) {
-    for (const held of admitted) for (const sendId of held?.sendIds ?? []) releaseCliSend(held!.account, sendId);
+    releaseAll(admitted.map((held) => (held && !('deferred' in held) ? pendingOf(exchange, held) : undefined)));
     throw error;
   }
   if (admitted.every((held) => held === undefined)) return undefined;
   const batch = orders.length > 1;
-  const sizing = admitted.flatMap((held) => (held?.sizing ? [held.sizing] : []));
+  const sizing = admitted.flatMap((held) => (held && !('deferred' in held) && held.sizing ? [held.sizing] : []));
+  const slots: (PendingSend | undefined)[] = admitted.map((held) =>
+    !held ? undefined : 'deferred' in held ? { sendIds: [], exchange, deferred: held } : pendingOf(exchange, held),
+  );
+  const admitDeferred = async () => {
+    for (const [index, slot] of slots.entries()) {
+      if (!slot?.deferred) continue;
+      const held = await admitAtSend(exchange, slot.deferred);
+      slots[index] = held && pendingOf(exchange, held);
+      const { order } = slot.deferred;
+      if (
+        held &&
+        (held.sent.amount !== order.amount ||
+          held.sent.stopLoss !== order.stopLoss ||
+          held.sent.reduceOnly !== order.reduceOnly)
+      ) {
+        releaseAll([slots[index]]);
+        slots[index] = undefined;
+        refuse(scriptResized(held.sizing?.reason ?? ''));
+      }
+    }
+  };
   return {
-    orders: orders.map((order, index) => admitted[index]?.sent ?? order),
+    orders: orders.map((order, index) => {
+      const held = admitted[index];
+      return held && !('deferred' in held) ? held.sent : order;
+    }),
     ...(sizing.length > 0 ? { sizing } : {}),
+    ...(slots.some((slot) => slot?.deferred) ? { beforeSend: admitDeferred } : {}),
     reserve: () => (outcome) => {
-      for (const held of admitted)
-        if (held) settle({ account: held.account, sendIds: held.sendIds, exchange }, outcome, batch);
+      for (const slot of slots) if (slot && !slot.deferred) settle(slot, outcome, batch);
     },
   };
 };
@@ -454,7 +430,7 @@ export const releaseUnsentCliOrders = (orders: readonly PlaceOrderOpts[]): void 
     const pending = pendingSends.get(order);
     if (!pending) continue;
     pendingSends.delete(order);
-    for (const sendId of pending.sendIds) releaseCliSend(pending.account, sendId);
+    for (const sendId of pending.sendIds) releaseCliSend(pending.account!, sendId);
   }
 };
 
@@ -464,13 +440,15 @@ const definitelyNotSent = (error: unknown): boolean => {
 };
 
 const settle = (pending: PendingSend, result: { ids?: readonly string[]; error?: unknown }, batch: boolean) => {
+  const { account } = pending;
+  if (!account) return;
   for (const sendId of pending.sendIds) {
     if (result.error !== undefined) {
-      if (definitelyNotSent(result.error)) releaseCliSend(pending.account, sendId);
-      else unansweredCliSend(pending.account, sendId);
-    } else if (!batch && result.ids && result.ids.length > 0) answerCliSend(pending.account, sendId, result.ids);
+      if (definitelyNotSent(result.error)) releaseCliSend(account, sendId);
+      else unansweredCliSend(account, sendId);
+    } else if (!batch && result.ids && result.ids.length > 0) answerCliSend(account, sendId, result.ids);
     // a batch answer cannot be mapped to its legs: each waits for a venue read
-    else unansweredCliSend(pending.account, sendId);
+    else unansweredCliSend(account, sendId);
   }
 };
 
@@ -479,8 +457,8 @@ const installed = new WeakSet<object>();
 /**
  * Settle each gated order by the venue's answer. The CLI's commands send what `prepareCliOrder` returns and never see
  * the reservation, so the exchange's own placement methods are wrapped once, here, on the first reservation; a
- * caller reads `exchange.placeOrder` only after preparing. Orders the gate never saw (TWAP slices, chase re-prices,
- * closes) pass through untouched.
+ * caller reads `exchange.placeOrder` only after preparing. A deferred Auto SL opening is admitted here first. Orders
+ * the gate never saw (TWAP slices, chase re-prices, closes) pass through untouched.
  */
 export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void => {
   if (installed.has(exchange)) return;
@@ -488,10 +466,11 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
   const { placeOrder, placeOrders } = exchange;
   if (typeof placeOrder === 'function')
     exchange.placeOrder = async function wrappedPlaceOrder(opts: PlaceOrderOpts) {
-      const pending = pendingSends.get(opts);
+      const prepared = pendingSends.get(opts);
       pendingSends.delete(opts);
+      const { order, pending } = await resolvePending(exchange, opts, prepared);
       try {
-        const ids = await placeOrder.call(exchange, opts);
+        const ids = await placeOrder.call(exchange, order);
         if (pending) settle(pending, { ids }, false);
         return ids;
       } catch (error) {
@@ -501,13 +480,24 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
     };
   if (typeof placeOrders === 'function')
     exchange.placeOrders = async function wrappedPlaceOrders(opts: PlaceOrderOpts[]) {
-      const pending = opts.flatMap((order) => {
-        const found = pendingSends.get(order);
-        pendingSends.delete(order);
-        return found ? [found] : [];
-      });
+      const sends: PlaceOrderOpts[] = [];
+      const pending: PendingSend[] = [];
       try {
-        const ids = await placeOrders.call(exchange, opts);
+        for (const opt of opts) {
+          const prepared = pendingSends.get(opt);
+          pendingSends.delete(opt);
+          const resolved = await resolvePending(exchange, opt, prepared);
+          sends.push(resolved.order);
+          if (resolved.pending) pending.push(resolved.pending);
+        }
+      } catch (error) {
+        // the batch will not go: what it admitted holds nothing, and the rest are never sent
+        for (const found of pending) for (const sendId of found.sendIds) releaseCliSend(found.account!, sendId);
+        for (const opt of opts) pendingSends.delete(opt);
+        throw error;
+      }
+      try {
+        const ids = await placeOrders.call(exchange, sends);
         for (const found of pending) settle(found, { ids }, true);
         return ids;
       } catch (error) {
@@ -517,99 +507,51 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
     };
 };
 
-/** Every fill on a governed trade feeds the ledger, held or not (from the CLI's fill listener). */
+/**
+ * Every fill on a governed trade feeds its account's ledger, held or not (from the CLI's fill listener). A step the
+ * crate refuses is printed, never thrown into the listener.
+ */
 export const noteCliEnforcedRiskFill = (exchange: ExchangeLike, fill: OrderFillEvent): void => {
   const market = exchange.store?.markets?.find((m) => m.symbol === fill.symbol);
   if (!market) return;
-  let governed: ReturnType<typeof governedPolicy>;
+  const gate = gateFor(exchange, false);
+  if (!gate) return;
   try {
-    governed = governedPolicy(exchange, market);
-  } catch {
-    // an exchange no saved account runs has no ledger to journal into
-    return;
+    const governed = cliGovernedAccount(baseOf(exchange, market, gate));
+    if (governed.kind === 'governed') noteCliFill(governed.account, exchange, fill);
+  } catch (error) {
+    if (!isPolicyFailure(error)) throw error;
+    gate.host.report(`Enforced risk mode could not count a ${fill.symbol} fill: ${error.message}`);
   }
-  if (governed) noteCliFill(governed.account, exchange, fill);
 };
 
-export interface CliAlgoStartInput {
-  readonly symbol: string;
-  readonly side: OrderSide;
-  /** The whole algo's size, native. */
-  readonly nativeSize: number;
-  readonly reduceOnly: boolean;
-  readonly kind: 'chase' | 'TWAP';
-}
-
 /**
- * An opening chase or TWAP under the mode (Sam, 2026-12-13): it never blocks for being an algo. The WHOLE algo is
- * gated at start as one opening at its assumed fill (a chase at its side's best price, a TWAP at the reference
- * price), capped to fit, and refused only where an ordinary order would be. No stop can ride an algo's children,
- * so a planned stop does not count for it, and a start the core would send with a bracket refuses. Returns the
- * size to start. A running algo is counted on the book from its manager; a TWAP, which starts after the command
- * returns, holds a reservation until the manager shows it.
+ * An opening chase or TWAP under the mode (Sam, 2026-12-13): the crate gates the WHOLE algo at start as one opening,
+ * capped to fit. Returns the size to start. A running algo is counted from its manager; a TWAP, which starts after
+ * the command returns, holds the reservation the crate took until the manager shows it.
  */
 export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInput): number => {
-  if (input.reduceOnly) return input.nativeSize;
   const market = exchange.store?.markets?.find((m) => m.symbol === input.symbol);
   if (!market) return input.nativeSize;
-  const governed = governedPolicy(exchange, market, input.kind);
-  if (!governed) return input.nativeSize;
-  const { account, policy, host } = governed;
-  const { book, hedged } = readBook(exchange, account, market, policy);
-  const sideKey = input.side === OrderSide.Buy ? 'long' : 'short';
-  const algoBook: EnforcedRiskBook = { ...book, plannedStops: { ...book.plannedStops, [sideKey]: undefined } };
-  const ticker = tickerOf(exchange, input.symbol);
-  const best = input.side === OrderSide.Buy ? ticker?.bid : ticker?.ask;
-  const price =
-    input.kind === 'chase' && positive(best) ? best : positive(book.referencePrice) ? book.referencePrice : NaN;
-  const candidate: EnforcedRiskCandidate = {
-    side: input.side,
-    legs: [{ price, nativeSize: input.nativeSize, marketFilled: true }],
-  };
-  // from flat the core finds no stop: the planned one was set aside because no stop can ride an algo's children
-  const refuseAlgo = (refused: Extract<EnforcedRiskOutcome, { send: false }>): never =>
-    refuse(
-      refused.decision.kind === 'refuse' &&
-        refused.decision.reason === 'noStop' &&
-        book.plannedStops?.[sideKey] !== undefined
-        ? cliRiskMessages.algoNeedsStop(input.kind)
-        : refusalText(refused.message),
-    );
-  let decisionBook = algoBook;
-  let outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
-  if (!outcome.send) return refuseAlgo(outcome);
-  // an algo that wholly closes a one-way position carries no risk and starts as it is
-  const closing = outcome.sends.reduce((total, part) => total + (part.reduceOnly ? part.nativeSize : 0), 0);
-  if (outcome.sends.every((part) => part.reduceOnly) && closing >= input.nativeSize * (1 - 1e-9))
-    return input.nativeSize;
-  // an algo cannot be split into a close and a new order the other way: price all of it as an opening and cap that
-  if (outcome.sends.length !== 1 || outcome.sends[0].reduceOnly) {
-    decisionBook = { ...algoBook, reduceOnlyMarket: false };
-    outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
-    if (!outcome.send) return refuseAlgo(outcome);
+  const gate = gateFor(exchange, !input.reduceOnly, input.kind);
+  if (!gate) return input.nativeSize;
+  const sendId = `cli-algo:${++sendSeq}`;
+  const outcome = decide(
+    () => {
+      feedEvidence(exchange, market, gate.account);
+      return cliAlgoStart({ ...baseOf(exchange, market, gate), input, sendId });
+    },
+    !input.reduceOnly,
+    input.kind,
+  );
+  if (!outcome || outcome.kind === 'ungoverned') return input.nativeSize;
+  if (outcome.kind === 'refused') {
+    if (outcome.ledger && gate.account) writeCliLedger(gate.account, outcome.ledger);
+    return refuse(outcome.message);
   }
-  if (outcome.sends.length !== 1 || outcome.sends[0].reduceOnly) return refuse(cliRiskMessages.flipRefused());
-  const [part] = outcome.sends;
-  if (typeof part.bracketStop === 'number') return refuse(cliRiskMessages.algoNeedsStop(input.kind));
-  const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
-  assertAboveMinimum(sizing, market, exchange.name);
-  // a TWAP starts after the command returns; its reservation stands in for it until its manager shows it
-  if (input.kind === 'TWAP') {
-    const sendId = `cli-algo:${++sendSeq}`;
-    reserveCliSends(account, exchange, [
-      {
-        sendId,
-        clientIds: [],
-        account,
-        symbol: input.symbol,
-        side: input.side,
-        leg: !hedged ? 'net' : input.side === OrderSide.Buy ? 'long' : 'short',
-        price,
-        nativeSize: part.nativeSize,
-        marketFilled: true,
-        bracketStop: null,
-      },
-    ]);
+  const account = holdLedger(gate.account, exchange, outcome.ledger);
+  if (outcome.reserved) {
+    noteCliSendReserved(account, exchange, sendId, input.symbol);
     pendingAlgoStarts.add({
       account,
       exchange,
@@ -620,6 +562,6 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
       before: new Set(runningTwapIds(exchange)),
     });
   }
-  if (sizing) host.report(cliRiskMessages.algoSizedDown(input.kind, sizing.reason));
-  return part.nativeSize;
+  if (outcome.report) gate.host.report(outcome.report);
+  return outcome.nativeSize;
 };

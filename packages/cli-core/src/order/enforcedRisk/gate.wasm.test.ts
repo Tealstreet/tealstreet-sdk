@@ -1,20 +1,12 @@
 import type { ExchangeLike } from '../../types';
 import type { Market, Order, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/types';
-import type { EnforcedRiskModeSettings } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 import type { CliEnforcedRiskSettingsRead } from './host';
+import type { EnforcedRiskCall, EnforcedRiskModeSettings } from './policy';
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRequire } from 'node:module';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
-import {
-  enforcedRiskBook,
-  LINEAR_BTCUSDT,
-  limitEntry,
-  openPosition,
-  stopOrder,
-} from '@tealstreet/script-api-core/src/order/enforcedRisk.fixtures';
-import { DEFAULT_ENFORCED_RISK_MODE } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
+import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { prepareCliOrder, prepareCliOrders } from '../prepareCliOrder';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import {
@@ -26,16 +18,86 @@ import {
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
 import { cliLedgerOf } from './ledger';
+import { setEnforcedRiskPolicy, withEnforcedRiskDefaults } from './policy';
 
 /**
- * TEAL-471: the CLI gates openings through the shared core, in cap mode, exactly as web does. These pin the
- * CLI host: the setting it reads, the book it builds, the reservation that prices the next order beside the
- * last one, and the chase/TWAP start rule (Sam, 2026-12-13).
+ * TEAL-471 / TEAL-751: the CLI gates openings through the enforced-risk crate, in cap mode, exactly as web does.
+ * These run the host against the real combined wasm engine (`enforcedRiskCall`), so they pin the host plumbing and
+ * the crate's answers together: the setting it reads, the trade it reads, the reservation that prices the next
+ * order beside the last one, and the chase/TWAP start rule (Sam, 2026-12-13). `SAFE_CEX_WASM_TESTS=1` runs them.
  */
 
+const { enforcedRiskCall } = createRequire(import.meta.url)('@tealstreet/safe-cex-wasm/node') as {
+  enforcedRiskCall: EnforcedRiskCall;
+};
+
 const ACCOUNT = 'main';
-const MARKET: Market = { ...LINEAR_BTCUSDT, reduceOnlyMarket: true };
-const ENABLED: EnforcedRiskModeSettings = { ...DEFAULT_ENFORCED_RISK_MODE, enabled: true };
+const MARKET: Market = {
+  reduceOnlyMarket: true,
+  id: 'BTCUSDT',
+  symbol: 'BTCUSDT',
+  base: 'BTC',
+  quote: 'USDT',
+  active: true,
+  precision: { amount: 0.001, price: 0.1 },
+  limits: { amount: { min: 0.001, max: 1_000 }, leverage: { min: 1, max: 100 } },
+  contractSize: 1,
+  isInverse: false,
+  takerFee: 0.0005,
+};
+
+let orderSeq = 0;
+const baseOrder = (overrides: Partial<Order>): Order => ({
+  id: `o${++orderSeq}`,
+  status: OrderStatus.Open,
+  symbol: MARKET.symbol,
+  type: OrderType.Limit,
+  side: OrderSide.Buy,
+  price: 0,
+  amount: 0,
+  filled: 0,
+  remaining: 0,
+  reduceOnly: false,
+  lastUpdate: 0,
+  ...overrides,
+});
+
+/** A protective stop-market. `size` 0 (the default) is a whole-position stop. */
+const stopOrder = (side: PositionSide, price: number, size = 0, overrides: Partial<Order> = {}): Order =>
+  baseOrder({
+    type: OrderType.StopLoss,
+    side: side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
+    price,
+    amount: size,
+    remaining: size,
+    reduceOnly: true,
+    ...overrides,
+  });
+
+const limitEntry = (side: PositionSide, price: number, size: number, overrides: Partial<Order> = {}): Order =>
+  baseOrder({
+    side: side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell,
+    price,
+    amount: size,
+    remaining: size,
+    ...overrides,
+  });
+
+const openPosition = (side: PositionSide, nativeSize: number, entryPrice: number): Position => ({
+  id: `${MARKET.symbol}:${side}`,
+  symbol: MARKET.symbol,
+  side,
+  entryPrice,
+  contracts: nativeSize,
+  notional: nativeSize * entryPrice,
+  leverage: 10,
+  positionMode: PositionMode.OneWay,
+  unrealizedPnl: 0,
+  realizedPnl: 0,
+  liquidationPrice: 0,
+  lastUpdate: 0,
+  extra: { contractsNative: nativeSize },
+});
 
 const exchangeWith = (
   over: { positions?: Position[]; orders?: Order[]; market?: Market; placeOrder?: ExchangeLike['placeOrder'] } = {},
@@ -55,6 +117,8 @@ const exchangeWith = (
   }) as unknown as ExchangeLike;
 
 let settings: CliEnforcedRiskSettingsRead;
+let ENABLED: EnforcedRiskModeSettings;
+let DEFAULT_MODE: EnforcedRiskModeSettings;
 const report = vi.fn();
 
 const marketBuy = (amount: number, extra: Partial<PlaceOrderOpts> = {}) => ({
@@ -64,6 +128,15 @@ const marketBuy = (amount: number, extra: Partial<PlaceOrderOpts> = {}) => ({
   amount,
   ...extra,
 });
+
+beforeAll(() => {
+  setEnforcedRiskPolicy(enforcedRiskCall);
+  // the crate's defaults, not a TS copy of them
+  DEFAULT_MODE = withEnforcedRiskDefaults(undefined);
+  ENABLED = withEnforcedRiskDefaults({ enabled: true });
+});
+
+afterAll(() => setEnforcedRiskPolicy(undefined));
 
 beforeEach(() => {
   resetCliEnforcedRiskLedgers();
@@ -105,7 +178,7 @@ describe('the CLI reads the setting before it gates', () => {
   });
 
   it('sends the order unchanged while the synced mode is off, or never read', () => {
-    settings = { status: 'known', settings: DEFAULT_ENFORCED_RISK_MODE, plannedStops: {} };
+    settings = { status: 'known', settings: DEFAULT_MODE, plannedStops: {} };
     expect(prepareCliOrder(exchangeWith(), marketBuy(1)).amount).toBe(1);
     settings = { status: 'off' };
     expect(prepareCliOrder(exchangeWith(), marketBuy(1)).amount).toBe(1);
@@ -114,9 +187,10 @@ describe('the CLI reads the setting before it gates', () => {
 
   it('leaves an exempt account alone', () => {
     settings = {
-      ...settings,
-      settings: { ...ENABLED, accountOverrides: { [ACCOUNT]: { exempt: true } } },
-    } as typeof settings;
+      status: 'known',
+      settings: { ...ENABLED, accountOverrides: { [ACCOUNT]: { exempt: true } } } as EnforcedRiskModeSettings,
+      plannedStops: {},
+    };
     expect(prepareCliOrder(exchangeWith(), marketBuy(1)).amount).toBe(1);
   });
 
@@ -126,17 +200,9 @@ describe('the CLI reads the setting before it gates', () => {
   });
 });
 
-describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
-  it('sizes an oversized market buy down to what the core admits, with the planned stop attached, and says so', () => {
+describe('openings cap through the crate (Sam, 2026-12-11)', () => {
+  it('sizes an oversized market buy down to what the crate admits, with the planned stop attached, and says so', () => {
     const sent = prepareCliOrder(exchangeWith(), marketBuy(1));
-    // the core's own answer for the same book: one policy, not a CLI copy of it
-    const core = enforceOpeningRisk(
-      enforcedRiskBook({ market: MARKET, plannedStops: { long: 59_000 }, attachedStopOnResting: false }),
-      { side: OrderSide.Buy, legs: [{ price: 60_000, nativeSize: 1, marketFilled: true }] },
-      'cap',
-    );
-    expect(core.send).toBe(true);
-    expect(sent.amount).toBe(core.send ? core.nativeSize : NaN);
     expect(sent.amount).toBeGreaterThan(0);
     expect(sent.amount).toBeLessThan(1);
     expect(sent.stopLoss).toBe(59_000);
@@ -151,7 +217,7 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
     expect(report).not.toHaveBeenCalled();
   });
 
-  it('refuses with the core message when the trade has no stop', () => {
+  it('refuses with the crate message when the trade has no stop', () => {
     settings = { ...settings, plannedStops: {} } as typeof settings;
     expect(() => prepareCliOrder(exchangeWith(), marketBuy(0.01))).toThrow(EnforcedRiskRefusalError);
     expect(() => prepareCliOrder(exchangeWith(), marketBuy(0.01))).toThrow(/no stop loss/);
