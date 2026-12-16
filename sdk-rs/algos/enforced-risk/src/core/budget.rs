@@ -3,6 +3,11 @@
 
 use std::rc::Rc;
 
+use safe_cex_num::{
+    math_max, math_max_of, math_min, math_round, round_down_to_multiple, round_to_nearest_multiple,
+    round_up_to_multiple,
+};
+
 use super::auto_stop::auto_stop_opening;
 use super::decide::decide_with_bracket;
 use super::exact::exact_venue_worlds;
@@ -10,7 +15,6 @@ use super::exposure::{
     conversion_ready, costs_ready, entry_side_of, model_trade, side_position, valid_price,
 };
 use super::{LOSS_EPSILON, ModelOptions, SidePosition, StopOverride, TradeModel};
-use crate::num;
 use crate::settings::{AccountPolicy, EnforcedPolicy};
 use crate::types::{
     AssumedFill, AutoStopOpening, AutoStopOpeningOptions, Book, Budget, Candidate, Decision, Leg,
@@ -114,7 +118,7 @@ pub fn read_enforced_risk_budget(
         if committed_loss == model.committed_loss {
             committed_loss - without_entries.committed_loss
         } else {
-            num::max(0.0, committed_loss - without_entries.committed_loss)
+            math_max(0.0, committed_loss - without_entries.committed_loss)
         }
     } else {
         0.0
@@ -126,7 +130,7 @@ pub fn read_enforced_risk_budget(
         max_loss: model.max_loss,
         remaining: model.max_loss - committed_loss,
         over_by: if bounded {
-            num::max(0.0, committed_loss - model.max_loss)
+            math_max(0.0, committed_loss - model.max_loss)
         } else {
             0.0
         },
@@ -226,7 +230,7 @@ pub(crate) fn listed_committed_loss(
     if exact.worlds.is_empty() {
         return model.committed_loss;
     }
-    let worst = num::max_of(exact.worlds.iter().map(|world| world.loss));
+    let worst = math_max_of(exact.worlds.iter().map(|world| world.loss));
     if worst < model.committed_loss {
         worst
     } else {
@@ -312,25 +316,25 @@ pub fn max_loss_stop_price(
     let far = if is_long {
         tick
     } else {
-        num::round_down_to_multiple(reference * 100.0, tick)
+        round_down_to_multiple(reference * 100.0, tick)
     };
     search_stop_tick(near, far, tick, is_long, &fits_at, false)
 }
 
 /// TS: firstTickPast. The first tick strictly on the stop's side of `price`.
 pub(crate) fn first_tick_past(price: f64, tick: f64, is_long: bool) -> f64 {
-    let nearest_long = num::round_down_to_multiple(price, tick);
-    let nearest_short = num::round_up_to_multiple(price, tick);
+    let nearest_long = round_down_to_multiple(price, tick);
+    let nearest_short = round_up_to_multiple(price, tick);
     if is_long {
         if nearest_long < price {
             nearest_long
         } else {
-            num::round_to_nearest_multiple(nearest_long - tick, tick)
+            round_to_nearest_multiple(nearest_long - tick, tick)
         }
     } else if nearest_short > price {
         nearest_short
     } else {
-        num::round_to_nearest_multiple(nearest_short + tick, tick)
+        round_to_nearest_multiple(nearest_short + tick, tick)
     }
 }
 
@@ -353,9 +357,9 @@ pub(crate) fn search_stop_tick(
     }
     if from_near {
         // whole ticks out from `near`, doubling, until one does not fit; then bisect between them
-        let ticks_to_far = num::round((far - near).abs() / tick);
+        let ticks_to_far = math_round((far - near).abs() / tick);
         let at = |ticks: f64| {
-            num::round_to_nearest_multiple(
+            round_to_nearest_multiple(
                 if is_long {
                     near_bound - ticks * tick
                 } else {
@@ -368,7 +372,7 @@ pub(crate) fn search_stop_tick(
         let mut fail = -1.0;
         let mut step = 1.0;
         while fail < 0.0 {
-            let ticks = num::min(fit + step, ticks_to_far);
+            let ticks = math_min(fit + step, ticks_to_far);
             if fits_at(at(ticks)) {
                 fit = ticks;
                 if ticks == ticks_to_far {
@@ -403,15 +407,15 @@ pub(crate) fn search_stop_tick(
         i += 1;
     }
     let mut price = if is_long {
-        num::round_up_to_multiple(near, tick)
+        round_up_to_multiple(near, tick)
     } else {
-        num::round_down_to_multiple(near, tick)
+        round_down_to_multiple(near, tick)
     };
     if !fits_at(price) {
         price = if is_long {
-            num::round_up_to_multiple(price + tick, tick)
+            round_up_to_multiple(price + tick, tick)
         } else {
-            num::round_down_to_multiple(price - tick, tick)
+            round_down_to_multiple(price - tick, tick)
         };
     }
     if !fits_at(price) {
@@ -419,7 +423,7 @@ pub(crate) fn search_stop_tick(
     }
     // rounding toward the market can step past the farthest fitting tick: take it when it fits too
     let farther =
-        num::round_to_nearest_multiple(if is_long { price - tick } else { price + tick }, tick);
+        round_to_nearest_multiple(if is_long { price - tick } else { price + tick }, tick);
     Some(if farther > 0.0 && fits_at(farther) {
         farther
     } else {

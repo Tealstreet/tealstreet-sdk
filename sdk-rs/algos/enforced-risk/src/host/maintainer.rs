@@ -6,7 +6,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use safe_cex_num::{
+    js_to_precision, math_max, math_max_of, math_min, math_min_of, number_from_string,
+};
+
 use super::messages;
+use super::messages::{Param, RuntimeMessage};
 use super::opening::AutoStopRefusalReason;
 use super::state::{
     AutoStopState, AutoStopTradeState, HostPosition, is_full_stop, is_loss_stop_for,
@@ -14,12 +19,11 @@ use super::state::{
 };
 use crate::attached_legs::is_working_opening_row;
 use crate::currency::{native_position_size, risk_currency_of};
-use crate::num;
 use crate::settings::{AccountPolicy, resolve_enforced_risk_account};
 use crate::types::{
     AutoStopAt, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningOptions, AutoStopOptions,
     AutoStopOrRefused, Book, Budget, Leg, Market, Order, OrderSide, OrderStatus, OrderType,
-    PositionSide,
+    PositionSide, is_positive_finite,
 };
 use crate::venues::{
     AutoStopKind, AutoStopVenueSupport, auto_stop_places_before_cancel, auto_stop_venue_support,
@@ -69,7 +73,7 @@ impl StoreView<'_> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// TS warnOnce: one persistent warning per side (`m`), shown only when its text changed.
-    Warn { m: String, message: String },
+    Warn { m: String, message: RuntimeMessage },
     /// TS clearWarning.
     ClearWarning { m: String },
     /// TS noticeNearLiquidation. The host formats `committed_loss` (`formatRiskAmount`) into
@@ -344,7 +348,7 @@ fn is_owned_stop_limit(
         && order.order_type != OrderType::Limit
         && order.order_type != OrderType::Market
         && (order.reduce_only || order.close == Some(true) || order.amount == 0.0)
-        && limit.is_some_and(num::is_positive_finite)
+        && limit.is_some_and(is_positive_finite)
         && (!(order.price > 0.0)
             || reference.is_none_or(|reference| match side {
                 PositionSide::Long => order.price < reference,
@@ -473,7 +477,7 @@ pub fn plan_side(
 }
 
 /// TS: NONE_WARNINGS. Never "the current stop is kept" where the side has none (TEAL-600).
-fn none_warning(reason: AutoStopRefusalReason, has_stop: bool) -> Option<String> {
+fn none_warning(reason: AutoStopRefusalReason, has_stop: bool) -> Option<RuntimeMessage> {
     match reason {
         AutoStopRefusalReason::PastMaxLoss | AutoStopRefusalReason::NoFit => Some(if has_stop {
             messages::auto_no_stop()
@@ -505,11 +509,12 @@ impl MaintainerState {
         std::mem::take(&mut self.events)
     }
 
-    fn warn_once(&mut self, m: &str, message: String) {
-        if self.warned.get(m) == Some(&message) {
+    /// TS warnOnce: compares the text, as TS compares the translated string.
+    fn warn_once(&mut self, m: &str, message: RuntimeMessage) {
+        if self.warned.get(m) == Some(&message.text) {
             return;
         }
-        self.warned.insert(m.to_owned(), message.clone());
+        self.warned.insert(m.to_owned(), message.text.clone());
         self.events.push(Event::Warn {
             m: m.to_owned(),
             message,
@@ -600,8 +605,8 @@ impl MaintainerState {
         };
         if let Some(before) = before.filter(|before| !before.is_empty()) {
             let farthest = match side {
-                PositionSide::Long => num::min_of(before.values().copied()),
-                PositionSide::Short => num::max_of(before.values().copied()),
+                PositionSide::Long => math_min_of(before.values().copied()),
+                PositionSide::Short => math_max_of(before.values().copied()),
             };
             let tightened = seen.iter().any(|(id, trigger)| {
                 if self.is_own_write(k, *trigger, now) {
@@ -628,7 +633,7 @@ impl MaintainerState {
 
     /// TS: tightenSeenHoldLeft. Ms a seen tighten still holds loosening.
     pub fn tighten_seen_hold_left(&self, k: &str, now: f64) -> f64 {
-        num::max(
+        math_max(
             0.0,
             self.tighten_seen_at.get(k).copied().unwrap_or(0.0) + LOOSEN_HOLD_MS - now,
         )
@@ -694,7 +699,7 @@ impl MaintainerState {
                             !full_only || is_full_stop(o)
                         } else {
                             (view.remaining_of(o) - sent.size).abs()
-                                <= 1e-9 * num::max(1.0, sent.size)
+                                <= 1e-9 * math_max(1.0, sent.size)
                         }
                 })
                 .cloned()
@@ -715,7 +720,9 @@ impl MaintainerState {
     }
 
     /// TS: consolidationExtras. Once the side's one stop covers the position, every other own
-    /// standalone loss stop at its price or farther; never one nearer the market.
+    /// standalone loss stop at its price or farther. A nearer one stays, except beside a kept Full
+    /// stop at the auto price (`price`) or nearer on a `full_slot` venue (TEAL-692).
+    #[allow(clippy::too_many_arguments)] // the TS signature
     fn consolidation_extras(
         &self,
         view: &StoreView<'_>,
@@ -723,7 +730,9 @@ impl MaintainerState {
         side: PositionSide,
         kept: &Order,
         plan: &SidePlan,
+        price: f64,
         sized: f64,
+        full_slot: bool,
     ) -> Vec<Rc<Order>> {
         let Some(at) = stop_trigger_of(kept) else {
             return Vec::new();
@@ -737,17 +746,115 @@ impl MaintainerState {
             PositionSide::Long => trigger > at + half,
             PositionSide::Short => trigger < at - half,
         };
+        // never past the max loss: a Full stop still farther than the auto price keeps every nearer stop
+        let within_max_loss = match side {
+            PositionSide::Long => at >= price - half,
+            PositionSide::Short => at <= price + half,
+        };
+        let nearer_goes = full_slot && is_full_stop(kept) && within_max_loss;
         plan.stops
             .iter()
             .filter(|o| {
                 o.id != kept.id
                     && o.parent_id.is_none()
                     && is_working(o)
-                    && stop_trigger_of(o).is_some_and(|trigger| !nearer(trigger))
+                    && stop_trigger_of(o).is_some_and(|trigger| nearer_goes || !nearer(trigger))
                     && !self.consolidate_cancelled.contains(&side_entry(k, &o.id))
             })
             .cloned()
             .collect()
+    }
+
+    /// TS: the account round `scheduleAutoStopMaintenance` runs before its passes: the symbols to
+    /// visit (both sides each, in order), and the memory of sides no symbol holds any more forgotten.
+    /// Keys must be TS-shaped: `k` is `owner\0account\0symbol\0side`, `m` is `lifetime\0k`.
+    /// `orders_loaded` is `store.loaded.orders === true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_account_round(
+        &mut self,
+        state: &mut AutoStopState,
+        account: &str,
+        exchange_name: &str,
+        orders: &[Rc<Order>],
+        positions: &[HostPosition],
+        positions_loaded: bool,
+        positions_complete: bool,
+        orders_loaded: bool,
+        now: f64,
+    ) -> Vec<String> {
+        let mut symbols: Vec<String> = Vec::new();
+        let mut add = |symbol: &str| {
+            if !symbols.iter().any(|held| held == symbol) {
+                symbols.push(symbol.to_owned());
+            }
+        };
+        for row in positions.iter().filter(|row| row.position.contracts != 0.0) {
+            add(&row.position.symbol);
+        }
+        for order in orders.iter().filter(|o| is_working(o)) {
+            add(&order.symbol);
+        }
+        for symbol in state.auto_stop_excluded_symbols(account) {
+            add(&symbol);
+        }
+        let held = |symbol: &str| symbols.iter().any(|held| held == symbol);
+        let parts = |key: &str| key.split('\u{0}').map(str::to_owned).collect::<Vec<_>>();
+        let gone = |key: &str, at: usize| {
+            let parts = parts(key);
+            parts.get(at).map(String::as_str) == Some(account)
+                && parts.get(at + 1).is_some_and(|symbol| !held(symbol))
+        };
+        if positions_loaded && positions_complete && orders_loaded {
+            let live: BTreeSet<String> = symbols.iter().cloned().collect();
+            state.forget_frozen_max_loss_beyond(account, &live);
+            // a side seen open whose symbol now holds nothing: its trade ended
+            let ended: Vec<String> = self
+                .sides_seen_open
+                .iter()
+                .filter(|k| gone(k, 1))
+                .cloned()
+                .collect();
+            for k in ended {
+                self.sides_seen_open.remove(&k);
+                let parts = parts(&k);
+                let side = match parts.get(3).map(String::as_str) {
+                    Some("short") => PositionSide::Short,
+                    _ => PositionSide::Long,
+                };
+                state.forget_own_auto_stop_legs(account, exchange_name, &parts[2], side, now);
+            }
+        }
+        let refused: Vec<String> = self
+            .first_stop_refusals
+            .keys()
+            .filter(|m| gone(m, 2))
+            .cloned()
+            .collect();
+        for m in refused {
+            let k = m.split_once('\u{0}').map_or("", |(_, k)| k).to_owned();
+            self.clear_first_stop_refusal(&k, &m);
+        }
+        let consolidating: Vec<String> = self
+            .consolidate_retry
+            .keys()
+            .chain(self.consolidate_seen.keys())
+            .filter(|m| gone(m, 2))
+            .cloned()
+            .collect();
+        for m in consolidating {
+            self.forget_consolidation(&m);
+        }
+        self.near_liquidation_noticed.retain(|m| !gone(m, 2));
+        let triggers: Vec<String> = self
+            .seen_trigger
+            .keys()
+            .filter(|k| gone(k, 1))
+            .cloned()
+            .collect();
+        for k in triggers {
+            self.forget_side_trigger(&k);
+        }
+        symbols
     }
 
     /// TS: forgetAutoStopState with a user change: what `m` told the user goes with its lifetime.
@@ -776,7 +883,7 @@ fn side_late_ownership_read(
         }
         if let Some(late) = state.auto_stop_late_ownership_read(o, account, view.exchange_name, now)
         {
-            wait = Some(num::min(wait.unwrap_or(late), late));
+            wait = Some(math_min(wait.unwrap_or(late), late));
         }
     }
     wait
@@ -799,7 +906,7 @@ pub fn side_ownership_pending(
         if let Some(pending) =
             state.auto_stop_ownership_pending(o, account, view.exchange_name, now)
         {
-            wait = Some(num::min(wait.unwrap_or(pending), pending));
+            wait = Some(math_min(wait.unwrap_or(pending), pending));
         }
     }
     wait
@@ -820,19 +927,19 @@ pub fn placement_amount_of(
     if current_native == order.remaining {
         return Some(native_size);
     }
-    Some(num::parse_number(&num::to_precision(
-        native_size * order.remaining / current_native,
-        12,
-    )))
+    Some(number_from_string(
+        &js_to_precision(native_size * order.remaining / current_native, 12.0)
+            .expect("precision is in 1..=100"),
+    ))
 }
 
 /// Why a pass stopped with a warning (TS's thrown errors).
 #[derive(Clone, Debug, PartialEq)]
 enum PassError {
-    /// TS Error: a failed move, worded `autoMoveFailed`.
-    Move(String),
+    /// TS Error: a failed move, worded `autoMoveFailed`; a venue's text or a runtime message.
+    Move(Param),
     /// TS OldStopKeptError, worded `autoCancelFailed`.
-    OldStopKept(String),
+    OldStopKept(Param),
     Retired,
 }
 
@@ -890,7 +997,7 @@ pub struct PassContext<'a, 'v> {
 pub enum TightenResult {
     Done,
     /// The opening is refused with `messages::auto_tighten_failed` of this venue reason.
-    Failed(String),
+    Failed(Param),
     Retired,
 }
 
@@ -960,12 +1067,22 @@ impl SidePass {
     /// TS: the pass before applySide (runPasses' round). Finishes here unless the side has stops
     /// to keep.
     pub fn begin(&mut self, ctx: &mut PassContext<'_, '_>) -> PassStep {
+        match self.plan(ctx) {
+            Some(step) => step,
+            None => self.next(ctx),
+        }
+    }
+
+    /// [`Self::begin`] up to applySide: `None` where the side has stops to keep, and [`Self::next`]
+    /// goes on. TS applySide first awaits its lazy imports, so every side of a round plans before
+    /// any applies; a host replaying that order plans them all first.
+    pub fn plan(&mut self, ctx: &mut PassContext<'_, '_>) -> Option<PassStep> {
         let (k, m) = (self.k.clone(), self.m.clone());
         let (account, symbol, side) = (self.account.clone(), self.symbol.clone(), self.side);
         let now = ctx.now;
         let view = ctx.view;
         if !ctx.settings_current {
-            return PassStep::Finished;
+            return Some(PassStep::Finished);
         }
         if !ctx
             .state
@@ -973,7 +1090,7 @@ impl SidePass {
         {
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
             ctx.maintainer.forget_consolidation(&m);
-            return PassStep::Finished;
+            return Some(PassStep::Finished);
         }
         // TEAL-600: an excluded side is the trader's until it is seen flat
         if ctx.state.is_auto_stop_excluded(&account, &symbol, side) {
@@ -981,7 +1098,7 @@ impl SidePass {
                 ctx.maintainer.clear_first_stop_refusal(&k, &m);
                 ctx.maintainer.forget_consolidation(&m);
                 ctx.maintainer.clear_warning(&m);
-                return PassStep::Finished;
+                return Some(PassStep::Finished);
             }
             ctx.state
                 .forget_auto_stop_exclusion(&account, &symbol, side);
@@ -1031,7 +1148,7 @@ impl SidePass {
         let Some(plan) = plan else {
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
             ctx.maintainer.forget_consolidation(&m);
-            return PassStep::Finished;
+            return Some(PassStep::Finished);
         };
         if plan.open == Some(false) {
             ctx.maintainer.near_liquidation_noticed.remove(&m);
@@ -1041,15 +1158,15 @@ impl SidePass {
         match &plan.result {
             AutoStopOrRefused::None(none) => {
                 self.warn_none(ctx, &plan, none.reason);
-                PassStep::Finished
+                Some(PassStep::Finished)
             }
             // only an opening order is refused, and a pass prices none
-            AutoStopOrRefused::Refused(_) => PassStep::Finished,
+            AutoStopOrRefused::Refused(_) => Some(PassStep::Finished),
             AutoStopOrRefused::Price(_) => {
                 self.stop_ids = plan.stops.iter().map(|o| o.id.clone()).collect();
                 self.initial = Some(plan);
                 self.stage = Stage::Start;
-                self.next(ctx)
+                None
             }
         }
     }
@@ -1088,12 +1205,11 @@ impl SidePass {
         let has_stop = orders
             .iter()
             .any(|o| is_working(o) && is_loss_stop_for(o, symbol, side));
-        let side_text = messages::risk_side(side);
         let message = if stop_limit {
-            Some(messages::auto_stop_limit_cancel(symbol, side_text))
+            Some(messages::auto_stop_limit_cancel(symbol, side))
         } else {
             none_warning(effective_reason, has_stop)
-                .map(|message| messages::side_message(symbol, side_text, &message))
+                .map(|message| messages::side_message(symbol, side, message))
         };
         match message {
             Some(message) => ctx.maintainer.warn_once(&self.m, message),
@@ -1184,7 +1300,7 @@ impl SidePass {
         let (k, m, now) = (self.k.clone(), self.m.clone(), ctx.now);
         let outcome = match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::AwaitAmend(after) => match result {
-                SendResult::Failed { message, .. } => Err(PassError::Move(message)),
+                SendResult::Failed { message, .. } => Err(PassError::Move(Param::Text(message))),
                 _ => Ok(after),
             },
             Stage::AwaitReplacement {
@@ -1213,7 +1329,9 @@ impl SidePass {
                         self.replaced.insert(stop.id.clone());
                         Ok(after)
                     }
-                    SendResult::Failed { message, .. } => Err(PassError::Move(message)),
+                    SendResult::Failed { message, .. } => {
+                        Err(PassError::Move(Param::Text(message)))
+                    }
                     SendResult::Done { ids } => {
                         for id in &ids {
                             ctx.state.remember_own_auto_stop(id, &self.account, now);
@@ -1238,7 +1356,7 @@ impl SidePass {
                         let still = ctx.view.orders.iter().any(|o| {
                             o.id == stop.id && (is_working(o) || o.status == OrderStatus::Canceling)
                         });
-                        still.then(|| message.clone())
+                        still.then(|| Param::Text(message.clone()))
                     }
                     _ => None,
                 };
@@ -1255,7 +1373,7 @@ impl SidePass {
             Stage::AwaitExtras(extras) => match result {
                 SendResult::Failed { message, .. } => {
                     // the extras still rest beside the one stop: over-covered, never uncovered
-                    let delay = num::min(
+                    let delay = math_min(
                         ctx.maintainer
                             .consolidate_retry
                             .get(&m)
@@ -1271,7 +1389,7 @@ impl SidePass {
                         },
                     );
                     ctx.maintainer.recheck_after(&k, delay);
-                    Err(PassError::OldStopKept(message))
+                    Err(PassError::OldStopKept(Param::Text(message)))
                 }
                 _ => {
                     ctx.maintainer.forget_consolidation(&m);
@@ -1303,7 +1421,7 @@ impl SidePass {
                             },
                         );
                     } else {
-                        let delay = num::min(
+                        let delay = math_min(
                             ctx.maintainer
                                 .first_stop_refusals
                                 .get(&m)
@@ -1320,7 +1438,7 @@ impl SidePass {
                         );
                         ctx.maintainer.recheck_after(&k, delay);
                     }
-                    Err(PassError::Move(message))
+                    Err(PassError::Move(Param::Text(message)))
                 }
                 _ => {
                     let ids = match result {
@@ -1450,6 +1568,16 @@ impl SidePass {
         let Some(stop) = plan.stops.iter().find(|o| o.id == id).cloned() else {
             return Ok(None);
         };
+        // TEAL-692: beside the side's Full stop a standalone stop of its own size is consolidated, never moved
+        let full_kept = plan.whole.as_ref().is_some_and(|whole| is_full_stop(whole))
+            && keeps_full_stop_on(ctx.view.exchange_name);
+        if full_kept
+            && plan.whole.as_ref().is_some_and(|whole| whole.id != stop.id)
+            && stop.parent_id.is_none()
+            && !is_full_stop(&stop)
+        {
+            return Ok(None);
+        }
         let (k, now) = (self.k.clone(), ctx.now);
         // moved by another session: it may be the trader's now; not moved until a read shows
         if let Some(wait) = ctx.state.auto_stop_move_recheck(&stop, &self.account, now) {
@@ -1483,12 +1611,14 @@ impl SidePass {
                 .copied()
                 .unwrap_or(now);
             ctx.maintainer
-                .recheck_after(&k, num::max(until - now, hold_left));
+                .recheck_after(&k, math_max(until - now, hold_left));
             return Ok(None);
         }
         if places_before_cancel(ctx.view.exchange_name) {
             if stop.parent_id.is_some() {
-                return Err(PassError::Move(messages::auto_attached_move_unsupported()));
+                return Err(PassError::Move(
+                    messages::auto_attached_move_unsupported().into(),
+                ));
             }
             return self.replace(ctx, stop, price, &plan, None, After::Stop(index + 1));
         }
@@ -1530,7 +1660,7 @@ impl SidePass {
                 }
             });
         if !size.is_finite() || size < 0.0 || (size == 0.0 && !is_full_stop(&stop)) {
-            return Err(PassError::Move(messages::auto_stop_size_unknown()));
+            return Err(PassError::Move(messages::auto_stop_size_unknown().into()));
         }
         let maintainer = &mut *ctx.maintainer;
         if let Some(uncertain) = maintainer.uncertain_replacement.get(&pending_key).cloned()
@@ -1548,7 +1678,7 @@ impl SidePass {
                         && !self.claimed.contains(&o.id)
                         && same_price(stop_trigger_of(o), uncertain.price, &plan.market)
                         && (view.remaining_of(o) - uncertain.size).abs()
-                            <= 1e-9 * num::max(1.0, uncertain.size)
+                            <= 1e-9 * math_max(1.0, uncertain.size)
                 })
                 .cloned();
             if let Some(landed) = landed {
@@ -1653,7 +1783,7 @@ impl SidePass {
     fn done_with(
         &mut self,
         ctx: &mut PassContext<'_, '_>,
-        warning: String,
+        warning: RuntimeMessage,
     ) -> Result<Option<Action>, PassError> {
         self.stage = Stage::Done;
         self.finish(ctx, Ok(Some(warning)));
@@ -1685,7 +1815,7 @@ impl SidePass {
                 Some(position),
             ) => match native_position_size(position, &plan.market) {
                 Some(size) => size,
-                None => return Err(PassError::Move(messages::position_unknown())),
+                None => return Err(PassError::Move(messages::position_unknown().into())),
             },
             _ => 0.0,
         };
@@ -1718,7 +1848,7 @@ impl SidePass {
             .filter_map(|o| ctx.state.auto_stop_move_recheck(o, &account, now))
             .collect();
         if !moved.is_empty() {
-            ctx.maintainer.recheck_after(&k, num::min_of(moved));
+            ctx.maintainer.recheck_after(&k, math_min_of(moved));
             return self.done(ctx);
         }
         let maintainer = &mut *ctx.maintainer;
@@ -1739,7 +1869,7 @@ impl SidePass {
                 let Some(amount) =
                     placement_amount_of(&kept, (view.remaining_native)(&kept), sized)
                 else {
-                    return Err(PassError::Move(messages::auto_size_conversion()));
+                    return Err(PassError::Move(messages::auto_size_conversion().into()));
                 };
                 if places_before_cancel(view.exchange_name) {
                     return self.replace(ctx, kept, price, &plan, Some(sized), After::Done);
@@ -1761,7 +1891,7 @@ impl SidePass {
         }
         let extras: Vec<Rc<Order>> = ctx
             .maintainer
-            .consolidation_extras(&view, &k, side, &kept, &plan, sized)
+            .consolidation_extras(&view, &k, side, &kept, &plan, price, sized, keeps_full)
             .into_iter()
             .filter(|o| !self.replaced.contains(&o.id))
             .collect();
@@ -1877,11 +2007,11 @@ impl SidePass {
     fn finish(
         &mut self,
         ctx: &mut PassContext<'_, '_>,
-        outcome: Result<Option<String>, PassError>,
+        outcome: Result<Option<RuntimeMessage>, PassError>,
     ) {
         self.stage = Stage::Done;
         let m = self.m.clone();
-        let side_text = messages::risk_side(self.side);
+        let side = self.side;
         let Some(initial) = self.initial.clone() else {
             return;
         };
@@ -1890,10 +2020,8 @@ impl SidePass {
             let result = match outcome {
                 Err(PassError::Retired) => TightenResult::Retired,
                 Err(PassError::Move(message) | PassError::OldStopKept(message)) => {
-                    ctx.maintainer.warn_once(
-                        &m,
-                        messages::auto_tighten_kept(&self.symbol, side_text, price),
-                    );
+                    ctx.maintainer
+                        .warn_once(&m, messages::auto_tighten_kept(&self.symbol, side, price));
                     TightenResult::Failed(message)
                 }
                 Ok(_) => TightenResult::Done,
@@ -1901,27 +2029,19 @@ impl SidePass {
             self.tighten = Some(Some(result));
             return;
         }
-        let reason = |message: &str| {
-            if message.is_empty() {
-                String::new()
-            } else {
-                format!(" ({message})")
-            }
-        };
         match outcome {
             Err(PassError::Retired) => {}
             Err(PassError::OldStopKept(message)) => ctx.maintainer.warn_once(
                 &m,
-                messages::auto_cancel_failed(&self.symbol, side_text, price, &reason(&message)),
+                messages::auto_cancel_failed(&self.symbol, side, price, Param::reason(message)),
             ),
             Err(PassError::Move(message)) => ctx.maintainer.warn_once(
                 &m,
-                messages::auto_move_failed(&self.symbol, side_text, price, &reason(&message)),
+                messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
             ),
-            Ok(Some(warning)) => ctx.maintainer.warn_once(
-                &m,
-                messages::side_message(&self.symbol, side_text, &warning),
-            ),
+            Ok(Some(warning)) => ctx
+                .maintainer
+                .warn_once(&m, messages::side_message(&self.symbol, side, warning)),
             Ok(None) => {
                 // a backed-off side returned early with no stop: keep its refusal warning up
                 if ctx.maintainer.first_stop_refusals.contains_key(&m)

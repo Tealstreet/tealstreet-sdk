@@ -237,7 +237,8 @@ export const genPolicy = (rng: Rng): EnforcedRiskAccountPolicy => {
     maxLoss: rng.chance(0.55)
       ? { kind: 'percentOfAdjustedBalance', value: rng.pick([0.5, 1, 2, 5, 0.1]) }
       : { kind: 'amount', value: rng.pick([10, 50, 100, 500, 2000]) },
-    bufferBps: rng.chance(0.03) ? rng.pick([NaN, -5]) : rng.pick([0, 5, 10, 50]),
+    // the setting accepts 0 to 1,000 bps (MAX_ENFORCED_RISK_BUFFER_BPS), fractions included
+    bufferBps: rng.chance(0.03) ? rng.pick([NaN, -5]) : rng.pick([0, 5, 10, 50, 0.5, 1, 25, 100, 333, 999, 1000]),
   };
 };
 

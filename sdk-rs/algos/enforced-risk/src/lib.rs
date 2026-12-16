@@ -8,7 +8,6 @@ pub mod core;
 pub mod currency;
 pub mod host;
 pub mod messages;
-pub mod num;
 pub mod port;
 pub mod reservations;
 pub mod settings;

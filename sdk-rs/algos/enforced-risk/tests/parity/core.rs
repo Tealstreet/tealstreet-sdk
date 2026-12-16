@@ -13,6 +13,24 @@ use safe_cex_enforced_risk::types::{
 };
 use std::rc::Rc;
 
+/// Every family this runner answers: each must reach the suite with cases.
+pub const FAMILIES: &[&str] = &[
+    "isWorkingOpeningOrder",
+    "classifyExposure",
+    "decideEnforcedRisk",
+    "enforceOpeningRisk",
+    "readEnforcedRiskBudget",
+    "readEnforcedRiskVenueFloor",
+    "maxLossStopPrice",
+    "maxLossStopPriceEdge",
+    "autoStopPrice",
+    "autoStopBook",
+    "autoStopOpening",
+    "decideEntryStopAmend",
+    "unknownBracketMessage",
+    "beyondUnknownMessage",
+];
+
 pub fn run(family: &str, input: &Wire) -> Option<Wire> {
     Some(match family {
         "isWorkingOpeningOrder" => {
@@ -85,6 +103,15 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
                 side,
                 input.get("stopOrderId").str(),
                 size,
+            ))
+        }
+        "maxLossStopPriceEdge" => {
+            let side: PositionSide = input.get("side").read();
+            Wire::of(&er::max_loss_stop_price(
+                &book::build(input.get("book")),
+                side,
+                input.get("stopOrderId").str(),
+                input.maybe::<StopSize>("nativeSize"),
             ))
         }
         "autoStopPrice" => {

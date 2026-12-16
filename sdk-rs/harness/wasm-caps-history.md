@@ -7,6 +7,24 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-16 — #4356 raises the binance and combined caps
+
+The Binance Spot subscribe refusal and its server-time failure text are scrubbed on every
+target (TEALSTREET-NEXT-EFC), so wasm now links the engine's diagnostic text scrubber. At
+#4356 head `bb803085`, Rust SDK run 49751094668 measures, with the JSON-aware `scrub`, the
+binance family at 2731684 B (job 153263688975) and the combined module at 19784512 B (job
+153263688164), both over their caps; every other family passes. This change calls the
+plain-text `scrub_text` instead. CI's own build commands (`rust:build-wasm`, wasm-bindgen
+0.2.129, binaryen 132) measure that switch locally at -11267 B for the binance family and
+-13804 B combined, projecting 2720417 B and 19770708 B. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit that adds this entry; its CI
+run is the confirming measurement.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2720417 projected (2731684 at `bb803085`, job 153263688975) | 2718720 | 2731008 |
+| combined | 19770708 projected (19784512 at `bb803085`, job 153263688164) | 19753984 | 19781632 |
+
 ## 2026-12-14 — #4300 raises the bingx cap at fb9a52fd
 
 The Tealstreet Demo venue (`paper`, TEAL-590) adds an `ExchangeName` arm with its generated
@@ -5108,3 +5126,18 @@ inactive, refresh schedule) on top of TEAL-429's option-interest synchronization
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bybit | 2920898 (job 151283147796) | 2920448 | 2931712 |
+
+## 2026-12-16 — Bybit private-auth classification and telemetry (#4357)
+
+At source `d0b6a520ab902d234a9cf2f940feadbc66a5813a`, Rust SDK run
+49757163960 jobs 153284044853 and 153284045035 independently measured
+optimized web and Node combined modules at 19,754,270 B, both SHA-256
+`c1a0bdb608542e627d830247e9c2630570ad2e9c530dbd57c5f15fa86f2f6091`.
+The consumer assertions pass; the size is 286 B over the former ceiling.
+The build includes Bybit private-auth refusal classification and its closed
+telemetry field. Applying the generated Rule 17 calculation restores the
+10 KiB reserve with KiB rounding; profiles and family caps are unchanged.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19754270 | 19753984 | 19765248 | **19765248** (+11264) | 10978 |

@@ -3,9 +3,9 @@
 
 use std::rc::Rc;
 
+use safe_cex_num::math_min;
 use serde::{Deserialize, Serialize};
 
-use crate::num;
 use crate::types::{Order, OrderType};
 
 /// TS: LossWalkOrder (`Pick<Order, 'type' | 'price' | 'amount' | 'filled' | 'remaining' |
@@ -141,7 +141,7 @@ pub fn walk_loss_direction<T: LossWalkOrder + Clone>(
             continue;
         }
         // a non-reduce-only trigger can flip the position, so it takes its whole size
-        let realized = num::min(size, order_size);
+        let realized = math_min(size, order_size);
         let size_after = size
             - if order.reduce_only() {
                 realized

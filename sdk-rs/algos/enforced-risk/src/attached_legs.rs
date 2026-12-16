@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use safe_cex_num::{math_max, math_min};
+
 use crate::core::exposure::is_working_opening_order;
-use crate::num;
 use crate::types::{Order, OrderSide, OrderStatus, OrderType, PtrKey};
 
 const LEG_TYPES: [OrderType; 2] = [OrderType::StopLoss, OrderType::TakeProfit];
@@ -41,7 +42,7 @@ pub fn attached_leg_entry(order: &Order, orders: &[Rc<Order>]) -> Option<Rc<Orde
         return None;
     }
     let same_size =
-        (order.amount - entry.amount).abs() <= num::max(order.amount, entry.amount) * 1e-9;
+        (order.amount - entry.amount).abs() <= math_max(order.amount, entry.amount) * 1e-9;
     same_size.then(|| Rc::clone(entry))
 }
 
@@ -63,9 +64,9 @@ struct Level {
 /// A buy entry's farther stop is the lower, a sell's the higher.
 fn farther(side: OrderSide, a: f64, b: f64) -> f64 {
     if side == OrderSide::Buy {
-        num::min(a, b)
+        math_min(a, b)
     } else {
-        num::max(a, b)
+        math_max(a, b)
     }
 }
 

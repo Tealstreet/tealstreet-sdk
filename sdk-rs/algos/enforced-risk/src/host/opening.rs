@@ -3,9 +3,10 @@
 
 use std::rc::Rc;
 
-use super::messages;
+use safe_cex_num::js_number_string;
+
+use super::messages::{self, RuntimeMessage};
 use super::state::{AutoStopState, HostPosition};
-use crate::num;
 use crate::types::{
     AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions,
     AutoStopOptions, AutoStopOrRefused, Book, Candidate, CandidateHead, Decision, GateMode,
@@ -43,7 +44,7 @@ pub fn auto_stop_refusal(
     reason: AutoStopRefusalReason,
     symbol: &str,
     side: PositionSide,
-) -> String {
+) -> RuntimeMessage {
     match reason {
         AutoStopRefusalReason::NotEnforced => messages::auto_market(),
         AutoStopRefusalReason::Flat => messages::auto_flat(),
@@ -51,10 +52,9 @@ pub fn auto_stop_refusal(
         AutoStopRefusalReason::PastMaxLoss => messages::auto_past_max_loss(),
         AutoStopRefusalReason::NoFit => messages::auto_no_fit(),
         AutoStopRefusalReason::Liquidation => messages::auto_liquidation(),
-        AutoStopRefusalReason::StopLimit => messages::not_sent(&messages::auto_stop_limit_cancel(
-            symbol,
-            messages::risk_side(side),
-        )),
+        AutoStopRefusalReason::StopLimit => {
+            messages::not_sent(messages::auto_stop_limit_cancel(symbol, side))
+        }
     }
 }
 
@@ -68,13 +68,33 @@ fn order_side_text(side: OrderSide) -> &'static str {
 /// TS: autoStopWorded. A core refusal that reads "this trade has no stop" says auto stop loss has
 /// not covered it yet (TEAL-615).
 pub fn auto_stop_worded(outcome: Outcome) -> Outcome {
-    let Outcome::NotSent(not_sent) = &outcome else {
+    match auto_stop_wording(&outcome) {
+        None => outcome,
+        Some(message) => worded_with(outcome, &message),
+    }
+}
+
+fn worded_with(outcome: Outcome, message: &RuntimeMessage) -> Outcome {
+    let Outcome::NotSent(not_sent) = outcome else {
         return outcome;
+    };
+    Outcome::NotSent(NotSentOutcome {
+        send: Literal,
+        decision: not_sent.decision,
+        message: message.text.clone(),
+        message_info: None,
+    })
+}
+
+/// The runtime message [`auto_stop_worded`] words `outcome` with, if it rewords it.
+pub fn auto_stop_wording(outcome: &Outcome) -> Option<RuntimeMessage> {
+    let Outcome::NotSent(not_sent) = outcome else {
+        return None;
     };
     let Decision::Refuse(decision) = &not_sent.decision else {
-        return outcome;
+        return None;
     };
-    let message = match decision.reason {
+    match decision.reason {
         Refusal::NoStop => Some(messages::auto_no_stop_yet()),
         Refusal::NotFullyStopped => Some(messages::auto_covering_rest()),
         Refusal::RestingNeedsStop => Some(messages::auto_resting_unsupported()),
@@ -90,22 +110,13 @@ pub fn auto_stop_worded(outcome: Outcome) -> Outcome {
                         format!(
                             "{} {} at {}",
                             order_side_text(entry.side),
-                            num::number_text(entry.native_size),
-                            num::number_text(entry.price)
+                            js_number_string(entry.native_size),
+                            js_number_string(entry.price)
                         )
                     })
                     .collect();
                 messages::auto_unstopped_entries(&entries.join(", "))
             }),
-    };
-    match message {
-        None => outcome,
-        Some(message) => Outcome::NotSent(NotSentOutcome {
-            send: Literal,
-            decision: not_sent.decision.clone(),
-            message,
-            message_info: None,
-        }),
     }
 }
 
@@ -151,10 +162,13 @@ pub struct OpeningOptions<'a> {
 pub enum OpeningDecision {
     Refuse {
         reason: AutoStopRefusalReason,
-        message: String,
+        message: RuntimeMessage,
     },
     Decision {
         outcome: Outcome,
+        /// The runtime message `outcome`'s text is, where autoStopWorded reworded it (its
+        /// `message_info` is then `None`).
+        worded: Option<RuntimeMessage>,
         candidate: Candidate,
         auto_stop: Option<AutoStopOpeningAt>,
         auto_sized: bool,
@@ -236,16 +250,19 @@ pub fn decide_enforced_risk_opening(
         admitted.attached_stop = stop_at;
     }
     let decided = enforce_opening_risk(&decision_book, &admitted, mode);
-    let outcome = if auto_stop_loss {
-        auto_stop_worded(decided)
-    } else {
-        decided
+    let worded = auto_stop_loss
+        .then(|| auto_stop_wording(&decided))
+        .flatten();
+    let outcome = match &worded {
+        Some(message) => worded_with(decided, message),
+        None => decided,
     };
     let auto_sized = auto_stop
         .as_ref()
         .is_some_and(|at| at.sent_size < at.requested_size * (1.0 - 1e-9));
     OpeningDecision::Decision {
         outcome,
+        worded,
         candidate: admitted,
         auto_stop,
         auto_sized,

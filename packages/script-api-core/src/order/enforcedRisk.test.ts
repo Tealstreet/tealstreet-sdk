@@ -1193,9 +1193,9 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
     'open: confirmed, timed-out and refused unread entry-stop amends count venue truth (seed %i)',
     { timeout: 600_000, meta: { testBudget: { runsEnv: 'ENTRY_STOP_RUNS', reason: 'Full unread entry-stop amendment sweep.' } } },
     (seed) => {
-      // Previously 40_000 runs took 75–105 s per seed in SDK checks (48968043239).
+      // 10_000 runs took 103 s on master and 127 s on a loaded PR runner (seed 1400001, TEAL-724).
       // Keep routine CI below about 60 s; ENTRY_STOP_RUNS=40000 retains the full sweep.
-      const RUNS = Number(process.env.ENTRY_STOP_RUNS ?? 10_000);
+      const RUNS = Number(process.env.ENTRY_STOP_RUNS ?? 4_000);
       const stats = {
         allowed: 0,
         refused: 0,

@@ -7,6 +7,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use safe_cex_num::{js_number_string, math_max, math_max_of, math_min, math_min_of, math_round};
+
 use super::entry_stop::{cancellable_entries, cancelled_with, may_rest, same_entry};
 use super::exposure::{
     LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_working_opening_order,
@@ -20,7 +22,6 @@ use super::{
     js_comparator_order,
 };
 use crate::currency::{RiskCurrencyContext, pnl_in_risk_currency, position_value_in_risk_currency};
-use crate::num;
 use crate::settings::EnforcedPolicy;
 use crate::types::{
     Book, Leg, OrderStopScope, OrderType, PositionSide, PtrKey, StopSize, StopSlice, StopState,
@@ -250,17 +251,17 @@ impl Walk {
 
     fn worse_entry(&self, a: f64, b: f64) -> f64 {
         if self.is_long {
-            num::max(a, b)
+            math_max(a, b)
         } else {
-            num::min(a, b)
+            math_min(a, b)
         }
     }
 
     fn worse_exit(&self, a: f64, b: f64) -> f64 {
         if self.is_long {
-            num::min(a, b)
+            math_min(a, b)
         } else {
-            num::max(a, b)
+            math_max(a, b)
         }
     }
 
@@ -272,9 +273,9 @@ impl Walk {
     /// `fartherOf(side, a, b) as number` with both defined.
     fn farther(&self, a: f64, b: f64) -> f64 {
         if self.is_long {
-            num::min(a, b)
+            math_min(a, b)
         } else {
-            num::max(a, b)
+            math_max(a, b)
         }
     }
 
@@ -300,9 +301,9 @@ impl Walk {
                 let walk_at = if leg.market_filled {
                     trigger
                 } else if self.is_long {
-                    num::min(trigger, leg.price)
+                    math_min(trigger, leg.price)
                 } else {
-                    num::max(trigger, leg.price)
+                    math_max(trigger, leg.price)
                 };
                 let at = if leg.market_filled {
                     trigger
@@ -521,7 +522,7 @@ impl Walk {
             let mut to_close = step.realized;
             let mut slice_loss = self.fee(to_close, exit);
             while to_close > EPSILON && !held.is_empty() {
-                let take = num::min(held[0].size, to_close);
+                let take = math_min(held[0].size, to_close);
                 slice_loss += self.loss(take, held[0].price, exit);
                 held[0].size -= take;
                 to_close -= take;
@@ -666,7 +667,7 @@ impl Collect {
                 .chain(own.walk_at.is_none().then_some(walk.reference))
                 .collect();
             self.entry_fills
-                .push((num::min_of(fills.iter().copied()), num::max_of(fills)));
+                .push((math_min_of(fills.iter().copied()), math_max_of(fills)));
         }
         let brackets: FloorBrackets = match bracket {
             None => vec![None],
@@ -689,9 +690,9 @@ impl Collect {
                 // a limit marketable once its trigger activates it pays no more than the market there
                 let market = walk.entry_fill(own_walk_at, leg.market_filled);
                 let own_fill = if walk.is_long {
-                    num::min(own.fill_price, market)
+                    math_min(own.fill_price, market)
                 } else {
-                    num::max(own.fill_price, market)
+                    math_max(own.fill_price, market)
                 };
                 let entry = walk_entry(leg, candidate, own_walk_at, own_fill, None, None);
                 self.floor.entries.push((Rc::new(entry), brackets));
@@ -850,7 +851,7 @@ impl Phases {
         brackets: Option<&OwnBrackets>,
     ) -> Rc<PhaseWalk> {
         let walk = self.walk_phases_once(sorted, start, order, brackets);
-        let mut key = vec![num::number_text(start)];
+        let mut key = vec![js_number_string(start)];
         {
             let mut phase_ids = self.phase_ids.borrow_mut();
             for phase in &walk.phases {
@@ -1145,7 +1146,7 @@ impl Worlds<'_> {
             .is_none_or(|walks| walks.iter().any(|walk| walk.remaining > EPSILON));
         let worlds_unpriced = remaining <= EPSILON && ties_open;
         let walked_loss = match &tie_walks {
-            Some(walks) if !ties_open => num::max_of(std::iter::once(priced.total).chain(
+            Some(walks) if !ties_open => math_max_of(std::iter::once(priced.total).chain(
                 unique_rcs(walks.iter().cloned()).iter().map(|walk| {
                     walk.price_steps_total(self.walk, world_lots, world_committed, bounding)
                 }),
@@ -1492,7 +1493,7 @@ impl Worlds<'_> {
             .map(|(k, row)| {
                 let grain = self.variants[k].leg.native_size * MASS_GRAIN;
                 row.iter()
-                    .map(|m| num::number_text(num::round(m / grain)))
+                    .map(|m| js_number_string(math_round(m / grain)))
                     .collect::<Vec<_>>()
                     .join(",")
             })
@@ -1551,7 +1552,7 @@ impl Search<'_, '_> {
             moved[k][b] = total - x;
             moved
         };
-        let delta = num::min(total / 4.0, num::max(total * 1e-6, 1e-8));
+        let delta = math_min(total / 4.0, math_max(total * 1e-6, 1e-8));
         let near = total * 1e-12;
         let mut seen: Vec<f64> = Vec::new();
         let mut ends: Vec<Masses> = Vec::new();
@@ -1586,11 +1587,11 @@ impl Search<'_, '_> {
             let below = splits
                 .iter()
                 .filter(|s| **s < x - near)
-                .fold(f64::NEG_INFINITY, |nearest, s| num::max(nearest, *s));
+                .fold(f64::NEG_INFINITY, |nearest, s| math_max(nearest, *s));
             let above = splits
                 .iter()
                 .filter(|s| **s > x + near)
-                .fold(f64::INFINITY, |nearest, s| num::min(nearest, *s));
+                .fold(f64::INFINITY, |nearest, s| math_min(nearest, *s));
             for split in [below, above] {
                 if split.is_finite() {
                     queue.push((split, true));
@@ -2111,16 +2112,16 @@ pub(crate) fn walk_trade(
             });
             let at_fill = walk.exit_fill(
                 if is_long {
-                    num::min(market_at, placed.fill_price)
+                    math_min(market_at, placed.fill_price)
                 } else {
-                    num::max(market_at, placed.fill_price)
+                    math_max(market_at, placed.fill_price)
                 },
                 true,
             );
             let exit = if is_long {
-                num::min(walk.exit_fill(shared, true), at_fill)
+                math_min(walk.exit_fill(shared, true), at_fill)
             } else {
-                num::max(walk.exit_fill(shared, true), at_fill)
+                math_max(walk.exit_fill(shared, true), at_fill)
             };
             let size = leg.native_size;
             priced.push((
@@ -2331,9 +2332,9 @@ pub(crate) fn walk_trade(
         // a stop already through the fill fires at once and exits at the fill, less the buffer
         let at_fill = walk.exit_fill(leg.price, true);
         let exit = if is_long {
-            num::min(attached_exit, at_fill)
+            math_min(attached_exit, at_fill)
         } else {
-            num::max(attached_exit, at_fill)
+            math_max(attached_exit, at_fill)
         };
         attached_loss += walk.loss(leg.native_size, price, exit)
             + walk.fee(leg.native_size, price)
@@ -2525,7 +2526,7 @@ pub(crate) fn walk_trade(
                 .collect();
             sort_items(&mut items, &walk_order);
             let walked = phases.walk_phases(&items, floor_start, &walk_order, None);
-            least = num::min(
+            least = math_min(
                 least,
                 if walked.remaining > EPSILON {
                     f64::INFINITY
@@ -2602,9 +2603,9 @@ pub(crate) fn walk_trade(
         }
         let worse = |a: f64, b: f64| {
             if is_long {
-                num::min(a, b)
+                math_min(a, b)
             } else {
-                num::max(a, b)
+                math_max(a, b)
             }
         };
         let after = |a: f64, b: f64| walk.reached_after(a, b);
@@ -2696,7 +2697,7 @@ pub(crate) fn walk_trade(
                 if item.places.len() > 1 || !valid_price(book.lot_step) {
                     item.leg.native_size * 1e-6
                 } else {
-                    num::min(item.leg.native_size, book.lot_step.unwrap_or(f64::NAN))
+                    math_min(item.leg.native_size, book.lot_step.unwrap_or(f64::NAN))
                 }
             };
             // A bracketed resting entry may fill only one lot, the rest cancelled; that part flattens soonest.
@@ -2932,9 +2933,9 @@ pub(crate) fn walk_trade(
                     reference
                 });
                 let at = if is_long {
-                    num::min(market_at, item.fill_price)
+                    math_min(market_at, item.fill_price)
                 } else {
-                    num::max(market_at, item.fill_price)
+                    math_max(market_at, item.fill_price)
                 };
                 worse(worst, walk.exit_fill(at, true))
             });
@@ -3013,7 +3014,7 @@ pub(crate) fn walk_trade(
     let committed_loss = match &wide {
         None => per_order_bound,
         Some(wide) if wide.beyond_entries > 0 || wide.candidate_beyond => f64::INFINITY,
-        Some(wide) => num::max(per_order_bound, wide.loss),
+        Some(wide) => math_max(per_order_bound, wide.loss),
     };
     let beyond_causes = unique_rcs(
         per_order_causes

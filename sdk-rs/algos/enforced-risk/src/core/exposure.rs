@@ -5,6 +5,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use safe_cex_num::{js_number_string, math_max, math_min};
+
 use super::walk_trade::walk_trade;
 use super::{
     BeyondCause, EPSILON, Lot, MAX_TIE_GROUP, ModelOptions, SidePosition, TradeModel, WalkItem,
@@ -13,10 +15,9 @@ use super::{
 use crate::currency::{
     RiskCurrencyContext, is_quanto, native_position_size, quote_to_risk_currency,
 };
-use crate::num;
 use crate::settings::{EnforcedPolicy, MaxLoss};
 use crate::types::{
-    Book, Candidate, ClassifyOptions, Exposure, Leg, Market, Order, OrderHook, OrderSide,
+    self, Book, Candidate, ClassifyOptions, Exposure, Leg, Market, Order, OrderHook, OrderSide,
     OrderStatus, OrderType, Position, PositionMode, PositionSide, PtrKey, StopState,
     UnknownBracketEntry,
 };
@@ -139,9 +140,9 @@ pub(crate) fn farther_of(side: PositionSide, a: Option<f64>, b: Option<f64>) -> 
         (None, b) => b,
         (a, None) => a,
         (Some(a), Some(b)) => Some(if side == PositionSide::Long {
-            num::min(a, b)
+            math_min(a, b)
         } else {
-            num::max(a, b)
+            math_max(a, b)
         }),
     }
 }
@@ -168,7 +169,7 @@ pub(crate) fn is_hedged(positions: &[Position]) -> bool {
 
 /// TS: isPositiveFinite (`number | null | undefined`).
 pub(crate) fn is_positive_finite(value: Option<f64>) -> bool {
-    value.is_some_and(num::is_positive_finite)
+    value.is_some_and(types::is_positive_finite)
 }
 
 /// TS: validPrice (an alias of `isPositiveFinite`).
@@ -183,7 +184,7 @@ pub(crate) fn valid_size(value: Option<f64>) -> bool {
 
 /// TS: validOrUndefined.
 pub(crate) fn valid_or_undefined(value: Option<f64>) -> Option<f64> {
-    value.filter(|value| num::is_positive_finite(*value))
+    value.filter(|value| types::is_positive_finite(*value))
 }
 
 /// TS: conversionReady. Quanto PnL divides by the BTC price; without one every loss reads as zero.
@@ -294,7 +295,7 @@ pub fn classify_exposure(
     if !(pending_closes >= 0.0) {
         return split(0.0, total, true);
     }
-    let credit = num::min(total, num::max(0.0, opposite - pending_closes));
+    let credit = math_min(total, math_max(0.0, opposite - pending_closes));
     // float noise in either part is no order: a 1e-17 opening would read as a flip
     let noise = 1e-9 * total;
     let reducing_size = if credit <= noise {
@@ -385,15 +386,15 @@ impl Tie<'_> {
         let key = match &item.role {
             WalkRole::Entry(entry) => format!(
                 "e{}:{}:{}:{}",
-                num::number_text(entry.fill_price),
-                num::number_text(item.remaining),
-                entry.bracket.map(num::number_text).unwrap_or_default(),
+                js_number_string(entry.fill_price),
+                js_number_string(item.remaining),
+                entry.bracket.map(js_number_string).unwrap_or_default(),
                 entry.candidate
             ),
             WalkRole::Stop(stop) => format!(
                 "s{}:{}:{}",
-                num::number_text((self.exit_of)(item)),
-                num::number_text(item.remaining),
+                js_number_string((self.exit_of)(item)),
+                js_number_string(item.remaining),
                 stop.position
             ),
         };
@@ -520,7 +521,7 @@ pub(crate) fn resolve_max_loss(
         PositionSide::Long => frozen.long,
         PositionSide::Short => frozen.short,
     });
-    if let Some(frozen) = frozen.filter(|frozen| num::is_positive_finite(*frozen)) {
+    if let Some(frozen) = frozen.filter(|frozen| types::is_positive_finite(*frozen)) {
         return frozen;
     }
     match max_loss {
@@ -576,7 +577,7 @@ pub(crate) fn model_trade(
     }
     // the bare walk is the world with every entry carrying a stop cancelled; a candidate it drops is no such world
     model.venue_floor = if candidate_legs.is_empty() {
-        num::max(model.venue_floor, bare.venue_floor)
+        math_max(model.venue_floor, bare.venue_floor)
     } else {
         f64::NEG_INFINITY
     };

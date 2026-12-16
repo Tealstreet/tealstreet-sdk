@@ -6,12 +6,12 @@
 use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
+use safe_cex_num::{math_max, math_min};
 use serde::{Deserialize, Serialize};
 
 use crate::attached_legs::fold_attached_legs;
 use crate::core::decide::enforce_opening_risk;
 use crate::currency::{RiskCurrencyContext, risk_currency_of};
-use crate::num;
 use crate::port::{StoreExtras, TradeRead, read_trade};
 use crate::reservations::{
     RestingOptions, no_reservations, reserve_resting_entries, with_reservations,
@@ -151,18 +151,22 @@ pub fn fill_event_units(exchange_name: &str) -> Option<FillEventUnits> {
 
 /// TS: cliRiskMessages and its display helpers. Where web says the same thing the text matches it.
 pub mod messages {
-    use crate::num;
+    use safe_cex_num::{js_number_string, js_to_precision, number_from_string};
 
     use super::AlgoKind;
 
     /// TS: displayLoss. Whole amounts in the risk currency, trimmed of float noise.
     pub fn display_loss(amount: f64) -> String {
-        num::number_text(num::parse_number(&num::to_precision(amount, 6)))
+        js_number_string(number_from_string(
+            &js_to_precision(amount, 6.0).expect("precision is in 1..=100"),
+        ))
     }
 
     /// TS: displaySize.
     pub fn display_size(size: f64) -> String {
-        num::number_text(num::parse_number(&num::to_precision(size, 12)))
+        js_number_string(number_from_string(
+            &js_to_precision(size, 12.0).expect("precision is in 1..=100"),
+        ))
     }
 
     pub fn sized_down(from: f64, to: f64, max_loss: f64, currency: &str) -> String {
@@ -415,7 +419,7 @@ fn farther_long(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     match (a, b) {
         (None, b) => b,
         (a, None) => a,
-        (Some(a), Some(b)) => Some(num::min(a, b)),
+        (Some(a), Some(b)) => Some(math_min(a, b)),
     }
 }
 
@@ -423,7 +427,7 @@ fn farther_short(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     match (a, b) {
         (None, b) => b,
         (a, None) => a,
-        (Some(a), Some(b)) => Some(num::max(a, b)),
+        (Some(a), Some(b)) => Some(math_max(a, b)),
     }
 }
 

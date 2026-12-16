@@ -118,6 +118,22 @@ const withHostTerms = (rng: Rng, book: BookSpec): BookSpec => {
   };
 };
 
+/** A book and a stop on it with the TS's own max-loss price for that stop (`null` when it prices none). */
+const edgeDraw = (rng: Rng) => {
+  const book = withHostTerms(rng, genBook(rng));
+  const side = sideOf(rng);
+  const stops = book.orders.filter((o) => o.side !== entrySideOf(side) && o.type !== 'limit');
+  const stopOrderId = stops.length > 0 && rng.chance(0.85) ? rng.pick(stops).id : 'new-stop';
+  const nativeSize = rng.chance(0.6) ? ('whole' as const) : rng.int(1, 30) * book.ctx.market.precision.amount;
+  return {
+    book,
+    side,
+    stopOrderId,
+    nativeSize,
+    found: maxLossStopPrice(buildBook(book), side, stopOrderId, nativeSize),
+  };
+};
+
 export const CORE_FAMILIES: Record<string, Family> = {
   isWorkingOpeningOrder: {
     cases: 400,
@@ -224,6 +240,79 @@ export const CORE_FAMILIES: Record<string, Family> = {
           ? { nativeSize: rng.chance(0.5) ? 'whole' : rng.int(1, 30) * book.ctx.market.precision.amount }
           : {}),
       };
+    },
+    run: ({
+      book,
+      side,
+      stopOrderId,
+      nativeSize,
+    }: {
+      book: BookSpec;
+      side: PositionSide;
+      stopOrderId: string;
+      nativeSize?: never;
+    }) => maxLossStopPrice(buildBook(book), side, stopOrderId, nativeSize),
+  },
+  maxLossStopPriceEdge: {
+    cases: 1200,
+    input: (rng) => {
+      // the stop search's rounding arms fire only at a tick-sized edge: an entry or a max loss placed right at the
+      // price the TS finds for the same book, so the boundary sits on a tick
+      // redraw until the TS prices a stop: most generated books price none
+      let draw = edgeDraw(rng);
+      for (let tries = 0; draw.found === null && tries < 40; tries++) draw = edgeDraw(rng);
+      const { book, side, stopOrderId, nativeSize, found } = draw;
+      if (found === null || book.policy.kind !== 'enforced') return { book, side, stopOrderId, nativeSize };
+      const tick = book.ctx.market.precision.price;
+      const away = side === PositionSide.Long ? -1 : 1;
+      const at = found + rng.pick([-1, 0, 0, 1]) * tick * away;
+      const size = book.ctx.market.precision.amount * rng.int(1, 20);
+      const withEntry: BookSpec = {
+        ...book,
+        orders: [
+          ...book.orders,
+          {
+            id: 'edge',
+            status: OrderStatus.Open,
+            symbol: book.ctx.market.symbol,
+            type: OrderType.Limit,
+            side: entrySideOf(side),
+            price: at,
+            amount: size,
+            filled: 0,
+            remaining: size,
+            reduceOnly: false,
+            lastUpdate: 0,
+            ...(rng.chance(0.85) ? { stopLoss: at + tick * away } : {}),
+          } as Order,
+        ],
+      };
+      const scaled = (spec: BookSpec, by: number): BookSpec =>
+        spec.policy.kind === 'enforced'
+          ? {
+              ...spec,
+              policy: { ...spec.policy, maxLoss: { ...spec.policy.maxLoss, value: spec.policy.maxLoss.value * by } },
+            }
+          : spec;
+      const base = rng.chance(0.9) ? withEntry : book;
+      // the max loss whose stop crosses the entry's tick: bisect it with the TS itself, so the boundary sits there
+      const past = (by: number) => {
+        const price = maxLossStopPrice(buildBook(scaled(base, by)), side, stopOrderId, nativeSize);
+        return price !== null && (price - at) * away >= 0;
+      };
+      let low = 0.25;
+      let high = 4;
+      if (!past(low) && past(high)) {
+        for (let i = 0; i < 24; i++) {
+          const mid = (low + high) / 2;
+          if (past(mid)) high = mid;
+          else low = mid;
+        }
+      }
+      // just short of the crossing the boundary sits inside the entry's tick, where rounding lands on it
+      const by = rng.pick([low, low, low, low * (1 - 1e-4), high, 1]);
+      const edged = scaled(base, by * rng.pick([1, 1 - 1e-12, 1 + 1e-12, 1 - 1e-9, 1 + 1e-9]));
+      return { book: edged, side, stopOrderId, nativeSize };
     },
     run: ({
       book,

@@ -238,15 +238,15 @@ fn words_a_no_stop_refusal_as_auto_stop_loss_not_there_yet() {
     let worded = |reason| auto_stop_worded(refused(reason, None));
     assert_eq!(
         message_of(&worded(Refusal::NoStop)),
-        Some(messages::auto_no_stop_yet().as_str())
+        Some(messages::auto_no_stop_yet().text.as_str())
     );
     assert_eq!(
         message_of(&worded(Refusal::NotFullyStopped)),
-        Some(messages::auto_covering_rest().as_str())
+        Some(messages::auto_covering_rest().text.as_str())
     );
     assert_eq!(
         message_of(&worded(Refusal::RestingNeedsStop)),
-        Some(messages::auto_resting_unsupported().as_str())
+        Some(messages::auto_resting_unsupported().text.as_str())
     );
     assert_eq!(message_of(&worded(Refusal::OverRisked)), Some("core"));
     let entries = vec![
@@ -279,7 +279,11 @@ fn words_a_no_stop_refusal_as_auto_stop_loss_not_there_yet() {
     let outcome = auto_stop_worded(refused(Refusal::UnknownBracket, Some(warning)));
     assert_eq!(
         message_of(&outcome),
-        Some(messages::auto_unstopped_entries("buy 0.1 at 60000, sell 0.25 at 61000.5").as_str())
+        Some(
+            messages::auto_unstopped_entries("buy 0.1 at 60000, sell 0.25 at 61000.5")
+                .text
+                .as_str()
+        )
     );
 }
 
@@ -301,7 +305,10 @@ fn maps_every_auto_stop_refusal_to_its_text() {
         ),
         (
             AutoStopRefusalReason::StopLimit,
-            messages::not_sent(&messages::auto_stop_limit_cancel("BTCUSDT", "short")),
+            messages::not_sent(messages::auto_stop_limit_cancel(
+                "BTCUSDT",
+                PositionSide::Short,
+            )),
         ),
     ];
     for (reason, text) in cases {
@@ -330,6 +337,7 @@ fn decides_as_the_core_does_with_auto_stop_loss_off() {
     );
     let OpeningDecision::Decision {
         outcome,
+        worded: None,
         candidate: admitted,
         auto_stop,
         auto_sized,
@@ -391,6 +399,7 @@ fn admits_at_the_core_price(book: Book) {
                 candidate: admitted,
                 auto_stop: Some(at),
                 auto_sized,
+                ..
             },
             AutoStopOpening::Price(expected),
         ) => {
@@ -412,6 +421,7 @@ fn admits_at_the_core_price(book: Book) {
                 candidate: admitted,
                 auto_stop: None,
                 auto_sized: false,
+                ..
             },
             AutoStopOpening::Refused(refused),
         ) => {

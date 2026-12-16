@@ -545,6 +545,7 @@ fn hyrotrader_legs_own_the_full_row_until_the_side_is_seen_flat() {
         SYMBOL,
         PositionSide::Long,
         57_000.0,
+        false,
         T0,
     );
     let full_row = Order {

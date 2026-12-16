@@ -4099,9 +4099,9 @@ dependencies = [
 name = "safe-cex-enforced-risk"
 version = "0.1.0"
 dependencies = [
- "ryu-js",
  "safe-cex-algos",
  "safe-cex-engine",
+ "safe-cex-num",
  "serde",
  "serde_json",
 ]

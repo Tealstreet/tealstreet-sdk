@@ -404,7 +404,7 @@ impl World {
             .collect()
     }
 
-    pub fn warnings(&self) -> Vec<String> {
+    pub fn warnings(&self) -> Vec<super::messages::RuntimeMessage> {
         self.events
             .iter()
             .filter_map(|event| match event {

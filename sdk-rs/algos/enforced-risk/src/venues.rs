@@ -2,11 +2,11 @@
 //! enforcedRiskAutoStopRefusal.ts: per-venue facts for auto stop loss and planned stops, and what a
 //! venue's refusal of an auto stop teaches about its distance band (TEAL-643).
 
+use safe_cex_num::{math_max, math_min, number_from_string};
 use serde::{Deserialize, Serialize};
 
 use crate::core::auto_stop::AUTO_STOP_MAX_ADVERSE_MOVE_BPS;
 use crate::messages::{AutoStopUnavailableParams, AutoStopUnavailableReason, MessageInfo};
-use crate::num;
 use crate::types::Literal;
 
 /// Every `exchangeMetadata` key in safe-cex `exchangeMetadata.ts`, pinned to the TS source.
@@ -255,7 +255,7 @@ pub fn auto_stop_move_after_refusal(input: &AutoStopRefusalInput) -> Option<f64>
         return None;
     }
     let current = match input.max_adverse_move_bps {
-        Some(bps) if bps > 0.0 => num::min(bps, AUTO_STOP_MAX_ADVERSE_MOVE_BPS),
+        Some(bps) if bps > 0.0 => math_min(bps, AUTO_STOP_MAX_ADVERSE_MOVE_BPS),
         _ => AUTO_STOP_MAX_ADVERSE_MOVE_BPS,
     };
     // a refused price nearer the market than the reference was not refused for being too far
@@ -299,20 +299,20 @@ fn learned_move(is_long: bool, message: &str, refused: Option<f64>) -> Option<f6
         if direction != if is_long { '<' } else { '>' } {
             return None;
         }
-        let share = num::parse_number(&share) / 100.0;
+        let share = number_from_string(&share) / 100.0;
         return within_stated_bound(
             (if is_long { 1.0 - share } else { share - 1.0 }) * 10_000.0,
             refused,
         );
     }
     if let Some(away) = percent_away(&text) {
-        return within_stated_bound(num::parse_number(&away) * 100.0, refused);
+        return within_stated_bound(number_from_string(&away) * 100.0, refused);
     }
     let refused = refused?;
     if !distance_refusal(&text) || not_distance(&text) {
         return None;
     }
-    Some(num::max(refused / 2.0, MIN_GUESSED_BPS))
+    Some(math_max(refused / 2.0, MIN_GUESSED_BPS))
 }
 
 /// TS: withinStatedBound. Headroom inside a stated bound.

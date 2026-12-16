@@ -8,6 +8,14 @@ use safe_cex_enforced_risk::reservations::{
     self as res, ReservationError, Reservations, RestingOptions,
 };
 
+/// Every family this runner answers: each must reach the suite with cases.
+pub const FAMILIES: &[&str] = &[
+    "reservationSequence",
+    "withReservations",
+    "reserveRestingEntries",
+    "restingSendId",
+];
+
 pub fn run(family: &str, input: &Wire) -> Option<Wire> {
     Some(match family {
         "reservationSequence" => {

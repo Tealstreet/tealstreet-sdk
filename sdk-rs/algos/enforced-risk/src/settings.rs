@@ -3,11 +3,11 @@
 
 use std::collections::BTreeMap;
 
+use safe_cex_num::math_round;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::num;
-use crate::types::{Literal, PerSide, PositionSide};
+use crate::types::{Literal, PerSide, PositionSide, is_positive_finite};
 
 /// TS: EnforcedRiskMaxLoss.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -274,7 +274,7 @@ pub fn enforced_risk_max_loss_value_for(
     }
     let adjusted_balance =
         adjusted_balance.filter(|balance| balance.is_finite() && *balance > 0.0)?;
-    let amount = num::round((adjusted_balance * DEFAULT_ENFORCED_RISK_AMOUNT_PERCENT) / 100.0);
+    let amount = math_round((adjusted_balance * DEFAULT_ENFORCED_RISK_AMOUNT_PERCENT) / 100.0);
     if amount > 0.0 { Some(amount) } else { None }
 }
 
@@ -370,7 +370,7 @@ pub fn planned_stop_for(
         .get(account)?
         .get(symbol)
         .and_then(|sides| side_of(sides, side))?;
-    num::is_positive_finite(price).then_some(price)
+    is_positive_finite(price).then_some(price)
 }
 
 /// TS: frozenMaxLossFor. `frozen` is the stored `EnforcedRiskAutoStopFrozen`, read defensively as
@@ -388,7 +388,7 @@ pub fn frozen_max_loss_for(
         PositionSide::Short => "short",
     };
     let entry = record(record(by_symbol)?.get(key))?;
-    let value = number(entry.get("value")).filter(|value| num::is_positive_finite(*value))?;
+    let value = number(entry.get("value")).filter(|value| is_positive_finite(*value))?;
     let from = parse_enforced_risk_max_loss(entry.get("from"))?;
     (from.kind() == current.kind() && from.value() == current.value()).then_some(value)
 }
