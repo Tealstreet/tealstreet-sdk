@@ -95,6 +95,7 @@ impl Host {
             ActionResult::Placed {
                 order_ids: vec![format!("o{id}")],
                 sent,
+                filled: None,
             },
         )
     }
@@ -707,7 +708,8 @@ fn steps_serialize_for_the_javascript_hosts() {
         result,
         ActionResult::Placed {
             order_ids: vec!["1".into()],
-            sent: 0.5
+            sent: 0.5,
+            filled: None,
         }
     );
 }
@@ -808,4 +810,310 @@ fn deadlines_are_met_from_frames_when_timers_are_throttled() {
             order_ids: vec![format!("o{id}")]
         }]
     );
+}
+
+#[test]
+fn a_claim_answered_after_its_deadline_sends_nothing() {
+    let mut host = Host::new(&[sams_rule()], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let steps = host
+        .engine
+        .record_result(&claim.id, RecordResult::Landed, &host.view, 61_000.0);
+    assert!(sends(&steps).is_empty());
+    assert_eq!(kinds(&steps), vec![SpikeEventKind::RecordFailed]);
+}
+
+fn hedged_view() -> AccountView {
+    let mut long = position("BTCUSDT", PositionSide::Long, 2.0);
+    let mut short = position("BTCUSDT", PositionSide::Short, 1.0);
+    long.position_mode = Some(crate::types::PositionMode::Hedged);
+    short.position_mode = Some(crate::types::PositionMode::Hedged);
+    AccountView {
+        markets: vec![market("BTCUSDT", 0.001, 0.1, None)],
+        positions: vec![long, short],
+        locked: vec![],
+    }
+}
+
+#[test]
+fn a_queued_leg_is_checked_like_a_new_action() {
+    let rule = rule_with(
+        json!([{ "kind": "close", "percent": 100, "side": "any", "execution": { "style": "market" } }]),
+        json!({ "mode": "once" }),
+    );
+    // settings went stale between the legs
+    let mut host = Host::new(std::slice::from_ref(&rule), 0.0);
+    host.view = hedged_view();
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (long, _) = one_send(&host.land(&claim.id));
+    host.engine.set_settings_current(false);
+    let steps = host.placed(long, 2.0);
+    assert!(sends(&steps).is_empty());
+    assert!(kinds(&steps).contains(&SpikeEventKind::Stopped));
+
+    // the short leg was locked between the legs
+    let mut host = Host::new(&[rule], 0.0);
+    host.view = hedged_view();
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (long, _) = one_send(&host.land(&claim.id));
+    host.view.locked = vec![super::plan::LockedLeg {
+        symbol: "BTCUSDT".into(),
+        side: PositionSide::Short,
+    }];
+    let steps = host.placed(long, 2.0);
+    assert!(sends(&steps).is_empty());
+    assert_eq!(
+        kinds(&steps),
+        vec![
+            SpikeEventKind::Placed,
+            SpikeEventKind::Skipped,
+            SpikeEventKind::Done
+        ]
+    );
+}
+
+#[test]
+fn losing_the_lease_stops_the_firing() {
+    let mut host = Host::new(&[sams_rule()], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    host.engine.set_standing(Standing::Standby, false, 1_050.0);
+    let steps = host.land(&claim.id);
+    assert!(sends(&steps).is_empty());
+    assert_eq!(
+        kinds(&steps),
+        vec![SpikeEventKind::Fired, SpikeEventKind::Stopped]
+    );
+}
+
+#[test]
+fn back_to_back_market_orders_chain_the_expected_position() {
+    // hedged close-any: two legs, then a second close of the remainder
+    let rule = rule_with(
+        json!([
+            { "kind": "close", "percent": 50, "side": "any", "execution": { "style": "market" } },
+            { "kind": "close", "percent": 50, "side": "any", "execution": { "style": "market" } }
+        ]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 0.0);
+    host.view = hedged_view();
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (long, _) = one_send(&host.land(&claim.id));
+    let (short, _) = one_send(&host.placed(long, 1.0));
+    assert!(sends(&host.placed(short, 0.5)).is_empty());
+    // both fills show
+    host.view.positions[0].contracts = 1.0;
+    host.view.positions[1].contracts = 0.5;
+    let steps = host.engine.on_account(&host.view, 1_500.0);
+    let sizes: Vec<(OrderSide, f64)> = sends(&steps).iter().map(|(_, a)| side_size(a)).collect();
+    assert_eq!(sizes, vec![sell(0.5)]);
+
+    // one-way: open, reduce-only, then a close of what both leave
+    let rule = rule_with(
+        json!([
+            { "kind": "open", "side": "buy", "size": 0.5, "execution": { "style": "market" } },
+            { "kind": "reduceOnly", "side": "sell", "size": 0.2, "execution": { "style": "market" } },
+            { "kind": "close", "percent": 50, "side": "any", "execution": { "style": "market" } }
+        ]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (open, _) = one_send(&host.land(&claim.id));
+    let (reduce, _) = one_send(&host.placed(open, 0.5));
+    assert!(sends(&host.placed(reduce, 0.2)).is_empty());
+    host.view = btc_view(1.3);
+    let (_, action) = one_send(&host.engine.on_account(&host.view, 1_500.0));
+    assert_eq!(side_size(&action), sell(0.65));
+}
+
+#[test]
+fn no_past_deadline_is_reported_while_a_later_order_runs() {
+    let rule = rule_with(
+        json!([
+            { "kind": "open", "side": "buy", "size": 0.1, "execution": { "style": "market" } },
+            { "kind": "reduceOnly", "side": "sell", "size": 0.1, "execution": { "style": "chase" } }
+        ]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (open, _) = one_send(&host.land(&claim.id));
+    let (chase, _) = one_send(&host.placed(open, 0.1));
+    host.resolve(chase, ActionResult::ChaseStarted { sent: None });
+    host.engine.tick(&host.view, 100_000.0);
+    assert_eq!(host.engine.next_wake(), None);
+}
+
+#[test]
+fn an_answer_that_fits_nothing_is_reported_and_ends_the_firing() {
+    let rule = rule_with(
+        json!([{ "kind": "reduceOnly", "side": "sell", "size": 0.5, "execution": { "style": "chase" } }]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (chase, _) = one_send(&host.land(&claim.id));
+    host.resolve(chase, ActionResult::ChaseStarted { sent: None });
+    let steps = host.resolve(chase, ActionResult::Refused { reason: "x".into() });
+    assert_eq!(
+        kinds(&steps),
+        vec![SpikeEventKind::Unknown, SpikeEventKind::Stopped]
+    );
+    assert!(!host.engine.busy());
+}
+
+#[test]
+fn disarming_while_the_claim_is_out_reports_it() {
+    let mut rule = sams_rule();
+    let mut host = Host::new(&[rule.clone()], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    rule["armed"] = json!(false);
+    let steps = host
+        .engine
+        .configure(&[rule], &Firings::new(), &host.view, 1_100.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::RuleChanged]);
+    assert!(host.land(&claim.id).is_empty());
+}
+
+#[test]
+fn a_market_order_that_fills_short_says_so_and_sizes_the_next_close_from_its_fill() {
+    let rule = rule_with(
+        json!([
+            { "kind": "close", "percent": 50, "side": "any", "execution": { "style": "market" } },
+            { "kind": "close", "percent": 100, "side": "any", "execution": { "style": "market" } }
+        ]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (close, _) = one_send(&host.land(&claim.id));
+    let steps = host.resolve(
+        close,
+        ActionResult::Placed {
+            order_ids: vec!["o1".into()],
+            sent: 0.5,
+            filled: Some(0.2),
+        },
+    );
+    assert_eq!(kinds(&steps), vec![SpikeEventKind::Partial]);
+    assert!(sends(&steps).is_empty(), "the second close waits for 0.8");
+    // the position frame still says 0.5 filled: not the expected 0.8, so nothing goes
+    host.view.positions[0].contracts = 0.5;
+    assert!(sends(&host.engine.on_account(&host.view, 1_200.0)).is_empty());
+    host.view.positions[0].contracts = 0.8;
+    let (_, action) = one_send(&host.engine.on_account(&host.view, 1_300.0));
+    assert_eq!(side_size(&action), sell(0.8));
+}
+
+#[test]
+fn a_send_the_host_never_answers_becomes_unknown_at_its_deadline() {
+    let mut host = Host::new(&[sams_rule()], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (close, _) = one_send(&host.land(&claim.id));
+    assert_eq!(host.engine.next_wake(), Some(1_000.0 + ORDER_ANSWER_MS));
+    assert!(host.engine.tick(&host.view, 30_999.0).is_empty());
+    let steps = host.engine.tick(&host.view, 31_000.0);
+    assert_eq!(
+        kinds(&steps),
+        vec![SpikeEventKind::Unknown, SpikeEventKind::Stopped]
+    );
+    assert!(sends(&steps).is_empty());
+    assert!(!host.engine.busy());
+    // a late answer finds nothing
+    assert!(host.placed(close, 0.5).is_empty());
+}
+
+#[test]
+fn a_cancel_the_host_never_answers_becomes_unknown() {
+    let rule = rule_with(
+        json!([{ "kind": "open", "side": "buy", "size": 0.5, "execution": { "style": "limit" } }]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 0.0);
+    host.price(0.0, 42_400.0);
+    let claim = records(&host.price(1_000.0, 42_000.0)).remove(0);
+    let (limit, _) = one_send(&host.land(&claim.id));
+    host.placed(limit, 0.5);
+    // rests for the 60 s window, then the cancel goes out and is never answered
+    let steps = host.engine.tick(&host.view, 61_000.0);
+    assert!(matches!(steps[0], Step::Cancel { .. }));
+    assert_eq!(host.engine.next_wake(), Some(61_000.0 + ORDER_ANSWER_MS));
+    let steps = host.engine.tick(&host.view, 91_000.0);
+    assert_eq!(
+        kinds(&steps),
+        vec![SpikeEventKind::Unknown, SpikeEventKind::Stopped]
+    );
+    assert!(!host.engine.busy());
+}
+
+#[test]
+fn disarming_stops_a_running_chase_and_waits_for_its_fill() {
+    let mut rule = rule_with(
+        json!([{ "kind": "reduceOnly", "side": "sell", "size": 0.5, "execution": { "style": "chase" } }]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule.clone()], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (chase, _) = one_send(&host.land(&claim.id));
+    host.resolve(chase, ActionResult::ChaseStarted { sent: Some(0.5) });
+    assert_eq!(
+        host.engine.next_wake(),
+        None,
+        "a running chase has no deadline"
+    );
+    rule["armed"] = json!(false);
+    let steps = host
+        .engine
+        .configure(&[rule], &Firings::new(), &host.view, 2_000.0);
+    assert!(steps.contains(&Step::Cancel {
+        id: chase,
+        order_ids: Vec::new()
+    }));
+    assert!(host.engine.busy(), "the chase reports what it filled");
+    let steps = host.resolve(
+        chase,
+        ActionResult::Ended {
+            filled: 0.3,
+            reason: Some("stopped".into()),
+        },
+    );
+    assert_eq!(kinds(&steps), vec![SpikeEventKind::ChaseEnded]);
+    assert!(!host.engine.busy());
+}
+
+#[test]
+fn an_edit_that_keeps_the_arming_keeps_a_once_rule_spent() {
+    let mut rule = up_rule();
+    let mut host = Host::new(&[rule.clone()], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    host.land(&claim.id);
+    // the threshold changes but the arming does not, and the firings read has not caught up
+    rule["trigger"]["threshold"]["value"] = json!(200);
+    rule["updatedAt"] = json!(ARMED_AT + 1.0);
+    host.engine
+        .configure(&[rule], &Firings::new(), &host.view, 2_000.0);
+    host.price(70_000.0, 42_000.0);
+    assert!(records(&host.price(71_000.0, 42_400.0)).is_empty());
+}
+
+#[test]
+fn firing_ids_carry_the_arming() {
+    let mut host = Host::new(&[sams_rule()], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    assert_eq!(claim.id, format!("web-1:r1:{ARMED_AT}:1"));
 }

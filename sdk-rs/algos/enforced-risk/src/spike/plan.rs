@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::rules::{CloseSide, Execution, Side, SpikeActionSpec};
 use crate::currency::native_position_size;
-use crate::types::{Market, OrderSide, Position, PositionSide};
+use crate::types::{Market, OrderSide, Position, PositionMode, PositionSide};
 
 /// What planning reads: the rule symbol's market and positions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -34,7 +34,7 @@ impl AccountView {
         self.markets.iter().find(|market| market.symbol == symbol)
     }
 
-    fn is_locked(&self, symbol: &str, side: PositionSide) -> bool {
+    pub(crate) fn is_locked(&self, symbol: &str, side: PositionSide) -> bool {
         self.locked
             .iter()
             .any(|leg| leg.symbol == symbol && leg.side == side)
@@ -277,7 +277,11 @@ pub fn plan(
                 Side::Sell => PositionSide::Long,
                 Side::Buy => PositionSide::Short,
             };
-            if !opening && view.is_locked(symbol, reduces) {
+            // on a one-way account an opening against a locked leg would reduce it first
+            let hedged = view
+                .positions(symbol)
+                .any(|position| position.position_mode == Some(PositionMode::Hedged));
+            if (!opening || !hedged) && view.is_locked(symbol, reduces) {
                 return Err(PlanSkip::Locked);
             }
             let native = native_of_base(*size, market, measured).ok_or(PlanSkip::BadMarket)?;
@@ -315,7 +319,7 @@ pub fn plan(
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
-    use crate::types::{PositionMode, Precision};
+    use crate::types::Precision;
 
     pub fn market(symbol: &str, amount: f64, price: f64, contract_size: Option<f64>) -> Market {
         Market {
@@ -600,6 +604,20 @@ mod tests {
             execution: Execution::Market,
         };
         assert!(plan(&buy, "BTCUSDT", 1.0, 1.0, &view).is_ok());
+        // one-way: an open buy adds to the locked long, an open sell would reduce it
+        let open = |side| SpikeActionSpec::Open {
+            side,
+            size: 0.5,
+            execution: Execution::Market,
+        };
+        assert!(plan(&open(Side::Buy), "BTCUSDT", 1.0, 1.0, &view).is_ok());
+        assert_eq!(
+            plan(&open(Side::Sell), "BTCUSDT", 1.0, 1.0, &view),
+            Err(PlanSkip::Locked)
+        );
+        // hedged: an open sell is its own short leg
+        view.positions[0].position_mode = Some(PositionMode::Hedged);
+        assert!(plan(&open(Side::Sell), "BTCUSDT", 1.0, 1.0, &view).is_ok());
     }
 
     #[test]

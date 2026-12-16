@@ -124,6 +124,18 @@ pub fn partial(order: &str, filled: f64, rest_s: f64) -> RuntimeMessage {
     )
 }
 
+pub fn market_partial(order: &str, filled: f64, sent: f64) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-market-partial",
+        "Spike rule: {{order}} filled {{filled}} of {{sent}}; the rest did not fill",
+        [
+            ("order", text(order)),
+            ("filled", Param::Number(filled)),
+            ("sent", Param::Number(sent)),
+        ],
+    )
+}
+
 pub fn expired(order: &str, rest_s: f64) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-expired",
