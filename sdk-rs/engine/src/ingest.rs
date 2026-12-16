@@ -2001,7 +2001,7 @@ pub(crate) mod tests {
     }
 
     /// AGT-391: public `unrealizedPnl` is quote-valued on every market. A coin
-    /// PnL is valued at the row's own sizing price and kept as the native column.
+    /// PnL is valued at mark and kept as the native column.
     fn inverse_pnl_store(units: crate::QuantityUnits, inverse: bool, notional: f64) -> Store {
         let mut store = Store::default();
         let mut m = market("BTCUSD");
@@ -2032,10 +2032,12 @@ pub(crate) mod tests {
         // A real frame-fed page engine holds the catalogue and tickers too.
         target.set_markets(source.markets().to_vec());
         target.set_quantity_units(crate::QuantityUnits::Base);
-        target.set_tickers(source.tickers().to_vec());
-        assert_eq!(target.public_unrealized_pnl(0), Some(500.));
+        let mut tickers = source.tickers().to_vec();
+        tickers[0].mark = 9_000.;
+        target.set_tickers(tickers);
+        assert_eq!(target.public_unrealized_pnl(0), Some(1_000.));
         let (again, _) = round_trip(&target);
-        assert_eq!(again.positions()[0].unrealized_pnl, 500.);
+        assert_eq!(again.positions()[0].unrealized_pnl, 1_000.);
     }
 
     #[test]
@@ -2046,16 +2048,16 @@ pub(crate) mod tests {
             target.set_markets(source.markets().to_vec());
         }
         assert_eq!(target.markets()[0].is_inverse, Some(true));
-        assert_eq!(target.positions()[0].unrealized_pnl, 500.);
-        assert_eq!(target.public_unrealized_pnl(0), Some(500.)); // guard removed: Some(1000000.0)
-        assert_eq!(target.public_positions()[0].unrealized_pnl, 500.);
+        assert_eq!(target.positions()[0].unrealized_pnl, 1_000.);
+        assert_eq!(target.public_unrealized_pnl(0), Some(1_000.));
+        assert_eq!(target.public_positions()[0].unrealized_pnl, 1_000.);
     }
 
     #[test]
     fn review_a_inverse_loss_keeps_its_sign() {
         let mut source = inverse_pnl_store(crate::QuantityUnits::Base, true, 1_000.);
         source.update_positions(|p| p.unrealized_pnl = -0.25);
-        assert_eq!(source.public_unrealized_pnl(0), Some(-500.)); // abs mutant: Some(500.0)
+        assert_eq!(source.public_unrealized_pnl(0), Some(-1_000.));
     }
 
     #[test]
@@ -2067,11 +2069,11 @@ pub(crate) mod tests {
             QuantityUnits::InverseContractSized,
         ] {
             let source = inverse_pnl_store(units, true, 1_000.);
-            // 0.25 BTC at 1000 USD / 0.5 BTC = 2000 USD/BTC.
-            assert_eq!(source.public_unrealized_pnl(0), Some(500.), "{units:?}");
+            // 0.25 BTC at the 4000 mark, despite the older 2000 sizing price.
+            assert_eq!(source.public_unrealized_pnl(0), Some(1_000.), "{units:?}");
             assert_eq!(
                 source.public_positions()[0].unrealized_pnl,
-                500.,
+                1_000.,
                 "{units:?}"
             );
             assert_eq!(source.positions()[0].unrealized_pnl, 0.25, "{units:?}");
@@ -2081,10 +2083,10 @@ pub(crate) mod tests {
                 "{units:?}"
             );
             let (target, _) = round_trip(&source);
-            assert_eq!(target.positions()[0].unrealized_pnl, 500., "{units:?}");
+            assert_eq!(target.positions()[0].unrealized_pnl, 1_000., "{units:?}");
             // A frame-fed receiver republishes the imported value, never converting twice.
             let (again, _) = round_trip(&target);
-            assert_eq!(again.positions()[0].unrealized_pnl, 500., "{units:?}");
+            assert_eq!(again.positions()[0].unrealized_pnl, 1_000., "{units:?}");
             assert_eq!(
                 position_native_columns(&again)[0].1[1],
                 Some(0.25),
@@ -2097,6 +2099,21 @@ pub(crate) mod tests {
     fn inverse_coin_pnl_without_a_sizing_price_uses_the_mark() {
         let source = inverse_pnl_store(crate::QuantityUnits::Base, true, f64::NAN);
         assert_eq!(source.public_unrealized_pnl(0), Some(1_000.));
+    }
+
+    #[test]
+    fn inverse_coin_pnl_uses_only_a_finite_positive_mark_before_the_sizing_price() {
+        for mark in [0., -1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut source = inverse_pnl_store(crate::QuantityUnits::Base, true, 1_000.);
+            let mut tickers = source.tickers().to_vec();
+            tickers[0].mark = mark;
+            tickers[0].last = 9_000.;
+            source.set_tickers(tickers);
+            assert_eq!(source.public_unrealized_pnl(0), Some(500.), "{mark}");
+        }
+        let mut source = inverse_pnl_store(crate::QuantityUnits::Base, true, 1_000.);
+        source.set_tickers(vec![]);
+        assert_eq!(source.public_unrealized_pnl(0), Some(500.));
     }
 
     #[test]
