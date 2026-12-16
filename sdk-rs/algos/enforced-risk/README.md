@@ -22,6 +22,14 @@ and warning metadata. The `decideStopEdit` and `decideOpeningAmend` parity famil
 seeded general books and small books with stop-limits, tied prices and partial coverage;
 `tests/amends.rs` keeps their functional contracts independent of the temporary oracle.
 
+Same-size closer edits also ask the exact venue listing about independent resting
+reservations at one known set of terms. Beside an immediate stop, indivisible at-once
+fills are interleaved with stops at the reference, preserving each world's relative
+fill order, bracket scopes and flat-drop behavior. Split at-once fills, tied partial
+fills, unread brackets, shared reservation identities and multi-term reservations stay
+outside this proof. The `decideStopCloser` parity family and long/short functional
+regressions cover admissions and the stranding refusals that must remain.
+
 ## Parity: the TypeScript is the oracle
 
 Until the TypeScript is deleted, every output must match it exactly: floats bit
