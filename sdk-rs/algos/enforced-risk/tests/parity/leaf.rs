@@ -337,5 +337,11 @@ fn stored_settings(input: &Wire) -> Wire {
                 &current,
             )),
         ),
+        (
+            "floorError",
+            Wire::of(&settings::enforced_risk_min_stop_distance_error(
+                input.maybe("floor"),
+            )),
+        ),
     ])
 }

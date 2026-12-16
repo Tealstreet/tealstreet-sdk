@@ -34,6 +34,7 @@ import {
 } from '../../../../packages/script-api-core/src/order/enforcedRiskPlannedStopVenues';
 import {
   enforcedRiskMaxLossValueError,
+  enforcedRiskMinStopDistanceError,
   enforcedRiskMaxLossValueFor,
   frozenMaxLossFor,
   parseEnforcedRiskMaxLoss,
@@ -100,6 +101,7 @@ const rawOf = (rng: Rng, depth = 0): unknown => {
         'maxLossByKind',
         'enabled',
         'bufferBps',
+        'minStopDistancePct',
         'accountOverrides',
         'autoStopLoss',
         'acc',
@@ -125,17 +127,26 @@ const maxLossOf = (rng: Rng) =>
     ? { kind: 'percentOfAdjustedBalance' as const, value: rng.pick([1, 2, 0.5, 100, 101, 0, -1, NaN]) }
     : { kind: 'amount' as const, value: rng.pick([10, 500, 0, -5, NaN, Infinity]) };
 
+/** An auto stop floor as a setting may hold it (TEAL-737): the valid range is 0 to 50. */
+const floorOf = (rng: Rng) => rng.pick([0.5, 0, 1.25, 50, 50.01, -0.1, NaN, Infinity, '1']);
+
 const modeSettingsOf = (rng: Rng) => {
   const accounts = ['main', 'alt', 'acc'];
   return withEnforcedRiskDefaults({
     enabled: rng.chance(0.85),
     maxLoss: maxLossOf(rng),
     bufferBps: rng.pick([0, 5, 50, 1000, 2000, -1, NaN]),
+    ...(rng.chance(0.5) ? { minStopDistancePct: floorOf(rng) } : {}),
     ...(rng.chance(0.5) ? { autoStopLoss: rng.chance(0.8) ? true : 'yes' } : {}),
     accountOverrides: Object.fromEntries(
       accounts
         .filter(() => rng.chance(0.4))
-        .map((account) => [account, rng.chance(0.4) ? { exempt: true } : { maxLoss: maxLossOf(rng) }]),
+        .map((account) => [
+          account,
+          rng.chance(0.4)
+            ? { exempt: true }
+            : { maxLoss: maxLossOf(rng), ...(rng.chance(0.4) ? { minStopDistancePct: floorOf(rng) } : {}) },
+        ]),
     ),
   });
 };
@@ -295,11 +306,25 @@ export const LEAF_FAMILIES: Record<string, Family> = {
         side,
         current,
         balance: rng.pick([undefined, null, 0, 1234, 49, 50, 1e9, NaN, -5]),
+        floor: rng.pick([0, 0.5, 50, 50.01, -0.1, NaN, Infinity, undefined, null]),
       };
     },
     run: (i: never) => {
-      const { raw, rawMaxLoss, settings, account, kind, value, byKind, planned, frozen, side, current, balance } =
-        i as Record<string, never>;
+      const {
+        raw,
+        rawMaxLoss,
+        settings,
+        account,
+        kind,
+        value,
+        byKind,
+        planned,
+        frozen,
+        side,
+        current,
+        balance,
+        floor,
+      } = i as Record<string, never>;
       return {
         defaults: withEnforcedRiskDefaults(raw),
         maxLoss: parseEnforcedRiskMaxLoss(rawMaxLoss) ?? null,
@@ -309,6 +334,7 @@ export const LEAF_FAMILIES: Record<string, Family> = {
         policy: resolveEnforcedRiskAccount(settings, account),
         planned: plannedStopFor(planned, account, 'SYM', side) ?? null,
         frozen: frozenMaxLossFor(frozen, account, 'SYM', side, current) ?? null,
+        floorError: enforcedRiskMinStopDistanceError(floor) ?? null,
       };
     },
   },

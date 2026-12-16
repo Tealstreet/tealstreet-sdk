@@ -239,6 +239,10 @@ export const genPolicy = (rng: Rng): EnforcedRiskAccountPolicy => {
       : { kind: 'amount', value: rng.pick([10, 50, 100, 500, 2000]) },
     // the setting accepts 0 to 1,000 bps (MAX_ENFORCED_RISK_BUFFER_BPS), fractions included
     bufferBps: rng.chance(0.03) ? rng.pick([NaN, -5]) : rng.pick([0, 5, 10, 50, 0.5, 1, 25, 100, 333, 999, 1000]),
+    // auto stop loss's floor (TEAL-737): the setting holds 0 to 50; the core reads anything else as none
+    ...(rng.chance(0.6)
+      ? { minStopDistancePct: rng.pick([0.5, 0.5, 0.1, 1, 2.5, 5, 0, 50, 99.9, 100, 150, -1, NaN, Infinity]) }
+      : {}),
   };
 };
 

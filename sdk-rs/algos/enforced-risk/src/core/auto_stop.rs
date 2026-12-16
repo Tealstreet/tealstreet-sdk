@@ -13,7 +13,7 @@ use super::budget::{first_tick_past, search_stop_tick, ungoverned_market};
 use super::decide::{decide_with_bracket_only, exposure_of, scale_legs};
 use super::exposure::{
     conversion_ready, costs_ready, covers_every_entry, entry_side_of, is_working_opening_order,
-    model_trade, side_position, sum_sizes, valid_or_undefined, valid_price,
+    model_trade, side_position, sum_sizes, valid_or_undefined, valid_price, valid_rate,
 };
 use super::{EPSILON, LOSS_EPSILON, ModelOptions, SidePosition};
 use crate::settings::AccountPolicy;
@@ -343,7 +343,28 @@ pub(crate) fn search_auto_stop(
         }
         fits
     };
-    let near = first_tick_past(deepest, tick, is_long);
+    // The policy's floor (TEAL-737): more size moves the stop closer, so without one an add could
+    // pull it to a tick from the market. Measured from the deepest entry too, where the stop sits
+    // once that entry fills.
+    let floor_pct = policy
+        .min_stop_distance_pct
+        .filter(|pct| valid_rate(*pct) && *pct < 100.0)
+        .unwrap_or(0.0);
+    let past_deepest = first_tick_past(deepest, tick, is_long);
+    let floor = if floor_pct > 0.0 {
+        if is_long {
+            round_down_to_multiple(deepest * (1.0 - floor_pct / 100.0), tick)
+        } else {
+            round_up_to_multiple(deepest * (1.0 + floor_pct / 100.0), tick)
+        }
+    } else {
+        past_deepest
+    };
+    let near = if is_long {
+        math_min(past_deepest, floor)
+    } else {
+        math_max(past_deepest, floor)
+    };
     // The bound is named only where it is what binds (review of NX #11708): with every stop and
     // entry bracket on the side at the nearest tick, the trader's too, it still loses more than the
     // max. Where that fits, the stops and brackets the tighten leaves where they rest bind.
@@ -355,6 +376,13 @@ pub(crate) fn search_auto_stop(
         if !owns_all && fits_with(at, None, None).0 {
             return None;
         }
+        if near != past_deepest {
+            return Some(AutoStopBlock {
+                kind: AutoStopBlockKind::MinDistance,
+                price: near,
+                percent: Some(floor_pct),
+            });
+        }
         Some(AutoStopBlock {
             kind: if deepest == reference {
                 AutoStopBlockKind::Market
@@ -362,6 +390,7 @@ pub(crate) fn search_auto_stop(
                 AutoStopBlockKind::Entry
             },
             price: deepest,
+            percent: None,
         })
     };
     // Only the price that decides the answer names why nothing fit; a gate refusal no size changes

@@ -115,6 +115,13 @@ pub enum AccountOverride {
             skip_serializing_if = "Option::is_none"
         )]
         max_loss_by_kind: Option<MaxLossByKind>,
+        /// This account's auto stop floor, in place of the global one (TEAL-737).
+        #[serde(
+            default,
+            rename = "minStopDistancePct",
+            skip_serializing_if = "Option::is_none"
+        )]
+        min_stop_distance_pct: Option<f64>,
     },
 }
 
@@ -128,6 +135,10 @@ pub struct ModeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_loss_by_kind: Option<MaxLossByKind>,
     pub buffer_bps: f64,
+    /// The nearest auto stop loss may sit, in percent of the price it sits past (TEAL-737). Absent
+    /// is the default, which is on; 0 is no floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_stop_distance_pct: Option<f64>,
     pub account_overrides: BTreeMap<String, AccountOverride>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_stop_loss: bool,
@@ -143,6 +154,15 @@ pub struct FrozenMaxLoss {
 
 /// TS: EnforcedRiskPlannedStops (account -> symbol -> per side).
 pub type PlannedStops = BTreeMap<String, BTreeMap<String, PerSide>>;
+
+/// TS: EnforcedRiskMinStopDistanceError.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MinStopDistanceError {
+    Required,
+    Negative,
+    OverMax,
+}
 
 /// TS: EnforcedRiskMaxLossValueError.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +187,9 @@ pub enum AccountPolicy {
 pub struct EnforcedPolicy {
     pub max_loss: MaxLoss,
     pub buffer_bps: f64,
+    /// Auto stop loss's floor (TEAL-737); absent is none, as for a policy built before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_stop_distance_pct: Option<f64>,
 }
 
 pub const DEFAULT_ENFORCED_RISK_MAX_LOSS: MaxLoss =
@@ -176,6 +199,10 @@ pub const DEFAULT_ENFORCED_RISK_AMOUNT_PERCENT: f64 = 1.0;
 pub const DEFAULT_ENFORCED_RISK_BUFFER_BPS: f64 = 5.0;
 /// Generous ceiling: a buffer is a slippage allowance, not a second max loss.
 pub const MAX_ENFORCED_RISK_BUFFER_BPS: f64 = 1_000.0;
+/// On by default (TEAL-737): an add that needs its stop nearer than this is capped or refused.
+pub const DEFAULT_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT: f64 = 0.5;
+/// Inside the venue band auto stop loss already keeps (`AUTO_STOP_MAX_ADVERSE_MOVE_BPS`, 75%).
+pub const MAX_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT: f64 = 50.0;
 
 /// TS: DEFAULT_ENFORCED_RISK_MODE.
 pub fn default_enforced_risk_mode() -> ModeSettings {
@@ -189,6 +216,7 @@ pub fn default_enforced_risk_mode() -> ModeSettings {
         max_loss: DEFAULT_ENFORCED_RISK_MAX_LOSS,
         max_loss_by_kind: Some(by_kind),
         buffer_bps: DEFAULT_ENFORCED_RISK_BUFFER_BPS,
+        min_stop_distance_pct: Some(DEFAULT_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT),
         account_overrides: BTreeMap::new(),
         auto_stop_loss: false,
     }
@@ -219,6 +247,25 @@ pub fn enforced_risk_max_loss_value_error(
         return Some(MaxLossValueError::OverHundredPercent);
     }
     None
+}
+
+/// TS: enforcedRiskMinStopDistanceError. Why a value cannot be the auto stop floor.
+pub fn enforced_risk_min_stop_distance_error(value: Option<f64>) -> Option<MinStopDistanceError> {
+    let value = match value {
+        Some(value) if !value.is_nan() => value,
+        _ => return Some(MinStopDistanceError::Required),
+    };
+    if value < 0.0 {
+        return Some(MinStopDistanceError::Negative);
+    }
+    if !value.is_finite() || value > MAX_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT {
+        return Some(MinStopDistanceError::OverMax);
+    }
+    None
+}
+
+fn parse_min_stop_distance(raw: Option<&Value>) -> Option<f64> {
+    number(raw).filter(|value| enforced_risk_min_stop_distance_error(Some(*value)).is_none())
 }
 
 /// TS: parseEnforcedRiskMaxLoss.
@@ -296,6 +343,7 @@ fn parse_override(raw: &Value) -> Option<AccountOverride> {
     Some(AccountOverride::Governed {
         max_loss,
         max_loss_by_kind: remembered.then_some(max_loss_by_kind),
+        min_stop_distance_pct: parse_min_stop_distance(raw.get("minStopDistancePct")),
     })
 }
 
@@ -331,6 +379,10 @@ pub fn with_enforced_risk_defaults(raw: &Value) -> ModeSettings {
         max_loss,
         max_loss_by_kind: Some(max_loss_by_kind),
         buffer_bps,
+        min_stop_distance_pct: Some(
+            parse_min_stop_distance(raw.get("minStopDistancePct"))
+                .unwrap_or(DEFAULT_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT),
+        ),
         account_overrides,
         auto_stop_loss: raw.get("autoStopLoss") == Some(&Value::Bool(true)),
     }
@@ -341,14 +393,23 @@ pub fn resolve_enforced_risk_account(settings: &ModeSettings, account: &str) -> 
     if !settings.enabled {
         return AccountPolicy::Off;
     }
-    let max_loss = match settings.account_overrides.get(account) {
+    let (max_loss, own_floor) = match settings.account_overrides.get(account) {
         Some(AccountOverride::Exempt { .. }) => return AccountPolicy::Exempt,
-        Some(AccountOverride::Governed { max_loss, .. }) => max_loss.clone(),
-        None => settings.max_loss.clone(),
+        Some(AccountOverride::Governed {
+            max_loss,
+            min_stop_distance_pct,
+            ..
+        }) => (max_loss.clone(), *min_stop_distance_pct),
+        None => (settings.max_loss.clone(), None),
     };
     AccountPolicy::Enforced(EnforcedPolicy {
         max_loss,
         buffer_bps: settings.buffer_bps,
+        min_stop_distance_pct: Some(
+            own_floor
+                .or(settings.min_stop_distance_pct)
+                .unwrap_or(DEFAULT_ENFORCED_RISK_MIN_STOP_DISTANCE_PCT),
+        ),
     })
 }
 

@@ -111,6 +111,7 @@ fn core_book(positions: Vec<Position>, orders: Vec<Order>) -> Book {
     book.policy = AccountPolicy::Enforced(EnforcedPolicy {
         max_loss: MaxLoss::PercentOfAdjustedBalance { value: 1.0 },
         buffer_bps: 5.0,
+        min_stop_distance_pct: None,
     });
     book.positions = positions;
     book.lot_step = Some(0.001);

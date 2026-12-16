@@ -789,12 +789,15 @@ pub struct AutoStopNone {
 }
 
 /// TS: EnforcedRiskAutoStopBlock. What keeps the stop from sitting nearer: one tick past the
-/// market, or past the deepest entry on the side (a resting one or the order's own leg).
+/// market, or past the deepest entry on the side (a resting one or the order's own leg), or the
+/// policy's floor (`MinDistance`, TEAL-737), whose `percent` it carries and whose tick is `price`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoStopBlock {
     pub kind: AutoStopBlockKind,
     pub price: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -802,6 +805,7 @@ pub struct AutoStopBlock {
 pub enum AutoStopBlockKind {
     Market,
     Entry,
+    MinDistance,
 }
 
 /// TS: EnforcedRiskAutoStopRefused, without the tag.

@@ -3111,6 +3111,7 @@ mod tests {
         EnforcedPolicy {
             max_loss: MaxLoss::Amount { value: 1000.0 },
             buffer_bps: 0.0,
+            min_stop_distance_pct: None,
         }
     }
 
