@@ -24,7 +24,7 @@ import { world } from './stubs/world';
 /**
  * NX tier of the parity suite (`tests/parity_web.rs`): the web host's real modules answer seeded cases, one JSON line
  * each, through `loader.ts` (`@/`, the shared core of this checkout, and `stubs/` where the web tests `vi.mock`).
- * Nothing is written to disk. Env: `ENFORCED_RISK_PARITY_SEED` (657), `_SCALE`, `_ONLY`, `_CASES` (triage).
+ * Nothing is written to disk. Env: `ENFORCED_RISK_PARITY_SEED` (657), `_SCALE`, `_ONLY`, `_SHARD`.
  */
 
 const NX = process.env.ENFORCED_RISK_NX_ROOT ?? '';
@@ -37,6 +37,8 @@ const VENUES = ['bybit', 'bybitinverse', 'hyrotrader', 'mexc', 'kraken', 'hyperl
 const scale = Number(process.env.ENFORCED_RISK_PARITY_SCALE ?? '1');
 const seed = Number(process.env.ENFORCED_RISK_PARITY_SEED ?? '657');
 const only = process.env.ENFORCED_RISK_PARITY_ONLY?.split(',').filter(Boolean);
+/** `k/n`: only the cases whose id is k mod n, so one family can run as several tests under CI's per-test cap. */
+const [shard, shards] = (process.env.ENFORCED_RISK_PARITY_SHARD ?? '0/1').split('/').map(Number);
 
 const encode = (value: unknown) =>
   JSON.stringify(value, (_key, v: unknown) => (typeof v === 'number' && !Number.isFinite(v) ? { $f: String(v) } : v));
@@ -177,6 +179,7 @@ let record: Web;
 let maintainer: Web;
 let owner: Web;
 let settingsAtom: unknown;
+let diagnosticLogAtom: unknown;
 let createStore: () => { set: (atom: unknown, update: unknown) => void };
 const clock = FakeTimers.install({
   now: T0,
@@ -198,6 +201,8 @@ const settle = (mode: unknown, owned: unknown, now: number) => {
     enforcedRiskAutoStopExcluded: {},
   };
   const update = (settings: { trade?: object }) => ({ ...settings, trade: { ...settings.trade, ...trade } });
+  // telemetry only records, and re-redacts the whole ring on every record: carried across cases it dominates the run
+  getDefaultStore().set(diagnosticLogAtom as never, [] as never);
   getDefaultStore().set(settingsAtom as never, update as never);
   const store = createStore();
   store.set(settingsAtom, update);
@@ -691,11 +696,13 @@ const main = async () => {
   );
   settingsAtom = ((await import(join(NX, 'apps/web/src/atoms/settings.atoms.ts'))) as { appSettingsAtom: unknown })
     .appSettingsAtom;
+  diagnosticLogAtom = ((await import(join(NX, 'apps/web/src/atoms/dev.atoms.ts'))) as { diagnosticLogAtom: unknown })
+    .diagnosticLogAtom;
   createStore = createJotaiStore as unknown as typeof createStore;
   for (const [family, { cases, run }] of Object.entries(FAMILIES)) {
     if (only && !only.includes(family)) continue;
     const count = Math.max(1, Math.round(cases * scale));
-    for (let i = 0; i < count; i += 1) {
+    for (let i = shard; i < count; i += shards) {
       const rng = rngOf(hash(`${seed}:${family}:${i}`));
       let line: string;
       try {

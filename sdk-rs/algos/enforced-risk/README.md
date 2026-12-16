@@ -52,17 +52,25 @@ ownership, `coreBookOf`, `autoStopOptionsOf`, `pastMaxLossAlone`, the owned reco
 holds over seeded clock sequences, comparing message keys and params as well as text.
 
 CI runs it on every SDK PR in `.github/workflows/nx-integration.yml`, against NX master with the PR
-overlaid. Elsewhere it is `#[ignore]`d, and run without `ENFORCED_RISK_NX_ROOT` it fails rather than
-passing. The shared core resolves from the checkout that holds this crate, so that checkout needs its own
-`yarn install` as well as the NX one:
+overlaid, through `harness/run-all-checks.mjs` like every CI cargo test. Elsewhere its checks are `#[ignore]`d,
+and run without `ENFORCED_RISK_NX_ROOT` they fail rather than pass. There is one test per family, and the
+maintainer family runs as four shards (`ENFORCED_RISK_PARITY_SHARD=k/n` in the oracle) so each stays under the
+120 s per-test cap. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
+oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
+the log, because CI runs in a public mirror's job and the oracle is private NX code. The shared core resolves
+from the checkout that holds this crate, so that checkout needs its own `yarn install` as well as the NX one:
 
 ```
 yarn install   # at this checkout's root, then:
 ENFORCED_RISK_NX_ROOT=<nx checkout with node_modules> \
-  cargo test -p safe-cex-enforced-risk --test parity_web -- --include-ignored --nocapture
+  cargo test -p safe-cex-enforced-risk --test parity_web -- --include-ignored [web_maintainer]
 ```
 
-A change to the web TS in NX is caught by the next SDK PR's run, not when it lands in NX.
+`ENFORCED_RISK_PARITY_SCALE` and `_SEED` work as for the mirror tier. Each case starts with an empty diagnostic
+ring: `autoStopTelemetry` only records, but the ring re-redacts all of its entries on every write.
+
+A change to the web TS in NX is caught by the next SDK PR's run, and by NX's own path-filtered
+`enforced-risk-crate-parity` job once the crate is imported there.
 
 `host/*_tests.rs` are functional tests ported from the web suites, each naming the TS test it comes from.
 

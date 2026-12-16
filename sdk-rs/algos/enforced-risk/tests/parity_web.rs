@@ -1,6 +1,6 @@
 //! NX-tier parity: the web host's modules in the NX checkout at `ENFORCED_RISK_NX_ROOT` are the oracle for
-//! `host/`; `parity/web/oracle.ts` prints their answers to seeded cases and any divergence fails. Without
-//! `ENFORCED_RISK_NX_ROOT` the suite says why and passes.
+//! `host/`; `parity/web/oracle.ts` prints their answers to seeded cases and any divergence fails. The checks are
+//! `#[ignore]`d without an NX checkout; run them with `--include-ignored`, and one family by its test name.
 
 #[allow(dead_code)]
 mod parity {
@@ -657,30 +657,43 @@ impl Replay {
     }
 }
 
-// Ignored, not skipped: a run without the NX checkout reports it as not run rather than passing.
-// nx-integration.yml runs it with `--include-ignored`.
-#[test]
-#[ignore = "needs ENFORCED_RISK_NX_ROOT (an NX checkout); CI runs it in nx-integration.yml"]
-fn host_matches_the_web_modules() {
+/// One oracle run's cases, checked through `host/`.
+struct Checked {
+    cases: BTreeMap<String, usize>,
+    failures: BTreeMap<String, Vec<(f64, String)>>,
+    unknown: Vec<String>,
+}
+
+/// Runs the web oracle with `env` and every printed case through `run`. Its stderr goes to a file beside the
+/// report, never to the log: CI runs this in a public mirror's job and the oracle is private NX code.
+fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
     let nx_root = std::env::var_os("ENFORCED_RISK_NX_ROOT").expect(
         "ENFORCED_RISK_NX_ROOT must name an NX checkout with node_modules and apps/web: host/'s oracle is the web TS",
     );
     let web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("parity/web");
-    let mut oracle = Command::new("node")
+    let stderr = report_path(label, "oracle-stderr");
+    let mut oracle = Command::new("node");
+    oracle
         .args(["--import", "tsx", "--import"])
         .arg(web.join("loader.ts"))
         .arg(web.join("oracle.ts"))
         .current_dir(&nx_root)
         .env("ENFORCED_RISK_NX_ROOT", &nx_root)
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(std::fs::File::create(&stderr).expect("oracle stderr file"));
+    for (key, value) in env {
+        oracle.env(key, value);
+    }
+    let mut oracle = oracle
         .spawn()
         .expect("node runs the web oracle from the NX root (yarn install there first)");
     let lines = BufReader::new(oracle.stdout.take().expect("oracle stdout"));
 
-    let mut cases: BTreeMap<String, usize> = BTreeMap::new();
-    let mut failures: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut unknown: Vec<String> = Vec::new();
+    let mut checked = Checked {
+        cases: BTreeMap::new(),
+        failures: BTreeMap::new(),
+        unknown: Vec::new(),
+    };
     for line in lines.lines() {
         let line = line.expect("oracle line");
         let case = Wire::from_json(serde_json::from_str(&line).expect("oracle JSON"));
@@ -688,7 +701,7 @@ fn host_matches_the_web_modules() {
         let id = case.get("id").num();
         let input = case.get("input");
         let expected = case.get("output");
-        *cases.entry(family.clone()).or_default() += 1;
+        *checked.cases.entry(family.clone()).or_default() += 1;
         let found = if expected.opt("$error").is_some() {
             Some(format!(
                 "the web oracle threw: {}",
@@ -697,8 +710,8 @@ fn host_matches_the_web_modules() {
         } else {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&family, input))) {
                 Ok(None) => {
-                    if !unknown.contains(&family) {
-                        unknown.push(family.clone());
+                    if !checked.unknown.contains(&family) {
+                        checked.unknown.push(family.clone());
                     }
                     continue;
                 }
@@ -708,55 +721,150 @@ fn host_matches_the_web_modules() {
             }
         };
         if let Some(found) = found {
-            let list = failures.entry(family.clone()).or_default();
-            list.push(if list.len() < MAX_REPORTED_PER_FAMILY {
-                format!("{family}#{id}: {found}\n  input: {}", input.to_json())
-            } else {
-                String::new()
-            });
+            let detail = format!("{family}#{id}: {found}\n  input: {}", input.to_json());
+            checked
+                .failures
+                .entry(family)
+                .or_default()
+                .push((id, detail));
         }
     }
     let status = oracle.wait().expect("oracle exit");
-    assert!(status.success(), "the web oracle failed: {status}");
+    assert!(
+        status.success(),
+        "{label}: the web oracle failed ({status}); its stderr is in {}",
+        stderr.display()
+    );
+    checked
+}
 
-    eprintln!(
-        "enforced-risk NX parity: {} cases across {} families",
-        cases.values().sum::<usize>(),
-        cases.len()
-    );
-    for (family, count) in &cases {
-        let failed = failures.get(family).map_or(0, Vec::len);
-        eprintln!("  {family}: {count} cases, {failed} divergent");
-    }
+fn report_path(label: &str, kind: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("enforced-risk-web-parity");
+    std::fs::create_dir_all(&dir).expect("report directory");
+    dir.join(format!("{label}.{kind}.txt"))
+}
+
+/// Fails on any divergence. The full cases go to a report file; the panic names only ids and the first diff.
+fn assert_agrees(label: &str, checked: &Checked) {
     assert!(
-        unknown.is_empty(),
-        "families the oracle prints but Rust does not run: {unknown:?}"
+        checked.unknown.is_empty(),
+        "{label}: families the oracle prints but Rust does not run: {:?}",
+        checked.unknown
     );
-    let only = std::env::var("ENFORCED_RISK_PARITY_ONLY").unwrap_or_default();
-    let only: Vec<&str> = only.split(',').filter(|name| !name.is_empty()).collect();
-    let missing: Vec<&str> = FAMILIES
-        .iter()
-        .copied()
-        .filter(|family| only.is_empty() || only.contains(family))
-        .filter(|family| !cases.contains_key(*family))
+    let path = report_path(label, "divergent");
+    if checked.failures.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let report: Vec<&str> = checked
+        .failures
+        .values()
+        .flatten()
+        .map(|(_, detail)| detail.as_str())
         .collect();
-    assert!(
-        missing.is_empty(),
-        "families Rust runs but the oracle never printed: {missing:?}"
+    std::fs::write(&path, report.join("\n")).expect("divergence report");
+    let summary: Vec<String> = checked
+        .failures
+        .iter()
+        .map(|(family, list)| {
+            let ids: Vec<String> = list
+                .iter()
+                .take(MAX_REPORTED_PER_FAMILY)
+                .map(|(id, _)| format!("#{id}"))
+                .collect();
+            let first = list[0].1.lines().next().unwrap_or_default();
+            let first: String = first.chars().take(300).collect();
+            format!(
+                "{family}: {} of {} divergent ({}); first: {first}",
+                list.len(),
+                checked.cases[family],
+                ids.join(" ")
+            )
+        })
+        .collect();
+    panic!(
+        "{}\nevery divergent case is in {}",
+        summary.join("\n"),
+        path.display()
     );
-    if !failures.is_empty() {
-        let report: Vec<String> = failures
-            .values()
-            .flatten()
-            .filter(|l| !l.is_empty())
-            .cloned()
-            .collect();
-        panic!(
-            "{} divergent cases:\n{}",
-            failures.values().map(Vec::len).sum::<usize>(),
-            report.join("\n")
-        );
+}
+
+/// One family (or one shard of it) through `host/`. Ignored, not skipped: a run without the NX checkout
+/// reports it as not run rather than passing. nx-integration.yml runs them with `--include-ignored`.
+fn check_family(family: &str, shard: Option<(usize, usize)>) {
+    let label = match shard {
+        Some((k, n)) => format!("{family}-{k}of{n}"),
+        None => family.to_string(),
+    };
+    let shard = shard.map(|(k, n)| format!("{k}/{n}"));
+    let mut env = vec![("ENFORCED_RISK_PARITY_ONLY", family)];
+    if let Some(shard) = &shard {
+        env.push(("ENFORCED_RISK_PARITY_SHARD", shard));
     }
+    let checked = check_oracle(&label, &env);
+    let printed: Vec<&String> = checked.cases.keys().collect();
+    assert_eq!(
+        printed,
+        [family],
+        "{label}: the oracle printed other families"
+    );
+    eprintln!(
+        "enforced-risk NX parity {label}: {} cases",
+        checked.cases[family]
+    );
+    assert_agrees(&label, &checked);
+}
+
+macro_rules! web_family {
+    ($($name:ident => $family:literal $(, shard $k:literal of $n:literal)?;)*) => {$(
+        #[test]
+        #[ignore = "needs ENFORCED_RISK_NX_ROOT (an NX checkout); CI runs it in nx-integration.yml"]
+        fn $name() {
+            check_family($family, web_family!(@shard $($k, $n)?));
+        }
+    )*
+        /// Every family a test above checks, shards repeated.
+        const TESTED: &[&str] = &[$($family),*];
+    };
+    (@shard) => { None };
+    (@shard $k:literal, $n:literal) => { Some(($k, $n)) };
+}
+
+// The maintainer family runs as four shards so each test stays under CI's 120 s per-test cap (TEAL-544).
+web_family! {
+    web_owned_record => "web.ownedRecord";
+    web_ownership => "web.ownership";
+    web_auto_stop_options_of => "web.autoStopOptionsOf";
+    web_core_book_of => "web.coreBookOf";
+    web_decide_opening => "web.decideOpening";
+    web_auto_stop_worded => "web.autoStopWorded";
+    web_past_max_loss_alone => "web.pastMaxLossAlone";
+    web_maintainer_0 => "web.maintainer", shard 0 of 4;
+    web_maintainer_1 => "web.maintainer", shard 1 of 4;
+    web_maintainer_2 => "web.maintainer", shard 2 of 4;
+    web_maintainer_3 => "web.maintainer", shard 3 of 4;
+}
+
+#[test]
+fn every_family_has_a_test() {
+    let mut tested = TESTED.to_vec();
+    tested.dedup();
+    assert_eq!(tested, FAMILIES, "web_family! must list FAMILIES, in order");
+}
+
+/// The oracle and this suite run the same families: one case each, both directions.
+#[test]
+#[ignore = "needs ENFORCED_RISK_NX_ROOT (an NX checkout); CI runs it in nx-integration.yml"]
+fn web_families_match() {
+    let checked = check_oracle("families", &[("ENFORCED_RISK_PARITY_SCALE", "0")]);
+    let printed: Vec<&str> = checked.cases.keys().map(String::as_str).collect();
+    let mut expected = FAMILIES.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        printed, expected,
+        "the oracle's families differ from FAMILIES (and the web_family! tests)"
+    );
+    assert_agrees("families", &checked);
 }
 
 fn panic_text(panic: &Box<dyn std::any::Any + Send>) -> String {
