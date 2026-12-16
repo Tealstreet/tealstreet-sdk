@@ -542,7 +542,7 @@ impl Hyperliquid {
                 if let Some((amend, kind)) = amend {
                     self.trading.amend_read = Some(trading::IssuedAmendRead {
                         amend,
-                        request: id,
+                        request_id: id,
                         context: context.clone(),
                         kind,
                     });

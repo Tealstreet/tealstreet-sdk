@@ -116,7 +116,7 @@ pub struct AmendRead {
 }
 pub(crate) struct IssuedAmendRead {
     pub(crate) amend: AmendRead,
-    pub(crate) request: safe_cex_engine::RequestId,
+    pub(crate) request_id: safe_cex_engine::RequestId,
     pub(crate) context: safe_cex_engine::request_context::Context,
     pub(crate) kind: &'static str,
 }
@@ -2262,7 +2262,7 @@ impl Hyperliquid {
                 vec![
                     ("readKind", read.kind.into()),
                     ("kind", ErrorKind::Timeout.as_str().into()),
-                    ("httpTimeoutRequest", read.request.0.to_string().into()),
+                    ("httpTimeoutRequest", read.request_id.0.to_string().into()),
                 ],
             );
             let _ = cx.finish_http_context(&read.context);
