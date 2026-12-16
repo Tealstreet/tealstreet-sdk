@@ -9,7 +9,6 @@ use std::rc::Rc;
 use serde_json::{Map, Value};
 
 use super::client_order_id::is_auto_stop_client_order_id;
-use super::messages::risk_side;
 use super::owned_record::{
     AutoStopOwned, MAX_RECORDED_PER_ACCOUNT, OwnedMap, OwnedTimes, merge_auto_stop_owned,
     read_auto_stop_owned, recorded_at,
@@ -137,7 +136,10 @@ pub struct AutoStopState {
 }
 
 fn side_name(side: PositionSide) -> &'static str {
-    risk_side(side)
+    match side {
+        PositionSide::Long => "long",
+        PositionSide::Short => "short",
+    }
 }
 
 fn is_stop_type(order: &Order) -> bool {

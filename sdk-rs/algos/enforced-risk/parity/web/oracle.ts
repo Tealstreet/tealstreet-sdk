@@ -1,0 +1,672 @@
+import type { Market, Order, Position } from '@tealstreet/safe-cex/src/types';
+import type { BookSpec } from '../book';
+import type { Rng } from '../generate';
+import type { Answer, Send } from './stubs/world';
+
+import { writeSync } from 'node:fs';
+import { join } from 'node:path';
+
+import FakeTimers from '@sinonjs/fake-timers';
+import { createStore as createJotaiStore, getDefaultStore } from 'jotai';
+
+import { i18nController } from '@tealstreet/i18n-controller/src/i18nController';
+
+import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { autoStopPrice, enforceOpeningRisk } from '../../../../../packages/script-api-core/src/order/enforcedRisk';
+import {
+  resolveEnforcedRiskAccount,
+  withEnforcedRiskDefaults,
+} from '../../../../../packages/script-api-core/src/order/enforcedRiskSettings';
+import { bookOut, buildBook } from '../book';
+import { genBook, genCandidate, genScene, rngOf } from '../generate';
+import { world } from './stubs/world';
+
+/**
+ * NX tier of the parity suite (`tests/parity_web.rs`): the web host's real modules answer seeded cases, one JSON line
+ * each, through `loader.ts` (`@/`, the shared core of this checkout, and `stubs/` where the web tests `vi.mock`).
+ * Nothing is written to disk. Env: `ENFORCED_RISK_PARITY_SEED` (657), `_SCALE`, `_ONLY`, `_CASES` (triage).
+ */
+
+const NX = process.env.ENFORCED_RISK_NX_ROOT ?? '';
+const ORDER_DIR = join(NX, 'apps/web/src/order');
+const ACCOUNT = 'main';
+const SYMBOL = 'SYM';
+const T0 = 1_765_800_000_000;
+const VENUES = ['bybit', 'bybitinverse', 'hyrotrader', 'mexc', 'kraken', 'hyperliquid', 'bitrue'];
+
+const scale = Number(process.env.ENFORCED_RISK_PARITY_SCALE ?? '1');
+const seed = Number(process.env.ENFORCED_RISK_PARITY_SEED ?? '657');
+const only = process.env.ENFORCED_RISK_PARITY_ONLY?.split(',').filter(Boolean);
+
+const encode = (value: unknown) =>
+  JSON.stringify(value, (_key, v: unknown) => (typeof v === 'number' && !Number.isFinite(v) ? { $f: String(v) } : v));
+const decode = (text: string) =>
+  JSON.parse(text, (_key, v: unknown) =>
+    v !== null && typeof v === 'object' && Object.keys(v).length === 1 && '$f' in v
+      ? Number((v as { $f: string }).$f)
+      : v,
+  );
+
+const hash = (text: string) => {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i += 1) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return h >>> 0;
+};
+
+const write = (line: string) => {
+  const bytes = Buffer.from(`${line}\n`);
+  let offset = 0;
+  while (offset < bytes.length) {
+    try {
+      offset += writeSync(1, bytes, offset);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EAGAIN') throw error;
+    }
+  }
+};
+
+// --- the case's drawn world ------------------------------------------------------------------------------------
+
+const tag = (id: string) => `tsasl${id.padEnd(16, 'x')}`;
+const sideName = (side: PositionSide) => (side === PositionSide.Long ? 'long' : 'short');
+const exitSide = (side: PositionSide) => (side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy);
+const entrySide = (side: PositionSide) => (side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell);
+const lossSign = (side: PositionSide) => (side === PositionSide.Long ? -1 : 1);
+
+/** A generated book's orders as a host holds them: some tagged, some Bybit position-scoped or Full. */
+const dress = (rng: Rng, orders: readonly Order[]): Order[] =>
+  orders.map((order) => {
+    const stop = order.type === OrderType.StopLoss || order.type === OrderType.TrailingStopLoss;
+    const clientOrderId = rng.chance(0.4) ? tag(order.id) : rng.chance(0.1) ? `ts${'q'.repeat(15)}` : undefined;
+    const scoped = stop && rng.chance(0.3);
+    return {
+      ...order,
+      ...(clientOrderId ? { clientOrderId } : {}),
+      ...(stop && rng.chance(0.1) ? { close: true } : {}),
+      ...(scoped ? { extra: { ...order.extra, stopScope: 'position' } } : {}),
+      ...(rng.chance(0.3) ? { lastUpdate: T0 - rng.int(0, 60_000) } : {}),
+    } as Order;
+  });
+
+const times = (rng: Rng, ids: readonly string[]) =>
+  rng.chance(0.15)
+    ? ids.filter(() => rng.chance(0.5))
+    : Object.fromEntries(ids.filter(() => rng.chance(0.4)).map((id) => [id, T0 - rng.int(0, 2 * 86_400_000)]));
+
+/** The synced ownership record: ids, disowns, entries and HyroTrader legs on this and another account. */
+const genRecord = (rng: Rng, orders: readonly Order[]): unknown => {
+  if (rng.chance(0.15)) return undefined;
+  if (rng.chance(0.04)) return rng.pick(['x', [], { ids: 5 }, null]);
+  const ids = orders.map((o) => o.id);
+  const triggers = orders.filter((o) => o.price > 0).map((o) => o.price);
+  const legs = Object.fromEntries(
+    [
+      ...triggers.filter(() => rng.chance(0.3)).map((price) => `${SYMBOL}|${rng.pick(['long', 'short'])}|${price}`),
+      ...(rng.chance(0.2) ? [`${SYMBOL}|${rng.pick(['long', 'short'])}|flat`] : []),
+    ].map((key) => [key, T0 - rng.int(0, 2 * 86_400_000)]),
+  );
+  const map = () => ({
+    ...(rng.chance(0.9) ? { [ACCOUNT]: times(rng, ids) } : {}),
+    ...(rng.chance(0.2) ? { other: times(rng, ids) } : {}),
+  });
+  return {
+    ...(rng.chance(0.7) ? { ids: map() } : {}),
+    ...(rng.chance(0.35) ? { disowned: map() } : {}),
+    ...(rng.chance(0.35) ? { entries: map() } : {}),
+    ...(rng.chance(0.3) ? { legs: { [ACCOUNT]: legs } } : {}),
+    ...(rng.chance(0.4) ? { adopted: { [ACCOUNT]: rng.chance(0.8), other: true } } : {}),
+    ...(rng.chance(0.3) ? { adoptFrom: T0 - rng.int(0, 20 * 60_000) } : {}),
+    ...(rng.chance(0.4) ? { fresh: rng.chance(0.8) } : {}),
+  };
+};
+
+const genMode = (rng: Rng) => ({
+  enabled: !rng.chance(0.04),
+  autoStopLoss: !rng.chance(0.04),
+  maxLoss: rng.chance(0.55)
+    ? { kind: 'percentOfAdjustedBalance', value: rng.pick([0.5, 1, 2, 5]) }
+    : { kind: 'amount', value: rng.pick([10, 50, 100, 500]) },
+  bufferBps: rng.pick([0, 5, 10]),
+  ...(rng.chance(0.06) ? { accountOverrides: { [ACCOUNT]: { exempt: true } } } : {}),
+});
+
+// --- the web modules, and the store they read -------------------------------------------------------------------
+
+type Web = Record<string, (...args: never[]) => unknown>;
+
+/**
+ * The web modules' i18n instance: each `t(key, { defaultValue, ...values })` answers riskText's own fallback text and
+ * is recorded, so a message the web produced reads back as the key and params Rust must carry (`decodeMessage`).
+ */
+const spoken = new Map<string, { key: string; params: Record<string, unknown> }>();
+const recorder = {
+  t: (key: string, options: Record<string, unknown> = {}) => {
+    const { defaultValue, interpolation: _interpolation, ...params } = options;
+    const text = String(defaultValue ?? key).replace(/{{(\w+)}}/g, (_, name: string) => String(params[name]));
+    spoken.set(text, { key, params });
+    return text;
+  },
+};
+
+/** A message the web spoke, as `{ key, params, text }`; a param that is itself one (or ` (one)`) nests. */
+const decodeMessage = (text: unknown): unknown => {
+  const said = typeof text === 'string' ? spoken.get(text) : undefined;
+  if (!said) return null;
+  const params = Object.fromEntries(Object.entries(said.params).map(([name, value]) => [name, decodeParam(value)]));
+  return { key: said.key, params, text };
+};
+/** What autoStopWorded put in an outcome: its message, where the web spoke it. */
+const wordedOf = (outcome: unknown) => {
+  const message = (outcome as { message?: unknown } | undefined)?.message;
+  return typeof message === 'string' ? decodeMessage(message) : null;
+};
+const decodeParam = (value: unknown): unknown => {
+  if (typeof value !== 'string') return value;
+  const nested = decodeMessage(value);
+  if (nested) return nested;
+  const reason = / \((.+)\)$/s.exec(value);
+  return reason && reason.index === 0 ? { parenthesized: decodeParam(reason[1]) } : value;
+};
+let state: Web;
+let opening: Web;
+let exclusion: Web;
+let record: Web;
+let maintainer: Web;
+let owner: Web;
+let settingsAtom: unknown;
+let createStore: () => { set: (atom: unknown, update: unknown) => void };
+const clock = FakeTimers.install({
+  now: T0,
+  toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+});
+
+/** One case's settings, on a fresh store for the calls that take one and on the default store for those that do not. */
+const settle = (mode: unknown, owned: unknown, now: number) => {
+  (maintainer.forgetAutoStopState as () => void)();
+  spoken.clear();
+  (state.setAutoStopOwnedReader as (reader: undefined) => void)(undefined);
+  (state.setAutoStopOwnedWriter as (writer: undefined) => void)(undefined);
+  clock.reset();
+  clock.setSystemTime(now);
+  const trade = {
+    enforcedRiskMode: mode,
+    enforcedRiskAutoStopOwned: owned,
+    enforcedRiskAutoStopFrozen: {},
+    enforcedRiskAutoStopExcluded: {},
+  };
+  const update = (settings: { trade?: object }) => ({ ...settings, trade: { ...settings.trade, ...trade } });
+  getDefaultStore().set(settingsAtom as never, update as never);
+  const store = createStore();
+  store.set(settingsAtom, update);
+  return store;
+};
+
+// --- families --------------------------------------------------------------------------------------------------
+
+interface Family {
+  readonly cases: number;
+  /** The drawn input and the web modules' answer to it; `input` is what Rust reads. */
+  readonly run: (rng: Rng) => Promise<{ input: unknown; output: unknown }> | { input: unknown; output: unknown };
+}
+
+/** A case drawn and then read back from its own encoding, so the oracle answers exactly what Rust reads. */
+const drawn = <T>(value: T): T => decode(encode(value)) as T;
+
+const ownershipCase = (rng: Rng) => {
+  const book = genBook(rng);
+  const orders = dress(rng, book.orders);
+  return drawn({
+    mode: genMode(rng),
+    record: genRecord(rng, orders),
+    exchangeName: rng.pick(VENUES),
+    now: T0 + rng.int(0, 600_000),
+    noteLegs: rng.chance(0.4),
+    book: { ...book, orders },
+  });
+};
+
+/** The page has one store: calls here read the case's or the default one, so the drawn legs are noted in both. */
+const noteLegsOf = (input: ReturnType<typeof ownershipCase>, store: unknown) => {
+  if (!input.noteLegs) return;
+  const note = state.noteOwnAttachedLegs as (...a: unknown[]) => void;
+  for (const into of [store, getDefaultStore()]) note(ACCOUNT, input.exchangeName, input.book.orders, input.now, into);
+};
+
+const FAMILIES: Record<string, Family> = {
+  'web.ownedRecord': {
+    cases: 600,
+    run: (rng) => {
+      const orders = genBook(rng).orders;
+      const input = drawn({ a: genRecord(rng, orders), b: genRecord(rng, orders) });
+      return {
+        input,
+        output: {
+          merged: (record.mergeAutoStopOwned as (a: unknown, b: unknown) => unknown)(input.a, input.b) ?? null,
+          read: (record.readAutoStopOwned as (a: unknown) => unknown)(input.a),
+        },
+      };
+    },
+  },
+  'web.ownership': {
+    cases: 800,
+    run: (rng) => {
+      const input = ownershipCase(rng);
+      const store = settle(input.mode, input.record, input.now);
+      const orders = input.book.orders;
+      noteLegsOf(input, store);
+      const s = state as Record<string, (...a: unknown[]) => unknown>;
+      const side = (side: 'long' | 'short') => ({
+        whole: (s.wholeStopOf(ACCOUNT, orders, SYMBOL, side) as Order | undefined)?.id ?? null,
+        traderSlot:
+          (s.traderFullSlotStop(ACCOUNT, orders, SYMBOL, side, input.exchangeName) as Order | undefined)?.id ?? null,
+      });
+      return {
+        input,
+        output: {
+          rows: orders.map((order) => ({
+            owns: s.ownsAutoStop(order, orders, ACCOUNT, store),
+            lossLong: s.isLossStopFor(order, SYMBOL, 'long'),
+            lossShort: s.isLossStopFor(order, SYMBOL, 'short'),
+            trigger: s.stopTriggerOf(order) ?? null,
+            full: s.isFullStop(order),
+            fullSlot: s.isFullSlotStop(order, input.exchangeName),
+          })),
+          long: side('long'),
+          short: side('short'),
+        },
+      };
+    },
+  },
+  'web.autoStopOptionsOf': {
+    cases: 800,
+    run: (rng) => {
+      const input = drawn({ ...ownershipCase(rng), side: rng.pick(['long', 'short']) });
+      const store = settle(input.mode, input.record, input.now);
+      noteLegsOf(input, store);
+      const { orders, positions } = input.book;
+      const options = (state.autoStopOptionsOf as (...a: unknown[]) => Record<string, never>)(
+        ACCOUNT,
+        orders,
+        positions,
+        SYMBOL,
+        input.side,
+        store,
+      );
+      const ownsStop = options.ownsStop as (order: Order) => boolean;
+      const ownsEntryBracket = options.ownsEntryBracket as (entry: unknown) => boolean;
+      return {
+        input,
+        output: {
+          stopOrderId: options.stopOrderId,
+          liquidationPrice: options.liquidationPrice,
+          ownsStop: orders.map((order) => ownsStop(order)),
+          ownsEntryBracket: [...orders, ...(input.book.extraEntries ?? [])].map((entry) => ownsEntryBracket(entry)),
+        },
+      };
+    },
+  },
+  'web.coreBookOf': {
+    cases: 800,
+    run: (rng) => {
+      const input = drawn({
+        ...ownershipCase(rng),
+        side: rng.pick(['long', 'short']),
+        withExchange: rng.chance(0.6),
+      });
+      noteLegsOf(input, settle(input.mode, input.record, input.now));
+      const book = buildBook(input.book as BookSpec);
+      const out = (state.coreBookOf as (...a: unknown[]) => never)(
+        book,
+        ACCOUNT,
+        SYMBOL,
+        input.side,
+        input.withExchange ? input.exchangeName : undefined,
+      );
+      return { input, output: bookOut(out) };
+    },
+  },
+  'web.decideOpening': {
+    cases: 1500,
+    run: (rng) => {
+      const base = ownershipCase(rng);
+      const input = drawn({
+        ...base,
+        candidate: genCandidate(rng, base.book as BookSpec),
+        gateMode: rng.pick(['cap', 'refuse']),
+        autoStopLoss: rng.chance(0.85),
+        preview: rng.chance(0.4),
+        withExchange: rng.chance(0.8),
+      });
+      noteLegsOf(input, settle(input.mode, input.record, input.now));
+      const decided = (opening.decideEnforcedRiskOpening as (...a: unknown[]) => Record<string, unknown>)(
+        buildBook(input.book as BookSpec),
+        input.candidate,
+        input.gateMode,
+        input.autoStopLoss,
+        { preview: input.preview, account: ACCOUNT, exchangeName: input.withExchange ? input.exchangeName : undefined },
+      );
+      const output =
+        decided.kind === 'refuse'
+          ? { ...decided, message: decodeMessage(decided.message) ?? decided.message }
+          : { ...decided, worded: wordedOf(decided.outcome) };
+      return { input, output };
+    },
+  },
+  'web.autoStopWorded': {
+    cases: 1000,
+    run: (rng) => {
+      const book = genBook(rng);
+      const input = drawn({ book, candidate: genCandidate(rng, book), gateMode: rng.pick(['cap', 'refuse']) });
+      const outcome = enforceOpeningRisk(buildBook(input.book), input.candidate as never, input.gateMode as never);
+      spoken.clear();
+      const worded = (opening.autoStopWorded as (o: unknown) => unknown)(outcome);
+      return { input, output: { outcome: worded, worded: wordedOf(worded) } };
+    },
+  },
+  'web.pastMaxLossAlone': {
+    cases: 800,
+    run: (rng) => {
+      const input = drawn({ book: genBook(rng), side: rng.pick([PositionSide.Long, PositionSide.Short]) });
+      return {
+        input,
+        output: (exclusion.pastMaxLossAlone as (...a: unknown[]) => boolean)(buildBook(input.book), input.side),
+      };
+    },
+  },
+  'web.maintainer': { cases: 400, run: (rng) => maintainerCase(rng) },
+};
+
+// --- the maintainer: seeded events on a clock ----------------------------------------------------------------
+
+const MAINTAINER_VENUES = ['bybit', 'hyrotrader', 'mexc', 'kraken', 'hyperliquid', 'bitrue'];
+const STEPS = [300, 1_000, 2_500, 5_000, 9_000, 12_500, 14_000, 15_500, 16_000, 31_000];
+
+const maintainerCase = async (rng: Rng) => {
+  const scene = genScene(rng);
+  const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005 } as Market;
+  const side = rng.pick([PositionSide.Long, PositionSide.Short]);
+  const venue = rng.pick(MAINTAINER_VENUES);
+  const mode = { ...genMode(rng), enabled: true, autoStopLoss: true, accountOverrides: undefined };
+  const policy = resolveEnforcedRiskAccount(withEnforcedRiskDefaults(mode), ACCOUNT);
+  const tick = market.precision.price;
+  const lot = market.precision.amount;
+  const snap = (price: number) => Math.max(tick, Math.round(price / tick) * tick);
+  const at = (from: number, pct: number) => snap(from * (1 + (lossSign(side) * pct) / 100));
+  const contractSize = market.contractSize ?? 1;
+  const position = (size: number): Position =>
+    ({
+      id: `${SYMBOL}:${side}`,
+      symbol: SYMBOL,
+      side,
+      entryPrice: scene.center,
+      contracts: market.isInverse ? (size * contractSize) / scene.center : size * contractSize,
+      notional: market.isInverse ? size * contractSize : size * contractSize * scene.center,
+      leverage: 10,
+      positionMode: PositionMode.OneWay,
+      unrealizedPnl: 0,
+      realizedPnl: 0,
+      liquidationPrice: null,
+      lastUpdate: 0,
+      extra: { contractsNative: size },
+    }) as unknown as Position;
+  const spec = {
+    ctx: { market, balanceInQuote: !market.isInverse && !market.info?.isQuanto, btcPrice: 60_000 },
+    policy,
+    adjustedBalance: rng.pick([1_000, 10_000, 50_000]) * (market.isInverse ? 1 / scene.center : 1),
+    positionsLoaded: true,
+    referencePrice: scene.center,
+    lotStep: lot,
+    farthestBrackets: {},
+    reduceOnlyMarket: rng.chance(0.5),
+    attachedStopOnResting: rng.chance(0.5),
+    hooks: { nativeRemaining: {} },
+  };
+  let seq = 0;
+  const stopOrder = (price: number, own: boolean, amount = 0, fields: Partial<Order> = {}): Order => {
+    const id = `s${++seq}`;
+    return {
+      id,
+      status: OrderStatus.Open,
+      symbol: SYMBOL,
+      type: OrderType.StopLoss,
+      side: exitSide(side),
+      price,
+      amount,
+      filled: 0,
+      remaining: amount,
+      reduceOnly: true,
+      lastUpdate: 0,
+      ...(own ? { clientOrderId: tag(id) } : {}),
+      ...(venue.startsWith('bybit') && rng.chance(0.5) ? { extra: { stopScope: 'position' } } : {}),
+      ...fields,
+    } as Order;
+  };
+  const size = () => rng.int(1, 40) * lot;
+  const engine = {
+    name: venue,
+    store: {
+      orders: [] as Order[],
+      positions: [position(size())],
+      marketsBySymbol: { [SYMBOL]: market },
+      loaded: { positions: true, positionsComplete: true, orders: true },
+    },
+  };
+  const book = () =>
+    ({
+      market,
+      book: buildBook({ ...spec, positions: engine.store.positions, orders: engine.store.orders } as never),
+    }) as const;
+  const priced = () => {
+    const result = autoStopPrice(book().book, side);
+    return result.kind === 'price' ? result.price : scene.center * (1 + lossSign(side) * 0.02);
+  };
+  const owned = rng.chance(0.4) ? { fresh: true } : rng.chance(0.5) ? undefined : { ids: {}, fresh: true };
+  settle(mode, owned, T0);
+  const sized = venue === 'kraken' || venue === 'bitrue' || venue === 'hyperliquid';
+  const echo = rng.chance(0.7);
+  const answers: Answer[] = [];
+  world.engine = engine;
+  world.book = book;
+  world.current = true;
+  world.sends = [];
+  world.warnings = [];
+  world.infos = [];
+  world.answer = (kind: Send['kind']) => {
+    const roll = rng.next();
+    const answer: Answer =
+      roll < 0.08
+        ? { error: `${kind} refused`, outcome: 'notSent' }
+        : roll < 0.12
+          ? { error: `${kind} timed out`, outcome: 'unknown' }
+          : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
+    answers.push(answer);
+    if (echo && !('error' in answer)) echoed(kind, answer);
+    return answer;
+  };
+  const echoed = (kind: Send['kind'], answer: Answer) => {
+    const sent = world.sends[world.sends.length - 1];
+    const orders = engine.store.orders;
+    if (kind === 'amend')
+      engine.store.orders = orders.map((o) =>
+        o.id === sent.ids[0]
+          ? ({
+              ...o,
+              ...(sent.price !== undefined ? { price: sent.price } : {}),
+              ...(sent.amount !== undefined ? { amount: sent.amount, remaining: sent.amount } : {}),
+            } as Order)
+          : o,
+      );
+    if (kind === 'cancel') engine.store.orders = orders.filter((o) => !sent.ids.includes(o.id));
+    if (kind === 'place' && 'ids' in answer && answer.ids?.length)
+      engine.store.orders = [
+        ...orders,
+        { ...stopOrder(sent.price ?? 0, true, sent.amount ?? 0), id: answer.ids[0], clientOrderId: tag(answer.ids[0]) },
+      ];
+  };
+
+  // the side's first stops, around the price the core gives it now
+  const price0 = priced();
+  const first = rng.int(0, 3);
+  for (let i = 0; i < first; i += 1) {
+    const own = rng.chance(0.7);
+    engine.store.orders.push(
+      stopOrder(at(price0, rng.pick([-0.4, -0.1, 0, 0, 0.1, 0.5, 2])), own, sized && rng.chance(0.7) ? size() : 0),
+    );
+  }
+  const events: { at: number; orders: Order[]; positions: Position[]; kind: string }[] = [];
+  const mutate = (kind: string) => {
+    const store = engine.store;
+    const stops = store.orders.filter((o) => o.type === OrderType.StopLoss && o.parentId === undefined);
+    const any = () => rng.pick(stops);
+    switch (kind) {
+      case 'move':
+        if (stops.length > 0) {
+          const target = any();
+          const moved = at(target.price, rng.pick([-1.5, -0.5, -0.05, 0.05, 0.5, 1.5]));
+          store.orders = store.orders.map((o) => (o === target ? ({ ...o, price: moved } as Order) : o));
+        }
+        break;
+      case 'replace':
+        if (stops.length > 0) {
+          const target = any();
+          store.orders = [
+            ...store.orders.filter((o) => o !== target),
+            stopOrder(at(target.price, rng.pick([-0.5, -0.1, 0.3])), rng.chance(0.8), target.amount),
+          ];
+        }
+        break;
+      case 'trader':
+        store.orders = [...store.orders, stopOrder(at(priced(), rng.pick([-0.3, 0.3, 1])), false)];
+        break;
+      case 'entry': {
+        const id = `e${++seq}`;
+        const legPrice = at(priced(), rng.pick([-0.6, -0.2, 0.4]));
+        const ownEntry = rng.chance(0.6);
+        // Bybit clones an entry's attached leg at the entry's amount; a leg of another size is no leg there
+        const amount = size();
+        store.orders = [
+          ...store.orders,
+          {
+            id,
+            status: OrderStatus.Open,
+            symbol: SYMBOL,
+            type: OrderType.Limit,
+            side: entrySide(side),
+            price: at(scene.center, -0.5),
+            amount,
+            filled: 0,
+            remaining: amount,
+            reduceOnly: false,
+            lastUpdate: 0,
+            stopLoss: legPrice,
+            ...(ownEntry ? { clientOrderId: tag(id) } : {}),
+          } as Order,
+          stopOrder(legPrice, false, amount, { id: `${id}__stop_loss`, parentId: id, reduceOnly: false }),
+        ];
+        break;
+      }
+      case 'dropEntries':
+        store.orders = store.orders.filter((o) => o.type !== OrderType.Limit && o.parentId === undefined);
+        break;
+      case 'resize':
+        store.positions = [position(size())];
+        break;
+      case 'flat':
+        store.positions = rng.chance(0.5) ? [] : [{ ...position(0), contracts: 0, notional: 0 } as Position];
+        if (rng.chance(0.6)) store.orders = [];
+        break;
+      case 'reopen':
+        store.positions = [position(size())];
+        break;
+      default:
+        break;
+    }
+  };
+  const KINDS = [
+    'frame',
+    'frame',
+    'move',
+    'move',
+    'replace',
+    'trader',
+    'entry',
+    'dropEntries',
+    'resize',
+    'flat',
+    'reopen',
+  ];
+  const steps = rng.int(4, 10);
+  for (let i = 0; i < steps; i += 1) {
+    const kind = i === 0 ? 'frame' : rng.pick(KINDS);
+    mutate(kind);
+    events.push({ at: Date.now() - T0, orders: engine.store.orders, positions: engine.store.positions, kind });
+    (maintainer.scheduleAutoStopMaintenance as (account: string) => void)(ACCOUNT);
+    await clock.tickAsync(rng.pick(STEPS));
+  }
+  await clock.tickAsync(40_000);
+  const ownerNow = String(
+    (owner.captureAccountOwner as (o: object) => { owner: unknown })({ allowAnonymous: true }).owner,
+  );
+  return {
+    input: drawn({
+      mode,
+      owned,
+      venue,
+      side,
+      echo,
+      spec: { ...spec, positions: [], orders: [] },
+      market,
+      owner: ownerNow,
+      lifetime: String((owner.getAccountOwnerLifetime as () => unknown)()),
+      events,
+      end: Date.now() - T0,
+      answers,
+    }),
+    output: drawn({
+      sends: world.sends.map((s) => ({ ...s, at: s.at - T0 })),
+      warnings: world.warnings.map((w) => ({ at: w.at - T0, message: decodeMessage(w.message) ?? w.message })),
+    }),
+  };
+};
+
+// --- main ------------------------------------------------------------------------------------------------------
+
+const main = async () => {
+  Object.defineProperty(globalThis.navigator, 'locks', { value: undefined, configurable: true });
+  (i18nController as unknown as { getInstance: () => unknown }).getInstance = () => recorder;
+  const load = (name: string) => import(join(ORDER_DIR, `${name}.ts`)) as Promise<Web>;
+  [state, opening, exclusion, record, maintainer, owner] = await Promise.all(
+    [
+      'enforcedRiskAutoStopState',
+      'enforcedRiskOpening',
+      'enforcedRiskAutoStopExclusion',
+      'autoStopOwnedRecord',
+      'enforcedRiskAutoStop',
+      'ownerBinding',
+    ].map(load),
+  );
+  settingsAtom = ((await import(join(NX, 'apps/web/src/atoms/settings.atoms.ts'))) as { appSettingsAtom: unknown })
+    .appSettingsAtom;
+  createStore = createJotaiStore as unknown as typeof createStore;
+  for (const [family, { cases, run }] of Object.entries(FAMILIES)) {
+    if (only && !only.includes(family)) continue;
+    const count = Math.max(1, Math.round(cases * scale));
+    for (let i = 0; i < count; i += 1) {
+      const rng = rngOf(hash(`${seed}:${family}:${i}`));
+      let line: string;
+      try {
+        const { input, output } = await run(rng);
+        line = `{"family":${JSON.stringify(family)},"id":${i},"input":${encode(input)},"output":${encode(output ?? null)}}`;
+      } catch (error) {
+        line = `{"family":${JSON.stringify(family)},"id":${i},"input":null,"output":{"$error":${JSON.stringify(String(error))}}}`;
+      }
+      write(line);
+    }
+  }
+  process.exit(0);
+};
+
+void main().catch((error: unknown) => {
+  process.stderr.write(`${String((error as Error).stack ?? error)}\n`);
+  process.exit(1);
+});

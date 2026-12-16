@@ -1,0 +1,755 @@
+//! NX-tier parity: the web host's modules in the NX checkout at `ENFORCED_RISK_NX_ROOT` are the oracle for
+//! `host/`; `parity/web/oracle.ts` prints their answers to seeded cases and any divergence fails. Without
+//! `ENFORCED_RISK_NX_ROOT` the suite says why and passes.
+
+#[allow(dead_code)]
+mod parity {
+    pub mod book;
+    pub mod leaf;
+    pub mod wire;
+}
+
+use parity::book;
+use parity::wire::{Wire, diff};
+use safe_cex_enforced_risk::host::maintainer::{
+    Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
+    StoreView,
+};
+use safe_cex_enforced_risk::host::messages::RuntimeMessage;
+use safe_cex_enforced_risk::host::opening::{
+    AutoStopRefusalReason, OpeningDecision, OpeningOptions, auto_stop_worded, auto_stop_wording,
+    decide_enforced_risk_opening, past_max_loss_alone,
+};
+use safe_cex_enforced_risk::host::owned_record::{merge_auto_stop_owned, read_auto_stop_owned};
+use safe_cex_enforced_risk::host::state::{
+    AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_trigger_of,
+};
+use safe_cex_enforced_risk::settings::with_enforced_risk_defaults;
+use safe_cex_enforced_risk::types::{
+    AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
+    WorkingEntry,
+};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+
+const ACCOUNT: &str = "main";
+const SYMBOL: &str = "SYM";
+const T0: f64 = 1_765_800_000_000.0;
+/// Every family the oracle prints; one printed by only one side fails.
+const FAMILIES: [&str; 8] = [
+    "web.ownedRecord",
+    "web.ownership",
+    "web.autoStopOptionsOf",
+    "web.coreBookOf",
+    "web.decideOpening",
+    "web.autoStopWorded",
+    "web.pastMaxLossAlone",
+    "web.maintainer",
+];
+const MAX_REPORTED_PER_FAMILY: usize = 5;
+
+fn side_of(wire: &Wire) -> PositionSide {
+    wire.read()
+}
+
+fn orders_of(wire: &Wire) -> Vec<Rc<Order>> {
+    wire.read::<Vec<Order>>().into_iter().map(Rc::new).collect()
+}
+
+/// The store's position rows: the crate's `Position` and the `liquidationPrice` it does not carry.
+fn positions_of(wire: &Wire) -> Vec<HostPosition> {
+    wire.arr()
+        .iter()
+        .map(|row| HostPosition {
+            position: row.read::<Position>(),
+            liquidation_price: row.opt("liquidationPrice").and_then(Wire::maybe_number),
+        })
+        .collect()
+}
+
+/// The case's settings as the oracle's `settle` stores them.
+fn state_of(input: &Wire) -> AutoStopState {
+    let mode = input
+        .opt("mode")
+        .map_or(serde_json::Value::Null, Wire::to_json);
+    let owned = input.opt("record").or(input.opt("owned"));
+    AutoStopState::new(
+        with_enforced_risk_defaults(&mode),
+        &owned.map_or(serde_json::Value::Null, Wire::to_json),
+        &serde_json::json!({}),
+        &serde_json::json!({}),
+    )
+}
+
+fn object(members: Vec<(&str, Wire)>) -> Wire {
+    Wire::Obj(
+        members
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    )
+}
+
+fn id_or_null(order: Option<Rc<Order>>) -> Wire {
+    order.map_or(Wire::Null, |o| Wire::Str(o.id.clone()))
+}
+
+/// A runtime message as the oracle reads it back from the web's i18n calls: key, params, text.
+fn message_wire(message: &RuntimeMessage) -> Wire {
+    Wire::from_json(serde_json::to_value(message).expect("a runtime message serializes"))
+}
+
+fn worded_wire(message: Option<RuntimeMessage>) -> Wire {
+    message.as_ref().map_or(Wire::Null, message_wire)
+}
+
+fn reason_text(reason: AutoStopRefusalReason) -> &'static str {
+    match reason {
+        AutoStopRefusalReason::NotEnforced => "notEnforced",
+        AutoStopRefusalReason::Flat => "flat",
+        AutoStopRefusalReason::Unknown => "unknown",
+        AutoStopRefusalReason::PastMaxLoss => "pastMaxLoss",
+        AutoStopRefusalReason::NoFit => "noFit",
+        AutoStopRefusalReason::Liquidation => "liquidation",
+        AutoStopRefusalReason::StopLimit => "stopLimit",
+    }
+}
+
+fn run(family: &str, input: &Wire) -> Option<Wire> {
+    let now = || input.get("now").num();
+    let exchange = || input.get("exchangeName").str().to_string();
+    let book_orders = || orders_of(input.get("book").get("orders"));
+    let seeded_state = || {
+        let mut state = state_of(input);
+        if input.get("noteLegs").is_true() {
+            state.note_own_attached_legs(ACCOUNT, &exchange(), &book_orders(), now());
+        }
+        state
+    };
+    Some(match family {
+        "web.ownedRecord" => {
+            let a = read_auto_stop_owned(&input.get("a").to_json());
+            let b = read_auto_stop_owned(&input.get("b").to_json());
+            object(vec![
+                (
+                    "merged",
+                    merge_auto_stop_owned(&a, &b)
+                        .map_or(Wire::Null, |merged| Wire::from_json(merged.to_json())),
+                ),
+                ("read", Wire::from_json(a.to_json())),
+            ])
+        }
+        "web.ownership" => {
+            let state = seeded_state();
+            let orders = book_orders();
+            let name = exchange();
+            let rows = orders
+                .iter()
+                .map(|order| {
+                    object(vec![
+                        (
+                            "owns",
+                            Wire::Bool(state.owns_auto_stop(order, &orders, ACCOUNT, now())),
+                        ),
+                        (
+                            "lossLong",
+                            Wire::Bool(is_loss_stop_for(order, SYMBOL, PositionSide::Long)),
+                        ),
+                        (
+                            "lossShort",
+                            Wire::Bool(is_loss_stop_for(order, SYMBOL, PositionSide::Short)),
+                        ),
+                        (
+                            "trigger",
+                            stop_trigger_of(order).map_or(Wire::Null, Wire::Num),
+                        ),
+                        ("full", Wire::Bool(is_full_stop(order))),
+                        ("fullSlot", Wire::Bool(is_full_slot_stop(order, &name))),
+                    ])
+                })
+                .collect();
+            let side = |side| {
+                object(vec![
+                    (
+                        "whole",
+                        id_or_null(state.whole_stop_of(ACCOUNT, &orders, SYMBOL, side, now())),
+                    ),
+                    (
+                        "traderSlot",
+                        id_or_null(state.trader_full_slot_stop(
+                            ACCOUNT,
+                            &orders,
+                            SYMBOL,
+                            side,
+                            &name,
+                            now(),
+                        )),
+                    ),
+                ])
+            };
+            object(vec![
+                ("rows", Wire::Arr(rows)),
+                ("long", side(PositionSide::Long)),
+                ("short", side(PositionSide::Short)),
+            ])
+        }
+        "web.autoStopOptionsOf" => {
+            let state = seeded_state();
+            let orders = book_orders();
+            let positions = positions_of(input.get("book").get("positions"));
+            let entries: Vec<WorkingEntry> =
+                input.get("book").maybe("extraEntries").unwrap_or_default();
+            let side = side_of(input.get("side"));
+            let options =
+                state.auto_stop_options_of(ACCOUNT, &orders, &positions, SYMBOL, side, now());
+            let owns_stop = options
+                .owns_stop
+                .clone()
+                .expect("autoStopOptionsOf passes ownsStop");
+            let owns_entry = options
+                .owns_entry_bracket
+                .clone()
+                .expect("autoStopOptionsOf passes ownsEntryBracket");
+            let mut members = vec![
+                (
+                    "ownsStop",
+                    Wire::Arr(
+                        orders
+                            .iter()
+                            .map(|o| Wire::Bool((owns_stop.0)(o)))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "ownsEntryBracket",
+                    Wire::Arr(
+                        orders
+                            .iter()
+                            .map(|o| Wire::Bool((owns_entry.0)(BracketEntry::Order(o))))
+                            .chain(
+                                entries
+                                    .iter()
+                                    .map(|e| Wire::Bool((owns_entry.0)(BracketEntry::Entry(e)))),
+                            )
+                            .collect(),
+                    ),
+                ),
+            ];
+            if let Some(id) = options.stop_order_id {
+                members.push(("stopOrderId", Wire::Str(id)));
+            }
+            if let Some(price) = options.liquidation_price {
+                members.push(("liquidationPrice", Wire::Num(price)));
+            }
+            object(members)
+        }
+        "web.coreBookOf" => {
+            let state = seeded_state();
+            let name = exchange();
+            let exchange_name = input.get("withExchange").is_true().then_some(name.as_str());
+            book::out(&state.core_book_of(
+                &book::build(input.get("book")),
+                ACCOUNT,
+                SYMBOL,
+                side_of(input.get("side")),
+                exchange_name,
+                now(),
+            ))
+        }
+        "web.decideOpening" => {
+            let state = seeded_state();
+            let name = exchange();
+            let candidate: Candidate = input.get("candidate").read();
+            let mode: GateMode = input.get("gateMode").read();
+            let options = OpeningOptions {
+                preview: input.get("preview").is_true(),
+                account: ACCOUNT,
+                exchange_name: input.get("withExchange").is_true().then_some(name.as_str()),
+            };
+            let positions = positions_of(input.get("book").get("positions"));
+            match decide_enforced_risk_opening(
+                &state,
+                &book::build(input.get("book")),
+                &candidate,
+                mode,
+                input.get("autoStopLoss").is_true(),
+                options,
+                &positions,
+                now(),
+            ) {
+                OpeningDecision::Refuse { reason, message } => object(vec![
+                    ("kind", Wire::Str("refuse".into())),
+                    ("reason", Wire::Str(reason_text(reason).into())),
+                    ("message", message_wire(&message)),
+                ]),
+                OpeningDecision::Decision {
+                    outcome,
+                    worded,
+                    candidate,
+                    auto_stop,
+                    auto_sized,
+                } => {
+                    let mut members = vec![
+                        ("kind", Wire::Str("decision".into())),
+                        ("outcome", Wire::of(&outcome)),
+                        ("worded", worded_wire(worded)),
+                        ("candidate", Wire::of(&candidate)),
+                        ("autoSized", Wire::Bool(auto_sized)),
+                    ];
+                    if let Some(at) = auto_stop {
+                        members.push(("autoStop", Wire::of(&AutoStopOpening::Price(at))));
+                    }
+                    object(members)
+                }
+            }
+        }
+        "web.autoStopWorded" => {
+            let candidate: Candidate = input.get("candidate").read();
+            let mode: GateMode = input.get("gateMode").read();
+            let outcome = safe_cex_enforced_risk::enforce_opening_risk(
+                &book::build(input.get("book")),
+                &candidate,
+                mode,
+            );
+            let worded = auto_stop_wording(&outcome);
+            object(vec![
+                ("outcome", Wire::of(&auto_stop_worded(outcome))),
+                ("worded", worded_wire(worded)),
+            ])
+        }
+        "web.pastMaxLossAlone" => Wire::Bool(past_max_loss_alone(
+            &book::build(input.get("book")),
+            side_of(input.get("side")),
+        )),
+        "web.maintainer" => Replay::new(input).run(),
+        _ => return None,
+    })
+}
+
+/// Which of a pass's entry points a replay step calls.
+enum Step {
+    Plan,
+    Next,
+    Resolve(SendResult),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Timer {
+    Debounce,
+    Recheck(String),
+}
+
+/// The web host's scheduling around `host/` as the oracle's fake clock runs it: a frame schedules the
+/// account's round 250 ms later (`DEBOUNCE_MS`), which runs both sides of every symbol it holds; a
+/// recheck schedules it again `delay + 100` ms after it is asked for, replacing an earlier one.
+struct Replay {
+    state: AutoStopState,
+    maintainer: MaintainerState,
+    exchange: String,
+    market: Market,
+    spec: Wire,
+    orders: Vec<Rc<Order>>,
+    positions: Wire,
+    echo: bool,
+    answers: VecDeque<Wire>,
+    owner: String,
+    lifetime: String,
+    events: Vec<Wire>,
+    end: f64,
+    now: f64,
+    timers: Vec<(f64, u64, Timer)>,
+    seq: u64,
+    sends: Vec<Wire>,
+    warnings: Vec<Wire>,
+}
+
+impl Replay {
+    fn new(input: &Wire) -> Self {
+        let mut state = state_of(input);
+        state.set_auto_stop_owned_reader(false);
+        Replay {
+            state,
+            maintainer: MaintainerState::default(),
+            exchange: input.get("venue").str().to_string(),
+            market: input.get("market").read(),
+            spec: input.get("spec").clone(),
+            orders: Vec::new(),
+            positions: Wire::Arr(Vec::new()),
+            echo: input.get("echo").is_true(),
+            answers: input.get("answers").arr().iter().cloned().collect(),
+            owner: input.get("owner").str().to_string(),
+            lifetime: input.get("lifetime").str().to_string(),
+            events: input.get("events").arr().to_vec(),
+            end: input.get("end").num(),
+            now: 0.0,
+            timers: Vec::new(),
+            seq: 0,
+            sends: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn run(mut self) -> Wire {
+        for event in std::mem::take(&mut self.events) {
+            self.fire_until(event.get("at").num());
+            self.orders = orders_of(event.get("orders"));
+            self.positions = event.get("positions").clone();
+            self.schedule();
+        }
+        self.fire_until(self.end);
+        object(vec![
+            ("sends", Wire::Arr(self.sends)),
+            ("warnings", Wire::Arr(self.warnings)),
+        ])
+    }
+
+    fn add_timer(&mut self, due: f64, timer: Timer) {
+        self.seq += 1;
+        self.timers.push((due, self.seq, timer));
+    }
+
+    /// TS: scheduleAutoStopMaintenance, with the account's round already scheduled or not.
+    fn schedule(&mut self) {
+        if !self
+            .timers
+            .iter()
+            .any(|(_, _, timer)| *timer == Timer::Debounce)
+        {
+            self.add_timer(self.now + 250.0, Timer::Debounce);
+        }
+    }
+
+    fn fire_until(&mut self, limit: f64) {
+        loop {
+            let next = self
+                .timers
+                .iter()
+                .enumerate()
+                .filter(|(_, (due, _, _))| *due <= limit)
+                .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                .map(|(index, _)| index);
+            let Some(index) = next else { break };
+            let (due, _, timer) = self.timers.remove(index);
+            self.now = due;
+            match timer {
+                Timer::Debounce => self.round(),
+                Timer::Recheck(_) => self.schedule(),
+            }
+        }
+        self.now = limit;
+    }
+
+    fn view_book(&self) -> safe_cex_enforced_risk::types::Book {
+        let mut spec = self.spec.clone();
+        if let Wire::Obj(members) = &mut spec {
+            let orders: Vec<Order> = self.orders.iter().map(|o| (**o).clone()).collect();
+            members.insert("orders".into(), Wire::of(&orders));
+            members.insert("positions".into(), self.positions.clone());
+        }
+        book::build(&spec)
+    }
+
+    /// The account round, then every side's pass. TS starts them all at once and each awaits its imports before
+    /// its first send, so every side plans before any sends; after that they alternate at each send.
+    fn round(&mut self) {
+        let positions = positions_of(&self.positions);
+        let symbols = self.maintainer.begin_account_round(
+            &mut self.state,
+            ACCOUNT,
+            &self.exchange,
+            &self.orders,
+            &positions,
+            true,
+            true,
+            true,
+            T0 + self.now,
+        );
+        self.drain_events();
+        let mut applying = Vec::new();
+        for symbol in symbols {
+            for (side, name) in [(PositionSide::Long, "long"), (PositionSide::Short, "short")] {
+                let k = format!("{}\u{0}{ACCOUNT}\u{0}{symbol}\u{0}{name}", self.owner);
+                let m = format!("{}\u{0}{k}", self.lifetime);
+                let mut pass = SidePass::new(ACCOUNT, &symbol, side, &k, &m);
+                if self.step(&mut pass, Step::Plan).is_none() {
+                    applying.push(pass);
+                }
+            }
+        }
+        let mut pending = VecDeque::new();
+        for mut pass in applying {
+            if let Some(PassStep::Send(action)) = self.step(&mut pass, Step::Next) {
+                pending.push_back((pass, action));
+            }
+        }
+        while let Some((mut pass, action)) = pending.pop_front() {
+            let result = self.answer(&action);
+            if let Some(PassStep::Send(action)) = self.step(&mut pass, Step::Resolve(result)) {
+                pending.push_back((pass, action));
+            }
+        }
+    }
+
+    fn step(&mut self, pass: &mut SidePass, step: Step) -> Option<PassStep> {
+        let book = self.view_book();
+        let positions = positions_of(&self.positions);
+        let remaining_native = |_: &Order| None;
+        let mut ctx = PassContext {
+            pricing: &CorePricing,
+            maintainer: &mut self.maintainer,
+            state: &mut self.state,
+            view: StoreView {
+                exchange_name: &self.exchange,
+                orders: &self.orders,
+                positions: &positions,
+                positions_loaded: true,
+                positions_complete: true,
+                orders_loaded: true,
+                market: Some(&self.market),
+                live_book: Some(&book),
+                remaining_native: &remaining_native,
+            },
+            settings_current: true,
+            now: T0 + self.now,
+        };
+        let step = match step {
+            Step::Plan => pass.plan(&mut ctx),
+            Step::Next => Some(pass.next(&mut ctx)),
+            Step::Resolve(result) => Some(pass.resolve(&mut ctx, result)),
+        };
+        self.drain_events();
+        step
+    }
+
+    fn drain_events(&mut self) {
+        for event in self.maintainer.take_events() {
+            match event {
+                Event::Warn { message, .. } => self.warnings.push(object(vec![
+                    ("at", Wire::Num(self.now)),
+                    ("message", message_wire(&message)),
+                ])),
+                Event::RecheckAfter { k, delay_ms } => {
+                    self.timers
+                        .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
+                    self.add_timer(self.now + delay_ms + 100.0, Timer::Recheck(k));
+                }
+                Event::CancelRecheck { k } => {
+                    self.timers
+                        .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
+                }
+                Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
+            }
+        }
+    }
+
+    /// The oracle's venue: the answers it drew, in order, and its echo of each landed write.
+    fn answer(&mut self, action: &Action) -> SendResult {
+        let (kind, ids, price, amount) = match action {
+            Action::Amend {
+                order,
+                price,
+                amount,
+            } => ("amend", vec![order.id.clone()], *price, *amount),
+            Action::PlaceStop { price, amount, .. } => {
+                ("place", Vec::new(), Some(*price), Some(*amount))
+            }
+            Action::Cancel { orders } => (
+                "cancel",
+                orders.iter().map(|o| o.id.clone()).collect(),
+                None,
+                None,
+            ),
+        };
+        let mut send = vec![
+            ("at", Wire::Num(self.now)),
+            ("kind", Wire::Str(kind.into())),
+            (
+                "ids",
+                Wire::Arr(ids.iter().cloned().map(Wire::Str).collect()),
+            ),
+        ];
+        if let Some(price) = price {
+            send.push(("price", Wire::Num(price)));
+        }
+        if let Some(amount) = amount {
+            send.push(("amount", Wire::Num(amount)));
+        }
+        self.sends.push(object(send));
+        let answer = self
+            .answers
+            .pop_front()
+            .unwrap_or(Wire::Obj(BTreeMap::new()));
+        if let Some(error) = answer.opt("error") {
+            return SendResult::Failed {
+                message: error.str().to_string(),
+                may_have_taken_effect: answer.get("outcome").str() == "unknown",
+            };
+        }
+        let placed: Vec<String> = answer
+            .opt("ids")
+            .map(|ids| ids.arr().iter().map(|id| id.str().to_string()).collect())
+            .unwrap_or_default();
+        if self.echo {
+            self.echoed(action, &placed);
+        }
+        SendResult::Done { ids: placed }
+    }
+
+    fn echoed(&mut self, action: &Action, placed: &[String]) {
+        match action {
+            Action::Amend {
+                order,
+                price,
+                amount,
+            } => {
+                for row in &mut self.orders {
+                    if row.id == order.id {
+                        let mut moved = (**row).clone();
+                        if let Some(price) = price {
+                            moved.price = *price;
+                        }
+                        if let Some(amount) = amount {
+                            moved.amount = *amount;
+                            moved.remaining = *amount;
+                        }
+                        *row = Rc::new(moved);
+                    }
+                }
+            }
+            Action::Cancel { orders } => self
+                .orders
+                .retain(|row| !orders.iter().any(|o| o.id == row.id)),
+            Action::PlaceStop {
+                side,
+                price,
+                amount,
+                ..
+            } => {
+                if let Some(id) = placed.first() {
+                    let mut stop: Order = Wire::from_json(serde_json::json!({
+                        "id": id, "status": "open", "symbol": SYMBOL, "type": "stop_market",
+                        "side": side, "price": price, "amount": amount, "filled": 0, "remaining": amount,
+                        "reduceOnly": true, "lastUpdate": 0,
+                    }))
+                    .read();
+                    stop.client_order_id = Some(format!("tsasl{id:x<16}"));
+                    self.orders.push(Rc::new(stop));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn host_matches_the_web_modules() {
+    let Some(nx_root) = std::env::var_os("ENFORCED_RISK_NX_ROOT") else {
+        eprintln!(
+            "parity_web: skipped. Set ENFORCED_RISK_NX_ROOT to an NX checkout (with node_modules and apps/web) to \
+             run host/ against the web modules."
+        );
+        return;
+    };
+    let web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("parity/web");
+    let mut oracle = Command::new("node")
+        .args(["--import", "tsx", "--import"])
+        .arg(web.join("loader.ts"))
+        .arg(web.join("oracle.ts"))
+        .current_dir(&nx_root)
+        .env("ENFORCED_RISK_NX_ROOT", &nx_root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("node runs the web oracle from the NX root (yarn install there first)");
+    let lines = BufReader::new(oracle.stdout.take().expect("oracle stdout"));
+
+    let mut cases: BTreeMap<String, usize> = BTreeMap::new();
+    let mut failures: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut unknown: Vec<String> = Vec::new();
+    for line in lines.lines() {
+        let line = line.expect("oracle line");
+        let case = Wire::from_json(serde_json::from_str(&line).expect("oracle JSON"));
+        let family = case.get("family").str().to_string();
+        let id = case.get("id").num();
+        let input = case.get("input");
+        let expected = case.get("output");
+        *cases.entry(family.clone()).or_default() += 1;
+        let found = if expected.opt("$error").is_some() {
+            Some(format!(
+                "the web oracle threw: {}",
+                expected.get("$error").to_json()
+            ))
+        } else {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&family, input))) {
+                Ok(None) => {
+                    if !unknown.contains(&family) {
+                        unknown.push(family.clone());
+                    }
+                    continue;
+                }
+                Ok(Some(actual)) => diff(expected, &actual, "output")
+                    .map(|found| format!("{found}\n  rust: {}", actual.to_json())),
+                Err(panic) => Some(format!("panicked: {}", panic_text(&panic))),
+            }
+        };
+        if let Some(found) = found {
+            let list = failures.entry(family.clone()).or_default();
+            list.push(if list.len() < MAX_REPORTED_PER_FAMILY {
+                format!("{family}#{id}: {found}\n  input: {}", input.to_json())
+            } else {
+                String::new()
+            });
+        }
+    }
+    let status = oracle.wait().expect("oracle exit");
+    assert!(status.success(), "the web oracle failed: {status}");
+
+    eprintln!(
+        "enforced-risk NX parity: {} cases across {} families",
+        cases.values().sum::<usize>(),
+        cases.len()
+    );
+    for (family, count) in &cases {
+        let failed = failures.get(family).map_or(0, Vec::len);
+        eprintln!("  {family}: {count} cases, {failed} divergent");
+    }
+    assert!(
+        unknown.is_empty(),
+        "families the oracle prints but Rust does not run: {unknown:?}"
+    );
+    let only = std::env::var("ENFORCED_RISK_PARITY_ONLY").unwrap_or_default();
+    let only: Vec<&str> = only.split(',').filter(|name| !name.is_empty()).collect();
+    let missing: Vec<&str> = FAMILIES
+        .iter()
+        .copied()
+        .filter(|family| only.is_empty() || only.contains(family))
+        .filter(|family| !cases.contains_key(*family))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "families Rust runs but the oracle never printed: {missing:?}"
+    );
+    if !failures.is_empty() {
+        let report: Vec<String> = failures
+            .values()
+            .flatten()
+            .filter(|l| !l.is_empty())
+            .cloned()
+            .collect();
+        panic!(
+            "{} divergent cases:\n{}",
+            failures.values().map(Vec::len).sum::<usize>(),
+            report.join("\n")
+        );
+    }
+}
+
+fn panic_text(panic: &Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_else(|| "non-text panic".to_string())
+}

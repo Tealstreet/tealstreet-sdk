@@ -240,7 +240,7 @@ fn backs_off_a_refused_full_stop() {
     }
     assert_eq!(world.placed().len(), 1);
     assert_eq!(world.warnings().len(), 1);
-    assert!(world.warnings()[0].contains("full refused"));
+    assert!(world.warnings()[0].text.contains("full refused"));
     assert!(
         !world
             .events
@@ -267,7 +267,7 @@ fn backs_off_a_refused_consolidating_cancel() {
     world.pass();
     assert_eq!(world.cancelled().len(), 1);
     assert_eq!(world.warnings().len(), 1);
-    assert!(world.warnings()[0].contains("cancel refused"));
+    assert!(world.warnings()[0].text.contains("cancel refused"));
     world.pass();
     assert_eq!(world.cancelled().len(), 1);
     // the first retry waits 10 s, the next twice that
@@ -350,8 +350,8 @@ fn leaves_the_traders_full_slot_and_says_when_it_sits_past() {
         world.warnings(),
         vec![messages::side_message(
             SYMBOL,
-            "long",
-            &messages::auto_trader_full_stop_past(58_000.0)
+            PositionSide::Long,
+            messages::auto_trader_full_stop_past(58_000.0)
         )]
     );
 }
@@ -526,7 +526,7 @@ fn bitrue_keeps_the_old_stop_when_a_second_is_refused() {
     world.pass();
     assert!(world.cancelled().is_empty() && world.amends().is_empty());
     assert_eq!(world.warnings().len(), 1);
-    assert!(world.warnings()[0].contains("current stop is kept"));
+    assert!(world.warnings()[0].text.contains("current stop is kept"));
 }
 
 // TS: "keeps an entry's attached stop instead of using its cancel-then-place amend"
@@ -543,9 +543,9 @@ fn bitrue_keeps_an_attached_stop() {
         world.warnings(),
         vec![messages::auto_move_failed(
             SYMBOL,
-            "long",
+            PositionSide::Long,
             58_000.0,
-            &format!(" ({})", messages::auto_attached_move_unsupported())
+            Param::reason(messages::auto_attached_move_unsupported().into())
         )]
     );
 }
@@ -562,8 +562,12 @@ fn bitrue_says_both_stops_rest_then_retries_only_the_cancel() {
     });
     world.pass();
     assert_eq!(world.placed().len(), 1);
-    assert!(world.warnings()[0].contains("could not cancel the old one"));
-    assert!(!world.warnings()[0].contains("current stop is kept"));
+    assert!(
+        world.warnings()[0]
+            .text
+            .contains("could not cancel the old one")
+    );
+    assert!(!world.warnings()[0].text.contains("current stop is kept"));
     world.set_orders(vec![sized("a", 1.0, 57_000.0), sized("new", 1.0, 58_000.0)]);
     world.pass();
     assert_eq!(world.placed().len(), 1);
@@ -839,7 +843,7 @@ fn names_an_own_stop_limit_the_core_cannot_price() {
     assert!(world.sent.is_empty());
     assert_eq!(
         world.warnings(),
-        vec![messages::auto_stop_limit_cancel(SYMBOL, "long")]
+        vec![messages::auto_stop_limit_cancel(SYMBOL, PositionSide::Long)]
     );
 }
 
@@ -868,8 +872,8 @@ fn never_names_the_stop_limit_of_a_trade_past_its_max_loss() {
         world.warnings(),
         vec![messages::side_message(
             SYMBOL,
-            "long",
-            &messages::auto_no_stop()
+            PositionSide::Long,
+            messages::auto_no_stop()
         )]
     );
 }
@@ -889,8 +893,8 @@ fn no_fit_wording_without_a_stop() {
         world.warnings(),
         vec![messages::side_message(
             SYMBOL,
-            "long",
-            &messages::auto_no_stop_none()
+            PositionSide::Long,
+            messages::auto_no_stop_none()
         )]
     );
 }

@@ -45,6 +45,18 @@ ENFORCED_RISK_PARITY_SEED=1                               # another draw (defaul
 When a divergence comes from an input no host can produce, fix the generator
 and say why in a comment there. Never loosen the comparison.
 
-**The web host is not covered by parity.** Its TypeScript is not on this
-mirror, so `host/` is held by functional tests ported from the web suites
-(`host/*_tests.rs`). Each of those tests names the TS test it comes from.
+**The web host's oracle lives in the monorepo.** Its TypeScript (`apps/web/src/order/`) is not on this
+mirror, so `tests/parity_web.rs` runs `parity/web/oracle.ts` from an NX checkout named by
+`ENFORCED_RISK_NX_ROOT` and holds `host/` to the real web modules the same way: the opening decision,
+ownership, `coreBookOf`, `autoStopOptionsOf`, `pastMaxLossAlone`, the owned record and the maintainer's
+holds over seeded clock sequences, comparing message keys and params as well as text. Without that variable
+it skips and says why, so CI on this mirror does not run it. Run it before merging any `host/` change:
+
+```
+ENFORCED_RISK_NX_ROOT=<nx checkout with node_modules> cargo test -p safe-cex-enforced-risk --test parity_web -- --nocapture
+```
+
+`host/*_tests.rs` are functional tests ported from the web suites, each naming the TS test it comes from.
+
+Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
+params, and the English default, so a host translates them as the web does today.
