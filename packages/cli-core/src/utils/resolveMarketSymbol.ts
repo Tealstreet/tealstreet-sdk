@@ -1,5 +1,10 @@
 import type { ExchangeName, Market } from '@tealstreet/safe-cex/src/types';
-import { baseQuote, resolveMarket, tradingViewVenue } from '@tealstreet/safe-cex/src/utils/symbolResolver';
+import {
+  baseQuote,
+  isResolveRefusal,
+  resolveMarket,
+  tradingViewVenue,
+} from '@tealstreet/safe-cex/src/utils/symbolResolver';
 
 import type { ExchangeLike } from '../types';
 
@@ -18,7 +23,8 @@ const resolve = (exchange: Pick<ExchangeLike, 'name' | 'store'>, input: string) 
   // safe-cex breaks ties between duplicate listings by 24h quote volume.
   const facts = markets.map((market) => ({ ...market, volume24h: volume.get(market.symbol) }));
   const name = exchange.name as ExchangeName;
-  return { markets, facts, name, hit: resolveMarket(input, name, facts, DEFAULT_QUOTE) };
+  const outcome = resolveMarket(input, name, facts, DEFAULT_QUOTE);
+  return { markets, facts, name, hit: isResolveRefusal(outcome) ? null : outcome };
 };
 
 /**
@@ -43,7 +49,9 @@ export function resolveMarketSymbol(
     const held = facts.filter((_, i) => preferred(markets[i]));
     const heldHit = resolveMarket(input, name, held, DEFAULT_QUOTE);
     // Only another listing of the same asset: the `k` (1000) fallback can reach a different one.
-    if (heldHit && held[heldHit.index].base === markets[hit.index].base) return held[heldHit.index].symbol;
+    if (!isResolveRefusal(heldHit) && held[heldHit.index].base === markets[hit.index].base) {
+      return held[heldHit.index].symbol;
+    }
   }
   return hit ? markets[hit.index].symbol : undefined;
 }

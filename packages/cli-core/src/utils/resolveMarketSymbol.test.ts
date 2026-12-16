@@ -65,7 +65,9 @@ describe('resolveMarketSymbol', () => {
     for (const typed of ['BINANCE:BTCUSDT.P', 'BTC-PERP', 'BTCPERP', 'BTC-SWAP', 'BTCUSDT']) {
       expect(resolveMarketSymbol(inverse, typed, quarterly), typed).toBe('BTCUSD');
     }
-    expect(resolveMarketSymbol(inverse, 'btc', quarterly)).toBe('BTCUSDH26');
+    // A dated future answers only to its own symbol (TEAL-676), even when it is the one held.
+    expect(resolveMarketSymbol(inverse, 'btc', quarterly)).toBe('BTCUSD');
+    expect(resolveMarketSymbol(inverse, 'BTCUSDH26', quarterly)).toBe('BTCUSDH26');
   });
 
   it('prefers a held listing only of the same asset', () => {

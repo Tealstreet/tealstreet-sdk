@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import type { ExchangeName } from '@tealstreet/safe-cex/src/types';
-import { type MarketFacts, resolveMarket } from '@tealstreet/safe-cex/src/utils/symbolResolver';
+import { isResolveRefusal, type MarketFacts, resolveMarket } from '@tealstreet/safe-cex/src/utils/symbolResolver';
 import { describe, expect, it } from 'vitest';
 
 import { resolveMarketSymbol } from './resolveMarketSymbol';
@@ -11,7 +11,7 @@ import { resolveMarketSymbol } from './resolveMarketSymbol';
 // only through safe-cex `resolveMarket` (TEAL-582). These tables hold it to that: the shared
 // resolver fixture, then real listings from every venue.
 const read = (path: string) => JSON.parse(readFileSync(resolve(__dirname, path), 'utf8'));
-const fixture = read('../../../../sdk-rs/safe-cex-types/tests/fixtures/symbol-resolution.json');
+const fixture = read('../../../../sdk-rs/symbols/tests/fixtures/symbol-resolution.json');
 const samples: Record<string, { id: string; symbol: string; base: string; quote: string }[]> = read(
   '../../../safe-cex/src/utils/__testdata__/market-samples.json',
 );
@@ -31,7 +31,7 @@ describe('CLI symbols match the shared safe-cex resolver', () => {
     for (const row of fixture.resolve) {
       const markets: MarketFacts[] = fixture.marketSets[row.markets];
       const hit = resolveMarket(row.input, row.exchange, markets, 'USDT');
-      const expected = hit ? markets[hit.index].symbol : undefined;
+      const expected = isResolveRefusal(hit) ? undefined : markets[hit.index].symbol;
       expect(resolveMarketSymbol(exchangeOf(row.exchange, markets), row.input), JSON.stringify(row)).toBe(expected);
       if (row.defaultQuote === 'USDT') expect(expected ?? null, JSON.stringify(row)).toBe(row.symbol);
     }
