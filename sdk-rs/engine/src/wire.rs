@@ -64,6 +64,8 @@ pub mod section {
     pub const PUBLIC_MESSAGE_HANDLER_STATS: u16 = 34;
     /// HTTP outcomes [ok, rateLimit, auth, network, other], emitted with STATUS.
     pub const REQUEST_STATS: u16 = 35;
+    /// Sparse option fields keyed by the same ticker row as TICKER_DELTAS.
+    pub const OPTION_TICKERS: u16 = 36;
 }
 
 pub mod status_flag {

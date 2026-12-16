@@ -102,6 +102,7 @@ struct TriggerOrders {
 #[derive(Deserialize)]
 struct Subaccount {
     subaccount_id: u64,
+    risk_universe_id: Option<u32>,
     subaccount_value: N,
     initial_margin: N,
     positions: Vec<WirePosition>,
@@ -617,7 +618,9 @@ impl Derive {
         };
         for row in rows {
             let (Some(market), Some(side)) = (
-                cx.store.market_by_id(&row.instrument_name),
+                cx.store
+                    .market_by_id(&row.instrument_name)
+                    .filter(|market| market.is_read_only != Some(true)),
                 side(&row.direction),
             ) else {
                 continue;
@@ -651,7 +654,10 @@ impl Derive {
     }
 
     pub(crate) fn order_row(&self, cx: &Cx<'_, Pending>, row: &WireOrder) -> Option<Order> {
-        let market = cx.store.market_by_id(&row.instrument_name)?;
+        let market = cx
+            .store
+            .market_by_id(&row.instrument_name)
+            .filter(|market| market.is_read_only != Some(true))?;
         let side = side(&row.direction)?;
         let status = match row.order_status.as_str() {
             "open" | "untriggered" => OrderStatus::Open,
@@ -789,6 +795,8 @@ impl Derive {
                     }) if (200..300).contains(&response.status)
                         && Some(row.subaccount_id) == self.account.subaccount =>
                     {
+                        self.option_markets.universe = row.risk_universe_id;
+                        self.load_option_catalogue(cx);
                         let orders = self.commit_snapshot(cx, row);
                         let id = self.account.subaccount.unwrap_or_default();
                         self.private_read(

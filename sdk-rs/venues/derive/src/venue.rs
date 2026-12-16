@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub struct Options {
     pub testnet: bool,
     pub public_data_only: bool,
+    pub enable_option_markets: bool,
     /// The owner wallet (EOA or multisig) whose subaccount trades; public.
     pub wallet: Option<String>,
     /// The session key's signing identity.
@@ -73,6 +74,8 @@ pub struct Derive {
     pub(crate) account: crate::account::Account,
     socket: Option<SocketId>,
     open: bool,
+    pub(crate) option_markets: crate::option_markets::OptionMarkets,
+    option_interests_dirty: bool,
     feed: Option<FeedId>,
     rpc: Cell<u64>,
     book_pending: Option<(u64, BookChange)>,
@@ -101,6 +104,8 @@ pub enum Pending {
     Tickers {
         context: Context,
     },
+    OptionCatalogue(Box<crate::option_markets::CatalogueRead>),
+    OptionChain(Box<crate::option_markets::ChainRead>),
     Candles {
         context: Context,
         root: Option<Context>,
@@ -115,13 +120,15 @@ pub enum Pending {
     History(Box<crate::history::Request>),
 }
 #[derive(Deserialize)]
-struct Envelope<T> {
-    result: Option<T>,
-    error: Option<RpcError>,
+pub(crate) struct Envelope<T> {
+    pub(crate) result: Option<T>,
+    pub(crate) error: Option<RpcError>,
 }
 #[derive(Deserialize)]
-struct RpcError {
-    message: String,
+pub(crate) struct RpcError {
+    pub(crate) message: String,
+    #[serde(default)]
+    pub(crate) code: i64,
 }
 #[derive(Deserialize)]
 struct PaginationResult {
@@ -185,7 +192,7 @@ struct CandleBody<'a> {
     end_timestamp: i64,
     period: &'static str,
 }
-const fn policy() -> Policy {
+pub(crate) const fn policy() -> Policy {
     Policy {
         operation: Operation::Read,
         credential: None,
@@ -211,6 +218,8 @@ impl Derive {
             account: Default::default(),
             socket: None,
             open: false,
+            option_markets: Default::default(),
+            option_interests_dirty: false,
             feed: None,
             rpc: Cell::new(0),
             book_pending: None,
@@ -247,7 +256,7 @@ impl Derive {
             "wss://api.derive.xyz/v3/ws"
         }
     }
-    fn enqueue_read(
+    pub(crate) fn enqueue_read(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         context: Context,
@@ -327,6 +336,12 @@ impl Derive {
             None,
         );
     }
+    pub(crate) fn finish_public_startup(&self, cx: &mut Cx<'_, Pending>) {
+        cx.store.set_orders(vec![]);
+        cx.store.set_positions(vec![]);
+        cx.store.set_balance(Default::default());
+    }
+
     fn connect_feed(&mut self, cx: &mut Cx<'_, Pending>) -> Result<(), SocketError> {
         if cx.public_feed_policy() != PublicFeedPolicy::Direct {
             return Ok(());
@@ -373,12 +388,35 @@ impl Derive {
         let mut channels: Vec<_> = store
             .markets()
             .iter()
+            .filter(|market| market.is_perpetual == Some(true))
             .map(|m| Interest::from_wire_args(format!("ticker_slim.{}.1000", m.id)))
             .collect();
         let added = match change {
             Some(BookChange::Add(symbol)) => Some(symbol),
             _ => None,
         };
+        if self.options.enable_option_markets {
+            let ticket = self.books.iter().map(|book| &book.symbol).chain(added)
+                .filter(|symbol| !matches!(change, Some(BookChange::Remove(removed)) if removed == *symbol));
+            let requested = self
+                .option_markets
+                .requested
+                .iter()
+                .chain(ticket)
+                .map(String::as_str);
+            let option_symbols =
+                safe_cex_engine::option_interest::streamed_options(store, requested, |symbol| {
+                    store.is_option_market(symbol)
+                });
+            channels.extend(
+                option_symbols
+                    .iter()
+                    .filter_map(|symbol| store.market(symbol))
+                    .map(|market| {
+                        Interest::from_wire_args(format!("ticker_slim.{}.1000", market.id))
+                    }),
+            );
+        }
         // Listeners held before markets loaded subscribe once their instrument is known.
         for symbol in self.books.iter().map(|b| &b.symbol).chain(added) {
             if matches!(change, Some(BookChange::Remove(removed)) if removed == symbol) {
@@ -393,6 +431,22 @@ impl Derive {
         }
         channels
     }
+    pub(crate) fn sync_option_interests(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.option_interests_dirty = self.book_pending.is_some();
+        if self.option_interests_dirty {
+            return;
+        }
+        if let Some(feed) = self.feed.filter(|feed| cx.socket_epoch(*feed).is_some())
+            && let Err(error) = cx.set_socket_interests(feed, self.interests(cx.store, None))
+        {
+            cx.notice(
+                Level::Warn,
+                code::SUBSCRIPTION_REJECTED,
+                format!("Derive option subscription unavailable: {error:?}"),
+            );
+        }
+    }
+
     fn commit_book_change(&mut self, change: BookChange) {
         match change {
             BookChange::Add(symbol) => self.books.push(Depth {
@@ -561,6 +615,8 @@ impl Derive {
                     state.timer = Some(cx.set_timer(10_000.));
                 }
             }
+            Pending::OptionCatalogue(read) => self.option_catalogue_response(cx, *read, Err(error)),
+            Pending::OptionChain(read) => self.option_chain_response(cx, *read, Err(error)),
             pending @ Pending::Account(_) => self.on_account_failed(cx, pending, error),
             Pending::Trade(request) => self.trade_response(cx, request, Err(error)),
             Pending::History(request) => {
@@ -660,6 +716,10 @@ impl Venue for Derive {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
             reject_order_history_filters: true,
+            options: self
+                .options
+                .enable_option_markets
+                .then_some(crate::option_markets::CAPABILITIES),
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -732,6 +792,9 @@ impl Venue for Derive {
                     let (_, change) = self.book_pending.take().expect("matching proposal");
                     self.commit_book_change(change);
                     self.flush_book_changes(cx);
+                    if self.option_interests_dirty {
+                        self.sync_option_interests(cx);
+                    }
                 }
             }
             LifecycleEvent::InterestsRefused {
@@ -744,6 +807,9 @@ impl Venue for Derive {
                 {
                     self.book_pending = None;
                     self.flush_book_changes(cx);
+                    if self.option_interests_dirty {
+                        self.sync_option_interests(cx);
+                    }
                 }
                 cx.notice(
                     Level::Warn,
@@ -792,11 +858,11 @@ impl Venue for Derive {
             .filter(|i| i.key.starts_with("ticker_slim."))
             .collect();
         ticker_items.sort_by_key(|item| {
-            store
-                .markets()
-                .iter()
-                .position(|m| item.key.as_ref() == format!("ticker_slim.{}.1000", m.id))
-                .unwrap_or(usize::MAX)
+            item.key
+                .strip_prefix("ticker_slim.")
+                .and_then(|key| key.strip_suffix(".1000"))
+                .and_then(|id| store.market_index_by_id(id))
+                .unwrap_or(u32::MAX)
         });
         let mut send = |items: Vec<&Interest>| -> Result<(), SocketError> {
             if items.is_empty() {
@@ -886,6 +952,19 @@ impl Venue for Derive {
                 return;
             };
             let t = &row.instrument_ticker;
+            if cx.store.is_option_market(&symbol) {
+                if let Some(index) = cx.store.ensure_ticker(&symbol) {
+                    let mark = u16::from(t.mark.is_some());
+                    let underlying = u16::from(t.index.is_some());
+                    let observed = (mark << 2) | (mark << 3) | (underlying << 4);
+                    cx.store
+                        .update_ticker_at_observed(index, observed, |ticker| {
+                            t.apply_option_prices(ticker);
+                        });
+                    cx.store.set_option_ticker(index, t.option_quote());
+                }
+                return;
+            }
             let mask = u16::from(t.b.is_some())
                 | (u16::from(t.a.is_some()) << 1)
                 | (u16::from(t.mark.is_some()) << 2)
@@ -1004,6 +1083,14 @@ impl Venue for Derive {
                 self.history_response(cx, *request, response);
                 return;
             }
+            Pending::OptionCatalogue(read) => {
+                self.option_catalogue_response(cx, *read, Ok(response));
+                return;
+            }
+            Pending::OptionChain(read) => {
+                self.option_chain_response(cx, *read, Ok(response));
+                return;
+            }
             pending => pending,
         };
         if !(200..300).contains(&response.status) {
@@ -1011,7 +1098,11 @@ impl Venue for Derive {
             return;
         }
         match pending {
-            Pending::Account(_) | Pending::Trade(_) | Pending::History(_) => {
+            Pending::Account(_)
+            | Pending::Trade(_)
+            | Pending::History(_)
+            | Pending::OptionCatalogue(_)
+            | Pending::OptionChain(_) => {
                 unreachable!("routed above")
             }
             Pending::Markets {
@@ -1079,7 +1170,12 @@ impl Venue for Derive {
                     return;
                 };
                 let mut rows = Vec::new();
-                for market in cx.store.markets() {
+                for market in cx
+                    .store
+                    .markets()
+                    .iter()
+                    .filter(|market| market.is_perpetual == Some(true))
+                {
                     let mut ticker = Ticker {
                         id: market.id.clone(),
                         symbol: market.symbol.clone(),
@@ -1111,10 +1207,10 @@ impl Venue for Derive {
                 self.retry.succeeded(cx, &false);
                 if self.private() {
                     self.account_start(cx);
+                } else if self.options.enable_option_markets {
+                    self.load_option_catalogue(cx);
                 } else {
-                    cx.store.set_orders(vec![]);
-                    cx.store.set_positions(vec![]);
-                    cx.store.set_balance(Default::default());
+                    self.finish_public_startup(cx);
                 }
             }
             Pending::Candles {
@@ -1209,7 +1305,7 @@ impl Venue for Derive {
         }
     }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
-        if self.account_timer(cx, timer) {
+        if self.option_timer(cx, timer) || self.account_timer(cx, timer) {
             return;
         }
         if let Some(markets) = self.retry.on_timer(timer) {
@@ -1237,7 +1333,14 @@ impl Venue for Derive {
     }
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         match command {
-            Command::SetTickerSymbols { .. } => {}
+            Command::SetTickerSymbols { symbols } => {
+                if self.options.enable_option_markets && self.option_markets.requested != symbols {
+                    self.option_markets.requested = symbols;
+                    self.sync_option_interests(cx);
+                }
+            }
+            Command::FetchOptionChains { .. } => self.fetch_option_chains(cx),
+            Command::FetchOptionChain { query, .. } => self.fetch_option_chain(cx, query),
             Command::SubscribeOrderBook { symbol } => {
                 if cx.store.loaded().markets && cx.store.market(&symbol).is_none() {
                     cx.notice(

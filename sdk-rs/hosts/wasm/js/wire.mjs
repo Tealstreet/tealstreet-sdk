@@ -38,6 +38,7 @@ export const SECTION = {
   MANAGED_ORDERS: 33,
   PUBLIC_MESSAGE_HANDLER_STATS: 34,
   REQUEST_STATS: 35,
+  OPTION_TICKERS: 36,
 };
 
 export const NONE = 0xffffffff;
@@ -937,6 +938,37 @@ export class Frame {
       }
     }
     return values;
+  }
+
+  /** Sparse Ticker.option rows, on the same baseline as ticker deltas. */
+  optionTickers() {
+    const section = this.first(SECTION.OPTION_TICKERS);
+    if (!section || section.revision !== 0) return undefined;
+    const rowSize = 128;
+    if (section.length % rowSize) throw new Error('invalid option ticker length');
+    const rows = [];
+    for (let offset = section.offset; offset < section.offset + section.length; offset += rowSize) {
+      const row = this.view.getUint32(offset, true);
+      const code = this.view.getUint32(offset + 4, true);
+      const units = this.view.getUint32(offset + 8, true);
+      const value = (index) => {
+        const number = this.view.getFloat64(offset + 16 + index * 8, true);
+        if (Number.isNaN(number)) return null;
+        if (!Number.isFinite(number)) throw new Error('invalid option ticker value');
+        return number;
+      };
+      rows.push([row, {
+        markIv: value(0), bidIv: value(1), askIv: value(2), bidSize: value(3),
+        askSize: value(4), underlyingPrice: value(5), forwardPrice: value(6),
+        minPrice: value(7), maxPrice: value(8),
+        greeks: code === NONE ? null : {
+          delta: value(9), gamma: value(10), theta: value(11), vega: value(12), rho: value(13),
+          convention: GREEK_CONVENTIONS[code] ?? 'unmeasured',
+          units: requiredString(this, units),
+        },
+      }]);
+    }
+    return rows;
   }
 
   /** Full books: `bids`/`asks` are rows of `[price, amount, total]`. */

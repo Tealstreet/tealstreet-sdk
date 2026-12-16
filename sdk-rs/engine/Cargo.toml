@@ -74,6 +74,7 @@ any-field-envelope = []
 # omit option-query deserialization and semantic frame storage/writers.
 # Public Command variants and unsupported-IV guards remain available everywhere.
 command-options = []
+option-ticker-stream = ["command-options"]
 product-semantics = []
 # Hyperliquid opts in: the token behind a wrapped spot pair (UBTC behind BTC/USDC).
 underlying-tokens = []

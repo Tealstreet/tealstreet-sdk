@@ -4,18 +4,24 @@ const NOW: f64 = 1_796_221_963_877.;
 const MARKET: &str = r#"{"instrument_type":"perp","instrument_name":"ETH-PERP","is_active":true,"tick_size":"0.01","minimum_amount":"0.1","maximum_amount":"10000","amount_step":"0.001","maker_fee_rate":"0.0001","taker_fee_rate":"0.0003","base_fee":"0.01","base_currency":"ETH","quote_currency":"USDC","perp_details":{"srm_perp_margin_requirements":{"im_perp_req":"0.066","max_leverage":"15.15"}},"base_asset_address":"0xAf65752C4643E25C02F693f9D4FE19cF23a095E3","base_asset_sub_id":"0"}"#;
 struct Harness {
     e: Engine<Derive>,
+    now: f64,
     actions: Vec<Action>,
     requests: Vec<HttpRequest>,
 }
 impl Harness {
     fn new() -> Self {
+        Self::with_options(false)
+    }
+    fn with_options(enable_option_markets: bool) -> Self {
         let mut e = safe_cex_engine::test_support::seeded_engine(Derive::new(Options {
             public_data_only: true,
+            enable_option_markets,
             ..Default::default()
         }));
         e.start(NOW);
         let mut h = Self {
             e,
+            now: NOW,
             actions: vec![],
             requests: vec![],
         };
@@ -23,7 +29,7 @@ impl Harness {
         h
     }
     fn collect(&mut self) {
-        for a in safe_cex_engine::test_support::prepared_actions(&mut self.e, NOW) {
+        for a in safe_cex_engine::test_support::prepared_actions(&mut self.e, self.now) {
             match a {
                 Action::Http(r) => self.requests.push(r),
                 a => self.actions.push(a),
@@ -38,7 +44,7 @@ impl Harness {
             .unwrap();
         let request = self.requests.remove(i);
         self.e.handle(
-            NOW,
+            self.now,
             Event::HttpResponse {
                 request: request.id,
                 response: Response {
@@ -68,16 +74,16 @@ impl Harness {
                 }
             })
             .unwrap();
-        self.e.handle(NOW, Event::WsOpened { socket });
+        self.e.handle(self.now, Event::WsOpened { socket });
         self.collect();
         socket
     }
     fn command(&mut self, command: Command) {
-        self.e.handle(NOW, Event::Command(command));
+        self.e.handle(self.now, Event::Command(command));
         self.collect();
     }
     fn ws(&mut self, socket: SocketId, text: &str) {
-        self.e.handle(NOW, Event::WsMessage { socket, text });
+        self.e.handle(self.now, Event::WsMessage { socket, text });
         self.collect();
     }
     fn sent(&self) -> Vec<&str> {
@@ -221,4 +227,160 @@ fn book_listener_before_markets_subscribes_on_open() {
         symbol: "BTCUSDC".into(),
     });
     assert_eq!(h.sent().len(), 2);
+}
+
+fn option_tape() -> serde_json::Value {
+    serde_json::from_str(include_str!("fixtures/mainnet-options.json")).unwrap()
+}
+
+fn result(h: &Harness, id: u32) -> serde_json::Value {
+    h.actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::CommandDone { command, result })
+                if *command == id =>
+            {
+                Some(serde_json::from_str(result).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing completion {id}"))
+}
+
+/// This fixture holds JS-number outputs. Compare numeric values across the two JSON encoders.
+fn assert_parity(actual: &serde_json::Value, expected: &serde_json::Value) {
+    use serde_json::Value;
+    match (actual, expected) {
+        (Value::Number(a), Value::Number(b)) => assert_eq!(a.as_f64(), b.as_f64()),
+        (Value::Array(a), Value::Array(b)) => {
+            assert_eq!(a.len(), b.len());
+            a.iter().zip(b).for_each(|(a, b)| assert_parity(a, b));
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            assert_eq!(a.len(), b.len(), "{a:?} vs {b:?}");
+            for (key, value) in a {
+                assert_parity(value, &b[key]);
+            }
+        }
+        _ => assert_eq!(actual, expected),
+    }
+}
+
+#[test]
+fn replays_mainnet_catalogue_chain_and_slim_option_ticker() {
+    use serde_json::{Value, json};
+    let tape = option_tape();
+    let mut h = Harness::with_options(true);
+    let socket = h.seed();
+    assert!(h.e.capabilities().options.unwrap().chain);
+    assert_eq!(h.e.store().markets().len(), 1);
+    assert_eq!(
+        h.sent().len(),
+        1,
+        "the catalogue never subscribes all options"
+    );
+    let instruments = tape["instruments"].as_array().unwrap();
+    let page = |rows: &[Value]| {
+        json!({
+        "result": { "instruments": rows, "pagination": { "count": instruments.len(), "num_pages": 2 } }
+    }).to_string()
+    };
+    h.now += 251.;
+    let first = h.reply("get_all_instruments", &page(&instruments[..2]));
+    assert_eq!(
+        serde_json::from_str::<Value>(first.body.as_ref().unwrap()).unwrap(),
+        json!({
+            "instrument_type": "option", "expired": false, "page": 1, "page_size": 1000
+        })
+    );
+    assert_eq!(
+        h.e.store().markets().len(),
+        1,
+        "partial listings never publish"
+    );
+    h.now += 251.;
+    h.collect();
+    let second = h.reply("get_all_instruments", &page(&instruments[2..]));
+    assert_eq!(
+        serde_json::from_str::<Value>(second.body.as_ref().unwrap()).unwrap()["page"],
+        2
+    );
+    assert_eq!(h.e.store().markets().len(), instruments.len() + 1);
+    assert_eq!(h.sent().len(), 1);
+
+    h.command(Command::FetchOptionChains { command: 30 });
+    let chains = result(&h, 30);
+    assert_eq!(chains[0]["chain"], "BTC-USD");
+    assert_eq!(chains[1]["chain"], "ETH-USD");
+    assert_eq!(chains[1]["expiries"].as_array().unwrap().len(), 2);
+    assert_eq!(chains[2]["chain"], "ZEC-USD@3");
+
+    for (index, (label, snapshot)) in tape["snapshots"].as_object().unwrap().iter().enumerate() {
+        let (asset, date) = label.split_once(':').unwrap();
+        let expected = &tape["expected"]["snapshots"][label];
+        let command = 40 + index as u32;
+        let query = serde_json::from_value(json!({
+            "underlying": asset, "expiry": expected[0]["market"]["option"]["expiry"],
+        }))
+        .unwrap();
+        h.now += 251.;
+        h.command(Command::FetchOptionChain { command, query });
+        let request = h.reply("get_tickers", &snapshot.to_string());
+        assert_eq!(
+            serde_json::from_str::<Value>(request.body.as_ref().unwrap()).unwrap(),
+            json!({
+                "instrument_type": "option", "currency": asset, "expiry_date": date,
+            })
+        );
+        assert_parity(&result(&h, command), expected);
+    }
+
+    let symbol = tape["expected"]["ticker"]["symbol"].as_str().unwrap();
+    h.command(Command::SetTickerSymbols {
+        symbols: vec![symbol.into(), "unlisted".into()],
+    });
+    assert_eq!(h.sent().len(), 2);
+    assert!(h.sent()[1].contains(&format!("ticker_slim.{symbol}.1000")));
+    h.ws(socket, &tape["notification"].to_string());
+    let mut quote = serde_json::to_value(h.e.store().ticker(symbol).unwrap()).unwrap();
+    quote["option"] = serde_json::to_value(h.e.store().option_ticker(symbol).unwrap()).unwrap();
+    assert_parity(&quote, &tape["expected"]["ticker"]);
+
+    let snapshot = h.e.snapshot_frame_owned(h.now);
+    let wire = safe_cex_engine::wire::sections(&snapshot)
+        .find_map(|(kind, body)| {
+            (kind == safe_cex_engine::wire::section::OPTION_TICKERS).then_some(body)
+        })
+        .expect("option quote follows the ticker baseline");
+    assert_eq!(wire.len(), 128);
+    assert_eq!(u32::from_le_bytes(wire[..4].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(wire[4..8].try_into().unwrap()), 1);
+    assert_eq!(
+        f64::from_le_bytes(wire[16..24].try_into().unwrap()),
+        1.21541
+    );
+
+    let mut update = tape["notification"].clone();
+    update["params"]["data"]["instrument_ticker"]["option_pricing"]["i"] = json!("0.92");
+    h.ws(socket, &update.to_string());
+    assert_eq!(
+        h.e.store().option_ticker(symbol).unwrap().mark_iv,
+        Some(0.92)
+    );
+    h.command(Command::SetTickerSymbols { symbols: vec![] });
+    assert!(h.sent().last().unwrap().contains("\"unsubscribe\""));
+    assert_eq!(h.e.store().ticker("ETHUSDC").unwrap().mark, 1669.);
+}
+
+#[test]
+fn no_options_is_a_successful_empty_listing() {
+    let mut h = Harness::with_options(true);
+    h.seed();
+    h.reply(
+        "get_all_instruments",
+        r#"{"error":{"code":12001,"message":"Instrument not found"}}"#,
+    );
+    h.command(Command::FetchOptionChains { command: 20 });
+    assert_eq!(result(&h, 20), serde_json::json!([]));
+    assert!(h.requests.is_empty());
 }

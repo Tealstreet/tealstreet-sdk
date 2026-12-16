@@ -22,6 +22,10 @@ pays per allocation, and per-field spreads made ticker ingest twice as slow
 (AGT-91). Reentrant notifications are delivered in order.
 A failing listener does not prevent peers from running or trigger recovery.
 
+Sparse `OPTION_TICKERS` rows carry `Ticker.option` on the ticker baseline.
+A greeks-only update changes just the indexed row. A replacement ticker table
+requires its own option rows.
+
 `reset()` releases stream baselines and restores generated unloaded defaults.
 Defaults never establish decoded readiness. Generated `updateIds` advance only
 for actual order/position changes. Equal and empty stream sections retain IDs,

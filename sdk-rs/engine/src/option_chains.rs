@@ -52,6 +52,45 @@ pub struct TickerOption {
     pub max_price: Option<f64>,
 }
 
+#[cfg(feature = "option-ticker-stream")]
+impl TickerOption {
+    pub(crate) fn write<'a>(&'a self, row: u32, w: &mut crate::wire::FrameWriter<'a>) {
+        use crate::model::GreekConvention;
+        let (code, units) = self.greeks.as_ref().map_or((u32::MAX, u32::MAX), |greeks| {
+            let code = match greeks.convention {
+                GreekConvention::Unmeasured => 0,
+                GreekConvention::BsQuote => 1,
+                GreekConvention::PaPremium => 2,
+            };
+            (code, w.string(&greeks.units))
+        });
+        w.u32(row);
+        w.u32(code);
+        w.u32(units);
+        w.u32(0);
+        let greek = |field: fn(&OptionGreeks) -> Option<f64>| self.greeks.as_ref().and_then(field);
+        w.f64s(
+            [
+                self.mark_iv,
+                self.bid_iv,
+                self.ask_iv,
+                self.bid_size,
+                self.ask_size,
+                self.underlying_price,
+                self.forward_price,
+                self.min_price,
+                self.max_price,
+                greek(|g| g.delta),
+                greek(|g| g.gamma),
+                greek(|g| g.theta),
+                greek(|g| g.vega),
+                greek(|g| g.rho),
+            ]
+            .map(|value| value.unwrap_or(f64::NAN)),
+        );
+    }
+}
+
 /// A chain row's ticker: an ordinary `Ticker` carrying `option`. On an option a bid
 /// or ask of 0 is no quote.
 #[derive(Clone, Debug, PartialEq, Serialize)]
