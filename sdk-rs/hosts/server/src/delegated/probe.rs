@@ -72,7 +72,7 @@ impl ProbeOutcome {
 
 pub(crate) use crate::envelope::InitRefusalStage as RefusalStage;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ProbeRefusal {
     pub transient: bool,
     pub unavailable: bool,
@@ -81,6 +81,7 @@ pub(crate) struct ProbeRefusal {
     pub stage: RefusalStage,
     pub error_kind: Option<ErrorKind>,
     pub venue_code: Option<i64>,
+    pub venue_message: Option<String>,
     /// An explicit Cosigned choice barred this DELEGATED join: answered `mode_released`.
     pub released: bool,
     pub resident_limit: Option<crate::envelope::ResidentRefusal>,
@@ -94,6 +95,7 @@ impl ProbeRefusal {
         stage: RefusalStage::Unverified,
         error_kind: None,
         venue_code: None,
+        venue_message: None,
         released: false,
         resident_limit: None,
     };
@@ -147,6 +149,7 @@ impl ProbeRefusal {
             stage: RefusalStage::PrivateRead,
             error_kind: Some(kind),
             venue_code: None,
+            venue_message: None,
             released: false,
             resident_limit: None,
         }
@@ -158,6 +161,7 @@ impl From<ProbeRefusal> for crate::envelope::InitRefusalMetadata {
         Self {
             error_kind: refusal.error_kind,
             venue_code: refusal.venue_code,
+            venue_message: refusal.venue_message,
             stage: (!matches!(refusal.stage, RefusalStage::Unverified)).then_some(refusal.stage),
         }
     }
@@ -294,6 +298,16 @@ fn notice_refusal(text: &str) -> Option<ProbeRefusal> {
             refusal.venue_code = fields["venueCode"]
                 .as_str()
                 .and_then(|code| code.parse::<i64>().ok());
+            if matches!(
+                kind,
+                ErrorKind::AuthInvalid | ErrorKind::AuthExpired | ErrorKind::AuthPermission
+            ) {
+                refusal.venue_message = fields
+                    .get("venueMessage")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|message| !message.is_empty() && message.len() <= 512)
+                    .map(safe_cex_engine::diagnostic::scrub);
+            }
             Some(refusal)
         }
         None if notice["type"] == "startupFailed" => {
