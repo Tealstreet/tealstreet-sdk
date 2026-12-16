@@ -192,7 +192,8 @@ fn a_deep_resting_entry_is_set_aside() {
     assert!(matches!(
         auto_stop_price(&book, PositionSide::Long, &AutoStopOptions::default()),
         AutoStopOrRefused::None(AutoStopNone {
-            reason: AutoStopNoneReason::NoFit | AutoStopNoneReason::PastMaxLoss
+            reason: AutoStopNoneReason::NoFit | AutoStopNoneReason::PastMaxLoss,
+            ..
         })
     ));
     assert!(!past_max_loss_alone(&book, PositionSide::Long));
@@ -215,7 +216,8 @@ fn a_stop_limit_does_not_hide_a_position_past_its_max_loss() {
     assert!(matches!(
         auto_stop_price(&book, PositionSide::Long, &AutoStopOptions::default()),
         AutoStopOrRefused::None(AutoStopNone {
-            reason: AutoStopNoneReason::Unknown | AutoStopNoneReason::PastMaxLoss
+            reason: AutoStopNoneReason::Unknown | AutoStopNoneReason::PastMaxLoss,
+            ..
         })
     ));
     assert!(past_max_loss_alone(&book, PositionSide::Long));
@@ -313,7 +315,7 @@ fn maps_every_auto_stop_refusal_to_its_text() {
     ];
     for (reason, text) in cases {
         assert_eq!(
-            auto_stop_refusal(reason, "BTCUSDT", PositionSide::Short),
+            auto_stop_refusal(reason, "BTCUSDT", PositionSide::Short, None),
             text
         );
     }
@@ -495,7 +497,7 @@ fn a_tightened_book_puts_the_traders_stops_back() {
         vec![ours, theirs],
     );
     let price = 59_000.0;
-    let core = auto_stop_book(&book, PositionSide::Long, price);
+    let core = auto_stop_book(&book, PositionSide::Long, price, None);
     let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, T0);
     // the core moves both looser stops; only its own keeps the move
     assert!(
@@ -506,4 +508,72 @@ fn a_tightened_book_puts_the_traders_stops_back() {
     );
     assert_eq!(tightened.orders[0], core.orders[0]);
     assert!(Rc::ptr_eq(&tightened.orders[1], &book.orders[1]));
+}
+
+// TS (enforcedRiskAutoStop.gateParity): "moves auto stop loss's own entry brackets with its stops
+// (TEAL-736)" and "keeps a trader's entry bracket": the core moves a resting entry's looser attached
+// stop to the auto price, and the host puts back the trader's own.
+#[test]
+fn the_tighten_moves_an_own_entry_bracket_and_keeps_the_traders() {
+    let state = state();
+    let entry = Order {
+        stop_loss: Some(58_000.0),
+        ..limit_entry("entry", PositionSide::Long, 59_500.0, 0.01)
+    };
+    let book = core_book(
+        vec![open_position(PositionSide::Long, 0.05, 60_000.0)],
+        vec![entry],
+    );
+    let price = 59_000.0;
+    let core = auto_stop_book(&book, PositionSide::Long, price, None);
+    assert_eq!(core.orders[0].stop_loss, Some(price));
+    let bracket = core
+        .bracket_stop_of
+        .as_ref()
+        .expect("a moved entry answers its bracket");
+    assert_eq!(bracket(&core.orders[0]), Some(Some(price)));
+    let kept: OwnsEntryBracket = crate::types::HostFn(Rc::new(|_: BracketEntry<'_>| false));
+    let unowned = auto_stop_book(&book, PositionSide::Long, price, Some(&kept));
+    assert!(Rc::ptr_eq(&unowned.orders[0], &book.orders[0]));
+    // the entry carries a stop no rule names, so it is the trader's bracketed row
+    let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, T0);
+    assert!(Rc::ptr_eq(&tightened.orders[0], &book.orders[0]));
+}
+
+// TS: AUTO_STOP_REFUSALS — what keeps the stop from sitting nearer (TEAL-736)
+#[test]
+fn names_what_keeps_the_stop_from_sitting_nearer() {
+    let at = |kind, price| AutoStopBlock { kind, price };
+    let refusal = |reason, block: &AutoStopBlock| {
+        auto_stop_refusal(reason, "BTCUSDT", PositionSide::Long, Some(block))
+    };
+    assert_eq!(
+        refusal(
+            AutoStopRefusalReason::NoFit,
+            &at(AutoStopBlockKind::Entry, 49_000.0)
+        ),
+        messages::auto_no_fit_past_entry(49_000.0)
+    );
+    assert_eq!(
+        refusal(
+            AutoStopRefusalReason::NoFit,
+            &at(AutoStopBlockKind::Market, 50_000.0)
+        ),
+        messages::auto_no_fit_at_market(50_000.0)
+    );
+    assert_eq!(
+        refusal(
+            AutoStopRefusalReason::PastMaxLoss,
+            &at(AutoStopBlockKind::Entry, 49_000.0)
+        ),
+        messages::auto_past_max_loss_past_entry(49_000.0)
+    );
+    // past the market the trade itself is out of room, which the general sentence says
+    assert_eq!(
+        refusal(
+            AutoStopRefusalReason::PastMaxLoss,
+            &at(AutoStopBlockKind::Market, 45_000.0)
+        ),
+        messages::auto_past_max_loss()
+    );
 }

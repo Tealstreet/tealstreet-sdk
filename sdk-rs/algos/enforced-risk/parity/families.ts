@@ -365,10 +365,23 @@ export const CORE_FAMILIES: Record<string, Family> = {
         book,
         side,
         price: Math.round((scene.center * (1 + (sign * rng.range(0.2, 8)) / 100)) / scene.tick) * scene.tick,
+        ...(rng.chance(0.45) ? { ownership: ownershipOf(rng, book) } : {}),
       };
     },
-    run: ({ book, side, price }: { book: BookSpec; side: PositionSide; price: number }) =>
-      bookOut(autoStopBook(buildBook(book), side, price)),
+    run: ({
+      book,
+      side,
+      price,
+      ownership,
+    }: {
+      book: BookSpec;
+      side: PositionSide;
+      price: number;
+      ownership?: Ownership;
+    }) => {
+      const built = buildBook(book);
+      return bookOut(autoStopBook(built, side, price, owned(built, { ownership })?.ownsEntryBracket));
+    },
   },
   autoStopOpening: {
     cases: 1500,
