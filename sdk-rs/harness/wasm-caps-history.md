@@ -5108,3 +5108,18 @@ inactive, refresh schedule) on top of TEAL-429's option-interest synchronization
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bybit | 2920898 (job 151283147796) | 2920448 | 2931712 |
+
+## 2026-12-16 — Bybit private-auth classification and telemetry (#4357)
+
+At source `d0b6a520ab902d234a9cf2f940feadbc66a5813a`, Rust SDK run
+49757163960 jobs 153284044853 and 153284045035 independently measured
+optimized web and Node combined modules at 19,754,270 B, both SHA-256
+`c1a0bdb608542e627d830247e9c2630570ad2e9c530dbd57c5f15fa86f2f6091`.
+The consumer assertions pass; the size is 286 B over the former ceiling.
+The build includes Bybit private-auth refusal classification and its closed
+telemetry field. Applying the generated Rule 17 calculation restores the
+10 KiB reserve with KiB rounding; profiles and family caps are unchanged.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19754270 | 19753984 | 19765248 | **19765248** (+11264) | 10978 |
