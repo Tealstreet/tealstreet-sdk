@@ -22,6 +22,9 @@ and warning metadata. The `decideStopEdit` and `decideOpeningAmend` parity famil
 seeded general books and small books with stop-limits, tied prices and partial coverage;
 `tests/amends.rs` keeps their functional contracts independent of the temporary oracle.
 
+The maintenance pass keeps a standing stop up to 5 bps closer to the market
+than the target. Clamped targets and pre-entry tightening use tick equality.
+
 ## Parity: the TypeScript is the oracle
 
 Until the TypeScript is deleted, every output must match it exactly: floats bit
