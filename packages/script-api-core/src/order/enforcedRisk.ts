@@ -4173,16 +4173,24 @@ const autoStopTightened = (
     return moved;
   });
   if (originals.size === 0) return book;
+  // a hook the book lacks stays absent: some readers branch on whether the host supplied one
+  const { bracketUnreadOf, worstFillOf, entryStopReplacementOf, legOf } = book;
   return {
     ...book,
     orders,
     nativeRemaining: (order) => book.nativeRemaining(original(order)),
-    bracketStopOf: (order) => (movedEntries.has(order) ? price : book.bracketStopOf?.(original(order))),
-    knownStopsOf: (order) => (movedEntries.has(order) ? [price] : book.knownStopsOf?.(original(order))),
-    bracketUnreadOf: (order) => book.bracketUnreadOf?.(original(order)) === true,
-    worstFillOf: (order) => book.worstFillOf?.(original(order)),
-    entryStopReplacementOf: (order) => book.entryStopReplacementOf?.(original(order)),
-    legOf: (order) => book.legOf?.(original(order)),
+    ...(book.bracketStopOf || movedEntries.size > 0
+      ? { bracketStopOf: (order: Order) => (movedEntries.has(order) ? price : book.bracketStopOf?.(original(order))) }
+      : {}),
+    ...(book.knownStopsOf || movedEntries.size > 0
+      ? { knownStopsOf: (order: Order) => (movedEntries.has(order) ? [price] : book.knownStopsOf?.(original(order))) }
+      : {}),
+    ...(bracketUnreadOf ? { bracketUnreadOf: (order: Order) => bracketUnreadOf(original(order)) } : {}),
+    ...(worstFillOf ? { worstFillOf: (order: Order) => worstFillOf(original(order)) } : {}),
+    ...(entryStopReplacementOf
+      ? { entryStopReplacementOf: (order: Order) => entryStopReplacementOf(original(order)) }
+      : {}),
+    ...(legOf ? { legOf: (order: Order) => legOf(original(order)) } : {}),
   };
 };
 
