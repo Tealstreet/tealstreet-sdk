@@ -1568,6 +1568,12 @@ outward. Rules worth knowing:
   the side (`entry`, a resting one or the order's own leg), and even there the
   loss is over the max. `pastMaxLoss` takes it from the search without the
   order. No other reason carries it, so a host can word the refusal from it.
+  **It names the bound only where the bound binds**: with every stop and entry
+  bracket on the side at that tick, the trader's too, the trade still loses
+  more than the max. Where that probe fits, it is the trader's own stops or
+  brackets that bind, and `blockedBy` is absent: named, the trader's
+  bracketed entries read as "move the entry nearer", which only made each
+  fill nearer its unmoved bracket (review of NX #11708).
 - **An opening is priced by the gate itself (TEAL-621).** With
   `candidateLegs`, each searched price asks the gate's own decision
   (`decideOpening` with `exactOpening`) whether the order fits on
@@ -1582,7 +1588,9 @@ outward. Rules worth knowing:
   stop before the send (TEAL-563). **It also moves the attached stop of every
   working entry `ownsEntryBracket` admits** (all, when omitted), as the host's
   tighten amends it (TEAL-736): unfilled, its bracket read and not removed, and
-  carrying a bracket looser than the price. The moved entry answers
+  carrying a bracket looser than the price. The first three are
+  `autoStopEntryBracketMovable`, exported so a host that prices an own entry
+  at the stop its row shows moves exactly the entries this does. The moved entry answers
   `bracketStopOf` and `knownStopsOf` with the price. Left at the old stop, the
   gate priced every resting entry at it and whole-position pricing took that
   farthest bracket, so an add on a side whose entries rest was refused at

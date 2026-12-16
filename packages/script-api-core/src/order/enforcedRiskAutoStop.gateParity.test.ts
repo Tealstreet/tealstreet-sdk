@@ -336,11 +336,29 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
         ...tradersEntry,
       });
       expect(trader.auto).toMatchObject({ kind: 'none', reason: 'noFit' });
+      // the trader's brackets bind, not the deepest entry's price, so no entry is named (review of NX #11708)
+      expect(trader.auto).not.toHaveProperty('blockedBy');
       const base = heldWithOwnEntries();
       const filled = { ...base, orders: base.orders.map((o) => (o.id === 'e1' ? { ...o, filled: 0.1 } : o)) };
       const kept = autoStopBook(filled, Long, 43_538.6);
       expect(kept.orders.find((o) => o.id === 'e1')?.stopLoss).toBe(43_463.1);
       expect(kept.orders.find((o) => o.id === 'e2')?.stopLoss).toBe(43_538.6);
+    });
+
+    it("names no entry where the trader's brackets bind: moving one only fills it nearer, cancelling makes room", () => {
+      // the reviewer's book on NX #11708: the trader's entries, each bracketed at 43,463.1
+      const add = marketAt(44_535, 0.136);
+      const options = { stopOrderId: 'whole', ...tradersEntry };
+      const moved = heldWithOwnEntries();
+      const nearer = {
+        ...moved,
+        orders: moved.orders.map((o) => (o.id === 'e2' ? { ...o, price: 44_400 } : o)),
+      };
+      const nearerAuto = gateOf(nearer, Long, add, options).auto;
+      expect(nearerAuto).toMatchObject({ kind: 'none', reason: 'pastMaxLoss' });
+      expect(nearerAuto).not.toHaveProperty('blockedBy');
+      const cancelled = { ...moved, orders: moved.orders.filter((o) => o.id !== 'e2') };
+      expect(gateOf(cancelled, Long, add, options).auto).toMatchObject({ kind: 'price', sentSize: 0.136 });
     });
 
     it('names what keeps the stop from sitting nearer when nothing fits (TEAL-736)', () => {

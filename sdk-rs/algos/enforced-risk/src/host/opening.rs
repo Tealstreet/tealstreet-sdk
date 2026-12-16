@@ -14,7 +14,10 @@ use crate::types::{
     CandidateHead, Decision, GateMode, Literal, NotSentOutcome, Order, OrderHook, OrderSide,
     Outcome, OwnsEntryBracket, PositionSide, Refusal,
 };
-use crate::{auto_stop_book, auto_stop_opening, auto_stop_price, enforce_opening_risk};
+use crate::{
+    auto_stop_book, auto_stop_entry_bracket_movable, auto_stop_opening, auto_stop_price,
+    enforce_opening_risk,
+};
 
 /// TS: AutoStopRefusalReason. The core's `none` reasons, and `stopLimit` (SDK TEAL-614).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,10 +206,8 @@ pub fn tightened_book(
 
 /// TS: withOwnEntryStopsShown. The send's own book with auto stop loss's entries at the stop their
 /// row shows (TEAL-736): the tighten's amend of an own entry reserves nothing, so the reservation
-/// still holds the bracket it was sent with. An entry that may have filled, or whose bracket an
-/// amend removed or nobody read, keeps the reservation's.
-// ports JS `!(a > b)`, which NaN satisfies
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
+/// still holds the bracket it was sent with. Which entries move is the core's rule
+/// (`auto_stop_entry_bracket_movable`); any other entry keeps the reservation's.
 pub fn with_own_entry_stops_shown(
     state: &AutoStopState,
     book: &Book,
@@ -221,17 +222,11 @@ pub fn with_own_entry_stops_shown(
         .iter()
         .filter(|order| {
             order.stop_loss.is_some_and(|stop| stop > 0.0)
-                && !(order.filled > 0.0)
                 && is_working_opening_row(order, entry_side, &book.orders)
                 && owns_entry_bracket
                     .as_ref()
                     .is_none_or(|owns| (owns.0)(BracketEntry::Order(order)))
-                && book.bracket_stop_of.as_ref().map(|of| of(order)) != Some(Some(None))
-                && !book.bracket_unread_of.as_ref().is_some_and(|of| of(order))
-                && !book
-                    .worst_fill_of
-                    .as_ref()
-                    .is_some_and(|of| of(order).is_some())
+                && auto_stop_entry_bracket_movable(book, side, order)
         })
         .cloned()
         .collect();
