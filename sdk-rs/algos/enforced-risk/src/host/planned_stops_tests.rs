@@ -54,15 +54,24 @@ fn open_unreadable(reducing_stop_rests: bool) -> PlannedStopObservation {
 // TS: "goes to the venue when the side is open, or not proven flat"
 #[test]
 fn holds_only_on_a_side_proven_flat() {
-    assert_eq!(decide_hold("bybit", Some(false), false, true), HoldDecision::Hold);
-    assert_eq!(decide_hold("bybit", Some(true), false, true), HoldDecision::Send);
+    assert_eq!(
+        decide_hold("bybit", Some(false), false, true),
+        HoldDecision::Hold
+    );
+    assert_eq!(
+        decide_hold("bybit", Some(true), false, true),
+        HoldDecision::Send
+    );
     assert_eq!(decide_hold("bybit", None, false, true), HoldDecision::Send);
 }
 
 // TS: "goes to the venue while this device's entry on that side may be filling (its own protective stop)"
 #[test]
 fn sends_while_this_device_may_be_opening_the_side() {
-    assert_eq!(decide_hold("bybit", Some(false), true, true), HoldDecision::Send);
+    assert_eq!(
+        decide_hold("bybit", Some(false), true, true),
+        HoldDecision::Send
+    );
 }
 
 // TS: "refuses a planned stop on the wrong side of the price"
@@ -73,7 +82,10 @@ fn refuses_a_held_stop_on_the_wrong_side() {
         HoldDecision::RefuseWrongSide
     );
     // a stop that goes to the venue is the venue's to judge, not the plan's
-    assert_eq!(decide_hold("bybit", Some(true), false, false), HoldDecision::Send);
+    assert_eq!(
+        decide_hold("bybit", Some(true), false, false),
+        HoldDecision::Send
+    );
 }
 
 // Phase 2: `holdStopAsPlanned` asks `placesRealStopWhileFlat`. No venue has met the bar, so every venue holds.
@@ -92,7 +104,11 @@ fn every_venue_holds_while_none_keeps_a_real_stop_while_flat() {
         "not-a-venue",
     ] {
         assert!(!places_real_stop_while_flat(venue), "{venue}");
-        assert_eq!(decide_hold(venue, Some(false), false, true), HoldDecision::Hold, "{venue}");
+        assert_eq!(
+            decide_hold(venue, Some(false), false, true),
+            HoldDecision::Hold,
+            "{venue}"
+        );
     }
 }
 
@@ -100,7 +116,10 @@ fn every_venue_holds_while_none_keeps_a_real_stop_while_flat() {
 #[test]
 fn retires_once_venue_stops_fully_cover_the_open_position() {
     let mut tracker = PlannedStopTracker::new();
-    assert_eq!(tracker.reconcile(&long(), &open_covered(false)), vec![DismissHeldWarning]);
+    assert_eq!(
+        tracker.reconcile(&long(), &open_covered(false)),
+        vec![DismissHeldWarning]
+    );
     assert_eq!(
         tracker.reconcile(&long(), &open_covered(true)),
         vec![RetirePlannedStop, DismissHeldWarning]
@@ -127,7 +146,10 @@ fn leaves_the_other_side_alone() {
     let mut tracker = PlannedStopTracker::new();
     tracker.reconcile(&long(), &open_uncovered());
     assert_eq!(tracker.reconcile(&short(), &flat()), vec![]);
-    assert_eq!(tracker.reconcile(&long(), &PlannedStopObservation::default()), vec![]);
+    assert_eq!(
+        tracker.reconcile(&long(), &PlannedStopObservation::default()),
+        vec![]
+    );
 }
 
 // TS: "says so, persistently, when a frame then shows the held side open with no venue stop"
@@ -218,7 +240,10 @@ fn dismisses_the_held_warning_when_the_trade_ends() {
 fn dismisses_the_held_warning_when_the_planned_stop_is_removed() {
     let mut tracker = PlannedStopTracker::new();
     tracker.note_stop_held(long(), 41_000.0);
-    assert_eq!(tracker.planned_stop_cleared(&long()), vec![DismissHeldWarning]);
+    assert_eq!(
+        tracker.planned_stop_cleared(&long()),
+        vec![DismissHeldWarning]
+    );
     assert_eq!(tracker.held(&long()), None);
     assert_eq!(tracker.reconcile(&long(), &open_uncovered()), vec![]);
 }
@@ -232,7 +257,10 @@ fn a_latch_closes_the_side_until_a_venue_stop_covers_the_position() {
     assert!(tracker.is_latched(&long()));
     // latching hands the held stop to the latch's own warning
     assert_eq!(tracker.held(&long()), None);
-    assert_eq!(tracker.latched_sides(ACCOUNT), vec![(SYMBOL.to_owned(), PlannedStopSide::Long)]);
+    assert_eq!(
+        tracker.latched_sides(ACCOUNT),
+        vec![(SYMBOL.to_owned(), PlannedStopSide::Long)]
+    );
     assert!(tracker.latched_sides("other").is_empty());
     assert_eq!(tracker.reconcile(&long(), &open_uncovered()), vec![]);
     assert!(tracker.is_latched(&long()));
@@ -257,7 +285,10 @@ fn a_latch_stays_while_flat_with_its_send_held_and_opens_once_it_is_not() {
     assert_eq!(tracker.reconcile(&long(), &flat()), vec![ReleaseLatch]);
     // an unproven frame never releases
     tracker.latch_unconfirmed_stop(long(), "send-2");
-    assert_eq!(tracker.reconcile(&long(), &PlannedStopObservation::default()), vec![]);
+    assert_eq!(
+        tracker.reconcile(&long(), &PlannedStopObservation::default()),
+        vec![]
+    );
     assert!(tracker.is_latched(&long()));
 }
 

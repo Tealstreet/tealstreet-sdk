@@ -4,9 +4,10 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 (TEAL-657, `docs/plans/REALTIME_EVENTS_v1.md` §14–15 in the monorepo). It is pure
 (no clock, threads or I/O: callers pass `now`), builds for wasm32, and reaches
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
-policy book from an `AlgoStore`). Nothing calls it yet. Wiring it into the venue
-wasm, switching the resident maintainer to it and deleting the TypeScript happen
-in later TEAL-657 rows.
+policy book from an `AlgoStore`). The web's planned-stop host uses
+`WasmPlannedStops` from the pinned venue wasm for hold decisions, resting-entry
+capabilities and page state. The host applies effects to settings and notifications.
+The full risk gate and resident maintainer cutovers remain later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                      |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |

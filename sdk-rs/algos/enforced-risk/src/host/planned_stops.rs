@@ -4,13 +4,15 @@
 //! decides; the host owns the synced planned-stop setting and the toasts, and applies the effects it returns.
 //! Nothing here releases on a timer: only evidence does.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::PositionSide;
 use crate::venues::places_real_stop_while_flat;
 
 /// TS: PlannedStopSide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum PlannedStopSide {
     Long,
     Short,
@@ -26,7 +28,7 @@ impl From<PositionSide> for PlannedStopSide {
 }
 
 /// One account, symbol and side. TS: `key(account, symbol, side)`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SideKey {
     pub account: String,
     pub symbol: String,
@@ -44,7 +46,8 @@ impl SideKey {
 }
 
 /// What `holdStopAsPlanned` does with a protective stop on a governed account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum HoldDecision {
     /// Send the stop to the venue as before.
     Send,
@@ -74,7 +77,8 @@ pub fn decide_hold(
 }
 
 /// TS: PlannedStopObservation. What one accepted position frame proved about a side.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct PlannedStopObservation {
     /// `None`: the frame proved nothing about the side.
     pub open: Option<bool>,
@@ -95,7 +99,8 @@ pub struct PlannedStopObservation {
 }
 
 /// What the host applies after a reconcile or a removal. Toast ids are the host's (`heldToastId`/`latchToastId`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PlannedStopEffect {
     /// Remove the side's planned stop from the synced setting.
     RetirePlannedStop,
@@ -176,7 +181,11 @@ impl PlannedStopTracker {
     /// side seen open is confirmed flat (the trade ended). A held stop warns once the side shows open with no
     /// venue cover, and that warning is dismissed once the cover shows or the trade ends. The latch releases
     /// once venue stops cover the position, or the side is confirmed flat and the ledger holds none of its sends.
-    pub fn reconcile(&mut self, key: &SideKey, obs: &PlannedStopObservation) -> Vec<PlannedStopEffect> {
+    pub fn reconcile(
+        &mut self,
+        key: &SideKey,
+        obs: &PlannedStopObservation,
+    ) -> Vec<PlannedStopEffect> {
         let mut effects = Vec::new();
         let Some(open) = obs.open else {
             return effects;
