@@ -47,10 +47,27 @@ describe('workerErrorProtectionTags', () => {
     },
   );
 
+  // TEAL-807: a lone lost amend is Unknown, not partly landed; its outcome already says so.
+  it.each([
+    [[{ index: 0, status: 'unknown', error: { message: 'HTTP transport request failed (cause: disconnect)', kind: 'network', outcome: 'unknown' } }]],
+    [[{ index: 0, status: 'notSent' }, { index: 1, status: 'unknown', error: { outcome: 'unknown' } }]],
+  ])('does not call an element journal with nothing landed partial: %j', (elements) => {
+    const error = Object.assign(new Error('HTTP transport request failed (cause: disconnect)'), { outcome: 'unknown', elements });
+    expect(workerErrorProtectionTags(error)).toEqual({});
+  });
+
+  it.each([
+    [[{ index: 0, status: 'applied', effect: 'cancel' }, { index: 1, status: 'unknown', error: { outcome: 'unknown' } }]],
+    [[{ index: 0, status: 'unknown', error: { outcome: 'unknown' } }, { index: 1, status: 'placed', orderIds: [] }]],
+  ])('keeps a landed element beside an Unknown one partial: %j', (elements) => {
+    expect(workerErrorProtectionTags({ outcome: 'unknown', elements })).toEqual({ worker_error_partial: true });
+  });
+
   it.each([
     { partialOrderIds: [] },
     { partialOrderCount: 0 },
     { elements: [] },
+    { elements: [null, 'placed', { status: 'Placed' }] },
     { partialOrderIds: 'private' },
     { partialOrderCount: '2' },
   ])('does not infer a partial effect from %j', (fields) => {

@@ -7,13 +7,21 @@ type WorkerErrorSafetyTags = {
 const isUnprotected = (value: object): boolean => 'protection' in value && value.protection === 'unprotected';
 const isRestored = (value: object): boolean => 'protection' in value && value.protection === 'restored';
 
-// Same test as the page's `hasPartialEffect`: a batch or plan that landed part of its writes.
+// An element landed only when it was placed or applied; an Unknown one is carried by `outcome`.
+const landed = (element: unknown): boolean => {
+  if (element === null || typeof element !== 'object') return false;
+  const status = (element as Record<string, unknown>).status;
+  return status === 'placed' || status === 'applied';
+};
+
+// A batch or plan that landed part of its writes (TEAL-288). A lone lost write is Unknown,
+// not partial (TEAL-807); the page's `hasPartialEffect` must apply the same element test.
 const hasPartialEffect = (value: object): boolean => {
   const { partialOrderIds, partialOrderCount, elements } = value as Record<string, unknown>;
   return (
     (Array.isArray(partialOrderIds) && partialOrderIds.length > 0) ||
     (typeof partialOrderCount === 'number' && partialOrderCount > 0) ||
-    (Array.isArray(elements) && elements.length > 0)
+    (Array.isArray(elements) && elements.some(landed))
   );
 };
 
