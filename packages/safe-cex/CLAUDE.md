@@ -123,7 +123,11 @@ The shared ledger coalesces engine/class/second counters and retains at most 128
 `info_spend_truncated` marks an evicted counter until its window expires. Second
 buckets can age out up to one second early. These are recent physical sends, not
 an allocation of remaining debt: 429 resets and inherited legacy debt have no
-spender. Recovery retains the ledger belonging to the maximum-debt snapshot.
+spender. Recovery retains the ledger belonging to the maximum-debt snapshot, preserving a
+sole cached ledger when fallback memory is empty. Cross-egress legacy inheritance
+copies enforcement clocks only. A failed post-handoff persistence replays only the
+spend update, preserving the physical send without sending again. Eviction markers
+retain their expiry through backward clock steps.
 
 Same-egress peers still share admission, and a prepared request keeps its route.
 

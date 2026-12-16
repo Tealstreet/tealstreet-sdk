@@ -2337,4 +2337,79 @@ describe('storage recovery and refusal diagnostics', () => {
     const refusal = await budget.wait(ORIGIN, ORDERS, Date.now() + 1000, signal()).catch((error: unknown) => error);
     expect((refusal as { admission: object }).admission).not.toHaveProperty('info_spend_1_owner');
   });
+  it('preserves cached spend after its debt drains and storage fails', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const budget = client();
+    const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', Date.now() + 20_000, signal());
+    await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    await flushDatabase();
+    vi.setSystemTime(Date.now() + 1000);
+    failNextTransaction();
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    const refusal = await budget.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({ admission: { info_spend_1_count: 1, info_spend_1_ms: 120 } });
+  });
+
+  it('keeps eviction markers through backward clock steps and out-of-order evictions', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    await backend.update(ORIGIN, (state) => {
+      state.spendTruncatedUntil = Date.now() + 60_000;
+      state.spend = Array.from({ length: 128 }, (_, i) => ({
+        at: Date.now() - 1000,
+        owner: 'account-worker',
+        readClass: 'normal',
+        engine: `fixture:${i}`,
+        count: 1,
+        weight: 2,
+        ms: 120,
+      }));
+    });
+    vi.setSystemTime(Date.now() - 1000);
+    await backend.update(ORIGIN, (state) => {
+      state.pausedUntil = 0;
+    });
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', Date.now() + 20_000, signal());
+    await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    vi.setSystemTime(1_059_500);
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    const refusal = await budget.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({ admission: { info_spend_truncated: true } });
+  });
+
+  it('inherits admission clocks across egresses without importing spender history', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const budget = client();
+    await spend(budget);
+    const fleet = hyperliquidInfoBudgetKey(ORIGIN, 'https://proxy.example');
+    const refusal = await budget.wait(fleet, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({ admission: { info_debt_ms: 60_000 } });
+    expect((refusal as { admission: object }).admission).not.toHaveProperty('info_spend_1_owner');
+  });
+
+  it('retains physical spend when the final transaction cannot persist it', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const budget = client();
+    const grant = await budget.wait(ORIGIN, ORDERS, Date.now() + 20_000, signal(), 'critical');
+    const put = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, 'put')
+      .mockImplementationOnce(function (this: IDBObjectStore, ...args) {
+        return put.apply(this, args);
+      })
+      .mockImplementationOnce(() => {
+        throw new DOMException('full', 'QuotaExceededError');
+      });
+    const send = vi.fn(() => 42);
+    expect(await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), send)).toBe(42);
+    await flushDatabase();
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    const refusal = await budget.wait(ORIGIN, ORDERS, Date.now() + 1000, signal()).catch((error: unknown) => error);
+    expect(send).toHaveBeenCalledOnce();
+    expect(refusal).toMatchObject({
+      admission: { info_spend_1_class: 'critical', info_spend_1_count: 1, info_spend_1_ms: 1200 },
+    });
+  });
 });

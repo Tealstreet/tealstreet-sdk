@@ -56,7 +56,8 @@ function recordSpend(
     const row = rows[index];
     rows[index] = { ...row, count: row.count + 1, weight: row.weight + weight, ms: row.ms + ms };
   } else {
-    if (rows.length === MAX_SPEND_ROWS) state.spendTruncatedUntil = rows.shift()!.at + BUCKET_WINDOW_MS;
+    if (rows.length === MAX_SPEND_ROWS)
+      state.spendTruncatedUntil = Math.max(state.spendTruncatedUntil ?? 0, rows.shift()!.at + BUCKET_WINDOW_MS);
     rows.push({ at, owner, engine, readClass, count: 1, weight, ms });
   }
   state.spend = rows;
@@ -189,7 +190,7 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
         : undefined,
     spendTruncatedUntil:
       typeof raw.spendTruncatedUntil === 'number' && Number.isFinite(raw.spendTruncatedUntil)
-        ? Math.min(raw.spendTruncatedUntil, now + BUCKET_WINDOW_MS)
+        ? raw.spendTruncatedUntil
         : undefined,
     legacyInherited: raw.legacyInherited === true || undefined,
     dispatchQueue: Array.isArray(raw.dispatchQueue)
@@ -397,7 +398,9 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
 class MemoryInfoBudgetStorage implements InfoBudgetStorage {
   private readonly states = new Map<string, BudgetState>();
   remember(key: string, snapshot: BudgetState): void {
-    this.states.set(key, mergeState(this.snapshot(key), snapshot));
+    const merged = mergeState(this.snapshot(key), snapshot);
+    if (!this.states.has(key)) merged.spend = snapshot.spend;
+    this.states.set(key, merged);
   }
   snapshot(key: string): BudgetState {
     return boundedState(this.states.get(key));
@@ -654,7 +657,11 @@ export class HyperliquidInfoBudget {
             this.backend.update(key, (state, shared) => {
               if (state.legacyInherited) return true;
               const durable = legacy.shared && shared;
-              Object.assign(state, mergeState(state, legacy.state), { legacyInherited: durable || undefined });
+              Object.assign(state, mergeState(state, legacy.state), {
+                spend: state.spend,
+                spendTruncatedUntil: state.spendTruncatedUntil,
+                legacyInherited: durable || undefined,
+              });
               return durable;
             }),
           );
@@ -791,6 +798,13 @@ export class HyperliquidInfoBudget {
     let charged = false;
     let dispatched = false;
     let handoffStarted = false;
+    const noteSpend = (state: BudgetState) => {
+      try {
+        recordSpend(state, this.owner, this.engine, readClass, grant.weight, cost);
+      } catch {
+        /* Diagnostics cannot affect a physical handoff. */
+      }
+    };
     const active = () => {
       signal.throwIfAborted();
       if (Date.now() >= deadline) throw new HttpPreparationError('timedOut');
@@ -839,7 +853,10 @@ export class HyperliquidInfoBudget {
         let handoffCalled = false;
         const decision = await new Promise<{ at: number } | { value: T }>((resolve, reject) => {
           void this.update(origin, (state, shared) => {
-            if (handoffCalled) return;
+            if (handoffCalled) {
+              if (dispatched) noteSpend(state);
+              return;
+            }
             observed = observeAdmission(state, shared, undefined, grant.generation);
             active();
             if (state.pausedUntil > Date.now() || state.generation !== grant.generation)
@@ -863,13 +880,7 @@ export class HyperliquidInfoBudget {
               reject(error);
             } finally {
               dispatched = wasSent();
-              if (dispatched) {
-                try {
-                  recordSpend(state, this.owner, this.engine, readClass, grant.weight, cost);
-                } catch {
-                  /* Diagnostics cannot affect a physical handoff. */
-                }
-              }
+              if (dispatched) noteSpend(state);
             }
           })
             .then((waiting) => {
