@@ -1019,6 +1019,11 @@ entries } }` names every entry the trader can cancel (working rows and
   host has folded it yet; a missing record stays missing (an unread entry
   still refuses). The host still folds the new stop into its durable record
   when it sends the amend.
+The TEAL-479/512 absent-capability digest baseline includes TEAL-736's exact-world
+correction for duplicate known-bracket evidence. Both 40k seeds were compared
+against the old core and a control containing only that correction; new admits
+were bounded by the independent venue walk before refreshing the digests.
+
 - **An accepted replacement can resolve an unread entry stop (TEAL-479).**
   The host supplies `entryStopReplacementOf(row)` with `scope: 'order'` and
   `replacesPrevious: true` only when no older attached stop, including one

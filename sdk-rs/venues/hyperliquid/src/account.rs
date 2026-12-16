@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// How soon `readPositions` tries again after a read a newer stream frame held.
 const UNREADABLE_ORDER: &str = "Hyperliquid returned an open order this account cannot read, so a fresh read cannot clear this. Cancel that order on Hyperliquid to resume";
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
+const ALL_DEXS: &str = "ALL_DEXS";
+const TRAILING_STOP_MARKET: &str = "Trailing Stop Market";
 // Four engines expose at most twelve ordinary 20-weight reads: 14.4 s of
 // refill, leaving margin inside an issued read's unchanged 20 s deadline.
 const MAX_BACKGROUND_READS: u8 = 3;
@@ -1408,6 +1410,7 @@ impl Hyperliquid {
         ] {
             send(kind, None, None, None);
         }
+        send("openOrders", Some(ALL_DEXS), None, None);
         if self.tracks_spot_holdings() {
             send(
                 "spotState",
@@ -1416,8 +1419,7 @@ impl Hyperliquid {
                 (self.account.mode == Mode::Portfolio).then_some(true),
             );
         }
-        // Only clearinghouseState is per dex: Hyperliquid ignores `dex` on fills, orders and
-        // events, refusing each copy as "Already subscribed".
+        // Hyperliquid ignores `dex` on fills, orderUpdates and user events.
         for dex in &self.dex_names {
             send("clearinghouseState", Some(dex), None, None);
         }
@@ -1841,12 +1843,13 @@ impl Hyperliquid {
                 if !self.discovery_settled() {
                     account.push(DEXES_UNSETTLED);
                 }
-                let unproven = if coverage.rejected() == 0 {
+                let readable = coverage.rejected() == 0;
+                let unproven = if readable {
                     Vec::new()
                 } else {
                     vec![String::new()]
                 };
-                cx.commit_orders_read(
+                let committed = cx.commit_orders_read(
                     safe_cex_engine::order_read_cover::OrderReadScope::Account {
                         key: &dex,
                         account: &account,
@@ -1859,17 +1862,23 @@ impl Hyperliquid {
                     &unproven,
                 );
                 cx.store.set_orders_loaded();
-                if coverage.rejected() == 0 {
+                // A symbol preserved against an overlapping stream update has no new census.
+                let admitted = committed.as_deref().filter(|_| readable);
+                if let Some(refused) = admitted {
                     let symbols: Vec<_> = cx
                         .store
                         .markets()
                         .iter()
-                        .filter(|market| self.dex_of(cx, &market.symbol) == dex)
+                        .filter(|market| {
+                            in_dex(&market.symbol) && !refused.contains(&market.symbol)
+                        })
                         .map(|market| market.symbol.clone())
                         .collect();
                     for symbol in symbols {
                         cx.orders_reconciled_since(Some(&symbol), epoch);
                     }
+                }
+                if admitted.is_some_and(<[String]>::is_empty) {
                     self.account.clean_dexes.insert(dex.clone(), epoch);
                     if self.discovery_settled()
                         && let Some(epoch) =
@@ -1879,7 +1888,11 @@ impl Hyperliquid {
                         cx.orders_fence_held(None);
                     }
                 } else {
-                    cx.orders_fence_held(Some(UNREADABLE_ORDER));
+                    if readable {
+                        self.schedule_orders(cx);
+                    } else {
+                        cx.orders_fence_held(Some(UNREADABLE_ORDER));
+                    }
                     self.account.clean_dexes.remove(&dex);
                 }
                 self.account
@@ -3147,8 +3160,8 @@ impl Hyperliquid {
             return;
         };
         let raw = frame.data.get();
-        // Clearinghouse receipts are attributed only after decoding their dex below.
-        if frame.channel != "clearinghouseState"
+        // Scoped receipts are attributed only after decoding their dex below.
+        if !matches!(frame.channel.as_ref(), "clearinghouseState" | "openOrders")
             && let Some(user) = self.user()
         {
             let topic = if frame.channel == "user" {
@@ -3226,6 +3239,7 @@ impl Hyperliquid {
             "orderUpdates" if !self.spot => {
                 let _ = json::each::<OrderUpdate>(raw, |u| self.order_event(cx, u));
             }
+            "openOrders" if !self.spot => self.trailing_orders_snapshot(cx, raw),
             "userFills" => {
                 if let Ok(fills) = serde_json::from_str::<Fills>(raw) {
                     self.fills(cx, fills);
@@ -3264,6 +3278,82 @@ impl Hyperliquid {
             }
             _ => {}
         }
+    }
+    fn trailing_orders_snapshot(&mut self, cx: &mut Cx<'_, Pending>, raw: &str) {
+        let Ok(snapshot) = serde_json::from_str::<OpenOrdersEnvelope>(raw) else {
+            return;
+        };
+        let Some(user) = self.user() else {
+            return;
+        };
+        if snapshot.dex != ALL_DEXS || !snapshot.user.eq_ignore_ascii_case(user) {
+            return;
+        }
+        cx.record_socket_topic(&["@openOrders|||", user, "|", ALL_DEXS, "|||"]);
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TriggerRow<'a> {
+            coin: &'a str,
+            oid: u64,
+            side: &'a str,
+            order_type: &'a str,
+            is_trigger: bool,
+            #[serde(default, deserialize_with = "optional_number")]
+            trigger_px: Option<f64>,
+        }
+        let _ = json::each::<&serde_json::value::RawValue>(snapshot.orders.get(), |item| {
+            let Ok(row) = serde_json::from_str::<TriggerRow>(item.get()) else {
+                return;
+            };
+            if row.order_type != TRAILING_STOP_MARKET
+                || !row.is_trigger
+                || spot_coin(row.coin)
+                || !matches!(row.side, "A" | "B")
+            {
+                return;
+            }
+            let Some(price) = row.trigger_px.filter(|px| px.is_finite() && *px > 0.0) else {
+                return;
+            };
+            let Some(symbol) = self.symbol(row.coin) else {
+                return;
+            };
+            let id = row.oid.to_string();
+            if self
+                .account
+                .suppressed
+                .get(&id)
+                .is_some_and(|at| cx.now - *at < 120_000.0)
+            {
+                return;
+            }
+            if let Some(old) = cx.store.order(&id) {
+                if old.symbol != symbol
+                    || old.side != side(row.side)
+                    || old.status != OrderStatus::Open
+                {
+                    return;
+                }
+                if old.kind == OrderType::TrailingStopLoss {
+                    if old.price != price {
+                        // The store preserves this symbol against an overlapping REST read.
+                        cx.store.update_order(&id, |order| {
+                            order.price = price;
+                            order.last_update = cx.now;
+                        });
+                    }
+                    return;
+                }
+            }
+            // A basic orderUpdates row may omit every field that identifies a native trail.
+            if let Ok(row) = serde_json::from_str::<OrderRow>(item.get())
+                && let Some(order) = self.map_order(cx, &row)
+            {
+                let dex = self.dex_of(cx, &order.symbol).to_owned();
+                *self.account.orders_revision.entry(dex).or_default() += 1;
+                cx.store.upsert_order(order);
+            }
+        });
     }
     fn order_event(&mut self, cx: &mut Cx<'_, Pending>, update: OrderUpdate<'_>) {
         let row = update.order;
@@ -3698,6 +3788,9 @@ pub(crate) fn infer(row: &OrderRow<'_>) -> (OrderType, f64) {
     // A triggered stop reports triggerPx 0.0; its limit price is what it works at.
     let trigger = row.trigger_px.filter(|px| *px > 0.0);
     let price = trigger.unwrap_or(row.limit_px);
+    if row.order_type == TRAILING_STOP_MARKET {
+        return (OrderType::TrailingStopLoss, price);
+    }
     // Live rows carry no tpsl, so "Take Profit Limit" is known only by its name.
     if matches!(
         row.order_type.as_ref(),
