@@ -368,7 +368,12 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
       const options = { stopOrderId: 'whole' };
       const base = heldWithOwnEntries();
       for (const partly of ['e1', 'e2']) {
-        const book = { ...base, orders: base.orders.map((o) => (o.id === partly ? { ...o, filled: 0.1 } : o)) };
+        // Distinct pending bracket terms keep the exact walk unavailable; duplicate evidence alone no longer does.
+        const book = {
+          ...base,
+          orders: base.orders.map((o) => (o.id === partly ? { ...o, filled: 0.1 } : o)),
+          knownStopsOf: (o: Order) => (o.id === partly ? [43_463.1, 43_463.2] : undefined),
+        };
         const auto = gateOf(book, Long, add, options).auto;
         expect(auto).toMatchObject({ kind: 'none', reason: 'noFit' });
         expect(auto).not.toHaveProperty('blockedBy');
@@ -383,7 +388,11 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
       // with every bracket movable 1.682 is the largest that fits; asked of 1.7 or 5 the whole order failed on size
       // alone and blamed e2, though one lot fits with every bracket at the stop
       const base = heldWithOwnEntries();
-      const partly = { ...base, orders: base.orders.map((o) => (o.id === 'e1' ? { ...o, filled: 0.1 } : o)) };
+      const partly = {
+        ...base,
+        orders: base.orders.map((o) => (o.id === 'e1' ? { ...o, filled: 0.1 } : o)),
+        knownStopsOf: (o: Order) => (o.id === 'e1' ? [43_463.1, 43_463.2] : undefined),
+      };
       const books = [
         { book: partly, options: { stopOrderId: 'whole' } },
         { book: base, options: { stopOrderId: 'whole', ...tradersEntry } },

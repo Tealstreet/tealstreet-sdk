@@ -50,6 +50,10 @@ and say why in a comment there. Never loosen the comparison.
 filled entries and large, sometimes multi-leg adds. A no-fit refusal names its
 bound only if even one lot per leg fails there with every bracket tightened;
 blaming the full request would misidentify a stuck bracket as an entry bound.
+Diagnostic books project reserved entry brackets too and retain reservation identity;
+admission never moves those reservations. Exact worlds accept repeated evidence of
+one resolved bracket and reject distinct alternatives. Child-only brackets use valid
+same-market child triggers, matching inline stops.
 
 **The web host's oracle lives in the monorepo.** Its TypeScript (`apps/web/src/order/`) is not on this
 mirror, so `tests/parity_web.rs` runs `parity/web/oracle.ts` from an NX checkout named by

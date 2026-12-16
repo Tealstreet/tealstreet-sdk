@@ -1579,6 +1579,8 @@ outward. Rules worth knowing:
   where it rests binds, and `blockedBy` is absent: named, it read as "move the
   entry nearer", which only made each fill nearer its unmoved bracket
   (reviews of NX #11708 and #4348).
+  Reserved `extraEntries` also carry the diagnostic price, with reservation identity preserved;
+  ordinary admission leaves their terms untouched. An unpriceable diagnostic names no bound.
 - **An opening is priced by the gate itself (TEAL-621).** With
   `candidateLegs`, each searched price asks the gate's own decision
   (`decideOpening` with `exactOpening`) whether the order fits on
@@ -1596,8 +1598,11 @@ outward. Rules worth knowing:
   carrying a bracket looser than the price. The first three are
   `autoStopEntryBracketMovable`, exported so a host that prices an own entry
   at the stop its row shows moves exactly the entries this does. The moved entry answers
-  `bracketStopOf` and `knownStopsOf` with the price. Left at the old stop, the
-  gate priced every resting entry at it and whole-position pricing took that
+  `bracketStopOf` and `knownStopsOf` with the price. The exact walk counts
+  duplicate known stops as the same resolved bracket;
+  a distinct known price still prevents listing those worlds. A child-only bracket
+  supplies its valid same-market trigger for both eligibility and the price comparison.
+  Left at the old stop, the gate priced every resting entry at it and whole-position pricing took that
   farthest bracket, so an add on a side whose entries rest was refused at
   every size although the tighten moved them (a 0.919 BTC long with 1.04 BTC
   resting needed +75). Without it every add on such a side was
