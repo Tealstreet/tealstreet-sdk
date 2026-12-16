@@ -185,15 +185,15 @@ pub(crate) fn read_refusal(response: &Response<'_>) -> Option<safe_cex_engine::V
         })
     })
 }
-/// A Phemex `{code, msg}` reply; shared by the REST key refusal and the socket auth refusal.
-#[derive(Deserialize)]
-struct Evidence<'a> {
-    #[serde(default)]
-    code: Option<i64>,
-    #[serde(borrow, default)]
-    msg: std::borrow::Cow<'a, str>,
-}
 pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::VenueError> {
+    #[derive(Deserialize)]
+    struct Evidence<'a> {
+        #[serde(default)]
+        code: Option<i64>,
+        #[serde(borrow, default)]
+        msg: std::borrow::Cow<'a, str>,
+    }
+
     let evidence = serde_json::from_str::<Evidence<'_>>(response.body).ok();
     let code = evidence.as_ref().and_then(|e| e.code);
     if !matches!(response.status, 401 | 403) && !matches!(code, Some(401 | 403)) {
@@ -567,10 +567,15 @@ struct Message<'a> {
 /// or secret AND an expired or too-distant expiry (a clock fault), and 6001 a malformed request, so
 /// the code is kept as evidence and no auth kind is claimed (TEAL-806). The reply text never leaves.
 fn auth_refusal(error: Option<&RawValue>) -> safe_cex_engine::VenueError {
-    // Only an integer code is kept, never the reply's message.
+    #[derive(Deserialize)]
+    struct ReplyCode {
+        code: i64,
+    }
+
+    // Text fields do not affect admission of the code.
     let code = error
-        .and_then(|raw| serde_json::from_str::<Evidence<'_>>(raw.get()).ok())
-        .and_then(|reply| reply.code)
+        .and_then(|raw| serde_json::from_str::<ReplyCode>(raw.get()).ok())
+        .map(|reply| reply.code)
         .filter(|code| code.unsigned_abs() < 100_000_000);
     let mut refusal =
         safe_cex_engine::VenueError::new("Phemex private websocket authentication rejected");

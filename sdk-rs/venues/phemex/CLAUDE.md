@@ -53,5 +53,6 @@ A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `ven
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
 failure, and live (2026-12-16) `6012 invalid login token` answered a wrong key, a wrong secret AND an
 expired or too-distant expiry, which is our clock or signer; `6001 invalid argument` is a malformed
-request. Neither proves the user's key, so do not map 6012 to `authInvalid`. The reply text never leaves.
+request. Neither proves the user's key, so do not map 6012 to `authInvalid`. The socket decoder
+ignores reply text fields, including null or structured `msg` values.
 An IP-whitelisted key authenticated from an unlisted IP: WS auth does not enforce the whitelist.

@@ -334,6 +334,14 @@ fn rejected_auth_keeps_the_phemex_code_at_error_without_a_kind_or_the_reply_text
             r#"{"error":{"code":6001,"message":"invalid argument"},"id":999,"result":null}"#,
             "6001",
         ),
+        (
+            r#"{"error":{"code":6012,"msg":null},"id":999,"result":null}"#,
+            "6012",
+        ),
+        (
+            r#"{"error":{"code":6001,"msg":{"detail":"private refusal text"}},"id":999,"result":null}"#,
+            "6001",
+        ),
     ] {
         let mut h = Harness::new();
         h.open();
@@ -349,6 +357,7 @@ fn rejected_auth_keeps_the_phemex_code_at_error_without_a_kind_or_the_reply_text
         assert!(
             !diagnostic.contains("invalid login token") && !diagnostic.contains("invalid argument")
         );
+        assert!(!diagnostic.contains("private refusal text"), "{event:?}");
         assert!(!diagnostic.contains("secret"), "{event:?}");
     }
 }
