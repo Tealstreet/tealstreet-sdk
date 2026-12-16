@@ -1668,3 +1668,26 @@ test('reduce-only MARKET capability uses the fourth word and defaults false on o
     }
   }
 });
+
+test('sparse option tickers decode zero Greeks and missing sides without changing ticker columns', () => {
+  const bytes = new Uint8Array(128);
+  const row = new DataView(bytes.buffer);
+  row.setUint32(0, 4, true);
+  row.setUint32(4, 1, true);
+  row.setUint32(8, 0, true);
+  const values = [0.8, 0.75, NaN, 1.2, NaN, 1300, 1310, 0, 18, 0, 0.003, -2, 0.17, 0.5];
+  values.forEach((value, index) => row.setFloat64(16 + index * 8, value, true));
+  const frame = numericFrame([{
+    kind: SECTION.OPTION_TICKERS,
+    length: bytes.length,
+    write(view, offset) { new Uint8Array(view.buffer, offset, bytes.length).set(bytes); },
+  }]);
+  frame.strings = stringFrame(['USDC Greeks']).strings;
+  assert.deepEqual(frame.optionTickers(), [[4, {
+    markIv: 0.8, bidIv: 0.75, askIv: null, bidSize: 1.2, askSize: null,
+    underlyingPrice: 1300, forwardPrice: 1310, minPrice: 0, maxPrice: 18,
+    greeks: { delta: 0, gamma: 0.003, theta: -2, vega: 0.17, rho: 0.5,
+      convention: 'bsQuote', units: 'USDC Greeks' },
+  }]]);
+  assert.equal(frame.tickerDeltas(), undefined);
+});

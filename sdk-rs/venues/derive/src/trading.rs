@@ -157,6 +157,7 @@ impl Derive {
                 let step = cx
                     .store
                     .market(&symbol)
+                    .filter(|market| market.is_read_only != Some(true))
                     .map(|market| {
                         VecDeque::from([Step {
                             call: Call::CancelInstrument {
@@ -568,6 +569,9 @@ impl Derive {
         refs.iter()
             .map(|r| {
                 let market = cx.store.market(&r.symbol).ok_or("Unknown Derive market")?;
+                if market.is_read_only == Some(true) {
+                    return Err("Derive option markets are read-only".into());
+                }
                 let call = if cx.store.order(&r.id).is_some_and(|o| is_trigger(o.kind)) {
                     Call::CancelTrigger {
                         order_id: r.id.clone(),

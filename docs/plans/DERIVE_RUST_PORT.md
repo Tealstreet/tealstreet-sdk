@@ -145,6 +145,70 @@ Frames are sent byte-for-byte as below, because the replay gate compares subscri
   after open and after each heartbeat. The server replies with the text `pong`, which is ignored.
 - A connection may hold at most 10,000 channels, and an IP at most 4 connections.
 
+### Read-only option markets and quotes (TEAL-432)
+
+- Opt in with the existing SDK `enableOptionMarkets` setting. The public catalogue
+  reads `public/get_all_instruments` with `instrument_type: "option"` and
+  `expired: false`, across all risk universes. Private accounts scope that
+  public request to the selected subaccount's `risk_universe_id`.
+- A complete paginated listing appends its rows to the perp catalogue. An
+  empty listing or Derive code `12001` completes with no option markets. Active
+  status comes from the instrument. The venue instrument name is both the ID
+  and the option symbol. Expiry is `option_details.expiry * 1000`; strike,
+  call/put, index and settlement price also come from the details. Options
+  carry a contract size of one and cash settlement in the quoted asset.
+- `fetchOptionChains` groups active rows by underlying and chain. The ID is
+  `<currency>-USD` in PRIME (risk universe 1), with `@<id>` elsewhere.
+  `fetchOptionChain` uses the catalogue to resolve the chain and its selected
+  UTC dates, then joins the relevant `public/get_tickers` option responses by
+  instrument ID. The endpoint takes a currency and `expiry_date` (YYYYMMDD).
+- `ticker_slim.<instrument>.1000` sends the same quote fields as the REST
+  snapshot. The direct engine subscribes to listed active options named by
+  ticker interest or an open order book. Perps keep their normal subscriptions.
+  Option fields travel in sparse SCXF section 36, `OPTION_TICKERS`, indexed by
+  the existing ticker table. Each row has 4 little-endian u32 header words
+  (ticker row, Greek convention code, units string ref, padding) and 14 f64s
+  (mark/bid/ask IV; bid/ask size; index/forward; min/max price; delta/gamma/theta/
+  vega/rho). NaN encodes absent numbers. Code and string ref are both
+  `u32::MAX` for a missing Greeks object. A zero bid or ask clears that side's
+  IV and size. IVs are fractions.
+- The mainnet capture at 2026-12-16 17:04 UTC covered 5,700 unexpired options
+  over six pages. The replay fixture retains selected ETH, BTC and ZEC
+  instrument and expiry snapshots and a live ETH WebSocket quote. Its
+  TypeScript reference and Rust venue compare against the same mapped rows.
+  A native mainnet smoke test sent the SDK's public requests and loaded 18
+  chains, 36 quotes for one ETH expiry, and an ETH ticker from the live socket.
+
+Derive's Greeks use `bsQuote`. Across nine mainnet expiry snapshots (ETH, BTC
+and ZEC), compare ticker Greeks to Black-Scholes/Black-76 at the reported
+forward, mark IV and time to the listed expiry (365 calendar days per year).
+Median relative errors, for published magnitudes greater than 1e-6, were
+0.005% for forward-based delta (486 samples), 0.039% for gamma per USDC move
+(446), 0.021% for vega per volatility point (470), and 0.361% for theta per day
+(486). Rho is the venue's published premium-times-years measure, carried
+without rescaling. The SDK carries the measured convention with each quote.
+
+Public references: [Instruments](https://docs.derive.xyz/api-reference/market-data/publicget_all_instruments),
+[per-expiry tickers](https://docs.derive.xyz/api-reference/market-data/publicget_tickers),
+[slim channel](https://docs.derive.xyz/api-reference/channels/tickerslim), and
+[risk universes](https://docs.derive.xyz/trading/managers-and-risk-universes).
+
+### NX follow-on
+
+- Expose `supportsOptionsToggle` for Derive when wiring the existing account
+  setting. Surface the instrument selector's Options category once the
+  account lists options. Use `fetchOptionChains` for the underlying, chain and
+  expiry picker. Request `fetchOptionChain({ underlying, chain, expiry })`
+  for the selected expiry and layer fresher `Ticker.option` updates over it.
+- Use `setOptionInterest(viewId, symbols)` for visible rows and release it
+  when the view closes. The SDK's option symbol is the exact Derive
+  instrument name, which can go through normal active-symbol selection and
+  order book display. Respect `isReadOnly` while TEAL-434 adds writes.
+- TEAL-425 covers catalogue refresh and retained expired rows. TEAL-433 and
+  TEAL-435 cover account-held option interest and private option positions.
+  TEAL-439 covers shared hosted snapshots and upstream interest. Keep the
+  UI and device/hosted enablement tied to those follow-ons.
+
 ## Private account (PR 3)
 
 Credentials follow the NX wallet-venue form, as Hyperliquid's do:

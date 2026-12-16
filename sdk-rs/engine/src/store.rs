@@ -68,6 +68,8 @@ pub struct Store {
     market_by_symbol: HashMap<Box<str>, u32>,
     market_by_id: HashMap<Box<str>, u32>,
     tickers: Vec<Ticker>,
+    #[cfg(feature = "option-ticker-stream")]
+    option_tickers: std::collections::BTreeMap<u32, crate::option_chains::TickerOption>,
     ticker_revision: u64,
     ticker_by_symbol: HashMap<Box<str>, u32>,
     orders: Vec<Order>,
@@ -156,6 +158,9 @@ pub const TICKER_FIELDS: [&str; 12] = [
     "quoteVolume",
     "midPrice",
 ];
+
+#[cfg(feature = "option-ticker-stream")]
+const OPTION_TICKER_DIRTY: u16 = 1 << 15;
 
 fn ticker_values(t: &Ticker) -> [f64; 12] {
     [
@@ -452,6 +457,8 @@ impl Store {
     /// its seen and observed times while its value is unchanged (AGT-55): rediscovery
     /// carries old rows, and re-dating them would pass a stale price as fresh.
     pub fn set_tickers(&mut self, mut tickers: Vec<Ticker>) {
+        #[cfg(feature = "option-ticker-stream")]
+        self.option_tickers.clear();
         tickers.shrink_to_fit();
         self.ticker_revision = self.ticker_revision.wrapping_add(1);
         let previous = std::mem::replace(&mut self.tickers, tickers);
@@ -629,6 +636,26 @@ impl Store {
         self.ticker_by_symbol.insert(symbol.into(), index);
         self.changes.tickers_replaced = true;
         Some(index)
+    }
+
+    #[cfg(feature = "option-ticker-stream")]
+    pub fn option_ticker(&self, symbol: &str) -> Option<&crate::option_chains::TickerOption> {
+        self.option_tickers.get(&self.ticker_index(symbol)?)
+    }
+
+    #[cfg(feature = "option-ticker-stream")]
+    pub fn set_option_ticker(&mut self, row: u32, quote: crate::option_chains::TickerOption) {
+        let Some(mask) = self.ticker_masks.get_mut(row as usize) else {
+            return;
+        };
+        if self.option_tickers.get(&row) == Some(&quote) {
+            return;
+        }
+        self.option_tickers.insert(row, quote);
+        if *mask == 0 {
+            self.dirty_tickers.push(row);
+        }
+        *mask |= OPTION_TICKER_DIRTY;
     }
 
     /// Let live data add tickers for markets on this base after the seed, so a
@@ -1830,6 +1857,8 @@ impl Store {
             }
             w.end();
         }
+        #[cfg(feature = "option-ticker-stream")]
+        self.write_option_tickers(pending, w);
         if self.export_ticker_observations
             && (changes.tickers_replaced
                 || pending
@@ -2134,6 +2163,36 @@ impl Store {
             for ticker in tickers {
                 let id = w.string(&ticker.id);
                 w.u32(id);
+            }
+        }
+        w.end();
+    }
+
+    #[cfg(feature = "option-ticker-stream")]
+    fn write_option_tickers<'a>(&'a self, pending: &Pending, w: &mut FrameWriter<'a>) {
+        if pending.changes.tickers_replaced {
+            if self.option_tickers.is_empty() {
+                return;
+            }
+            w.begin(section::OPTION_TICKERS);
+            for (&row, quote) in &self.option_tickers {
+                quote.write(row, w);
+            }
+        } else {
+            if !pending
+                .ticker_deltas
+                .iter()
+                .any(|&(_, mask)| mask & OPTION_TICKER_DIRTY != 0)
+            {
+                return;
+            }
+            w.begin(section::OPTION_TICKERS);
+            for &(row, mask) in &pending.ticker_deltas {
+                if mask & OPTION_TICKER_DIRTY != 0
+                    && let Some(quote) = self.option_tickers.get(&row)
+                {
+                    quote.write(row, w);
+                }
             }
         }
         w.end();

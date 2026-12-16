@@ -472,8 +472,12 @@ impl Derive {
         let t: Trade<'_> = serde_json::from_str(item).ok()?;
         let side = side_name(t.direction)?;
         let in_range = r.within(t.timestamp);
-        let Some(market) = cx.store.market_by_id(t.instrument_name) else {
-            // A trade on an instrument this venue does not list (options, spot) is not a perp fill.
+        let Some(market) = cx
+            .store
+            .market_by_id(t.instrument_name)
+            .filter(|market| market.is_read_only != Some(true))
+        else {
+            // This history path reports perp fills.
             r.push(cx, t.trade_id.into(), None);
             return Some(());
         };
@@ -548,7 +552,12 @@ impl Derive {
                 .as_deref()
                 .is_none_or(|i| i == row.order.instrument_name);
         let mapped = self.order_row(cx, &row.order);
-        if mapped.is_none() && cx.store.market_by_id(&row.order.instrument_name).is_some() {
+        if mapped.is_none()
+            && cx
+                .store
+                .market_by_id(&row.order.instrument_name)
+                .is_some_and(|market| market.is_read_only != Some(true))
+        {
             return None;
         }
         let staged = mapped.filter(|_| wanted).map(|order| Row {
@@ -584,8 +593,11 @@ impl Derive {
         let row = cx
             .store
             .market_by_id(f.instrument_name)
-            .filter(|_| {
-                f.batch_status == BatchStatus::Settled && r.within(f.timestamp) && f.funding.0 != 0.
+            .filter(|market| {
+                market.is_read_only != Some(true)
+                    && f.batch_status == BatchStatus::Settled
+                    && r.within(f.timestamp)
+                    && f.funding.0 != 0.
             })
             .map(|market| Row {
                 time: f.timestamp as f64,

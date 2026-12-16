@@ -7,6 +7,20 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-17 — #4372 raises the Derive and combined caps
+
+Derive's read-only option catalogue, per-expiry snapshots, and streaming quote
+fields (TEAL-432) link option commands, derivative metadata and option ticker
+frames into the Derive family. At `ffd558430cf`, local release builds using
+`rust:build-wasm --venue derive` and `rust:build-wasm` measured the following
+after wasm-bindgen 0.2.129 and Binaryen 132. The web and Node sizes match.
+The new ceilings use Rule 17's measured size plus 10 KiB, rounded up to a KiB.
+
+| Module | Measured B | Cap before | Cap after |
+| --- | ---: | ---: | ---: |
+| Derive | 2282608 | 2177024 | 2293760 |
+| Combined | 19862490 | 19781632 | 19872768 |
+
 ## 2026-12-16 — #4356 raises the binance and combined caps
 
 The Binance Spot subscribe refusal and its server-time failure text are scrubbed on every

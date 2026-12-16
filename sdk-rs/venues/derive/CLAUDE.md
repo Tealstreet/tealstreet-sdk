@@ -5,9 +5,9 @@ The wire mapping, endpoints, signing and PR sequence live in
 `packages/safe-cex/src/__tests__/reference/derive/` implements the same mapping;
 change the spec, the reference and this crate together.
 
-Only perpetuals are ported. Options will follow a separate design (TEAL-420), so keep
-instrument handling keyed by Derive's `instrument_type` rather than assuming every
-instrument is a perp.
+Derive options are read-only (TEAL-432) and use the existing `enableOptionMarkets`
+account setting. Instrument terms come from `option_details`; keep perps and options
+keyed by `instrument_type`. Keep options out of perp signing and private order paths.
 
 Book listeners are held by symbol. One registered before markets load subscribes when the
 socket opens, after the ticker frame; the instrument id is resolved from the store then.
