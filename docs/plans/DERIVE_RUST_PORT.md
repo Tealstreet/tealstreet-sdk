@@ -176,6 +176,8 @@ Frames are sent byte-for-byte as below, because the replay gate compares subscri
   over six pages. The replay fixture retains selected ETH, BTC and ZEC
   instrument and expiry snapshots and a live ETH WebSocket quote. Its
   TypeScript reference and Rust venue compare against the same mapped rows.
+  A native mainnet smoke test sent the SDK's public requests and loaded 18
+  chains, 36 quotes for one ETH expiry, and an ETH ticker from the live socket.
 
 Derive's Greeks use `bsQuote`. Across nine mainnet expiry snapshots (ETH, BTC
 and ZEC), compare ticker Greeks to Black-Scholes/Black-76 at the reported

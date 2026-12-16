@@ -633,6 +633,9 @@ impl Venue for Derive {
     fn http_plans() -> bool {
         true
     }
+    fn http_pacing(&self) -> &[safe_cex_engine::request_context::Pacing] {
+        &[crate::option_markets::PUBLIC_PACING]
+    }
     fn dispatch_nonce() -> bool {
         true
     }

@@ -34,15 +34,21 @@ impl Harness {
     }
     /// With a claimed session key address, which startup checks against the verified key.
     fn with(subaccount_id: Option<u64>, session_key: Option<&str>) -> Self {
-        Self::build(subaccount_id, session_key, session_key.is_some())
+        Self::build(subaccount_id, session_key, session_key.is_some(), false)
     }
     /// `verify` runs address setup before start; without it the signing address stays unverified.
-    fn build(subaccount_id: Option<u64>, session_key: Option<&str>, verify: bool) -> Self {
+    fn build(
+        subaccount_id: Option<u64>,
+        session_key: Option<&str>,
+        verify: bool,
+        enable_option_markets: bool,
+    ) -> Self {
         let (provider, identities) = signer();
         let mut e = safe_cex_engine::test_support::seeded_engine(Derive::new(Options {
             wallet: Some(WALLET.into()),
             credentials: identities.primary.clone(),
             subaccount_id,
+            enable_option_markets,
             session_key: session_key.map(Into::into),
             ..Default::default()
         }));
@@ -250,7 +256,7 @@ fn a_session_key_address_must_name_the_signing_key() {
         ("0x2222222222222222222222222222222222222222", true, false),
         ("0x2222222222222222222222222222222222222222", false, true),
     ] {
-        let mut h = Harness::build(Some(9), Some(claimed), verify);
+        let mut h = Harness::build(Some(9), Some(claimed), verify, false);
         h.seed_public();
         let failed = h
             .actions
@@ -321,5 +327,47 @@ fn login_frame_then_stream_orders_and_fills() {
         h.requests
             .iter()
             .any(|r| r.url.ends_with("/private/get_subaccount"))
+    );
+}
+
+#[test]
+fn option_catalogue_uses_the_selected_subaccounts_risk_universe() {
+    use serde_json::{Value, json};
+    let mut h = Harness::build(Some(9), None, false, true);
+    h.seed_public();
+    assert!(
+        !h.requests
+            .iter()
+            .any(|request| request.url.ends_with("/public/get_all_instruments"))
+    );
+    let mut account: Value = serde_json::from_str(&snapshot("", "")).unwrap();
+    account["result"]["risk_universe_id"] = json!(3);
+    h.reply("/private/get_subaccount", &account.to_string());
+
+    let tape: Value = serde_json::from_str(include_str!("fixtures/mainnet-options.json")).unwrap();
+    let response = json!({
+        "result": {
+            "instruments": tape["instruments"],
+            "pagination": { "count": 5, "num_pages": 1 },
+        },
+    });
+    let request = h.reply("/public/get_all_instruments", &response.to_string());
+    assert_eq!(
+        serde_json::from_str::<Value>(request.body.as_deref().unwrap()).unwrap()["risk_universe_id"],
+        3
+    );
+    assert!(
+        !request
+            .headers
+            .iter()
+            .any(|(name, _)| name.starts_with("X-Derive"))
+    );
+    assert_eq!(
+        h.e.store()
+            .markets()
+            .iter()
+            .map(|market| market.id.as_str())
+            .collect::<Vec<_>>(),
+        ["ETH-PERP", "ZEC-20261218-700-C"]
     );
 }

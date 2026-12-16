@@ -41,7 +41,17 @@ impl Harness {
             .requests
             .iter()
             .position(|r| r.url.contains(needle))
-            .unwrap();
+            .unwrap_or_else(|| {
+                let notices: Vec<_> = self
+                    .actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        Action::Notice(notice) => Some(notice),
+                        _ => None,
+                    })
+                    .collect();
+                panic!("no request matching {needle}, notices {notices:?}");
+            });
         let request = self.requests.remove(i);
         self.e.handle(
             self.now,

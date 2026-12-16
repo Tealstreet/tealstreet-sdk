@@ -19,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 const DEFAULT_UNIVERSE: u32 = 1;
 const INSTRUMENT_NOT_FOUND: i64 = 12001;
 const PAGE_SIZE: u32 = 1000;
-const PUBLIC_PACING: Pacing = Pacing {
+pub(crate) const PUBLIC_PACING: Pacing = Pacing {
     group: 1,
     minimum_gap_ms: 250.,
 };
