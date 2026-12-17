@@ -58,7 +58,7 @@ before editing:
 
 - Auto SL adds to an open side use `minStopDistancePct` (default 0.5%) as the minimum
   distance from the reference price. The opening search applies the floor at venue ticks and
-  reports the percentage when it caps the order at that floor.
+  reports the percentage only when the same request could send more size without the floor.
 
 - **A max loss number never crosses kinds.** `maxLossByKind` remembers the
   last value per kind (exempt overrides keep theirs); switching kinds takes

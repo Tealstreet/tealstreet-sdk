@@ -3880,6 +3880,7 @@ const searchAutoStop = (
   nearestOnly = false,
   /** The farthest stop is expected next to the nearest tick (a size just maximised), so the search starts there. */
   fromNear = false,
+  applyAddFloor = true,
 ): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused => {
   const none = (reason: Extract<EnforcedRiskAutoStop, { kind: 'none' }>['reason']): EnforcedRiskAutoStop => ({
     kind: 'none',
@@ -3960,7 +3961,7 @@ const searchAutoStop = (
     );
   };
   const entryBound = firstTickPast(deepest, tick, isLong);
-  const floor = candidate ? autoStopAddFloor(book, side) : undefined;
+  const floor = candidate && applyAddFloor ? autoStopAddFloor(book, side) : undefined;
   const bindingFloor = floor && (isLong ? floor.price < entryBound : floor.price > entryBound) ? floor : undefined;
   const near = bindingFloor?.price ?? entryBound;
   // Only the price that decides the answer names why nothing fit. A gate refusal no size changes is returned as the
@@ -4266,8 +4267,8 @@ export const autoStopOpening = (
 ): EnforcedRiskAutoStopOpening => {
   const requestedSize = legs.reduce((total, leg) => total + leg.nativeSize, 0);
   // the probes only ask whether a size fits; why the whole order did not is named once, below
-  const at = (candidateLegs: readonly EnforcedRiskLeg[], nearestOnly = false, fromNear = false) =>
-    searchAutoStop(book, side, { ...options, candidateLegs }, nearestOnly, fromNear);
+  const at = (candidateLegs: readonly EnforcedRiskLeg[], nearestOnly = false, fromNear = false, applyAddFloor = true) =>
+    searchAutoStop(book, side, { ...options, candidateLegs }, nearestOnly, fromNear, applyAddFloor);
   const raw = at(legs);
   const whole = withNoFitReason(book, side, { ...options, candidateLegs: legs }, raw);
   if (whole.kind === 'price') return { ...whole, legs, requestedSize, sentSize: requestedSize };
@@ -4306,7 +4307,7 @@ export const autoStopOpening = (
   // the closing part needs no stop, so every size up to it is known to go: the search is over the opening part
   const fromLots = Math.min(floorLots, Math.floor(closing / lotStep + 1e-9));
   const toLots = sizeOf(floorLots) < requestedSize * (1 - 1e-9) ? floorLots : floorLots - 1;
-  const largest = (nearestOnly: boolean) => {
+  const largest = (nearestOnly: boolean, applyAddFloor = true) => {
     let lo = fromLots;
     let hi = toLots;
     let best: Extract<EnforcedRiskAutoStop, { kind: 'price' }> | undefined;
@@ -4315,7 +4316,9 @@ export const autoStopOpening = (
     for (let probes = 0; lo < hi && probes < MAX_AUTO_STOP_CAP_PROBES; probes++) {
       const mid = Math.ceil((lo + hi) / 2);
       const tried = scaled(mid);
-      const result = tried.every((leg) => leg.nativeSize > 0) ? at(tried, nearestOnly) : undefined;
+      const result = tried.every((leg) => leg.nativeSize > 0)
+        ? at(tried, nearestOnly, false, applyAddFloor)
+        : undefined;
       if (result?.kind === 'price') {
         lo = mid;
         best = result;
@@ -4337,7 +4340,19 @@ export const autoStopOpening = (
   if (raw.kind === 'none' && 'nearest' in raw && raw.minStopDistancePct !== undefined) {
     const atFloor = at(bestLegs, true);
     if (atFloor.kind === 'price' && atFloor.price === raw.nearest) {
-      return { ...atFloor, legs: bestLegs, requestedSize, sentSize, minStopDistancePct: raw.minStopDistancePct };
+      // A stricter stop bound can still admit the same number of whole lots.
+      const wholeWithoutFloor = at(legs, false, false, false);
+      const unrestrictedSize =
+        wholeWithoutFloor.kind === 'price'
+          ? requestedSize
+          : (largest(false, false)?.bestLegs.reduce((total, leg) => total + leg.nativeSize, 0) ?? 0);
+      return {
+        ...atFloor,
+        legs: bestLegs,
+        requestedSize,
+        sentSize,
+        ...(unrestrictedSize > sentSize * (1 + 1e-9) && { minStopDistancePct: raw.minStopDistancePct }),
+      };
     }
   }
   return { ...best, legs: bestLegs, requestedSize, sentSize };
