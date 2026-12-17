@@ -54,7 +54,7 @@ struct Drain {
     forcing: bool,
     forced: bool,
     protect_residents: bool,
-    rebalance_attempt: Option<RebalanceAttempt>,
+    rebalance_intent: Option<RebalanceIntent>,
     idle: Option<IdleRelease>,
 }
 
@@ -64,6 +64,12 @@ pub(crate) struct RebalanceAttempt {
     pub boot_id: String,
     pub start_token: String,
     pub attempt_id: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct RebalanceIntent {
+    attempt: RebalanceAttempt,
+    protect_residents: bool,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -410,7 +416,7 @@ impl Users {
             forcing: false,
             forced: false,
             protect_residents: false,
-            rebalance_attempt: None,
+            rebalance_intent: None,
             idle: Some(IdleRelease {
                 purpose,
                 request_id: request.into(),
@@ -485,7 +491,7 @@ impl Users {
                 forcing: false,
                 forced: false,
                 protect_residents,
-                rebalance_attempt: None,
+                rebalance_intent: None,
                 idle: None,
             });
             drain.protect_residents |= protect_residents;
@@ -504,15 +510,22 @@ impl Users {
         let entry = self.get(user);
         let mut state = entry.state.lock().unwrap();
         expire_idle(&mut state);
+        let intent = RebalanceIntent {
+            attempt,
+            protect_residents,
+        };
         if let Some(drain) = &state.drain {
-            if drain.rebalance_attempt.as_ref() != Some(&attempt) {
+            let Some(original) = &drain.rebalance_intent else {
+                return Err("already-draining");
+            };
+            if original.attempt != intent.attempt {
                 return Err("already-draining");
             }
-            if drain.protect_residents != protect_residents || drain.cap_ms != cap_ms {
+            if original != &intent || drain.cap_ms != cap_ms {
                 return Err("attempt-mismatch");
             }
         } else {
-            if state.rebalance_start_token.as_deref() != Some(&attempt.start_token) {
+            if state.rebalance_start_token.as_deref() != Some(intent.attempt.start_token.as_str()) {
                 return Err("stale-start-token");
             }
             if protect_residents {
@@ -533,7 +546,7 @@ impl Users {
                 forcing: false,
                 forced: false,
                 protect_residents,
-                rebalance_attempt: Some(attempt),
+                rebalance_intent: Some(intent),
                 idle: None,
             });
         }
@@ -1639,6 +1652,37 @@ mod tests {
 #[cfg(test)]
 mod resident_movement_guard_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rebalance_start_replays_original_intent_after_legacy_protection() {
+        let users = Users::default();
+        let socket = users.reserve_socket("fixture").unwrap();
+        let list = users.list().unwrap();
+        let token = list["users"][0]["rebalanceStartToken"].as_str().unwrap();
+        drop(socket);
+        let start = |protect| {
+            users.start_rebalance(
+                "fixture",
+                DEFAULT_CAP_MS,
+                protect,
+                RebalanceAttempt {
+                    boot_id: "boot".into(),
+                    start_token: token.into(),
+                    attempt_id: "attempt".into(),
+                },
+                || false,
+            )
+        };
+        let id = start(false).unwrap()["drainId"].clone();
+        assert_eq!(
+            users
+                .start_guarded("fixture", DEFAULT_CAP_MS, || false)
+                .unwrap()["drainId"],
+            id
+        );
+        assert_eq!(start(false).unwrap()["drainId"], id);
+        assert_eq!(start(true), Err("attempt-mismatch"));
+    }
 
     #[tokio::test]
     async fn rebalance_start_refuses_foreign_and_idle_latches_after_inventory() {

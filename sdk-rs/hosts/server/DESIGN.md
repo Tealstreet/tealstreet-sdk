@@ -1950,13 +1950,15 @@ Each candidate without a drain returns a `rebalanceStartToken` bound to that
 user's current admission state. For this path, callers persist the selected
 mode, cap and `rebalanceAttempt: {bootId, startToken, attemptId}` before posting
 to `/admin/user-drain/start`. The attempt ID is caller generated. Use the same
-request on an uncertain response.
+request on an uncertain response. Only omission of `rebalanceAttempt` selects
+the legacy start. An explicit null or malformed attempt returns HTTP 400.
 
 Under the user admission lock, the start consumes the inventory token and
 creates a latch. A matching attempt replays the same latch with its current
 status. A different latch returns HTTP 409 `already-draining`, including an
-idle release latch. Changes to the cap or protection mode on a matching
-attempt return `attempt-mismatch`. A consumed or invalidated token returns
+idle release latch. The original requested cap and protection mode are bound to the attempt.
+A retry with different values returns `attempt-mismatch`, even if a legacy
+operator request has strengthened the latch's effective protection. A consumed or invalidated token returns
 `stale-start-token` if no latch can be replayed. A different boot returns
 `source-restarted`. Losing the original latch or source incarnation requires
 reconciling the pending move before starting a new attempt.

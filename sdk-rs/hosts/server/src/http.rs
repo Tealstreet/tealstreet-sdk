@@ -311,6 +311,7 @@ struct UserDrainRequest {
     cap_ms: Option<u64>,
     #[serde(default)]
     protect_residents: bool,
+    #[serde(default, deserialize_with = "deserialize_rebalance_attempt")]
     rebalance_attempt: Option<crate::user_drain::RebalanceAttempt>,
 }
 
@@ -712,6 +713,30 @@ async fn router_lease_status(
     axum::Json(status).into_response()
 }
 
+fn deserialize_rebalance_attempt<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::user_drain::RebalanceAttempt>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let attempt = crate::user_drain::RebalanceAttempt::deserialize(deserializer)?;
+    if [&attempt.boot_id, &attempt.start_token, &attempt.attempt_id]
+        .iter()
+        .any(|id| {
+            id.is_empty()
+                || id.len() > 64
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        })
+    {
+        return Err(serde::de::Error::custom(
+            "invalid rebalance attempt identifier",
+        ));
+    }
+    Ok(Some(attempt))
+}
+
 fn user_request(body: &[u8]) -> Result<UserDrainRequest, StatusCode> {
     if body.len() > 2048 {
         return Err(StatusCode::BAD_REQUEST);
@@ -836,18 +861,6 @@ async fn user_admin_action(app: Arc<App>, request: UserDrainRequest, action: &st
                 crate::accounts::user_tag(user)
             ));
             let guarded = if let Some(attempt) = request.rebalance_attempt {
-                if [&attempt.boot_id, &attempt.start_token, &attempt.attempt_id]
-                    .iter()
-                    .any(|id| {
-                        id.is_empty()
-                            || id.len() > 64
-                            || !id
-                                .bytes()
-                                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-                    })
-                {
-                    return StatusCode::BAD_REQUEST.into_response();
-                }
                 app.registry.start_rebalance_user_drain(
                     user,
                     cap,
@@ -2490,6 +2503,38 @@ mod tests {
 #[cfg(test)]
 mod resident_movement_request_tests {
     use super::*;
+
+    #[test]
+    fn rebalance_start_parser_distinguishes_legacy_from_null_or_malformed_attempts() {
+        assert!(
+            user_request(br#"{"userId":"fixture","protectResidents":true}"#)
+                .unwrap()
+                .rebalance_attempt
+                .is_none()
+        );
+        for invalid in [
+            serde_json::Value::Null,
+            json!({}),
+            json!({"bootId":"bad boot","startToken":"abcd","attemptId":"abcd"}),
+            json!({"bootId":"abcd","startToken":"","attemptId":"abcd"}),
+        ] {
+            let body = json!({"userId":"fixture","rebalanceAttempt":invalid}).to_string();
+            assert_eq!(
+                user_request(body.as_bytes()).err(),
+                Some(StatusCode::BAD_REQUEST)
+            );
+        }
+        let body = json!({"userId":"fixture","rebalanceAttempt":{
+            "bootId":crate::state::boot_id(),"startToken":"abcd","attemptId":"abcd"
+        }})
+        .to_string();
+        assert!(
+            user_request(body.as_bytes())
+                .unwrap()
+                .rebalance_attempt
+                .is_some()
+        );
+    }
 
     #[test]
     fn return_home_purpose_is_explicit_and_recovery_is_the_default() {
