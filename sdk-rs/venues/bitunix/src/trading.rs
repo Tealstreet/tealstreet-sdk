@@ -2372,6 +2372,11 @@ impl BitunixFutures {
                                 .steps
                                 .iter()
                                 .any(|step| matches!(step.call, Call::CancelSymbol { .. }))
+                            && !live
+                                .job
+                                .steps
+                                .iter()
+                                .any(|step| matches!(step.call, Call::ReconcileReplacement { .. }))
                     }) =>
             {
                 "null"
@@ -2382,7 +2387,7 @@ impl BitunixFutures {
             }
             Err(error) => return self.write_refused(cx, request, &response, error),
         };
-        if matches!(request.step.path, FULL_TPSL | AMEND_FULL) {
+        if request.step.path == FULL_TPSL || request.step.path == AMEND_FULL {
             let object = data.trim_start().starts_with('{');
             let numeric_success = response.body.trim_start().starts_with('{')
                 && serde_json::from_str::<NumericSuccess>(response.body)
@@ -2485,10 +2490,7 @@ impl BitunixFutures {
         };
         // Settings writes record their acceptance here; order writes did above.
         if accepted.is_ok()
-            && matches!(
-                request.step.call,
-                Call::Leverage { .. } | Call::Margin { .. } | Call::Mode { .. }
-            )
+            && request.step.setting()
             && cx
                 .http_write_fact(
                     &request.context,
@@ -3134,16 +3136,13 @@ impl BitunixFutures {
                 self.account.terminal.insert(raw.clone(), cx.now);
                 self.account.full_position_ids.remove(raw);
             }
-            if all || succeeded.contains(raw) {
+            if accepted(raw) {
                 canceled.push(id.clone());
-                // Updating a rowless id ends its kept copy, so that needs trustworthy evidence.
-                if cx.store.order(id).is_some() || accepted(raw) {
-                    cx.store.update_order(id, |row| {
-                        if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
-                            row.status = OrderStatus::Canceled;
-                        }
-                    });
-                }
+                cx.store.update_order(id, |row| {
+                    if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                        row.status = OrderStatus::Canceled;
+                    }
+                });
             }
         }
         // A covered leg ends with its entry, also as a row a CREATE restored before the reply.
@@ -3210,7 +3209,10 @@ impl BitunixFutures {
         } else {
             ids.iter()
                 .zip(&raw_ids)
-                .filter(|(id, _)| canceled.contains(id))
+                .filter(|(_, raw)| {
+                    protection_id.is_none_or(|requested| requested == raw.as_str())
+                        && succeeded.contains(raw)
+                })
                 .map(|(_, raw)| raw.as_str())
                 .collect()
         };

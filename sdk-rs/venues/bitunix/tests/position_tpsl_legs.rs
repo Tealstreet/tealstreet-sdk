@@ -1026,6 +1026,14 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
             200,
             r#"{"code":0,"data":{"successList":[{"orderId":"foreign"}]}}"#,
         ),
+        (
+            200,
+            r#"{"code":0,"data":{"successList":[{"orderId":"pos-tpsl"},{"orderId":"pos-tpsl"}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"successList":[{"orderId":"pos-tpsl"}],"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
+        ),
         (200, r#"{"code":20003,"msg":"business refusal"}"#),
         (200, r#"{"code":20007,"msg":"Order not found"}"#),
         (503, r#"{"code":20007,"msg":"Order not found"}"#),
@@ -1069,6 +1077,29 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
             !actions
                 .iter()
                 .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+        );
+        let error = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Notice(safe_cex_engine::Notice::CommandFailed {
+                    command: 120,
+                    error,
+                }) => Some(error),
+                _ => None,
+            })
+            .unwrap();
+        if status == 503 {
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+            assert_eq!(
+                error.cause_code,
+                Some(safe_cex_engine::ErrorCause::WriteHttp5xx)
+            );
+        } else if body.contains(r#""code":20007"#) || body.contains(r#""code":20003"#) {
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+        }
+        assert_eq!(
+            e.store().order("pos-tpsl__position-1__tp").unwrap().status,
+            OrderStatus::Open
         );
         // Parent remains live and its stream updates still apply.
         let sl = "pos-tpsl__position-1__sl";
