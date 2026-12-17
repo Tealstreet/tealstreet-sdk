@@ -1642,9 +1642,19 @@ impl CommandWrites {
             stream: None,
         })
     }
-    pub(crate) fn validate_independent_origin(&self, id: RequestId) -> Result<(), Error> {
+    pub(crate) fn validate_independent_origin(
+        &self,
+        id: RequestId,
+        allow_partial: bool,
+    ) -> Result<(), Error> {
         let attempt = self.validate_recorded_attempt(id)?;
-        if !matches!(attempt.result, Some(WriteResult::Accepted { .. })) {
+        if !(matches!(attempt.result, Some(WriteResult::Accepted { .. }))
+            || (allow_partial
+                && matches!(
+                    attempt.result,
+                    Some(WriteResult::KnownPartial(_) | WriteResult::PartialUnknown(_))
+                )))
+        {
             return Err(Error::State);
         }
         Ok(())

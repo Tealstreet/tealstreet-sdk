@@ -214,6 +214,7 @@ struct Job {
     amend_verify: Option<Step>,
     amend_fallback: VecDeque<Step>,
     kept_protection: Vec<KeptProtection>,
+    restore_error: Option<Box<VenueError>>,
     /// An amend's replaced original, re-checked when its cancel is finally sent.
     guard: Option<StopGuard>,
     /// The original placed again, unchanged, once its replacement is refused.
@@ -290,6 +291,8 @@ impl StopGuard {
     }
 }
 struct Step {
+    restore_target: Option<Box<Target>>,
+    restore_ready: bool,
     write_index: Option<usize>,
     placement: Option<PlannedPlacement>,
     receipts: Vec<OrderIdentityReceipt>,
@@ -300,6 +303,8 @@ struct Step {
     effect: Effect,
     delay: f64,
 }
+type PlacementRow = (u8, Placement, Order);
+
 #[derive(Clone)]
 struct PlannedPlacement {
     payloads: Vec<Placement>,
@@ -519,6 +524,9 @@ struct Cancel<'a> {
 #[serde(rename_all = "camelCase")]
 struct ResultRow<'a> {
     #[serde(borrow, default, deserialize_with = "nullable_text")]
+    inst_id: Str<'a>,
+
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
     client_order_id: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     order_id: Str<'a>,
@@ -683,10 +691,16 @@ fn cancel_store_ids(
     ids: &[String],
     family: u8,
     real: &str,
+    instrument: &str,
 ) -> Vec<String> {
     let mut out: Vec<String> = store
         .orders()
         .iter()
+        .filter(|order| {
+            store
+                .market(&order.symbol)
+                .is_some_and(|market| market.id == instrument)
+        })
         .filter(|order| match family {
             0 => {
                 (order.id == real && matches!(order.kind, OrderType::Limit | OrderType::Market))
@@ -702,7 +716,14 @@ fn cancel_store_ids(
         })
         .map(|o| o.id.clone())
         .collect();
-    let routed = |id: &str| lost_cancel_route(store, id, ids).is_some_and(|(_, f)| f == family);
+    let routed = |id: &str| {
+        lost_cancel_route(store, id, ids).is_some_and(|(order, f)| {
+            f == family
+                && store
+                    .market(&order.symbol)
+                    .is_some_and(|market| market.id == instrument)
+        })
+    };
     let mut kept: Vec<String> = ids
         .iter()
         .filter(|id| id.split("__").next() == Some(real) && routed(id))
@@ -714,15 +735,21 @@ fn cancel_store_ids(
             if routed(real) {
                 kept.push(real.to_string());
             }
-            kept.extend(
-                legs.into_iter()
-                    .filter(|leg| inline_leg_of(store, leg) == Some(real)),
-            );
+            kept.extend(legs.into_iter().filter(|leg| {
+                inline_leg_of(store, leg) == Some(real)
+                    && store
+                        .lost_order(leg)
+                        .and_then(|order| store.market(&order.symbol))
+                        .is_some_and(|market| market.id == instrument)
+            }));
         }
-        1 => kept.extend(
-            legs.into_iter()
-                .filter(|leg| tpsl_leg_of(store, leg) == Some(real)),
-        ),
+        1 => kept.extend(legs.into_iter().filter(|leg| {
+            tpsl_leg_of(store, leg) == Some(real)
+                && store
+                    .lost_order(leg)
+                    .and_then(|order| store.market(&order.symbol))
+                    .is_some_and(|market| market.id == instrument)
+        })),
         _ => {}
     }
     for id in kept {
@@ -849,6 +876,25 @@ impl Job {
         self.writes = Some(WritePlan::new(elements));
     }
 
+    fn keep_owed_restores(&mut self, error: VenueError) -> bool {
+        let owed = self
+            .steps
+            .iter()
+            .take_while(|step| step.restore_ready)
+            .count();
+        self.steps.truncate(owed);
+        if self.restore_error.is_none()
+            || (error.outcome == Some(Outcome::Unknown)
+                && self
+                    .restore_error
+                    .as_ref()
+                    .is_some_and(|prior| prior.outcome != Some(Outcome::Unknown)))
+        {
+            self.restore_error = Some(Box::new(error));
+        }
+        owed != 0
+    }
+
     fn settle_write(&mut self, index: Option<usize>, results: Vec<ElementResult>) {
         if let (Some(writes), Some(index)) = (&mut self.writes, index) {
             for (offset, result) in results.into_iter().enumerate() {
@@ -909,6 +955,7 @@ impl Job {
             amend_verify: None,
             amend_fallback: VecDeque::new(),
             kept_protection: Vec::new(),
+            restore_error: None,
             guard: None,
             restore: VecDeque::new(),
             restoring: false,
@@ -1009,7 +1056,7 @@ impl Blofin {
         cx: &Cx<'_, Pending>,
         opts: &PlaceOrderOpts,
         source: Option<&account::Source>,
-    ) -> Result<Vec<(u8, Placement, Order)>, String> {
+    ) -> Result<Vec<PlacementRow>, String> {
         // Zero means unset for these fields, as in the TS exchange and the Bybit port.
         let opts = &PlaceOrderOpts {
             price: opts.price.filter(|p| *p != 0.0),
@@ -1396,11 +1443,7 @@ impl Blofin {
             body,
         })
     }
-    fn add_placements(
-        &self,
-        job: &mut Job,
-        rows: Vec<(u8, Placement, Order)>,
-    ) -> Result<(), String> {
+    fn add_placements(&self, job: &mut Job, rows: Vec<PlacementRow>) -> Result<(), String> {
         if !rows.is_empty() {
             job.replacement_targets = job
                 .steps
@@ -1416,6 +1459,8 @@ impl Blofin {
                 .collect();
             for target in job.replacement_targets.iter().filter(|t| t.family == 0) {
                 job.steps.push_back(Step {
+                    restore_target: None,
+                    restore_ready: false,
                     write_index: None,
                     placement: None,
                     receipts: Vec::new(),
@@ -1460,6 +1505,8 @@ impl Blofin {
             let orders = normal_orders[start..start + count].to_vec();
             start += count;
             job.steps.push_back(Step {
+                restore_target: None,
+                restore_ready: false,
                 write_index: None,
                 placement: Some(placement.clone()),
                 receipts,
@@ -1477,6 +1524,8 @@ impl Blofin {
         for (family, payload, receipt, order) in special {
             let placement = Self::placement_write(family, std::slice::from_ref(&payload))?;
             job.steps.push_back(Step {
+                restore_target: None,
+                restore_ready: false,
                 write_index: None,
                 placement: Some(placement.clone()),
                 receipts: vec![receipt],
@@ -1503,7 +1552,7 @@ impl Blofin {
         for id in ids {
             let Some(order) = cx.store.order(id) else {
                 if let Some(target) = self.trading.acknowledged.get(id) {
-                    if seen.insert((target.family, target.id.clone())) {
+                    if seen.insert((target.family, target.inst_id.clone(), target.id.clone())) {
                         // An acknowledged id ends the same rows and copies as a listed one.
                         let store_ids = cancel_store_ids(
                             cx.store,
@@ -1511,6 +1560,7 @@ impl Blofin {
                             ids,
                             target.family,
                             &target.id,
+                            &target.inst_id,
                         );
                         out.push(Target {
                             store_ids,
@@ -1555,10 +1605,10 @@ impl Blofin {
                     .market(&order.symbol)
                     .ok_or("Unknown cancel market")?;
                 let real = id.split("__").next().unwrap_or(id);
-                if seen.insert((family, real.to_string())) {
+                if seen.insert((family, m.id.clone(), real.to_string())) {
                     // Rows and copies sharing the native id end with its answer, never reopened.
                     let store_ids =
-                        cancel_store_ids(cx.store, &self.account.sources, ids, family, real);
+                        cancel_store_ids(cx.store, &self.account.sources, ids, family, real, &m.id);
                     out.push(Target {
                         id: real.to_string(),
                         inst_id: m.id.clone(),
@@ -1609,9 +1659,9 @@ impl Blofin {
             } else {
                 family
             };
-            if seen.insert((family, real.to_string())) {
+            if seen.insert((family, m.id.clone(), real.to_string())) {
                 let store_ids =
-                    cancel_store_ids(cx.store, &self.account.sources, ids, family, real);
+                    cancel_store_ids(cx.store, &self.account.sources, ids, family, real, &m.id);
                 let native_order = if family == 0 {
                     cx.store.order(real).unwrap_or(order)
                 } else {
@@ -1701,6 +1751,14 @@ impl Blofin {
         let Pending::Trade(request) = pending else {
             return Ok(());
         };
+        if let Some(target) = request.step.restore_target.as_deref() {
+            if !request.step.restore_ready || self.replacement_progress(store, target) {
+                return Err(VenueError::new(
+                    "BloFin replacement aborted after execution progress",
+                ));
+            }
+            return Ok(());
+        }
         let Effect::Cancel(targets) = &request.step.effect else {
             return Ok(());
         };
@@ -1777,6 +1835,20 @@ impl Blofin {
                     && source.sl_order_price == survivor.sl_order_price
             })
     }
+    fn replacement_progress(&self, store: &safe_cex_engine::Store, target: &Target) -> bool {
+        let moved = |id: &str| {
+            self.filled_native(id) > target.filled_native
+                || store.order(id).is_some_and(|order| {
+                    order.status == OrderStatus::Closed || order.filled > target.filled
+                })
+        };
+        if target.family == 1 {
+            target.store_ids.iter().any(|id| moved(id))
+        } else {
+            moved(&target.id)
+        }
+    }
+
     /// A stop edit BloFin can make in place: the edited field alone (omitted
     /// fields stay unchanged), then a read that must show exactly that edit.
     /// None when the order's shape has no native edit (the guarded replacement).
@@ -2070,6 +2142,8 @@ impl Blofin {
             return Err("BloFin amend has nothing to change".into());
         }
         let amend = Step {
+            restore_target: None,
+            restore_ready: false,
             write_index: None,
             placement: None,
             receipts: Vec::new(),
@@ -2091,6 +2165,8 @@ impl Blofin {
             delay: 0.0,
         };
         let verify = Step {
+            restore_target: None,
+            restore_ready: false,
             write_index: None,
             placement: None,
             receipts: Vec::new(),
@@ -2450,6 +2526,8 @@ impl Blofin {
             new_sl_trigger_price: (!removing_tp).then_some("0"),
         };
         let amend = Step {
+            restore_target: None,
+            restore_ready: false,
             write_index: None,
             placement: None,
             receipts: Vec::new(),
@@ -2460,6 +2538,8 @@ impl Blofin {
             delay: 0.0,
         };
         let verify = Step {
+            restore_target: None,
+            restore_ready: false,
             write_index: None,
             placement: None,
             receipts: Vec::new(),
@@ -2505,6 +2585,8 @@ impl Blofin {
                     })
                     .collect();
                 job.steps.push_back(Step {
+                    restore_target: None,
+                    restore_ready: false,
                     write_index: None,
                     placement: None,
                     receipts: Vec::new(),
@@ -2525,13 +2607,49 @@ impl Blofin {
             }
         }
     }
+    fn add_confirmed_restores(
+        &self,
+        job: &mut Job,
+        mut preserved: HashMap<(String, String), Vec<PlacementRow>>,
+    ) -> Result<(), String> {
+        if !preserved.is_empty() {
+            let cancels = std::mem::take(&mut job.steps);
+            for cancel in cancels {
+                let Effect::Cancel(targets) = &cancel.effect else {
+                    unreachable!("cancel plan contains only cancel steps");
+                };
+                let restores: Vec<_> = targets
+                    .iter()
+                    .filter(|target| target.family == 1)
+                    .filter_map(|target| {
+                        let key = (target.inst_id.clone(), target.id.clone());
+                        preserved.remove(&key).map(|rows| (target.clone(), rows))
+                    })
+                    .collect();
+                job.steps.push_back(cancel);
+                for (target, rows) in restores {
+                    let mut restore = Job::new(job.command, Intent::Cancel);
+                    self.add_placements(&mut restore, rows)?;
+                    for mut step in restore.steps {
+                        step.restore_target = Some(Box::new(target.clone()));
+                        job.steps.push_back(step);
+                    }
+                }
+            }
+            if !preserved.is_empty() {
+                return Err("BloFin could not match protection to its cancellation".into());
+            }
+        }
+        Ok(())
+    }
+
     fn replacement(
         &self,
         cx: &Cx<'_, Pending>,
         order: &Order,
         price: Option<f64>,
         amount: Option<f64>,
-    ) -> Result<Vec<(u8, Placement, Order)>, String> {
+    ) -> Result<Vec<PlacementRow>, String> {
         if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
             return Err("Cannot amend a terminal BloFin order".into());
         }
@@ -2750,13 +2868,17 @@ impl Blofin {
                     }
                     // Combine an existing opposite full-position leg before writing.
                     let mut cancel_ids = Vec::new();
-                    for (family, p, order) in &mut rows {
-                        if *family != 1 || order.amount != 0.0 {
+                    let mut retained = Vec::new();
+                    let mut preserved = HashMap::new();
+                    for (family, mut p, order) in rows {
+                        if family != 1 || order.amount != 0.0 {
+                            retained.push((family, p, order));
                             continue;
                         }
                         let caller = orders
                             .iter()
                             .any(|o| o.client_order_id.as_ref() == Some(&p.client_order_id));
+                        let mut target = None;
                         for opposite in cx.store.orders().iter().filter(|o| {
                             !matches!(o.status, OrderStatus::Closed | OrderStatus::Canceled)
                                 && o.symbol == order.symbol
@@ -2780,14 +2902,35 @@ impl Blofin {
                                     self.account.sources.get(&opposite.id),
                                 )?;
                             }
-                            job.kept_protection.push(self.keep_protection(opposite)?);
+                            let guard = self.keep_protection(opposite)?;
+                            if target
+                                .replace((
+                                    guard.source.inst_id.clone(),
+                                    guard.source.tpsl_id.clone(),
+                                ))
+                                .is_some()
+                            {
+                                return Err("BloFin found more than one existing protection order for this position".into());
+                            }
+                            job.kept_protection.push(guard);
                             p.protection
                                 .merge_leg(opposite, self.account.sources.get(&opposite.id));
                             cancel_ids.push(opposite.id.clone());
                         }
+                        if let Some(target) = target {
+                            if preserved.insert(target, vec![(family, p, order)]).is_some() {
+                                return Err(
+                                    "BloFin cannot replace the same existing protection twice"
+                                        .into(),
+                                );
+                            }
+                        } else {
+                            retained.push((family, p, order));
+                        }
                     }
                     Self::add_cancels(&mut job, self.cancel_targets(cx, &cancel_ids)?);
-                    self.add_placements(&mut job, rows)?;
+                    self.add_confirmed_restores(&mut job, preserved)?;
+                    self.add_placements(&mut job, retained)?;
                 }
                 Command::CancelOrders { mut ids, .. } => {
                     for (old, new, _) in &self.trading.restored {
@@ -2893,31 +3036,7 @@ impl Blofin {
                         return Ok(job);
                     }
                     Self::add_cancels(&mut job, targets);
-                    if !preserved.is_empty() {
-                        let cancels = std::mem::take(&mut job.steps);
-                        for cancel in cancels {
-                            let Effect::Cancel(targets) = &cancel.effect else {
-                                unreachable!("cancel plan contains only cancel steps");
-                            };
-                            let rows = targets
-                                .iter()
-                                .filter_map(|target| {
-                                    preserved.remove(&(target.inst_id.clone(), target.id.clone()))
-                                })
-                                .flatten()
-                                .collect();
-                            let mut chunk = Job::new(job.command, Intent::Cancel);
-                            chunk.steps.push_back(cancel);
-                            self.add_placements(&mut chunk, rows)?;
-                            job.steps.extend(chunk.steps);
-                            job.replacement_targets.extend(chunk.replacement_targets);
-                        }
-                        if !preserved.is_empty() {
-                            return Err(
-                                "BloFin could not match protection to its cancellation".into()
-                            );
-                        }
-                    }
+                    self.add_confirmed_restores(&mut job, preserved)?;
                     // Preserve the existing native fast path and its cancel/re-place
                     // fallback for the surviving sibling.
                     if let Some((step, verify)) = amend {
@@ -3043,6 +3162,8 @@ impl Blofin {
                     job.join = sides.len() == 2;
                     for side in sides {
                         job.steps.push_back(Step {
+                            restore_target: None,
+                            restore_ready: false,
                             write_index: None,
                             placement: None,
                             receipts: Vec::new(),
@@ -3068,6 +3189,8 @@ impl Blofin {
                         MarginType::Cross
                     };
                     job.steps.push_back(Step {
+                        restore_target: None,
+                        restore_ready: false,
                         write_index: None,
                         placement: None,
                         receipts: Vec::new(),
@@ -3081,6 +3204,8 @@ impl Blofin {
                 }
                 Command::SetPositionMode { hedged, .. } => {
                     job.steps.push_back(Step {
+                        restore_target: None,
+                        restore_ready: false,
                         write_index: None,
                         placement: None,
                         receipts: Vec::new(),
@@ -3151,13 +3276,13 @@ impl Blofin {
         let Some(step) = active.job.steps.pop_front() else {
             return self.finish(cx, active, current);
         };
-        if matches!(step.effect, Effect::Place { .. } | Effect::Verify(_))
-            && active.job.replacement_targets.iter().any(|target| {
-                self.filled_native(&target.id) > target.filled_native
-                    || cx.store.order(&target.id).is_some_and(|o| {
-                        o.status == OrderStatus::Closed || o.filled > target.filled
-                    })
-            })
+        if step.restore_target.is_none()
+            && matches!(step.effect, Effect::Place { .. } | Effect::Verify(_))
+            && active
+                .job
+                .replacement_targets
+                .iter()
+                .any(|target| self.replacement_progress(cx.store, target))
         {
             let error = VenueError::new("BloFin replacement aborted after execution progress");
             return self.end(cx, active, current, error);
@@ -3455,6 +3580,9 @@ impl Blofin {
         mut active: Active,
         current: Option<(&Slot, &Context)>,
     ) {
+        if let Some(error) = active.job.restore_error.take() {
+            return self.end(cx, active, current, *error);
+        }
         // A final Unknown needs the venue's indexed failure terminal; done_plan
         // would otherwise seal directly without its logical outcome rows.
         if active.job.has_unknown() {
@@ -3725,6 +3853,26 @@ impl Blofin {
                     cx.store.invalidate_order_snapshots();
                 }
             }
+            if request.step.restore_target.is_some() {
+                if let Some((index, count)) = active.job.pending_write {
+                    let result = if released {
+                        ElementResult::Unknown {
+                            error: Box::new(error.clone()),
+                        }
+                    } else {
+                        ElementResult::NotSent {
+                            error: Some(Box::new(error.clone())),
+                        }
+                    };
+                    active.job.settle_write(Some(index), vec![result; count]);
+                }
+                if active.job.keep_owed_restores(error.clone()) {
+                    return self.drive(cx, active, At::Data(&request.slot, &request.context));
+                }
+                if let Some(prior) = active.job.restore_error.take() {
+                    error = *prior;
+                }
+            }
             let _ = cx.finish_plan_failed_call(&plan, &request.slot, &request.context);
         }
         self.end(cx, active, None, error);
@@ -3757,6 +3905,8 @@ impl Blofin {
             if read == VerifyRead::Pending && active.job.verify_reads + 1 < VERIFY_READS {
                 active.job.verify_reads += 1;
                 active.job.steps.push_front(Step {
+                    restore_target: None,
+                    restore_ready: false,
                     write_index: None,
                     placement: None,
                     receipts: Vec::new(),
@@ -3968,9 +4118,29 @@ impl Blofin {
             return self.drive(cx, active, At::Data(&request.slot, &request.context));
         }
         let mut reconcile = false;
-        if let Err(error) =
-            self.write_answer(cx, &mut active.job, &request, &response, &mut reconcile)
+        let answer = self.write_answer(cx, &mut active.job, &request, &response, &mut reconcile);
+        let owes_restores = active
+            .job
+            .steps
+            .front()
+            .is_some_and(|step| step.restore_ready);
+        if owes_restores
+            && matches!(request.step.effect, Effect::Cancel(_))
+            && let Err(reason) = cx.plan_independent_cancel_restores(&request.context, 120, 120_000)
         {
+            return self.end(cx, active, current, reason.venue_error());
+        }
+        let answer = match answer {
+            Err(error)
+                if request.step.restore_target.is_some()
+                    || (owes_restores && matches!(request.step.effect, Effect::Cancel(_))) =>
+            {
+                active.job.keep_owed_restores(error);
+                Ok(())
+            }
+            answer => answer,
+        };
+        if let Err(error) = answer {
             if reconcile {
                 self.reconcile_orders(cx);
             }
@@ -4100,7 +4270,12 @@ impl Blofin {
                 let dispatch_failed = reply.code != "0"
                     || match family {
                         0 => rows.iter().any(ResultRow::normal_dispatch_failed),
-                        1 => false,
+                        1 => {
+                            request.step.restore_target.is_some()
+                                && rows
+                                    .iter()
+                                    .any(|row| row.code != "0" || row.tpsl_id.is_empty())
+                        }
                         _ => rows.iter().any(|row| {
                             (!row.code.is_empty() && row.code != "0") || row.algo_id.is_empty()
                         }),
@@ -4298,10 +4473,30 @@ impl Blofin {
                     );
                     return Err(error);
                 }
+                let strict_tpsl = |target: &Target| {
+                    target.family == 1
+                        && job.kept_protection.iter().any(|guard| {
+                            guard.source.tpsl_id == target.id
+                                && guard.source.inst_id == target.inst_id
+                        })
+                };
+                let guarded_chunk = targets.iter().any(strict_tpsl);
+                let mut proof = HashSet::new();
                 let mut matched: Vec<Option<&ResultRow<'_>>> = vec![None; targets.len()];
                 let mut unproven = rows.len() != targets.len();
                 let mut error =
                     unproven.then(|| "BloFin cancellation response count mismatch".to_owned());
+                let names = |row: &ResultRow<'_>, target: &Target| {
+                    (row.inst_id.is_empty() || row.inst_id == target.inst_id)
+                        && match target.family {
+                            0 => row.order_id == target.id,
+                            1 => {
+                                row.tpsl_id == target.id
+                                    || (!strict_tpsl(target) && row.algo_id == target.id)
+                            }
+                            _ => row.algo_id == target.id,
+                        }
+                };
                 for row in &rows {
                     // A gone trigger's one row answers with null identities.
                     let anonymous =
@@ -4309,11 +4504,13 @@ impl Blofin {
                     let found = if anonymous && rows.len() == 1 && targets.len() == 1 {
                         Some(0)
                     } else {
-                        targets.iter().position(|t| match t.family {
-                            0 => row.order_id == t.id,
-                            1 => row.tpsl_id == t.id || row.algo_id == t.id,
-                            _ => row.algo_id == t.id,
-                        })
+                        let mut candidates = targets
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, target)| names(row, target));
+                        candidates
+                            .next()
+                            .and_then(|(index, _)| candidates.next().is_none().then_some(index))
                     };
                     match found {
                         None => {
@@ -4338,7 +4535,18 @@ impl Blofin {
                     .ok_or_else(|| unknown("BloFin cancellation lacks its effect description"))?;
                 let mut maybe_live = false;
                 for (index, (target, row)) in targets.iter().zip(&matched).enumerate() {
+                    let row = row.filter(|row| {
+                        !strict_tpsl(target)
+                            || (row.tpsl_id == target.id
+                                && !row.code.is_empty()
+                                && rows.iter().filter(|row| names(row, target)).count() == 1)
+                    });
                     let Some(row) = row else {
+                        items.push(BatchItem::Native(native(
+                            "",
+                            "Missing exact BloFin cancel acknowledgement",
+                        )));
+                        unproven = true;
                         results.push(ElementResult::Unknown {
                             error: Box::new(unknown("Missing BloFin cancel acknowledgement")),
                         });
@@ -4356,7 +4564,10 @@ impl Blofin {
                     // Each row speaks for itself: code 2 is "partially succeeded".
                     let accepted = row.code == "0"
                         || (reply.code == "0" && row.code.is_empty() && !row.has_unproven_error());
-                    let replacing = !job.replacement_targets.is_empty();
+                    if strict_tpsl(target) && row.code == "0" {
+                        proof.insert((target.inst_id.clone(), target.id.clone()));
+                    }
+                    let replacing = !job.replacement_targets.is_empty() || strict_tpsl(target);
                     if gone && replacing {
                         replacement_already_gone = true;
                         // Nothing to move: the old order ended first, and no replacement goes out.
@@ -4420,6 +4631,22 @@ impl Blofin {
                         error = Some(format!("BloFin cancellation rejected: {}", row.message()));
                     }
                 }
+                if guarded_chunk {
+                    job.steps.retain_mut(|step| {
+                        if let Some(key) = &step.restore_target
+                            && targets.iter().any(|target| {
+                                target.family == 1
+                                    && target.inst_id == key.inst_id
+                                    && target.id == key.id
+                            })
+                        {
+                            step.restore_ready =
+                                proof.contains(&(key.inst_id.clone(), key.id.clone()));
+                            return step.restore_ready;
+                        }
+                        true
+                    });
+                }
                 if unproven || maybe_live {
                     error = Some(UNKNOWN_WRITE.to_owned());
                 }
@@ -4430,7 +4657,7 @@ impl Blofin {
                     error = Some(unknown(error.clone().unwrap_or_default()).message);
                 }
                 job.settle_write(request.write_index, results);
-                if unproven {
+                if unproven && (!guarded_chunk || proof.is_empty()) {
                     let message = error.clone().unwrap_or_default();
                     let _ = cx.http_write_unproven(context, message);
                 } else {
@@ -4444,13 +4671,6 @@ impl Blofin {
                         None,
                     );
                 }
-                let guarded_chunk = targets.iter().any(|target| {
-                    target.family == 1
-                        && job.kept_protection.iter().any(|guard| {
-                            guard.source.tpsl_id == target.id
-                                && guard.source.inst_id == target.inst_id
-                        })
-                });
                 // TS:2445/2488 ignore normal/TP-SL row errors under envelope 0.
                 // Trigger cancellations (:2542) still inspect every row.
                 if !replacement_already_gone

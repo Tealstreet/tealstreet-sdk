@@ -260,7 +260,22 @@ impl<P> Cx<'_, P> {
         timeout_ms: u32,
     ) -> Result<(), Error> {
         self.core()
-            .plan_independent_writes(context, calls, timeout_ms)
+            .plan_independent_writes(context, calls, timeout_ms, false)
+    }
+
+    /// Reserve bounded restoration calls for a cancel whose ACK proves effects.
+    /// The venue must enqueue restoration only for individually confirmed targets.
+    pub fn plan_independent_cancel_restores(
+        &mut self,
+        context: &Context,
+        calls: usize,
+        timeout_ms: u32,
+    ) -> Result<(), Error> {
+        if self.write_intent(context)? != crate::classify::Intent::Cancel {
+            return Err(Error::Invalid);
+        }
+        self.core()
+            .plan_independent_writes(context, calls, timeout_ms, true)
     }
 
     /// Whether this exact engine-issued owner retains bounded independent work.
@@ -320,6 +335,7 @@ impl crate::engine::CoreCx<'_> {
         context: &Context,
         calls: usize,
         timeout_ms: u32,
+        allow_partial: bool,
     ) -> Result<(), Error> {
         self.io.core.request_contexts.validate(context, self.now)?;
         if !self.io.core.independent_write_plans {
@@ -338,7 +354,8 @@ impl crate::engine::CoreCx<'_> {
             .request_contexts
             .owner_entry(context.owner())
             .ok_or(Error::Revoked)?;
-        if owner.intent != Some(crate::classify::Intent::Cancel)
+        if !(owner.intent == Some(crate::classify::Intent::Cancel)
+            || (allow_partial && owner.intent == Some(crate::classify::Intent::Place)))
             || calls == 0
             || calls > 120
             || timeout_ms == 0
@@ -358,7 +375,7 @@ impl crate::engine::CoreCx<'_> {
                 .writes
                 .as_ref()
                 .ok_or(Error::State)?
-                .validate_independent_origin(delivery.attempt.request)?;
+                .validate_independent_origin(delivery.attempt.request, allow_partial)?;
         }
         let bound = owner.context_root().map_or(f64::MAX, Context::deadline);
         #[cfg(feature = "http-plans")]

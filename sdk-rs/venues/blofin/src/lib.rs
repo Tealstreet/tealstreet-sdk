@@ -1081,6 +1081,10 @@ impl Venue for Blofin {
     }
     /// A failed delivery has no body to validate. History and closed positions
     /// keep one leg in flight per query, so the failure belongs to that leg.
+    fn independent_write_plans() -> bool {
+        true
+    }
+
     fn on_http_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
         match pending {
             Pending::PublicTrades(request) => self.public_trades_failed(cx, request, error),

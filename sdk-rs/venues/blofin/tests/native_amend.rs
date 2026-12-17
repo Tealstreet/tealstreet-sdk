@@ -2144,6 +2144,36 @@ fn verified_native_tp_removal_survives_a_sparse_parent_census() {
 }
 
 #[test]
+fn linked_clear_preserves_an_unrelated_native_leg_at_the_synthetic_id() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"12","side":"sell","size":"2","tpTriggerPrice":"67000","state":"live"}]}"#);
+    h.ws(&BRACKET_FRAME.replace(
+        r#""tpslId":"500","side":"sell""#,
+        r#""tpslId":"500","orderId":"12","side":"buy""#,
+    ));
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["500__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","size":"4","tpTriggerPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h));
+    assert_eq!(stored(&h, "12__take_profit").price, 67000.0);
+    assert_eq!(
+        stored(&h, "12__take_profit").status,
+        safe_cex_engine::model::OrderStatus::Open
+    );
+}
+
+#[test]
 fn ordinary_null_size_on_the_stream_preserves_known_quantity() {
     let mut h = Harness::new();
     plain(&mut h, "0", "live", "limit");

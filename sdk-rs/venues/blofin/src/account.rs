@@ -2908,6 +2908,14 @@ impl Blofin {
             parent.tp_type.clear();
         }
         let synthetic = format!("{parent_id}__{suffix}");
+        if !self.account.sources.get(&synthetic).is_some_and(|leg| {
+            leg.inst_id == native.inst_id
+                && leg.order_id == *parent_id
+                && leg.tpsl_id.is_empty()
+                && leg.algo_id.is_empty()
+        }) {
+            return;
+        }
         self.account.amend_fences.remove(&synthetic);
         self.account.source_written.remove(&synthetic);
         self.account.sources.remove(&synthetic);
