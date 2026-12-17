@@ -1354,6 +1354,68 @@ fn a_stale_tpsl_does_not_abort_cancel_all() {
 }
 
 #[test]
+fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
+    for earlier_cancel in [false, true] {
+        let (mut e, _) = startup();
+        if !earlier_cancel {
+            let rows = e
+                .store()
+                .orders()
+                .iter()
+                .filter(|row| row.id.starts_with("protect"))
+                .cloned()
+                .collect();
+            e.store_mut().set_orders(rows);
+        }
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelSymbolOrders {
+                command: 81,
+                symbol: "BTCUSDT".into(),
+            }),
+        );
+        let mut regular_accepted = false;
+        let mut failure = None;
+        let mut sent = requests(&mut e);
+        while let Some(request) = sent.pop() {
+            let response = if request.url.ends_with("/tpsl/cancel_order") {
+                r#"{"code":20007,"msg":"Order not found"}"#
+            } else if request.url.ends_with("/trade/cancel_all_orders") {
+                r#"{"code":20003,"msg":"Sweep refused"}"#
+            } else {
+                assert!(request.url.ends_with("/trade/cancel_orders"));
+                regular_accepted = true;
+                r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#
+            };
+            reply(&mut e, request.id, response);
+            for action in safe_cex_engine::test_support::prepared_now(&mut e) {
+                match action {
+                    Action::Notice(Notice::CommandFailed { command: 81, error }) => {
+                        failure = Some(error)
+                    }
+                    Action::Http(next) if next.method != safe_cex_engine::Method::Get => {
+                        sent.push(next)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(regular_accepted, earlier_cancel);
+        let error = failure.expect("refused final sweep");
+        if earlier_cancel {
+            assert_eq!(error.outcome, None, "{error:?}");
+            assert_eq!(
+                e.store().order("one").unwrap().status,
+                OrderStatus::Canceled
+            );
+        } else {
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+            assert!(error.partial.is_none(), "{error:?}");
+        }
+    }
+}
+
+#[test]
 fn symbol_cancel_hits_the_venue_with_no_order_in_the_store() {
     for answer in [r#"{"code":0}"#, r#"{"code":0,"data":{"successList":[]}}"#] {
         let (mut e, _) = startup();

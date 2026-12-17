@@ -1041,6 +1041,10 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
             200,
             r#"{"code":0,"data":{"successList":[{"orderId":"pos-tpsl"}],"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
         ),
+        (
+            200,
+            r#"{"code":0,"data":{"failureList":[{"errorCode":20003},{"errorCode":20003}]}}"#,
+        ),
         (200, r#"{"code":20003,"msg":"business refusal"}"#),
         (200, r#"{"code":20007,"msg":"Order not found"}"#),
         (503, r#"{"code":20007,"msg":"Order not found"}"#),
@@ -1095,7 +1099,9 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
                 _ => None,
             })
             .unwrap();
-        if status == 503 {
+        if body.contains(r#""failureList":[{"errorCode":20003}"#) {
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+        } else if status == 503 {
             assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
             assert_eq!(
                 error.cause_code,
@@ -1131,5 +1137,33 @@ fn colliding_display_id_is_not_a_parent_for_leg_add() {
         e.store()
             .order(&format!("{collision}__position-2__tp"))
             .is_none()
+    );
+}
+
+#[test]
+fn attributable_single_protection_cancel_failure_stays_rejected() {
+    let (mut e, _) = with_full_stop(true);
+    e.handle(
+        101.,
+        Event::Command(Command::CancelOrders {
+            command: 121,
+            ids: vec!["pos-tpsl".into()],
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let cancel = drive(&mut e, actions, SL_ONLY)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/cancel_order"))
+        .unwrap();
+    reply(
+        &mut e,
+        cancel.id,
+        r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 121, error }) if error.outcome == Some(safe_cex_engine::Outcome::Rejected))), "{actions:?}");
+    assert_eq!(
+        e.store().order("pos-tpsl").unwrap().status,
+        OrderStatus::Open
     );
 }

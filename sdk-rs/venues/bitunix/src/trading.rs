@@ -1710,8 +1710,12 @@ impl BitunixFutures {
                 let policy = SerialPolicy {
                     credential: Some(credential),
                     pacing: None,
-                    // Native fails a refused job; it never completes `done []`.
-                    refusals_complete: false,
+                    // A symbol sweep may skip a definitively absent protection.
+                    refusals_complete: live
+                        .job
+                        .steps
+                        .iter()
+                        .any(|step| matches!(step.call, Call::CancelSymbol { .. })),
                 };
                 let (plan, slot) = cx
                     .admit_serial_plan(&live.preflight, next, policy)
@@ -2359,7 +2363,7 @@ impl BitunixFutures {
         // then stop on a rejected or malformed sibling.
         cx.store.invalidate_order_snapshots();
         let (data, skipped_cancel) = match error::response_data(&response, true) {
-            Ok(data) => (data, false),
+            Ok(data) => (data, None),
             // A symbol sweep can skip an already absent row, with no sibling to recreate.
             Err(error)
                 if request.step.path == CANCEL_TPSL
@@ -2379,11 +2383,11 @@ impl BitunixFutures {
                                 .any(|step| matches!(step.call, Call::ReconcileReplacement { .. }))
                     }) =>
             {
-                ("null", true)
+                ("null", Some(error.message))
             }
             // Its documented answer carries only the code, which already read 0 here.
             Err(error) if request.step.path == CANCEL_ALL && error.message == error::NO_DATA => {
-                ("null", false)
+                ("null", None)
             }
             Err(error) => return self.write_refused(cx, request, &response, error),
         };
@@ -2431,7 +2435,28 @@ impl BitunixFutures {
                 clients,
                 batch: true,
             } => self.batch_answer(cx, &request, data, clients.len()),
-            Call::Cancel { .. } if skipped_cancel => Self::record(cx, &request, Ok(Vec::new())),
+            Call::Cancel { .. } if skipped_cancel.is_some() => cx
+                .classify_write(
+                    &request.context,
+                    &codes::BITUNIX,
+                    Some(&Native {
+                        code: NativeCode::Int(20007),
+                        message: "",
+                    }),
+                    skipped_cancel.expect("skipped cancel message"),
+                )
+                .and_then(|fact| {
+                    cx.http_write_fact(
+                        &request.context,
+                        WriteFact::Failed {
+                            fact,
+                            known_effects: false,
+                        },
+                        None,
+                    )
+                })
+                .map(drop)
+                .map_err(|_| None),
             Call::Cancel { ids, covered, .. } => {
                 self.cancel_answer(cx, &request, &response, data, ids, covered)
             }
@@ -3303,7 +3328,13 @@ impl BitunixFutures {
                 report.record(id, result);
             }
         }
-        if malformed {
+        if malformed
+            || protection_id.is_some_and(|requested| {
+                failures
+                    .iter()
+                    .any(|failure| failure.order_id.as_ref() != requested)
+            })
+        {
             items.push(BatchItem::Accepted(""));
         }
         // A sweep has no caller list to count against: its rows are the answer.
