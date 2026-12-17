@@ -1720,6 +1720,98 @@ mod resident_movement_guard_tests {
         }
     }
 
+    fn inventory_token(users: &Users, user: &str) -> String {
+        let list = users.list().unwrap();
+        let row = list["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["userId"] == user)
+            .unwrap();
+        row["rebalanceStartToken"].as_str().unwrap().to_owned()
+    }
+
+    fn rebalance_attempt(token: &str) -> RebalanceAttempt {
+        RebalanceAttempt {
+            boot_id: "boot".into(),
+            start_token: token.into(),
+            attempt_id: "attempt".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_foreign_or_idle_latch_that_came_and_went_invalidates_an_earlier_inventory_token() {
+        let ttl = Duration::from_secs(20);
+        for foreign in ["operator", "idle-cancelled", "idle-expired"] {
+            let users = Users::default();
+            let socket = users.reserve_socket("fixture").unwrap();
+            let token = inventory_token(&users, "fixture");
+            drop(socket);
+            let drain = match foreign {
+                "operator" => users.start("fixture", DEFAULT_CAP_MS),
+                _ => users.idle_release("fixture", "foreign", ttl).unwrap(),
+            };
+            let latched = users.list().unwrap();
+            assert!(latched["users"][0]["rebalanceStartToken"].is_null());
+            assert_eq!(latched["users"][0]["drain"]["drainId"], drain["drainId"]);
+            if foreign == "idle-expired" {
+                tokio::time::advance(ttl).await;
+                tokio::task::yield_now().await;
+            } else {
+                assert!(users.cancel("fixture", drain["drainId"].as_str().unwrap()));
+            }
+            assert!(users.status("fixture")["drainId"].is_null());
+            assert_eq!(
+                users.start_rebalance(
+                    "fixture",
+                    DEFAULT_CAP_MS,
+                    false,
+                    rebalance_attempt(&token),
+                    || false
+                ),
+                Err("stale-start-token"),
+                "{foreign}"
+            );
+            assert!(users.status("fixture")["drainId"].is_null());
+            // An idle user with no socket is not in the inventory, so it gets no new token.
+            let _socket = users.reserve_socket("fixture").unwrap();
+            let fresh = inventory_token(&users, "fixture");
+            assert_ne!(fresh, token);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_protected_refusal_installs_nothing_and_keeps_the_token_for_a_later_retry() {
+        for refusal in ["live-socket", "delegated-resident"] {
+            let users = Users::default();
+            let mut socket = Some(users.reserve_socket("fixture").unwrap());
+            let token = inventory_token(&users, "fixture");
+            let resident = refusal == "delegated-resident";
+            if resident {
+                socket = None;
+            }
+            let start = |resident| {
+                users.start_rebalance(
+                    "fixture",
+                    DEFAULT_CAP_MS,
+                    true,
+                    rebalance_attempt(&token),
+                    move || resident,
+                )
+            };
+            assert_eq!(start(resident), Err(refusal));
+            assert!(users.status("fixture")["drainId"].is_null());
+            if socket.is_some() {
+                assert_eq!(inventory_token(&users, "fixture"), token);
+            }
+            drop(socket);
+            assert!(
+                start(false).is_ok(),
+                "{refusal}: the same token succeeds once clear"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn rebalance_start_replays_only_the_same_intent_and_cannot_recreate_after_cancel() {
         let users = Users::default();

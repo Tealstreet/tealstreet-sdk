@@ -2089,9 +2089,10 @@ mod tests {
         assert!(!state.fenced);
     }
 
-    #[tokio::test]
-    async fn idle_release_uses_real_access_proofs_and_socket_admission_and_admin_cancel() {
-        let registry = crate::accounts::tests::registry();
+    /// The real routes on a loopback listener, so admin and proof routes see an on-box peer.
+    async fn serve_fixture(
+        registry: Arc<crate::accounts::Registry>,
+    ) -> (Arc<App>, SocketAddr, tokio::task::JoinHandle<()>) {
         let ttl = Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS);
         let app = Arc::new(App {
             registry: registry.clone(),
@@ -2133,6 +2134,95 @@ mod tests {
             .await
             .unwrap();
         });
+        (app, address, server)
+    }
+
+    #[tokio::test]
+    async fn rebalance_start_over_http_advertises_its_contract_and_maps_refusals() {
+        let registry = crate::accounts::tests::registry();
+        let (_app, address, server) = serve_fixture(registry.clone()).await;
+        let client = reqwest::Client::new();
+        let post = |path: &str, body: serde_json::Value| {
+            client
+                .post(format!("http://{address}{path}"))
+                .body(body.to_string())
+                .send()
+        };
+        let socket = registry.user_drains.reserve_socket("u").unwrap();
+        let inventory: serde_json::Value = post("/admin/users", json!({}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inventory["rebalanceStartV1"], true);
+        let boot = registry.router_leases.boot_id();
+        assert_eq!(inventory["bootId"], boot);
+        let token = inventory["users"][0]["rebalanceStartToken"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        drop(socket);
+        let start = |attempt: serde_json::Value| {
+            post(
+                "/admin/user-drain/start",
+                json!({"userId":"u","rebalanceAttempt":attempt}),
+            )
+        };
+        let attempt =
+            |boot: &str, id: &str| json!({"bootId":boot,"startToken":token,"attemptId":id});
+        for invalid in [
+            serde_json::Value::Null,
+            json!({}),
+            attempt("not a boot", "abcd"),
+        ] {
+            assert_eq!(
+                start(invalid).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let status = post(
+            "/admin/user-drain/status",
+            json!({"userId":"u","rebalanceAttempt":attempt(&boot, "abcd")}),
+        );
+        assert_eq!(status.await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let restarted = start(attempt("00000000-0000-4000-8000-000000000000", "abcd"))
+            .await
+            .unwrap();
+        assert_eq!(restarted.status(), StatusCode::CONFLICT);
+        let restarted: serde_json::Value = restarted.json().await.unwrap();
+        assert_eq!(restarted["reason"], "source-restarted");
+        assert!(registry.user_drains.status("u")["drainId"].is_null());
+        let started = start(attempt(&boot, "abcd")).await.unwrap();
+        assert_eq!(started.status(), StatusCode::OK);
+        let started: serde_json::Value = started.json().await.unwrap();
+        let replayed: serde_json::Value = start(attempt(&boot, "abcd"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(replayed["drainId"], started["drainId"]);
+        let foreign = start(attempt(&boot, "ef01")).await.unwrap();
+        assert_eq!(foreign.status(), StatusCode::CONFLICT);
+        let foreign: serde_json::Value = foreign.json().await.unwrap();
+        assert_eq!(foreign["reason"], "already-draining");
+        let latched: serde_json::Value = post("/admin/users", json!({}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(latched["users"][0]["rebalanceStartToken"].is_null());
+        assert_eq!(latched["users"][0]["drain"]["drainId"], started["drainId"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_release_uses_real_access_proofs_and_socket_admission_and_admin_cancel() {
+        let registry = crate::accounts::tests::registry();
+        let ttl = Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS);
+        let (app, address, server) = serve_fixture(registry.clone()).await;
         let client = reqwest::Client::new();
         let url = format!("http://{address}/proof/user-idle-release");
         let request = json!({"userId":"u","requestId":"12345678-1234-4234-8234-123456789abc"});
