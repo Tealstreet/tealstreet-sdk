@@ -151,7 +151,7 @@ const fn gone(code: i64) -> Row {
 
 #[derive(Default)]
 pub(crate) struct Trading {
-    acknowledged: HashMap<String, Target>,
+    acknowledged: HashMap<(u8, String, String), Target>,
     /// Commands behind the active job, each a Preflight parked with no I/O.
     queue: VecDeque<Queued>,
     active: Option<Active>,
@@ -1556,11 +1556,30 @@ impl Blofin {
         Ok(())
     }
     fn cancel_targets(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Vec<Target>, String> {
+        self.cancel_targets_for_market(cx, ids, None)
+    }
+
+    fn cancel_targets_for_market(
+        &self,
+        cx: &Cx<'_, Pending>,
+        ids: &[String],
+        instrument: Option<&str>,
+    ) -> Result<Vec<Target>, String> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for id in ids {
-            let Some(order) = cx.store.order(id) else {
-                if let Some(target) = self.trading.acknowledged.get(id) {
+            let mut acknowledged = self.trading.acknowledged.values().filter(|target| {
+                target.id == *id && instrument.is_none_or(|inst| target.inst_id == inst)
+            });
+            let route = acknowledged.next();
+            if acknowledged.next().is_some() {
+                return Err("BloFin cancellation ID is ambiguous across native orders".into());
+            }
+            let Some(order) = cx.store.order(id).filter(|order| {
+                instrument
+                    .is_none_or(|inst| cx.store.market(&order.symbol).is_some_and(|m| m.id == inst))
+            }) else {
+                if let Some(target) = route {
                     if seen.insert((target.family, target.inst_id.clone(), target.id.clone())) {
                         // An acknowledged id ends the same rows and copies as a listed one.
                         let store_ids = cancel_store_ids(
@@ -1939,10 +1958,14 @@ impl Blofin {
 
     fn replacement_progress(&self, store: &safe_cex_engine::Store, target: &Target) -> bool {
         let moved = |id: &str| {
-            self.filled_native(id) > target.filled_native
+            store.order(id).is_none_or(|order| {
+                store
+                    .market(&order.symbol)
+                    .is_some_and(|market| market.id == target.inst_id)
+            }) && (self.filled_native(id) > target.filled_native
                 || store.order(id).is_some_and(|order| {
                     order.status == OrderStatus::Closed || order.filled > target.filled
-                })
+                }))
         };
         if target.family == 1 {
             target.store_ids.iter().any(|id| moved(id))
@@ -2915,11 +2938,13 @@ impl Blofin {
     /// Root first: the Preflight exists before validation, so every refusal is
     /// its own NotSent terminal. A command behind a live job parks in FIFO order.
     fn enter_trade(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
-        self.trading.acknowledged.retain(|id, _| {
-            !cx.store
-                .orders()
-                .iter()
-                .any(|o| o.id == *id || o.parent_id.as_ref() == Some(id))
+        self.trading.acknowledged.retain(|(_, instrument, id), _| {
+            !cx.store.orders().iter().any(|o| {
+                cx.store
+                    .market(&o.symbol)
+                    .is_some_and(|m| m.id == *instrument)
+                    && (o.id == *id || o.parent_id.as_ref() == Some(id))
+            })
         });
         let policy = PreflightPolicy {
             purpose: PreflightPurpose::WriteAfterReads,
@@ -3220,10 +3245,14 @@ impl Blofin {
                                 .filter(|(_, t)| {
                                     cx.store.market(&symbol).is_some_and(|m| m.id == t.inst_id)
                                 })
-                                .map(|(id, _)| id.clone()),
+                                .map(|(_, target)| target.id.clone()),
                         )
                         .collect::<Vec<_>>();
-                    Self::add_cancels(&mut job, self.cancel_targets(cx, &ids)?);
+                    let instrument = cx.store.market(&symbol).map(|market| market.id.as_str());
+                    Self::add_cancels(
+                        &mut job,
+                        self.cancel_targets_for_market(cx, &ids, instrument)?,
+                    );
                 }
                 Command::AmendOrder {
                     id, price, amount, ..
@@ -4529,6 +4558,13 @@ impl Blofin {
                                     })
                             })
                         });
+                    let ambiguous_route = restoring_protection
+                        && self.trading.acknowledged.values().any(|target| {
+                            target.family == 1
+                                && target.id == *id
+                                && (target.inst_id == *inst_id
+                                    || (row.inst_id.is_empty() && row.client_order_id.is_empty()))
+                        });
                     if refused && !gone && !foreign {
                         items.push(BatchItem::Native(native(&row.code, row.message())));
                         results.push(failed_element(
@@ -4541,6 +4577,7 @@ impl Blofin {
                         error = Some(format!("BloFin placement rejected: {}", row.message()));
                     } else if foreign
                         || collides
+                        || ambiguous_route
                         || (restoring_protection
                             && (row.code != "0"
                                 || !safe_cex_engine::request_context::write_identity_fits(id)
@@ -4659,7 +4696,7 @@ impl Blofin {
                     }
                     if cx.store.order(&id).is_none() {
                         self.trading.acknowledged.insert(
-                            id.clone(),
+                            (*family, inst_id.clone(), id.clone()),
                             Target {
                                 id: id.clone(),
                                 inst_id: inst_id.clone(),
@@ -4868,7 +4905,11 @@ impl Blofin {
                         items.push(BatchItem::Native(native(&row.code, row.message())));
                     }
                     if gone || accepted {
-                        self.trading.acknowledged.remove(&target.id);
+                        self.trading.acknowledged.remove(&(
+                            target.family,
+                            target.inst_id.clone(),
+                            target.id.clone(),
+                        ));
                         cx.store.invalidate_order_snapshots();
                         if target.family != 1 {
                             self.remember_terminal(&target.id);

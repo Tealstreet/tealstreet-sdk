@@ -2493,6 +2493,9 @@ impl Blofin {
                                 | "partially_canceled"
                                 | "order_failed"
                         );
+                        if native && row.state == "effective" {
+                            self.note_protection_execution(&source);
+                        }
                         let prior_id = if native {
                             ["take_profit", "stop_loss"]
                                 .into_iter()
@@ -2628,16 +2631,20 @@ impl Blofin {
                                 prior.map(|(_, prior)| prior),
                                 self.account.source_writes,
                             );
-                            if native && row.state == "effective" {
-                                self.note_protection_execution(&source);
-                            }
                             self.retain_terminal_amend_source(&source, None);
                         }
                         if native {
                             row.tp_trigger_price = Some(Number(source.tp));
                             row.sl_trigger_price = Some(Number(source.sl));
                         }
-                        let orders = self.map_orders(cx, &row);
+                        let mut orders = self.map_orders(cx, &row);
+                        if native {
+                            orders.retain(|order| {
+                                cx.store
+                                    .order(&order.id)
+                                    .is_none_or(|known| known.symbol == order.symbol)
+                            });
+                        }
                         if filled.is_some_and(|qty| qty.0 == 0.0)
                             && let Some(order) = orders.first()
                             && matches!(order.kind, OrderType::Limit | OrderType::Market)

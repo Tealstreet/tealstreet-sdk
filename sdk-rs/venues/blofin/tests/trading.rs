@@ -3135,7 +3135,7 @@ fn private_cancel_before_exact_ack_retains_owed_stop() {
 
 #[test]
 fn restore_ack_with_cross_market_id_needs_market_or_caller_evidence() {
-    for identified in [false, true] {
+    for (identified, listed) in [(false, true), (true, true), (false, false), (true, false)] {
         let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
         let mut eth = instruments["data"][0].clone();
         eth["instId"] = "ETH-USDT".into();
@@ -3144,7 +3144,18 @@ fn restore_ack_with_cross_market_id_needs_market_or_caller_evidence() {
         let mut h = Harness::with_instruments(&instruments.to_string());
         h.open_private();
         h.seed();
-        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"ETH-USDT","tpslId":"191","side":"sell","size":"4","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+        if listed {
+            h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"ETH-USDT","tpslId":"191","side":"sell","size":"4","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+        } else {
+            place(
+                &mut h,
+                r#"[{"symbol":"ETHUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}]"#,
+            );
+            h.reply(
+                "order-tpsl",
+                r#"{"code":"0","data":{"tpslId":"191","code":"0"}}"#,
+            );
+        }
         h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
         place_full_position_tp(&mut h);
         h.reply(
@@ -3165,17 +3176,48 @@ fn restore_ack_with_cross_market_id_needs_market_or_caller_evidence() {
                 Some(safe_cex_engine::Outcome::Unknown)
             );
         }
-        assert_eq!(
-            h.e.store().order("191__stop_loss").unwrap().symbol,
-            "ETHUSDT"
-        );
+        if listed {
+            assert_eq!(
+                h.e.store().order("191__stop_loss").unwrap().symbol,
+                "ETHUSDT"
+            );
+        } else {
+            let instruments: &[&str] = if identified {
+                &["ETH", "BTC"]
+            } else {
+                &["ETH"]
+            };
+            for market in instruments {
+                h.handle(
+                    h.now,
+                    Event::Command(Command::CancelSymbolOrders {
+                        command: 8,
+                        symbol: format!("{market}USDT"),
+                    }),
+                );
+                h.collect();
+                let cancel = h.take("cancel-tpsl");
+                let payload: serde_json::Value =
+                    serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
+                assert_eq!(payload[0]["instId"], format!("{market}-USDT"));
+                h.respond(
+                    cancel,
+                    r#"{"code":"0","data":[{"tpslId":"191","code":"0"}]}"#,
+                );
+            }
+        }
     }
 }
 
 #[test]
 fn sparse_effective_frame_after_cancel_ack_fences_owed_restore() {
     for (adding, same_market) in [(true, true), (false, true), (true, false), (false, false)] {
-        let mut h = Harness::new();
+        let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+        let mut eth = instruments["data"][0].clone();
+        eth["instId"] = "ETH-USDT".into();
+        eth["baseCurrency"] = "ETH".into();
+        instruments["data"].as_array_mut().unwrap().push(eth);
+        let mut h = Harness::with_instruments(&instruments.to_string());
         h.open_private();
         h.seed();
         if adding {
@@ -3196,7 +3238,19 @@ fn sparse_effective_frame_after_cancel_ack_fences_owed_restore() {
         }
         let market = if same_market { "BTC-USDT" } else { "ETH-USDT" };
         let id = if adding { 91 } else { 92 };
-        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"{market}","tpslId":"{id}","state":"effective"}}]}}"#));
+        if adding && same_market {
+            h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"ETH-USDT","tpslId":"91","side":"sell","size":"4","tpTriggerPrice":"65000","state":"live"}]}"#);
+            assert_eq!(
+                h.e.store().order("91__take_profit").unwrap().symbol,
+                "ETHUSDT"
+            );
+        }
+        let geometry = if same_market {
+            ""
+        } else {
+            r#","side":"sell","size":"4","slTriggerPrice":"54000""#
+        };
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"{market}","tpslId":"{id}","state":"effective"{geometry}}}]}}"#));
         resume_after(&mut h, 1000.0);
         if !adding {
             h.reply(
