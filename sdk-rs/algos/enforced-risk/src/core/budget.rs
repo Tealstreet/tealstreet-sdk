@@ -73,6 +73,11 @@ pub fn read_enforced_risk_budget(
         },
     );
     let committed_loss = listed_committed_loss(book, side, policy, &position, &model, None);
+    let committed_loss = if committed_loss.is_finite() {
+        committed_loss
+    } else {
+        exact_closer_committed_loss(book, side, policy, &position, None).unwrap_or(committed_loss)
+    };
     let bounded = committed_loss.is_finite();
     let mut available_size = None;
     let mut available_size_is_lower_bound = None;
@@ -237,6 +242,31 @@ pub(crate) fn listed_committed_loss(
     } else {
         model.committed_loss
     }
+}
+
+/// The worst finite loss across the exact worlds used for same-size closer proofs.
+pub(crate) fn exact_closer_committed_loss(
+    book: &Book,
+    side: PositionSide,
+    policy: &EnforcedPolicy,
+    position: &SidePosition,
+    stop_override: Option<&StopOverride>,
+) -> Option<f64> {
+    let exact = exact_venue_worlds(
+        book,
+        side,
+        policy,
+        position,
+        ExactOptions {
+            stop_override,
+            closer_terms: true,
+            ..ExactOptions::default()
+        },
+    )?;
+    if exact.worlds.is_empty() || exact.worlds.iter().any(|world| !world.loss.is_finite()) {
+        return None;
+    }
+    Some(math_max_of(exact.worlds.iter().map(|world| world.loss)))
 }
 
 /// TS: readEnforcedRiskVenueFloor. The trade's venue floor as the book stands; null when unmodelled.
