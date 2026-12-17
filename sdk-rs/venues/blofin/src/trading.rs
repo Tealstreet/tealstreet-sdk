@@ -2012,20 +2012,6 @@ impl Blofin {
         else {
             return Ok(());
         };
-        for target in targets.iter().filter(|target| target.family == 0) {
-            if self
-                .listed_cancel_scopes(store, &target.id)
-                .any(|(family, market, order)| {
-                    family == target.family
-                        && market == target.inst_id
-                        && order.client_order_id != target.caller
-                })
-            {
-                return Err(VenueError::new(
-                    "BloFin cancel target changed before release",
-                ));
-            }
-        }
         for expected in &active.job.alias_targets {
             if !targets.iter().any(|target| {
                 target.family == expected.family
@@ -2061,6 +2047,20 @@ impl Blofin {
             {
                 return Err(VenueError::new(
                     "BloFin restored cancel target changed before release",
+                ));
+            }
+        }
+        for target in targets.iter().filter(|target| target.family == 0) {
+            if self
+                .listed_cancel_scopes(store, &target.id)
+                .any(|(family, market, order)| {
+                    family == target.family
+                        && market == target.inst_id
+                        && order.client_order_id != target.caller
+                })
+            {
+                return Err(VenueError::new(
+                    "BloFin cancel target changed before release",
                 ));
             }
         }

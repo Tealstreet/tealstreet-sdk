@@ -412,6 +412,7 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
         "foreign_original",
         "foreign_native",
         "retained_foreign_leg",
+        "repeat_terminal",
     ] {
         let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
         let mut eth = instruments["data"][0].clone();
@@ -438,6 +439,14 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
         &format!(r#"{{"code":"0","data":[{{"orderId":"13","clientOrderId":"{client}","code":"0","msg":null}}]}}"#),
     );
         h.e.store_mut().remove_orders(&["12", "12__stop_loss"]);
+        if mode == "repeat_terminal" {
+            let mut order = old_entry.clone();
+            order.id = "13".into();
+            order.client_order_id = Some(client.clone());
+            order.status = safe_cex_engine::model::OrderStatus::Open;
+            h.e.store_mut().set_orders(vec![order]);
+        }
+
         if mode == "reused" {
             let mut replacement = old_projection;
             replacement.price += 100.0;
@@ -543,6 +552,27 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
                 .iter()
                 .all(|request| !request.url.ends_with("/cancel-tpsl"))
         );
+        if mode == "repeat_terminal" {
+            h.respond(
+                cancel,
+                r#"{"code":"0","data":[{"orderId":"13","code":"0"}]}"#,
+            );
+            let before = h.requests.len();
+            h.handle(
+                h.now,
+                Event::Command(Command::CancelOrders {
+                    command: 9,
+                    ids: vec!["12__stop_loss".into()],
+                }),
+            );
+            h.collect();
+            assert_eq!(h.failures.len(), 1);
+            assert!(
+                h.requests[before..]
+                    .iter()
+                    .all(|(_, path)| !path.ends_with("/cancel-batch-orders"))
+            );
+        }
     }
 }
 

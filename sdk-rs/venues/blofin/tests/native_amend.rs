@@ -3039,3 +3039,21 @@ fn terminal_amend_readback_cannot_close_a_replacement_caller() {
         assert_eq!(limit_status(&h), safe_cex_engine::model::OrderStatus::Open);
     }
 }
+
+#[test]
+fn filled_resize_readback_publishes_the_verified_quantity() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, None, Some(12.0));
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.reply(
+        "order-detail",
+        r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"12","state":"filled"}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h));
+    assert_eq!(
+        limit_status(&h),
+        safe_cex_engine::model::OrderStatus::Closed
+    );
+    assert_eq!(stored(&h, "12").amount, 0.012);
+}
