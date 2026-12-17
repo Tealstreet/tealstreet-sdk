@@ -881,3 +881,30 @@ it.each([
     expect(legacy).toMatchObject({ kind: 'price', sentSize: unrestrictedSize });
   },
 );
+
+it.each([
+  { side: Long, price: 2.189, floor: undefined },
+  { side: Short, price: 2.211, floor: undefined },
+  { side: Long, price: 2.189, floor: 0.5 },
+  { side: Short, price: 2.211, floor: 0.5 },
+])('keeps an exact $side floor on its price tick ($floor)', ({ side, price, floor }) => {
+  const market = {
+    ...enforcedRiskBook().ctx.market,
+    precision: { amount: 1, price: 0.001 },
+    takerFee: 0,
+  };
+  const book = enforcedRiskBook({
+    ...kept(side, 1, 2.2),
+    market,
+    referencePrice: 2.2,
+    bufferBps: 0,
+    maxLoss: { kind: 'amount', value: 0.023 },
+  });
+  if (book.policy.kind !== 'enforced') throw new Error('expected an enforced policy');
+  const legs = [{ price: 2.2, nativeSize: 1, marketFilled: true }];
+  const onTick = { ...book, policy: { ...book.policy, minStopDistancePct: floor } };
+  expect(autoStopOpening(onTick, side, legs)).toMatchObject({ kind: 'price', sentSize: 1, price });
+
+  const betweenTicks = { ...book, policy: { ...book.policy, minStopDistancePct: 0.50001 } };
+  expect(autoStopOpening(betweenTicks, side, legs)).toMatchObject({ kind: 'none', reason: 'noFit' });
+});

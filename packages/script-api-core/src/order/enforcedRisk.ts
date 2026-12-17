@@ -4245,8 +4245,16 @@ const autoStopAddFloor = (book: EnforcedRiskBook, side: PositionSide) => {
   const distance = reference * (percent / 100);
   const isLong = side === PositionSide.Long;
   const bound = isLong ? reference - distance : reference + distance;
+  const nearest = roundToNearestMultiple(bound, tick);
+  const tolerance = Math.min(tick / 8, 2 * Number.EPSILON * Math.max(reference, bound));
+  // A decimal floor on the grid can land a couple of floating-point steps off it.
   const rounded = isLong ? roundDownToMultiple(bound, tick) : roundUpToMultiple(bound, tick);
-  const price = isLong && rounded > bound ? firstTickPast(rounded, tick, true) : rounded;
+  const price =
+    Math.abs(nearest - bound) <= tolerance
+      ? nearest
+      : isLong && rounded > bound
+        ? firstTickPast(rounded, tick, true)
+        : rounded;
   const marketTick = firstTickPast(reference, tick, isLong);
   return (isLong ? price < marketTick : price > marketTick) ? { price, percent } : undefined;
 };
