@@ -5400,3 +5400,28 @@ Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
 | Module | Measured B | Previous cap B | New cap B | Reserve B |
 | --- | ---: | ---: | ---: | ---: |
 | BloFin | 2401811 | 2387968 | 2412544 | 10733 |
+
+## 2026-12-18 — TEAL-755 BloFin cancel and restoration fences (#4397)
+
+Rust SDK run 50126905825 at PR head `1043dceb9b2401617568437458d7539ab6471bf8`
+measured the BloFin family at 2,463,638 B in the
+[family job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50126905825/job/154564645346)
+and the
+[replay measurement job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50126905825/job/154564646230),
+whose web and Node modules share SHA-256
+`e52c9345612fefcd89647e5b92bf59120b2d1aed7522c6794f550c23ca55d737`. The
+[combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50126905825/job/154564643452)
+and
+[replay combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50126905825/job/154564643370)
+jobs both measured 19,920,195 B with SHA-256
+`37924a70ca6f7fc683220a735ae64009676bbfa3a8aaf1aec2e1096f92a85a8f`.
+
+The 61,827 B BloFin increase over the 2,401,811 B measured at `263db79` covers
+the guarded cancel, restoration and survivor-only placement fences, scoped
+cancel routes and per-caller amend, restoration and execution evidence. Rule 17
+adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2463638 | 2412544 | 2473984 | 10346 |
+| combined | 19920195 | 19856384 | 19931136 | 10941 |
