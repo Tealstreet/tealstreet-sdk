@@ -124,7 +124,7 @@ describe('unavailable shared storage', () => {
     allowed = true;
     await vi.advanceTimersByTimeAsync(30_000);
     await a.response(ORIGIN, 200, '');
-    expect(opened).toHaveBeenCalledOnce();
+    expect(opened.mock.calls.filter(([name]) => name === 'safe-cex-hyperliquid-info-budget')).toHaveLength(1);
   });
 
   const stalledTransaction = () =>
@@ -1435,7 +1435,12 @@ describe('mid-session storage degradation', () => {
     const budget = client();
     await budget.response(ORIGIN, 200, '');
     const stalled = { objectStore: () => ({ get: () => ({}) }), abort: vi.fn() };
-    vi.spyOn(IDBDatabase.prototype, 'transaction').mockReturnValue(stalled as unknown as IDBTransaction);
+    const original = IDBDatabase.prototype.transaction;
+    vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (this: IDBDatabase, ...args) {
+      return this.name === 'safe-cex-hyperliquid-info-budget'
+        ? (stalled as unknown as IDBTransaction)
+        : original.apply(this, args);
+    });
     const send = vi.fn(() => 0);
     const pending = Promise.allSettled(
       [0, 1].map(async () => {
@@ -1501,8 +1506,12 @@ describe('mid-session storage degradation', () => {
     const budget = new budgetModule.HyperliquidInfoBudget(storage);
     await budget.response(ORIGIN, 200, '');
     const original = IDBDatabase.prototype.transaction;
-    const unavailable = vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(() => {
-      throw new DOMException('closed', 'InvalidStateError');
+    const unavailable = vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (
+      this: IDBDatabase,
+      ...args
+    ) {
+      if (this.name === 'safe-cex-hyperliquid-info-budget') throw new DOMException('closed', 'InvalidStateError');
+      return original.apply(this, args);
     });
     let initialSent = false;
     const first = Promise.allSettled([
@@ -1620,7 +1629,12 @@ it('keeps two actual candle transports available when an established IndexedDB s
   try {
     await run(1);
     const stalled = { objectStore: () => ({ get: () => ({}) }), abort: vi.fn() };
-    vi.spyOn(IDBDatabase.prototype, 'transaction').mockReturnValue(stalled as unknown as IDBTransaction);
+    const original = IDBDatabase.prototype.transaction;
+    vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (this: IDBDatabase, ...args) {
+      return this.name === 'safe-cex-hyperliquid-info-budget'
+        ? (stalled as unknown as IDBTransaction)
+        : original.apply(this, args);
+    });
     const pending = Promise.allSettled([run(2), run(3)]);
     await flushDatabase();
     await vi.advanceTimersByTimeAsync(1500);
@@ -2499,10 +2513,10 @@ describe('storage recovery and refusal diagnostics', () => {
       tx.oncomplete = () => resolve();
     });
     database.close();
-    expect(await backend.update(ORIGIN, (state) => state.spend?.[0]?.count)).toBe(1);
+    expect((await backend.readSpend(ORIGIN)).spend?.[0]?.count).toBe(1);
     const put = IDBObjectStore.prototype.put;
     vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, ...args) {
-      if (String(args[1]).startsWith('diagnostic-spend:')) throw new DOMException('quota', 'QuotaExceededError');
+      if (this.name === 'spend') throw new DOMException('quota', 'QuotaExceededError');
       return put.apply(this, args);
     });
     await spend(budget, 800);
@@ -2537,5 +2551,67 @@ describe('storage recovery and refusal diagnostics', () => {
     const refusal = await budget.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
     expect(refusal).toMatchObject({ admission: { info_spend_1_count: 1 } });
     expect(send).toHaveBeenCalledOnce();
+  });
+  it('merges concurrent independent writers in the diagnostic transaction', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const a = client();
+    const b = client();
+    const deadline = Date.now() + 20_000;
+    const grants = await Promise.all([
+      a.wait(ORIGIN, '{"type":"allMids"}', deadline, signal(), 'critical'),
+      b.wait(ORIGIN, '{"type":"allMids"}', deadline, signal(), 'critical'),
+    ]);
+    const send = vi.fn();
+    await Promise.all([
+      a.admitDispatch(ORIGIN, grants[0], deadline, signal(), send),
+      b.admitDispatch(ORIGIN, grants[1], deadline, signal(), send),
+    ]);
+    await flushDatabase();
+    const peer = client();
+    await peer.response(ORIGIN, 429, 'Retry-After: 30');
+    const refusal = await peer.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(refusal).toMatchObject({ admission: { info_spend_1_count: 2, info_spend_1_engines: 2 } });
+  });
+
+  it('diagnostic reads cannot trigger admission fallback', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const budget = client();
+    const get = IDBObjectStore.prototype.get;
+    vi.spyOn(IDBObjectStore.prototype, 'get').mockImplementation(function (this: IDBObjectStore, ...args) {
+      if (this.name === 'spend' || String(args[0]).startsWith('diagnostic-spend:'))
+        throw new DOMException('diagnostic read', 'UnknownError');
+      return get.apply(this, args);
+    });
+    await spend(budget, 800);
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    const refusal = await budget.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({ admission: { info_storage: 'shared', info_spend_1_count: 40 } });
+  });
+  it('a stalled attribution transaction cannot lock admission storage', async () => {
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    await backend.readSpend(ORIGIN);
+    const original = IDBDatabase.prototype.transaction;
+    let stalled = false;
+    const hook = vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (
+      this: IDBDatabase,
+      ...args
+    ) {
+      if (this.name === 'safe-cex-hyperliquid-info-spend' && !stalled) {
+        stalled = true;
+        return { objectStore: () => ({ get: () => ({}) }), abort: vi.fn() } as unknown as IDBTransaction;
+      }
+      return original.apply(this, args);
+    });
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    await spend(budget, 800);
+    expect(stalled).toBe(true);
+    expect(await backend.update(ORIGIN, (state, shared) => ({ shared, debt: state.nextAt - Date.now() }))).toEqual({
+      shared: true,
+      debt: 48_000,
+    });
+    hook.mockRestore();
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushDatabase();
   });
 });

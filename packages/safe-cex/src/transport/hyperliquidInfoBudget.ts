@@ -271,7 +271,93 @@ function storageAttempt<T>(
   });
 }
 
+type SpendState = Pick<BudgetState, 'spend' | 'spendTruncatedUntil'>;
+function combineSpend(a: SpendState, b: SpendState): SpendState {
+  const state = {
+    ...emptyState(),
+    spendTruncatedUntil: Math.max(a.spendTruncatedUntil ?? 0, b.spendTruncatedUntil ?? 0),
+  };
+  const result: BudgetState = state;
+  for (const row of a.spend ?? []) recordSpend(result, row);
+  for (const row of b.spend ?? []) recordSpend(result, row);
+  return { spend: result.spend, spendTruncatedUntil: result.spendTruncatedUntil };
+}
+
+// Independent database: neither diagnostic reads nor queued writes lock clock storage.
+class IndexedSpendStorage {
+  private database?: Promise<IDBDatabase>;
+  private readonly pending = new Map<string, Promise<void>>();
+  constructor(private readonly factory: IDBFactory) {}
+  private open(): Promise<IDBDatabase> {
+    if (this.database) return this.database;
+    const attempt = storageAttempt<IDBDatabase>((done, fail) => {
+      const request = this.factory.open('safe-cex-hyperliquid-info-spend', 1);
+      request.onupgradeneeded = () => {
+        try {
+          request.result.createObjectStore('spend');
+        } catch (error) {
+          fail(error);
+        }
+      };
+      request.onsuccess = () => {
+        if (!done(request.result)) request.result.close();
+      };
+      request.onerror = () => fail(request.error);
+      request.onblocked = () => fail();
+    });
+    this.database = attempt;
+    void attempt.catch(() => {
+      if (this.database === attempt) this.database = undefined;
+    });
+    return attempt;
+  }
+  private async transact(key: string, incoming?: SpendState): Promise<SpendState> {
+    const database = await this.open();
+    return storageAttempt<SpendState>((done, fail) => {
+      const tx = database.transaction('spend', incoming ? 'readwrite' : 'readonly');
+      const store = tx.objectStore('spend');
+      const read = store.get(key);
+      let result: SpendState = {};
+      read.onsuccess = () => {
+        try {
+          const normalized = boundedState(read.result);
+          result = { spend: normalized.spend, spendTruncatedUntil: normalized.spendTruncatedUntil };
+          if (incoming) {
+            result = combineSpend(result, incoming);
+            store.put(result, key);
+          }
+        } catch (error) {
+          fail(error);
+        }
+      };
+      tx.oncomplete = () => done(result);
+      tx.onerror = tx.onabort = () => fail(tx.error);
+      return () => tx.abort();
+    });
+  }
+  write(key: string, incoming: SpendState): void {
+    if (!incoming.spend?.length && !incoming.spendTruncatedUntil) return;
+    const previous = this.pending.get(key) ?? Promise.resolve();
+    const pending = previous
+      .then(() => this.transact(key, incoming))
+      .then(() => undefined)
+      .catch(() => undefined);
+    this.pending.set(key, pending);
+    void pending.then(() => {
+      if (this.pending.get(key) === pending) this.pending.delete(key);
+    });
+  }
+  read(key: string): Promise<SpendState> {
+    return storageAttempt<SpendState>((done, fail) => {
+      void Promise.resolve(this.pending.get(key))
+        .then(() => this.transact(key))
+        .then(done, fail);
+    });
+  }
+}
+
 export interface InfoBudgetStorage {
+  readSpend?(key: string): Promise<SpendState>;
   update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T>;
 }
 
@@ -284,7 +370,13 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
   // The latest generation a fallback 429 minted for each key, until shared storage merges it.
   private readonly unseen429 = new Map<string, number>();
   private readonly snapshots = new Map<string, BudgetState>();
-  constructor(private readonly factory: IDBFactory) {}
+  private readonly diagnostics: IndexedSpendStorage;
+  constructor(private readonly factory: IDBFactory) {
+    this.diagnostics = new IndexedSpendStorage(factory);
+  }
+  readSpend(key: string): Promise<SpendState> {
+    return this.diagnostics.read(key);
+  }
   private open(): Promise<IDBDatabase> {
     if (this.database) return this.database;
     const attempt = storageAttempt<IDBDatabase>((done, fail) => {
@@ -340,10 +432,6 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
         return await storageAttempt<T>((done, fail) => {
           const transaction = database.transaction('budgets', 'readwrite');
           const store = transaction.objectStore('budgets');
-          // Older clients rewrite clock rows. Attribution has its own key and a
-          // separate best-effort write transaction, so quota cannot change admission.
-          const spendKey = `diagnostic-spend:${key}`;
-          const spendRead = store.get(spendKey);
           const read = store.get(key);
           let value: T;
           let saved: BudgetState | undefined;
@@ -353,11 +441,7 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
           read.onsuccess = () => {
             if (expired) return;
             try {
-              let state = boundedState({
-                ...(read.result ?? emptyState()),
-                spend: spendRead.result?.spend,
-                spendTruncatedUntil: spendRead.result?.spendTruncatedUntil,
-              });
+              let state = boundedState(read.result ?? emptyState());
               const cached = this.snapshots.get(key);
               if (cached) state.spend = mergeSpend(state, cached);
               mergedRevision = this.localRevision;
@@ -382,14 +466,8 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
               saved = callbackFailed ? state : changed;
               const { spend, spendTruncatedUntil, ...clock } = saved;
               store.put(clock, key);
-              try {
-                if (!recovered && spend === state.spend && spendTruncatedUntil === state.spendTruncatedUntil) return;
-                const diagnostic = database.transaction('budgets', 'readwrite');
-                diagnostic.onerror = (event) => event.preventDefault();
-                diagnostic.objectStore('budgets').put({ spend, spendTruncatedUntil }, spendKey);
-              } catch {
-                /* Attribution storage cannot degrade enforcement storage. */
-              }
+              if (recovered || spend !== state.spend || spendTruncatedUntil !== state.spendTruncatedUntil)
+                this.diagnostics.write(key, { spend, spendTruncatedUntil });
             } catch (error) {
               fail(error);
             }
@@ -623,18 +701,27 @@ function observeAdmission(
 }
 
 // Only an existing deadline refusal inside admission gets this diagnostic label and its facts.
-const infoAdmissionFailure = (
+const infoAdmissionFailure = async (
   error: unknown,
   facts: Pick<InfoAdmissionFacts, 'info_weight' | 'info_read_class' | 'info_admission_stage'>,
   observed: AdmissionObservation | undefined,
-): unknown => {
+  lookup?: () => Promise<SpendState>,
+): Promise<unknown> => {
   if (!(error instanceof HttpPreparationError) || error.code !== 'HTTP_PREPARATION_TIMED_OUT') return error;
   const refusal = new HttpPreparationError('timedOut', 'info_admission');
   if (!observed) return refusal;
   const { spendState, ...observation } = observed;
   let summary: SpendFields = {};
   try {
-    summary = spendFields(spendState);
+    let recent: SpendState = spendState;
+    if (lookup && observed.info_storage === 'shared') {
+      try {
+        recent = combineSpend(spendState, await lookup());
+      } catch {
+        /* Keep local evidence. */
+      }
+    }
+    summary = spendFields({ ...spendState, ...recent });
   } catch {
     /* Malformed diagnostics cannot replace the refusal. */
   }
@@ -808,10 +895,11 @@ export class HyperliquidInfoBudget {
       cancelWait();
       throw abortedBeforeAdmission
         ? error
-        : infoAdmissionFailure(
+        : await infoAdmissionFailure(
             error,
             { info_weight: weight, info_read_class: readClass, info_admission_stage: 'prepare' },
             observed,
+            this.backend.readSpend ? () => this.backend.readSpend!(origin) : undefined,
           );
     }
   }
@@ -959,10 +1047,11 @@ export class HyperliquidInfoBudget {
     } catch (error) {
       throw handoffStarted || abortedBeforeAdmission
         ? error
-        : infoAdmissionFailure(
+        : await infoAdmissionFailure(
             error,
             { info_weight: grant.weight, info_read_class: readClass, info_admission_stage: 'dispatch' },
             observed,
+            this.backend.readSpend ? () => this.backend.readSpend!(origin) : undefined,
           );
     } finally {
       grant.cancelWait?.();

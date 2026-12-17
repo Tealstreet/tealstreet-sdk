@@ -122,9 +122,11 @@ workers and public-only engines; engine identities never leave the ledger.
 The shared ledger coalesces writer/class/second cumulative snapshots and retains
 at most 128. Each writer retains only four counters; immutable snapshots make
 uncertain-commit replay idempotent and preserve the original handoff timestamp.
-Attribution uses a separate record and best-effort transaction in IndexedDB, so
-ledger quota failures cannot change enforcement and older clock writers cannot
-erase spend. Sparse persisted rows become dense, validated diagnostic data;
+Attribution uses a separate IndexedDB database with best-effort writes and an
+atomic read/validate/merge/write transaction, so concurrent writers retain both
+snapshots. Diagnostic reads and writes cannot lock or degrade enforcement storage;
+older clock writers cannot erase spend. Refusals attempt a bounded diagnostic
+lookup and retain local evidence if it fails; ordinary admissions never await it. Sparse persisted rows become dense, validated diagnostic data;
 summary failures cannot replace an admission refusal. The existing charge/refund
 signal is unchanged; attribution separately checks the actual transport handoff.
 
