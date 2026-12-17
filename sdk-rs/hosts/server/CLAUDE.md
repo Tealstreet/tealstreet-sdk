@@ -219,8 +219,13 @@ account all let a Delegated device that missed `mode_released` hand its key over
 (accepted by the lead as a limitation, 2026-11-28; `DELEGATED_RETENTION.md`). The caller contract is in
 `docs/plans/callers/delegated-action-frames.md` -> "Mode release and claim".
 **AGT-383 slice 1, in-place return:** an account built COSIGNED and later upgraded still
-has its browser signer, so its release does not stop or rebuild it. `return_delegated`
-runs instead, in one step under the `accounts`, holders and signer locks:
+has its browser signer. With the same builder-fee policy, it returns in place
+through `return_delegated` under the `accounts`, holders and signer locks.
+A confirmed fee change requires a rebuild. If the request requires an in-place
+return, the host refuses the transition. Otherwise the rebuild reports stopped
+algos and leaves resting orders at the venue.
+
+On an in-place return:
 `AccountSigner::return_to_browser` (the reverse of `upgrade_proven`) reinstalls the
 original remote provider, drops the alias map, revokes the resident key and returns the
 link from server-owned to the joining socket (`SignerLink::return_to_browser`); the bar

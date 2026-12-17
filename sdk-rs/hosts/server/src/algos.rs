@@ -183,6 +183,8 @@ pub struct Running {
     pub(crate) test_abort_on_fee_disposal: AtomicBool,
     #[cfg(test)]
     pub(crate) test_scope_child_dropped: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(crate) test_fee_stop_observed_command_fence: AtomicBool,
     unheard_budget: &'static UnheardBudget,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
@@ -199,6 +201,9 @@ pub struct Running {
 ///   If the feed exits before the fence, the fence uses that saved snapshot.
 ///   If it exits after the fence, the host records IDs before waking restores.
 ///   Its exit guard aborts the task scope even when the host future is cancelled.
+///   The command fence shares the enqueue lock and precedes stop output on both
+///   paths. Tokio task cancellation may settle later; a child cannot enqueue
+///   new venue work after the fence. Previously admitted work may still settle.
 /// - Stop output can arrive before or after the callback is registered. The
 ///   rendezvous delivers once outside the lock. A fee-fenced host leaves venue
 ///   orders resting. Either teardown path may claim disposal exactly once.
@@ -285,6 +290,8 @@ impl Running {
             test_abort_on_fee_disposal: AtomicBool::new(false),
             #[cfg(test)]
             test_scope_child_dropped: Arc::default(),
+            #[cfg(test)]
+            test_fee_stop_observed_command_fence: AtomicBool::new(false),
             unheard_budget: &UNHEARD,
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
@@ -404,7 +411,7 @@ impl Running {
         handover.fee_stop_registered = true;
         if let Some(kept) = handover.final_stop.clone() {
             drop(handover);
-            stop(kept);
+            self.deliver_fee_stop(stop, kept);
         } else {
             handover.fee_stop = Some(stop);
         }
@@ -419,8 +426,15 @@ impl Running {
         let stop = handover.fee_stop.take();
         drop(handover);
         if let Some(stop) = stop {
-            stop(kept);
+            self.deliver_fee_stop(stop, kept);
         }
+    }
+
+    fn deliver_fee_stop(&self, stop: StopNotice, kept: Kept) {
+        #[cfg(test)]
+        self.test_fee_stop_observed_command_fence
+            .store(!self.send_algo_command(|| true), Ordering::Release);
+        stop(kept);
     }
 
     pub(crate) fn dispose_fee_engine(
@@ -2472,6 +2486,7 @@ async fn run_algo_host(
     running.finish_release_handover(&twaps);
     let mut fee_output = fee_stop_output(&chasers, &twaps, &port.store(), &name);
     if leave_resting_orders {
+        scope.dispose();
         let (notices, ends) = port.take_unheard_for_dispose();
         fee_output.notices.extend(notices);
         fee_output.ends.extend(ends);

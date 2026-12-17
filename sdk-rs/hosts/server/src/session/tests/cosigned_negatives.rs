@@ -1031,5 +1031,12 @@ async fn assert_resting_chaser_survives_fee_rebuild(cancel_host: bool, fail_join
         1,
         "no cancel or replacement reached the venue"
     );
+    assert!(
+        old.account
+            .running
+            .test_fee_stop_observed_command_fence
+            .load(Ordering::Acquire),
+        "algo command admission was already closed when stop output was delivered"
+    );
     joining.close();
 }
