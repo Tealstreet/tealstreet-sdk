@@ -142,7 +142,13 @@ impl Source {
     // Share the store-update instantiation across reconciliation and verification.
     #[inline(never)]
     pub(crate) fn publish_stored_references(&self, store: &mut safe_cex_engine::Store, id: &str) {
-        store.update_order(id, |order| self.publish_references(order));
+        if store.order(id).is_some_and(|order| {
+            store
+                .market(&order.symbol)
+                .is_some_and(|market| market.id == self.inst_id)
+        }) {
+            store.update_order(id, |order| self.publish_references(order));
+        }
     }
 
     fn absorb_newer_references(&mut self, parent: &Self) {
@@ -2264,6 +2270,12 @@ impl Blofin {
                     row: OrderRow<'a>,
                     #[serde(rename = "updateTime", default)]
                     updated: Number,
+                    #[serde(rename = "tpTriggerPrice", default)]
+                    tp_price: Option<Number>,
+                    #[serde(rename = "slTriggerPrice", default)]
+                    sl_price: Option<Number>,
+                    #[serde(default)]
+                    size: Option<Number>,
                     #[serde(rename = "createTime", default)]
                     created: Number,
                     #[serde(
@@ -2283,6 +2295,9 @@ impl Blofin {
                             updated,
                             created,
                             filled,
+                            tp_price,
+                            sl_price,
+                            size,
                         }) = serde_json::from_str::<StreamOrder<'_>>(raw.get())
                         else {
                             cx.notice(
@@ -2294,6 +2309,98 @@ impl Blofin {
                         };
                         if let Some(qty) = filled {
                             row.filled_size = qty;
+                        }
+                        row.tp_trigger_price = tp_price.unwrap_or_default();
+                        row.sl_trigger_price = sl_price.unwrap_or_default();
+                        row.size = size.unwrap_or_default();
+                        let mut source = Self::source(&row);
+                        let native = !row.tpsl_id.is_empty();
+                        let prior_id = if native {
+                            ["take_profit", "stop_loss"]
+                                .into_iter()
+                                .map(|suffix| format!("{}__{suffix}", row.tpsl_id))
+                                .find(|id| {
+                                    self.account.sources.get(id).is_some_and(|prior| {
+                                        prior.inst_id == source.inst_id
+                                            && prior.tpsl_id == source.tpsl_id
+                                    })
+                                })
+                        } else {
+                            Some(row.order_id.to_string())
+                        };
+                        if let Some((id, prior)) = prior_id
+                            .as_ref()
+                            .and_then(|id| self.account.sources.get(id).map(|prior| (id, prior)))
+                            .filter(|(_, prior)| {
+                                prior.inst_id == source.inst_id
+                                    && prior.tpsl_id == source.tpsl_id
+                                    && prior.algo_id == source.algo_id
+                            })
+                        {
+                            if tp_price.is_none() && source.tp == 0.0 {
+                                source.tp = prior.tp;
+                                source.tp_order_price = prior.tp_order_price;
+                            }
+                            if sl_price.is_none() && source.sl == 0.0 {
+                                source.sl = prior.sl;
+                                source.sl_order_price = prior.sl_order_price;
+                            }
+                            if let Some(order) = cx.store.order(id) {
+                                if size.is_none() {
+                                    row.size = Number(
+                                        order
+                                            .extra
+                                            .as_ref()
+                                            .and_then(|extra| {
+                                                extra.remaining_native.map(|remaining| {
+                                                    remaining
+                                                        + extra
+                                                            .filled_in_placement_units
+                                                            .unwrap_or_default()
+                                                })
+                                            })
+                                            .unwrap_or_default(),
+                                    );
+                                }
+                                if row.side.is_empty() {
+                                    let side = if native && !row.order_id.is_empty() {
+                                        order.side.opposite()
+                                    } else {
+                                        order.side
+                                    };
+                                    row.side = if side == OrderSide::Sell {
+                                        "sell"
+                                    } else {
+                                        "buy"
+                                    }
+                                    .into();
+                                }
+                                if !native && row.price.0 == 0.0 {
+                                    row.price = Number(order.price);
+                                }
+                                if !native && row.order_category.is_empty() {
+                                    row.order_category = "normal".into();
+                                    if row.order_type.is_empty() && order.kind == OrderType::Market
+                                    {
+                                        row.order_type = "market".into();
+                                    }
+                                }
+                                if row.client_order_id.is_empty()
+                                    && let Some(client_id) = &order.client_order_id
+                                {
+                                    row.client_order_id = client_id.clone().into();
+                                }
+                            }
+                            if native {
+                                row.tp_trigger_price = Number(source.tp);
+                                row.sl_trigger_price = Number(source.sl);
+                            }
+                            if source.margin_mode.is_empty() {
+                                source.margin_mode.clone_from(&prior.margin_mode);
+                            }
+                            if source.position_side.is_empty() {
+                                source.position_side.clone_from(&prior.position_side);
+                            }
                         }
                         let orders = self.map_orders(cx, &row);
                         if filled.is_some_and(|qty| qty.0 == 0.0)
@@ -2308,7 +2415,6 @@ impl Blofin {
                         {
                             self.execution(cx, &row, &orders[0], updated.0, created.0);
                         }
-                        let source = Self::source(&row);
                         // A row sent before a proven edit keeps no price, size or source;
                         // only its fill progress, which never runs backwards, is taken.
                         if orders.iter().any(|order| {

@@ -2027,7 +2027,22 @@ impl Blofin {
         cx: &mut Cx<'_, Pending>,
         check: &AmendCheck,
         [tp, sl]: [Option<StopTriggerType>; 2],
-    ) {
+    ) -> bool {
+        if !self
+            .account
+            .sources
+            .get(&check.order_id)
+            .is_some_and(|source| check.names_source(source))
+            || check.rows.iter().any(|row| {
+                !self
+                    .account
+                    .sources
+                    .get(&row.id)
+                    .is_some_and(|source| check.names_source(source))
+            })
+        {
+            return false;
+        }
         let changed = |before: f64, after: f64| {
             (!crate::account::near(before, after)).then_some((before, after))
         };
@@ -2047,8 +2062,25 @@ impl Blofin {
                     && changed(slot, trigger).is_some()
                     && (written || changed(slot, observed).is_some())
             }) {
-                return;
+                return false;
             }
+        }
+        if check.rows.iter().any(|row| {
+            cx.store.order(&row.id).is_none_or(|current| {
+                let target_amount = row.size.map_or(row.observed.1, |size| size.0);
+                cx.store
+                    .market(&current.symbol)
+                    .is_none_or(|market| market.id != check.inst_id)
+                    || matches!(current.status, OrderStatus::Closed | OrderStatus::Canceled)
+                    || ([row.observed, (row.price, target_amount)].into_iter().all(
+                        |(price, amount)| {
+                            changed(current.price, price).is_some()
+                                || changed(current.amount, amount).is_some()
+                        },
+                    ))
+            })
+        }) {
+            return false;
         }
         let now = cx.now;
         for row in &check.rows {
@@ -2104,19 +2136,26 @@ impl Blofin {
             }
         }
         if tp.is_some() || sl.is_some() {
+            self.account.source_writes += 1;
+            let revision = self.account.source_writes;
             for (store_id, source) in &mut self.account.sources {
                 if !check.names_source(source) {
                     continue;
                 }
-                for (kind, cached) in [(tp, &mut source.tp_type), (sl, &mut source.sl_type)] {
+                for (kind, cached, seq) in [
+                    (tp, &mut source.tp_type, &mut source.tp_reference_seq),
+                    (sl, &mut source.sl_type, &mut source.sl_reference_seq),
+                ] {
                     if let Some(kind) = kind {
                         *cached = trigger(Some(kind)).into();
+                        *seq = revision;
                     }
                 }
                 source.publish_stored_references(cx.store, store_id);
             }
         }
         cx.store.invalidate_order_snapshots();
+        true
     }
     /// An amend-tpsl that removes one leg of a two-leg tpsl order, when that is the whole cancel.
     fn single_leg_amend(
@@ -3414,16 +3453,9 @@ impl Blofin {
         }
         if let Effect::VerifyAmend(check) = &request.step.effect {
             let terminal = &self.account.terminal;
-            let ended_on_stream = request.step.path != TPSL_HISTORY
-                && (terminal.contains(&check.key.1)
-                    || check.rows.iter().any(|row| terminal.contains(&row.id)));
-            let readback = if ended_on_stream {
-                Err(ReadBackFault::Ended(
-                    "terminal on the private stream".into(),
-                ))
-            } else {
-                verify_amend(&response, check)
-            };
+            let ended_on_stream = terminal.contains(&check.key.1)
+                || check.rows.iter().any(|row| terminal.contains(&row.id));
+            let readback = verify_amend(&response, check, ended_on_stream);
             // BloFin reports an amend's result on its orders channel (`amendResult`), so a
             // read straight after the ack can predate the edit (Sentry ETG): read it again.
             let again = !matches!(
@@ -3458,17 +3490,21 @@ impl Blofin {
                     }
                 };
             }
-            let readback = readback.and_then(|references| {
+            let readback = readback.and_then(|(references, terminal_proof)| {
                 if self.newer_amend_reference_conflict(check, references) {
                     return Err(ReadBackFault::Differs(
                         "a newer order update reports a different protection trigger source".into(),
                     ));
                 }
-                Ok(references)
+                if !terminal_proof && !self.apply_proven_amend(cx, check, references) {
+                    return Err(ReadBackFault::Differs(
+                        "the local order changed after the edit was sent".into(),
+                    ));
+                }
+                Ok(())
             });
             return match readback {
-                Ok(references) => {
-                    self.apply_proven_amend(cx, check, references);
+                Ok(()) => {
                     // Proven from history, the order has left the book since: refresh it.
                     if request.step.path == TPSL_HISTORY {
                         self.reconcile_orders(cx);
@@ -4267,7 +4303,8 @@ impl ReadBackRow<'_> {
 fn verify_amend(
     response: &Response<'_>,
     expected: &AmendCheck,
-) -> Result<[Option<StopTriggerType>; 2], ReadBackFault> {
+    ended_on_stream: bool,
+) -> Result<([Option<StopTriggerType>; 2], bool), ReadBackFault> {
     if !(200..300).contains(&response.status) || check(response).is_err() {
         return Err(ReadBackFault::Unread(format!(
             "the read answered HTTP {}",
@@ -4292,6 +4329,12 @@ fn verify_amend(
     };
     if matches!(&*row.state, "canceled" | "order_failed") {
         return Err(ReadBackFault::Ended(row.state.to_string()));
+    }
+    let terminal_proof = matches!(&*row.state, "filled" | "effective");
+    if ended_on_stream && !terminal_proof {
+        return Err(ReadBackFault::Ended(
+            "terminal on the private stream".into(),
+        ));
     }
     // An order that filled as edited proves the edit. One that filled with only its edited
     // price or size reading otherwise lost to the fill; protection reading otherwise, or a leg
@@ -4320,10 +4363,13 @@ fn verify_amend(
     if let Some(found) = lost {
         return Err(ReadBackFault::Filled(found));
     }
-    Ok([
-        Blofin::reported_trigger(row.text("tpTriggerPriceType")),
-        Blofin::reported_trigger(row.text("slTriggerPriceType")),
-    ])
+    Ok((
+        [
+            Blofin::reported_trigger(row.text("tpTriggerPriceType")),
+            Blofin::reported_trigger(row.text("slTriggerPriceType")),
+        ],
+        terminal_proof,
+    ))
 }
 
 /// How many times the order a replacement cancelled, or an accepted native edit, is

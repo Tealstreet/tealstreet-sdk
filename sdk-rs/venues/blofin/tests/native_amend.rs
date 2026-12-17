@@ -1369,7 +1369,8 @@ fn a_frame_newer_than_the_read_back_is_not_overwritten() {
         read,
         r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#,
     );
-    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(!done(&h));
+    assert!(failure(&h).unwrap().message.contains("local order changed"));
     assert_eq!(stored(&h, "12").price, 62000.0, "the newer frame stands");
     h.ws(&limit_frame("62000", "0", "live"));
     assert_eq!(stored(&h, "12").price, 62000.0, "its repeat is not stale");
@@ -1388,7 +1389,8 @@ fn a_tpsl_frame_newer_than_the_read_back_keeps_its_stop() {
     let read = h.take("orders-tpsl-pending");
     h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"57000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
     h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"live"}]}"#);
-    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(!done(&h));
+    assert!(failure(&h).unwrap().message.contains("local order changed"));
     assert_eq!(stored(&h, "500__stop_loss").price, 57000.0);
     // The take-profit edit must expect the stop the venue last showed.
     h.actions.clear();
@@ -1425,7 +1427,8 @@ fn a_parent_frame_showing_a_newer_attached_stop_keeps_the_proof_off_the_leg() {
     // An edit made elsewhere to 57000 lands after the read-back saw this edit.
     h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"57000","slOrderPrice":"-1"}]}"#);
     h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
-    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(!done(&h));
+    assert!(failure(&h).unwrap().message.contains("local order changed"));
     // The venue is at 57000; the leg keeps what it read until the census re-derives it.
     assert_eq!(
         stored(&h, &sl).price,
@@ -1489,7 +1492,8 @@ fn a_newer_edit_back_to_the_planned_stop_keeps_the_proof_off_the_leg() {
     h.ws(&entry("56000"));
     h.ws(&entry("55000"));
     h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
-    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(!done(&h));
+    assert!(failure(&h).unwrap().message.contains("local order changed"));
     assert_eq!(stored(&h, &sl).price, 55000.0, "the venue is back at 55000");
 }
 
@@ -1783,6 +1787,7 @@ fn a_move_that_filled_at_its_new_price_is_proven() {
     plain(&mut h, "0", "live", "limit");
     amend(&mut h, OrderType::Limit, Some(61000.0), None);
     h.reply("amend-order", LIVE_RACE_ACK);
+    h.ws(&limit_frame("61000", "10", "filled"));
     h.reply(
         "order-detail",
         &FILLED_AT_60000.replace("60000.0", "61000.0"),
@@ -2102,7 +2107,11 @@ fn a_source_only_parent_update_blocks_an_older_stop_edit_readback() {
 fn a_native_one_leg_frame_updates_the_sibling_source_before_its_next_edit() {
     let mut h = Harness::new();
     bracket(&mut h);
-    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPriceType":"mark","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","tpTriggerPriceType":"mark","state":"live"}]}"#);
+    let sl = stored(&h, "500__stop_loss");
+    assert_eq!(sl.price, 55000.0);
+    assert_eq!(sl.amount, 0.004);
+    assert_eq!(sl.side, safe_cex_engine::model::OrderSide::Sell);
     let tp = stored(&h, "500__take_profit");
     assert_eq!(
         tp.extra.as_ref().unwrap().tp_trigger_type,
@@ -2158,9 +2167,34 @@ fn terminal_private_updates_fence_delayed_readback_with_or_without_a_reference()
             r#""slTriggerPriceType":"last""#,
             r#""slTriggerPriceType":"mark""#,
         ));
-        h.ws(&BRACKET_FRAME.replace(r#""state":"live""#, r#""state":"canceled""#));
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","state":"canceled"}]}"#);
         h.respond(read, &format!(r#"{{"code":"0","data":[{{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"{reference}}}]}}"#));
         assert!(!done(&h));
         assert!(failure(&h).unwrap().message.contains("no longer open"));
     }
+}
+
+#[test]
+fn open_tpsl_history_cannot_confirm_an_edit_after_a_terminal_private_row() {
+    let mut h = Harness::new();
+    let read = tpsl_edit_leaves_pending(&mut h);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","state":"canceled"}]}"#);
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"live"}]}"#);
+    assert!(!done(&h));
+    assert!(failure(&h).unwrap().message.contains("no longer open"));
+}
+
+#[test]
+fn a_readback_cannot_mutate_a_replaced_projected_row() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.e.store_mut().update_order("12", |order| {
+        order.symbol = "ETHUSDT".into();
+    });
+    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","price":"61000","state":"live"}}"#);
+    assert!(!done(&h));
+    assert!(failure(&h).unwrap().message.contains("local order changed"));
+    assert_eq!(stored(&h, "12").price, 60000.0);
 }
