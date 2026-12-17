@@ -5195,3 +5195,17 @@ causal token proofs and the updated refresh scheduler. Rule 17 restores the
 | okx | 2393039 | 2388992 | 2403328 | **2403328** (+14336) | 10289 |
 | paradex | 2577586 | 2577408 | 2588672 | **2588672** (+11264) | 11086 |
 | phemex | 2413473 | 2412544 | 2423808 | **2423808** (+11264) | 10335 |
+
+## 2026-12-17 — TEAL-81 combined causal orders proofs (#4386)
+
+Rust SDK run 49948559891 measured the combined module independently in
+jobs 153955260088 and 153955260067 at merge source
+`462013e3729412cfc42a4979912d448aecc94ee2` for PR head `e2c34a8959`.
+Both jobs measured 19,802,640 B for web and Node, all with SHA-256
+`7fe10da41c49c0ad492a98088b09ae85835bbf8b4965284b5d4ac4b0ecdc438a`.
+The build includes causal orders refresh handling in the combined engine.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19802640 | 19781632 | 19813376 | 19813376 | 10736 |
