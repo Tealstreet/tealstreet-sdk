@@ -675,7 +675,10 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
   - A private attach compares the verified claim with the running engine's setting.
     A change builds a successor through normal admission and reports stopped algos
     to the joining client and existing holders. Resting orders stay at the venue.
-    Resume skips accounts with a changed policy so their next init can rebuild them.
+    COSIGNED and DELEGATED resume skip accounts with a changed policy so their next
+    init can rebuild them. A conflicting policy must have a strictly newer,
+    verified `iat` than the running or pending policy. Missing, malformed or future
+    issuance times cannot grant an exemption or replace a newer policy.
   - At `exp + 30s` the socket closes with 1008. That 30s is the same reconnect grace as `PROXY_TOKEN_RECONNECT_GRACE_MS`.
 - **Use of the token:** it is also the per-socket proxy token behind the account's `ProxyTokenProvider` (see Routing). It is never logged.
 - **Private COSIGNED join proof:** fresh connections use the same isolated native

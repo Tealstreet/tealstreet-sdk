@@ -252,6 +252,7 @@ impl Registry {
             .or_insert_with(|| InitIncarnation {
                 fingerprint: fingerprint.clone(),
                 public_only: false,
+                builder_fee_policy: Default::default(),
                 attempts: vec![],
                 probes: vec![],
             })

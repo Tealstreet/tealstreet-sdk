@@ -45,8 +45,34 @@ pub struct Verified {
     pub user_id: String,
     pub chat_handle: Option<ChatHandle>,
     pub expires_at_ms: u64,
-    /// The signed `builderFeeExempt` claim (TEAL-571): only JSON `true` exempts.
-    pub builder_fee_exempt: bool,
+    pub builder_fee_policy: BuilderFeePolicy,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BuilderFeePolicy {
+    pub(crate) exempt: bool,
+    issued_at: u64,
+}
+
+impl BuilderFeePolicy {
+    pub(crate) fn new(exempt: bool, issued_at: u64) -> Self {
+        Self {
+            exempt: exempt && issued_at != 0,
+            issued_at,
+        }
+    }
+
+    pub(crate) fn accepts(self, incoming: Self) -> bool {
+        self.exempt == incoming.exempt || incoming.issued_at > self.issued_at
+    }
+
+    pub(crate) fn newest(self, incoming: Self) -> Self {
+        if incoming.issued_at > self.issued_at {
+            incoming
+        } else {
+            self
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -58,6 +84,8 @@ struct Claims {
     #[serde(default, deserialize_with = "exempt_claim")]
     builder_fee_exempt: bool,
     exp: u64,
+    #[serde(default)]
+    iat: serde_json::Value,
 }
 
 /// Anything but `true` keeps the fee, and never refuses the token.
@@ -121,12 +149,17 @@ impl Verifier {
         }
         let claims = decode::<Claims>(token, &self.key, &validation).ok()?.claims;
         let expires_at_ms = claims.exp.checked_mul(1000)?;
+        let issued_at = claims
+            .iat
+            .as_u64()
+            .filter(|issued| *issued <= now_ms / 1000)
+            .unwrap_or(0);
         (!claims.user_id.is_empty() && Self::check_expiry(Some(expires_at_ms), now_ms).is_ok())
             .then_some(Verified {
                 user_id: claims.user_id,
                 chat_handle: claims.chat_handle,
                 expires_at_ms,
-                builder_fee_exempt: claims.builder_fee_exempt,
+                builder_fee_policy: BuilderFeePolicy::new(claims.builder_fee_exempt, issued_at),
             })
     }
 }
@@ -235,7 +268,15 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        exempt_token_with_issuance(claim, Some(json!(now)))
+    }
+
+    fn exempt_token_with_issuance(claim: Option<Value>, issued_at: Option<Value>) -> (String, u64) {
+        let now = crate::accounts::now_ms() / 1000;
         let mut claims = json!({"userId": "auth0|opaque-user", "exp": now + 3600});
+        if let Some(issued_at) = issued_at {
+            claims["iat"] = issued_at;
+        }
         if let Some(claim) = claim {
             claims["builderFeeExempt"] = claim;
         }
@@ -253,10 +294,19 @@ mod tests {
     }
 
     #[test]
+    fn builder_fee_policy_requires_a_verified_issuance_time() {
+        for issued_at in [None, Some(json!("invalid")), Some(json!(u64::MAX))] {
+            let (token, now) = exempt_token_with_issuance(Some(json!(true)), issued_at);
+            let verified = Verifier::unsigned().verify(&token, now).unwrap();
+            assert_eq!(verified.builder_fee_policy, BuilderFeePolicy::default());
+        }
+    }
+
+    #[test]
     fn builder_fee_exemption_comes_only_from_a_signed_true_claim() {
         let (token, now) = exempt_token(Some(json!(true)));
         let verified = Verifier::unsigned().verify(&token, now).unwrap();
-        assert!(verified.builder_fee_exempt);
+        assert!(verified.builder_fee_policy.exempt);
         assert!(
             Verifier::new(PROXY_PUBLIC_KEY)
                 .unwrap()
@@ -275,7 +325,7 @@ mod tests {
             let (token, now) = exempt_token(claim.clone());
             let verified = Verifier::unsigned().verify(&token, now).unwrap();
             assert_eq!(verified.user_id, "auth0|opaque-user", "{claim:?}");
-            assert!(!verified.builder_fee_exempt, "{claim:?}");
+            assert!(!verified.builder_fee_policy.exempt, "{claim:?}");
         }
     }
 

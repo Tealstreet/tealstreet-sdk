@@ -433,7 +433,7 @@ async fn initial_registration_preparation_cannot_outlive_its_init() {
                 Arc::new(|_| panic!("retired construction must not contact the device")),
                 &authority,
                 None,
-                false,
+                BuilderFeePolicy::default(),
             );
             tokio::pin!(future);
             std::future::poll_fn(|cx| {
@@ -524,7 +524,7 @@ async fn cold_delegated_registration(registered_scalar: u8, refuse: bool) {
                         Arc::new(|_| panic!("cold DELEGATED construction cannot contact a device")),
                         &authority,
                         Some(DelegatedSetup::Resident(resident)),
-                        false,
+                        BuilderFeePolicy::default(),
                     )
                     .await;
                 if refuse {

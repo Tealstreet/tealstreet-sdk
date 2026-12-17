@@ -77,7 +77,7 @@ fn connection(registry: Arc<Registry>) -> (Session, crate::out::Receiver) {
                 token: Some(("synthetic-proxy-token".into(), u64::MAX)),
                 resume_from: None,
                 resumable: false,
-                builder_fee_exempt: false,
+                builder_fee_policy: Default::default(),
             },
             out,
         ),
@@ -461,8 +461,11 @@ async fn delegated_hyperliquid_rebuild_changes_builder_on_next_order() {
     let bytes = serde_json::to_vec(&json!({"key":signer,"secret":material})).unwrap();
 
     for (index, exempt) in [false, true, false].into_iter().enumerate() {
-        let verified_policy = exempt
-            .then(|| crate::accounts::BuilderFeeExemptSocket::mark(&registry, session.socket));
+        let verified_policy = crate::accounts::BuilderFeeExemptSocket::mark(
+            &registry,
+            session.socket,
+            crate::auth::BuilderFeePolicy::new(exempt, index as u64 + 1),
+        );
         let mut init = sealed_init_for_offer(
             &mut session,
             &mut sent,

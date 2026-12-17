@@ -911,6 +911,55 @@ async fn delegated_stopped_accounts_retire_without_rearming_retention() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn delegated_resume_requires_the_same_verified_builder_fee_policy() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            let socket = 8;
+            let token = ("synthetic-token".into(), u64::MAX);
+            let outbox: Outbox = Arc::new(|_| true);
+            let init = InitPayload {
+                account_name: account.name.clone(),
+                exchange_name: account.venue.clone(),
+                key: "synthetic-key".into(),
+                resume_proof: Some("proof".into()),
+                ..Default::default()
+            };
+            registry.park("parked".into(), "A", vec![(account.clone(), 7)]);
+            registry.bind_resume_proof("parked", "proof");
+            let verified =
+                BuilderFeeExemptSocket::mark(&registry, socket, BuilderFeePolicy::new(true, 1));
+            assert!(
+                registry
+                    .resume("parked", "A", socket, token.clone(), &|_| outbox.clone())
+                    .is_empty()
+            );
+            assert!(
+                registry
+                    .delegated_resumable("parked", "A", socket)
+                    .is_empty()
+            );
+            assert!(
+                registry
+                    .resume_delegated("parked", "A", socket, token.clone(), &init, outbox.clone())
+                    .is_none()
+            );
+
+            drop(verified);
+            assert_eq!(
+                registry.delegated_resumable("parked", "A", socket),
+                vec![account.name.clone()]
+            );
+            let resumed = registry
+                .resume_delegated("parked", "A", socket, token, &init, outbox)
+                .unwrap();
+            assert!(Arc::ptr_eq(&resumed, &account));
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn stopped_delegated_resumable_holders_release_only_their_own_incarnation() {
     tokio::task::LocalSet::new()
         .run_until(async {

@@ -289,7 +289,7 @@ async fn nuke_checks_the_captured_owner_after_the_private_load_deferral() {
                     token: None,
                     resume_from: None,
                     resumable: false,
-                    builder_fee_exempt: false,
+                    builder_fee_policy: Default::default(),
                 },
                 out.clone(),
             );
@@ -600,7 +600,7 @@ async fn action_fix_deferred_nuke_expires_without_any_physical_write() {
             let account = delegated_account_with_algos(&registry,"A","bybit",tape.clone(),true);
             let (out,mut sent,_) = Out::channel(256);
             let mut session = Session::new(registry.clone(),Arc::new(Metrics::default()),Identity {
-                user:Some("A".into()),chat_handle:None,token:None,resume_from:None,resumable:false,builder_fee_exempt:false,
+                user:Some("A".into()),chat_handle:None,token:None,resume_from:None,resumable:false,builder_fee_policy: Default::default(),
             },out.clone());
             session.order_frames_enabled = crate::order_contract::enabled();
             crate::accounts::tests::hold_live(&account,session.socket,out.outbox());
@@ -762,7 +762,7 @@ async fn action_fix_each_deferred_cancel_leg_keeps_deadline_and_owner() {
                         token: None,
                         resume_from: None,
                         resumable: false,
-                        builder_fee_exempt: false,
+                        builder_fee_policy: Default::default(),
                     },
                     out.clone(),
                 );
