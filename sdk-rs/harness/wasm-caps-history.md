@@ -5193,3 +5193,18 @@ remains 2,374,656 B.
 | module | measured B | previous cap B | new cap B | reserve B |
 | --- | ---: | ---: | ---: | ---: |
 | Combined | 19800545 | 19794944 | 19811328 | 10783 |
+
+## 2026-12-17 — TEAL-755 sealed WASM reserves after review fixes (#4397)
+
+CI run 50024096961 measured PR head `e8d2d83be05360f6c8d265b8d68181b4ee1c1472`.
+
+- [BloFin family](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50024096961/job/154205795026) and [BloFin replay measurement](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50024096961/job/154205796044) each measured 2,376,715 B.
+- [Combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50024096961/job/154205794049) and [replay combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50024096961/job/154205794059) each measured 19,805,062 B.
+
+Rule 17 adds a 10,240 B reserve and rounds up to a KiB. These approved values
+supersede the earlier TEAL-755 cap values above.
+
+| Module | Measured B | Previous cap B | New cap B | Reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2376715 | 2374656 | 2387968 | 11253 |
+| Combined | 19805062 | 19811328 | 19815424 | 10362 |
