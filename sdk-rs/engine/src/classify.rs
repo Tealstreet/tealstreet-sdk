@@ -574,6 +574,7 @@ pub(crate) fn batch(
         let error = VenueError::new(message)
             .kind(ErrorKind::Internal)
             .outcome(Outcome::Unknown)
+            .cause_code(crate::ErrorCause::WriteDecodeUnproven)
             .partial_ids(&ids);
         return Ok(WriteResult::Failed(error));
     }

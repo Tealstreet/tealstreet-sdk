@@ -72,8 +72,7 @@ impl UnprovenEvidence {
     pub(super) fn native(mut budget: EvidenceBudget) -> Self {
         let mut error = VenueError::new("Native response does not prove the write outcome")
             .kind(ErrorKind::Internal)
-            .outcome(Outcome::Unknown)
-            .cause_code(ErrorCause::WriteDecodeUnproven);
+            .outcome(Outcome::Unknown);
         error.message = budget.text(&error.message);
         Self {
             budget,
