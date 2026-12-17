@@ -1355,7 +1355,7 @@ fn a_stale_tpsl_does_not_abort_cancel_all() {
 
 #[test]
 fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
-    for earlier_cancel in [false, true] {
+    for (earlier_cancel, contradictory_sweep) in [(false, false), (true, false), (true, true)] {
         let (mut e, _) = startup();
         if !earlier_cancel {
             let rows = e
@@ -1381,7 +1381,11 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
             let response = if request.url.ends_with("/tpsl/cancel_order") {
                 r#"{"code":20007,"msg":"Order not found"}"#
             } else if request.url.ends_with("/trade/cancel_all_orders") {
-                r#"{"code":20003,"msg":"Sweep refused"}"#
+                if contradictory_sweep {
+                    r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[{"orderId":"protect","errorCode":20003}]}}"#
+                } else {
+                    r#"{"code":20003,"msg":"Sweep refused"}"#
+                }
             } else {
                 assert!(request.url.ends_with("/trade/cancel_orders"));
                 regular_accepted = true;
@@ -1402,6 +1406,36 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
         }
         assert_eq!(regular_accepted, earlier_cancel);
         let error = failure.expect("refused final sweep");
+        if contradictory_sweep {
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+            assert!(
+                error
+                    .partial
+                    .iter()
+                    .flat_map(|partial| &partial.order_ids)
+                    .all(|id| !id.starts_with("protect"))
+            );
+            let elements = error.elements.expect("cancel outcomes");
+            let applied: Vec<_> = elements
+                .iter()
+                .filter_map(|row| match &row.result {
+                    safe_cex_engine::write_plan::ElementResult::Applied {
+                        target_order_id, ..
+                    } => target_order_id.as_deref(),
+                    _ => None,
+                })
+                .collect();
+            assert!(applied.contains(&"one"), "{applied:?}");
+            assert!(
+                applied.iter().all(|id| !id.starts_with("protect")),
+                "{applied:?}"
+            );
+            assert_eq!(
+                e.store().order("protect__position-1__sl").unwrap().status,
+                OrderStatus::Open
+            );
+            continue;
+        }
         assert_eq!(error.venue_code.as_deref(), Some("20003"));
         assert_eq!(
             error.venue_message.as_ref().map(AsRef::as_ref),
@@ -1426,6 +1460,7 @@ fn unattributed_ordinary_cancel_echo_does_not_advance_symbol_sweep() {
     for body in [
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"errorCode":20003}]}}"#,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"orderId":"one","errorCode":20003}]}}"#,
+        r#"{"code":0,"data":{"successList":[{"orderId":"one","errorCode":20003}],"failureList":[{"orderId":"unanswered","errorCode":20003}]}}"#,
     ] {
         let (mut e, socket) = startup();
         event(

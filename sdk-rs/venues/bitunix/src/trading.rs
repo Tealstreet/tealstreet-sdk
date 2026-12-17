@@ -3117,17 +3117,20 @@ impl BitunixFutures {
             Ok(rows) => (rows, true),
             Err(_) => (Vec::new(), false),
         };
+        let mut contradictory_successes = HashSet::new();
         let echoed: Vec<String> = successes
             .iter()
             .filter_map(|raw| {
                 let (id, client) = ack_identity(raw.get(), false).ok()?;
                 let row = serde_json::from_str::<Item<'_>>(raw.get()).ok()?;
-                if client
-                    || (protection_id.is_some() && row.error_code.is_some_and(|code| code.0 != 0))
-                {
+                if client {
                     return None;
                 }
-                id
+                let id = id?;
+                if row.error_code.is_some_and(|code| code.0 != 0) {
+                    contradictory_successes.insert(id.clone());
+                }
+                Some(id)
             })
             .collect();
         let succeeded: HashSet<&String> = echoed.iter().collect();
@@ -3145,7 +3148,7 @@ impl BitunixFutures {
                 && failures
                     .iter()
                     .all(|failure| failure.order_id.as_ref() == raw);
-            if malformed || !attributed {
+            if malformed || !contradictory_successes.is_empty() || !attributed {
                 return Self::record(
                     cx,
                     request,
@@ -3158,6 +3161,7 @@ impl BitunixFutures {
         let clean = !require_ack
             && !malformed
             && rejected.is_empty()
+            && (!sweep || contradictory_successes.is_empty())
             && protection_id.is_none_or(|raw| {
                 successes.is_empty() || succeeded.iter().any(|id| id.as_str() == raw)
             });
@@ -3174,7 +3178,11 @@ impl BitunixFutures {
                 (false, Some(f)) => Err(f.error_code),
                 _ => return None,
             };
-            (!malformed && attributed && failed.next().is_none()).then_some(answer)
+            (!malformed
+                && attributed
+                && (!sweep || !contradictory_successes.contains(raw))
+                && failed.next().is_none())
+            .then_some(answer)
         };
         // Match native identities before changing reporting order. Unattributed
         // or malformed replies retain the existing batch classification policy.
@@ -3195,7 +3203,8 @@ impl BitunixFutures {
             });
         let unproven_sweep_batch = sweep_batch && !(clean && successes.is_empty()) && {
             let targets: HashSet<_> = raw_ids.iter().collect();
-            echoed.len() + failures.len() != targets.len()
+            !contradictory_successes.is_empty()
+                || echoed.len() + failures.len() != targets.len()
                 || targets.iter().any(|raw| sole_answer(raw).is_none())
         };
         let accepted =
@@ -3302,7 +3311,13 @@ impl BitunixFutures {
                 message: f.error_msg.as_ref(),
             }
         }
-        let echoed_raw: Vec<_> = if sweep || sweep_batch || protection_id.is_some() {
+        let echoed_raw: Vec<_> = if sweep {
+            echoed
+                .iter()
+                .map(String::as_str)
+                .filter(|raw| accepted(raw))
+                .collect()
+        } else if sweep_batch || protection_id.is_some() {
             echoed.iter().map(String::as_str).collect()
         } else {
             ids.iter()
@@ -3314,7 +3329,12 @@ impl BitunixFutures {
         let mut items: Vec<_> = echoed_raw
             .iter()
             .map(|id| BatchItem::Accepted(id))
-            .chain(failures.iter().map(|f| BatchItem::Native(native(f))))
+            .chain(
+                failures
+                    .iter()
+                    .filter(|f| !sweep || matches!(sole_answer(f.order_id.as_ref()), Some(Err(_))))
+                    .map(|f| BatchItem::Native(native(f))),
+            )
             .collect();
         if clean {
             return Self::record(cx, request, Ok(canceled));
@@ -3372,7 +3392,7 @@ impl BitunixFutures {
                 report.record(id, result);
             }
         }
-        if malformed {
+        if malformed || (sweep && items.len() != echoed.len() + failures.len()) {
             items.push(BatchItem::Accepted(""));
         }
         let expected = if protection_id.is_some() {
