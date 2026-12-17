@@ -3,8 +3,9 @@
 use super::Observation;
 use super::positions::Shape;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tealstreet_events::v1::{AccountKind, AccountRef, BoxFrame, Interest, InterestTarget, LinkGap};
+use tokio::time::Instant;
 
 /// Distinct (owner, account, stream) leases one link keeps; more are refused.
 pub(crate) const MAX_LEASES: usize = 16_384;
@@ -173,8 +174,13 @@ impl Leases {
         due
     }
 
-    /// A frame was written for this account, with or without T1, at `at`.
+    /// A frame was written for this account, with or without T1, at `at`. An
+    /// account whose last lease went while the write was in flight keeps no
+    /// history, so a new watch on it still sends at once.
     pub fn record(&mut self, owner: &str, observation: &Observation, t1: bool, at: Instant) {
+        if self.covering(owner, &observation.account.digest).is_none() {
+            return;
+        }
         self.sent.insert(
             (owner.to_owned(), observation.account.digest.clone()),
             Sent {

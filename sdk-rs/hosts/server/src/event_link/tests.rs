@@ -457,27 +457,346 @@ fn the_link_rides_on_host_notify_and_can_be_turned_off() {
     assert!(Config::parse(Some("ws://127.0.0.1:9/internal/events"), loopback.as_ref()).is_ok());
 }
 
+/// A link's inbox fed by the test instead of a socket reader.
+fn inbox() -> (tokio::sync::mpsc::Sender<Inbound>, Inbox) {
+    let (frames, received) = tokio::sync::mpsc::channel(64);
+    let mut ping = tokio::time::interval(Duration::from_millis(v1::LINK_PING_MS));
+    ping.reset();
+    let inbox = Inbox {
+        frames: received,
+        silence: Box::pin(tokio::time::sleep(Duration::from_millis(
+            v1::LINK_SILENT_MS,
+        ))),
+        ping,
+        poll_now: true,
+    };
+    (frames, inbox)
+}
+
+fn text(frame: Value) -> Inbound {
+    Inbound::Text(frame.to_string(), Instant::now())
+}
+
+/// A writer the test holds back: readiness and flush each wait until released.
+#[derive(Clone, Default)]
+struct Gate(Arc<Mutex<GateState>>);
+
+#[derive(Default)]
+struct GateState {
+    ready_held: bool,
+    flush_held: bool,
+    sent: Vec<Message>,
+    wakers: Vec<std::task::Waker>,
+}
+
+impl Gate {
+    fn set(&self, ready_held: bool, flush_held: bool) {
+        let mut state = self.0.lock().unwrap();
+        (state.ready_held, state.flush_held) = (ready_held, flush_held);
+        for waker in state.wakers.drain(..) {
+            waker.wake();
+        }
+    }
+
+    fn states(&self) -> Vec<Value> {
+        let state = self.0.lock().unwrap();
+        state
+            .sent
+            .iter()
+            .filter_map(|message| match message {
+                Message::Text(text) => serde_json::from_str(text.as_str()).ok(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pings(&self) -> usize {
+        let state = self.0.lock().unwrap();
+        state
+            .sent
+            .iter()
+            .filter(|message| matches!(message, Message::Ping(_)))
+            .count()
+    }
+
+    fn poll(
+        &self,
+        held: fn(&GateState) -> bool,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        let mut state = self.0.lock().unwrap();
+        if held(&state) {
+            state.wakers.push(cx.waker().clone());
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+}
+
+impl futures_util::Sink<Message> for Gate {
+    type Error = ();
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        self.poll(|state| state.ready_held, cx)
+    }
+    fn start_send(self: Pin<&mut Self>, message: Message) -> Result<(), ()> {
+        self.0.lock().unwrap().sent.push(message);
+        Ok(())
+    }
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        self.poll(|state| state.flush_held, cx)
+    }
+    fn poll_close(
+        self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Runs the link loop over the gate, returning how it ended.
+fn drive_gate(
+    gate: &Gate,
+    book: &Arc<Book>,
+    mut inbox: Inbox,
+) -> tokio::task::JoinHandle<(&'static str, Leases)> {
+    let (mut sink, source) = (gate.clone(), source(book.clone()));
+    tokio::spawn(async move {
+        let mut leases = Leases::default();
+        let gaps = Mutex::new(Gaps::default());
+        let end = drive(&mut sink, &mut inbox, &source, &mut leases, &gaps, TICK).await;
+        (end, leases)
+    })
+}
+
+fn book() -> Arc<Book> {
+    Arc::new(Book {
+        contracts: Mutex::new(0.5),
+        delay: Mutex::new(Duration::ZERO),
+        reads: AtomicU64::new(0),
+        current: AtomicBool::new(true),
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn pings_keep_going_while_a_slow_poll_reads_stores() {
+    let (gate, book) = (Gate::default(), book());
+    *book.delay.lock().unwrap() = Duration::from_secs(40);
+    let (frames, inbox) = inbox();
+    let link = drive_gate(&gate, &book, inbox);
+    frames.send(text(interest(false, 120_000))).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(
+        book.reads.load(Ordering::Relaxed),
+        1,
+        "still in the one slow read"
+    );
+    assert!(gate.states().is_empty());
+    assert_eq!(gate.pings(), 2, "15 s pings went out during it");
+    link.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_write_ends_the_link_at_its_timeout() {
+    let (gate, book) = (Gate::default(), book());
+    gate.set(true, false);
+    let (frames, inbox) = inbox();
+    let started = Instant::now();
+    let link = drive_gate(&gate, &book, inbox);
+    frames.send(text(interest(false, 120_000))).await.unwrap();
+    let (end, _) = link.await.unwrap();
+    assert_eq!(end, "send failed");
+    let took = started.elapsed();
+    assert!(
+        (SEND_TIMEOUT..SEND_TIMEOUT + Duration::from_secs(1)).contains(&took),
+        "{took:?}"
+    );
+    assert!(gate.states().is_empty(), "the held write never went");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_link_ends_45s_after_the_hub_was_last_heard_even_mid_poll() {
+    let (gate, book) = (Gate::default(), book());
+    *book.delay.lock().unwrap() = Duration::from_secs(120);
+    let (frames, inbox) = inbox();
+    let started = Instant::now();
+    let link = drive_gate(&gate, &book, inbox);
+    frames.send(text(interest(false, 120_000))).await.unwrap();
+    let (end, _) = link.await.unwrap();
+    assert_eq!(end, "hub silent");
+    let silent = started.elapsed();
+    assert!(
+        (Duration::from_secs(45)..Duration::from_secs(46)).contains(&silent),
+        "{silent:?}"
+    );
+    assert!(
+        gate.pings() >= 2,
+        "it kept pinging, and its own pings never count as hearing the hub"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn silence_counts_from_when_a_frame_was_read_not_applied() {
+    let (gate, book) = (Gate::default(), book());
+    let (frames, inbox) = inbox();
+    let link = drive_gate(&gate, &book, inbox);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let read_long_ago = Instant::now() - Duration::from_secs(40);
+    frames.send(Inbound::Heard(read_long_ago)).await.unwrap();
+    let applied = Instant::now();
+    let (end, _) = link.await.unwrap();
+    assert_eq!(end, "hub silent");
+    let after = applied.elapsed();
+    assert!(
+        after <= Duration::from_secs(6),
+        "no fresh 45 s from late processing: {after:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_while_the_socket_is_busy_stops_the_frame_it_would_send() {
+    let (gate, book) = (Gate::default(), book());
+    gate.set(true, false);
+    let (frames, inbox) = inbox();
+    let link = drive_gate(&gate, &book, inbox);
+    frames.send(text(interest(true, 120_000))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    frames.send(text(interest(true, 0))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gate.set(false, false);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        gate.states().is_empty(),
+        "built only after the withdrawal: nothing to send"
+    );
+    link.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_t1_downgrade_while_the_socket_is_busy_sends_no_amounts() {
+    let (gate, book) = (Gate::default(), book());
+    gate.set(true, false);
+    let (frames, inbox) = inbox();
+    let link = drive_gate(&gate, &book, inbox);
+    frames.send(text(interest(true, 120_000))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    frames.send(text(interest(false, 120_000))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gate.set(false, false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let states = gate.states();
+    assert!(!states.is_empty());
+    assert!(
+        states[0]["envelope"].get("t1").is_none(),
+        "decided under the new terms"
+    );
+    link.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_during_a_flush_leaves_no_history_so_a_new_watch_sends_at_once() {
+    let (gate, book) = (Gate::default(), book());
+    gate.set(false, true);
+    let (frames, inbox) = inbox();
+    let link = drive_gate(&gate, &book, inbox);
+    let mut slow = interest(false, 120_000);
+    slow["cadenceMs"] = json!(60_000);
+    frames.send(text(slow.clone())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(gate.states().len(), 1, "started, still flushing");
+    frames.send(text(interest(false, 0))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gate.set(false, false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    frames.send(text(slow)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        gate.states().len(),
+        2,
+        "the re-added watch sends at once, not 60 s later"
+    );
+    link.abort();
+}
+
 #[tokio::test]
 async fn a_withdrawal_read_before_the_link_failed_outlives_it() {
-    let (frames, received) = tokio::sync::mpsc::channel(4);
     let mut leases = Leases::default();
     let gaps = Mutex::new(Gaps::default());
     let lease: Interest = serde_json::from_value(interest(true, 120_000)).unwrap();
     leases.apply(&lease, Instant::now());
-    let withdrawal = interest(true, 0).to_string();
-    frames
-        .send(Inbound::Text(withdrawal, Instant::now()))
-        .await
-        .unwrap();
+    let (frames, mut inbox) = inbox();
+    frames.send(text(interest(true, 0))).await.unwrap();
     frames.send(Inbound::Ended("read ended")).await.unwrap();
-    let mut inbox = Inbox {
-        frames: received,
-        silence: Box::pin(tokio::time::sleep(Duration::from_secs(45))),
-        poll_now: false,
-    };
     inbox.salvage(&mut leases, &gaps);
     assert!(
         leases.owners().is_empty(),
         "the next link starts without the withdrawn lease"
+    );
+}
+
+fn grant(registry: &crate::accounts::Registry, epoch: u64) {
+    let now = crate::accounts::now_ms();
+    registry
+        .router_leases
+        .accept(&crate::router_lease::Heartbeat {
+            r#box: "01".into(),
+            issued_at: now,
+            users: vec![crate::router_lease::Assertion {
+                user_id: "u".into(),
+                owner_epoch: epoch,
+                sequence: 1,
+                not_after: now + 45_000,
+            }],
+        })
+        .unwrap();
+}
+
+/// The custody control with real router-lease permits: a resident registered
+/// under a grant that was fenced keeps its retired permit, so the owner's new
+/// grant never makes it current (`delegated_resident` requires `io_allowed`).
+#[tokio::test(start_paused = true)]
+async fn a_resident_from_a_retired_grant_is_not_current_under_a_new_one() {
+    let registry = crate::accounts::Registry::new(
+        crate::threads::EngineThreads::start(1).unwrap(),
+        Duration::from_millis(1),
+        Duration::from_secs(60),
+    )
+    .with_router_lease(crate::router_lease::Config {
+        box_id: Some("01".into()),
+        enforce: true,
+        ..Default::default()
+    });
+    grant(&registry, 1);
+    let old_resident = crate::algos::Running::default();
+    old_resident.attach_lease(registry.router_leases.get("u").unwrap().permit());
+    assert!(old_resident.io_allowed());
+    assert_eq!(
+        lease_custody(&registry, "u").map(|(epoch, _)| epoch),
+        Some(1)
+    );
+
+    tokio::time::advance(Duration::from_secs(46)).await;
+    assert_eq!(lease_custody(&registry, "u"), None, "the old grant lapsed");
+    grant(&registry, 2);
+    assert_eq!(
+        lease_custody(&registry, "u").map(|(epoch, _)| epoch),
+        Some(2),
+        "the owner's new grant is live"
+    );
+    assert!(
+        !old_resident.io_allowed(),
+        "the old resident's own permit stays retired under it"
+    );
+    let new_resident = crate::algos::Running::default();
+    new_resident.attach_lease(registry.router_leases.get("u").unwrap().permit());
+    assert!(
+        new_resident.io_allowed(),
+        "a resident registered under it is current"
     );
 }
