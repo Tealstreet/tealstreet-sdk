@@ -3137,8 +3137,15 @@ impl BitunixFutures {
                 self.account.terminal.insert(raw.clone(), cx.now);
                 self.account.full_position_ids.remove(raw);
             }
-            if accepted(raw) {
+            let proven = accepted(raw);
+            let legacy_live_echo = protection_id.is_none()
+                && !sweep
+                && succeeded.contains(raw)
+                && cx.store.order(id).is_some();
+            if proven {
                 canceled.push(id.clone());
+            }
+            if proven || legacy_live_echo {
                 cx.store.update_order(id, |row| {
                     if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
                         row.status = OrderStatus::Canceled;
