@@ -183,8 +183,20 @@ enum Step {
 }
 
 /// An account round: each side's pass with its outstanding write, the first one the host's.
+/// One side's pass in a round, with the write it asks for next.
+struct Queued {
+    pass: SidePass,
+    action: Action,
+    symbol: String,
+    side: PositionSide,
+    k: String,
+    m: String,
+    /// It has sent a write: from then on only its answers drive it.
+    sent: bool,
+}
+
 struct Round {
-    pending: VecDeque<(SidePass, Action, String, PositionSide)>,
+    pending: VecDeque<Queued>,
 }
 
 #[derive(Clone)]
@@ -538,12 +550,12 @@ impl Maintainer {
                     now,
                 };
                 if pass.plan(&mut ctx).is_none() {
-                    applying.push((pass, symbol.clone(), side));
+                    applying.push((pass, symbol.clone(), side, k, m));
                 }
             }
         }
         let mut pending = VecDeque::new();
-        for (mut pass, symbol, side) in applying {
+        for (mut pass, symbol, side, k, m) in applying {
             let mut ctx = PassContext {
                 pricing: &CorePricing,
                 maintainer: &mut self.maintainer,
@@ -553,8 +565,19 @@ impl Maintainer {
                 now,
             };
             if let PassStep::Send(action) = pass.next(&mut ctx) {
-                pending.push_back((pass, action, symbol, side));
+                pending.push_back(Queued {
+                    pass,
+                    action,
+                    symbol,
+                    side,
+                    k,
+                    m,
+                    sent: false,
+                });
             }
+        }
+        if let Some(front) = pending.front_mut() {
+            front.sent = true;
         }
         let step = Self::round_step(&pending);
         if !matches!(step, Step::Finished) {
@@ -566,14 +589,68 @@ impl Maintainer {
         Ok(step_wire(step).to_text())
     }
 
-    fn round_step(pending: &VecDeque<(SidePass, Action, String, PositionSide)>) -> Step {
+    fn round_step(pending: &VecDeque<Queued>) -> Step {
         match pending.front() {
-            Some((_, action, symbol, side)) => Step::Send {
-                action: action.clone(),
-                symbol: symbol.clone(),
-                side: *side,
+            Some(queued) => Step::Send {
+                action: queued.action.clone(),
+                symbol: queued.symbol.clone(),
+                side: queued.side,
             },
             None => Step::Finished,
+        }
+    }
+
+    /// The next side's first write, planned again on the store as it is now. A round plans every
+    /// side before any applies (as TS does), but this host sends one write at a time, so a later
+    /// side's write was planned on an older store: a newer exclusion, a stop that appeared or a
+    /// settings change since then must not be sent. Its old pass ends unsent and a fresh one plans.
+    fn replan_front(
+        &mut self,
+        account: &str,
+        pending: &mut VecDeque<Queued>,
+        data: &ViewData,
+        settings_current: bool,
+        now: f64,
+    ) {
+        while let Some(front) = pending.front() {
+            if front.sent {
+                return;
+            }
+            let Queued {
+                mut pass,
+                symbol,
+                side,
+                k,
+                m,
+                ..
+            } = pending.pop_front().expect("front exists");
+            let remaining = |order: &Order| data.native.get(&order.id).copied();
+            let mut ctx = PassContext {
+                pricing: &CorePricing,
+                maintainer: &mut self.maintainer,
+                state: &mut self.state,
+                view: data.store(&symbol, &remaining),
+                settings_current,
+                now,
+            };
+            pass.resolve(&mut ctx, SendResult::AccountChanged);
+            let mut fresh = SidePass::new(account, &symbol, side, &k, &m);
+            let step = match fresh.plan(&mut ctx) {
+                Some(step) => step,
+                None => fresh.next(&mut ctx),
+            };
+            if let PassStep::Send(action) = step {
+                pending.push_front(Queued {
+                    pass: fresh,
+                    action,
+                    symbol,
+                    side,
+                    k,
+                    m,
+                    sent: true,
+                });
+                return;
+            }
         }
     }
 
@@ -597,7 +674,15 @@ impl Maintainer {
         let data = view_of(input.get("view"), &self.state, &account, now)?;
         let step = match run {
             Run::Round { account, mut round } => {
-                let Some((mut pass, _, symbol, side)) = round.pending.pop_front() else {
+                let Some(Queued {
+                    mut pass,
+                    symbol,
+                    side,
+                    k,
+                    m,
+                    ..
+                }) = round.pending.pop_front()
+                else {
                     return Ok(step_wire(Step::Finished).to_text());
                 };
                 let remaining = |order: &Order| data.native.get(&order.id).copied();
@@ -610,8 +695,21 @@ impl Maintainer {
                     now,
                 };
                 let answered = result.unwrap_or(SendResult::AccountChanged);
+                let aborted = answered == SendResult::AccountChanged;
                 if let PassStep::Send(action) = pass.resolve(&mut ctx, answered) {
-                    round.pending.push_back((pass, action, symbol, side));
+                    round.pending.push_back(Queued {
+                        pass,
+                        action,
+                        symbol,
+                        side,
+                        k,
+                        m,
+                        sent: true,
+                    });
+                }
+                // an aborted run answers every queued side `accountChanged` in turn; nothing replans
+                if !aborted {
+                    self.replan_front(&account, &mut round.pending, &data, settings_current, now);
                 }
                 let step = Self::round_step(&round.pending);
                 if !matches!(step, Step::Finished) {

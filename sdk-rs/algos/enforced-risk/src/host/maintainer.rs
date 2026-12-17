@@ -453,8 +453,15 @@ pub fn plan_side(
         .collect();
     state.keep_own_auto_stops_recorded(account, &stops, now);
     let whole = state.whole_stop_of(account, &working, symbol, side, now);
-    let mut options =
-        state.auto_stop_options_of(account, orders, view.positions, symbol, side, now);
+    // TS passes the live book's positions, which are this symbol's: another symbol's liquidation
+    // price must never bound this side's stop
+    let positions: Vec<HostPosition> = view
+        .positions
+        .iter()
+        .filter(|row| row.position.symbol == symbol)
+        .cloned()
+        .collect();
+    let mut options = state.auto_stop_options_of(account, orders, &positions, symbol, side, now);
     options.stop_order_id = whole.as_ref().map(|o| o.id.clone());
     let priced = state.core_book_of(&book, account, symbol, side, None, now);
     let result = match candidate_legs {

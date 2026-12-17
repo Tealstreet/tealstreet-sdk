@@ -533,3 +533,103 @@ fn a_tighten_prices_the_orders_legs_as_admission_does() {
         json!({ "finished": true })
     );
 }
+
+/// Two symbols' stops, one round: the second side's write was planned before the first was sent.
+fn two_symbol_view(eth: bool) -> Value {
+    let mut scene = view("bybit", vec![], vec![position(1.0)]);
+    if eth {
+        let mut eth_position = position(1.0);
+        eth_position["symbol"] = json!("ETHUSDT");
+        eth_position["entryPrice"] = json!(3_000.0);
+        eth_position["notional"] = json!(3_000.0);
+        eth_position["liquidationPrice"] = json!(1_500.0);
+        scene["positions"]
+            .as_array_mut()
+            .unwrap()
+            .push(eth_position);
+        let mut eth_trade = trade(true);
+        eth_trade["market"]["symbol"] = json!("ETHUSDT");
+        eth_trade["market"]["base"] = json!("ETH");
+        eth_trade["referencePrice"] = json!(3_000.0);
+        eth_trade["bid"] = json!(2_999.9);
+        eth_trade["ask"] = json!(3_000.1);
+        scene["trades"]["ETHUSDT"] = eth_trade;
+    }
+    scene
+}
+
+fn two_symbol_mode() -> Value {
+    json!({ "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 100 } })
+}
+
+fn two_symbol_maintainer() -> Maintainer {
+    Maintainer::new(&json!({ "mode": two_symbol_mode() }).to_string()).unwrap()
+}
+
+#[test]
+fn a_later_side_is_planned_again_before_its_write_goes_out() {
+    let mut m = two_symbol_maintainer();
+    let scene = two_symbol_view(true);
+    let first = begin(&mut m, scene.clone(), T0);
+    assert_eq!(first["send"]["kind"], "placeStop", "{first}");
+    let first_symbol = first["symbol"].as_str().unwrap().to_owned();
+    let other = if first_symbol == "BTCUSDT" {
+        "ETHUSDT"
+    } else {
+        "BTCUSDT"
+    };
+    // while the first write is out, a newer settings read excludes the other side
+    let excluded = json!({
+        "mode": two_symbol_mode(),
+        "excluded": { "main": { other: { "long": true } } },
+    });
+    m.set_settings(&excluded.to_string()).unwrap();
+    let next = resolve(
+        &mut m,
+        json!({ "kind": "done", "ids": ["s1"] }),
+        scene.clone(),
+        T0 + 50.0,
+    );
+    // its stop, planned before the exclusion, is never sent
+    assert_eq!(next, json!({ "finished": true }), "{next}");
+
+    // control: without the exclusion the same round sends the other side's stop
+    let mut control = two_symbol_maintainer();
+    begin(&mut control, scene.clone(), T0);
+    let next = resolve(
+        &mut control,
+        json!({ "kind": "done", "ids": ["s1"] }),
+        scene,
+        T0 + 50.0,
+    );
+    assert_eq!(next["send"]["kind"], "placeStop", "{next}");
+    assert_eq!(next["symbol"], other);
+}
+
+#[test]
+fn a_sides_stop_is_bounded_by_its_own_symbols_liquidation_only() {
+    // BTC long liquidates at 30,000: ETH's long stop near 2,900 must not read as past it
+    let mut m = two_symbol_maintainer();
+    let scene = two_symbol_view(true);
+    let mut sends = vec![begin(&mut m, scene.clone(), T0)];
+    while sends.last().unwrap().get("send").is_some() {
+        let next = resolve(
+            &mut m,
+            json!({ "kind": "done", "ids": ["s"] }),
+            scene.clone(),
+            T0 + 50.0,
+        );
+        sends.push(next);
+    }
+    let eth = sends
+        .iter()
+        .find(|step| step["symbol"] == "ETHUSDT")
+        .unwrap_or_else(|| panic!("no ETH stop: {sends:?} {:?}", events(&mut m)));
+    let price = eth["send"]["price"].as_f64().unwrap();
+    assert!(price > 1_500.0 && price < 3_000.0, "{price}");
+    assert!(
+        events(&mut m)
+            .iter()
+            .all(|event| !event.to_string().contains("past-liquidation")),
+    );
+}
