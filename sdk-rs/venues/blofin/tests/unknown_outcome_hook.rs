@@ -421,6 +421,19 @@ fn an_accepted_id_over_the_engine_field_budget_emits_one_scrubbed_event() {
         assert_eq!(text(emitted[0], "request"), request_id.0.to_string());
         assert_eq!(text(emitted[0], "placedOrderIds"), "");
         assert!(emitted[0].fields.contains(&("status", 200u16.into())));
+        h.handle(
+            h.now,
+            Event::Command(Command::CancelOrders {
+                command: 8,
+                ids: vec![id],
+            }),
+        );
+        h.collect();
+        assert!(
+            h.pending
+                .iter()
+                .all(|request| !request.url.ends_with("/cancel-batch-orders"))
+        );
     }
 }
 

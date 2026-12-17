@@ -294,8 +294,8 @@ pub(crate) struct Account {
     pub(crate) source_written: HashMap<String, u64>,
     fills: HashMap<String, ExecutionPrefix>,
     fill_order: VecDeque<String>,
-    terminal: HashSet<(String, u8, String)>,
-    terminal_order: VecDeque<(String, u8, String)>,
+    terminal: HashSet<(String, u8, String, Option<String>)>,
+    terminal_order: VecDeque<(String, u8, String, Option<String>)>,
     tick: Option<TimerId>,
     debounce: Option<TimerId>,
     retry: Option<(TimerId, u32)>,
@@ -395,11 +395,26 @@ impl Account {
 
     pub(crate) fn terminal_contains(&self, instrument: &str, family: u8, id: &str) -> bool {
         self.terminal
-            .contains(&(instrument.to_owned(), family, id.to_owned()))
+            .contains(&(instrument.to_owned(), family, id.to_owned(), None))
     }
 
     fn remember_terminal(&mut self, instrument: &str, family: u8, id: &str) {
-        let key = (instrument.to_owned(), family, id.to_owned());
+        self.remember_canceled_identity(instrument, family, id, None);
+    }
+
+    pub(crate) fn remember_canceled_identity(
+        &mut self,
+        instrument: &str,
+        family: u8,
+        id: &str,
+        caller: Option<&str>,
+    ) {
+        let key = (
+            instrument.to_owned(),
+            family,
+            id.to_owned(),
+            caller.map(str::to_owned),
+        );
         if self.terminal.insert(key.clone()) {
             self.terminal_order.push_back(key);
             if self.terminal_order.len() > 500
@@ -750,8 +765,20 @@ impl Blofin {
 
     fn order_terminal(&self, store: &safe_cex_engine::Store, order: &Order) -> bool {
         store.market(&order.symbol).is_some_and(|market| {
+            let family = terminal_family(order);
             self.account
-                .terminal_contains(&market.id, terminal_family(order), &order.id)
+                .terminal_contains(&market.id, family, &order.id)
+                || match &order.client_order_id {
+                    Some(client) => self.account.terminal.contains(&(
+                        market.id.clone(),
+                        family,
+                        order.id.clone(),
+                        Some(client.clone()),
+                    )),
+                    None => self.account.terminal.iter().any(|(inst, kind, id, _)| {
+                        *inst == market.id && *kind == family && *id == order.id
+                    }),
+                }
         })
     }
     pub(crate) fn filled_native(&self, symbol: &str, family: u8, id: &str) -> f64 {
@@ -2168,7 +2195,11 @@ impl Blofin {
                                     terminal_family(order),
                                     &order.id,
                                 )
-                                || current.iter().any(|existing| existing.id == order.id))
+                                || current.iter().any(|existing| {
+                                    existing.id == order.id
+                                        && existing.symbol == order.symbol
+                                        && terminal_family(existing) == terminal_family(order)
+                                }))
                     });
                     let retained: HashSet<_> = rows.iter().map(|order| order.id.clone()).collect();
                     let cleared: Vec<_> = sources
@@ -2191,7 +2222,11 @@ impl Blofin {
                     for order in &mut rows {
                         if let Some(existing) = current
                             .iter()
-                            .find(|existing| existing.id == order.id)
+                            .find(|existing| {
+                                existing.id == order.id
+                                    && existing.symbol == order.symbol
+                                    && terminal_family(existing) == terminal_family(order)
+                            })
                             .filter(|existing| existing.filled > order.filled)
                         {
                             *order = existing.clone();

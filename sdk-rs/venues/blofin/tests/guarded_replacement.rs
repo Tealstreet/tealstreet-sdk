@@ -398,8 +398,19 @@ fn a_cancel_of_the_stop_while_it_is_replaced_is_refused_visibly() {
 
 #[test]
 fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
-    for (reused, target_reused) in [(false, false), (true, false), (false, true)] {
-        let mut h = Harness::new();
+    for mode in [
+        "evicted",
+        "reused",
+        "target_reused",
+        "target_changed_at_release",
+        "foreign_original",
+    ] {
+        let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+        let mut eth = instruments["data"][0].clone();
+        eth["instId"] = "ETH-USDT".into();
+        eth["baseCurrency"] = "ETH".into();
+        instruments["data"].as_array_mut().unwrap().push(eth);
+        let mut h = Harness::with_instruments(&instruments.to_string());
         partly_filled(&mut h);
         let old_entry = h.e.store().order("12").unwrap().clone();
         let old_projection = h.e.store().order("12__stop_loss").unwrap().clone();
@@ -416,29 +427,53 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
         &format!(r#"{{"code":"0","data":[{{"orderId":"13","clientOrderId":"{client}","code":"0","msg":null}}]}}"#),
     );
         h.e.store_mut().remove_orders(&["12", "12__stop_loss"]);
-        if reused {
+        if mode == "reused" {
             let mut replacement = old_projection;
             replacement.price += 100.0;
             h.e.store_mut().set_orders(vec![replacement]);
         }
-        if target_reused {
-            let mut unrelated = old_entry;
-            unrelated.id = "13".into();
-            unrelated.parent_id = None;
-            unrelated.status = safe_cex_engine::model::OrderStatus::Open;
-            unrelated.client_order_id = Some("unrelated".into());
-            h.e.store_mut().set_orders(vec![unrelated]);
+        let unrelated = || {
+            let mut order = old_entry.clone();
+            order.id = "13".into();
+            order.parent_id = None;
+            order.status = safe_cex_engine::model::OrderStatus::Open;
+            order.client_order_id = Some("unrelated".into());
+            order
+        };
+        if mode == "target_reused" {
+            h.e.store_mut().set_orders(vec![unrelated()]);
+        }
+        if mode == "foreign_original" {
+            let mut foreign = old_entry.clone();
+            foreign.symbol = "ETHUSDT".into();
+            h.e.store_mut().set_orders(vec![foreign]);
         }
         // A screen still showing the original cancels it by its old id.
         h.handle(
             h.now,
             Event::Command(Command::CancelOrders {
                 command: 8,
-                ids: vec!["12__stop_loss".into()],
+                ids: vec![
+                    if mode == "foreign_original" {
+                        "12"
+                    } else {
+                        "12__stop_loss"
+                    }
+                    .into(),
+                ],
             }),
         );
+        if mode == "target_changed_at_release" {
+            h.e.store_mut().set_orders(vec![unrelated()]);
+        }
         h.collect();
-        if target_reused {
+        if mode == "foreign_original" {
+            let cancel = h.take("cancel-batch-orders");
+            assert_eq!(body(&cancel)[0]["instId"], "ETH-USDT");
+            assert_eq!(body(&cancel)[0]["orderId"], "12");
+            continue;
+        }
+        if mode.starts_with("target_") {
             assert!(
                 h.pending
                     .iter()
@@ -449,7 +484,11 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
                     .last()
                     .unwrap()
                     .message
-                    .contains("verify the restored cancel target")
+                    .contains(if mode == "target_reused" {
+                        "verify the restored cancel target"
+                    } else {
+                        "restored cancel target changed before release"
+                    })
             );
             continue;
         }
