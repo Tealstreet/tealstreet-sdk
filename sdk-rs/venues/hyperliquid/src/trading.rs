@@ -112,6 +112,15 @@ pub struct AmendRead {
     owner: safe_cex_engine::request_context::Owner,
     deadline: f64,
 }
+#[cfg(test)]
+impl AmendRead {
+    pub(crate) fn unowned() -> Self {
+        Self {
+            owner: safe_cex_engine::request_context::Owner::Background { generation: 0 },
+            deadline: 0.,
+        }
+    }
+}
 
 struct Job {
     custody: Option<custody::Custody>,

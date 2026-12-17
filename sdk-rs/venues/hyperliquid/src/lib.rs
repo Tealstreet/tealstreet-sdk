@@ -133,10 +133,15 @@ pub struct LeverageRead {
     context: Context,
     symbol: String,
 }
+struct BackgroundRead {
+    account_slot: bool,
+    issuance: Option<u32>,
+}
 pub struct ManagedInfoRead {
     context: Context,
     pending: Pending,
     background: bool,
+    issuance: Option<u32>,
     read_class: safe_cex_engine::HttpReadClass,
 }
 struct InfoSuccessor {
@@ -144,6 +149,7 @@ struct InfoSuccessor {
     pending: Pending,
     streamed: Option<ArrayAt>,
     background: bool,
+    issuance: Option<u32>,
     read_class: safe_cex_engine::HttpReadClass,
 }
 #[derive(Default)]
@@ -458,7 +464,7 @@ impl Hyperliquid {
         }
         if let Pending::ManagedInfo(read) = pending {
             let _ = cx.finish_http_context(&read.context);
-            self.finish_background_read(cx, read.background);
+            self.finish_background_read(cx, read.background, read.issuance);
         }
         true
     }
@@ -468,7 +474,10 @@ impl Hyperliquid {
             body,
             pending,
             Some(at),
-            false,
+            BackgroundRead {
+                account_slot: false,
+                issuance: None,
+            },
             safe_cex_engine::HttpReadClass::Normal,
         );
     }
@@ -478,15 +487,20 @@ impl Hyperliquid {
         body: String,
         pending: Pending,
         streamed: Option<ArrayAt>,
-        background: bool,
+        background: BackgroundRead,
         read_class: safe_cex_engine::HttpReadClass,
     ) {
+        let BackgroundRead {
+            account_slot: background,
+            issuance,
+        } = background;
         if self.info_completing {
             self.info_successors.push_back(InfoSuccessor {
                 body,
                 pending,
                 streamed,
                 background,
+                issuance,
                 read_class,
             });
             return;
@@ -504,7 +518,7 @@ impl Hyperliquid {
             Ok(context) => context,
             Err(error) => {
                 self.on_request_failed(cx, pending, &error.read_venue_error().message);
-                self.finish_background_read(cx, background);
+                self.finish_background_read(cx, background, issuance);
                 return;
             }
         };
@@ -512,6 +526,7 @@ impl Hyperliquid {
             context: context.clone(),
             pending,
             background,
+            issuance,
             read_class,
         }));
         match cx.request_managed_with_headers(
@@ -1391,6 +1406,14 @@ pub(crate) const BUILDER_HOLD: safe_cex_engine::setting_holds::SettingKey =
     safe_cex_engine::setting_holds::SettingKey::Venue("builder", String::new());
 
 impl Venue for Hyperliquid {
+    fn on_background_read_admission(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        token: u32,
+        expires_at: f64,
+    ) {
+        self.background_read_admission(cx, token, expires_at);
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Hyperliquid")
     }
@@ -1614,6 +1637,7 @@ impl Venue for Hyperliquid {
         if let Some(kind) = self.account.last_failed_private_read_kind {
             fields.push(("lastFailedPrivateReadKind", kind.as_str().into()));
         }
+        self.issuance_startup_fields(&mut fields);
         fields
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1835,12 +1859,15 @@ impl Venue for Hyperliquid {
                             next.body,
                             next.pending,
                             next.streamed,
-                            next.background,
+                            BackgroundRead {
+                                account_slot: next.background,
+                                issuance: next.issuance,
+                            },
                             next.read_class,
                         );
                     }
                 }
-                self.finish_background_read(cx, read.background);
+                self.finish_background_read(cx, read.background, read.issuance);
             }
             Pending::SocketRefresh { .. } => {}
             Pending::SpotMeta {
@@ -2186,7 +2213,7 @@ impl Venue for Hyperliquid {
             Pending::ManagedInfo(read) => {
                 let _ = cx.finish_http_context(&read.context);
                 self.on_request_failed(cx, read.pending, error);
-                self.finish_background_read(cx, read.background);
+                self.finish_background_read(cx, read.background, read.issuance);
             }
             Pending::SocketRefresh { .. } => {}
             Pending::ManagedCandles(read) => {

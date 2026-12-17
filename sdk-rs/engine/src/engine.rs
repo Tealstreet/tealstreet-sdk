@@ -309,6 +309,14 @@ mod merged_scope_auth_tests {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
+    /// Pre-context background scheduling; never an HTTP admission grant. Only a
+    /// host that answered token 0 receives these; others may ignore them.
+    BackgroundRead {
+        token: u32,
+        weight: u32,
+        url: Option<String>,
+        core: bool,
+    },
     /// Definitive evidence from a credential-bearing private account read.
     AccountAuth {
         credential: CredentialSlot,
@@ -1092,6 +1100,11 @@ impl<'a> Response<'a> {
 }
 
 pub enum Event<'a> {
+    /// Host issuance scheduling, before a background read owns an HTTP context.
+    BackgroundReadAdmission {
+        token: u32,
+        expires_at: f64,
+    },
     /// Host polling policy: a factor on each poll's own cadence (resolved SDK
     /// tick over its metadata tick); infinity pauses optional venue polling.
     PollScaleChanged {
@@ -3521,6 +3534,18 @@ impl<P> Cx<'_, P> {
         self.core().event(level, code, message, fields)
     }
 
+    pub fn background_read(&mut self, token: u32, weight: u32, url: Option<String>, core: bool) {
+        self.io
+            .core
+            .actions
+            .push(Action::Notice(Notice::BackgroundRead {
+                token,
+                weight,
+                url,
+                core,
+            }));
+    }
+
     pub fn deactivate(&mut self) {
         count_auth_failure(&mut self.io.core, None);
         self.io
@@ -5219,6 +5244,14 @@ pub trait Venue {
     /// belong to this engine's account. `false` when unreadable: nothing applied.
     fn restore_restart_state(&mut self, _store: &crate::store::Store, _state: &[u8]) -> bool {
         false
+    }
+    /// Host scheduling reply for an unissued background intent; zero negotiates support.
+    fn on_background_read_admission(
+        &mut self,
+        _cx: &mut Cx<'_, Self::Pending>,
+        _token: u32,
+        _expires_at: f64,
+    ) {
     }
     /// Frame-fed: after each ingested frame, derive or prune venue state from
     /// the store (orders, positions, loaded flags).
@@ -7112,6 +7145,9 @@ impl<V: Venue> Engine<V> {
             io: &mut self.io,
         };
         match event {
+            Event::BackgroundReadAdmission { token, expires_at } => self
+                .venue
+                .on_background_read_admission(&mut cx, token, expires_at),
             Event::Command(Command::RepairSubscription(topic)) => {
                 self.repair_subscription(now, &topic);
             }

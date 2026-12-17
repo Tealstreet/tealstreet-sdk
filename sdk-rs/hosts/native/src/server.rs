@@ -1400,6 +1400,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     });
                     self.broadcast(Outgoing::Text(text))
                 }
+                // Only a host that negotiates browser issuance receives these.
+                Notice::BackgroundRead { .. } => {}
                 Notice::Deactivate => {
                     self.broadcast(Outgoing::Text(encode_notice(ServerNotice::Deactivate)))
                 }
