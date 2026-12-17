@@ -779,6 +779,12 @@ impl Account {
         )
     }
 
+    /// Raised by every change of the resident signer (an upgrade, a return, a
+    /// re-claim), and odd while one is in progress: a mode generation.
+    pub(crate) fn signing_generation(&self) -> u64 {
+        self.signing.label_version()
+    }
+
     pub fn is_public(&self) -> bool {
         self.public_only
     }
@@ -4038,6 +4044,22 @@ impl Registry {
         label: &str,
     ) -> Option<Arc<Account>> {
         self.scan_live_label(user, venue, label, true, |_, _| {})
+    }
+
+    /// The event link's accounts for `user` (REALTIME_EVENTS_v1 §8): every
+    /// private account here, in either signing mode. Empty while stopping.
+    pub(crate) fn event_link_accounts(&self, user: &str) -> Vec<Arc<Account>> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(accounts) = self.accounts.lock() else {
+            return Vec::new();
+        };
+        accounts
+            .values()
+            .filter(|account| account.user == user && !account.public_only)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn live_algo_accounts(&self, user: &str) -> Option<LiveAlgoAccounts> {
