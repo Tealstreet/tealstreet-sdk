@@ -874,3 +874,96 @@ async fn init_unverified_native_cosigned_classification_reaches_registration() {
         session.close();
     }
 }
+
+#[tokio::test]
+async fn cosigned_builder_fee_rebuild_leaves_resting_chaser_order_on_the_venue() {
+    let f = fixture_with_resting_orders(true, true).await;
+    let mut device = Device::default();
+    let mut old = Resident::start(&f, &mut device).await;
+    old.session.as_mut().unwrap().msg(AccountMsg {
+        op: "chaser:start".into(),
+        account_name: Some("acct".into()),
+        data: json!({"symbol":"BTCUSDT","size":0.001,"side":"buy","maxAttempts":10,"delay":0,"clientId":"fee-chase"}),
+    }).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.orders.lock().unwrap().is_empty() || old.account.running.counts().0 == 0 {
+            tokio::select! {
+                Some(text) = old._sent.recv() => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["t"] == "sign-req" {
+                        device.answer(old.session.as_mut().unwrap(), frame, Answer::Correct).await;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    })
+    .await
+    .expect("chaser placed its child at the venue");
+    assert_eq!(f.private_writes.load(Ordering::SeqCst), 1);
+
+    let (mut joining, mut sent) = candidate(&f, "alice");
+    let _exempt = crate::accounts::BuilderFeeExemptSocket::mark(
+        &f.registry,
+        joining.socket,
+        crate::auth::BuilderFeePolicy::new(true, 1),
+    );
+    let mut done = joining.take_verified();
+    joining.init(init(Some("fee-rebuild"))).await.unwrap();
+    let result = complete(
+        &mut joining,
+        &mut sent,
+        &mut done,
+        &mut device,
+        Answer::Correct,
+        Some("fee-rebuild"),
+    )
+    .await;
+    Box::pin(joining.verification_completed(result))
+        .await
+        .unwrap();
+    let successor = joining.joined["acct"].account.clone();
+    assert!(!Arc::ptr_eq(&successor, &old.account));
+    assert!(successor.delegated().is_none());
+    tokio::time::timeout(ADMITTED_ACCOUNT_LOAD_TIMEOUT, async {
+        loop {
+            if old.account.handle.read(|_| ()).await.is_none()
+                && successor
+                    .handle
+                    .read(|store| {
+                        store.orders().iter().any(|order| {
+                            order.id == "loopback-order"
+                                && order.status == safe_cex_engine::model::OrderStatus::Open
+                        })
+                    })
+                    .await
+                    == Some(true)
+            {
+                break;
+            }
+            tokio::select! {
+                Some(text) = old._sent.recv() => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["t"] == "sign-req" {
+                        device.answer(old.session.as_mut().unwrap(), frame, Answer::Correct).await;
+                    }
+                }
+                Some(text) = sent.recv() => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["t"] == "sign-req" {
+                        device.answer(&mut joining, frame, Answer::Correct).await;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    })
+    .await
+    .expect("retired actor stopped and successor loaded the resting order");
+    assert_eq!(
+        f.private_writes.load(Ordering::SeqCst),
+        1,
+        "no cancel or replacement reached the venue"
+    );
+    joining.close();
+}

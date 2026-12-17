@@ -40,6 +40,9 @@ async fn fixture() -> Fixture {
     fixture_with_auth(false).await
 }
 async fn fixture_with_auth(authenticate: bool) -> Fixture {
+    fixture_with_resting_orders(authenticate, false).await
+}
+async fn fixture_with_resting_orders(authenticate: bool, keep_orders: bool) -> Fixture {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let code = Arc::new(AtomicUsize::new(0));
@@ -68,6 +71,11 @@ async fn fixture_with_auth(authenticate: bool) -> Fixture {
         let rejected = proof_rejections.clone();
         let orders = order_requests.clone();
         async move {
+            if keep_orders && uri.path().contains("/v5/order/cancel") {
+                writes.fetch_add(1, Ordering::SeqCst);
+                orders.lock().unwrap().clear();
+                return axum::Json(json!({"retCode":0,"result":{"orderId":"loopback-order"}})).into_response();
+            }
             if uri.path().contains("/v5/order/create") {
                 writes.fetch_add(1, Ordering::SeqCst);
                 assert!(headers.contains_key("x-bapi-api-key"));
@@ -108,6 +116,15 @@ async fn fixture_with_auth(authenticate: bool) -> Fixture {
                 json!({"category":"linear","list":[{"symbol":"BTCUSDT","lastPrice":"60000","markPrice":"60000","indexPrice":"60000","bid1Price":"59999","ask1Price":"60001","fundingRate":"0.0001","nextFundingTime":"1760342400000"}]})
             } else if uri.path().contains("account/info") {
                 json!({"unifiedMarginStatus":4,"marginMode":"REGULAR_MARGIN"})
+            } else if keep_orders && uri.path() == "/v5/order/realtime" {
+                let order = orders.lock().unwrap().last().cloned();
+                let rows: Vec<_> = order.into_iter().map(|order| json!({
+                    "orderId":"loopback-order","orderLinkId":order["orderLinkId"],
+                    "symbol":"BTCUSDT","orderType":"Limit","side":order["side"],
+                    "qty":order["qty"],"price":order["price"],"orderStatus":"New",
+                    "cumExecQty":"0","leavesQty":order["qty"],"createdTime":"1760342400000"
+                })).collect();
+                json!({"category":"linear","list":rows,"nextPageCursor":""})
             } else if uri.path().contains("position/list") {
                 json!({"category":"linear","list":[{"symbol":"BTCUSDT","positionIdx":0,
                     "side":"Buy","size":"0.001","leverage":"10","avgPrice":"50000",
