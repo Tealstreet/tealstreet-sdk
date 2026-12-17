@@ -527,6 +527,12 @@ describe('orders read covers', () => {
     expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(true);
     expect(store.hasOrdersReadCover('BTCUSDT', second)).toBe(true);
 
+    store.invalidateOrdersReadProof();
+    store.ingest(frame);
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
+    store.ingest(frame, { snapshot: true });
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(true);
+
     const invalidMarker = { kind: 21, revision: 0, payload: new Uint8Array(8) };
     const rejected = scxf(3_001, [noOrders, strings([first, second, 'BTCUSDT']), tokenCover(0), invalidMarker]);
     const fresh = new FrameStore();
@@ -553,6 +559,9 @@ describe('orders read covers', () => {
 
     const accountCover = tokenCover(0);
     new DataView(accountCover.payload.buffer).setUint32(4, 1, true);
+    const mixedScope = scxf(3_002, [noOrders, strings([first, second, 'BTCUSDT']), accountCover]);
+    expect(mixedScope.ordersReadTokens()).toEqual([]);
+    new DataView(accountCover.payload.buffer).setUint32(8, 0, true);
     const conflict = scxf(3_002, [noOrders, strings([first, second, 'BTCUSDT']), tokenCover(0), accountCover]);
     store.ingest(conflict);
     expect(store.hasOrdersReadCover('', first)).toBe(false);

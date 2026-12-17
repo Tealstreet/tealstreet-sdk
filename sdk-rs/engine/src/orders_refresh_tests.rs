@@ -543,6 +543,13 @@ fn an_interleaved_mutation_keeps_the_account_census_owed() {
         Some((None, 1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
     );
     assert!(refresh.pending.is_some());
+    let retry = 1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS;
+    refresh.demand(3, None, retry);
+    assert_eq!(refresh.start(retry), Some(None));
+    assert_eq!(refresh.landed(3, retry, linear, Some(&[]), &[], 1), None);
+    assert_eq!(refresh.landed(3, retry, inverse, Some(&[]), &[], 2), None);
+    assert!(refresh.pending.is_none());
+    assert!(refresh.in_flight.is_none());
 }
 
 #[test]

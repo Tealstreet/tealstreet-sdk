@@ -756,7 +756,8 @@ export class Frame {
     const { offset } = section;
     const account = view.getUint32(offset + 4, true);
     const count = view.getUint32(offset + 8, true);
-    if (account > 1 || count > (section.length - 12) / 4 || align8(12 + count * 4) !== section.length) return undefined;
+    if (account > 1 || (account === 1) === (count > 0) ||
+        count > (section.length - 12) / 4 || align8(12 + count * 4) !== section.length) return undefined;
     try {
       const token = this.string(view.getUint32(offset, true));
       if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[0-9a-f]{12}$/.test(token)) return undefined;

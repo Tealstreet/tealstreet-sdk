@@ -1591,6 +1591,7 @@ export class RustEngineExchange extends BaseExchange {
     // A live page engine that skips an orders frame, whether or not the UI takes it, is stale.
     const pageStarved = host !== undefined && !page;
     if (pageStarved && !this.pageOrdersStale && sourceFrameMayHaveOrders(frame)) this.pageOrdersStale = true;
+    if (!display) this.store.invalidateOrdersReadProof();
     if (!display && !page) return false;
     let rejected = false;
     // The source owns every account section, including algos and derived rows.
@@ -1611,7 +1612,10 @@ export class RustEngineExchange extends BaseExchange {
     else if (page) this.saveRestartState();
     // A delta a live page engine skipped for want of a baseline is not accepted: NX would
     // take it as proven and stop re-asking for the snapshot the page engine still needs.
-    if (rejected || pageStarved) this.emitter.emit('frameFed:needsSnapshot');
+    if (rejected || pageStarved) {
+      this.store.invalidateOrdersReadProof();
+      this.emitter.emit('frameFed:needsSnapshot');
+    }
     if (rejected || pageStarved || !display) return false;
     if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
     return true;
@@ -1663,7 +1667,10 @@ export class RustEngineExchange extends BaseExchange {
     super.applyWorkerRecoverySnapshot(buffer);
     const host = this.frameFed && !this.engineFailure ? this.host : undefined;
     if (!this.isWorkerMirror || this.isDisposed || !host) return;
-    if (!this.feedPageEngine(host, buffer, true)) this.emitter.emit('frameFed:needsSnapshot');
+    if (!this.feedPageEngine(host, buffer, true)) {
+      this.store.invalidateOrdersReadProof();
+      this.emitter.emit('frameFed:needsSnapshot');
+    }
   }
 
   /**

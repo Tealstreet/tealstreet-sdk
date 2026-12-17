@@ -215,6 +215,13 @@ export class FrameStore {
   /** The source's ORDERS_READ covers, committed with the ORDERS rows beside them. */
   private ordersRead: OrdersRead | undefined;
   private causalOrdersRead: ReturnType<Frame['ordersReadTokens']> | undefined;
+  private ordersProofNeedsSnapshot = false;
+
+  /** Withdraw causal proof when the source stream loses its baseline. */
+  invalidateOrdersReadProof(): void {
+    this.causalOrdersRead = undefined;
+    this.ordersProofNeedsSnapshot = true;
+  }
 
   /** Token covering the accepted orders for this symbol (empty string for the account). */
   ordersReadToken(symbol: string): string | undefined {
@@ -449,6 +456,7 @@ export class FrameStore {
   reset(): void {
     this.ordersRead = undefined;
     this.causalOrdersRead = undefined;
+    this.ordersProofNeedsSnapshot = false;
     this.nativeSections.reset();
     this.sourceClockSamples.fill(Number.NaN);
     this.sequence = undefined;
@@ -527,7 +535,7 @@ export class FrameStore {
     try {
       accountRead = frame.accountRead?.();
     } catch (error) {
-      this.causalOrdersRead = undefined;
+      this.invalidateOrdersReadProof();
       throw new FrameApplyError(String(error));
     }
     if (snapshot) this.nativeSections.reset();
@@ -753,7 +761,9 @@ export class FrameStore {
     this.marketSymbols = symbols;
     this.marketIds = ids;
     this.ordersRead = ordersRead;
-    this.causalOrdersRead = marketsFailed ? undefined : causalOrdersRead;
+    if (errors.length) this.invalidateOrdersReadProof();
+    else if (snapshot) this.ordersProofNeedsSnapshot = false;
+    this.causalOrdersRead = this.ordersProofNeedsSnapshot ? undefined : causalOrdersRead;
     // Install proof before notifying startup waiters. Empty validated tables
     // count; rejected sections leave independent accepted peers usable.
     if (accepted & LOADED_FLAG.MARKETS) this.recovery.acceptMarketSnapshot();
@@ -798,7 +808,7 @@ export class FrameStore {
   }
 
   invalidateMarketIdentity(): void {
-    this.causalOrdersRead = undefined;
+    this.invalidateOrdersReadProof();
     this.appliedSections &= ~(LOADED_FLAG.MARKETS | LOADED_FLAG.ORDERS | LOADED_FLAG.POSITIONS | LOADED_FLAG.TICKERS);
     this.marketsNeedSnapshot = true;
     this.bookFrames.clear();

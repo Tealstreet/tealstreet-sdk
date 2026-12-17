@@ -1853,6 +1853,7 @@ export class BaseExchange implements Exchange {
     const notified = new Set<string>();
     const rejected = (section: 'frame' | 'books' | 'candles' | 'fills', error: unknown) => {
       needsSnapshot = true;
+      applier.invalidateOrdersReadProof();
       const signal = this.workerFrameRejectedSections.reject(
         section,
         error,
@@ -1938,7 +1939,10 @@ export class BaseExchange implements Exchange {
         this.workerFrameRecoveryRevision++;
       }
     }
-    if (needsSnapshot && recover) this.requestWorkerFrameRecovery();
+    if (needsSnapshot) {
+      applier.invalidateOrdersReadProof();
+      if (recover) this.requestWorkerFrameRecovery();
+    }
     return !needsSnapshot;
   }
 

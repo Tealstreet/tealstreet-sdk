@@ -506,10 +506,18 @@ struct RefreshSettingsIn {
 #[serde(expecting = "struct variant CommandIn::RefreshOrders with 2 elements")]
 struct RefreshOrdersIn {
     command: u32,
-    #[serde(default, rename = "readToken")]
-    read_token: Option<String>,
     #[serde(default)]
     symbols: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::RefreshOrders with 2 elements")]
+struct RefreshOrdersNamedIn {
+    command: u32,
+    #[serde(default)]
+    symbols: Option<Vec<String>>,
+    #[serde(default, rename = "readToken")]
+    read_token: Option<String>,
 }
 
 #[cfg(feature = "command-bitget")]
@@ -844,8 +852,16 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let RefreshSettingsIn { command, symbol } = payload(json)?;
             CommandIn::RefreshSettings { command, symbol }
         }
+        Op::RefreshOrders if json.trim_start().starts_with('[') => {
+            let RefreshOrdersIn { command, symbols } = payload(json)?;
+            CommandIn::RefreshOrders {
+                command,
+                symbols,
+                read_token: None,
+            }
+        }
         Op::RefreshOrders => {
-            let RefreshOrdersIn {
+            let RefreshOrdersNamedIn {
                 command,
                 symbols,
                 read_token,
