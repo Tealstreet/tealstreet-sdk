@@ -3234,7 +3234,7 @@ fn restore_ack_with_cross_market_id_needs_market_or_caller_evidence() {
 
 #[test]
 fn ordinary_projection_cannot_hide_an_acknowledged_protective_route() {
-    for ordinary_market in ["BTC", "ETH"] {
+    for (ordinary_market, retained) in [("BTC", false), ("ETH", false), ("ETH", true)] {
         let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
         let mut eth = instruments["data"][0].clone();
         eth["instId"] = "ETH-USDT".into();
@@ -3244,6 +3244,10 @@ fn ordinary_projection_cannot_hide_an_acknowledged_protective_route() {
         h.open_private();
         h.seed();
         h.ws(&format!(r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"{ordinary_market}-USDT","orderId":"191","orderCategory":"normal","side":"buy","size":"2","price":"60000","state":"live"}}]}}"#));
+        if retained {
+            h.e.store_mut().set_orders(vec![]);
+            assert!(h.e.store().lost_order("191").is_some());
+        }
         place(
             &mut h,
             r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}]"#,
@@ -3261,7 +3265,11 @@ fn ordinary_projection_cannot_hide_an_acknowledged_protective_route() {
         );
         h.collect();
         assert!(h.failures.last().unwrap().message.contains("ambiguous"));
-        if ordinary_market == "ETH" {
+        if ordinary_market == "BTC" {
+            h.e.store_mut()
+                .set_order_status("191", safe_cex_engine::model::OrderStatus::Canceled);
+        }
+        {
             h.handle(
                 h.now,
                 Event::Command(Command::CancelSymbolOrders {
@@ -3276,6 +3284,65 @@ fn ordinary_projection_cannot_hide_an_acknowledged_protective_route() {
             assert_eq!(payload[0]["instId"], "BTC-USDT");
             assert_eq!(payload[0]["tpslId"], "191");
         }
+    }
+}
+
+#[test]
+fn owned_terminal_evidence_does_not_hide_the_same_native_id_on_another_market() {
+    for (ack, rest) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+        let mut eth = instruments["data"][0].clone();
+        eth["instId"] = "ETH-USDT".into();
+        eth["baseCurrency"] = "ETH".into();
+        instruments["data"].as_array_mut().unwrap().push(eth);
+        let mut h = Harness::with_instruments(&instruments.to_string());
+        h.open_private();
+        h.seed();
+        let btc = r#"{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"4","slTriggerPrice":"55000","state":"live"}"#;
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{btc}]}}"#
+        ));
+        if ack {
+            h.handle(
+                h.now,
+                Event::Command(Command::CancelOrders {
+                    command: 8,
+                    ids: vec!["91__stop_loss".into()],
+                }),
+            );
+            h.collect();
+            h.reply(
+                "cancel-tpsl",
+                r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
+            );
+        } else {
+            h.ws(&format!(
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{}]}}"#,
+                btc.replace("live", "canceled")
+            ));
+        }
+        h.e.store_mut().remove_orders(&["91__stop_loss"]);
+        let eth = btc.replace("BTC-USDT", "ETH-USDT");
+        if rest {
+            h.handle(10_000.0, Event::TimerFired { timer: h.tick });
+            h.collect();
+            h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+            h.reply("balances", r#"{"code":"0","data":[]}"#);
+            h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+            h.reply(
+                "orders-tpsl-pending",
+                &format!(r#"{{"code":"0","data":[{eth}]}}"#),
+            );
+            h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+            h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+        } else {
+            h.ws(&format!(
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{eth}]}}"#
+            ));
+        }
+        let order = h.e.store().order("91__stop_loss").unwrap();
+        assert_eq!(order.symbol, "ETHUSDT");
+        assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Open);
     }
 }
 
@@ -3316,6 +3383,61 @@ fn unowned_foreign_terminal_does_not_hide_a_new_native_projection() {
         let stop = h.e.store().order("91__stop_loss").unwrap();
         assert_eq!(stop.symbol, "BTCUSDT");
         assert_eq!(stop.status, safe_cex_engine::model::OrderStatus::Open);
+    }
+}
+
+#[test]
+fn delayed_cancel_ack_settles_late_original_but_preserves_replacement_client() {
+    for late_original in [true, false] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let stop = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"4","slTriggerPrice":"55000","state":"live"}]}"#;
+        let client = if late_original {
+            place(
+                &mut h,
+                r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}]"#,
+            );
+            let placement = h.take("order-tpsl");
+            let payload: serde_json::Value =
+                serde_json::from_str(placement.body.as_deref().unwrap()).unwrap();
+            h.respond(
+                placement,
+                r#"{"code":"0","data":{"tpslId":"91","code":"0"}}"#,
+            );
+            payload["clientOrderId"].as_str().unwrap().to_owned()
+        } else {
+            h.ws(stop);
+            "replacement".into()
+        };
+        let id = if late_original { "91" } else { "91__stop_loss" };
+        h.handle(
+            h.now,
+            Event::Command(Command::CancelOrders {
+                command: 8,
+                ids: vec![id.into()],
+            }),
+        );
+        h.collect();
+        let cancel = h.take("cancel-tpsl");
+        h.ws(&stop.replace(
+            r#""state":"live""#,
+            &format!(r#""state":"live","clientOrderId":"{client}""#),
+        ));
+        h.respond(
+            cancel,
+            r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
+        );
+        let order = h.e.store().order("91__stop_loss").unwrap();
+        assert_eq!(order.client_order_id.as_deref(), Some(client.as_str()));
+        assert_eq!(
+            order.status,
+            if late_original {
+                safe_cex_engine::model::OrderStatus::Canceled
+            } else {
+                safe_cex_engine::model::OrderStatus::Open
+            }
+        );
     }
 }
 

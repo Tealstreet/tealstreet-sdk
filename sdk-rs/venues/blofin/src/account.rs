@@ -88,6 +88,14 @@ pub struct Source {
     pub tp_order_price: f64,
     pub sl_order_price: f64,
 }
+fn terminal_family(order: &Order) -> u8 {
+    match order.kind {
+        OrderType::Conditional => 2,
+        OrderType::StopLoss | OrderType::TakeProfit if order.parent_id.is_none() => 1,
+        _ => 0,
+    }
+}
+
 impl Source {
     pub(crate) fn same_native_order(&self, prior: &Self) -> bool {
         self.inst_id == prior.inst_id
@@ -277,8 +285,8 @@ pub(crate) struct Account {
     pub(crate) source_written: HashMap<String, u64>,
     fills: HashMap<String, ExecutionPrefix>,
     fill_order: VecDeque<String>,
-    pub(crate) terminal: HashSet<String>,
-    terminal_order: VecDeque<String>,
+    terminal: HashSet<(String, u8, String)>,
+    terminal_order: VecDeque<(String, u8, String)>,
     tick: Option<TimerId>,
     debounce: Option<TimerId>,
     retry: Option<(TimerId, u32)>,
@@ -376,9 +384,15 @@ impl Account {
         Self::default()
     }
 
-    fn remember_terminal(&mut self, id: &str) {
-        if self.terminal.insert(id.to_owned()) {
-            self.terminal_order.push_back(id.to_owned());
+    pub(crate) fn terminal_contains(&self, instrument: &str, family: u8, id: &str) -> bool {
+        self.terminal
+            .contains(&(instrument.to_owned(), family, id.to_owned()))
+    }
+
+    fn remember_terminal(&mut self, instrument: &str, family: u8, id: &str) {
+        let key = (instrument.to_owned(), family, id.to_owned());
+        if self.terminal.insert(key.clone()) {
+            self.terminal_order.push_back(key);
             if self.terminal_order.len() > 500
                 && let Some(expired) = self.terminal_order.pop_front()
             {
@@ -720,8 +734,15 @@ impl Blofin {
             }
         }
     }
-    pub(crate) fn remember_terminal(&mut self, id: &str) {
-        self.account.remember_terminal(id);
+    pub(crate) fn remember_terminal(&mut self, instrument: &str, family: u8, id: &str) {
+        self.account.remember_terminal(instrument, family, id);
+    }
+
+    fn order_terminal(&self, store: &safe_cex_engine::Store, order: &Order) -> bool {
+        store.market(&order.symbol).is_some_and(|market| {
+            self.account
+                .terminal_contains(&market.id, terminal_family(order), &order.id)
+        })
     }
     pub(crate) fn filled_native(&self, id: &str) -> f64 {
         self.account
@@ -1212,6 +1233,26 @@ impl Blofin {
             ..base
         }]
     }
+    fn native_source<'a>(
+        sources: &'a HashMap<String, Source>,
+        source: &Source,
+    ) -> Option<(&'a String, &'a Source)> {
+        let legs =
+            ["stop_loss", "take_profit"].map(|suffix| format!("{}__{suffix}", source.tpsl_id));
+        let mut candidates = legs
+            .iter()
+            .filter_map(|id| sources.get_key_value(id))
+            .filter(|(_, prior)| prior.tpsl_id == source.tpsl_id);
+        let first = candidates.next()?;
+        if source.same_native_order(first.1) {
+            Some(first)
+        } else {
+            candidates
+                .find(|(_, prior)| source.same_native_order(prior))
+                .or(Some(first))
+        }
+    }
+
     #[inline(never)]
     fn census_order(
         &self,
@@ -1222,11 +1263,7 @@ impl Blofin {
         let mut source = Self::source(row);
         let prior = match family {
             0 => self.account.sources.get_key_value(row.order_id.as_ref()),
-            1 => ["stop_loss", "take_profit"].into_iter().find_map(|suffix| {
-                self.account
-                    .sources
-                    .get_key_value(&format!("{}__{suffix}", row.tpsl_id))
-            }),
+            1 => Self::native_source(&self.account.sources, &source),
             _ => self.account.sources.get_key_value(row.algo_id.as_ref()),
         };
         let mut cleared = [false; 2];
@@ -2099,12 +2136,18 @@ impl Blofin {
                     // Stored copies kept for rejected rows bypass the snapshot's own rules.
                     let mut kept = rows.split_off(accepted);
                     for order in &current {
-                        if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
-                            self.account.remember_terminal(&order.id);
+                        if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                            && let Some(market) = cx.store.market(&order.symbol)
+                        {
+                            self.account.remember_terminal(
+                                &market.id,
+                                terminal_family(order),
+                                &order.id,
+                            );
                         }
                     }
                     rows.retain(|order| {
-                        !self.account.terminal.contains(&order.id)
+                        !self.order_terminal(cx.store, order)
                             && (order
                                 .extra
                                 .as_ref()
@@ -2156,7 +2199,7 @@ impl Blofin {
                             }
                         }
                     }
-                    kept.retain(|order| !self.account.terminal.contains(&order.id));
+                    kept.retain(|order| !self.order_terminal(cx.store, order));
                     // A kept attached TP/SL leg already stands for its parent's leg.
                     let kept_leg =
                         |parent: &str, kind: OrderType| {
@@ -2243,7 +2286,7 @@ impl Blofin {
                             });
                         }
                     }
-                    extra.retain(|order| !self.account.terminal.contains(&order.id));
+                    extra.retain(|order| !self.order_terminal(cx.store, order));
                     for order in &extra {
                         if let Some(source) = order
                             .parent_id
@@ -2505,17 +2548,7 @@ impl Blofin {
                         if native && row.state == "effective" {
                             self.note_protection_execution(&source);
                         }
-                        let prior_id = if native {
-                            ["take_profit", "stop_loss"]
-                                .into_iter()
-                                .map(|suffix| format!("{}__{suffix}", row.tpsl_id))
-                                .find(|id| {
-                                    self.account
-                                        .sources
-                                        .get(id)
-                                        .is_some_and(|prior| prior.tpsl_id == source.tpsl_id)
-                                })
-                        } else if !row.algo_id.is_empty()
+                        let prior_id = if !row.algo_id.is_empty()
                             && (row.order_type == "trigger"
                                 || cx
                                     .store
@@ -2526,10 +2559,17 @@ impl Blofin {
                         } else {
                             Some(row.order_id.to_string())
                         };
-                        let prior = prior_id
-                            .as_ref()
-                            .and_then(|id| self.account.sources.get(id).map(|prior| (id, prior)));
+                        let prior = if native {
+                            Self::native_source(&self.account.sources, &source)
+                        } else {
+                            prior_id.as_ref().and_then(|id| {
+                                self.account.sources.get(id).map(|prior| (id, prior))
+                            })
+                        };
                         if native && terminal && prior.is_none() {
+                            self.account.source_writes += 1;
+                            source.observe_references(None, self.account.source_writes);
+                            self.retain_terminal_amend_source(&source, None);
                             continue;
                         }
                         if prior.is_some_and(|(_, prior)| {
@@ -2738,8 +2778,12 @@ impl Blofin {
                                     self.retain_canceled_protection(previous, &order, &source);
                                 }
                                 self.account.amend_fences.remove(&order.id);
-                                let first_terminal = !self.account.terminal.contains(&order.id);
-                                self.account.remember_terminal(&order.id);
+                                let first_terminal = !self.order_terminal(cx.store, &order);
+                                self.account.remember_terminal(
+                                    &source.inst_id,
+                                    terminal_family(&order),
+                                    &order.id,
+                                );
                                 if let Some(previous) = self.account.sources.remove(&order.id) {
                                     self.retain_terminal_amend_source(&previous, Some(&order.id));
                                 }
@@ -2792,7 +2836,7 @@ impl Blofin {
                                 }
                                 continue;
                             }
-                            if self.account.terminal.contains(&order.id) {
+                            if self.order_terminal(cx.store, &order) {
                                 continue;
                             }
                             if row.filled_size.0 < self.filled_native(&order.id)
@@ -3412,5 +3456,36 @@ fn review_startup_prerequisite_has_a_section() {
             read.startup_sections(),
             safe_cex_engine::startup::Sections::ACCOUNT
         );
+    }
+}
+
+#[cfg(test)]
+mod native_source_tests {
+    use super::*;
+
+    #[test]
+    fn matching_market_wins_over_the_other_leg_with_the_same_native_id() {
+        for (foreign_leg, expected_leg) in [
+            ("91__stop_loss", "91__take_profit"),
+            ("91__take_profit", "91__stop_loss"),
+        ] {
+            let btc = Source {
+                inst_id: "BTC-USDT".into(),
+                tpsl_id: "91".into(),
+                ..Source::default()
+            };
+            let eth = Source {
+                inst_id: "ETH-USDT".into(),
+                ..btc.clone()
+            };
+            let sources = HashMap::from([
+                (foreign_leg.into(), eth),
+                (expected_leg.into(), btc.clone()),
+            ]);
+            assert_eq!(
+                Blofin::native_source(&sources, &btc).unwrap().0,
+                expected_leg
+            );
+        }
     }
 }

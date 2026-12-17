@@ -183,7 +183,7 @@ pub struct Request {
     step: Step,
     write_index: Option<usize>,
     effect_write: Option<EffectWrite>,
-    cancel_clients: HashMap<String, String>,
+    cancel_clients: HashMap<String, Option<String>>,
 }
 /// Where the active job is driven from: entry custody, the current call's
 /// DATA, or a Plan-ready callback holding the next slot.
@@ -425,6 +425,7 @@ struct Target {
     inst_id: String,
     family: u8,
     store_ids: Vec<String>,
+    caller: Option<String>,
     filled: f64,
     filled_native: f64,
 }
@@ -1562,7 +1563,19 @@ impl Blofin {
         id: &'a str,
     ) -> impl Iterator<Item = (u8, &'a str, &'a Order)> {
         let legs = ["stop_loss", "take_profit"].map(|suffix| format!("{id}__{suffix}"));
-        let direct = store.order(id).and_then(|order| match order.kind {
+        let live = |order: &&Order| {
+            !matches!(
+                order.status,
+                OrderStatus::Closed | OrderStatus::Canceled | OrderStatus::Creating
+            )
+        };
+        let candidate = move |id: &str| {
+            store
+                .order(id)
+                .filter(live)
+                .or_else(|| store.lost_order(id).filter(live))
+        };
+        let direct = candidate(id).and_then(|order| match order.kind {
             OrderType::Limit | OrderType::Market => Some((0, order)),
             OrderType::Conditional => Some((2, order)),
             _ => None,
@@ -1570,9 +1583,12 @@ impl Blofin {
         direct
             .into_iter()
             .chain(legs.into_iter().filter_map(move |leg| {
-                let order = store.order(&leg)?;
-                let source = self.account.sources.get(&leg)?;
-                (source.tpsl_id == id).then_some((1, order))
+                let order = candidate(&leg)?;
+                let native = self.account.sources.get(&leg).map_or(
+                    order.parent_id.is_none() && store.lost_order(&leg).is_some(),
+                    |source| source.tpsl_id == id,
+                );
+                native.then_some((1, order))
             }))
             .filter_map(|(family, order)| {
                 (!matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled))
@@ -1623,8 +1639,10 @@ impl Blofin {
             }
             let id = listed_order.map_or(id, |order| &order.id);
             let Some(order) = cx.store.order(id).filter(|order| {
-                instrument
-                    .is_none_or(|inst| cx.store.market(&order.symbol).is_some_and(|m| m.id == inst))
+                !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                    && instrument.is_none_or(|inst| {
+                        cx.store.market(&order.symbol).is_some_and(|m| m.id == inst)
+                    })
             }) else {
                 if let Some(target) = route {
                     if seen.insert((target.family, target.inst_id.clone(), target.id.clone())) {
@@ -1642,6 +1660,13 @@ impl Blofin {
                             ..target.clone()
                         });
                     }
+                    continue;
+                }
+                if listed_order.is_none()
+                    && cx.store.order(id).is_some_and(|order| {
+                        matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                    })
+                {
                     continue;
                 }
                 // A row a snapshot dropped may still rest: its kept copy names its symbol
@@ -1689,6 +1714,7 @@ impl Blofin {
                         inst_id: m.id.clone(),
                         family,
                         store_ids,
+                        caller: order.client_order_id.clone(),
                         filled: order.filled,
                         filled_native: order
                             .extra
@@ -1752,6 +1778,7 @@ impl Blofin {
                     inst_id: m.id.clone(),
                     family,
                     store_ids,
+                    caller: native_order.client_order_id.clone(),
                     filled: native_order.filled,
                     filled_native,
                 });
@@ -2675,7 +2702,12 @@ impl Blofin {
             }
         }
         for id in ids {
-            self.remember_terminal(&id);
+            let family = match check.key.0 {
+                "tpslId" => 1,
+                "algoId" => 2,
+                _ => 0,
+            };
+            self.remember_terminal(&check.inst_id, family, &id);
             self.account.amend_fences.remove(&id);
             self.account.source_written.remove(&id);
             self.account.sources.remove(&id);
@@ -2991,8 +3023,13 @@ impl Blofin {
             .keys()
             .filter(|(family, instrument, id)| {
                 self.listed_cancel_scopes(cx.store, id)
-                    .any(|(listed_family, market, _)| {
-                        listed_family == *family && market == instrument
+                    .any(|(listed_family, market, order)| {
+                        listed_family == *family
+                            && market == instrument
+                            && cx
+                                .store
+                                .order(&order.id)
+                                .is_some_and(|listed| std::ptr::eq(listed, order))
                     })
             })
             .cloned()
@@ -3725,11 +3762,8 @@ impl Blofin {
                 .iter()
                 .flat_map(|target| &target.store_ids)
                 .filter_map(|id| {
-                    cx.store
-                        .order(id)?
-                        .client_order_id
-                        .as_ref()
-                        .map(|client| (id.clone(), client.clone()))
+                    let order = cx.store.order(id).or_else(|| cx.store.lost_order(id))?;
+                    Some((id.clone(), order.client_order_id.clone()))
                 })
                 .collect(),
             _ => HashMap::new(),
@@ -4210,9 +4244,14 @@ impl Blofin {
             return self.end(cx, active, current, error);
         }
         if let Effect::VerifyAmend(check) = &request.step.effect {
-            let terminal = &self.account.terminal;
-            let ended_on_stream = terminal.contains(&check.key.1)
-                || check.rows.iter().any(|row| terminal.contains(&row.id));
+            let family = match check.key.0 {
+                "tpslId" => 1,
+                "algoId" => 2,
+                _ => 0,
+            };
+            let ended = |id| self.account.terminal_contains(&check.inst_id, family, id);
+            let ended_on_stream =
+                ended(&check.key.1) || check.rows.iter().any(|row| ended(&row.id));
             let algo_alias = if check.algo_alias.is_empty() && check.key.0 == "tpslId" {
                 self.account
                     .sources
@@ -4383,7 +4422,7 @@ impl Blofin {
                 .get(&removed)
                 .is_some_and(|source| source.inst_id == *inst_id && source.tpsl_id == *tpsl_id)
             {
-                self.remember_terminal(&removed);
+                self.remember_terminal(inst_id, 1, &removed);
                 self.account.sources.remove(&removed);
                 self.account.source_written.remove(&removed);
                 cx.store.set_order_status(&removed, OrderStatus::Canceled);
@@ -4773,6 +4812,11 @@ impl Blofin {
                                 inst_id: inst_id.clone(),
                                 family: *family,
                                 store_ids: vec![],
+                                caller: request
+                                    .step
+                                    .receipts
+                                    .first()
+                                    .map(|receipt| receipt.identity.clone()),
                                 filled: 0.0,
                                 filled_native: 0.0,
                             },
@@ -4990,26 +5034,26 @@ impl Blofin {
                             &target.id,
                             &target.inst_id,
                         );
-                        for id in target
-                            .store_ids
-                            .iter()
+                        for id in owned
+                            .into_iter()
                             .filter(|id| {
-                                owned.contains(id)
-                                    && cx.store.order(id).is_none_or(|order| {
-                                        cx.store
-                                            .market(&order.symbol)
-                                            .is_some_and(|market| market.id == target.inst_id)
-                                            && request.cancel_clients.get(*id).is_none_or(
-                                                |client| {
-                                                    order.client_order_id.as_ref() == Some(client)
-                                                },
-                                            )
-                                    })
+                                let Some(order) = cx.store.order(id) else {
+                                    return target.store_ids.contains(id);
+                                };
+                                cx.store
+                                    .market(&order.symbol)
+                                    .is_some_and(|market| market.id == target.inst_id)
+                                    && match request.cancel_clients.get(id) {
+                                        Some(client) => order.client_order_id == *client,
+                                        None => {
+                                            order.client_order_id.is_none()
+                                                || order.client_order_id == target.caller
+                                        }
+                                    }
                             })
-                            .cloned()
                             .collect::<Vec<_>>()
                         {
-                            self.remember_terminal(&id);
+                            self.remember_terminal(&target.inst_id, target.family, &id);
                             if gone {
                                 cx.store.remove_orders(&[&id]);
                             } else if !cx
