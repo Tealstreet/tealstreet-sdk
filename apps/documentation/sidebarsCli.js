@@ -20,7 +20,6 @@ const sidebars = {
         'recipes/trailing-stop',
         'recipes/fan-out-symbols',
         'recipes/listener-from-web',
-        'recipes/webhook-from-tradingview',
       ],
     },
     {
@@ -45,6 +44,7 @@ const sidebars = {
       items: [
         'operations/listener',
         'operations/hooks-and-webhooks',
+        'recipes/webhook-from-tradingview',
         'operations/trusted-clients',
         'operations/pairing',
         'operations/recording',

@@ -94,7 +94,7 @@ fn after_failure_writes(actions: &[Action]) -> Vec<&safe_cex_engine::HttpRequest
 }
 
 // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/bitunix/bitunix.exchange.ts:2570-2608
-fn unknown_chunk_stops(failure: &str) {
+fn unknown_chunk_stops(failure: &str, placed: &[&str]) {
     let (mut e, _) = startup();
     e.handle(
         1.0,
@@ -128,8 +128,15 @@ fn unknown_chunk_stops(failure: &str) {
     }
     let actions = after_failure_actions(&mut e);
     assert!(after_failure_writes(&actions).is_empty());
-    assert_unknown_notice(&actions, 990, &[]);
-    if failure != "transport" {
+    assert_unknown_notice(&actions, 990, placed);
+    if !placed.is_empty() {
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandFailed { command: 990, error })
+                if error.cause_code == Some(safe_cex_engine::ErrorCause::WriteDecodeUnproven)
+        )));
+    }
+    if failure != "transport" && placed.is_empty() {
         assert_unknown_inventory(
             &actions,
             990,
@@ -147,17 +154,23 @@ fn unknown_chunk_stops(failure: &str) {
 
 #[test]
 fn unknown_whole_batch_native_error_stops_without_resending() {
-    unknown_chunk_stops(r#"{"code":20003,"msg":"Insufficient balance"}"#);
+    unknown_chunk_stops(r#"{"code":20003,"msg":"Insufficient balance"}"#, &[]);
 }
 
 #[test]
 fn unknown_batch_transport_loss_stops_without_resending() {
-    unknown_chunk_stops("transport");
+    unknown_chunk_stops("transport", &[]);
 }
 
 #[test]
 fn unknown_batch_malformed_ack_stops_without_resending() {
-    unknown_chunk_stops(r#"{"code":0,"data":{"successList":[{}]}}"#);
+    unknown_chunk_stops(r#"{"code":0,"data":{"successList":[{}]}}"#, &[]);
+    for body in [
+        r#"{"code":0,"data":{"successList":[{"orderId":"known"},{}]}}"#,
+        r#"{"code":0,"data":{"successList":[{"orderId":"known"}]}}"#,
+    ] {
+        unknown_chunk_stops(body, &["known"]);
+    }
 }
 
 #[test]
@@ -1458,6 +1471,11 @@ fn failed_without_write(e: &mut TestEngine, command: u32) -> (String, bool) {
     (error, wrote)
 }
 fn fallback_to_replacement(e: &mut TestEngine, command: u32) -> safe_cex_engine::HttpRequest {
+    let actions = fallback_to_replacement_actions(e, command);
+    after_failure_writes(&actions)[0].clone()
+}
+
+fn fallback_to_replacement_actions(e: &mut TestEngine, command: u32) -> Vec<Action> {
     e.handle(
         1.0,
         Event::Command(Command::AmendOrder {
@@ -1479,7 +1497,7 @@ fn fallback_to_replacement(e: &mut TestEngine, command: u32) -> safe_cex_engine:
         cancel.id,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
-    requests(e).remove(0)
+    safe_cex_engine::test_support::prepared_actions(e, 100.0)
 }
 
 #[test]
@@ -1822,6 +1840,76 @@ fn unknown_fallback_replacement_http503_keeps_engine_sealed_wording() {
     assert_eq!(
         failures[0].message,
         "Bitunix couldn’t confirm this change.\nContext: This order change wasn’t confirmed because a later request didn’t complete. Check your open orders before trying again."
+    );
+}
+
+#[test]
+fn replacement_reply_retains_its_cause_after_earlier_amend_refusal() {
+    use safe_cex_engine::{ErrorCause, ErrorKind, Outcome, Response};
+    for (status, body, cause) in [
+        (
+            200,
+            r#"{"code":0,"data":true}"#,
+            ErrorCause::WriteDecodeUnproven,
+        ),
+        (404, "{}", ErrorCause::WriteHttp4xx),
+    ] {
+        let (mut e, _) = startup();
+        let replacement = fallback_to_replacement(&mut e, 1109);
+        e.handle(
+            0.,
+            Event::HttpResponse {
+                request: replacement.id,
+                response: Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let actions = after_failure_actions(&mut e);
+        assert!(after_failure_writes(&actions).is_empty());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Notice(Notice::CommandFailed { command: 1109, error })
+                    if error.outcome == Some(Outcome::Unknown)
+                        && error.kind == Some(ErrorKind::Rejected)
+                        && error.cause_code == Some(cause)
+            )),
+            "{actions:?}"
+        );
+    }
+}
+
+#[test]
+fn replacement_timeout_retains_original_refusal_kind_but_uses_attempt_cause() {
+    let (mut e, _) = startup();
+    let actions = fallback_to_replacement_actions(&mut e, 1108);
+    assert_eq!(after_failure_writes(&actions).len(), 1);
+    for action in actions {
+        if let Action::SetTimer { timer, at_ms } = action
+            && (20_000.0..=20_100.0).contains(&at_ms)
+        {
+            e.handle(at_ms, Event::TimerFired { timer });
+        }
+    }
+    let actions = after_failure_actions(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed {
+                command: 1108,
+                error,
+            }) => Some(error),
+            _ => None,
+        })
+        .expect("released replacement timed out");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::WriteTimeout)
     );
 }
 

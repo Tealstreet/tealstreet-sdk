@@ -137,6 +137,29 @@ fn inverse_native_quantity_and_coin_position_units() {
 }
 
 #[test]
+fn inverse_public_pnl_follows_mark_without_changing_native_pnl() {
+    let mut h = startup(Variant::Inverse);
+    h.respond("/v5/order/realtime", 200, ORDER);
+    h.respond("/v5/position/list", 200, INVERSE);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    let mut tickers = h.engine.store().tickers().to_vec();
+    let ticker = tickers.iter_mut().find(|t| t.symbol == "BTCUSD").unwrap();
+    ticker.mark = 60_000.0;
+    ticker.last = 90_000.0;
+    h.engine.store_mut().set_tickers(tickers);
+    for (native, quote) in [(0.002, 120.0), (-0.002, -120.0), (0.0, 0.0)] {
+        h.engine
+            .store_mut()
+            .update_positions(|p| p.unrealized_pnl = native);
+        let store = h.engine.store();
+        assert_eq!(store.public_unrealized_pnl(0), Some(quote));
+        assert_eq!(store.public_positions()[0].unrealized_pnl, quote);
+        assert_eq!(store.positions()[0].unrealized_pnl, native);
+        assert_eq!(store.position_output_extras(0).unwrap()[1], Some(native));
+    }
+}
+
+#[test]
 fn spot_has_no_position_reads_or_derivative_private_rows() {
     let mut h = startup(Variant::Spot);
     assert!(!h.has_request("/v5/position/list"));

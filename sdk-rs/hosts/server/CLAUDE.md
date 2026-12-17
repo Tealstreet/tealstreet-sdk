@@ -453,9 +453,11 @@ namespaces are scoped to exact venue families, not prefixes. HyroTrader's
 ambiguous 10003, and any uncoded Hyro `authInvalid` (its private-auth denial has
 no code), stay `unknown`: a disabled challenge can reject an unchanged
 valid key, as its Bybit CLAUDE contract documents. This is coarse
-recovery guidance, never proof of a specific IP or permission defect. Raw venue
-text never enters this frame; typed JS-safe venue codes may accompany the class. The fixed message, transient flag, registration
-binding and existing eight-field private diagnostic remain unchanged.
+recovery guidance alongside the fine-grained `error_kind`. Auth refusals may carry
+a bounded, scrubbed `venue_message` from the private probe. The original error text
+and registration binding remain compatible with older clients. After attach,
+both modes use the native `auth.rejected` engine event with its kind, venue code
+and scrubbed message. The private diagnostic excludes the venue message.
 
 
 ## TWAP restore binding

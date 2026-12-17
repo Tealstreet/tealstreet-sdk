@@ -441,6 +441,7 @@ fn settle(
                 .take(512)
                 .collect();
             data["error"] = json!({"message":message,"outcome":outcome});
+            order_contract::copy_unknown_cause(&error, &mut data["error"]);
             // The receipt stays unknown; the legs' results only let the client say which landed.
             if outcome == "unknown"
                 && let Some(elements) = leg_results(&error["elements"], leg_roles)
@@ -644,7 +645,7 @@ mod tests {
             json!({"message":"replacement refused","outcome":"rejected","protection":"unprotected"}),
             // Accepted legs plus known refusals: the engine leaves outcome unset.
             json!({"message":"leg 2 rejected","partial":{"orderIds":["a"]}}),
-            json!({"message":"timed out","kind":"timeout","outcome":"unknown"}),
+            json!({"message":"timed out","kind":"timeout","outcome":"unknown","causeCode":"WRITE_TIMEOUT"}),
             json!({"name":"AuthExpired","message":"token expired"}),
             json!({"message":"venue said no"}),
             json!({"message":"unsent leg","outcome":"notSent","partialOrderIds":["a"]}),
@@ -654,6 +655,7 @@ mod tests {
             assert_eq!(frame["outcome"], "unknown", "{error}");
             assert_eq!(frame["error"]["outcome"], "unknown", "{error}");
             assert_eq!(frame["error"]["message"], error["message"], "{error}");
+            assert_eq!(frame["error"]["causeCode"], error["causeCode"], "{error}");
         }
 
         let not_sent =

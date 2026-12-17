@@ -295,6 +295,16 @@ pub fn loosens(side: PositionSide, at: Option<f64>, price: f64) -> bool {
     })
 }
 
+/// A nearby stop that already protects more than the target can stay in place.
+const ADOPT_STANDING_STOP_BPS: f64 = 5.0;
+
+fn keeps_standing_stop(side: PositionSide, at: Option<f64>, price: f64) -> bool {
+    loosens(side, at, price)
+        && at.is_some_and(|at| {
+            (at - price).abs() <= price.abs() * ADOPT_STANDING_STOP_BPS / 10_000.0 + 1e-12
+        })
+}
+
 fn is_working(order: &Order) -> bool {
     order.status == OrderStatus::Open
 }
@@ -1597,7 +1607,13 @@ impl SidePass {
             return self.replace(ctx, stop, price, &plan, None, After::Stop(index + 1));
         }
         let at = stop_trigger_of(&stop);
-        if same_price(at, price, &plan.market) {
+        let clamped = matches!(&plan.result, AutoStopOrRefused::Price(at)
+            if at.clamped_by_liquidation || at.clamped_by_venue_band);
+        if same_price(at, price, &plan.market)
+            || (self.candidate_legs.is_none()
+                && !clamped
+                && keeps_standing_stop(self.side, at, price))
+        {
             return Ok(None);
         }
         let hold_left = ctx.maintainer.tighten_seen_hold_left(&k, now);
