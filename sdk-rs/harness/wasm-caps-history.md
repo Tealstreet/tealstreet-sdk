@@ -7,6 +7,29 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-17 — #4391 raises the combined and Derive ceilings from CI
+
+At `e0a6cc73fb34c941388baf2e7904d89f40a849a8`, both optimized targets in
+[combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50057929516/job/154321795411)
+and [replay combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50057929516/job/154321795402)
+measured 19861585 B, SHA-256
+`5f8bdd609ebf0191b886b3ada875e355d32528f4ef5b3f2648698321134febe3`.
+The CI measurement plus the 10240 B reserve is 19871825 B, rounded up to 19872768 B.
+
+The [Derive family](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50057929516/job/154321796755)
+and [Derive replay](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50057929516/job/154321797235)
+measured 2177438 B with SHA-256
+`651af1f4c1fa7e01debce42044daa234761ce6cca2c60bde4afb9cb4cfc2acd9`.
+The pinned pre-merge build at `e415acee1d9b` measured 2172461 B and
+[master replay at 778108a9](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50053549811/job/154306774826)
+measured 2176931 B. The merged build adds 507 B over master. Adding the
+10240 B reserve gives 2187678 B, rounded up to 2188288 B.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19861585 | 19856384 | 19872768 |
+| derive | 2177438 | 2177024 | 2188288 |
+
 ## 2026-12-17 — #4391 measures the Bitunix cap after merging #4386
 
 Bitunix web and Node both measured 2265226 B on the former SDK base
