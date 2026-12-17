@@ -17,7 +17,7 @@ import { tealstreetTransport } from './tealstreet/tealstreetTransport';
 
 const tunnels = vi.hoisted(() => [] as Array<Array<Record<string, any>>>);
 // false: the tunnel socket cannot open, so a preparation waits in readiness.
-const tunnelSocket = vi.hoisted(() => ({ open: true }));
+const tunnelSocket = vi.hoisted(() => ({ open: true, auth: 'Good' }));
 const tunnelReply = vi.hoisted(() => ({
   status: 200,
   data: '{"via":"tunnel"}',
@@ -34,7 +34,13 @@ vi.mock('@tealstreet/http-over-websocket/src/HOWWebSocket', () => ({
     isInitialized = true;
     isTimeSynced = true;
     isTokenSent = true;
-    authState = 'Good';
+    tokenSentAt = 0;
+    get authState() {
+      return tunnelSocket.auth;
+    }
+    sendToken() {
+      this.tokenSentAt = Date.now();
+    }
     listeners = new Map<string, (data: unknown) => void>();
     sent: Array<Record<string, any>> = [];
     constructor() {
@@ -130,6 +136,7 @@ const bybitTunnel = (raw: Transport, notices: TunnelProxyFallbackNotice[] = []) 
 
 beforeEach(() => {
   tunnelSocket.open = true;
+  tunnelSocket.auth = 'Good';
   tunnelReply.status = 200;
   tunnelReply.data = '{"via":"tunnel"}';
   tunnelReply.headers = {};
@@ -501,12 +508,18 @@ describe('a public read waiting on a tunnel that is failing', () => {
   const bybitDemoTunnel = (raw: Transport) =>
     createEngineTransport('bybitdemo', { key: 'fixture-key', secret: 'fixture-secret', transport: tealstreetTransport, tealstreetTunnel: true }, raw);
 
-  it('moves to the HTTP proxy when tunnel readiness runs out with no failed handshake', async () => {
+  // F5W itself: socket connected on the 8443 lane, the tunnel never accepting the proxy token.
+  it.each([
+    { stage: 'connect', open: false, auth: 'Unknown' },
+    { stage: 'authReply', open: true, auth: 'Unknown' },
+  ])('moves to the HTTP proxy when tunnel readiness runs out at $stage with no failed handshake', async (stuck) => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     try {
-      tunnelSocket.open = false;
+      tunnelSocket.open = stuck.open;
+      tunnelSocket.auth = stuck.auth;
       const { raw, dispatched } = rawTransport();
       const failures: string[] = [];
       const route = createEngineTransport(
@@ -530,12 +543,19 @@ describe('a public read waiting on a tunnel that is failing', () => {
       expect(vi.mocked(raw.prepareHttp!).mock.calls[0][0].timeoutMs).toBeLessThanOrEqual(60_000);
       expect(failures, 'a recovered read is not a relay failure').toEqual([]);
       expect(warn).toHaveBeenCalledExactlyOnceWith(
-        expect.stringMatching(/^\[bybitdemo\] HTTP tunnel was not ready within 30 s .*moves to the HTTP proxy$/),
+        expect.stringMatching(
+          new RegExp(
+            `^\\[bybitdemo\\] HTTP tunnel was not ready within 30 s .*\\(waiting for ${
+              stuck.open ? 'the tunnel to accept the proxy token' : 'the socket to open'
+            }.*moves to the HTTP proxy$`,
+          ),
+        ),
       );
       route.dispose!();
     } finally {
       warn.mockRestore();
       error.mockRestore();
+      log.mockRestore();
       vi.useRealTimers();
     }
   });
