@@ -3187,7 +3187,9 @@ impl Registry {
                             drop(placement);
                         });
                         if let Some(inbox) = algo_inbox {
-                            tokio::task::spawn_local(crate::algos::run_with_identity(
+                            #[cfg(test)]
+                            let test_running = algo_running.clone();
+                            let task = tokio::task::spawn_local(crate::algos::run_with_identity(
                                 handle.clone(),
                                 algo_client,
                                 algo_who,
@@ -3202,6 +3204,9 @@ impl Registry {
                                 algo_notify,
                                 inbox,
                             ));
+                            #[cfg(test)]
+                            let _ = test_running.test_host_abort.set(task.abort_handle());
+                            drop(task);
                         }
                         handle
                     });
@@ -3550,6 +3555,15 @@ impl Registry {
         if leave_resting_orders {
             if let Some(stopped) = stopped {
                 account.running.register_fee_stop(stopped);
+            }
+            #[cfg(test)]
+            if account
+                .running
+                .test_abort_on_fee_disposal
+                .load(Ordering::Acquire)
+                && let Some(host) = account.running.test_host_abort.get()
+            {
+                host.abort();
             }
             let sent = account.algos.as_ref().is_some_and(|sender| {
                 sender

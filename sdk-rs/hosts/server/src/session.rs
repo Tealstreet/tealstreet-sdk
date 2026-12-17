@@ -170,6 +170,8 @@ pub struct Session {
     verified_rx: Option<tokio::sync::mpsc::UnboundedReceiver<JoinCompletion>>,
     /// Arrival of the socket frame being handled, for order audit stages.
     frame_received: Option<std::time::Instant>,
+    #[cfg(test)]
+    test_fail_account_client: bool,
 }
 
 struct PendingVerification {
@@ -334,6 +336,8 @@ impl Session {
             verified,
             verified_rx: Some(verified_rx),
             frame_received: None,
+            #[cfg(test)]
+            test_fail_account_client: false,
         }
     }
 
@@ -574,6 +578,16 @@ impl Session {
             drop(candidate);
             match account {
                 Ok(account) => {
+                    #[cfg(test)]
+                    if self.test_fail_account_client {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                            while !stop_out.has_buffered_frames() {
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .expect("the retiring host buffered its stop before the successor joins");
+                    }
                     self.metrics.note_init();
                     if self
                         .joined
@@ -1997,6 +2011,10 @@ impl Session {
         out: Out,
         interval: Preferences,
     ) -> Result<Client, &'static str> {
+        #[cfg(test)]
+        if self.test_fail_account_client {
+            return Err("synthetic successor client failure");
+        }
         crate::auth::Verifier::check_expiry(self.token_expires_at_ms(), now_ms())?;
         let id = self.registry.next_id();
         account

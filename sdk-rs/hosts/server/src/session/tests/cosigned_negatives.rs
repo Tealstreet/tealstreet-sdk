@@ -877,6 +877,20 @@ async fn init_unverified_native_cosigned_classification_reaches_registration() {
 
 #[tokio::test]
 async fn cosigned_builder_fee_rebuild_leaves_resting_chaser_order_on_the_venue() {
+    assert_resting_chaser_survives_fee_rebuild(false, false).await;
+}
+
+#[tokio::test]
+async fn cosigned_builder_fee_cancelled_started_host_aborts_scope_and_keeps_resting_order() {
+    assert_resting_chaser_survives_fee_rebuild(true, false).await;
+}
+
+#[tokio::test]
+async fn cosigned_builder_fee_failed_successor_join_delivers_stop_notice() {
+    assert_resting_chaser_survives_fee_rebuild(false, true).await;
+}
+
+async fn assert_resting_chaser_survives_fee_rebuild(cancel_host: bool, fail_join: bool) {
     let f = fixture_with_resting_orders(true, true).await;
     let mut device = Device::default();
     let mut old = Resident::start(&f, &mut device).await;
@@ -902,7 +916,21 @@ async fn cosigned_builder_fee_rebuild_leaves_resting_chaser_order_on_the_venue()
     .expect("chaser placed its child at the venue");
     assert_eq!(f.private_writes.load(Ordering::SeqCst), 1);
 
+    assert!(
+        !old.account
+            .running
+            .test_scope_child_dropped
+            .load(Ordering::Acquire)
+    );
+    if cancel_host {
+        old.account
+            .running
+            .test_abort_on_fee_disposal
+            .store(true, Ordering::Release);
+    }
+
     let (mut joining, mut sent) = candidate(&f, "alice");
+    joining.test_fail_account_client = fail_join;
     let _exempt = crate::accounts::BuilderFeeExemptSocket::mark(
         &f.registry,
         joining.socket,
@@ -922,6 +950,30 @@ async fn cosigned_builder_fee_rebuild_leaves_resting_chaser_order_on_the_venue()
     Box::pin(joining.verification_completed(result))
         .await
         .unwrap();
+    if fail_join {
+        assert!(!joining.joined.contains_key("acct"));
+        let notice = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+                if frame["d"]["data"][1]["algo"]["kind"] == "chase" {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("failed successor still receives the rendered stop notice");
+        assert_eq!(notice["d"]["instanceId"], "fee-rebuild");
+        assert_eq!(notice["d"]["accountName"], "acct");
+        assert!(
+            notice["d"]["data"][0]
+                .as_str()
+                .unwrap()
+                .contains("builder fee policy changed")
+        );
+        assert_eq!(f.private_writes.load(Ordering::SeqCst), 1);
+        joining.close();
+        return;
+    }
     let successor = joining.joined["acct"].account.clone();
     assert!(!Arc::ptr_eq(&successor, &old.account));
     assert!(successor.delegated().is_none());
@@ -940,7 +992,14 @@ async fn cosigned_builder_fee_rebuild_leaves_resting_chaser_order_on_the_venue()
                 })
                 .await
                 == Some(true);
-            if stopped && open {
+            if stopped
+                && open
+                && old
+                    .account
+                    .running
+                    .test_scope_child_dropped
+                    .load(Ordering::Acquire)
+            {
                 break;
             }
             tokio::select! {

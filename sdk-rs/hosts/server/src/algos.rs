@@ -177,6 +177,12 @@ pub struct Running {
     release_marked: Mutex<Option<tokio::time::Instant>>,
     release_handover: Mutex<ReleaseHandover>,
     commands_fenced: Mutex<bool>,
+    #[cfg(test)]
+    pub(crate) test_host_abort: OnceLock<tokio::task::AbortHandle>,
+    #[cfg(test)]
+    pub(crate) test_abort_on_fee_disposal: AtomicBool,
+    #[cfg(test)]
+    pub(crate) test_scope_child_dropped: Arc<AtomicBool>,
     unheard_budget: &'static UnheardBudget,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
@@ -192,6 +198,7 @@ pub struct Running {
 /// - Started host: only its final snapshot or exit guard can publish final IDs.
 ///   If the feed exits before the fence, the fence uses that saved snapshot.
 ///   If it exits after the fence, the host records IDs before waking restores.
+///   Its exit guard aborts the task scope even when the host future is cancelled.
 /// - Stop output can arrive before or after the callback is registered. The
 ///   rendezvous delivers once outside the lock. A fee-fenced host leaves venue
 ///   orders resting. Either teardown path may claim disposal exactly once.
@@ -218,6 +225,7 @@ struct AlgoHostExit {
     running: Arc<Running>,
     handle: Option<AccountHandle>,
     link: Option<Arc<safe_cex_remote_signer::SignerLink>>,
+    scope: Option<Scope>,
     final_chases: Option<Box<dyn Fn() -> Vec<ActiveChaser>>>,
     final_twaps: Option<Box<dyn Fn() -> Vec<Value>>>,
     name: String,
@@ -231,6 +239,9 @@ impl Drop for AlgoHostExit {
             .as_ref()
             .map(|snapshot| snapshot())
             .unwrap_or_default();
+        if let Some(scope) = &self.scope {
+            scope.dispose();
+        }
         self.running.finish_release_handover(&twaps);
         let chases = self
             .final_chases
@@ -268,6 +279,12 @@ impl Running {
             release_marked: Mutex::new(None),
             release_handover: Mutex::default(),
             commands_fenced: Mutex::new(false),
+            #[cfg(test)]
+            test_host_abort: OnceLock::new(),
+            #[cfg(test)]
+            test_abort_on_fee_disposal: AtomicBool::new(false),
+            #[cfg(test)]
+            test_scope_child_dropped: Arc::default(),
             unheard_budget: &UNHEARD,
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
@@ -1795,6 +1812,7 @@ pub(crate) fn run_with_identity(
         running: running.clone(),
         handle: Some(handle.clone()),
         link: link_signer.clone(),
+        scope: None,
         final_chases: None,
         final_twaps: None,
         name: who.account.clone(),
@@ -1875,6 +1893,21 @@ async fn run_algo_host(
         tap: tap.clone(),
     });
     let scope = Scope::new();
+    exit.scope = Some(scope.clone());
+    #[cfg(test)]
+    {
+        struct ObserveDrop(Arc<AtomicBool>);
+        impl Drop for ObserveDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let observed = ObserveDrop(running.test_scope_child_dropped.clone());
+        scope.child().spawn(async move {
+            let _observed = observed;
+            std::future::pending::<()>().await;
+        });
+    }
     let cx = AlgoCx::new(port.clone(), scope.clone());
     // Chase and TWAP placements are server-initiated; exec and nuke keep `cx`.
     let tapped = |algo| match &tap {
@@ -2819,6 +2852,7 @@ mod tests {
             running: old.clone(),
             handle: None,
             link: None,
+            scope: None,
             final_chases: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "started-late"})])),
@@ -2843,6 +2877,7 @@ mod tests {
             running: old.clone(),
             handle: None,
             link: None,
+            scope: None,
             final_chases: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| {
@@ -2887,6 +2922,7 @@ mod tests {
             running: old.clone(),
             handle: None,
             link: None,
+            scope: None,
             final_chases: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "late-twap"})])),
@@ -2928,6 +2964,7 @@ mod tests {
                             running: old.clone(),
                             handle: None,
                             link: None,
+                            scope: None,
                             final_chases: None,
                             name: "acct".into(),
                             final_twaps: Some(Box::new(|| {
@@ -2967,6 +3004,7 @@ mod tests {
                             running: old.clone(),
                             handle: None,
                             link: None,
+                            scope: None,
                             final_chases: None,
                             name: "acct".into(),
                             final_twaps: None,
@@ -3042,6 +3080,7 @@ mod tests {
                     link: Some(link.clone()),
                     name: account.name.clone(),
                     final_twaps: None,
+                    scope: None,
                     final_chases: Some(Box::new(move || vec![chaser.clone()])),
                 };
                 assert!(link.is_available());

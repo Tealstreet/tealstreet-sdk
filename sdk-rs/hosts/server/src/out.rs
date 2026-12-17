@@ -191,6 +191,11 @@ impl JoinStopOut {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_buffered_frames(&self) -> bool {
+        !self.0.lock().unwrap().pending.is_empty()
+    }
+
     pub(crate) fn bind(&self, out: &Out) {
         let mut state = self.0.lock().unwrap();
         for frame in state.pending.drain(..) {
