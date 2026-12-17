@@ -118,6 +118,8 @@ const capacity = (readClass: InfoReadClass) =>
 const BACKGROUND_POOL_PREFIX = 'background-issuance:';
 const MAX_BACKGROUND_SLOTS = 12;
 const MAX_BACKGROUND_ENTRIES = 128;
+// Outlives the venue's unchanged 20 s background read deadline, so expiry only
+// recovers a slot whose worker vanished, never one a live read still holds.
 const BACKGROUND_LEASE_MS = 30_000;
 const BACKGROUND_WAIT_LEASE_MS = 2000;
 const BACKGROUND_DEBT_LIMIT_MS = capacity('bulk') * MS_PER_WEIGHT - 2000;
@@ -638,7 +640,16 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
   ): Promise<T> {
     const issuancePool = key.startsWith(BACKGROUND_POOL_PREFIX);
     const local = () => {
-      if (issuancePool) return memoryStorage.update(key, change, peerKey);
+      if (issuancePool) {
+        // Per-realm staging keeps the slot and headroom checks; the last shared clock
+        // this realm saw still bounds headroom, and fallback admission costs double.
+        const clock = peerKey ? this.snapshots.get(peerKey) : undefined;
+        return memoryStorage.update(
+          key,
+          (state, shared, peer) => change(state, shared, clock && peer ? mergeState(peer, clock) : (clock ?? peer)),
+          peerKey,
+        );
+      }
       const snapshot = this.snapshots.get(key);
       if (snapshot) {
         memoryStorage.remember(key, snapshot);
@@ -1383,12 +1394,15 @@ export class HyperliquidInfoBudget {
     const id = `${dispatchRealm}:${++dispatchSequence}`;
     // Old clients only write the clock key and cannot erase these anonymous staging leases.
     const pool = `${BACKGROUND_POOL_PREFIX}${origin}`;
+    const forget = (state: BudgetState) => {
+      const rows = new Map(state.issuance);
+      rows.delete(id);
+      state.issuance = rows;
+    };
+    // A grant may have come from this realm's fallback pool; release both.
     const release = async () => {
-      await this.backend.update(pool, (state) => {
-        const rows = new Map(state.issuance);
-        rows.delete(id);
-        state.issuance = rows;
-      });
+      if (this.backend !== memoryStorage) await memoryStorage.update(pool, forget);
+      await this.backend.update(pool, forget);
     };
     try {
       for (;;) {
@@ -1406,13 +1420,10 @@ export class HyperliquidInfoBudget {
               cost: admissionCost(weight, shared),
             };
             const now = Date.now();
-            waitMs =
-              shared || this.backend === memoryStorage
-                ? Math.min(
-                    1000,
-                    Math.max(DISPATCH_POLL_MS, debt.pause - now, debt.ms + debt.cost - BACKGROUND_DEBT_LIMIT_MS),
-                  )
-                : 1000;
+            waitMs = Math.min(
+              1000,
+              Math.max(DISPATCH_POLL_MS, debt.pause - now, debt.ms + debt.cost - BACKGROUND_DEBT_LIMIT_MS),
+            );
             const leaseNow = issuanceNow();
             const rows = normalizedIssuance(state.issuance, leaseNow) ?? new Map<string, Issuance>();
             let own = rows.get(id);
@@ -1433,7 +1444,6 @@ export class HyperliquidInfoBudget {
             }
             // Staging leaves ordinary admission headroom; critical sends retain the full shared budget.
             const ready =
-              (this.backend === memoryStorage || shared) &&
               first === id &&
               count < MAX_BACKGROUND_SLOTS &&
               debt.pause <= now &&

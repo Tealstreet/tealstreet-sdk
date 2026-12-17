@@ -1637,6 +1637,7 @@ impl Venue for Hyperliquid {
         if let Some(kind) = self.account.last_failed_private_read_kind {
             fields.push(("lastFailedPrivateReadKind", kind.as_str().into()));
         }
+        self.issuance_startup_fields(&mut fields);
         fields
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {

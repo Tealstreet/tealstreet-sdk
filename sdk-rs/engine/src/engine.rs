@@ -309,8 +309,8 @@ mod merged_scope_auth_tests {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
-    /// Pre-context background scheduling; never an HTTP admission grant.
-    #[cfg(target_arch = "wasm32")]
+    /// Pre-context background scheduling; never an HTTP admission grant. Only a
+    /// host that answered token 0 receives these; others may ignore them.
     BackgroundRead {
         token: u32,
         weight: u32,
@@ -3535,7 +3535,6 @@ impl<P> Cx<'_, P> {
     }
 
     pub fn background_read(&mut self, token: u32, weight: u32, url: Option<String>, core: bool) {
-        #[cfg(target_arch = "wasm32")]
         self.io
             .core
             .actions
@@ -3545,8 +3544,6 @@ impl<P> Cx<'_, P> {
                 url,
                 core,
             }));
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = (token, weight, url, core);
     }
 
     pub fn deactivate(&mut self) {

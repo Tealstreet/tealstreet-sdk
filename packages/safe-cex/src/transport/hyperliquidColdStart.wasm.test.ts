@@ -14,6 +14,12 @@ import { loadNodeEngine } from '../exchanges/rust/loadNodeEngine';
 import { FrameStore } from '../store/frameStore';
 import { withRequestsLog } from './requestsLog';
 
+// Ordinary account reads the venue stages before creating their HTTP context.
+const STAGED_TYPES = new Set(['userRole', 'userAbstraction', 'clearinghouseState', 'frontendOpenOrders', 'userFees']);
+// One shared 1,200-weight/min egress refills about 20 s per engine census; measured
+// fake-timer completion was 55.5 s, 153 s and 239 s, positions 8.6 s, 34.5 s and 58.8 s.
+const COMPLETE_WITHIN_MS: Record<number, number> = { 4: 60_000, 8: 165_000, 12: 255_000 };
+const POSITIONS_WITHIN_MS: Record<number, number> = { 8: 40_000, 12: 65_000 };
 const DEXES = ['xyz', 'flx', 'vntl', 'hyna', 'km', 'abcd', 'cash', 'para', 'mkts', 'io'];
 const hosts: EngineHost[] = [];
 const transports: Transport[] = [];
@@ -101,6 +107,12 @@ it.each<[number, number, boolean, boolean]>([
     let amendError: unknown;
     let candleError: unknown;
     let candleDone = false;
+    // Shared staging is observed at the host seam: calls, held grants and the cross-engine peak.
+    const issuanceCalls = Array<number>(engineCount).fill(0);
+    const heldSlots = Array<number>(engineCount).fill(0);
+    const unstagedSends: string[] = [];
+    let activeSlots = 0;
+    let peakSlots = 0;
     for (let account = 0; account < engineCount; account++) {
       // Separate module state models account worker realms sharing only IndexedDB.
       vi.resetModules();
@@ -143,6 +155,8 @@ it.each<[number, number, boolean, boolean]>([
           expect(request.url).toBe('https://api.hyperliquid.xyz/info');
           const { type, dex = '' } = JSON.parse(request.body!);
           sends.push({ account, type, dex, at: Date.now() - startedAt, readClass: request.readClass });
+          if (STAGED_TYPES.has(type) && request.readClass !== 'critical' && heldSlots[account] === 0)
+            unstagedSends.push(`${account}/${type}/${dex}`);
           let body: unknown;
           switch (type) {
             case 'metaAndAssetCtxs':
@@ -271,6 +285,26 @@ it.each<[number, number, boolean, boolean]>([
         'hyperliquid',
         () => undefined,
       );
+      const issue = transport.backgroundReadAdmission!;
+      transport.backgroundReadAdmission = async (url, weight, core, abort) => {
+        issuanceCalls[account] += 1;
+        const slot = await issue(url, weight, core, abort);
+        activeSlots += 1;
+        heldSlots[account] += 1;
+        peakSlots = Math.max(peakSlots, activeSlots);
+        let held = true;
+        return {
+          remainingMs: () => slot.remainingMs(),
+          release: () => {
+            if (held) {
+              held = false;
+              activeSlots -= 1;
+              heldSlots[account] -= 1;
+            }
+            return slot.release();
+          },
+        };
+      };
       transports.push(transport);
       const host = new EngineHost(
         new WasmEngine(
@@ -307,7 +341,7 @@ it.each<[number, number, boolean, boolean]>([
         )
       : undefined;
     if (publicTransport) transports.push(publicTransport);
-    for (let elapsed = 0; elapsed < engineCount * 30_000; elapsed += 100) {
+    for (let elapsed = 0; elapsed < COMPLETE_WITHIN_MS[engineCount]; elapsed += 100) {
       await flushDatabase();
       if (withCandle && elapsed === 30_000) {
         void publicTransport!
@@ -388,6 +422,13 @@ it.each<[number, number, boolean, boolean]>([
       expect(candleDone).toBe(true);
     }
     expect(connectCounts).toEqual(Array(engineCount).fill(1));
+    expect(unstagedSends).toEqual([]);
+    expect(peakSlots).toBeGreaterThan(0);
+    expect(peakSlots).toBeLessThanOrEqual(12);
+    // Every engine stages its own census, and returned or expired grants stay bounded.
+    for (const calls of issuanceCalls) expect(calls).toBeGreaterThanOrEqual(STAGED_TYPES.size);
+    const staged = sends.filter((row) => STAGED_TYPES.has(row.type) && row.readClass !== 'critical').length;
+    expect(issuanceCalls.reduce((sum, calls) => sum + calls, 0)).toBeLessThanOrEqual(staged * 2);
     if (withAmend) {
       const nextRead = sends[amendIndex];
       expect(nextRead?.type).toBe('orderStatus');
@@ -415,7 +456,7 @@ it.each<[number, number, boolean, boolean]>([
           const first = sends.find((row) => row.account === account && row.type === type && row.dex === dex)!;
           expect(first.readClass, `${account}/${type}/${dex}`).toBe('reconciliation');
           const reply = completed.find((row) => row.account === account && row.type === type && row.dex === dex)!;
-          expect(reply.at, `${account}/${type}/${dex}`).toBeLessThan(engineCount * 30_000);
+          expect(reply.at, `${account}/${type}/${dex}`).toBeLessThan(COMPLETE_WITHIN_MS[engineCount]);
           const symbol = dex ? `${dex.toUpperCase()}|BTC-PERP` : 'BTC-PERP';
           if (type === 'clearinghouseState')
             expect(stores[account].positions.some((row) => row.symbol === symbol && row.contracts === 2)).toBe(true);
@@ -442,9 +483,8 @@ it.each<[number, number, boolean, boolean]>([
         ].includes(row.type),
     ))
       expect(row.readClass).toBe('normal');
-    if (engineCount === 4) expect(Math.max(...loadedAt)).toBeLessThan(roleLatencyMs + 10_000);
-    expect(Date.now() - startedAt).toBeLessThan(engineCount * 30_000);
-    expect(Math.max(...loadedAt)).toBeLessThan(engineCount * 30_000);
+    expect(Math.max(...loadedAt)).toBeLessThan(POSITIONS_WITHIN_MS[engineCount] ?? roleLatencyMs + 10_000);
+    expect(Date.now() - startedAt).toBeLessThan(COMPLETE_WITHIN_MS[engineCount]);
     expect(stores.map((store) => store.balance.total)).toEqual(Array.from({ length: engineCount }, (_, i) => 1000 + i));
     expect(sends.filter((row) => row.type === 'metaAndAssetCtxs' || row.type === 'perpDexs')).toHaveLength(12);
     for (let account = 0; account < engineCount; account++) {

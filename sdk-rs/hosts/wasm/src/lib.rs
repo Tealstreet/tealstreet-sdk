@@ -464,7 +464,6 @@ impl safe_cex_venues::Visit for Boxed {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ActionOut<'a> {
-    #[cfg(target_arch = "wasm32")]
     BackgroundRead {
         token: u32,
         weight: u32,
@@ -678,7 +677,6 @@ fn encode(actions: &[Action]) -> String {
                 scope: *scope,
                 outcome: *outcome,
             },
-            #[cfg(target_arch = "wasm32")]
             Action::Notice(Notice::BackgroundRead {
                 token,
                 weight,

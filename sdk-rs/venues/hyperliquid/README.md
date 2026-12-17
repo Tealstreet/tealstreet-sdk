@@ -457,8 +457,12 @@ candle, history and exempt reads still dispatch into the reserved headroom. Crit
 fence and live builder-approval reads bypass this staging, and every DEX still participates in the
 reconciliation cover. Once issued, each background read keeps its existing
 20-second deadline. Slots release on completion or host retirement, with bounded
-leases recovering abandoned workers. When shared storage is unavailable, ordinary
-work remains queued; critical requests retain the existing admission fallback.
+leases recovering abandoned workers. When the staging row cannot be written, each
+realm issues through its own memory pool with the same twelve slots and headroom,
+bounded by the last shared clock it saw; fallback admission already costs double.
+While an intent waits, `startup.incomplete` carries `backgroundIssuanceWaiting`,
+its weight and the staged reads queued behind it. `Request::class` names every
+account read's priority and whether it is staged, with no wildcard default.
 Lease lifetimes use absolute performance time across realms, so wall-clock jumps
 cannot prematurely release a live slot. A staging-row failure does not switch
 otherwise healthy physical admission to fallback storage.

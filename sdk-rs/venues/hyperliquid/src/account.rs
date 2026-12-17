@@ -117,7 +117,34 @@ pub enum Request {
         issued_at: f64,
     },
 }
+/// How an account read is queued and admitted. Every variant is named, so a
+/// new read is classified on purpose rather than by a wildcard default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadClass {
+    priority: ReadPriority,
+    /// Waits for shared background issuance unless a fence promotes it.
+    staged: bool,
+}
 impl Request {
+    pub(crate) fn class(&self) -> ReadClass {
+        let (priority, staged) = match self {
+            Self::Role | Self::Mode | Self::Spot { .. } => (ReadPriority::Core, true),
+            Self::State { dex, .. } | Self::Orders { dex, .. } if dex.is_empty() => {
+                (ReadPriority::Core, true)
+            }
+            Self::State { .. } | Self::Orders { .. } => (ReadPriority::Financial, true),
+            Self::Fees | Self::Builder { startup: true } => (ReadPriority::Background, true),
+            // A placement waits on this approval read; it must not queue behind staging.
+            Self::Builder { startup: false } => (ReadPriority::Background, false),
+            Self::Asset { .. }
+            | Self::AmendSource { .. }
+            | Self::AmendQuote { .. }
+            | Self::AmendRole { .. }
+            | Self::AmendLinks { .. }
+            | Self::AmendMark { .. } => (ReadPriority::Foreground, false),
+        };
+        ReadClass { priority, staged }
+    }
     /// Names the read in its `request.failed` notice, so a report shows which read failed.
     pub(crate) fn read_kind(&self) -> &'static str {
         match self {
@@ -164,8 +191,8 @@ impl ReadContinuation {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ReadPriority {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReadPriority {
     Foreground,
     Core,
     Financial,
@@ -189,12 +216,9 @@ impl QueuedRead {
                 ))
     }
     fn needs_shared_issuance(&self) -> bool {
-        self.occupies_account_slot()
-            && self.priority != ReadPriority::Foreground
-            && !matches!(
-                &self.continuation,
-                ReadContinuation::Account(Request::Builder { startup: false })
-            )
+        // Priority is re-read because a live placement promotes a queued startup builder.
+        self.priority != ReadPriority::Foreground
+            && matches!(&self.continuation, ReadContinuation::Account(request) if request.class().staged)
     }
     fn deadline(&self) -> Option<f64> {
         match &self.continuation {
@@ -462,39 +486,17 @@ impl Hyperliquid {
             | Request::AmendQuote { .. } => 2,
             _ => 20,
         };
-        let urgent = std::mem::take(&mut self.account.fence_read)
-            || matches!(
-                &account_request,
-                Request::AmendSource { .. }
-                    | Request::AmendQuote { .. }
-                    | Request::AmendRole { .. }
-                    | Request::AmendLinks { .. }
-                    | Request::AmendMark { .. }
-                    | Request::Asset { .. }
-            );
-        let financial = matches!(
-            &account_request,
-            Request::State { .. } | Request::Orders { .. }
-        );
-        let core = match &account_request {
-            Request::Role | Request::Mode | Request::Spot { .. } => true,
-            Request::State { dex, .. } | Request::Orders { dex, .. } => dex.is_empty(),
-            _ => false,
+        let priority = if std::mem::take(&mut self.account.fence_read) {
+            ReadPriority::Foreground
+        } else {
+            account_request.class().priority
         };
         let read = QueuedRead {
             body,
             continuation: ReadContinuation::Account(account_request),
             streamed,
             weight,
-            priority: if urgent {
-                ReadPriority::Foreground
-            } else if core {
-                ReadPriority::Core
-            } else if financial {
-                ReadPriority::Financial
-            } else {
-                ReadPriority::Background
-            },
+            priority,
         };
         // Rank selects the class; insertion order preserves FIFO within it.
         self.account.reads.push_back(read);
@@ -561,7 +563,7 @@ impl Hyperliquid {
         expires_at: f64,
     ) {
         if token == 0 {
-            self.account.coordinated_reads = cfg!(target_arch = "wasm32");
+            self.account.coordinated_reads = true;
         } else if self
             .account
             .admission_waiting
@@ -812,6 +814,24 @@ impl Hyperliquid {
                 self.account.read_timer = Some((cx.set_timer(at - cx.now), at));
             }
         }
+    }
+    /// A staging wait sends nothing, so no HTTP failure can name it as a startup cause.
+    pub(crate) fn issuance_startup_fields(
+        &self,
+        fields: &mut Vec<(&'static str, safe_cex_engine::log::Value)>,
+    ) {
+        let Some((_, weight)) = self.account.admission_waiting else {
+            return;
+        };
+        let queued = self
+            .account
+            .reads
+            .iter()
+            .filter(|read| read.needs_shared_issuance())
+            .count();
+        fields.push(("backgroundIssuanceWaiting", true.into()));
+        fields.push(("backgroundIssuanceWeight", f64::from(weight).into()));
+        fields.push(("backgroundIssuanceQueued", (queued as f64).into()));
     }
     pub(crate) fn finish_background_read(
         &mut self,
@@ -3985,5 +4005,123 @@ mod every_dex_clean_tests {
         clean.insert("flx".to_string(), 9);
         assert_eq!(every_dex_clean(&names, &clean), Some(3));
         assert_eq!(every_dex_clean(&[], &clean), Some(5));
+    }
+}
+
+#[cfg(test)]
+mod read_class_tests {
+    use super::*;
+    use crate::trading::AmendRead;
+    use ReadPriority::{Background, Core, Financial, Foreground};
+
+    fn queued(request: Request, priority: ReadPriority) -> QueuedRead {
+        QueuedRead {
+            body: String::new(),
+            continuation: ReadContinuation::Account(request),
+            streamed: false,
+            weight: 20,
+            priority,
+        }
+    }
+
+    #[test]
+    fn every_account_read_has_a_closed_priority_and_staging_class() {
+        let state = |dex: &str| Request::State {
+            dex: dex.into(),
+            revision: 0,
+            settings_revision: 0,
+            position_rejection: 0,
+            read: 0,
+        };
+        let orders = |dex: &str| Request::Orders {
+            epoch: 0,
+            dex: dex.into(),
+            revision: 0,
+            orders: Vec::new(),
+            seen: HashSet::new(),
+            valid: true,
+            coverage: SnapshotCoverage::default(),
+        };
+        let id = || "1".to_string();
+        let rows: Vec<(Request, ReadPriority, bool)> = vec![
+            (Request::Role, Core, true),
+            (Request::Mode, Core, true),
+            (Request::Spot { revision: 0 }, Core, true),
+            (state(""), Core, true),
+            (orders(""), Core, true),
+            (state("xyz"), Financial, true),
+            (orders("xyz"), Financial, true),
+            (Request::Fees, Background, true),
+            (Request::Builder { startup: true }, Background, true),
+            (Request::Builder { startup: false }, Background, false),
+            (
+                Request::Asset {
+                    symbol: "BTC-PERP".into(),
+                    revision: 0,
+                },
+                Foreground,
+                false,
+            ),
+            (
+                Request::AmendSource {
+                    id: id(),
+                    amend: AmendRead::unowned(),
+                },
+                Foreground,
+                false,
+            ),
+            (
+                Request::AmendQuote {
+                    id: id(),
+                    amend: AmendRead::unowned(),
+                    symbol: "BTC-PERP".into(),
+                },
+                Foreground,
+                false,
+            ),
+            (
+                Request::AmendRole {
+                    id: id(),
+                    amend: AmendRead::unowned(),
+                },
+                Foreground,
+                false,
+            ),
+            (
+                Request::AmendLinks {
+                    id: id(),
+                    amend: AmendRead::unowned(),
+                },
+                Foreground,
+                false,
+            ),
+            (
+                Request::AmendMark {
+                    id: id(),
+                    amend: AmendRead::unowned(),
+                    symbol: "BTC-PERP".into(),
+                    issued_at: 0.,
+                },
+                Foreground,
+                false,
+            ),
+        ];
+        for (request, priority, staged) in rows {
+            let kind = request.read_kind();
+            assert_eq!(request.class(), ReadClass { priority, staged }, "{kind}");
+            assert_eq!(
+                queued(request, priority).needs_shared_issuance(),
+                staged,
+                "{kind}"
+            );
+        }
+        // A fence promotes a staged read to Foreground, which never waits for issuance.
+        for request in [orders(""), orders("xyz"), state(""), Request::Mode] {
+            let kind = request.read_kind();
+            assert!(
+                !queued(request, Foreground).needs_shared_issuance(),
+                "fenced {kind}"
+            );
+        }
     }
 }
