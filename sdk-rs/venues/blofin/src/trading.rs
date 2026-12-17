@@ -5481,6 +5481,13 @@ impl Blofin {
                             &target.id,
                             &target.inst_id,
                         );
+                        // The ACK's explicit caller confirms an untagged target's first attribution.
+                        let first_caller = |store: &safe_cex_engine::Store, id: &str| {
+                            let order = store.order(id)?.client_order_id.as_deref()?;
+                            (matches!(request.cancel_clients.get(id), Some(None))
+                                && order == &*row.client_order_id)
+                                .then(|| order.to_owned())
+                        };
                         for id in owned
                             .into_iter()
                             .filter(|id| {
@@ -5491,7 +5498,10 @@ impl Blofin {
                                     .market(&order.symbol)
                                     .is_some_and(|market| market.id == target.inst_id)
                                     && match request.cancel_clients.get(id) {
-                                        Some(client) => order.client_order_id == *client,
+                                        Some(client) => {
+                                            order.client_order_id == *client
+                                                || first_caller(cx.store, id).is_some()
+                                        }
                                         None => {
                                             order.client_order_id.is_none()
                                                 || order.client_order_id == target.caller
@@ -5500,10 +5510,13 @@ impl Blofin {
                             })
                             .collect::<Vec<_>>()
                         {
-                            let caller = request
-                                .cancel_clients
-                                .get(&id)
-                                .map_or(target.caller.as_deref(), |caller| caller.as_deref());
+                            let first = first_caller(cx.store, &id);
+                            let caller = first.as_deref().or_else(|| {
+                                request
+                                    .cancel_clients
+                                    .get(&id)
+                                    .map_or(target.caller.as_deref(), |caller| caller.as_deref())
+                            });
                             self.account.remember_canceled_identity(
                                 &target.inst_id,
                                 target.family,
@@ -5868,10 +5881,10 @@ struct ReadBackRow<'a> {
     algo_id: crate::wire::Str<'a>,
     #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
     state: crate::wire::Str<'a>,
-    #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-    tp_trigger_price: crate::wire::Number,
-    #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-    sl_trigger_price: crate::wire::Number,
+    #[serde(default, deserialize_with = "crate::wire::present_trigger_price")]
+    tp_trigger_price: Option<crate::wire::Number>,
+    #[serde(default, deserialize_with = "crate::wire::present_trigger_price")]
+    sl_trigger_price: Option<crate::wire::Number>,
     #[serde(default, deserialize_with = "crate::wire::nullable_number")]
     size: crate::wire::Number,
     #[serde(default, deserialize_with = "crate::wire::nullable_number")]
@@ -5880,10 +5893,10 @@ struct ReadBackRow<'a> {
     trigger_price: crate::wire::Number,
     #[serde(default, deserialize_with = "crate::wire::nullable_number")]
     order_price: crate::wire::Number,
-    #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-    tp_order_price: crate::wire::Number,
-    #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-    sl_order_price: crate::wire::Number,
+    #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
+    tp_order_price: Option<crate::wire::Number>,
+    #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
+    sl_order_price: Option<crate::wire::Number>,
     #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
     tp_trigger_price_type: crate::wire::Str<'a>,
     #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
@@ -5903,13 +5916,16 @@ impl ReadBackRow<'_> {
     fn attachment(&self) -> Option<&crate::wire::Attachment<'_>> {
         self.attach_algo_orders.as_deref().and_then(<[_]>::first)
     }
-    /// A leg field reads from the order first, then its first attachment (as `account::source`).
-    fn leg(&self, own: f64, attached: impl Fn(&crate::wire::Attachment<'_>) -> f64) -> f64 {
-        if own != 0.0 {
-            own
-        } else {
-            self.attachment().map_or(0.0, attached)
-        }
+    /// A leg field present on the order, explicit null included, outranks its first
+    /// attachment, as the census reads it.
+    fn leg(
+        &self,
+        own: Option<crate::wire::Number>,
+        attached: impl Fn(&crate::wire::Attachment<'_>) -> Option<crate::wire::Number>,
+    ) -> f64 {
+        own.or_else(|| self.attachment().and_then(attached))
+            .unwrap_or_default()
+            .0
     }
     fn text(&self, name: &str) -> &str {
         let take_profit = name == "tpTriggerPriceType";
@@ -5926,18 +5942,10 @@ impl ReadBackRow<'_> {
     }
     fn field(&self, name: &str) -> f64 {
         match name {
-            "tpTriggerPrice" => self.leg(self.tp_trigger_price.0, |a| {
-                a.tp_trigger_price.unwrap_or_default().0
-            }),
-            "slTriggerPrice" => self.leg(self.sl_trigger_price.0, |a| {
-                a.sl_trigger_price.unwrap_or_default().0
-            }),
-            "tpOrderPrice" => self.leg(self.tp_order_price.0, |a| {
-                a.tp_order_price.unwrap_or_default().0
-            }),
-            "slOrderPrice" => self.leg(self.sl_order_price.0, |a| {
-                a.sl_order_price.unwrap_or_default().0
-            }),
+            "tpTriggerPrice" => self.leg(self.tp_trigger_price, |a| a.tp_trigger_price),
+            "slTriggerPrice" => self.leg(self.sl_trigger_price, |a| a.sl_trigger_price),
+            "tpOrderPrice" => self.leg(self.tp_order_price, |a| a.tp_order_price),
+            "slOrderPrice" => self.leg(self.sl_order_price, |a| a.sl_order_price),
             "size" => self.size.0,
             "price" => self.price.0,
             "triggerPrice" => self.trigger_price.0,

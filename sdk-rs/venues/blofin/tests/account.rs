@@ -1417,6 +1417,57 @@ fn startup_ws_before_rest_emits_only_the_proven_suffix_at_its_execution_price() 
     }
 }
 #[test]
+fn startup_census_first_attribution_keeps_the_queued_suffix() {
+    const START: f64 = 1_700_000_000_000.0;
+    let tag = |row: String, caller: &str| {
+        row.replace(
+            r#""orderId":"123""#,
+            &format!(r#""orderId":"123","clientOrderId":"{caller}""#),
+        )
+    };
+    for queued_caller in [None, Some("callerB")] {
+        let mut h = Harness::new_at(START);
+        h.open_private();
+        h.modes();
+        let mut first = startup_execution(
+            "123",
+            6,
+            120,
+            START - 100.0,
+            START + 1.0,
+            "partially_filled",
+        );
+        if let Some(caller) = queued_caller {
+            first = tag(first, caller);
+        }
+        h.handle(
+            START + 2.0,
+            Event::WsMessage {
+                socket: h.private,
+                text: &first,
+            },
+        );
+        h.collect();
+        assert!(executions(h.e.take_frame(START + 2.0).unwrap()).is_empty());
+        startup_reply_at(
+            &mut h,
+            "orders-pending",
+            &tag(startup_orders(4, 100), "callerA"),
+            START + 3.0,
+        );
+        finish_startup_orders(&mut h, START + 4.0);
+        let emitted =
+            h.e.take_frame(START + 4.0)
+                .map(executions)
+                .unwrap_or_default();
+        if queued_caller.is_none() {
+            assert_eq!(emitted, [(160.0, 0.002)]);
+        } else {
+            assert!(emitted.is_empty(), "{emitted:?}");
+        }
+    }
+}
+#[test]
 fn startup_rest_already_covering_live_progress_establishes_a_quiet_reporting_baseline() {
     const START: f64 = 1_700_000_000_000.0;
     let mut h = Harness::new_at(START);

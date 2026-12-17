@@ -514,11 +514,27 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
                 cancel,
                 r#"{"code":"0","data":[{"tpslId":"12","code":"0"}]}"#,
             );
+            // A restore queued by the ACK would leave after the native cancel's pause.
+            let pause = h.actions.iter().rev().find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms == h.now + 1000.0 => Some(*timer),
+                _ => None,
+            });
+            if let Some(timer) = pause {
+                h.handle(h.now + 1000.0, Event::TimerFired { timer });
+                h.collect();
+            }
             assert!(
-                h.pending
+                h.requests
                     .iter()
-                    .all(|request| !request.url.ends_with("/order-tpsl"))
+                    .all(|(_, path)| !path.ends_with("/order-tpsl")),
+                "{mode}: {:?}",
+                h.requests
             );
+            assert!(h.actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(Notice::CommandDone { command: 8, .. })
+                    | Action::Notice(Notice::CommandFailed { command: 8, .. })
+            )));
             continue;
         }
         if mode.starts_with("target_") {

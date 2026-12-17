@@ -125,6 +125,24 @@ impl Source {
             }
     }
 
+    /// Links the parent's caller once; an untagged link takes the parent's first caller.
+    fn link_parent(&mut self, parent: Option<Option<String>>) {
+        if self.linked_parent_caller.is_none()
+            || (self.linked_parent_caller == Some(None)
+                && parent.as_ref().is_some_and(Option::is_some))
+        {
+            self.linked_parent_caller = parent;
+        }
+    }
+
+    /// Whether the parent now carries a caller other than the explicit linked one.
+    fn linked_to_other_caller(linked: Option<&Option<String>>, parent: Option<&Order>) -> bool {
+        match (linked.and_then(Option::as_ref), parent) {
+            (Some(linked), Some(parent)) => parent.client_order_id.as_ref() != Some(linked),
+            _ => false,
+        }
+    }
+
     fn observe_references(&mut self, previous: Option<&Self>, seq: u64) {
         let previous = previous.filter(|prior| self.same_native_order(prior));
         for (price, kind, revision, prior) in [
@@ -2361,10 +2379,11 @@ impl Blofin {
                             }
                         }
                     }
-                    for source in sources.values_mut().filter(|source| {
-                        !source.tpsl_id.is_empty() && source.linked_parent_caller.is_none()
-                    }) {
-                        source.linked_parent_caller = rows
+                    for source in sources
+                        .values_mut()
+                        .filter(|source| !source.tpsl_id.is_empty())
+                    {
+                        let parent = rows
                             .iter()
                             .find(|parent| {
                                 parent.id == source.order_id
@@ -2374,14 +2393,15 @@ impl Blofin {
                                         .is_some_and(|market| market.id == source.inst_id)
                             })
                             .map(|parent| parent.client_order_id.clone());
+                        source.link_parent(parent);
                     }
                     for (parent, instrument, linked_caller, stop) in cleared {
-                        if linked_caller.is_some_and(|caller| {
+                        if Source::linked_to_other_caller(
+                            linked_caller.as_ref(),
                             rows.iter()
                                 .find(|row| row.id == parent)
-                                .or_else(|| cx.store.order(&parent))
-                                .is_some_and(|row| row.client_order_id != caller)
-                        }) {
+                                .or_else(|| cx.store.order(&parent)),
+                        ) {
                             continue;
                         }
                         if let Some(source) = sources.get_mut(&parent).filter(|source| {
@@ -2737,7 +2757,7 @@ impl Blofin {
                         source.sl_order_price = sl_execution.unwrap_or_default().0;
                         let native = !row.tpsl_id.is_empty();
                         if row.size.is_some_and(|size| !size.0.is_finite()) {
-                            if !native && !row.algo_id.is_empty() {
+                            if !native {
                                 continue;
                             }
                             row.size = None;
@@ -2797,6 +2817,19 @@ impl Blofin {
                             self.account.source_writes += 1;
                             source.observe_references(None, self.account.source_writes);
                             self.retain_terminal_amend_source(&source, None);
+                            // A complete owned terminal is remembered so a delayed live frame stays closed.
+                            if !row.client_order_id.is_empty() {
+                                row.tp_trigger_price = Some(Number(source.tp));
+                                row.sl_trigger_price = Some(Number(source.sl));
+                                for order in self.map_orders(cx, &row) {
+                                    self.account.remember_canceled_identity(
+                                        &source.inst_id,
+                                        terminal_family(&order),
+                                        &order.id,
+                                        order.client_order_id.as_deref(),
+                                    );
+                                }
+                            }
                             continue;
                         }
                         if prior.is_some_and(|(_, prior)| {
@@ -2933,17 +2966,17 @@ impl Blofin {
                         }
                         if native {
                             source.linked_parent_caller = prior
-                                .and_then(|(_, previous)| previous.linked_parent_caller.clone())
-                                .or_else(|| {
-                                    cx.store
-                                        .order(&source.order_id)
-                                        .filter(|parent| {
-                                            cx.store
-                                                .market(&parent.symbol)
-                                                .is_some_and(|market| market.id == source.inst_id)
-                                        })
-                                        .map(|parent| parent.client_order_id.clone())
-                                });
+                                .and_then(|(_, previous)| previous.linked_parent_caller.clone());
+                            source.link_parent(
+                                cx.store
+                                    .order(&source.order_id)
+                                    .filter(|parent| {
+                                        cx.store
+                                            .market(&parent.symbol)
+                                            .is_some_and(|market| market.id == source.inst_id)
+                                    })
+                                    .map(|parent| parent.client_order_id.clone()),
+                            );
                         }
                         if ordinary && row.size.is_none() && !terminal {
                             continue;
@@ -3299,11 +3332,10 @@ impl Blofin {
         suffix: &str,
     ) {
         let parent_id = &native.order_id;
-        if native.linked_parent_caller.as_ref().is_some_and(|caller| {
-            cx.store
-                .order(parent_id)
-                .is_some_and(|parent| parent.client_order_id != *caller)
-        }) {
+        if Source::linked_to_other_caller(
+            native.linked_parent_caller.as_ref(),
+            cx.store.order(parent_id),
+        ) {
             return;
         }
         let Some(parent) = self.account.sources.get_mut(parent_id).filter(|parent| {
@@ -3524,7 +3556,21 @@ impl Blofin {
                 self.seed_execution_prefix(cx, &order_execution_key(order), qty, value);
             }
         }
-        let pending = std::mem::take(&mut self.account.startup_executions);
+        let mut pending = std::mem::take(&mut self.account.startup_executions);
+        // The census's first caller adopts an untagged queued execution of the same order.
+        for execution in pending
+            .iter_mut()
+            .filter(|execution| execution.caller.is_none())
+        {
+            if let Some(order) = rows.iter().find(|order| {
+                order.client_order_id.is_some()
+                    && matches!(order.kind, OrderType::Limit | OrderType::Market)
+                    && execution.key == execution_key(&order.symbol, 0, &order.id, None)
+            }) {
+                execution.key = order_execution_key(order);
+                execution.caller.clone_from(&order.client_order_id);
+            }
+        }
         let mut unknown = HashMap::<String, (f64, f64)>::new();
         for execution in &pending {
             if self.account.execution_baseline(&execution.key).is_none() {

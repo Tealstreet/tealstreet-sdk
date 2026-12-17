@@ -788,6 +788,21 @@ fn an_attached_entry_move_reads_legs_listed_as_attachments() {
     assert!(legs_rest(&h));
 }
 
+/// An explicit top-level null clear outranks a stale attachment, as the census reads it.
+#[test]
+fn an_attached_entry_move_reads_an_explicit_null_clear_over_its_attachment() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","slTriggerPrice":"55000","slOrderPrice":"-1"}]}"#);
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live","tpTriggerPrice":null,"tpOrderPrice":null,"attachAlgoOrders":[{"tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, "12").price, 61000.0);
+}
+
 /// A partly filled entry's price move is in place too: only `newPrice` is sent.
 #[test]
 fn a_partly_filled_attached_entry_moves_its_price_in_place() {
@@ -2206,6 +2221,18 @@ fn ordinary_null_size_on_the_stream_preserves_known_quantity() {
 }
 
 #[test]
+fn ordinary_malformed_size_on_the_stream_is_rejected() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    let prior = stored(&h, "12");
+    h.ws(
+        r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","price":"61000","size":["bad"]}]}"#,
+    );
+    assert_eq!(stored(&h, "12").price, prior.price);
+    assert_eq!(stored(&h, "12").amount, prior.amount);
+}
+
+#[test]
 fn conditional_amend_never_uses_a_native_tpsl_alias_as_proof() {
     let mut h = Harness::new();
     h.open_private();
@@ -2881,6 +2908,41 @@ fn linked_clear_does_not_clear_a_replacement_parent_generation() {
             Some(safe_cex_engine::model::StopTriggerType::MarkPrice)
         );
         assert!(h.e.store().order("12__stop_loss").is_some());
+    }
+}
+
+#[test]
+fn linked_clear_follows_the_parents_first_caller() {
+    for rest in [false, true] {
+        let mut h = Harness::new();
+        attached(&mut h, "0", "live");
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","orderId":"12","tpslId":"500","side":"buy","size":"4","tpTriggerPrice":"65000","state":"live"}]}"#);
+        let tagged = r#"{"instId":"BTC-USDT","orderId":"12","clientOrderId":"callerA","orderCategory":"pre_tp_sl","orderType":"limit","side":"buy","size":"10","price":"60000","slTriggerPrice":"56000","slTriggerPriceType":"mark","state":"live"}"#;
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{tagged}]}}"#
+        ));
+        assert!(h.e.store().order("12__stop_loss").is_some());
+        let clear = r#"{"instId":"BTC-USDT","tpslId":"500","state":"live","slTriggerPrice":null}"#;
+        if rest {
+            fire_census(&mut h);
+            h.reply(
+                "orders-pending",
+                &format!(r#"{{"code":"0","data":[{tagged}]}}"#),
+            );
+            h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+            h.reply(
+                "orders-tpsl-pending",
+                &format!(r#"{{"code":"0","data":[{clear}]}}"#),
+            );
+            h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+            h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+        } else {
+            h.ws(&format!(
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{clear}]}}"#
+            ));
+        }
+        assert_eq!(stored(&h, "12").client_order_id.as_deref(), Some("callerA"));
+        assert!(h.e.store().order("12__stop_loss").is_none(), "rest={rest}");
     }
 }
 
