@@ -6767,15 +6767,16 @@ impl<V: Venue> Engine<V> {
             && let Some(delivery) = delivery.as_ref()
             && delivery.context.operation() == crate::request_context::Operation::Mutation
         {
+            let kind = self.io.core.http_failure_kind;
+            let failure = VenueError::http_failure(error, kind);
+            let cause = failure
+                .cause_code
+                .unwrap_or_else(|| crate::ErrorCause::interrupted_write(kind));
             let recorded = self.io.core.request_contexts.result(
                 delivery,
-                crate::request_context::WriteResult::Failed(VenueError::http_failure(
-                    error,
-                    self.io.core.http_failure_kind,
-                )),
+                crate::request_context::WriteResult::Failed(failure),
             );
             if recorded.is_ok() && released_unknown {
-                let cause = crate::ErrorCause::interrupted_write(self.io.core.http_failure_kind);
                 self.io
                     .core
                     .request_contexts

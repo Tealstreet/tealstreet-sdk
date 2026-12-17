@@ -203,7 +203,11 @@ fn run(frame_fed: bool, status: Option<u16>, native_code: i64, split: bool) {
             104.,
             Event::HttpFailed {
                 request: request.id,
-                error: "response lost",
+                error: if native_code == -2 {
+                    safe_cex_engine::error::UNSUPPORTED_VENUE_ROUTE_FAILURE
+                } else {
+                    "response lost"
+                },
             },
         );
     }
@@ -235,6 +239,7 @@ fn run(frame_fed: bool, status: Option<u16>, native_code: i64, split: bool) {
     );
     use safe_cex_engine::ErrorCause;
     let cause = match (status, native_code) {
+        (None, -2) => Some(ErrorCause::UnsupportedVenueRoute),
         (None, _) => Some(ErrorCause::WriteInterrupted),
         (Some(404 | 408 | 429), _) => Some(ErrorCause::WriteHttp4xx),
         (Some(503), _) => Some(ErrorCause::WriteHttp5xx),
@@ -242,6 +247,11 @@ fn run(frame_fed: bool, status: Option<u16>, native_code: i64, split: bool) {
         _ => None,
     };
     assert_eq!(failures[0].cause_code, cause);
+    if status.is_none() && native_code == -2 {
+        let wire = serde_json::to_value(failures[0]).unwrap();
+        assert_eq!(wire["causeCode"], "UNSUPPORTED_VENUE_ROUTE");
+        assert_eq!(wire["outcome"], "unknown");
+    }
     let events = events(&actions);
     assert_eq!(events.len(), usize::from(unknown), "{actions:?}");
     if unknown {
@@ -285,6 +295,13 @@ fn engine_sealed_unknown_emits_once_in_ordinary_and_frame_fed_modes() {
                 run(frame_fed, status, 10001, split);
             }
         }
+    }
+}
+
+#[test]
+fn released_relay_refusal_retains_its_typed_cause_on_the_wire() {
+    for frame_fed in [false, true] {
+        run(frame_fed, None, -2, false);
     }
 }
 
