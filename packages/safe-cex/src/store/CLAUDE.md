@@ -85,7 +85,8 @@ The source clock offset is the largest recent `frame.time - Date.now()`. A read 
 2,999 ms with 100 ms transit can project to 3,099 ms and appear to follow an ask at 3,000 ms.
 
 For causal absence checks, call `exchange.requestOrdersRead([symbol])` after the ask and
-keep its returned token. Wait for `store.hasOrdersReadCover(symbol, token)` and inspect
+keep its returned token. Check after the frame ingestion call returns; synchronous
+store listeners run before causal proof becomes visible. Wait for `store.hasOrdersReadCover(symbol, token)` and inspect
 `store.orders` in the same tick. Use an empty string to check account-wide coverage.
 On a transport sequence gap or baseline loss, call `store.invalidateOrdersReadProof()`
 before dropping frames. A fresh snapshot re-establishes eligibility. Missing coverage

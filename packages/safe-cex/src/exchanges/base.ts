@@ -1837,12 +1837,12 @@ export class BaseExchange implements Exchange {
    * object messages are emitted, so subscribers cannot tell the difference.
    */
   applyWorkerFrame(buffer: ArrayBuffer, snapshot = false): boolean {
-    return this.applyWorkerFrameBuffer(buffer, true, snapshot);
+    return this.store.withOrdersReadProof(() => this.applyWorkerFrameBuffer(buffer, true, snapshot));
   }
 
   /** A frame-recovery snapshot from the worker; a frame-fed mirror also hands it to its page engine. */
-  protected applyWorkerRecoverySnapshot(buffer: ArrayBuffer): void {
-    this.applyWorkerFrameBuffer(buffer, false, true);
+  protected applyWorkerRecoverySnapshot(buffer: ArrayBuffer): boolean {
+    return this.store.withOrdersReadProof(() => this.applyWorkerFrameBuffer(buffer, false, true));
   }
 
   private applyWorkerFrameBuffer(buffer: ArrayBuffer, recover: boolean, snapshot = false): boolean {
@@ -1892,6 +1892,8 @@ export class BaseExchange implements Exchange {
           needsSnapshot = true;
           if (error.bookRejected) rejected('books', error);
           if (error.otherRejected) this.workerFrameRejectedSections.reject('frame', error);
+        } else {
+          rejected('frame', error);
         }
         diagnosticConsole.error('Engine frame apply failed', error);
       }

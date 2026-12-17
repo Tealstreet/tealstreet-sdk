@@ -527,6 +527,21 @@ describe('orders read covers', () => {
     expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(true);
     expect(store.hasOrdersReadCover('BTCUSDT', second)).toBe(true);
 
+    expect(() => store.ingest(frame, { seq: -1 })).toThrow('Invalid frame sequence');
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
+    store.ingest(frame, { snapshot: true });
+
+    let observedProof: boolean | undefined;
+    const unsubscribe = store.subscribeAccountObservations(() => {
+      observedProof = store.hasOrdersReadCover('BTCUSDT', first);
+      throw new Error('observer rejected frame');
+    });
+    expect(() => store.ingest(frame)).toThrow('observation subscriber failed');
+    unsubscribe();
+    expect(observedProof).toBe(false);
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
+    store.ingest(frame, { snapshot: true });
+
     store.invalidateOrdersReadProof();
     store.ingest(frame);
     expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);

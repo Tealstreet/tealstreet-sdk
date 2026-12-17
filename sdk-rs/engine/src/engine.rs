@@ -1896,7 +1896,6 @@ struct OrdersRefresh {
     pending: Option<(u64, Option<Vec<String>>, f64)>,
     /// The asks pending were already re-read once after a lost read.
     retried: bool,
-    retried_mutation: bool,
     /// That re-read was lost too: only a new ask starts another.
     stalled: bool,
 }
@@ -1912,7 +1911,6 @@ struct RefreshRead {
     /// read lands only once every key has.
     keys: Vec<String>,
     mutation_at_first_commit: Option<u64>,
-    mutation_interleaved: bool,
     symbols: Vec<String>,
     /// Symbols a commit refused (the stream changed them after the release);
     /// `refused_all` when a whole scope was refused.
@@ -1957,7 +1955,6 @@ impl OrdersRefresh {
             *at = f64::NEG_INFINITY;
         }
         self.retried = false;
-        self.retried_mutation = false;
         self.stalled = false;
     }
 
@@ -1976,7 +1973,6 @@ impl OrdersRefresh {
             deadline: now + ORDERS_REFRESH_DEADLINE_MS,
             keys: Vec::new(),
             mutation_at_first_commit: None,
-            mutation_interleaved: false,
             symbols: Vec::new(),
             refused: Vec::new(),
             refused_all: false,
@@ -2016,8 +2012,7 @@ impl OrdersRefresh {
             }
         }
         let first_mutation = *read.mutation_at_first_commit.get_or_insert(last_mutation);
-        read.mutation_interleaved |= first_mutation != last_mutation;
-        read.refused_all |= read.mutation_interleaved;
+        read.refused_all |= first_mutation != last_mutation;
         read.unproven |= !unproven.is_empty();
         match refused {
             None => read.refused_all = true,
@@ -2052,9 +2047,6 @@ impl OrdersRefresh {
             return None;
         }
         let read = self.in_flight.take().expect("checked above");
-        if read.mutation_interleaved && std::mem::replace(&mut self.retried_mutation, true) {
-            return None;
-        }
         let mut scope = read.scope;
         if self.pending.as_ref().is_some_and(|(asked, pending, _)| {
             *asked <= read.released
@@ -2068,9 +2060,7 @@ impl OrdersRefresh {
             let (_, pending, _) = self.pending.take().expect("checked above");
             scope = Self::merge(scope, pending);
         }
-        let retry_account = account_landed
-            && (!read.refused.is_empty()
-                || (read.unproven && !std::mem::replace(&mut self.retried, true)));
+        let retry_account = account_landed && (!read.refused.is_empty() || read.unproven);
         let owed = if read.refused_all || retry_account {
             scope
         } else {
@@ -2084,6 +2074,9 @@ impl OrdersRefresh {
             }
             Some(owed)
         };
+        if std::mem::replace(&mut self.retried, true) {
+            return None;
+        }
         Some((owed, read.sent + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
     }
 

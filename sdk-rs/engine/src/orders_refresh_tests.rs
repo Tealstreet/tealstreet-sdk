@@ -589,3 +589,23 @@ fn a_partial_account_refusal_leaves_the_requested_symbol_owed() {
         Some((Some(asked), 1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
     );
 }
+
+#[test]
+fn repeated_explicit_census_refusals_retry_only_once() {
+    for refused in [None, Some(&["ETH".to_owned()][..])] {
+        let mut refresh = super::OrdersRefresh::default();
+        let asked = Some(vec!["BTC".into()]);
+        refresh.ask(1, asked.clone());
+        assert_eq!(refresh.start(0.), Some(asked.clone()));
+        let account = OrderReadScope::Account {
+            key: "all",
+            account: &["all"],
+        };
+        let (owed, retry) = refresh.landed(1, 1., account, refused, &[], 0).unwrap();
+        assert_eq!(owed, asked);
+        refresh.demand(2, owed, retry);
+        assert_eq!(refresh.start(retry), Some(asked));
+        assert_eq!(refresh.landed(2, retry, account, refused, &[], 0), None);
+        assert!(refresh.start(retry + 10_000.).is_none());
+    }
+}

@@ -1585,6 +1585,10 @@ export class RustEngineExchange extends BaseExchange {
    */
   ingestSourceFrame = (frame: ArrayBuffer, snapshot: boolean): boolean => {
     if (!this.isWorkerMirror || this.isDisposed) return false;
+    return this.store.withOrdersReadProof(() => this.ingestAcceptedSourceFrame(frame, snapshot));
+  };
+
+  private ingestAcceptedSourceFrame(frame: ArrayBuffer, snapshot: boolean): boolean {
     const host = this.frameFed && !this.engineFailure ? this.host : undefined;
     const display = snapshot || this.sourceBaseline;
     const page = host !== undefined && (snapshot || this.pageBaseline);
@@ -1619,7 +1623,7 @@ export class RustEngineExchange extends BaseExchange {
     if (rejected || pageStarved || !display) return false;
     if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
     return true;
-  };
+  }
 
   /** Applies one source frame to the page write engine; false when it refuses it. */
   private feedPageEngine(host: EngineHostType, frame: ArrayBuffer, snapshot: boolean): boolean {
@@ -1663,14 +1667,18 @@ export class RustEngineExchange extends BaseExchange {
 
   // The worker's recovery snapshot is a source snapshot too: a page engine that lost its
   // baseline takes it rather than waiting out the host's backoff (TEAL-290).
-  protected override applyWorkerRecoverySnapshot(buffer: ArrayBuffer): void {
-    super.applyWorkerRecoverySnapshot(buffer);
-    const host = this.frameFed && !this.engineFailure ? this.host : undefined;
-    if (!this.isWorkerMirror || this.isDisposed || !host) return;
-    if (!this.feedPageEngine(host, buffer, true)) {
-      this.store.invalidateOrdersReadProof();
-      this.emitter.emit('frameFed:needsSnapshot');
-    }
+  protected override applyWorkerRecoverySnapshot(buffer: ArrayBuffer): boolean {
+    return this.store.withOrdersReadProof(() => {
+      const displayAccepted = super.applyWorkerRecoverySnapshot(buffer);
+      const host = this.frameFed && !this.engineFailure ? this.host : undefined;
+      if (!this.isWorkerMirror || this.isDisposed || !host) return displayAccepted;
+      const pageAccepted = this.feedPageEngine(host, buffer, true);
+      if (!pageAccepted) {
+        this.store.invalidateOrdersReadProof();
+        this.emitter.emit('frameFed:needsSnapshot');
+      }
+      return displayAccepted && pageAccepted;
+    });
   }
 
   /**

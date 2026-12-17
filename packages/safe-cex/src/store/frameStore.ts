@@ -216,6 +216,20 @@ export class FrameStore {
   private ordersRead: OrdersRead | undefined;
   private causalOrdersRead: ReturnType<Frame['ordersReadTokens']> | undefined;
   private ordersProofNeedsSnapshot = false;
+  private ordersProofUpdates = 0;
+
+  /** Hold proof until all synchronous consumers have accepted the frame. */
+  withOrdersReadProof(update: () => boolean): boolean {
+    this.ordersProofUpdates++;
+    let accepted = false;
+    try {
+      accepted = update();
+      return accepted;
+    } finally {
+      this.ordersProofUpdates--;
+      if (!accepted) this.invalidateOrdersReadProof();
+    }
+  }
 
   /** Withdraw causal proof when the source stream loses its baseline. */
   invalidateOrdersReadProof(): void {
@@ -225,12 +239,12 @@ export class FrameStore {
 
   /** Token covering the accepted orders for this symbol (empty string for the account). */
   ordersReadToken(symbol: string): string | undefined {
-    if (this.needsSnapshot) return undefined;
+    if (this.needsSnapshot || this.ordersProofUpdates > 0) return undefined;
     return this.causalOrdersRead?.find((cover) => cover.account || cover.symbols.has(symbol))?.token;
   }
   /** Whether the requested token proves coverage for this symbol. */
   hasOrdersReadCover(symbol: string, requested: string): boolean {
-    if (this.needsSnapshot) return false;
+    if (this.needsSnapshot || this.ordersProofUpdates > 0) return false;
     return (
       this.causalOrdersRead?.some(({ account, symbols, token }) =>
         token === requested && (account || symbols.has(symbol)),
@@ -428,8 +442,11 @@ export class FrameStore {
 
   /** A transport snapshot establishes a new sequence domain; gaps refuse deltas. */
   ingest(frame: Frame, { snapshot = false, seq }: { snapshot?: boolean; seq?: number } = {}): void {
-    if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0))
+    if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0)) {
+      this.needsSnapshot = true;
+      this.invalidateOrdersReadProof();
       throw new FrameApplyError('Invalid frame sequence');
+    }
     if (
       !snapshot &&
       (this.needsSnapshot || (seq !== undefined && this.sequence !== undefined && seq !== this.sequence + 1))
@@ -530,6 +547,13 @@ export class FrameStore {
 
   /** Forwarding workers skip book reconstruction before transferring the frame. */
   apply(frame: Frame, applyBooks = true, snapshot = false): void {
+    this.withOrdersReadProof(() => {
+      this.applyFrame(frame, applyBooks, snapshot);
+      return true;
+    });
+  }
+
+  private applyFrame(frame: Frame, applyBooks: boolean, snapshot: boolean): void {
     if (this.needsSnapshot) throw new FrameApplyError('Frame sequence gap requires snapshot');
     let accountRead: boolean | undefined;
     try {
