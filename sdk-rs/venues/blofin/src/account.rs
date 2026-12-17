@@ -2484,7 +2484,7 @@ impl Blofin {
                         if terminal {
                             self.account.source_writes += 1;
                             source.observe_references(None, self.account.source_writes);
-                            self.retain_terminal_amend_source(&source);
+                            self.retain_terminal_amend_source(&source, None);
                         }
                         if native {
                             row.tp_trigger_price = Number(source.tp);
@@ -2568,7 +2568,7 @@ impl Blofin {
                                 let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
                                 if let Some(previous) = self.account.sources.remove(&order.id) {
-                                    self.retain_terminal_amend_source(&previous);
+                                    self.retain_terminal_amend_source(&previous, Some(&order.id));
                                 }
                                 self.account.source_written.remove(&order.id);
                                 // BloFin accepts a reduce-only order with nothing to reduce and then

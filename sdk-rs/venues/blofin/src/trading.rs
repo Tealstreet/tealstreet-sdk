@@ -224,6 +224,7 @@ struct Job {
     /// Re-reads of an accepted native edit that did not yet read as edited.
     amend_reads: u8,
     terminal_amend_source: Option<crate::account::Source>,
+    terminal_amend_rows: Vec<String>,
     report: crate::unknown_telemetry::Report,
 }
 /// The amended order (and the entry it is attached to) as planned, and the
@@ -305,7 +306,7 @@ enum Effect {
     },
     Cancel(Vec<Target>),
     /// One leg of a two-leg tpsl order dropped by amend-tpsl; the store rows it removes.
-    AmendTpsl(Vec<String>),
+    AmendTpsl,
     /// After an amend-tpsl: the tpsl order must still hold the leg that was kept (live, 2026-11-02).
     VerifyTpsl {
         inst_id: String,
@@ -890,6 +891,7 @@ impl Job {
             verify_reads: 0,
             amend_reads: 0,
             terminal_amend_source: None,
+            terminal_amend_rows: Vec::new(),
             report: Default::default(),
         }
     }
@@ -917,7 +919,7 @@ impl Step {
         match self.effect {
             Effect::Place { .. } => Intent::Place,
             Effect::Cancel(_) => Intent::Cancel,
-            Effect::AmendTpsl(_) | Effect::NativeAmend { .. } => Intent::Amend,
+            Effect::AmendTpsl | Effect::NativeAmend { .. } => Intent::Amend,
             Effect::Verify(_) | Effect::VerifyTpsl { .. } | Effect::VerifyAmend(_) => Intent::Read,
             Effect::Setting => Intent::Setting,
         }
@@ -943,7 +945,7 @@ impl Blofin {
                     .map(|target| Some(target.id.clone()))
                     .collect(),
             ),
-            Effect::AmendTpsl(_) | Effect::NativeAmend { .. } => (
+            Effect::AmendTpsl | Effect::NativeAmend { .. } => (
                 AppliedEffect::Amend,
                 vec![body.as_ref().and_then(EffectRow::target).map(str::to_owned)],
             ),
@@ -2014,12 +2016,13 @@ impl Blofin {
         };
         Ok(Some(vec![amend, verify]))
     }
-    pub(crate) fn retain_terminal_amend_source(&mut self, source: &crate::account::Source) {
-        if let Some(known) = self
-            .trading
-            .active
-            .as_mut()
-            .and_then(|active| active.job.terminal_amend_source.as_mut())
+    pub(crate) fn retain_terminal_amend_source(
+        &mut self,
+        source: &crate::account::Source,
+        row_id: Option<&str>,
+    ) {
+        if let Some(active) = self.trading.active.as_mut()
+            && let Some(known) = active.job.terminal_amend_source.as_mut()
             && known.same_native_order(source)
             && compatible_algo_alias(&known.algo_id, &source.algo_id)
         {
@@ -2027,6 +2030,11 @@ impl Blofin {
                 known.algo_id.clone_from(&source.algo_id);
             }
             known.absorb_newer_references(source);
+            if let Some(id) = row_id
+                && !active.job.terminal_amend_rows.iter().any(|row| row == id)
+            {
+                active.job.terminal_amend_rows.push(id.to_owned());
+            }
         }
     }
 
@@ -2241,7 +2249,12 @@ impl Blofin {
         cx.store.invalidate_order_snapshots();
         true
     }
-    fn publish_terminal_amend(&mut self, cx: &mut Cx<'_, Pending>, check: &AmendCheck) {
+    fn publish_terminal_amend(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        check: &AmendCheck,
+        terminal_rows: &[String],
+    ) {
         let ids: Vec<_> = self
             .account
             .sources
@@ -2252,6 +2265,21 @@ impl Blofin {
                 (cx.store.market(&order.symbol)?.id == check.inst_id).then(|| id.clone())
             })
             .collect();
+        for row in &check.rows {
+            if terminal_rows.contains(&row.id)
+                && self.account.sources.get(&row.id).is_none()
+                && cx.store.order(&row.id).is_some_and(|order| {
+                    order.status == OrderStatus::Closed
+                        && cx
+                            .store
+                            .market(&order.symbol)
+                            .is_some_and(|market| market.id == check.inst_id)
+                })
+            {
+                cx.store
+                    .update_order(&row.id, |order| order.price = row.price);
+            }
+        }
         for id in ids {
             self.remember_terminal(&id);
             self.account.amend_fences.remove(&id);
@@ -2308,7 +2336,7 @@ impl Blofin {
             orders: Vec::new(),
             path: "/api/v1/trade/amend-tpsl",
             body: serde_json::to_string(&body).ok()?,
-            effect: Effect::AmendTpsl(vec![id.clone()]),
+            effect: Effect::AmendTpsl,
             delay: 0.0,
         };
         let verify = Step {
@@ -3102,7 +3130,7 @@ impl Blofin {
                     active.job.canceling.push(id.clone());
                 }
             }
-            Effect::AmendTpsl(_)
+            Effect::AmendTpsl
             | Effect::NativeAmend { .. }
             | Effect::VerifyTpsl { .. }
             | Effect::VerifyAmend(_)
@@ -3598,7 +3626,17 @@ impl Blofin {
             let terminal = &self.account.terminal;
             let ended_on_stream = terminal.contains(&check.key.1)
                 || check.rows.iter().any(|row| terminal.contains(&row.id));
-            let readback = verify_amend(&response, check, ended_on_stream);
+            let algo_alias = if check.algo_alias.is_empty() && check.key.0 == "tpslId" {
+                self.account
+                    .sources
+                    .values()
+                    .find(|source| check.names_source(source) && !source.algo_id.is_empty())
+                    .or(active.job.terminal_amend_source.as_ref())
+                    .map_or("", |source| &source.algo_id)
+            } else {
+                check.algo_alias.as_str()
+            };
+            let readback = verify_amend(&response, check, ended_on_stream, algo_alias);
             // BloFin reports an amend's result on its orders channel (`amendResult`), so a
             // read straight after the ack can predate the edit (Sentry ETG): read it again.
             let again = !matches!(
@@ -3653,7 +3691,7 @@ impl Blofin {
             return match readback {
                 Ok(terminal_proof) => {
                     if terminal_proof {
-                        self.publish_terminal_amend(cx, check);
+                        self.publish_terminal_amend(cx, check, &active.job.terminal_amend_rows);
                     }
                     if terminal_proof || request.step.path == TPSL_HISTORY {
                         self.reconcile_orders(cx);
@@ -3694,8 +3732,31 @@ impl Blofin {
                 }
             };
         }
-        if let Effect::VerifyTpsl { tpsl_id, kept, .. } = &request.step.effect {
-            if !tpsl_keeps_leg(&response, tpsl_id, *kept) {
+        if let Effect::VerifyTpsl {
+            inst_id,
+            tpsl_id,
+            kept,
+        } = &request.step.effect
+        {
+            if tpsl_confirms_removal(&response, inst_id, tpsl_id, *kept) {
+                let suffix = if *kept == OrderType::StopLoss {
+                    "take_profit"
+                } else {
+                    "stop_loss"
+                };
+                let removed = format!("{tpsl_id}__{suffix}");
+                if self
+                    .account
+                    .sources
+                    .get(&removed)
+                    .is_some_and(|source| source.inst_id == *inst_id && source.tpsl_id == *tpsl_id)
+                {
+                    self.remember_terminal(&removed);
+                    self.account.sources.remove(&removed);
+                    self.account.source_written.remove(&removed);
+                    cx.store.set_order_status(&removed, OrderStatus::Canceled);
+                }
+            } else {
                 if active.job.amend_fallback.is_empty() {
                     self.reconcile_orders(cx);
                     return self.end(
@@ -4236,7 +4297,7 @@ impl Blofin {
                 let _ = cx.http_write_fact(context, accepted, None);
                 Ok(())
             }
-            Effect::AmendTpsl(removed) => {
+            Effect::AmendTpsl => {
                 let refused = failed_row(&rows, request.step.intent());
                 if reply.code == "0" && refused.is_none() {
                     job.settle_applied(request)?;
@@ -4246,9 +4307,6 @@ impl Blofin {
                         None,
                     );
                     cx.store.invalidate_order_snapshots();
-                    for id in removed {
-                        cx.store.set_order_status(id, OrderStatus::Canceled);
-                    }
                     if let Some(verify) = job.amend_verify.take() {
                         job.steps.push_front(verify);
                     }
@@ -4328,16 +4386,23 @@ impl Blofin {
 }
 
 /// Whether a tpsl read shows `tpsl_id` still holding the `kept` leg's trigger.
-fn tpsl_keeps_leg(response: &Response<'_>, tpsl_id: &str, kept: OrderType) -> bool {
+fn tpsl_confirms_removal(
+    response: &Response<'_>,
+    inst_id: &str,
+    tpsl_id: &str,
+    kept: OrderType,
+) -> bool {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Leg<'a> {
         #[serde(borrow, default)]
         tpsl_id: crate::wire::Str<'a>,
-        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-        tp_trigger_price: crate::wire::Number,
-        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-        sl_trigger_price: crate::wire::Number,
+        #[serde(borrow, default)]
+        inst_id: crate::wire::Str<'a>,
+        #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
+        tp_trigger_price: Option<crate::wire::Number>,
+        #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
+        sl_trigger_price: Option<crate::wire::Number>,
     }
     (200..300).contains(&response.status)
         && check(response).is_ok()
@@ -4347,12 +4412,15 @@ fn tpsl_keeps_leg(response: &Response<'_>, tpsl_id: &str, kept: OrderType) -> bo
                 OneOrMany::Many(rows) => rows.iter().collect(),
             };
             rows.iter().any(|row| {
-                &*row.tpsl_id == tpsl_id
-                    && if kept == OrderType::TakeProfit {
-                        row.tp_trigger_price.0 > 0.0
-                    } else {
-                        row.sl_trigger_price.0 > 0.0
-                    }
+                let (kept_price, removed_price) = if kept == OrderType::TakeProfit {
+                    (row.tp_trigger_price, row.sl_trigger_price)
+                } else {
+                    (row.sl_trigger_price, row.tp_trigger_price)
+                };
+                row.tpsl_id == tpsl_id
+                    && (row.inst_id.is_empty() || row.inst_id == inst_id)
+                    && kept_price.is_some_and(|price| price.0 > 0.0)
+                    && removed_price.is_some_and(|price| price.0 == 0.0)
             })
         })
 }
@@ -4470,6 +4538,7 @@ fn verify_amend(
     response: &Response<'_>,
     expected: &AmendCheck,
     ended_on_stream: bool,
+    algo_alias: &str,
 ) -> Result<([Option<StopTriggerType>; 2], bool), ReadBackFault> {
     if !(200..300).contains(&response.status) || check(response).is_err() {
         return Err(ReadBackFault::Unread(format!(
@@ -4485,7 +4554,7 @@ fn verify_amend(
         row.id(key) == id.as_str()
             && (row.inst_id.is_empty() || row.inst_id == expected.inst_id.as_str())
             && (*key != "orderId" || (row.tpsl_id.is_empty() && row.algo_id.is_empty()))
-            && (*key != "tpslId" || compatible_algo_alias(&expected.algo_alias, &row.algo_id))
+            && (*key != "tpslId" || compatible_algo_alias(algo_alias, &row.algo_id))
     };
     let row = match &reply.data {
         OneOrMany::One(row) => Some(row).filter(matches),

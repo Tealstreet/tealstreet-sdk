@@ -2724,3 +2724,44 @@ fn adding_or_removing_a_whole_position_take_profit_keeps_an_unknown_source_stop_
         assert!(h.e.store().order("91__stop_loss").is_some());
     }
 }
+
+#[test]
+fn native_tp_removal_waits_for_explicit_absence_before_canceling_the_projection() {
+    use safe_cex_engine::model::OrderStatus;
+    for (tp, verified) in [
+        ("", false),
+        (r#","tpTriggerPrice":"65000""#, false),
+        (r#","tpTriggerPrice":null"#, true),
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","state":"live"}]}"#);
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["91__take_profit".into()],
+            }),
+        );
+        h.collect();
+        h.reply(
+            "amend-tpsl",
+            r#"{"code":"0","data":{"tpslId":"91","code":"0"}}"#,
+        );
+        assert_eq!(
+            h.e.store().order("91__take_profit").unwrap().status,
+            OrderStatus::Open
+        );
+        h.reply("orders-tpsl-pending", &format!(r#"{{"code":"0","data":[{{"tpslId":"91","instId":"BTC-USDT","slTriggerPrice":"55000"{tp}}}]}}"#));
+        assert_eq!(
+            h.e.store().order("91__take_profit").unwrap().status,
+            if verified {
+                OrderStatus::Canceled
+            } else {
+                OrderStatus::Open
+            }
+        );
+        assert_eq!(h.failures.is_empty(), verified);
+    }
+}

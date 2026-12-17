@@ -1791,7 +1791,7 @@ fn a_move_that_filled_at_its_new_price_is_proven() {
     plain(&mut h, "0", "live", "limit");
     amend(&mut h, OrderType::Limit, Some(61000.0), None);
     h.reply("amend-order", LIVE_RACE_ACK);
-    h.ws(&limit_frame("61000", "10", "filled"));
+    h.ws(&limit_frame("60000", "10", "filled"));
     h.reply(
         "order-detail",
         &FILLED_AT_60000.replace("60000.0", "61000.0"),
@@ -1802,6 +1802,9 @@ fn a_move_that_filled_at_its_new_price_is_proven() {
         "{:?}",
         failure(&h).map(|e| e.message)
     );
+    let terminal = stored(&h, "12");
+    assert_eq!(terminal.price, 61000.0);
+    assert_eq!(terminal.status, safe_cex_engine::model::OrderStatus::Closed);
 }
 
 /// A partial fill at the old price leaves the rest open: it is never called filled, and
@@ -2430,4 +2433,26 @@ fn a_foreign_terminal_alias_cannot_override_the_known_stop_source() {
     h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","algoId":"foreign","slTriggerPriceType":"mark","state":"effective"}]}"#);
     h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"last","state":"effective"}]}"#);
     assert!(done(&h), "{:?}", failure(&h));
+}
+
+#[test]
+fn a_late_native_alias_fences_conflicting_rest_readback() {
+    let mut h = Harness::new();
+    bracket(&mut h);
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
+    );
+    h.ws(&BRACKET_FRAME.replace(r#""tpslId":"500""#, r#""tpslId":"500","algoId":"A1""#));
+    let foreign = r#"{"code":"0","data":[{"tpslId":"500","algoId":"foreign","tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"last","state":"live"}]}"#;
+    for _ in 0..3 {
+        h.reply("orders-tpsl-pending", foreign);
+        assert!(!done(&h));
+        fire_next_timer(&mut h);
+    }
+    h.reply("orders-tpsl-history", foreign);
+    assert!(!done(&h));
+    assert!(failure(&h).unwrap().message.contains("is not listed"));
+    assert_eq!(stored(&h, "500__stop_loss").price, 55000.0);
 }
