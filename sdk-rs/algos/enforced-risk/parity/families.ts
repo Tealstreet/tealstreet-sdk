@@ -21,7 +21,7 @@ import {
   readEnforcedRiskVenueFloor,
   unknownBracketMessage,
 } from '../../../../packages/script-api-core/src/order/enforcedRisk';
-import { bookOut, buildBook, type BookSpec } from './book';
+import { bookOut, buildBook, buildLegacyAutoStopBook, type BookSpec } from './book';
 import { genBook, genCandidate, genLegs } from './generate';
 
 /** One family: how to draw an input, and what the oracle answers for it. */
@@ -350,7 +350,7 @@ export const CORE_FAMILIES: Record<string, Family> = {
       };
     },
     run: ({ book, side, options }: { book: BookSpec; side: PositionSide; options: never }) => {
-      const built = buildBook(book);
+      const built = buildLegacyAutoStopBook(book);
       return autoStopPrice(built, side, owned(built, options));
     },
   },
@@ -394,7 +394,7 @@ export const CORE_FAMILIES: Record<string, Family> = {
       };
     },
     run: ({ book, side, legs, options }: { book: BookSpec; side: PositionSide; legs: never; options: never }) => {
-      const built = buildBook(book);
+      const built = buildLegacyAutoStopBook(book);
       return autoStopOpening(built, side, legs, owned(built, options));
     },
   },

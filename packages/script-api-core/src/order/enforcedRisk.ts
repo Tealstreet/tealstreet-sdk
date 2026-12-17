@@ -11,6 +11,7 @@ import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@
 import { nativePositionSize } from '@tealstreet/safe-cex/src/utils/nativePositionSize';
 import { walkLossDirection } from '@tealstreet/safe-cex/src/utils/risk';
 import { riskMessage } from './enforcedRiskMessages';
+import { DEFAULT_MIN_STOP_DISTANCE_PCT, isValidMinStopDistancePct } from './enforcedRiskSettings';
 import { pnlInRiskCurrency, positionValueInRiskCurrency, quoteToRiskCurrency } from './riskCurrency';
 
 /**
@@ -3817,6 +3818,7 @@ interface NoFitAt {
   readonly kind: 'none';
   readonly reason: 'noFit';
   readonly nearest: number;
+  readonly minStopDistancePct?: number;
 }
 
 /**
@@ -3957,6 +3959,10 @@ const searchAutoStop = (
       model.committedLoss <= model.maxLoss + LOSS_EPSILON
     );
   };
+  const entryBound = firstTickPast(deepest, tick, isLong);
+  const floor = candidate ? autoStopAddFloor(book, side) : undefined;
+  const bindingFloor = floor && (isLong ? floor.price < entryBound : floor.price > entryBound) ? floor : undefined;
+  const near = bindingFloor?.price ?? entryBound;
   // Only the price that decides the answer names why nothing fit. A gate refusal no size changes is returned as the
   // gate's, so the host shows the gate's own message and actions rather than "too big" or "data not loaded".
   const failed = (at: number): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused => {
@@ -3965,12 +3971,14 @@ const searchAutoStop = (
       return { kind: 'refused', price: at, reason: decision.reason };
     }
     if (unknownAt.has(at)) return none('unknown');
-    const noFit: NoFitAt = { kind: 'none', reason: 'noFit', nearest: at };
+    const noFit: NoFitAt = {
+      kind: 'none',
+      reason: 'noFit',
+      nearest: at,
+      ...(bindingFloor && { minStopDistancePct: bindingFloor.percent }),
+    };
     return noFit;
   };
-  const entryBound = firstTickPast(deepest, tick, isLong);
-  const floor = candidate ? autoStopAddFloor(book, side)?.price : undefined;
-  const near = floor === undefined ? entryBound : isLong ? Math.min(entryBound, floor) : Math.max(entryBound, floor);
   if (!validPrice(near)) return none('noFit');
   // rounded toward the market, so the far bound is itself a tick
   const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
@@ -4227,11 +4235,12 @@ export type EnforcedRiskAutoStopOpening =
 const MAX_AUTO_STOP_CAP_PROBES = 32;
 
 const autoStopAddFloor = (book: EnforcedRiskBook, side: PositionSide) => {
-  const percent = book.policy.kind === 'enforced' ? book.policy.minStopDistancePct : undefined;
+  if (book.policy.kind !== 'enforced') return undefined;
+  const configured = book.policy.minStopDistancePct;
+  const percent = isValidMinStopDistancePct(configured) ? configured : DEFAULT_MIN_STOP_DISTANCE_PCT;
   const reference = book.referencePrice;
   const tick = book.ctx.market.precision.price;
-  if (percent === undefined || !validPrice(reference) || !validPrice(tick) || !holdsPositionOn(book, side))
-    return undefined;
+  if (!validPrice(reference) || !validPrice(tick) || !holdsPositionOn(book, side)) return undefined;
   const distance = reference * (percent / 100);
   const isLong = side === PositionSide.Long;
   const bound = isLong ? reference - distance : reference + distance;
@@ -4325,11 +4334,10 @@ export const autoStopOpening = (
   if (!found) return closing > 0 ? closeOnly() : whole;
   const { best, bestLegs } = found;
   const sentSize = bestLegs.reduce((total, leg) => total + leg.nativeSize, 0);
-  const floor = autoStopAddFloor(book, side);
-  if (floor && raw.kind === 'none' && 'nearest' in raw && raw.nearest === floor.price) {
+  if (raw.kind === 'none' && 'nearest' in raw && raw.minStopDistancePct !== undefined) {
     const atFloor = at(bestLegs, true);
-    if (atFloor.kind === 'price' && atFloor.price === floor.price) {
-      return { ...atFloor, legs: bestLegs, requestedSize, sentSize, minStopDistancePct: floor.percent };
+    if (atFloor.kind === 'price' && atFloor.price === raw.nearest) {
+      return { ...atFloor, legs: bestLegs, requestedSize, sentSize, minStopDistancePct: raw.minStopDistancePct };
     }
   }
   return { ...best, legs: bestLegs, requestedSize, sentSize };
