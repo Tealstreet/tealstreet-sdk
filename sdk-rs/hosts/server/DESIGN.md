@@ -676,6 +676,17 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
     confirmed policy requires a strictly newer signed `builderFeePolicyRevision`
     than the running or pending policy. The revision comes from the database
     observation, so token signing order and same-second signing cannot reorder it.
+  - Optional `blofinBrokerId` (TEAL-634): the BrokerID NX resolves from the
+    user's referring affiliate. Only a 1-32 ASCII-alphanumeric string is kept; any
+    other value is none, without refusing the token. A session whose token carries it
+    marks its socket (`BlofinBrokerSocket`), and every private `blofin` account that
+    socket builds, COSIGNED or DELEGATED, gets it as `extra.blofinBrokerId`, which the
+    venue sends as the payload `brokerId` only. Init fields can never set it and the
+    build fingerprint does not include it. It is taken from the token of the session
+    that builds the account: a shared or resumed account keeps the value it was built
+    with, and a token refresh rejoins the existing account (same fingerprint), so a
+    changed claim applies only after the account is rebuilt (`apply-settings`, or
+    disposal after the resume window and a fresh init).
   - At `exp + 30s` the socket closes with 1008. That 30s is the same reconnect grace as `PROXY_TOKEN_RECONNECT_GRACE_MS`.
 - **Use of the token:** it is also the per-socket proxy token behind the account's `ProxyTokenProvider` (see Routing). It is never logged.
 - **Private COSIGNED join proof:** fresh connections use the same isolated native
@@ -1142,7 +1153,7 @@ Server to client, one message per engine flush per account:
 - **Client side:** the client keeps one native `FrameStore` per account and applies frames in `seq` order. Its public rows use the generated types and retain unchanged section identities.
   - A `seq` gap, an `Invalid engine frame` or a `FrameApplyError` makes the client send the existing `{t:'msg', d:{op:'sendSnapshot', accountName}}`.
   - It then ignores deltas until a `snapshot: true` frame arrives. This reuses today's `hostedFrameClient.requestSnapshot` rate limit.
-- **Size:** FrameServer already splits a delta frame that is too big under `max_frame_bytes`. Each segment is its own `seq`.
+- **Size:** FrameServer splits delta frames that exceed `max_frame_bytes`. Each segment is its own `seq`. If omitting section 36 reduces segment count or makes a delta deliverable, the native host omits causal proof and its reserved strings while preserving ORDERS and the section 23 cover. It also omits causal proof from oversized snapshots before applying the existing snapshot limit. Missing proof leaves causal order absence unknown.
 
 All account state is carried by SCXF. The shared Rust `hosts/store-frames` producer
 adds socket health, active chasers/TWAPs, order risk, displayed positions/margin

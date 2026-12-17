@@ -54,6 +54,8 @@ pub struct Identity {
     pub resumable: bool,
     /// The verified proxy token's `builderFeeExempt` claim; never from init fields.
     pub builder_fee_policy: crate::auth::BuilderFeePolicy,
+    /// The verified proxy token's `blofinBrokerId` claim (TEAL-634); never from init fields.
+    pub blofin_broker_id: Option<String>,
 }
 
 /// One engine command waiting on its done notice.
@@ -152,6 +154,7 @@ pub struct Session {
     taken_over: Arc<tokio::sync::Notify>,
     /// Marks this socket's builds builder-fee exempt while the session lives.
     _builder_fee_policy: Option<crate::accounts::BuilderFeeExemptSocket>,
+    _blofin_broker: Option<crate::accounts::BlofinBrokerSocket>,
     /// Settings refusals already sent per account and registration, so backoff
     /// retries are quiet; cleared before an init proceeds to account obtain.
     refused: HashMap<String, RefusalNotifications>,
@@ -300,6 +303,11 @@ impl Session {
                 identity.builder_fee_policy,
             )
         });
+        let blofin_broker = identity
+            .user
+            .as_ref()
+            .and(identity.blofin_broker_id.clone())
+            .map(|id| crate::accounts::BlofinBrokerSocket::mark(&registry, socket, id));
         let (loaded, loaded_rx) = tokio::sync::mpsc::unbounded_channel();
         let (dropped, dropped_rx) = tokio::sync::mpsc::unbounded_channel();
         let (verified, verified_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -325,6 +333,7 @@ impl Session {
             rejoined_at: HashMap::new(),
             taken_over: Arc::new(tokio::sync::Notify::new()),
             _builder_fee_policy: builder_fee_policy,
+            _blofin_broker: blofin_broker,
             refused: HashMap::new(),
             early: HashMap::new(),
             early_journal: bounds::EarlyJournal::default(),
@@ -4199,6 +4208,7 @@ mod tests {
                 resume_from: None,
                 resumable: false,
                 builder_fee_policy: Default::default(),
+                blofin_broker_id: None,
             },
             out,
         );
@@ -4510,6 +4520,7 @@ mod tests {
             resume_from: None,
             resumable: true,
             builder_fee_policy: Default::default(),
+            blofin_broker_id: None,
         };
         let session = Session::new(
             registry.clone(),
@@ -4533,6 +4544,7 @@ mod tests {
             resume_from: None,
             resumable: false,
             builder_fee_policy: Default::default(),
+            blofin_broker_id: None,
         };
         let public = Session::new(registry.clone(), Arc::new(Metrics::default()), public, out);
         assert_eq!(
@@ -4550,6 +4562,7 @@ mod tests {
             resume_from: None,
             resumable: true,
             builder_fee_policy: Default::default(),
+            blofin_broker_id: None,
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
@@ -4567,6 +4580,7 @@ mod tests {
                 resume_from: None,
                 resumable: false,
                 builder_fee_policy: crate::auth::BuilderFeePolicy::new(exempt, 1),
+                blofin_broker_id: None,
             };
             Session::new(
                 registry.clone(),
@@ -4584,6 +4598,41 @@ mod tests {
         let socket = exempt.socket;
         drop(exempt);
         assert!(!registry.builder_fee_exempt(socket));
+    }
+
+    #[tokio::test]
+    async fn a_proxy_token_broker_id_marks_only_its_own_authenticated_session_while_it_lives() {
+        let registry = crate::accounts::tests::registry();
+        let session = |user: Option<&str>, broker: Option<&str>| {
+            let (out, _, _) = Out::channel(8);
+            let identity = Identity {
+                user: user.map(str::to_owned),
+                chat_handle: None,
+                token: user.map(|_| ("t".into(), u64::MAX)),
+                resume_from: None,
+                resumable: false,
+                builder_fee_policy: Default::default(),
+                blofin_broker_id: broker.map(str::to_owned),
+            };
+            Session::new(
+                registry.clone(),
+                Arc::new(Metrics::default()),
+                identity,
+                out,
+            )
+        };
+        let routed = session(Some("u"), Some("SyntheticAffil02"));
+        let plain = session(Some("u"), None);
+        let public = session(None, Some("SyntheticAffil02"));
+        assert_eq!(
+            registry.blofin_broker_id(routed.socket).as_deref(),
+            Some("SyntheticAffil02")
+        );
+        assert_eq!(registry.blofin_broker_id(plain.socket), None);
+        assert_eq!(registry.blofin_broker_id(public.socket), None);
+        let socket = routed.socket;
+        drop(routed);
+        assert_eq!(registry.blofin_broker_id(socket), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -5494,6 +5543,7 @@ mod tests {
             resume_from: None,
             resumable: false,
             builder_fee_policy: Default::default(),
+            blofin_broker_id: None,
         };
         Session::new(registry, Arc::new(Metrics::default()), identity, out)
     }
@@ -5736,6 +5786,7 @@ mod tests {
                     resume_from: Some("r1".into()),
                     resumable: true,
                     builder_fee_policy: Default::default(),
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
@@ -5855,6 +5906,7 @@ mod tests {
                     resume_from: Some("r1".into()),
                     resumable: true,
                     builder_fee_policy: Default::default(),
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry.clone(), Arc::new(Metrics::default()), identity, out);
@@ -5911,6 +5963,7 @@ mod tests {
             resume_from: None,
             resumable: true,
             builder_fee_policy: Default::default(),
+            blofin_broker_id: None,
         };
         let mut session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         session
@@ -5972,6 +6025,7 @@ mod tests {
             resume_from: Some("r1".into()),
             resumable: true,
             builder_fee_policy: Default::default(),
+            blofin_broker_id: None,
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
@@ -6210,6 +6264,7 @@ mod tests {
                     resume_from: Some("r1".into()),
                     resumable: true,
                     builder_fee_policy: Default::default(),
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
@@ -6272,6 +6327,7 @@ mod tests {
                     resume_from: Some(from.into()),
                     resumable: true,
                     builder_fee_policy: Default::default(),
+                    blofin_broker_id: None,
                 };
                 let errors = |sent: &mut crate::out::Receiver| {
                     let mut count = 0;
@@ -6333,6 +6389,7 @@ mod tests {
                         resume_from: from.map(str::to_owned),
                         resumable: from.is_some(),
                         builder_fee_policy: Default::default(),
+                        blofin_broker_id: None,
                     };
                     let mut session = Session::new(
                         registry.clone(),
@@ -6395,6 +6452,7 @@ mod tests {
                     resume_from: Some("r1".into()),
                     resumable: true,
                     builder_fee_policy: Default::default(),
+                    blofin_broker_id: None,
                 };
                 let mut session = Session::new(
                     registry.clone(),
@@ -6474,6 +6532,7 @@ mod tests {
                     resume_from: Some(owner),
                     resumable: true,
                     builder_fee_policy: Default::default(),
+                    blofin_broker_id: None,
                 };
                 let mut next = Session::new(
                     registry.clone(),
@@ -6549,6 +6608,7 @@ mod tests {
                     resume_from: None,
                     resumable: false,
                     builder_fee_policy: Default::default(),
+                    blofin_broker_id: None,
                 };
                 let mut session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 let other = InitPayload {
@@ -6672,6 +6732,7 @@ mod tests {
             resume_from: None,
             resumable: false,
             builder_fee_policy: Default::default(),
+            blofin_broker_id: None,
         };
         let mut session = Session::new(
             crate::accounts::tests::registry(),

@@ -1170,6 +1170,7 @@ async fn a_barred_resume_carrying_claim_delegated_is_still_told_mode_released() 
                     resume_from: Some("phone-resume".into()),
                     resumable: true,
                     builder_fee_policy: Default::default(),
+                    blofin_broker_id: None,
                 },
                 out,
             );
@@ -1219,6 +1220,7 @@ async fn a_delegated_resume_whose_token_expires_mid_join_releases_its_hold_and_a
                     resume_from: Some("phone-resume".into()),
                     resumable: true,
                     builder_fee_policy: Default::default(),
+                    blofin_broker_id: None,
                 },
                 out,
             );
@@ -1290,6 +1292,7 @@ async fn a_refused_post_join_hold_releases_obtains_hold_and_the_stopped_account_
                     resume_from: None,
                     resumable: true,
                     builder_fee_policy: Default::default(),
+                    blofin_broker_id: None,
                 },
                 out,
             );

@@ -91,3 +91,17 @@ needs this crate imported there first, so it lands after the import (TEAL-657).
 
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.
+
+### Auto SL add sizing
+
+For an add to an open position, Auto SL caps size using a stop at least
+`minStopDistancePct` away from the current reference price. The field is
+optional in enforced risk settings and in governed account overrides. Missing
+or invalid overrides inherit the global setting, and the effective default is
+0.5%. Values must be greater than zero and less than 100. When the floor falls
+between ticks, the stop rounds away from market. The max-loss and liquidation
+checks still apply, and closes and reduce-only orders bypass add sizing.
+
+The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
+harnesses supply a positive distance small enough to leave that bound in force.
+Opening tests cover the active default, configuration, and sizing at the floor.

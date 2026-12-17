@@ -113,6 +113,7 @@ fn authenticated(registry: &Arc<Registry>, user: &str) -> (Session, crate::out::
         resume_from: None,
         resumable: false,
         builder_fee_policy: Default::default(),
+        blofin_broker_id: None,
     };
     let (out, received, _) = Out::channel(32);
     (

@@ -1032,6 +1032,7 @@ async fn upgrade(
                 resume_from: query.resume,
                 resumable: query.resumable.as_deref() == Some("1"),
                 builder_fee_policy: verified.builder_fee_policy,
+                blofin_broker_id: verified.blofin_broker_id,
             }
         }
         None => Identity {
@@ -1041,6 +1042,7 @@ async fn upgrade(
             resume_from: None,
             resumable: false,
             builder_fee_policy: Default::default(),
+            blofin_broker_id: None,
         },
     };
     let pending_socket = match identity
