@@ -4,10 +4,8 @@
 // standby, no answer, a closed socket or a lease error all stand down, so the CLI never places a second stop.
 
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 import type { ExchangeAccountConfig } from '@tealstreet/cli-core';
-import { getStoragePath, isRecord } from '../storage-context';
 import type { GatewayFrame, GatewaySocket } from './gateway';
 
 /** Holders renew this often; the gateway lets a lease lapse 8 s after the last claim. */
@@ -78,24 +76,11 @@ export const autoStopLeaseKey = (
     .slice(0, 40)}`;
 };
 
-const DEVICE_FILE = 'auto-stop-device.json';
-
-/** One id per CLI install and user, kept across restarts so a restarted REPL renews its own lease. */
-export const autoStopDeviceId = (): string => {
-  const path = getStoragePath(DEVICE_FILE);
-  try {
-    if (existsSync(path)) {
-      const raw: unknown = JSON.parse(readFileSync(path, 'utf-8'));
-      if (isRecord(raw) && typeof raw.deviceId === 'string' && /^[\x21-\x7e]{1,128}$/.test(raw.deviceId))
-        return raw.deviceId;
-    }
-  } catch {
-    // unreadable: replaced below
-  }
-  const deviceId = `cli-${randomUUID()}`;
-  writeFileSync(path, JSON.stringify({ deviceId }, null, 2), { mode: 0o600 });
-  return deviceId;
-};
+/**
+ * One id per REPL process. The gateway renews a lease for any socket naming the holder's device, so two REPLs
+ * sharing an id would both be holder; a restarted REPL waits out its old lease (it released it on exit).
+ */
+export const autoStopDeviceId = (): string => `cli-${randomUUID()}`;
 
 interface Contender {
   readonly account: string;
@@ -118,7 +103,7 @@ interface Contender {
 }
 
 export interface AutoStopLeasesEnv {
-  readonly gateway: Pick<GatewaySocket, 'send' | 'subscribeFrames' | 'subscribeStatus' | 'status'>;
+  readonly gateway: Pick<GatewaySocket, 'send' | 'subscribeFrames' | 'subscribeStatus' | 'status' | 'restart'>;
   readonly deviceId: () => string;
   readonly now?: () => number;
 }
@@ -185,16 +170,25 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
     const at = now();
     contender.lastClaimAt = at;
     const queue = pendingClaims.get(contender.leaseKey) ?? [];
-    if (queue.length < MAX_PENDING_CLAIMS) queue.push(at);
     pendingClaims.set(contender.leaseKey, queue);
+    if (queue.length < MAX_PENDING_CLAIMS) queue.push(at);
+    // past the bound an answer could no longer be matched to its claim
+    else uncertain();
   };
 
-  /** The oldest unanswered claim's send time: the gateway answers one socket's claims in order. */
-  const answeredClaimAt = (key: string, at: number): number | undefined => {
-    const queue = pendingClaims.get(key);
-    while (queue && queue.length > 1 && at - queue[0] > GATEWAY_SILENCE_MS) queue.shift();
-    return queue?.shift();
+  /**
+   * Which answer goes with which claim is no longer known (an error frame names no account, or an answer arrived
+   * for no claim). A grant credited to a later claim than the one it answered would outlive the gateway's, so
+   * nothing is trusted: the socket restarts, and no answer to an old claim reaches the new one.
+   */
+  const uncertain = () => {
+    pendingClaims.clear();
+    for (const contender of contenders.values()) unknown(contender);
+    env.gateway.restart();
   };
+
+  /** The oldest unanswered claim's send time: the gateway answers one socket's claims in order, one each. */
+  const answeredClaimAt = (key: string): number | undefined => pendingClaims.get(key)?.shift();
 
   const release = (contender: Contender) =>
     env.gateway.send({ type: 'lease.release', account: contender.leaseKey, device: env.deviceId() });
@@ -243,13 +237,25 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
     }
     if (frame.type === 'lease.error') {
       if (frame.code === 'disabled') disabled = true;
+      // it answered one of our claims without naming which
+      else uncertain();
       for (const contender of contenders.values()) report(contender);
       return;
     }
     if (frame.type !== 'lease.state' || typeof frame.account !== 'string') return;
     const holder = typeof frame.holder === 'string' ? frame.holder : null;
     const at = now();
-    const claimSentAt = typeof frame.expiresInMs === 'number' ? answeredClaimAt(frame.account, at) : undefined;
+    const answersClaim = typeof frame.expiresInMs === 'number';
+    const claimSentAt = answersClaim ? answeredClaimAt(frame.account) : undefined;
+    if (
+      answersClaim &&
+      claimSentAt === undefined &&
+      [...contenders.values()].some((c) => c.leaseKey === frame.account)
+    ) {
+      uncertain();
+      for (const contender of contenders.values()) report(contender);
+      return;
+    }
     for (const contender of [...contenders.values()]) {
       if (contender.leaseKey !== frame.account) continue;
       if (holder !== null) contender.lastAnswerAt = at;
@@ -257,7 +263,7 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
       if (holder !== env.deviceId()) contender.grantedUntil = 0;
       else if (typeof frame.expiresInMs === 'number')
         // counted from when the answered claim left: the gateway's clock started no earlier
-        contender.grantedUntil = (claimSentAt ?? contender.lastClaimAt) + frame.expiresInMs - LEASE_SAFETY_MS;
+        contender.grantedUntil = claimSentAt! + frame.expiresInMs! - LEASE_SAFETY_MS;
       report(contender);
       if (holder === null) beat(contender);
       else if (

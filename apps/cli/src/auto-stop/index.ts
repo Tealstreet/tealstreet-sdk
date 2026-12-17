@@ -4,7 +4,7 @@
 // old login's socket is still up) and builds it again for the new user.
 
 import type { ExchangeLike, RelaySocket } from '@tealstreet/cli-core';
-import type { CliAdmitOutcome } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
+import type { CliAutoStopAdmitRequest } from '@tealstreet/cli-core/src/order/enforcedRisk/host';
 import { getProxyTokenFromConfig } from '../auth';
 import {
   enforcedRiskSettingsBehindPush,
@@ -19,7 +19,7 @@ import { getStorageEpoch, getStorageOwner, isStorageSessionCurrent, onStorageOwn
 import { wrapWasmMaintainer, type AutoStopSide } from './core';
 import { createGatewaySocket, type GatewayFrame, type GatewaySocket, type GatewayStatus } from './gateway';
 import { autoStopDeviceId, createAutoStopLeases, type AutoStopLeases } from './lease';
-import { createAutoStopDriver, type AutoStopDriver, type CliAdmitInput, type MaintainedAccount } from './maintainer';
+import { createAutoStopDriver, type AutoStopDriver, type MaintainedAccount } from './maintainer';
 
 export interface AutoStopSessionOptions {
   readonly accounts: () => MaintainedAccount[];
@@ -127,11 +127,7 @@ export const autoStopActive = (exchange: ExchangeLike, account: string, symbol: 
  * The gate's path for an order Auto SL governs: the pre-entry tighten (on this device, whatever its lease standing),
  * then the crate's admission under this process's Auto SL state.
  */
-export const tightenThenAdmitAutoStop = (request: {
-  exchange: ExchangeLike;
-  account: string;
-  input: CliAdmitInput;
-}): Promise<CliAdmitOutcome> => {
+export const tightenThenAdmitAutoStop = <R>(request: CliAutoStopAdmitRequest<R>): Promise<R> => {
   if (!session) return Promise.reject(new Error('auto stop loss runs only in the interactive CLI'));
   return session.driver.tightenThenAdmit(request);
 };

@@ -79,7 +79,12 @@ describe('one-shot commands never open the Auto SL socket', () => {
     // the gate takes its plain path outside the REPL: Auto SL governs nothing there
     expect(session.autoStopActive({} as never, 'main', 'BTCUSDT', 'long')).toBe(false);
     await expect(
-      session.tightenThenAdmitAutoStop({ exchange: {} as never, account: 'main', input: {} as never }),
+      session.tightenThenAdmitAutoStop({
+        exchange: {} as never,
+        account: 'main',
+        inputOf: () => ({}) as never,
+        apply: (outcome) => outcome,
+      }),
     ).rejects.toThrow(/only in the interactive CLI/);
     expect(createSocket).not.toHaveBeenCalled();
     expect(session.autoStopSessionStatus().running).toBe(false);

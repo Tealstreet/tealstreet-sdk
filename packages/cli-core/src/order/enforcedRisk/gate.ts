@@ -105,8 +105,9 @@ interface Gate {
 const gateFor = (exchange: ExchangeLike, opening: boolean, algo?: 'chase' | 'TWAP'): Gate | undefined => {
   const host = cliEnforcedRiskHost();
   if (!host) return undefined;
-  const read = host.readSettings();
-  if (read.status === 'off') return undefined;
+  // parsing the stored settings is the crate's: a close never waits on it (R3), an opening refuses NotSent
+  const read = decide(() => host.readSettings(), opening, algo);
+  if (!read || read.status === 'off') return undefined;
   if (!enforcedRiskPolicyRegistered()) {
     if (!read.settings.enabled || !opening) return undefined;
     return refuse(unavailable('the enforced risk engine is not loaded', algo));
@@ -299,18 +300,19 @@ const admitAtSend = async (exchange: ExchangeLike, { market, order }: Deferred):
   const gate = gateFor(exchange, true);
   if (!gate) return undefined;
   const sendId = `cli-send:${++sendSeq}`;
-  const input = decide(() => admitInputOf(exchange, market, gate, order, sendId), true)!;
+  // read fresh at each call: the maintainer reads it again after its tighten, then admits and holds in one step
+  const inputOf = () => decide(() => admitInputOf(exchange, market, gate, order, sendId), true)!;
+  const apply = (outcome: CliAdmitOutcome) => applyAdmission(gate, exchange, order, sendId, outcome);
   const { autoStop } = gate.host;
-  let outcome: CliAdmitOutcome | undefined;
   if (autoStop && gate.account) {
     try {
-      outcome = await autoStop.tightenThenAdmit({ exchange, account: gate.account, input });
+      return await autoStop.tightenThenAdmit({ exchange, account: gate.account, inputOf, apply });
     } catch (error) {
       if (error instanceof EnforcedRiskRefusalError) throw error;
       return refuse(autoStopFailed(messageOf(error)));
     }
-  } else outcome = decide(() => cliAdmitOrder(input), true);
-  return applyAdmission(gate, exchange, order, sendId, outcome!);
+  }
+  return apply(decide(() => cliAdmitOrder(inputOf()), true)!);
 };
 
 /** An order the gate reserved, or deferred, and has not seen dispatched yet. */

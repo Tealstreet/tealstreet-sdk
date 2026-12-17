@@ -25,7 +25,7 @@ Concrete pairings:
 | Chain operators / loops / repeat / if / wait / retry behavior                                                                                | [`cli/reference/workflow.md`](../documentation/cli/reference/workflow.md)                                                                                                                                                                      |
 | New / removed `$constant` or math grammar                                                                                                    | [`cli/reference/variables.md`](../documentation/cli/reference/variables.md)                                                                                                                                                                    |
 | `set @x` / `sets @x` / `track max/min @x` / alias / capture syntax                                                                           | [`cli/reference/aliases-and-vars.md`](../documentation/cli/reference/aliases-and-vars.md)                                                                                                                                                      |
-| Recipe-shaped patterns (trailing stop, bracket, fan-out, TWAP, listener-from-web)                                                           | [`cli/quickstart.md`](../documentation/cli/quickstart.md) and the matching `cli/recipes/*.md` deep-dive                                                                                                                                        |
+| Recipe-shaped patterns (trailing stop, bracket, fan-out, TWAP, listener-from-web)                                                            | [`cli/quickstart.md`](../documentation/cli/quickstart.md) and the matching `cli/recipes/*.md` deep-dive                                                                                                                                        |
 | Local hook subsystem                                                                                                                         | [`cli/operations/hooks-and-webhooks.md`](../documentation/cli/operations/hooks-and-webhooks.md)                                                                                                                                                |
 | Trusted-clients allowlist + pairing UX                                                                                                       | [`cli/operations/trusted-clients.md`](../documentation/cli/operations/trusted-clients.md) and `operations/pairing.md`                                                                                                                          |
 | Recording / SQLite schema changes                                                                                                            | [`cli/operations/recording.md`](../documentation/cli/operations/recording.md)                                                                                                                                                                  |
@@ -273,8 +273,6 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
   ownership before saving. `autosl off` PATCHes `{autoStopLoss:false}`
   with `X-Tealstreet-Critical-Base` from the same login. The companion NX route clears exclusions and returns the
   committed snapshot. Older in-flight GET responses cannot roll back its revision.
-- `auto-stop-device.json` — `{deviceId}`, this install's device id for the Auto SL lease (TEAL-751), kept so a
-  restarted REPL renews its own lease instead of waiting 8 s for it to lapse.
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
 - `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
@@ -299,7 +297,14 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
 
 - **The lease key is web's `autoStopLeaseKey`, byte for byte** (test vector in `maintainer.test.ts`), so the CLI
   and browsers contend for one lease. The CLI claims `visible: false` every 2 s: a visible browser takes the lease
-  from it at once, and it never takes one from a browser.
+  from it at once, and it never takes one from a browser. **The device id is per REPL process**
+  (`autoStopDeviceId`), never per install: the gateway renews any socket naming the holder's device, so two REPLs
+  sharing a persisted id were both holder. Two labels of one venue account contend once (the first label).
+- **The gateway's answers name no claim, so they are credited strictly in order** (`answeredClaimAt`): an answer
+  is never moved to a newer claim than the one it answered, and never falls back to the last claim. A
+  `lease.error` (it answers a claim without naming it), an answer with no claim, or a full claim queue make the
+  order uncertain: every contender goes `pending` and the socket restarts, since no answer to an old socket's
+  claim reaches a new one. A grant credited too late would outlive the gateway's.
 - **Background rounds write only as `holder` with an unexpired grant, checked before EVERY send step.** Stricter
   than web: no `fallback` standing. Standby, no answer, a closed or silent socket, `lease.error`, or settings not
   current (a pushed revision newer than the read, or a read older than 60 s) send nothing. A grant lost mid-round
@@ -307,7 +312,11 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
 - **The pre-entry tighten runs on the device that sends the order, whatever its standing** (as web, TEAL-648):
   `tightenThenAdmitAutoStop` (exported from `auto-stop/index.ts` for the gate) runs the crate's tighten to its end,
   then returns `admitOrder` under this process's Auto SL state; `autoStopActive` says when the gate takes that
-  path (false outside the REPL). It still writes only on current settings, waits up to 5 s for a running round
+  path (false outside the REPL). **The admission is read after the tighten and applied in the same synchronous
+  step, inside the driver's queue** (`inputOf`, `apply`): two openings never admit against one budget, and a fill
+  or a lower limit that landed during the tighten is read. A confirmed Auto SL off retires the maintainer at once
+  (`active` reads the settings, not the 5 s sync), and an opening queued under it is refused, never admitted
+  without its stop. It still writes only on current settings, waits up to 5 s for a running round
   (serialized with rounds; one that waited longer is refused and never runs later).
 - **Renews only on private-stream frames** (`privateStreamLive`); 10 s without one releases once and stops
   claiming until frames resume.

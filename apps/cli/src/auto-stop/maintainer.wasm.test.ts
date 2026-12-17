@@ -45,6 +45,7 @@ const fakeGateway = () => {
       },
       subscribeStatus: (_listener: (status: GatewayStatus) => void) => () => undefined,
       status: (): GatewayStatus => 'authed',
+      restart: () => undefined,
     },
     push: (next: string) => {
       holder = next;

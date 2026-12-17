@@ -20,6 +20,8 @@ export interface GatewaySocket {
   status(): GatewayStatus;
   /** Sends only on an authed socket; false means the frame was not sent. */
   send(frame: GatewayFrame): boolean;
+  /** Drop the socket and reconnect at once: nothing sent on the old one is answered on the new one. */
+  restart(): void;
   start(): void;
   stop(): void;
 }
@@ -219,6 +221,9 @@ export const createGatewaySocket = (env: GatewayEnv): GatewaySocket => {
       } catch {
         return false;
       }
+    },
+    restart: () => {
+      if (running) fail('closed', 0);
     },
     start: () => {
       if (running) return;

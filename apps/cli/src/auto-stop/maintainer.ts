@@ -17,6 +17,7 @@ import {
   type EnforcedRiskPlannedStops,
 } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 import type { ExchangeAccountConfig, ExchangeLike } from '@tealstreet/cli-core';
+import type { CliAutoStopAdmitRequest } from '@tealstreet/cli-core/src/order/enforcedRisk/host';
 import { OrderTimeInForce, OrderType, type Order, type PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type {
   AutoStopAction,
@@ -120,11 +121,7 @@ export interface AutoStopDriver {
    * The pre-entry tighten for an opening, then the crate's admission under this process's Auto SL state. It runs on
    * the device that sends the order whatever its lease standing (TEAL-648, as web); only rounds need the lease.
    */
-  tightenThenAdmit(request: {
-    exchange: ExchangeLike;
-    account: string;
-    input: CliAdmitInput;
-  }): Promise<CliAdmitOutcome>;
+  tightenThenAdmit<R>(request: CliAutoStopAdmitRequest<R>): Promise<R>;
   /** Resolves once every queued pass has finished (tests). */
   idle(): Promise<void>;
 }
@@ -215,6 +212,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   const rechecks = new Map<string, ReturnType<typeof setTimeout>>();
   let core: AutoStopCore | undefined;
   let coreSettingsKey = '';
+  /** Bumped whenever the core is retired: work queued under an older one must not admit. */
+  let generation = 0;
   let unavailableWarned = false;
   let chain: Promise<void> = Promise.resolve();
   let syncTimer: ReturnType<typeof setInterval> | undefined;
@@ -263,6 +262,17 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       env.warn('Auto stop loss is on, but this CLI version cannot maintain it. Your other devices still do.');
     }
     return core;
+  };
+
+  const retireCore = (): void => {
+    generation++;
+    try {
+      core?.free();
+    } catch {
+      // already freed
+    }
+    core = undefined;
+    coreSettingsKey = '';
   };
 
   const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
@@ -527,6 +537,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     const read = autoStopOn();
     if (!read) {
       for (const name of [...tracked.keys()]) untrack(name, true);
+      // Auto SL is off: no opening may be admitted as if a maintainer still guarded it
+      if (core) retireCore();
       return;
     }
     if (!ensureCore(read)) {
@@ -540,9 +552,13 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       accounts = [];
     }
     const live = new Set<string>();
+    const keys = new Set<string>();
     for (const account of accounts) {
       const leaseKey = autoStopLeaseKey(account.accountConfig);
       if (!leaseKey) continue;
+      // two labels of one venue account would both hold its lease here and both place its first stop
+      if (keys.has(leaseKey)) continue;
+      keys.add(leaseKey);
       live.add(account.name);
       track(account, leaseKey);
     }
@@ -551,6 +567,11 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
 
   const active: AutoStopDriver['active'] = (exchange, account, symbol, side) => {
     if (!running || !core || !env.sessionCurrent()) return false;
+    // a confirmed off is read here, not left to the next sync
+    if (!autoStopOn()) {
+      retireCore();
+      return false;
+    }
     const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
     if (!market) return false;
     try {
@@ -560,9 +581,11 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
   };
 
-  const tightenThenAdmit: AutoStopDriver['tightenThenAdmit'] = async ({ exchange, account, input }) => {
+  async function tightenThenAdmit<R>({ exchange, account, inputOf, apply }: CliAutoStopAdmitRequest<R>): Promise<R> {
     if (!running || !core) throw new Error('auto stop loss is not running in this CLI session');
-    const symbol = input.order.symbol;
+    const first = inputOf();
+    const symbol = first.order.symbol;
+    const enabledAt = generation;
     // a tighten that waited out a running round never starts later: its opening was already refused
     let state: 'waiting' | 'started' | 'gaveUp' = 'waiting';
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -587,32 +610,49 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         if (entry) entry.lastAction = { text, at: now() };
       },
     };
-    const work = enqueue(async (): Promise<CliAdmitOutcome | undefined> => {
+    /** Still the maintainer this opening was deferred to, with Auto SL still on. */
+    const stillOn = () => generation === enabledAt && core !== undefined && autoStopOn() !== null;
+    const turnedOff: CliAdmitOutcome = {
+      kind: 'refused',
+      message: 'Auto stop loss was turned off while this order waited. Send it again.',
+    };
+    const work = enqueue(async (): Promise<{ applied: R } | undefined> => {
       if (state === 'gaveUp') return undefined;
       state = 'started';
       clearTimeout(timer);
-      if (!core) throw new Error('auto stop loss is not running in this CLI session');
-      const first = core.beginTighten({
+      if (!stillOn()) return { applied: apply(turnedOff) };
+      const begin = inputOf();
+      const firstStep = core!.beginTighten({
         account,
         owner: env.owner(),
         lifetime: env.lifetime(),
-        order: input.order,
-        trade: input.trade,
+        order: begin.order,
+        trade: begin.trade,
         view: storeViewOf(account, exchange, plannedStops, [symbol]),
         now: now(),
         settingsCurrent: env.settingsCurrent(),
         settingsBehindPush: env.settingsBehindPush?.() === true,
       });
-      const last = await drive(target, first, [symbol]);
-      if (last.refused) return { kind: 'refused', message: last.refused.text };
+      const last = await drive(target, firstStep, [symbol]);
+      if (last.refused) return { applied: apply({ kind: 'refused', message: last.refused.text }) };
       if (last.retired || !target.current())
         throw new Error('your login changed while auto stop loss was moving the stop');
-      if (!core) throw new Error('auto stop loss stopped while this order waited');
-      return core.admitOrder({ ...input, at: now() });
+      if (!stillOn()) return { applied: apply(turnedOff) };
+      if (!env.settingsCurrent())
+        return {
+          applied: apply({
+            kind: 'refused',
+            message: 'Your enforced risk settings are updating. Try again in a moment.',
+          }),
+        };
+      // read after the tighten and admitted in the same synchronous step as its reservation
+      const input = inputOf();
+      return { applied: apply(core!.admitOrder({ ...input, at: now() })) };
     });
-    const outcome = await Promise.race([work, timeout]);
-    return outcome ?? (await timeout);
-  };
+    const outcome = await Promise.race([work, timeout.then((refused) => ({ refused }))]);
+    if (outcome && 'applied' in outcome) return outcome.applied;
+    return apply(outcome?.refused ?? (await timeout));
+  }
 
   return {
     start: () => {
@@ -635,13 +675,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       for (const timer of rechecks.values()) clearTimeout(timer);
       rechecks.clear();
       warned.clear();
-      try {
-        core?.free();
-      } catch {
-        // already freed
-      }
-      core = undefined;
-      coreSettingsKey = '';
+      retireCore();
     },
     sync,
     status: () => ({

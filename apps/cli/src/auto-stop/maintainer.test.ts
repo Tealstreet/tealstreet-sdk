@@ -4,7 +4,13 @@ import type { ExchangeAccountConfig, ExchangeLike } from '@tealstreet/cli-core';
 import { OrderSide, type Order } from '@tealstreet/safe-cex/src/types';
 import type { AutoStopCore, AutoStopSendResult, AutoStopStep } from './core';
 import type { GatewayFrame, GatewayStatus } from './gateway';
-import { autoStopLeaseKey, createAutoStopLeases, LEASE_HEARTBEAT_MS, type AutoStopLeases } from './lease';
+import {
+  autoStopDeviceId,
+  autoStopLeaseKey,
+  createAutoStopLeases,
+  LEASE_HEARTBEAT_MS,
+  type AutoStopLeases,
+} from './lease';
 import { createAutoStopDriver, type AutoStopDriver, type CliAdmitInput } from './maintainer';
 import { setEnforcedRiskPolicy, type CliAdmitOutcome } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 
@@ -48,6 +54,10 @@ class FakeNewsGateway {
       return () => this.statusListeners.delete(listener);
     },
     status: () => this.status,
+    restart: () => {
+      this.setStatus('closed');
+      this.setStatus('authed');
+    },
   };
 
   private live(): boolean {
@@ -187,6 +197,8 @@ let driver: AutoStopDriver;
 let venue: ReturnType<typeof fakeExchange>;
 let crate: ReturnType<typeof fakeCore>;
 let settingsCurrent: boolean;
+let autoStopLossOn: boolean;
+let accounts: () => { name: string; exchange: ExchangeLike; accountConfig: ExchangeAccountConfig }[];
 
 /** Advance in small steps, delivering a store frame each 500 ms, as a live private stream would. */
 const run = async (ms: number) => {
@@ -213,13 +225,15 @@ beforeEach(() => {
   venue = fakeExchange();
   crate = fakeCore();
   settingsCurrent = true;
+  autoStopLossOn = true;
+  accounts = () => [{ name: 'main', exchange: venue.exchange, accountConfig }];
   leases = createAutoStopLeases({ gateway: gateway.socket, deviceId: () => CLI });
   driver = createAutoStopDriver({
     leases,
     createCore,
-    accounts: () => [{ name: 'main', exchange: venue.exchange, accountConfig }],
+    accounts: () => accounts(),
     readSettings: () => ({
-      settings: { enabled: true, autoStopLoss: true },
+      settings: autoStopLossOn ? { enabled: true, autoStopLoss: true } : { enabled: true },
       excluded: {},
       owned: { fresh: true },
       plannedStops: {},
@@ -411,9 +425,14 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
       order: { symbol: 'BTCUSDT', side: OrderSide.Buy, type: 'market', amount: 1 },
       trade: { exchangeName: 'bybit' },
     } as unknown as CliAdmitInput;
-    await expect(driver.tightenThenAdmit({ exchange: venue.exchange, account: 'main', input })).resolves.toEqual(
-      admitted,
-    );
+    await expect(
+      driver.tightenThenAdmit({
+        exchange: venue.exchange,
+        account: 'main',
+        inputOf: () => input as never,
+        apply: (outcome) => outcome,
+      }),
+    ).resolves.toEqual(admitted);
     expect(venue.exchange.updateOrder).toHaveBeenCalledWith({ order: stopOrder, update: { price: 59_500 } });
     expect(crate.core.beginTighten).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -441,7 +460,14 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
       refused: { key: 'k', text: 'Auto stop loss settings are syncing.' },
     });
     const input = { order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {} } as unknown as CliAdmitInput;
-    await expect(driver.tightenThenAdmit({ exchange: venue.exchange, account: 'main', input })).resolves.toEqual({
+    await expect(
+      driver.tightenThenAdmit({
+        exchange: venue.exchange,
+        account: 'main',
+        inputOf: () => input as never,
+        apply: (outcome) => outcome,
+      }),
+    ).resolves.toEqual({
       kind: 'refused',
       message: 'Auto stop loss settings are syncing.',
     });
@@ -453,7 +479,12 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
       symbol: 'BTCUSDT',
       side: 'long',
     });
-    await driver.tightenThenAdmit({ exchange: venue.exchange, account: 'main', input });
+    await driver.tightenThenAdmit({
+      exchange: venue.exchange,
+      account: 'main',
+      inputOf: () => input as never,
+      apply: (outcome) => outcome,
+    });
     expect(venue.exchange.updateOrder).not.toHaveBeenCalled();
   });
 
@@ -464,10 +495,17 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
     expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
     const input = { order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {} } as unknown as CliAdmitInput;
     let settled = false;
-    const pending = driver.tightenThenAdmit({ exchange: venue.exchange, account: 'main', input }).then((outcome) => {
-      settled = true;
-      return outcome;
-    });
+    const pending = driver
+      .tightenThenAdmit({
+        exchange: venue.exchange,
+        account: 'main',
+        inputOf: () => input as never,
+        apply: (outcome) => outcome,
+      })
+      .then((outcome) => {
+        settled = true;
+        return outcome;
+      });
     await vi.advanceTimersByTimeAsync(100);
     expect(settled).toBe(false);
     expect(crate.core.beginTighten).not.toHaveBeenCalled();
@@ -476,7 +514,12 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
     // and one held past the wait refuses without running later
     venue.change();
     await run(1_000);
-    const late = driver.tightenThenAdmit({ exchange: venue.exchange, account: 'main', input });
+    const late = driver.tightenThenAdmit({
+      exchange: venue.exchange,
+      account: 'main',
+      inputOf: () => input as never,
+      apply: (outcome) => outcome,
+    });
     await vi.advanceTimersByTimeAsync(5_100);
     await expect(late).resolves.toMatchObject({ kind: 'refused' });
     const tightens = vi.mocked(crate.core.beginTighten).mock.calls.length;
@@ -500,5 +543,156 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
       expect.objectContaining({ clientOrderId: 'tagged-minted1', reduceOnly: true, triggerPrice: 59_000 }),
     );
     setEnforcedRiskPolicy(undefined);
+  });
+});
+
+describe('Auto SL admission and lease hardening (review of #4355)', () => {
+  const opening = (held: () => number) => () =>
+    ({ order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {}, held: held() }) as never;
+
+  it('admits queued openings one at a time, each reading the store after the one before it held', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(1_000);
+    await driver.idle();
+    let held = 0;
+    const seen: number[] = [];
+    vi.mocked(crate.core.admitOrder).mockImplementation((input: unknown) => {
+      seen.push((input as { held: number }).held);
+      return admitted;
+    });
+    const request = () =>
+      driver.tightenThenAdmit({
+        exchange: venue.exchange,
+        account: 'main',
+        inputOf: opening(() => held),
+        apply: (outcome) => {
+          held += 1;
+          return outcome;
+        },
+      });
+    await Promise.all([request(), request()]);
+    // the second never admitted against the empty ledger the first had already spent
+    expect(seen).toEqual([0, 1]);
+  });
+
+  it('retires the maintainer as soon as Auto SL reads off, so no opening is admitted under it', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(1_000);
+    await driver.idle();
+    autoStopLossOn = false;
+    expect(driver.active(venue.exchange, 'main', 'BTCUSDT', 'long')).toBe(false);
+    expect(crate.core.free).toHaveBeenCalled();
+    await expect(
+      driver.tightenThenAdmit({
+        exchange: venue.exchange,
+        account: 'main',
+        inputOf: opening(() => 0),
+        apply: (outcome) => outcome,
+      }),
+    ).rejects.toThrow(/not running/);
+    expect(crate.core.admitOrder).not.toHaveBeenCalled();
+  });
+
+  it('refuses an opening whose Auto SL was turned off while it waited for its tighten', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(1_000);
+    await driver.idle();
+    venue.exchange.updateOrder.mockImplementationOnce(async () => {
+      autoStopLossOn = false;
+      return ['stop-1'];
+    });
+    await expect(
+      driver.tightenThenAdmit({
+        exchange: venue.exchange,
+        account: 'main',
+        inputOf: opening(() => 0),
+        apply: (outcome) => outcome,
+      }),
+    ).resolves.toMatchObject({ kind: 'refused', message: expect.stringMatching(/turned off/) });
+    expect(crate.core.admitOrder).not.toHaveBeenCalled();
+  });
+
+  it('contends once for a venue account two labels share', async () => {
+    accounts = () => [
+      { name: 'main', exchange: venue.exchange, accountConfig },
+      { name: 'alias', exchange: venue.exchange, accountConfig: { ...accountConfig, name: 'alias' } },
+    ];
+    driver.start();
+    await run(1_000);
+    expect(leases.contending()).toEqual(['main']);
+  });
+
+  it('gives every REPL process its own lease device', () => {
+    expect(autoStopDeviceId()).not.toBe(autoStopDeviceId());
+  });
+});
+
+describe('Auto SL lease answers (review of #4355)', () => {
+  /** A socket whose answers the test delivers by hand. */
+  const manualGateway = () => {
+    const frames = new Set<(frame: GatewayFrame) => void>();
+    const statuses = new Set<(status: GatewayStatus) => void>();
+    let status: GatewayStatus = 'authed';
+    const claims: number[] = [];
+    const socket = {
+      send: (frame: GatewayFrame) => {
+        if (status !== 'authed') return false;
+        if (frame.type === 'lease.claim') claims.push(Date.now());
+        return true;
+      },
+      subscribeFrames: (_prefix: string, listener: (frame: GatewayFrame) => void) => {
+        frames.add(listener);
+        return () => frames.delete(listener);
+      },
+      subscribeStatus: (listener: (status: GatewayStatus) => void) => {
+        statuses.add(listener);
+        return () => statuses.delete(listener);
+      },
+      status: () => status,
+      restart: vi.fn(() => {
+        status = 'closed';
+        for (const listener of [...statuses]) listener(status);
+        status = 'authed';
+        for (const listener of [...statuses]) listener(status);
+      }),
+    };
+    const deliver = (frame: GatewayFrame) => {
+      for (const listener of [...frames]) listener(frame);
+    };
+    return { socket, claims, deliver };
+  };
+
+  /** Advance with a live private frame every 500 ms, so the contender keeps claiming. */
+  const live = async (lease: AutoStopLeases, ms: number) => {
+    for (let elapsed = 0; elapsed < ms; elapsed += 500) {
+      lease.noteFrame('main', { privateHealthy: true, privateInitialized: true });
+      await vi.advanceTimersByTimeAsync(500);
+    }
+  };
+
+  it('never credits a delayed answer to a later claim than the one it answered', async () => {
+    const gw = manualGateway();
+    const lease = createAutoStopLeases({ gateway: gw.socket, deviceId: () => CLI });
+    lease.contend('main', leaseKey, { onGranted: vi.fn(), onLost: vi.fn() });
+    await live(lease, 12_500);
+    expect(gw.claims.length).toBeGreaterThanOrEqual(6);
+    // the answers to the first three claims arrive only now: each grant ran out long ago
+    for (let i = 0; i < 3; i++) gw.deliver({ type: 'lease.state', account: leaseKey, holder: CLI, expiresInMs: 8_000 });
+    expect(lease.standing('main')).not.toBe('holder');
+    lease.dispose();
+  });
+
+  it('restarts the socket when an answer cannot be matched to its claim', async () => {
+    const gw = manualGateway();
+    const lease = createAutoStopLeases({ gateway: gw.socket, deviceId: () => CLI });
+    lease.contend('main', leaseKey, { onGranted: vi.fn(), onLost: vi.fn() });
+    await live(lease, 1_000);
+    gw.deliver({ type: 'lease.error', code: 'rate_limited' });
+    expect(gw.socket.restart).toHaveBeenCalledTimes(1);
+    expect(lease.standing('main')).toBe('pending');
+    lease.dispose();
   });
 });

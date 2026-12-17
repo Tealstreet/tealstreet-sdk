@@ -1,6 +1,7 @@
 import type { ExchangeLike } from '../../types';
 import type { Market, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type { CliEnforcedRiskHost, CliEnforcedRiskSettingsRead } from './host';
+import type { CliAdmitInput } from './host';
 import type { CliAdmitOutcome, CliAlgoStartOutcome, EnforcedRiskReservation, EnforcedRiskReservations } from './policy';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,7 +17,7 @@ import {
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
 import { cliLedgerOf } from './ledger';
-import { decodeWire, encodeWire, setEnforcedRiskPolicy } from './policy';
+import { decodeWire, encodeWire, EnforcedRiskPolicyError, setEnforcedRiskPolicy } from './policy';
 
 /**
  * The host plumbing around the crate (TEAL-751), against a fake `enforcedRiskCall`: what the host sends, how it
@@ -173,6 +174,23 @@ describe('it fails closed without the crate', () => {
     expect(() => gateCliAlgoStart(exchangeWith(), algo())).toThrow(/^Not started\. .*could not check this TWAP/);
   });
 
+  it('never blocks a close on reading the stored settings, which needs the engine; an opening refuses NotSent', () => {
+    // the real host parses the stored mode through the crate (`withEnforcedRiskDefaults`)
+    host = {
+      ...host,
+      readSettings: () => {
+        throw new EnforcedRiskPolicyError('the enforced risk engine is not loaded');
+      },
+    };
+    setCliEnforcedRiskHost(host);
+    expect(prepareCliOrder(exchangeWith(), marketBuy(1, { reduceOnly: true })).amount).toBe(1);
+    expect(gateCliAlgoStart(exchangeWith(), algo(true))).toBe(2);
+    expect(() => noteCliEnforcedRiskFill(exchangeWith(), { symbol: MARKET.symbol } as never)).not.toThrow();
+    expect(() => prepareCliOrder(exchangeWith(), marketBuy(1))).toThrow(
+      'Not sent. Enforced risk mode could not check this order: the enforced risk engine is not loaded.',
+    );
+  });
+
   it('never blocks a close, and passes everything while the mode is off or there is no host', () => {
     expect(prepareCliOrder(exchangeWith(), marketBuy(1, { reduceOnly: true })).amount).toBe(1);
     expect(gateCliAlgoStart(exchangeWith(), algo(true))).toBe(2);
@@ -309,8 +327,13 @@ describe('settlement releases a reservation only on evidence', () => {
 });
 
 describe('an Auto SL opening is admitted at its send, after the tighten', () => {
-  const autoStopHost = (tightenThenAdmit: NonNullable<CliEnforcedRiskHost['autoStop']>['tightenThenAdmit']) => {
-    const autoStop = { active: vi.fn(() => true), tightenThenAdmit: vi.fn(tightenThenAdmit) };
+  /** The maintainer's answer for an input; the fake applies it as the driver does, in the same step. */
+  const autoStopHost = (decideAtSend: (request: { input: CliAdmitInput }) => Promise<CliAdmitOutcome>) => {
+    const tightenThenAdmit = vi.fn(
+      async <R>({ inputOf, apply }: { inputOf: () => CliAdmitInput; apply: (outcome: CliAdmitOutcome) => R }) =>
+        apply(await decideAtSend({ input: inputOf() })),
+    );
+    const autoStop = { active: vi.fn(() => true), tightenThenAdmit };
     host = { ...host, autoStop };
     setCliEnforcedRiskHost(host);
     return autoStop;
@@ -318,7 +341,9 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
 
   it('defers the decision, then sends what the maintainer admitted and holds its reservation', async () => {
     const steps: string[] = [];
-    const autoStop = autoStopHost(async ({ input }) => {
+    let seen: CliAdmitInput | undefined;
+    autoStopHost(async ({ input }) => {
+      seen = input;
       steps.push('tighten+admit');
       return admitting(0.4, {
         sizing: {
@@ -339,11 +364,12 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
     const prepared = prepareCliOrder(exchange, marketBuy(1));
     // nothing decided yet: the order waits for its send
     expect(calls.some((c) => c.op === 'cliAdmitOrder')).toBe(false);
-    expect(autoStop.active).toHaveBeenCalledWith(exchange, ACCOUNT, MARKET.symbol, 'long');
+    expect(host.autoStop!.active).toHaveBeenCalledWith(exchange, ACCOUNT, MARKET.symbol, 'long');
     await exchange.placeOrder!(prepared);
     expect(steps).toEqual(['tighten+admit', 'send 0.4']);
     expect(report).toHaveBeenCalledWith('Sized down from 1 to 0.4.');
-    const input = autoStop.tightenThenAdmit.mock.calls[0][0].input;
+    // the input the admission read: after the tighten, before its own reservation
+    const input = seen!;
     expect(input).toMatchObject({ account: ACCOUNT, order: { amount: 1 }, ledger: null });
     expect(input.sendId).toMatch(/^cli-send:\d+$/);
     expect(cliLedgerOf(ACCOUNT).sends[0]).toMatchObject({ sendId: input.sendId, venueOrderIds: ['venue-1'] });

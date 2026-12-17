@@ -17,10 +17,13 @@ export type CliEnforcedRiskSettingsRead =
   | { readonly status: 'off' };
 
 /** An opening on an Auto SL account, admitted at send time: the exact `cliAdmitOrder` input. */
-export interface CliAutoStopAdmitRequest {
+export interface CliAutoStopAdmitRequest<R> {
   readonly exchange: ExchangeLike;
   readonly account: string;
-  readonly input: CliAdmitInput;
+  /** The admission's input, read from the store at each call: the maintainer reads it again after its tighten. */
+  readonly inputOf: () => CliAdmitInput;
+  /** Holds the crate's answer. Called synchronously with the admission, so no other opening slips between them. */
+  readonly apply: (outcome: CliAdmitOutcome) => R;
 }
 
 /**
@@ -31,7 +34,7 @@ export interface CliAutoStopHost {
   /** Auto SL is active for `side` (the position side the opening grows) on this trade. */
   active(exchange: ExchangeLike, account: string, symbol: string, side: 'long' | 'short'): boolean;
   /** Tighten, then admit. Rejecting withholds the opening NotSent. */
-  tightenThenAdmit(request: CliAutoStopAdmitRequest): Promise<CliAdmitOutcome>;
+  tightenThenAdmit<R>(request: CliAutoStopAdmitRequest<R>): Promise<R>;
 }
 
 /**
