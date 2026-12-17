@@ -1998,30 +1998,24 @@ impl Blofin {
         check: &AmendCheck,
         references: [Option<StopTriggerType>; 2],
     ) -> bool {
-        let names = ["tpTriggerPriceType", "slTriggerPriceType"];
-        let expected = std::array::from_fn::<_, 2, _>(|i| {
-            references[i].or_else(|| {
-                check.texts.iter().find_map(|(field, value)| {
-                    (*field == names[i])
-                        .then(|| Self::reported_trigger(value))
-                        .flatten()
-                })
-            })
-        });
+        let mut expected: [Option<&str>; 2] = [None, None];
+        for (slot, kind) in expected.iter_mut().zip(references) {
+            *slot = kind.map(|kind| trigger(Some(kind)));
+        }
+        for (field, value) in &check.texts {
+            let index = match *field {
+                "tpTriggerPriceType" => 0,
+                "slTriggerPriceType" => 1,
+                _ => continue,
+            };
+            expected[index].get_or_insert(value);
+        }
         self.account.sources.values().any(|source| {
             check.names_source(source)
-                && expected
-                    .into_iter()
-                    .zip([
-                        (&source.tp_type, source.tp_reference_seq),
-                        (&source.sl_type, source.sl_reference_seq),
-                    ])
-                    .any(|(expected, (newer, seq))| {
-                        seq > check.planned
-                            && expected.is_some_and(|kind| {
-                                !newer.is_empty() && newer != trigger(Some(kind))
-                            })
-                    })
+                && ((source.tp_reference_seq > check.planned
+                    && expected[0].is_some_and(|want| source.tp_type != want))
+                    || (source.sl_reference_seq > check.planned
+                        && expected[1].is_some_and(|want| source.sl_type != want)))
         })
     }
 
@@ -2119,15 +2113,7 @@ impl Blofin {
                         *cached = trigger(Some(kind)).into();
                     }
                 }
-                cx.store.update_order(store_id, |order| {
-                    let extra = order.extra.get_or_insert_with(OrderExtra::default);
-                    if tp.is_some() && order.kind != OrderType::StopLoss {
-                        extra.tp_trigger_type = tp;
-                    }
-                    if sl.is_some() && order.kind != OrderType::TakeProfit {
-                        extra.sl_trigger_type = sl;
-                    }
-                });
+                source.publish_stored_references(cx.store, store_id);
             }
         }
         cx.store.invalidate_order_snapshots();
@@ -4291,16 +4277,17 @@ fn verify_amend(
     let Ok(reply) = serde_json::from_str::<Data<OneOrMany<ReadBackRow<'_>>>>(response.body) else {
         return Err(ReadBackFault::Unread("the read was not understood".into()));
     };
-    let rows: Vec<&ReadBackRow<'_>> = match &reply.data {
-        OneOrMany::One(row) => vec![row],
-        OneOrMany::Many(rows) => rows.iter().collect(),
-    };
     let (key, id) = (&expected.key.0, &expected.key.1);
-    let Some(row) = rows.into_iter().find(|row| {
+    let matches = |row: &&ReadBackRow<'_>| {
         row.id(key) == id.as_str()
             && (row.inst_id.is_empty() || row.inst_id == expected.inst_id.as_str())
             && (*key != "orderId" || (row.tpsl_id.is_empty() && row.algo_id.is_empty()))
-    }) else {
+    };
+    let row = match &reply.data {
+        OneOrMany::One(row) => Some(row).filter(matches),
+        OneOrMany::Many(rows) => rows.iter().find(matches),
+    };
+    let Some(row) = row else {
         return Err(ReadBackFault::Unlisted(format!("{key} {id} is not listed")));
     };
     if matches!(&*row.state, "canceled" | "order_failed") {

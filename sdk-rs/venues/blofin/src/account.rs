@@ -139,6 +139,12 @@ impl Source {
         }
     }
 
+    // Share the store-update instantiation across reconciliation and verification.
+    #[inline(never)]
+    pub(crate) fn publish_stored_references(&self, store: &mut safe_cex_engine::Store, id: &str) {
+        store.update_order(id, |order| self.publish_references(order));
+    }
+
     fn absorb_newer_references(&mut self, parent: &Self) {
         if parent.tp_reference_seq > self.tp_reference_seq {
             self.tp_type.clone_from(&parent.tp_type);
@@ -1081,7 +1087,8 @@ impl Blofin {
         }
     }
 
-    pub(crate) fn map_orders(&self, cx: &Cx<'_, Pending>, o: &OrderRow<'_>) -> Vec<Order> {
+    #[inline(never)]
+    fn map_orders(&self, cx: &Cx<'_, Pending>, o: &OrderRow<'_>) -> Vec<Order> {
         if !o.inst_type.is_empty() && !o.inst_type.eq_ignore_ascii_case("SWAP") {
             return vec![];
         }
@@ -1100,17 +1107,6 @@ impl Blofin {
             "canceled" | "partially_canceled" | "order_failed" => OrderStatus::Canceled,
             _ => OrderStatus::Open,
         };
-        let attached = o.attach_algo_orders.first();
-        let tp_trigger_type = Self::reported_trigger(if o.tp_trigger_price_type.is_empty() {
-            attached.map_or("", |leg| leg.tp_trigger_price_type.as_ref())
-        } else {
-            &o.tp_trigger_price_type
-        });
-        let sl_trigger_type = Self::reported_trigger(if o.sl_trigger_price_type.is_empty() {
-            attached.map_or("", |leg| leg.sl_trigger_price_type.as_ref())
-        } else {
-            &o.sl_trigger_price_type
-        });
         let base = Order {
             id: o.order_id.to_string(),
             parent_id: None,
@@ -1137,8 +1133,6 @@ impl Blofin {
             extra: Some(OrderExtra {
                 remaining_native: Some(clean(o.size.0 - o.filled_size.0)),
                 filled_in_placement_units: Some(o.filled_size.0),
-                tp_trigger_type,
-                sl_trigger_type,
                 // BloFin's cancel names no cause, and positions cannot prove one (its
                 // streams are unordered), so no reject reason is inferred.
                 ..OrderExtra::default()
@@ -1181,15 +1175,6 @@ impl Blofin {
                 filled: 0.0,
                 remaining: amount,
                 time_in_force: None,
-                extra: Some(OrderExtra {
-                    tp_trigger_type: (kind == OrderType::TakeProfit)
-                        .then_some(tp_trigger_type)
-                        .flatten(),
-                    sl_trigger_type: (kind == OrderType::StopLoss)
-                        .then_some(sl_trigger_type)
-                        .flatten(),
-                    ..base.extra.clone().unwrap_or_default()
-                }),
                 ..base.clone()
             })
             .collect();
@@ -1207,6 +1192,7 @@ impl Blofin {
             ..base
         }]
     }
+    #[inline(never)]
     fn source(o: &OrderRow<'_>) -> Source {
         let attached = o.attach_algo_orders.first();
         let (tp, sl, tp_order_price, sl_order_price, tp_type, sl_type) =
@@ -2449,43 +2435,8 @@ impl Blofin {
                                 self.account.sources.get(&order.id),
                                 observation_seq,
                             );
+                            self.sync_private_protection_group(cx, &order.id, &mut source);
                             source.publish_references(&mut order);
-                            if source.order_id == order.id
-                                && source.tpsl_id.is_empty()
-                                && source.algo_id.is_empty()
-                            {
-                                for suffix in ["take_profit", "stop_loss"] {
-                                    let leg_id = format!("{}__{suffix}", order.id);
-                                    if let Some(leg) = self.account.sources.get_mut(&leg_id)
-                                        && leg.order_id == order.id
-                                        && leg.tpsl_id.is_empty()
-                                        && leg.algo_id.is_empty()
-                                    {
-                                        leg.absorb_newer_references(&source);
-                                        cx.store.update_order(&leg_id, |order| {
-                                            leg.publish_references(order)
-                                        });
-                                    }
-                                }
-                            }
-                            if !source.tpsl_id.is_empty() {
-                                for suffix in ["take_profit", "stop_loss"] {
-                                    let sibling_id = format!("{}__{suffix}", source.tpsl_id);
-                                    if sibling_id != order.id
-                                        && let Some(sibling) =
-                                            self.account.sources.get_mut(&sibling_id)
-                                        && sibling.inst_id == source.inst_id
-                                        && sibling.tpsl_id == source.tpsl_id
-                                    {
-                                        sibling.absorb_newer_references(&source);
-                                        source.absorb_newer_references(sibling);
-                                        cx.store.update_order(&sibling_id, |order| {
-                                            sibling.publish_references(order)
-                                        });
-                                    }
-                                }
-                                source.publish_references(&mut order);
-                            }
                             self.account.amend_fences.remove(&order.id);
                             self.account.source_writes += 1;
                             self.account
@@ -2576,6 +2527,43 @@ impl Blofin {
             _ => {}
         }
     }
+    fn sync_private_protection_group(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        order_id: &str,
+        source: &mut Source,
+    ) {
+        let native = !source.tpsl_id.is_empty();
+        if !native && (source.order_id != order_id || !source.algo_id.is_empty()) {
+            return;
+        }
+        for suffix in ["take_profit", "stop_loss"] {
+            let group = if native {
+                &source.tpsl_id
+            } else {
+                &source.order_id
+            };
+            let leg_id = format!("{group}__{suffix}");
+            if leg_id == order_id {
+                continue;
+            }
+            let Some(leg) = self.account.sources.get_mut(&leg_id) else {
+                continue;
+            };
+            if leg.inst_id != source.inst_id
+                || leg.tpsl_id != source.tpsl_id
+                || (!native && (leg.order_id != order_id || !leg.algo_id.is_empty()))
+            {
+                continue;
+            }
+            leg.absorb_newer_references(source);
+            if native {
+                source.absorb_newer_references(leg);
+            }
+            leg.publish_stored_references(cx.store, &leg_id);
+        }
+    }
+
     fn execution(
         &mut self,
         cx: &mut Cx<'_, Pending>,
