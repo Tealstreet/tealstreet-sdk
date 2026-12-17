@@ -3,7 +3,7 @@ import type { Order } from '../generated/Order';
 import type { StoreData } from '../generated/StoreData';
 import type { Market } from '../types';
 
-import { orderEnums, OrderRows, SECTION } from '@tealstreet/safe-cex-wasm/wire';
+import { orderEnums, OrderRows } from '@tealstreet/safe-cex-wasm/wire';
 import { OrderRejectReason } from '../generated/OrderRejectReason';
 import { OrderSide } from '../generated/OrderSide';
 import { OrderStatus } from '../generated/OrderStatus';
@@ -73,17 +73,11 @@ export function readOrderFrame(
  */
 export class OrderFrameReader {
   private readonly rows = new OrderRows<Order>();
-  /** The catalogue the kept rows were read with. */
-  private catalogue: readonly Market[] | undefined;
   private tagged?: { orders: StoreData['orders']; ownership: object; result: StoreData['orders'] };
 
   read(frame: Frame, store: Pick<StoreData, 'markets'>, markets?: readonly Market[]): Order[] | undefined {
     const catalogue = markets ?? store.markets;
-    // Rows without symbol references name their symbol by market index: a new catalogue rereads them.
-    if (frame.first(SECTION.ORDERS)?.revision !== 1 && catalogue !== this.catalogue) this.rows.clear();
-    const rows = this.rows.read(frame, (table, i, text) => readOrder(table, i, catalogue, text));
-    if (rows) this.catalogue = catalogue;
-    return rows;
+    return this.rows.read(frame, (table, i, text) => readOrder(table, i, catalogue, text), catalogue);
   }
 
   /** `readManagedOrderFrame`, skipped when neither the rows nor the ownership changed. */
@@ -97,7 +91,6 @@ export class OrderFrameReader {
 
   clear(): void {
     this.rows.clear();
-    this.catalogue = undefined;
     this.tagged = undefined;
   }
 }

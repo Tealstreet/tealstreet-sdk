@@ -94,10 +94,12 @@ describe('FrameStore order rows across frames', () => {
     ['after an inserted order', (rows: Order[]) => [order(100), ...rows]],
   ])('a change to one column, %s', (_, place) => {
     it.each(COLUMN_EDITS)('%s gives a new row with the fresh value', (_column, edit) => {
+      // An explicit triggerType keeps the enum word's trigger bits off the bracket's SL byte.
+      const rows = census(10).map((row) => ({ ...row, triggerType: OrderStopTriggerType.IndexPrice }));
       const store = new FrameStore();
-      store.ingest(ordersFrame(census(10)));
+      store.ingest(ordersFrame(rows));
       const before = new Map(store.orders.map((row) => [row.id, row]));
-      const frame = ordersFrame(place(census(10).map((row, i) => (i === 3 ? { ...row, ...edit } : row))));
+      const frame = ordersFrame(place(rows.map((row, i) => (i === 3 ? { ...row, ...edit } : row))));
       store.ingest(frame);
       expect(store.orders).toStrictEqual(fresh(frame));
       for (const row of store.orders) {
@@ -134,6 +136,16 @@ describe('FrameStore order rows across frames', () => {
         ).toStrictEqual(expected);
       }
     }
+  });
+
+  it('keeps no rows across reset()', () => {
+    const store = new FrameStore();
+    store.ingest(ordersFrame(census(10)));
+    const before = store.orders;
+    store.reset();
+    store.ingest(ordersFrame(census(10)));
+    expect(store.orders).toStrictEqual(before);
+    store.orders.forEach((row, i) => expect(row).not.toBe(before[i]));
   });
 
   it('reads a different table with the same ids afresh after reset() or a snapshot', () => {
@@ -280,25 +292,43 @@ describe('FrameStore order rows across frames', () => {
     expect(() => reader.read(frame, { markets: [] })).toThrow('invalid string reference');
   });
 
-  it('re-reads revision-0 symbols when the market catalogue changes', () => {
-    const revisionZero = () => {
-      const frame = ordersFrame(census(4).map((row, i) => ({ ...row, symbol: SYMBOLS[i % 2] })));
+  describe('revision-0 tables, which name each symbol by market index', () => {
+    const revisionZero = (rows = census(4).map((row, i) => ({ ...row, symbol: SYMBOLS[i % 2] }))) => {
+      const frame = ordersFrame(rows);
       const orders = frame.first(7);
       if (!orders) throw new Error('fixture has no ORDERS');
       new DataView(frame.buffer).setUint16(orders.offset - 6, 0, true);
       return new Frame(frame.buffer);
     };
     const markets = (symbols: string[]) => symbols.map((symbol) => ({ symbol }) as Market);
-    const reader = new OrderFrameReader();
-    expect(reader.read(revisionZero(), { markets: markets(SYMBOLS) })?.map((row) => row.symbol)).toEqual([
-      'BTCUSDT',
-      'ETHUSDT',
-      'BTCUSDT',
-      'ETHUSDT',
-    ]);
-    const renamed = markets(['XBTUSD', 'ETHUSD']);
-    const frame = revisionZero();
-    expect(reader.read(frame, { markets: renamed })).toStrictEqual(readOrderFrame(frame, { markets: renamed }));
-    expect(reader.read(revisionZero(), { markets: renamed })?.[0].symbol).toBe('XBTUSD');
+
+    it('reuses unchanged rows in place and reads a new market index afresh', () => {
+      const catalogue = markets(SYMBOLS);
+      const rows = census(4).map((row, i) => ({ ...row, symbol: SYMBOLS[i % 2] }));
+      const reader = new OrderFrameReader();
+      const before = reader.read(revisionZero(rows), { markets: catalogue }) ?? [];
+      const frame = revisionZero(
+        rows.map((row, i) => (i === 1 ? { ...row, price: 7 } : i === 2 ? { ...row, symbol: 'ETHUSDT' } : row)),
+      );
+      const after = reader.read(frame, { markets: catalogue }) ?? [];
+      expect(after).toStrictEqual(readOrderFrame(frame, { markets: catalogue }));
+      expect(after[2].symbol).toBe('ETHUSDT');
+      [0, 3].forEach((i) => expect(after[i]).toBe(before[i]));
+      [1, 2].forEach((i) => expect(after[i]).not.toBe(before[i]));
+    });
+
+    it('re-reads symbols when the market catalogue changes', () => {
+      const reader = new OrderFrameReader();
+      expect(reader.read(revisionZero(), { markets: markets(SYMBOLS) })?.map((row) => row.symbol)).toEqual([
+        'BTCUSDT',
+        'ETHUSDT',
+        'BTCUSDT',
+        'ETHUSDT',
+      ]);
+      const renamed = markets(['XBTUSD', 'ETHUSD']);
+      const frame = revisionZero();
+      expect(reader.read(frame, { markets: renamed })).toStrictEqual(readOrderFrame(frame, { markets: renamed }));
+      expect(reader.read(revisionZero(), { markets: renamed })?.[0].symbol).toBe('XBTUSD');
+    });
   });
 });

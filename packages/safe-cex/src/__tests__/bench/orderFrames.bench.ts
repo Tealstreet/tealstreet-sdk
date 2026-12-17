@@ -1,15 +1,15 @@
 // FrameStore ORDERS ingest benchmark (TEAL-388): 200 open orders, the mobile torture
 // harness's account load. Run `yarn bench:orders` from packages/safe-cex; with
 // NODE_OPTIONS=--jitless it approximates Hermes, an interpreter, the number that matters.
-import type { Order } from '../generated/Order';
+import type { Order } from '../../generated/Order';
 
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
-import { nativeStoreFrame } from '../__tests__/cutover/nativeFixture';
-import { OrderSide } from '../generated/OrderSide';
-import { OrderStatus } from '../generated/OrderStatus';
-import { OrderTimeInForce } from '../generated/OrderTimeInForce';
-import { OrderType } from '../generated/OrderType';
-import { FrameStore } from './frameStore';
+import { OrderSide } from '../../generated/OrderSide';
+import { OrderStatus } from '../../generated/OrderStatus';
+import { OrderTimeInForce } from '../../generated/OrderTimeInForce';
+import { OrderType } from '../../generated/OrderType';
+import { FrameStore } from '../../store/frameStore';
+import { nativeStoreFrame } from '../cutover/nativeFixture';
 
 const ORDERS = 200;
 const FRAMES = 1000;

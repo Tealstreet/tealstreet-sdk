@@ -1444,16 +1444,27 @@ export class OrderRows {
    * The frame's orders, or undefined without an ORDERS section. `decode(table, i, text)`
    * builds row `i`, taking its strings from `text` when given. Returns the previous array
    * when every row is unchanged and in place. A decode that throws keeps the last table.
+   * Revision-0 rows name their market by index: `context` is the catalogue they are read
+   * against, and rows read against another are not reused.
    */
-  read(frame, decode) {
+  read(frame, decode, context) {
     const table = frame.orders();
     if (!table) return undefined;
-    const section = frame.first(SECTION.ORDERS);
     const count = table.count;
+    // A table without section bytes (a structural test frame) reads whole and is not kept.
+    const section = frame.first?.(SECTION.ORDERS);
+    if (!section || frame.buffer === undefined) {
+      this.clear();
+      return Array.from({ length: count }, (_, i) => decode(table, i, undefined));
+    }
     const next = orderWords(frame.buffer, section, count);
     const held = this.held;
     const previous = this.rows;
-    const comparable = held !== undefined && held.revision === next.revision && held.tails === next.tails;
+    const comparable =
+      held !== undefined &&
+      held.revision === next.revision &&
+      held.tails === next.tails &&
+      (next.revision === 1 || held.context === context);
     const shared = comparable ? sharedStrings(frame.strings, held.strings) : 0;
     // Usually every order is where it was: compare whole columns, then decode only changed rows.
     const changed = comparable && held.count === count ? changedInPlace(next, shared, held) : undefined;
@@ -1480,7 +1491,7 @@ export class OrderRows {
     const pad = section.offset % 8;
     const copy = new ArrayBuffer(pad + section.length);
     new Uint8Array(copy, pad).set(new Uint8Array(frame.buffer, section.offset, section.length));
-    this.held = { ...orderWords(copy, { ...section, offset: pad }, count), strings: frame.strings?.copy() };
+    this.held = { ...orderWords(copy, { ...section, offset: pad }, count), strings: frame.strings?.copy(), context };
     this.rows = rows;
     return rows;
   }

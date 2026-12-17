@@ -360,7 +360,12 @@ export class OrderRows<Row> {
   /**
    * Undefined without an ORDERS section. `decode` builds row `i`, taking its strings from
    * `text`, an earlier row with byte-identical text, when given. Returns the previous
-   * array when every row is unchanged and in place.
+   * array when every row is unchanged and in place. Revision-0 rows name their market by
+   * index, so they are reused only against the same `context` (the market catalogue).
    */
-  read(frame: Frame, decode: (table: OrderTable, i: number, text: Row | undefined) => Row): Row[] | undefined;
+  read(
+    frame: Frame,
+    decode: (table: OrderTable, i: number, text: Row | undefined) => Row,
+    context?: unknown,
+  ): Row[] | undefined;
 }
