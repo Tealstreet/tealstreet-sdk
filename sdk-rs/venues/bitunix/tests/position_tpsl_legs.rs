@@ -207,7 +207,7 @@ fn settle_null_id(
         .iter()
         .find_map(|a| match a {
             Action::Http(r)
-                if r.url.ends_with("/tpsl/get_pending_orders") && r.method == Method::Get =>
+                if r.url.contains("/tpsl/get_pending_orders?") && r.method == Method::Get =>
             {
                 Some(r)
             }
@@ -261,6 +261,7 @@ fn null_id_position_stop_and_edit_resolve_from_pending_protection() {
         .expect("position TP/SL amend");
     let actions = settle_null_id(&mut e, write, 93, &pending.replace("43400", "43300"));
     assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 93, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+    assert_eq!(e.store().order("pos-tpsl").unwrap().price, 43300.0);
 }
 
 #[test]
@@ -346,4 +347,43 @@ fn positional_data_and_quoted_zero_do_not_authorize_position_identity_reads() {
         let actions = prepared_now(&mut e);
         assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 97, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
     }
+}
+
+#[test]
+fn typeless_pending_shape_requires_fresh_private_full_position_proof() {
+    let (mut e, socket) = startup();
+    let mut stop = protection(OrderType::StopLoss, 100000.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 98, stop, NO_TPSL);
+    reply(&mut e, write.id, NULL_ID_ACK);
+    let read = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+        .unwrap();
+    event(&mut e, socket, &WS_SL.replace("Sell", "BUY"));
+    // The REST schema has no type, side, or status and may carry a quantity.
+    reply(&mut e, read.id, SL_ONLY);
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 98, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+}
+
+#[test]
+fn incomplete_position_amend_ack_cannot_reuse_the_old_id() {
+    let (mut e, _) = with_full_stop(true);
+    e.handle(
+        101.,
+        Event::Command(Command::AmendOrder {
+            command: 99,
+            id: "pos-tpsl".into(),
+            price: Some(101000.0),
+            amount: None,
+        }),
+    );
+    let write = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+        .unwrap();
+    reply(&mut e, write.id, r#"{"code":0,"data":{},"msg":"Success"}"#);
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 99, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
 }

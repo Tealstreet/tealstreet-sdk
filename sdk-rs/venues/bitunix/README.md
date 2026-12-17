@@ -5,11 +5,14 @@
 The full-position place and modify endpoints can accept a write with code zero
 and explicit null order and client IDs. The serial command retains that
 acceptance while it reads pending TP/SL once on Primary with a five-second
-timeout. It returns an ID only when one explicitly open, full-position row
-matches the position, symbol, closing side and exactly the submitted triggers.
+timeout. A unique match must prove the full-position identity, closing side
+and exact submitted triggers. The [pending TP/SL list](https://www.bitunix.com/api-docs/futures/tp_sl/get_pending_tp_sl_order.html)
+does not document a type or side. A typeless row therefore needs a fresh
+private `POSITION_TPSL` update for the same ID with matching side and triggers.
 A row already matching before the write or overlapping writes on the same
 position cannot prove a change. An amend also
-requires the same trusted native ID as the original stop. Missing, ambiguous
+requires the same trusted native ID as the original stop. A successful read
+updates the baseline before the command completes. Missing, ambiguous
 or unreadable evidence leaves the command Unknown. The read never resends the
 write.
 

@@ -1961,6 +1961,9 @@ impl BitunixFutures {
                         self.debounce(cx, Axis::Orders);
                         return;
                     }
+                    if tpsl && !stale_timestamp {
+                        self.observe_position_protection(&o);
+                    }
                     // Capture the reconciled parent before CREATE can synthesize defaults.
                     let execution_parent = cx
                         .store
