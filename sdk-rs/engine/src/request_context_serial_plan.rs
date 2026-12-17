@@ -635,9 +635,15 @@ impl crate::engine::CoreCx<'_> {
                     .expect("validated serial journal")
                     .compact_serial(leg);
             }
-            owner
+        }
+        if context.operation() == Operation::Mutation {
+            self.io
+                .core
+                .request_contexts
+                .owner_entry_mut(plan.owner())
+                .expect("validated serial owner")
                 .leg_intents
-                .retain(|(intent_leg, _)| *intent_leg != leg);
+                .retain(|(intent_leg, _)| *intent_leg != context.leg());
         }
         let attempts = u64::from(next.attempts);
         let mut ids = self

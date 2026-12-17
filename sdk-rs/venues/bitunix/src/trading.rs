@@ -1909,25 +1909,13 @@ impl BitunixFutures {
             } else {
                 job.active_position = Some(PositionWrite {
                     position_id: target.position_id.clone(),
+                    original_id: target.original_id.clone(),
                     overlap: overlapping,
                     awaiting_readback: false,
                     witness: None,
                 });
             }
-            target.already_matched = self.account.native.values().any(|row| {
-                row.position_id == target.position_id
-                    && !row.attached
-                    && target
-                        .original_id
-                        .as_ref()
-                        .is_none_or(|id| id == &row.raw_id)
-                    && target.matches_triggers(
-                        row.tp,
-                        row.tp_stop.map(stop_value).unwrap_or_default(),
-                        row.sl,
-                        row.sl_stop.map(stop_value).unwrap_or_default(),
-                    )
-            });
+            target.already_matched = self.position_protection_matches(target);
         }
         let pending = Pending::Trade(Request {
             command,
@@ -2665,10 +2653,27 @@ impl BitunixFutures {
         self.end(cx, command, error);
     }
     /// The same call bytes under the resend Context, re-signed.
+    fn position_protection_matches(&self, target: &PositionProtection) -> bool {
+        self.account.native.values().any(|row| {
+            row.position_id == target.position_id
+                && !row.attached
+                && target
+                    .original_id
+                    .as_ref()
+                    .is_none_or(|id| id == &row.raw_id)
+                && target.matches_triggers(
+                    row.tp,
+                    row.tp_stop.map(stop_value).unwrap_or_default(),
+                    row.sl,
+                    row.sl_stop.map(stop_value).unwrap_or_default(),
+                )
+        })
+    }
+
     fn issue_resent(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
         let Request {
             command,
-            step,
+            mut step,
             slot,
             context,
             ..
@@ -2687,6 +2692,16 @@ impl BitunixFutures {
             body.clone(),
             self.options.testnet,
         );
+        if let Some(target) = &mut step.protection {
+            target.already_matched = self.position_protection_matches(target);
+            if let Some(live) = self.trading.live.get_mut(&command) {
+                live.telemetry_request = None;
+                if let Some(active) = &mut live.job.active_position {
+                    active.witness = None;
+                    active.awaiting_readback = false;
+                }
+            }
+        }
         let pending = Pending::Trade(Request {
             command,
             step,
@@ -3307,6 +3322,7 @@ impl BitunixFutures {
                     .telemetry_request
                     .is_some_and(|id| cx.http_was_released(id));
             if active.position_id != row.position_id.as_ref()
+                && active.original_id.as_deref() != Some(row.order_id.as_ref())
                 && !active
                     .witness
                     .as_ref()
@@ -3524,6 +3540,7 @@ struct NumericSuccess {
 
 struct PositionWrite {
     position_id: String,
+    original_id: Option<String>,
     overlap: bool,
     awaiting_readback: bool,
     witness: Option<ProtectionWitness>,

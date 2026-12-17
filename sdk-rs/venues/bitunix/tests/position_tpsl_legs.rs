@@ -503,3 +503,50 @@ fn pending_sibling_cancel_blocks_other_full_position_attribution() {
         );
     }
 }
+
+#[test]
+fn sparse_private_amend_update_vetoes_stale_typed_readback() {
+    let (mut e, socket) = with_full_stop(true);
+    e.handle(
+        101.,
+        Event::Command(Command::AmendOrder {
+            command: 102,
+            id: "pos-tpsl".into(),
+            price: Some(101000.0),
+            amount: None,
+        }),
+    );
+    let write = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+        .unwrap();
+    reply(&mut e, write.id, NULL_ID_ACK);
+    let read = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+        .unwrap();
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"pos-tpsl","status":"NEW","slPrice":"102000"}}"#,
+    );
+    reply(&mut e, read.id, &PROVEN_PENDING.replace("100000", "101000"));
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 102, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+}
+
+#[test]
+fn refused_attempt_private_evidence_does_not_prove_a_replacement() {
+    let (mut e, socket) = startup();
+    let mut stop = protection(OrderType::StopLoss, 100000.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 103, stop, NO_TPSL);
+    event(&mut e, socket, &WS_SL.replace("Sell", "BUY"));
+    reply(&mut e, write.id, r#"{"code":10007,"msg":"expired"}"#);
+    let replacement = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/place_order"))
+        .unwrap();
+    let actions = settle_null_id(&mut e, replacement, 103, SL_ONLY);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 103, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+}
