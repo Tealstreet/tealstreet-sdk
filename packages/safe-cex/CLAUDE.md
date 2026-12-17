@@ -119,12 +119,20 @@ Admission refusals include the top three role/read-class spenders in the precedi
 60 seconds, with request count, weight, charged milliseconds and distinct engine
 count. Closed roles distinguish page candle sources, frame-fed writers, account
 workers and public-only engines; engine identities never leave the ledger.
-The shared ledger coalesces engine/class/second counters and retains at most 128;
+The shared ledger coalesces writer/class/second cumulative snapshots and retains
+at most 128. Each writer retains only four counters; immutable snapshots make
+uncertain-commit replay idempotent and preserve the original handoff timestamp.
+Attribution uses a separate record and best-effort transaction in IndexedDB, so
+ledger quota failures cannot change enforcement and older clock writers cannot
+erase spend. Sparse persisted rows become dense, validated diagnostic data;
+summary failures cannot replace an admission refusal. The existing charge/refund
+signal is unchanged; attribution separately checks the actual transport handoff.
+
 `info_spend_truncated` marks an evicted counter until its window expires. Second
 buckets can age out up to one second early. These are recent physical sends, not
 an allocation of remaining debt: 429 resets and inherited legacy debt have no
-spender. Recovery retains the ledger belonging to the maximum-debt snapshot, preserving a
-sole cached ledger when fallback memory is empty. Cross-egress legacy inheritance
+spender. Recovery preserves a sole live ledger independently of normalized debt clocks;
+when both ledgers are live it retains the maximum-debt snapshot. Cross-egress legacy inheritance
 copies enforcement clocks only. A failed post-handoff persistence replays only the
 spend update, preserving the physical send without sending again. Eviction markers
 retain their expiry through backward clock steps.

@@ -866,13 +866,11 @@ it('does not repeat a physical send when its final admission transaction fails a
   const controller = new AbortController();
   const generation = await budget.wait(ORIGIN, ORDERS, Date.now() + 20_000, controller.signal, 'critical');
   const put = IDBObjectStore.prototype.put;
-  vi.spyOn(IDBObjectStore.prototype, 'put')
-    .mockImplementationOnce(function (this: IDBObjectStore, ...args) {
-      return put.apply(this, args);
-    })
-    .mockImplementationOnce(() => {
-      throw new DOMException('full', 'QuotaExceededError');
-    });
+  let clockWrites = 0;
+  vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, ...args) {
+    if (args[1] === ORIGIN && ++clockWrites === 2) throw new DOMException('full', 'QuotaExceededError');
+    return put.apply(this, args);
+  });
   const send = vi.fn(() => 42);
   expect(await budget.admitDispatch(ORIGIN, generation, Date.now() + 20_000, controller.signal, send)).toBe(42);
   await flushDatabase();
@@ -2357,6 +2355,7 @@ describe('storage recovery and refusal diagnostics', () => {
     await backend.update(ORIGIN, (state) => {
       state.spendTruncatedUntil = Date.now() + 60_000;
       state.spend = Array.from({ length: 128 }, (_, i) => ({
+        id: `fixture:${i}`,
         at: Date.now() - 1000,
         owner: 'account-worker',
         readClass: 'normal',
@@ -2411,5 +2410,132 @@ describe('storage recovery and refusal diagnostics', () => {
     expect(refusal).toMatchObject({
       admission: { info_spend_1_class: 'critical', info_spend_1_count: 1, info_spend_1_ms: 1200 },
     });
+  });
+  it('preserves sole live spend through recovery and a second outage after clocks tie', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const budget = client();
+    await budget.response(ORIGIN, 200, '');
+    failNextTransaction();
+    const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', Date.now() + 20_000, signal());
+    await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    await flushDatabase();
+    vi.setSystemTime(Date.now() + 30_000);
+    await budget.response(ORIGIN, 200, '');
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    const refused = () => budget.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
+    expect(await refused()).toMatchObject({ admission: { info_spend_1_count: 1 } });
+    failNextTransaction();
+    expect(await refused()).toMatchObject({ admission: { info_spend_1_count: 1 } });
+  });
+
+  it.each([0, 2000])(
+    'replays a committed diagnostic snapshot once with original handoff time (delay=%s)',
+    async (delay) => {
+      vi.spyOn(console, 'info').mockImplementation(() => undefined);
+      const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+      let replay = false;
+      const budget = new budgetModule.HyperliquidInfoBudget({
+        async update(key, change) {
+          const value = await backend.update(key, change);
+          if (replay) {
+            replay = false;
+            vi.setSystemTime(Date.now() + delay);
+            await backend.update(key, change);
+          }
+          return value;
+        },
+      });
+      const start = Date.now();
+      const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', start + 20_000, signal());
+      const send = vi.fn(() => {
+        replay = true;
+        return 42;
+      });
+      expect(await budget.admitDispatch(ORIGIN, grant, start + 20_000, signal(), send)).toBe(42);
+      await flushDatabase();
+      await budget.response(ORIGIN, 429, 'Retry-After: 30');
+      const refused = () => budget.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
+      expect(await refused()).toMatchObject({ admission: { info_spend_1_count: 1, info_spend_1_ms: 120 } });
+      vi.setSystemTime(start + 60_001);
+      await budget.response(ORIGIN, 429, 'Retry-After: 30');
+      expect(((await refused()) as { admission: object }).admission).not.toHaveProperty('info_spend_1_owner');
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('keeps sparse diagnostics harmless at prepare and dispatch refusal', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    const grant = await budget.wait(ORIGIN, '{}', Date.now() + 20_000, signal());
+    await backend.update(ORIGIN, (state) => {
+      state.spend = Array(10);
+    });
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    await expect(budget.wait(ORIGIN, '{}', Date.now() + 1000, signal())).rejects.toMatchObject({
+      cause: 'info_admission',
+    });
+    await expect(budget.admitDispatch(ORIGIN, grant, Date.now() + 1000, signal(), vi.fn())).rejects.toMatchObject({
+      cause: 'info_admission',
+    });
+  });
+
+  it('ledger quota failures do not degrade admission and old clock writes do not erase spend', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const budget = client();
+    const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', Date.now() + 20_000, signal());
+    await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    await flushDatabase();
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const database = await new Promise<IDBDatabase>((resolve) => {
+      const open = factory.open('safe-cex-hyperliquid-info-budget', 1);
+      open.onsuccess = () => resolve(open.result);
+    });
+    await new Promise<void>((resolve) => {
+      const tx = database.transaction('budgets', 'readwrite');
+      tx.objectStore('budgets').put({ nextAt: Date.now(), pausedUntil: 0, generation: 0, failures: 0 }, ORIGIN);
+      tx.oncomplete = () => resolve();
+    });
+    database.close();
+    expect(await backend.update(ORIGIN, (state) => state.spend?.[0]?.count)).toBe(1);
+    const put = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, ...args) {
+      if (String(args[1]).startsWith('diagnostic-spend:')) throw new DOMException('quota', 'QuotaExceededError');
+      return put.apply(this, args);
+    });
+    await spend(budget, 800);
+    expect(await backend.update(ORIGIN, (state, shared) => ({ shared, debt: state.nextAt - Date.now() }))).toEqual({
+      shared: true,
+      debt: 48_000,
+    });
+  });
+  it('counts one send when enforcement commits before its completion callback times out', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const budget = client();
+    const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', Date.now() + 20_000, signal(), 'critical');
+    const put = IDBObjectStore.prototype.put;
+    let clocks = 0;
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, ...args) {
+      if (args[1] === ORIGIN && ++clocks === 2) {
+        const tx = this.transaction;
+        const complete = tx.oncomplete!;
+        tx.oncomplete = (event) => {
+          setTimeout(() => complete.call(tx, event), 1700);
+        };
+      }
+      return put.apply(this, args);
+    });
+    const send = vi.fn(() => 42);
+    expect(await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), send)).toBe(42);
+    await flushDatabase();
+    await vi.advanceTimersByTimeAsync(1800);
+    await flushDatabase();
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    const refusal = await budget.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({ admission: { info_spend_1_count: 1 } });
+    expect(send).toHaveBeenCalledOnce();
   });
 });

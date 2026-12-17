@@ -1233,6 +1233,7 @@ const httpTransport = (
                       }
                     },
                     () => sent,
+                    () => physicalRequest,
                   ),
                 ),
                 signal,

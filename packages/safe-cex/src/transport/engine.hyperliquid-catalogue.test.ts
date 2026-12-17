@@ -244,3 +244,49 @@ it.each([
     },
   });
 });
+
+it('does not attribute a fetch that expires after ready before dispatch', async () => {
+  const { createEngineTransport } = await import('./engine');
+  const { prepareFetch } = await import('../../../../sdk-rs/hosts/wasm/js/managed-http.mjs');
+  const fetcher = vi.fn();
+  const raw: Transport = {
+    now: () => Date.now(),
+    setTimeout: (callback, ms) => setTimeout(callback, ms),
+    clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+    connect: vi.fn(),
+    request: vi.fn(),
+    prepareHttp: (request) => {
+      const prepared = prepareFetch(request, fetcher);
+      return {
+        bind(packet) {
+          const inner = prepared.bind(packet);
+          return {
+            ready: () => inner.ready(),
+            dispatch() {
+              expect(inner.ready()).toBe(true);
+              vi.setSystemTime(Date.now() + 1000);
+              return inner.dispatch();
+            },
+          };
+        },
+      };
+    },
+  };
+  const transport = createEngineTransport('hyperliquid', { key: '', secret: '' }, raw);
+  transports.push(transport);
+  const request = { ...packet(7, '{"type":"allMids"}'), timeoutMs: 1000 };
+  const prepared = await transport.prepareHttp!({ ...request, intent: 'public' });
+  const bound = prepared.bind(request);
+  expect(bound.ready()).toBe(true);
+  await expect(Promise.resolve().then(() => bound.dispatch())).rejects.toThrow('HTTP request cancelled by the engine');
+  expect(fetcher).not.toHaveBeenCalled();
+  await flush();
+  const { HyperliquidInfoBudget } = await import('./hyperliquidInfoBudget');
+  const budget = new HyperliquidInfoBudget();
+  await budget.response('https://api.hyperliquid.xyz', 429, 'Retry-After: 30');
+  const refusal = await budget
+    .wait('https://api.hyperliquid.xyz', '{}', Date.now() + 1000, new AbortController().signal)
+    .catch((error: unknown) => error);
+  expect(refusal).toMatchObject({ cause: 'info_admission' });
+  expect((refusal as { admission: object }).admission).not.toHaveProperty('info_spend_1_owner');
+});
