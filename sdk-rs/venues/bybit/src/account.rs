@@ -3818,8 +3818,10 @@ impl BybitLinear {
         // This category's rows and the cover its read proves, together: a symbol
         // whose rows changed after the read went out keeps them, and a newer
         // committed read of this category refuses this one whole.
+        // Public startup can degrade options, but an account order cover
+        // must still wait for every enabled product's order census.
         let account: Vec<&str> = self
-            .required_categories()
+            .categories()
             .into_iter()
             .map(Category::as_str)
             .collect();

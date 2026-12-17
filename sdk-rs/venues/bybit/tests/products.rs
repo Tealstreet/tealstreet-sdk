@@ -2097,3 +2097,50 @@ fn a_reconnected_option_feed_resubscribes_only_its_interest() {
     h.event(Event::WsOpened { socket: fresh });
     assert_eq!(option_tickers(&mut h), [format!("tickers.{PUT}")]);
 }
+
+#[test]
+fn degraded_option_catalog_cannot_shorten_an_account_orders_proof() {
+    use safe_cex_engine::wire::{section, sections};
+    let mut h = Harness::started(options(true));
+    h.respond("/v5/account/info", 200, support::ACCOUNT_INFO);
+    let failed = h
+        .requests
+        .iter()
+        .position(|r| r.url.contains("instruments-info") && r.url.contains("category=option"))
+        .unwrap();
+    let failed = h.requests.remove(failed);
+    h.reply(failed.id, 503, "upstream unavailable");
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, EMPTY);
+    }
+    h.command(Command::Venue {
+        command: 90,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: None,
+            token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+        },
+    });
+    for category in ["linear", "inverse"] {
+        while h.requests.iter().any(|r| {
+            r.url.contains("/v5/order/realtime") && r.url.contains(&format!("category={category}"))
+        }) {
+            respond(&mut h, "/v5/order/realtime", category, None, EMPTY);
+        }
+    }
+    assert!(
+        h.requests
+            .iter()
+            .any(|r| r.url.contains("/v5/order/realtime") && r.url.contains("category=option"))
+    );
+    assert!(
+        !sections(h.engine.snapshot_frame(h.now))
+            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, EMPTY);
+    }
+    assert!(
+        sections(h.engine.snapshot_frame(h.now))
+            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
+}
