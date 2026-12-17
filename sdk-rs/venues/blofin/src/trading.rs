@@ -680,7 +680,9 @@ fn lost_cancel_route<'s>(
             };
             let sibling = format!("{real}__{other}");
             let held = store.order(&sibling).is_some() || store.lost_order(&sibling).is_some();
-            if real.is_empty() || (held && !ids.contains(&sibling)) {
+            if real.is_empty()
+                || (held && !ids.contains(&sibling) && !ids.iter().any(|id| id == real))
+            {
                 return None;
             }
             1
@@ -1634,7 +1636,13 @@ impl Blofin {
                         );
                     }
                     scope = Some((family, market));
-                    listed_order = Some(order);
+                    if listed_order.is_none_or(|selected: &Order| {
+                        !cx.store
+                            .order(&selected.id)
+                            .is_some_and(|live| std::ptr::eq(live, selected))
+                    }) {
+                        listed_order = Some(order);
+                    }
                 }
             }
             let id = listed_order.map_or(id, |order| &order.id);
@@ -3202,13 +3210,12 @@ impl Blofin {
                 }
                 Command::CancelOrders { mut ids, .. } => {
                     for (old, new, _) in &self.trading.restored {
-                        if ids
-                            .iter()
-                            .any(|id| id.split("__").next() == Some(old.as_str()))
-                        {
+                        let old_match = |id: &String| id.split("__").next() == Some(old.as_str());
+                        if ids.iter().any(old_match) {
+                            ids.retain(|id| !old_match(id));
                             ids.extend(
                                 new.iter()
-                                    .filter(|n| !ids.contains(n))
+                                    .filter(|id| !ids.contains(id))
                                     .cloned()
                                     .collect::<Vec<_>>(),
                             );
@@ -4714,14 +4721,9 @@ impl Blofin {
                         });
                     }
                 }
-                let mut accepted: Vec<String> = items
+                let refused = items
                     .iter()
-                    .filter_map(|item: &BatchItem<'_>| match item {
-                        BatchItem::Accepted(id) => Some((*id).to_owned()),
-                        BatchItem::Native(_) => None,
-                    })
-                    .collect();
-                let refused = items.len() != accepted.len();
+                    .any(|item| matches!(item, BatchItem::Native(_)));
                 if *count > 1 && rows.iter().any(|row| !row.client_order_id.is_empty()) {
                     let mut aligned = vec![None; *count];
                     for (row, result) in rows.iter().zip(results) {
@@ -4758,14 +4760,22 @@ impl Blofin {
                             })
                         })
                         .collect();
-                    accepted = results
-                        .iter()
-                        .filter_map(|result| match result {
-                            ElementResult::Placed { order_ids } => order_ids.first().cloned(),
-                            _ => None,
-                        })
-                        .collect();
                 }
+                let mut accepted: Vec<_> = results
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, result)| {
+                        let ElementResult::Placed { order_ids } = result else {
+                            return None;
+                        };
+                        let caller = request
+                            .step
+                            .receipts
+                            .get(index)
+                            .map(|receipt| receipt.identity.clone());
+                        Some((order_ids.first()?.clone(), caller))
+                    })
+                    .collect();
                 // A failed envelope over all-accepted rows is a contradiction.
                 let contradiction = reply.code != "0" && !refused;
                 unproven |= contradiction;
@@ -4797,7 +4807,7 @@ impl Blofin {
                     let message = error.clone().unwrap_or_default();
                     let _ = cx.http_write_batch(context, &CODES, *count, &items, message, None);
                 }
-                for id in accepted {
+                for (id, caller) in accepted {
                     if restoring_protection {
                         job.restored_identities
                             .insert((inst_id.clone(), id.clone()));
@@ -4812,11 +4822,7 @@ impl Blofin {
                                 inst_id: inst_id.clone(),
                                 family: *family,
                                 store_ids: vec![],
-                                caller: request
-                                    .step
-                                    .receipts
-                                    .first()
-                                    .map(|receipt| receipt.identity.clone()),
+                                caller,
                                 filled: 0.0,
                                 filled_native: 0.0,
                             },

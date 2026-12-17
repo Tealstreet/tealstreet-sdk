@@ -398,35 +398,50 @@ fn a_cancel_of_the_stop_while_it_is_replaced_is_refused_visibly() {
 
 #[test]
 fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
-    let mut h = Harness::new();
-    partly_filled(&mut h);
-    edit_stop(&mut h, 56000.0);
-    let replacement = to_replacement(&mut h);
-    h.respond(replacement, REFUSED);
-    let restore = h.take("batch-orders");
-    let client = body(&restore)[0]["clientOrderId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    h.respond(
+    for reused in [false, true] {
+        let mut h = Harness::new();
+        partly_filled(&mut h);
+        let old_projection = h.e.store().order("12__stop_loss").unwrap().clone();
+        edit_stop(&mut h, 56000.0);
+        let replacement = to_replacement(&mut h);
+        h.respond(replacement, REFUSED);
+        let restore = h.take("batch-orders");
+        let client = body(&restore)[0]["clientOrderId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        h.respond(
         restore,
         &format!(r#"{{"code":"0","data":[{{"orderId":"13","clientOrderId":"{client}","code":"0","msg":null}}]}}"#),
     );
-    // A screen still showing the original cancels it by its old id.
-    h.handle(
-        h.now,
-        Event::Command(Command::CancelOrders {
-            command: 8,
-            ids: vec!["12__stop_loss".into()],
-        }),
-    );
-    h.collect();
-    let cancel = h.take("cancel-batch-orders");
-    assert!(
-        cancel.body.as_deref().unwrap().contains("\"13\""),
-        "{:?}",
-        cancel.body
-    );
+        h.e.store_mut().remove_orders(&["12", "12__stop_loss"]);
+        if reused {
+            let mut replacement = old_projection;
+            replacement.price += 100.0;
+            h.e.store_mut().set_orders(vec![replacement]);
+        }
+        // A screen still showing the original cancels it by its old id.
+        h.handle(
+            h.now,
+            Event::Command(Command::CancelOrders {
+                command: 8,
+                ids: vec!["12__stop_loss".into()],
+            }),
+        );
+        h.collect();
+        let cancel = h.take("cancel-batch-orders");
+        assert!(
+            cancel.body.as_deref().unwrap().contains("\"13\""),
+            "{:?}",
+            cancel.body
+        );
+        assert!(!cancel.body.as_deref().unwrap().contains(r#""12""#));
+        assert!(
+            h.pending
+                .iter()
+                .all(|request| !request.url.ends_with("/cancel-tpsl"))
+        );
+    }
 }
 
 /// A put-back the engine seals on a 408 or 5xx says its outcome is unknown,

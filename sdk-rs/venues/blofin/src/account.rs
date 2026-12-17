@@ -2545,7 +2545,7 @@ impl Blofin {
                                 | "partially_canceled"
                                 | "order_failed"
                         );
-                        if native && row.state == "effective" {
+                        if native && matches!(row.state.as_ref(), "effective" | "filled") {
                             self.note_protection_execution(&source);
                         }
                         let prior_id = if !row.algo_id.is_empty()
@@ -2692,9 +2692,14 @@ impl Blofin {
                         let mut orders = self.map_orders(cx, &row);
                         if native {
                             orders.retain(|order| {
-                                cx.store
-                                    .order(&order.id)
-                                    .is_none_or(|known| known.symbol == order.symbol)
+                                cx.store.order(&order.id).is_none_or(|known| {
+                                    known.symbol == order.symbol
+                                        || (!terminal
+                                            && matches!(
+                                                known.status,
+                                                OrderStatus::Closed | OrderStatus::Canceled
+                                            ))
+                                })
                             });
                         }
                         if filled.is_some_and(|qty| qty.0 == 0.0)
@@ -2839,13 +2844,19 @@ impl Blofin {
                             if self.order_terminal(cx.store, &order) {
                                 continue;
                             }
-                            if row.filled_size.0 < self.filled_native(&order.id)
-                                || cx.store.order(&order.id).is_some_and(|existing| {
-                                    matches!(
-                                        existing.status,
-                                        OrderStatus::Closed | OrderStatus::Canceled
-                                    ) || order.filled < existing.filled
-                                })
+                            let stored = cx.store.order(&order.id);
+                            let same_scope = stored.is_none_or(|existing| {
+                                existing.symbol == order.symbol
+                                    && terminal_family(existing) == terminal_family(&order)
+                            });
+                            if same_scope
+                                && (row.filled_size.0 < self.filled_native(&order.id)
+                                    || stored.is_some_and(|existing| {
+                                        matches!(
+                                            existing.status,
+                                            OrderStatus::Closed | OrderStatus::Canceled
+                                        ) || order.filled < existing.filled
+                                    }))
                             {
                                 continue;
                             }

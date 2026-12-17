@@ -3321,7 +3321,9 @@ fn owned_terminal_evidence_does_not_hide_the_same_native_id_on_another_market() 
                 btc.replace("live", "canceled")
             ));
         }
-        h.e.store_mut().remove_orders(&["91__stop_loss"]);
+        if rest {
+            h.e.store_mut().remove_orders(&["91__stop_loss"]);
+        }
         let eth = btc.replace("BTC-USDT", "ETH-USDT");
         if rest {
             h.handle(10_000.0, Event::TimerFired { timer: h.tick });
@@ -3384,6 +3386,82 @@ fn unowned_foreign_terminal_does_not_hide_a_new_native_projection() {
         assert_eq!(stop.symbol, "BTCUSDT");
         assert_eq!(stop.status, safe_cex_engine::model::OrderStatus::Open);
     }
+}
+
+#[test]
+fn conditional_can_reuse_a_terminal_ordinary_display_id() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    seed_order(&mut h, "91", "");
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"91","state":"canceled"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"91","orderType":"trigger","side":"buy","size":"4","triggerPrice":"55000","state":"live"}]}"#);
+    let order = h.e.store().order("91").unwrap();
+    assert_eq!(order.kind, safe_cex_engine::model::OrderType::Conditional);
+    assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Open);
+}
+
+#[test]
+fn raw_cancel_prefers_live_stop_and_accepts_both_legs_retained() {
+    for live_stop in [true, false] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        seed_distinct_bracket(&mut h, 91, 55000, 4);
+        let live = h.e.store().order("91__stop_loss").unwrap().clone();
+        h.e.store_mut()
+            .set_orders(if live_stop { vec![live] } else { vec![] });
+        assert!(h.e.store().lost_order("91__take_profit").is_some());
+        h.handle(
+            h.now,
+            Event::Command(Command::CancelOrders {
+                command: 8,
+                ids: vec!["91".into()],
+            }),
+        );
+        h.collect();
+        let cancel = h.take("cancel-tpsl");
+        let body: serde_json::Value =
+            serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body[0]["tpslId"], "91");
+    }
+}
+
+#[test]
+fn late_projection_of_second_placement_keeps_its_own_caller_identity() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    place(
+        &mut h,
+        r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":54000},{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":53000}]"#,
+    );
+    let placement = h.take("batch-orders");
+    let payload: serde_json::Value =
+        serde_json::from_str(placement.body.as_deref().unwrap()).unwrap();
+    let client = payload[1]["clientOrderId"].as_str().unwrap();
+    h.respond(
+        placement,
+        r#"{"code":"0","data":[{"orderId":"191","code":"0"},{"orderId":"192","code":"0"}]}"#,
+    );
+    h.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["192".into()],
+        }),
+    );
+    h.collect();
+    let cancel = h.take("cancel-batch-orders");
+    seed_order(&mut h, "192", &format!(r#","clientOrderId":"{client}""#));
+    h.respond(
+        cancel,
+        r#"{"code":"0","data":[{"orderId":"192","code":"0"}]}"#,
+    );
+    assert_eq!(
+        h.e.store().order("192").unwrap().status,
+        safe_cex_engine::model::OrderStatus::Canceled
+    );
 }
 
 #[test]
@@ -3478,69 +3556,71 @@ fn delayed_cancel_ack_cannot_cancel_a_reoccupied_projection() {
 }
 
 #[test]
-fn sparse_effective_frame_after_cancel_ack_fences_owed_restore() {
-    for (adding, same_market) in [(true, true), (false, true), (true, false), (false, false)] {
-        let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
-        let mut eth = instruments["data"][0].clone();
-        eth["instId"] = "ETH-USDT".into();
-        eth["baseCurrency"] = "ETH".into();
-        instruments["data"].as_array_mut().unwrap().push(eth);
-        let mut h = Harness::with_instruments(&instruments.to_string());
-        h.open_private();
-        h.seed();
-        if adding {
-            h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
-            place_full_position_tp(&mut h);
-            h.reply(
-                "cancel-tpsl",
-                r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
-            );
-        } else {
-            seed_distinct_bracket(&mut h, 91, 55000, 4);
-            seed_distinct_bracket(&mut h, 92, 54000, 5);
-            cancel_distinct_take_profits(&mut h, &[91, 92]);
-            h.reply(
+fn native_fill_states_after_cancel_ack_fence_owed_restore() {
+    for state in ["effective", "filled"] {
+        for (adding, same_market) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+            let mut eth = instruments["data"][0].clone();
+            eth["instId"] = "ETH-USDT".into();
+            eth["baseCurrency"] = "ETH".into();
+            instruments["data"].as_array_mut().unwrap().push(eth);
+            let mut h = Harness::with_instruments(&instruments.to_string());
+            h.open_private();
+            h.seed();
+            if adding {
+                h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+                place_full_position_tp(&mut h);
+                h.reply(
+                    "cancel-tpsl",
+                    r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
+                );
+            } else {
+                seed_distinct_bracket(&mut h, 91, 55000, 4);
+                seed_distinct_bracket(&mut h, 92, 54000, 5);
+                cancel_distinct_take_profits(&mut h, &[91, 92]);
+                h.reply(
                 "cancel-tpsl",
                 r#"{"code":"0","data":[{"tpslId":"91","code":"0"},{"tpslId":"92","code":"0"}]}"#,
             );
-        }
-        let market = if same_market { "BTC-USDT" } else { "ETH-USDT" };
-        let id = if adding { 91 } else { 92 };
-        if adding && same_market {
-            h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"ETH-USDT","tpslId":"91","side":"sell","size":"4","tpTriggerPrice":"65000","state":"live"}]}"#);
+            }
+            let market = if same_market { "BTC-USDT" } else { "ETH-USDT" };
+            let id = if adding { 91 } else { 92 };
+            if adding && same_market {
+                h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"ETH-USDT","tpslId":"91","side":"sell","size":"4","tpTriggerPrice":"65000","state":"live"}]}"#);
+                assert_eq!(
+                    h.e.store().order("91__take_profit").unwrap().symbol,
+                    "ETHUSDT"
+                );
+            }
+            let geometry = if same_market {
+                ""
+            } else {
+                r#","side":"sell","size":"4","slTriggerPrice":"54000""#
+            };
+            h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"{market}","tpslId":"{id}","state":"{state}"{geometry}}}]}}"#));
+            resume_after(&mut h, 1000.0);
+            if !adding {
+                h.reply(
+                    "order-tpsl",
+                    r#"{"code":"0","data":{"tpslId":"191","code":"0"}}"#,
+                );
+                resume_after(&mut h, 350.0);
+            }
             assert_eq!(
-                h.e.store().order("91__take_profit").unwrap().symbol,
-                "ETHUSDT"
+                h.pending
+                    .iter()
+                    .any(|request| request.url.ends_with("/order-tpsl")),
+                !same_market
             );
-        }
-        let geometry = if same_market {
-            ""
-        } else {
-            r#","side":"sell","size":"4","slTriggerPrice":"54000""#
-        };
-        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"{market}","tpslId":"{id}","state":"effective"{geometry}}}]}}"#));
-        resume_after(&mut h, 1000.0);
-        if !adding {
-            h.reply(
-                "order-tpsl",
-                r#"{"code":"0","data":{"tpslId":"191","code":"0"}}"#,
-            );
-            resume_after(&mut h, 350.0);
-        }
-        assert_eq!(
-            h.pending
-                .iter()
-                .any(|request| request.url.ends_with("/order-tpsl")),
-            !same_market
-        );
-        if same_market {
-            assert!(
-                h.failures
-                    .last()
-                    .unwrap()
-                    .message
-                    .contains("execution progress")
-            );
+            if same_market {
+                assert!(
+                    h.failures
+                        .last()
+                        .unwrap()
+                        .message
+                        .contains("execution progress")
+                );
+            }
         }
     }
 }
