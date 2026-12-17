@@ -3979,7 +3979,7 @@ const searchAutoStop = (
     };
     return noFit;
   };
-  if (!validPrice(near)) return none('noFit');
+  if (bindingFloor && !validPrice(near)) return none('noFit');
   // rounded toward the market, so the far bound is itself a tick
   const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
   const found = nearestOnly ? (fitsAt(near) ? near : null) : searchStopTick(near, far, tick, isLong, fitsAt, fromNear);
