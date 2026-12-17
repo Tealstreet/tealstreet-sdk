@@ -783,6 +783,25 @@ pub enum AutoStopNoneReason {
 #[serde(rename_all = "camelCase")]
 pub struct AutoStopNone {
     pub reason: AutoStopNoneReason,
+    /// TS: blockedBy. Why no stop fits, on `noFit` and `pastMaxLoss` (TEAL-736); `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<AutoStopBlock>,
+}
+
+/// TS: EnforcedRiskAutoStopBlock. What keeps the stop from sitting nearer: one tick past the
+/// market, or past the deepest entry on the side (a resting one or the order's own leg).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoStopBlock {
+    pub kind: AutoStopBlockKind,
+    pub price: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoStopBlockKind {
+    Market,
+    Entry,
 }
 
 /// TS: EnforcedRiskAutoStopRefused, without the tag.

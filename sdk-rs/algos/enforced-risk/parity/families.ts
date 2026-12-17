@@ -22,6 +22,12 @@ import {
   unknownBracketMessage,
 } from '../../../../packages/script-api-core/src/order/enforcedRisk';
 import { bookOut, buildBook, type BookSpec } from './book';
+import {
+  enforcedRiskBook,
+  limitEntry,
+  openPosition,
+  stopOrder,
+} from '../../../../packages/script-api-core/src/order/enforcedRisk.fixtures';
 import { genBook, genCandidate, genLegs } from './generate';
 
 /** One family: how to draw an input, and what the oracle answers for it. */
@@ -365,14 +371,63 @@ export const CORE_FAMILIES: Record<string, Family> = {
         book,
         side,
         price: Math.round((scene.center * (1 + (sign * rng.range(0.2, 8)) / 100)) / scene.tick) * scene.tick,
+        ...(rng.chance(0.45) ? { ownership: ownershipOf(rng, book) } : {}),
       };
     },
-    run: ({ book, side, price }: { book: BookSpec; side: PositionSide; price: number }) =>
-      bookOut(autoStopBook(buildBook(book), side, price)),
+    run: ({
+      book,
+      side,
+      price,
+      ownership,
+    }: {
+      book: BookSpec;
+      side: PositionSide;
+      price: number;
+      ownership?: Ownership;
+    }) => {
+      const built = buildBook(book);
+      return bookOut(autoStopBook(built, side, price, owned(built, { ownership })?.ownsEntryBracket));
+    },
   },
   autoStopOpening: {
     cases: 1500,
     input: (rng) => {
+      // TEAL-736: ordinary random books rarely reach a stuck bracket plus an oversized add.
+      // Scale the reviewer's book and vary ownership, partial fills and leg count in the default corpus.
+      if (rng.chance(0.25)) {
+        const scale = rng.pick([0.5, 1, 2]);
+        const side = PositionSide.Long;
+        const trader = rng.chance(0.5);
+        const partly = rng.pick(['e1', 'e2']);
+        const orders = [
+          stopOrder(side, 43_463.1, 0, { id: 'whole', close: true }),
+          limitEntry(side, 44_200, 0.5 * scale, { id: 'e1', stopLoss: 43_463.1 }),
+          limitEntry(side, 44_000, 0.538 * scale, { id: 'e2', stopLoss: 43_463.1 }),
+        ].map((order) => (!trader && order.id === partly ? { ...order, filled: 0.1 * scale } : order));
+        const { nativeRemaining: remaining, ...data } = enforcedRiskBook({
+          positions: [openPosition(side, 0.919 * scale, 44_512)],
+          orders,
+          referencePrice: 44_535,
+          maxLoss: { kind: 'amount', value: 1_729.2 * scale },
+          farthestBrackets: { long: 43_463.1 },
+        });
+        const book: BookSpec = {
+          ...data,
+          lotStep: 0.001 * scale,
+          hooks: { nativeRemaining: Object.fromEntries(orders.map((order) => [order.id, remaining(order)])) },
+        };
+        const count = rng.pick([1, 2, 3]);
+        const size = rng.pick([1.7, 5]) * scale * rng.range(1, 1.2);
+        return {
+          book,
+          side,
+          legs: Array.from({ length: count }, () => ({ price: 44_535, nativeSize: size / count, marketFilled: true })),
+          options: {
+            stopOrderId: 'whole',
+            ...(trader ? { ownership: { stops: ['whole'], entryOrders: [], entryIndexes: [] } } : {}),
+          },
+        };
+      }
       const book = withHostTerms(rng, genBook(rng));
       const side = sideOf(rng);
       const scene = sceneOf(book);

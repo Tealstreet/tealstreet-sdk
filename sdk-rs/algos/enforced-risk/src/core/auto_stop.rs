@@ -13,15 +13,16 @@ use super::budget::{first_tick_past, search_stop_tick, ungoverned_market};
 use super::decide::{decide_with_bracket_only, exposure_of, scale_legs};
 use super::exposure::{
     conversion_ready, costs_ready, covers_every_entry, entry_side_of, is_working_opening_order,
-    model_trade, side_position, sum_sizes, valid_price,
+    model_trade, side_position, sum_sizes, valid_or_undefined, valid_price,
 };
 use super::{EPSILON, LOSS_EPSILON, ModelOptions, SidePosition};
 use crate::settings::AccountPolicy;
 use crate::types::{
-    AutoStopAt, AutoStopNone, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt,
-    AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused, AutoStopRefused, Book, Candidate,
-    Decision, GateMode, Leg, Order, OrderExtra, OrderSide, OrderStatus, OrderStopScope, OrderType,
-    OwnsStop, PositionSide, Refusal,
+    AutoStopAt, AutoStopBlock, AutoStopBlockKind, AutoStopNone, AutoStopNoneReason,
+    AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused,
+    AutoStopRefused, Book, BracketEntry, Candidate, Decision, EntryHook, GateMode, Leg, Order,
+    OrderExtra, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType, OwnsEntryBracket,
+    OwnsStop, PositionSide, Refusal, ReservationRef, WorkingEntry,
 };
 
 /// The order id `autoStopPrice` gives the whole-position stop it walks when the side has none yet.
@@ -48,13 +49,14 @@ pub(crate) const TRADE_ROOM_REFUSALS: [Refusal; 4] = [
 ];
 
 /// `searchAutoStop`'s result: a `none` may carry the search's `nearest` tick (TS: NoFitAt), which
-/// stays inside the core.
+/// stays inside the core, and what blocked a nearer stop (TEAL-736), which does not.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SearchedAutoStop {
     Price(AutoStopAt),
     None {
         reason: AutoStopNoneReason,
         nearest: Option<f64>,
+        blocked_by: Option<AutoStopBlock>,
     },
     Refused(AutoStopRefused),
 }
@@ -64,12 +66,23 @@ impl SearchedAutoStop {
         SearchedAutoStop::None {
             reason,
             nearest: None,
+            blocked_by: None,
+        }
+    }
+
+    fn blocked_by(&self) -> Option<AutoStopBlock> {
+        match self {
+            SearchedAutoStop::None { blocked_by, .. } => blocked_by.clone(),
+            _ => None,
         }
     }
 }
 
-fn none_of(reason: AutoStopNoneReason) -> AutoStopOrRefused {
-    AutoStopOrRefused::None(AutoStopNone { reason })
+fn blocked_none(
+    reason: AutoStopNoneReason,
+    blocked_by: Option<AutoStopBlock>,
+) -> AutoStopOrRefused {
+    AutoStopOrRefused::None(AutoStopNone { reason, blocked_by })
 }
 
 fn with_legs(options: &AutoStopOpeningOptions, legs: Option<Vec<Leg>>) -> AutoStopOptions {
@@ -133,9 +146,12 @@ pub(crate) fn with_no_fit_reason(
         SearchedAutoStop::Price(_) => false,
     };
     // a search's `nearest` stays inside the core
+    let blocked_by = result.blocked_by();
     let bare = match result {
         SearchedAutoStop::Price(at) => AutoStopOrRefused::Price(at),
-        SearchedAutoStop::None { reason, .. } => none_of(reason),
+        SearchedAutoStop::None {
+            reason, blocked_by, ..
+        } => blocked_none(reason, blocked_by),
         SearchedAutoStop::Refused(refused) => AutoStopOrRefused::Refused(refused),
     };
     if !own_room {
@@ -146,7 +162,7 @@ pub(crate) fn with_no_fit_reason(
         .as_ref()
         .is_none_or(|legs| legs.is_empty())
     {
-        return none_of(AutoStopNoneReason::PastMaxLoss);
+        return blocked_none(AutoStopNoneReason::PastMaxLoss, blocked_by);
     }
     // whether the trade alone has room, not where its stop is: its nearest tick settles it
     let alone_options = AutoStopOptions {
@@ -156,8 +172,9 @@ pub(crate) fn with_no_fit_reason(
     match search_auto_stop(book, side, &alone_options, true, false) {
         SearchedAutoStop::None {
             reason: AutoStopNoneReason::NoFit,
+            blocked_by,
             ..
-        } => none_of(AutoStopNoneReason::PastMaxLoss),
+        } => blocked_none(AutoStopNoneReason::PastMaxLoss, blocked_by),
         _ => bare,
     }
 }
@@ -270,54 +287,143 @@ pub(crate) fn search_auto_stop(
     }
     let decisions: RefCell<Vec<(f64, Decision)>> = RefCell::new(Vec::new());
     let unknown_at: RefCell<Vec<f64>> = RefCell::new(Vec::new());
-    let fits_at = |price: f64| -> bool {
+    let fits_with = |price: f64,
+                     owns_stop: Option<&OwnsStop>,
+                     owns_entry_bracket: Option<&OwnsEntryBracket>|
+     -> (bool, Option<Decision>, bool) {
         if let Some(candidate) = &candidate {
             let priced = Candidate {
                 attached_stop: Some(price),
                 ..candidate.clone()
             };
             let decision = decide_with_bracket_only(
-                &auto_stop_book(book, side, price),
+                &auto_stop_book(book, side, price, owns_entry_bracket),
                 &priced,
                 GateMode::Cap,
                 true,
             )
             .decision;
             let fits = matches!(decision, Decision::Allow { .. } | Decision::Fits(_));
-            let mut decisions = decisions.borrow_mut();
-            match decisions.iter_mut().find(|(at, _)| same_key(*at, price)) {
-                Some(row) => row.1 = decision,
-                None => decisions.push((price, decision)),
-            }
-            return fits;
+            return (fits, Some(decision), false);
         }
         let model = model_trade(
-            &auto_stop_held(
-                book,
-                side,
-                price,
-                stop_order_id,
-                open,
-                options.owns_stop.as_ref(),
-            ),
+            &auto_stop_held(book, side, price, stop_order_id, open, owns_stop),
             side,
             policy,
             &position,
             &ModelOptions {
                 entry_brackets_at: Some(price),
-                entry_brackets_for: options.owns_entry_bracket.clone(),
+                entry_brackets_for: owns_entry_bracket.cloned(),
                 ..ModelOptions::default()
             },
         );
-        if model.unknown.is_some() {
+        let fits = covers_every_entry(&model)
+            && model.committed_loss.is_finite()
+            && model.committed_loss <= model.max_loss + LOSS_EPSILON;
+        (fits, None, model.unknown.is_some())
+    };
+    let fits_at = |price: f64| -> bool {
+        let (fits, decision, unknown) = fits_with(
+            price,
+            options.owns_stop.as_ref(),
+            options.owns_entry_bracket.as_ref(),
+        );
+        if let Some(decision) = decision {
+            let mut decisions = decisions.borrow_mut();
+            match decisions.iter_mut().find(|(at, _)| same_key(*at, price)) {
+                Some(row) => row.1 = decision,
+                None => decisions.push((price, decision)),
+            }
+        }
+        if unknown {
             let mut unknown_at = unknown_at.borrow_mut();
             if !unknown_at.iter().any(|at| same_key(*at, price)) {
                 unknown_at.push(price);
             }
         }
-        covers_every_entry(&model)
-            && model.committed_loss.is_finite()
-            && model.committed_loss <= model.max_loss + LOSS_EPSILON
+        fits
+    };
+    let near = first_tick_past(deepest, tick, is_long);
+    // The bound is named only where it is what binds (reviews of NX #11708 and #4348): with every
+    // stop and every entry bracket on the side at the nearest tick, the trader's and the ones the
+    // tighten cannot move (a partly filled or unread entry) too, it still loses more than the max.
+    // Where that fits, a stop or bracket left where it rests binds.
+    let fits_with_every_bracket = |price: f64| -> bool {
+        let Some(candidate) = &candidate else {
+            return fits_with(price, None, None).0;
+        };
+        let priced = Candidate {
+            attached_stop: Some(price),
+            ..candidate.clone()
+        };
+        let mut diagnostic = book.clone();
+        diagnostic.extra_entries = book.extra_entries.as_ref().map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    let brackets: Vec<f64> = entry
+                        .stop
+                        .flatten()
+                        .into_iter()
+                        .chain(entry.known_stops.clone().unwrap_or_default())
+                        .filter(|stop| valid_price(Some(*stop)))
+                        .collect();
+                    let looser = brackets.is_empty()
+                        || entry.bracket_unread
+                        || brackets.iter().any(|stop| {
+                            if is_long {
+                                *stop < price
+                            } else {
+                                *stop > price
+                            }
+                        });
+                    if entry.side == entry_side && !entry.close_only && looser {
+                        Rc::new(WorkingEntry {
+                            stop: Some(Some(price)),
+                            known_stops: Some(vec![price]),
+                            bracket_unread: false,
+                            ..WorkingEntry::clone(entry)
+                        })
+                    } else {
+                        entry.clone()
+                    }
+                })
+                .collect()
+        });
+        diagnostic.reservation_of = book.reservation_of.clone().map(|inner| {
+            let projected = diagnostic.extra_entries.clone().unwrap_or_default();
+            let originals = book.extra_entries.clone().unwrap_or_default();
+            Rc::new(move |entry: &Rc<WorkingEntry>| {
+                let original = projected
+                    .iter()
+                    .position(|row| Rc::ptr_eq(row, entry))
+                    .and_then(|index| originals.get(index))
+                    .unwrap_or(entry);
+                inner(original)
+            }) as EntryHook<Option<ReservationRef>>
+        });
+        let decision = decide_with_bracket_only(
+            &auto_stop_book_with(&diagnostic, side, price, None, true),
+            &priced,
+            GateMode::Cap,
+            true,
+        )
+        .decision;
+        // An unpriceable diagnostic cannot identify the binding price.
+        !matches!(decision, Decision::Refuse(ref refused) if refused.reason == Refusal::ExceedsMaxLoss)
+    };
+    let blocked_at = |at: f64| -> Option<AutoStopBlock> {
+        if at != near || fits_with_every_bracket(at) {
+            return None;
+        }
+        Some(AutoStopBlock {
+            kind: if deepest == reference {
+                AutoStopBlockKind::Market
+            } else {
+                AutoStopBlockKind::Entry
+            },
+            price: deepest,
+        })
     };
     // Only the price that decides the answer names why nothing fit; a gate refusal no size changes
     // is returned as the gate's, so the host shows the gate's own message and actions.
@@ -341,9 +447,9 @@ pub(crate) fn search_auto_stop(
         SearchedAutoStop::None {
             reason: Reason::NoFit,
             nearest: Some(at),
+            blocked_by: blocked_at(at),
         }
     };
-    let near = first_tick_past(deepest, tick, is_long);
     // rounded toward the market, so the far bound is itself a tick
     let far = if is_long {
         tick
@@ -539,8 +645,120 @@ pub(crate) fn guards_side(order: &Order, side: PositionSide) -> bool {
             }
 }
 
+fn entry_child_stops<'a>(book: &'a Book, side: PositionSide, order: &Order) -> Vec<&'a Rc<Order>> {
+    book.orders
+        .iter()
+        .filter(|child| {
+            child.parent_id.as_deref() == Some(order.id.as_str())
+                && child.symbol == book.ctx.market.symbol
+                && guards_side(child, side)
+                && valid_price(Some(child.price))
+        })
+        .collect()
+}
+
+/// TS: autoStopEntryBracketMovable. Whether the host's tighten moves a resting entry's own bracket
+/// with its stops (TEAL-736): unfilled, its attached stop shown (on its row or as a child stop row)
+/// and read. A host pricing an entry at the stop the tighten moved it to asks this.
+pub fn auto_stop_entry_bracket_movable(book: &Book, side: PositionSide, order: &Rc<Order>) -> bool {
+    let shown = valid_or_undefined(order.stop_loss).is_some()
+        || !entry_child_stops(book, side, order).is_empty();
+    if !shown
+        || book.bracket_stop_of.as_ref().map(|of| of(order)) == Some(Some(None))
+        || book.bracket_unread_of.as_ref().is_some_and(|of| of(order))
+        || book
+            .worst_fill_of
+            .as_ref()
+            .is_some_and(|of| of(order).is_some())
+    {
+        return false;
+    }
+    order.filled == 0.0
+}
+
+/// TS: movesEntryBracket. A movable entry bracket whose shown, reserved or known stop is looser
+/// than `price`.
+fn moves_entry_bracket(book: &Book, side: PositionSide, price: f64, order: &Rc<Order>) -> bool {
+    if !auto_stop_entry_bracket_movable(book, side, order) {
+        return false;
+    }
+    let reserved = book.bracket_stop_of.as_ref().and_then(|of| of(order));
+    let known = book
+        .known_stops_of
+        .as_ref()
+        .and_then(|of| of(order))
+        .unwrap_or_default();
+    valid_or_undefined(order.stop_loss)
+        .into_iter()
+        .chain(reserved.flatten())
+        .chain(known)
+        .chain(
+            entry_child_stops(book, side, order)
+                .into_iter()
+                .map(|child| child.price),
+        )
+        .any(|stop| {
+            valid_price(Some(stop))
+                && if side == PositionSide::Long {
+                    stop < price
+                } else {
+                    stop > price
+                }
+        })
+}
+
+/// TS: bracketLooserOrUnshown. An entry bracket the blame check moves: none shown or read, or one
+/// looser than `price`.
+fn bracket_looser_or_unshown(
+    book: &Book,
+    side: PositionSide,
+    price: f64,
+    order: &Rc<Order>,
+) -> bool {
+    let reserved = book.bracket_stop_of.as_ref().and_then(|of| of(order));
+    let known = book
+        .known_stops_of
+        .as_ref()
+        .and_then(|of| of(order))
+        .unwrap_or_default();
+    let brackets: Vec<f64> = valid_or_undefined(order.stop_loss)
+        .into_iter()
+        .chain(reserved.flatten())
+        .chain(known)
+        .filter(|stop| valid_price(Some(*stop)))
+        .collect();
+    brackets.is_empty()
+        || book.bracket_unread_of.as_ref().is_some_and(|of| of(order))
+        || brackets.iter().any(|stop| {
+            if side == PositionSide::Long {
+                *stop < price
+            } else {
+                *stop > price
+            }
+        })
+}
+
+type OriginalOf = Rc<dyn Fn(&Rc<Order>) -> Rc<Order>>;
+
+/// A hook the book lacks stays absent: some readers branch on whether the host supplied one.
+fn remapped<T: 'static>(
+    hook: &Option<OrderHook<T>>,
+    original: &OriginalOf,
+) -> Option<OrderHook<T>> {
+    hook.clone().map(|hook| {
+        let original = original.clone();
+        Rc::new(move |order: &Rc<Order>| hook(&original(order))) as OrderHook<T>
+    })
+}
+
 /// TS: autoStopTightened.
-pub(crate) fn auto_stop_tightened(book: &Book, side: PositionSide, price: f64) -> Book {
+pub(crate) fn auto_stop_tightened(
+    book: &Book,
+    side: PositionSide,
+    price: f64,
+    owns_entry_bracket: Option<&OwnsEntryBracket>,
+    every_entry: bool,
+) -> Book {
     let is_long = side == PositionSide::Long;
     let looser = |order: &Order| {
         !valid_price(Some(order.price))
@@ -551,31 +769,129 @@ pub(crate) fn auto_stop_tightened(book: &Book, side: PositionSide, price: f64) -
             }
     };
     let symbol = &book.ctx.market.symbol;
+    let entry_side = entry_side_of(side);
+    // each moved row answers the book's hooks as the row it replaced, its moved bracket aside
+    let mut originals: Vec<(Rc<Order>, Rc<Order>)> = Vec::new();
+    let mut moved_entries: Vec<Rc<Order>> = Vec::new();
     let orders = book
         .orders
         .iter()
         .map(|order| {
-            if &order.symbol == symbol && guards_side(order, side) && looser(order) {
-                Rc::new(Order {
+            if &order.symbol != symbol {
+                return order.clone();
+            }
+            if guards_side(order, side) && looser(order) {
+                let moved = Rc::new(Order {
                     price,
                     ..Order::clone(order)
-                })
-            } else {
-                order.clone()
+                });
+                originals.push((moved.clone(), order.clone()));
+                return moved;
             }
+            if !is_working_opening_order(order, entry_side, book.leg_of.as_ref()) {
+                return order.clone();
+            }
+            let moves = if every_entry {
+                bracket_looser_or_unshown(book, side, price, order)
+            } else {
+                !owns_entry_bracket.is_some_and(|owns| !(owns.0)(BracketEntry::Order(order)))
+                    && moves_entry_bracket(book, side, price, order)
+            };
+            if !moves {
+                return order.clone();
+            }
+            let moved = Rc::new(Order {
+                stop_loss: Some(price),
+                ..Order::clone(order)
+            });
+            originals.push((moved.clone(), order.clone()));
+            moved_entries.push(moved.clone());
+            moved
         })
         .collect();
+    if originals.is_empty() {
+        return book.clone();
+    }
+    let original: OriginalOf = Rc::new(move |order: &Rc<Order>| {
+        originals
+            .iter()
+            .find(|(moved, _)| Rc::ptr_eq(moved, order))
+            .map_or_else(|| order.clone(), |(_, original)| original.clone())
+    });
+    let moved_entries = Rc::new(moved_entries);
+    let is_moved_entry = {
+        let moved_entries = moved_entries.clone();
+        move |order: &Rc<Order>| moved_entries.iter().any(|moved| Rc::ptr_eq(moved, order))
+    };
+    let native_remaining = {
+        let inner = book.native_remaining.clone();
+        let original = original.clone();
+        Rc::new(move |order: &Rc<Order>| inner(&original(order))) as OrderHook<f64>
+    };
+    let bracket_stop_of =
+        (book.bracket_stop_of.is_some() || !moved_entries.is_empty()).then(|| {
+            let inner = book.bracket_stop_of.clone();
+            let original = original.clone();
+            let is_moved_entry = is_moved_entry.clone();
+            Rc::new(move |order: &Rc<Order>| {
+                if is_moved_entry(order) {
+                    Some(Some(price))
+                } else {
+                    inner.as_ref().and_then(|of| of(&original(order)))
+                }
+            }) as OrderHook<Option<Option<f64>>>
+        });
+    let bracket_unread_of = book.bracket_unread_of.clone().map(|inner| {
+        let original = original.clone();
+        let is_moved_entry = is_moved_entry.clone();
+        Rc::new(move |order: &Rc<Order>| !is_moved_entry(order) && inner(&original(order)))
+            as OrderHook<bool>
+    });
+    let known_stops_of = (book.known_stops_of.is_some() || !moved_entries.is_empty()).then(|| {
+        let inner = book.known_stops_of.clone();
+        let original = original.clone();
+        Rc::new(move |order: &Rc<Order>| {
+            if is_moved_entry(order) {
+                Some(vec![price])
+            } else {
+                inner.as_ref().and_then(|of| of(&original(order)))
+            }
+        }) as OrderHook<Option<Vec<f64>>>
+    });
     Book {
         orders,
+        native_remaining,
+        bracket_stop_of,
+        known_stops_of,
+        bracket_unread_of,
+        worst_fill_of: remapped(&book.worst_fill_of, &original),
+        entry_stop_replacement_of: remapped(&book.entry_stop_replacement_of, &original),
+        leg_of: remapped(&book.leg_of, &original),
         ..book.clone()
     }
 }
 
 /// TS: autoStopBook. The book an opening is priced on once the host's tighten has landed (TEAL-621).
+pub fn auto_stop_book(
+    book: &Book,
+    side: PositionSide,
+    price: f64,
+    owns_entry_bracket: Option<&OwnsEntryBracket>,
+) -> Book {
+    auto_stop_book_with(book, side, price, owns_entry_bracket, false)
+}
+
+/// TS: autoStopBookWith.
 // ports JS `!(a > b)`, which NaN satisfies
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
-pub fn auto_stop_book(book: &Book, side: PositionSide, price: f64) -> Book {
-    let tightened = auto_stop_tightened(book, side, price);
+fn auto_stop_book_with(
+    book: &Book,
+    side: PositionSide,
+    price: f64,
+    owns_entry_bracket: Option<&OwnsEntryBracket>,
+    every_entry: bool,
+) -> Book {
+    let tightened = auto_stop_tightened(book, side, price, owns_entry_bracket, every_entry);
     let Some(position) = side_position(book, side).filter(|position| position.native_size > 0.0)
     else {
         return tightened;
@@ -605,7 +921,7 @@ pub fn auto_stop_book(book: &Book, side: PositionSide, price: f64) -> Book {
     }
     let mut covered = 0.0;
     for order in &standalone {
-        let size = (book.native_remaining)(order);
+        let size = (tightened.native_remaining)(order);
         // an unreadable size is left to the gate, which refuses it as unknown
         if !(size.is_finite() && size >= 0.0) {
             return tightened;
@@ -645,7 +961,7 @@ pub fn auto_stop_book(book: &Book, side: PositionSide, price: f64) -> Book {
     });
     let mut orders = tightened.orders.clone();
     orders.push(remainder);
-    let inner = book.native_remaining.clone();
+    let inner = tightened.native_remaining.clone();
     Book {
         orders,
         native_remaining: Rc::new(move |order: &Rc<Order>| {
@@ -820,6 +1136,33 @@ pub fn auto_stop_opening(
     } else {
         floor_lots - 1.0
     };
+    // The refusal promises even the smallest size fails: blame that size, not the full request.
+    // A stuck bracket can refuse every size while a large request also exceeds the entry bound.
+    let smallest_no_fit = || {
+        let smallest = scaled(1.0);
+        let smallest_size = smallest
+            .iter()
+            .fold(0.0, |total, leg| total + leg.native_size);
+        if smallest_size >= requested_size * (1.0 - 1e-9) {
+            return whole.clone();
+        }
+        let why = with_no_fit_reason(
+            book,
+            side,
+            &with_legs(options, Some(smallest.clone())),
+            at(&smallest, false, false),
+        );
+        let blocked_by = match why {
+            AutoStopOrRefused::None(none) if none.reason == AutoStopNoneReason::NoFit => {
+                none.blocked_by
+            }
+            _ => None,
+        };
+        AutoStopOpening::None(AutoStopNone {
+            reason: AutoStopNoneReason::NoFit,
+            blocked_by,
+        })
+    };
     let largest = |nearest_only: bool| -> Option<Sized> {
         let mut lo = from_lots;
         let mut hi = to_lots;
@@ -864,7 +1207,11 @@ pub fn auto_stop_opening(
         legs: best_legs,
     }) = found
     else {
-        return if closing > 0.0 { close_only() } else { whole };
+        return if closing > 0.0 {
+            close_only()
+        } else {
+            smallest_no_fit()
+        };
     };
     let sent_size = best_legs
         .iter()

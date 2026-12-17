@@ -1025,6 +1025,11 @@ entries } }` names every entry the trader can cancel (working rows and
   host has folded it yet; a missing record stays missing (an unread entry
   still refuses). The host still folds the new stop into its durable record
   when it sends the amend.
+The TEAL-479/512 absent-capability digest baseline includes TEAL-736's exact-world
+correction for duplicate known-bracket evidence. Both 40k seeds were compared
+against the old core and a control containing only that correction; new admits
+were bounded by the independent venue walk before refreshing the digests.
+
 - **An accepted replacement can resolve an unread entry stop (TEAL-479).**
   The host supplies `entryStopReplacementOf(row)` with `scope: 'order'` and
   `replacesPrevious: true` only when no older attached stop, including one
@@ -1515,7 +1520,8 @@ outward. Rules worth knowing:
   `autoStopOwns`/`autoStopHeld` and the walk's `modelTrade`: a merge that
   drops it there still typechecks and silently owns every stop again (CHANGES
   of 6e1398c2). An opening (`candidateLegs`) is priced on `autoStopBook`,
-  which reads neither option yet and moves every looser guarding stop.
+  which reads `ownsEntryBracket` but not `ownsStop`: it moves every looser
+  guarding stop, and the host puts back what it does not own.
 - **The max loss is frozen per side at trade open** (`book.frozenMaxLoss`,
   stored by the host as `trade.enforcedRiskAutoStopFrozen` through
   `frozenMaxLossFor`). A frozen value applies only while its recorded
@@ -1567,7 +1573,25 @@ outward. Rules worth knowing:
   by one factor; the host sends that size with the price as its stop and says
   it was sized down. `liquidation` and `unknown` are never sized down: the
   first does not depend on size, the second cannot be priced. The search is
-  bounded (`MAX_AUTO_STOP_CAP_PROBES`) and refuses past it.
+  bounded (`MAX_AUTO_STOP_CAP_PROBES`) and refuses past it. **A `noFit` or
+  `pastMaxLoss` answer says why** (`blockedBy`, TEAL-736): the stop can sit no
+  nearer than one tick past the market (`market`) or past the deepest entry on
+  the side (`entry`, a resting one or the order's own leg), and even there the
+  loss is over the max. `pastMaxLoss` takes it from the search without the
+  order. No other reason carries it, so a host can word the refusal from it.
+  When no smaller order fits, `noFit` takes its `blockedBy` from one lot per
+  leg, not the full request: a large add can exceed the entry bound even when
+  an unmoved bracket is what refuses the smallest size (TEAL-736 review).
+  **It names the bound only where the bound binds**: with every stop and entry
+  bracket on the side at that tick, the trader's and the ones the tighten
+  cannot move (a partly filled, unread or removed bracket) too, the trade
+  still loses more than the max. The probe always runs, owned or not
+  (`autoStopBookWith(..., everyEntry)`). Where it fits, a stop or bracket left
+  where it rests binds, and `blockedBy` is absent: named, it read as "move the
+  entry nearer", which only made each fill nearer its unmoved bracket
+  (reviews of NX #11708 and #4348).
+  Reserved `extraEntries` also carry the diagnostic price, with reservation identity preserved;
+  ordinary admission leaves their terms untouched. An unpriceable diagnostic names no bound.
 - **An opening is priced by the gate itself (TEAL-621).** With
   `candidateLegs`, each searched price asks the gate's own decision
   (`decideOpening` with `exactOpening`) whether the order fits on
@@ -1579,7 +1603,20 @@ outward. Rules worth knowing:
   (`stopScope: 'position'`, a Bybit Partial) and they leave part of the
   position uncovered, it also holds a reduce-only stop at the price for the
   rest (`AUTO_STOP_REMAINDER_ORDER_ID`): NX's pre-entry tighten places that gap
-  stop before the send (TEAL-563). Without it every add on such a side was
+  stop before the send (TEAL-563). **It also moves the attached stop of every
+  working entry `ownsEntryBracket` admits** (all, when omitted), as the host's
+  tighten amends it (TEAL-736): unfilled, its bracket read and not removed, and
+  carrying a bracket looser than the price. The first three are
+  `autoStopEntryBracketMovable`, exported so a host that prices an own entry
+  at the stop its row shows moves exactly the entries this does. The moved entry answers
+  `bracketStopOf` and `knownStopsOf` with the price. The exact walk counts
+  duplicate known stops as the same resolved bracket;
+  a distinct known price still prevents listing those worlds. A child-only bracket
+  supplies its valid same-market trigger for both eligibility and the price comparison.
+  Left at the old stop, the gate priced every resting entry at it and whole-position pricing took that
+  farthest bracket, so an add on a side whose entries rest was refused at
+  every size although the tighten moved them (a 0.919 BTC long with 1.04 BTC
+  resting needed +75). Without it every add on such a side was
   refused `notFullyStopped` at every price, so the host never reached its
   gap-stop branch. A side with no stop yet, a whole stop, or a stop of any
   other scope gets nothing, as the host places nothing there.

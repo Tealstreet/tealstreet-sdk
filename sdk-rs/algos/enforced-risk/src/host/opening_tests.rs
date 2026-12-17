@@ -192,7 +192,8 @@ fn a_deep_resting_entry_is_set_aside() {
     assert!(matches!(
         auto_stop_price(&book, PositionSide::Long, &AutoStopOptions::default()),
         AutoStopOrRefused::None(AutoStopNone {
-            reason: AutoStopNoneReason::NoFit | AutoStopNoneReason::PastMaxLoss
+            reason: AutoStopNoneReason::NoFit | AutoStopNoneReason::PastMaxLoss,
+            ..
         })
     ));
     assert!(!past_max_loss_alone(&book, PositionSide::Long));
@@ -215,7 +216,8 @@ fn a_stop_limit_does_not_hide_a_position_past_its_max_loss() {
     assert!(matches!(
         auto_stop_price(&book, PositionSide::Long, &AutoStopOptions::default()),
         AutoStopOrRefused::None(AutoStopNone {
-            reason: AutoStopNoneReason::Unknown | AutoStopNoneReason::PastMaxLoss
+            reason: AutoStopNoneReason::Unknown | AutoStopNoneReason::PastMaxLoss,
+            ..
         })
     ));
     assert!(past_max_loss_alone(&book, PositionSide::Long));
@@ -495,7 +497,7 @@ fn a_tightened_book_puts_the_traders_stops_back() {
         vec![ours, theirs],
     );
     let price = 59_000.0;
-    let core = auto_stop_book(&book, PositionSide::Long, price);
+    let core = auto_stop_book(&book, PositionSide::Long, price, None);
     let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, T0);
     // the core moves both looser stops; only its own keeps the move
     assert!(
