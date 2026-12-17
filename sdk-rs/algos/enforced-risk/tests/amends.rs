@@ -142,7 +142,7 @@ fn reservation_book(
 }
 
 #[test]
-fn teal_695_known_single_term_closers_pass_without_a_snap() {
+fn closer_admission_depends_on_which_stops_can_cover_delayed_entries() {
     for side in [PositionSide::Long, PositionSide::Short] {
         for (stops, entries, from, to) in [
             (
@@ -176,6 +176,11 @@ fn teal_695_known_single_term_closers_pass_without_a_snap() {
                     matches!(
                         decision,
                         StopEditDecision::Allow(StopEditAllow { warning: None })
+                            if entries.len() == 1
+                    ) || matches!(
+                        decision,
+                        StopEditDecision::Refuse(_) | StopEditDecision::Snap(_)
+                            if entries.len() > 1
                     ),
                     "{side:?}: {decision:?}"
                 );
@@ -185,13 +190,9 @@ fn teal_695_known_single_term_closers_pass_without_a_snap() {
 }
 
 #[test]
-fn teal_695_rule_b_crossing_requires_indivisible_fills_and_no_strand() {
+fn rule_b_refuses_when_an_unconfirmed_market_send_can_miss_a_stop() {
     for side in [PositionSide::Long, PositionSide::Short] {
-        for (bracket, size, allowed) in [
-            (Some(80.0), 0.5, true),
-            (None, 0.5, false),
-            (Some(80.0), 1.0, false),
-        ] {
+        for (bracket, size) in [(Some(80.0), 0.5), (None, 0.5), (Some(80.0), 1.0)] {
             let mut book = reservation_book(
                 side,
                 &[("immediate", 101.0, 0.0, None), ("edit", 90.0, 0.0, None)],
@@ -217,9 +218,8 @@ fn teal_695_rule_b_crossing_requires_indivisible_fills_and_no_strand() {
                 reduce_only: Some(true),
             };
             let decision = decide_stop_edit(&book, side, &edit, AmendMode::Refuse);
-            assert_eq!(
-                matches!(decision, StopEditDecision::Allow(_)),
-                allowed,
+            assert!(
+                matches!(decision, StopEditDecision::Refuse(_)),
                 "{side:?}: {decision:?}"
             );
         }
@@ -298,5 +298,61 @@ fn teal_695_uncertain_terms_and_duplicate_sends_do_not_gain_admission() {
             decide_stop_edit(&duplicate, side, &edit, AmendMode::Refuse),
             StopEditDecision::Allow(_)
         ));
+    }
+}
+
+#[test]
+fn a_late_entry_can_miss_the_closer_stop_and_still_hit_the_original_stop() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        for market_send in [false, true] {
+            for fallback in [None, Some(20.0)] {
+                // Replay a whole stop against a one-lot position and a half-lot
+                // that lands after the closer stop has fired. The fallback, if
+                // present, is a standing reduce-only stop that survives flat.
+                let loss = |stop: f64, landing: f64| {
+                    let distance = |entry: f64, exit: f64| {
+                        (reflected(side, entry) - reflected(side, exit)).abs()
+                    };
+                    distance(100.0, stop)
+                        + 0.5
+                            * if landing >= stop {
+                                distance(landing, stop)
+                            } else {
+                                fallback.map_or(f64::INFINITY, |exit| distance(landing, exit))
+                            }
+                };
+                assert!(loss(85.0, 90.0) < loss(70.0, 90.0));
+                assert!(loss(85.0, 80.0) > loss(70.0, 80.0));
+
+                let mut stops = vec![("edit", 70.0, 0.0, None)];
+                if let Some(fallback) = fallback {
+                    stops.push(("fallback", fallback, 0.0, None));
+                }
+                let mut book =
+                    reservation_book(side, &stops, &[("pending", 90.0, 0.5, None)], 100.0);
+                if market_send {
+                    let entry = Rc::make_mut(&mut book.extra_entries.as_mut().unwrap()[0]);
+                    entry.market_filled = true;
+                    entry.price = 100.0;
+                }
+                for mode in [AmendMode::Refuse, AmendMode::Snap] {
+                    let edit = StopEdit {
+                        order_id: "edit".into(),
+                        from_price: reflected(side, 70.0),
+                        to_price: reflected(side, 85.0),
+                        from_native_size: None,
+                        to_native_size: None,
+                        reduce_only: Some(true),
+                    };
+                    assert!(
+                        matches!(
+                            decide_stop_edit(&book, side, &edit, mode),
+                            StopEditDecision::Refuse(_)
+                        ),
+                        "{side:?} {mode:?} {market_send} {fallback:?}"
+                    );
+                }
+            }
+        }
     }
 }

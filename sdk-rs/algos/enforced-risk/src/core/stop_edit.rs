@@ -451,6 +451,7 @@ fn exact_key(world: &ExactWorld, common: &[String]) -> String {
     serde_json::json!([
         world.kept,
         world.order,
+        world.landings,
         scopes,
         match world.drop {
             super::exact::ExactDrop::None => "none",
@@ -486,6 +487,7 @@ fn exactly_admits(book: &Book, side: PositionSide, edit: &StopEdit, budget: &Exa
             stop_override: Some(&stop_override(edit, true, edit.from_price)),
             budget: Some(budget),
             closer_terms: same_size_closer(side, edit),
+            other_trigger: Some(edit.to_price),
             ..ExactOptions::default()
         },
     );
@@ -498,6 +500,7 @@ fn exactly_admits(book: &Book, side: PositionSide, edit: &StopEdit, budget: &Exa
             stop_override: Some(&stop_override(edit, false, edit.to_price)),
             budget: Some(budget),
             closer_terms: same_size_closer(side, edit),
+            other_trigger: Some(edit.from_price),
             ..ExactOptions::default()
         },
     );
@@ -505,7 +508,8 @@ fn exactly_admits(book: &Book, side: PositionSide, edit: &StopEdit, budget: &Exa
         return false;
     };
     let Some(was) = was else {
-        return !now.worlds.is_empty()
+        return !(same_size_closer(side, edit) && has_pending_entry(book, side))
+            && !now.worlds.is_empty()
             && now
                 .worlds
                 .iter()
@@ -546,7 +550,7 @@ fn exactly_admits(book: &Book, side: PositionSide, edit: &StopEdit, budget: &Exa
             return false;
         };
         if world.loss.is_finite() {
-            if world.loss <= max_loss + LOSS_EPSILON {
+            if world.landings.is_empty() && world.loss <= max_loss + LOSS_EPSILON {
                 return true;
             }
             return paired.iter().all(|old| {
@@ -582,7 +586,11 @@ fn exactly_admits(book: &Book, side: PositionSide, edit: &StopEdit, budget: &Exa
             })
             && world.closed
                 <= math_max(
-                    max_loss,
+                    if world.landings.is_empty() {
+                        max_loss
+                    } else {
+                        f64::NEG_INFINITY
+                    },
                     paired
                         .iter()
                         .fold(f64::INFINITY, |loss, old| math_min(loss, old.closed)),
@@ -1861,6 +1869,15 @@ fn with_fallback(
     decision
 }
 
+fn has_pending_entry(book: &Book, side: PositionSide) -> bool {
+    book.extra_entries.iter().flatten().any(|entry| {
+        entry.side == entry_side_of(side)
+            && !entry.close_only
+            && !entry.filled
+            && entry.native_size != 0.0
+    })
+}
+
 fn same_size_closer(side: PositionSide, edit: &StopEdit) -> bool {
     size_change(edit) == SizeChange::Same
         && if side == PositionSide::Long {
@@ -1881,6 +1898,30 @@ pub fn decide_stop_edit(
     let AccountPolicy::Enforced(policy) = &book.policy else {
         return decision;
     };
+    if matches!(
+        decision,
+        StopEditDecision::Allow(_) | StopEditDecision::Snap(_)
+    ) && !not_enforced_market(&book.ctx.market)
+        && same_size_closer(side, edit)
+        && has_pending_entry(book, side)
+        && book.reference_price.is_some_and(|reference| {
+            if side == PositionSide::Long {
+                edit.to_price < reference
+            } else {
+                edit.to_price > reference
+            }
+        })
+        && !exactly_admits(book, side, edit, &ExactBudget::fresh())
+    {
+        decision = refuse_edit(
+            StopEditRefusal::BeyondLastStop,
+            risk_refusal(StopEditRefusal::BeyondLastStop, None),
+            SizeChange::Same,
+            true,
+            false,
+        );
+    }
+
     if not_enforced_market(&book.ctx.market)
         || !book.positions_loaded
         || !valid_price(book.reference_price)
