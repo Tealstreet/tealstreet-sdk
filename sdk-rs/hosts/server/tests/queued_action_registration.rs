@@ -46,6 +46,7 @@ async fn cancellation_binding(pending: bool) {
                 "fixture-owner",
                 vec![(account.clone(), 999)],
             );
+            registry.bind_resume_proof("fixture-resume", "fixture-proof");
             let (out, mut sent, _) = Out::channel(1024);
             let identity = Identity {
                 user: Some("fixture-owner".into()),
@@ -63,6 +64,10 @@ async fn cancellation_binding(pending: bool) {
             );
             let _verification_completions = session.take_verified();
             session.open().await;
+            session
+                .handle(r#"{"t":"resume","d":{"resumeProof":"fixture-proof"}}"#)
+                .await
+                .unwrap();
             session
                 .handle(&json!({"t":"init","d":init}).to_string())
                 .await

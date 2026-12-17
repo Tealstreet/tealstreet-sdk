@@ -226,15 +226,17 @@ async fn parked_aliases_require_fresh_admission_under_the_same_verified_user() {
     )
     .await;
     let account = original.joined["first"].account.clone();
-    let resume = original.resume_id.clone();
+    let (resume, proof) = (original.resume_id.clone(), original.resume_proof.clone());
     original.close();
     let (mut foreign, _sent) = user_session(f.registry.clone(), "bob");
     foreign.identity.resume_from = Some(resume.clone());
     foreign.open().await;
+    foreign.present_resume_proof(&proof).await;
     assert!(foreign.joined.is_empty());
     let (mut resumed, _sent) = user_session(f.registry.clone(), "alice");
     resumed.identity.resume_from = Some(resume);
     resumed.open().await;
+    resumed.present_resume_proof(&proof).await;
     assert!(
         resumed.joined.is_empty(),
         "DELEGATED cannot resume without a fresh handover"

@@ -189,7 +189,7 @@ async fn reconnect_after_retirement(disposed_before_close: bool) {
             let completed = verified.recv().await.unwrap();
             first.verification_completed(completed).await.unwrap();
             let original = first.joined["acct"].account.clone();
-            let resume_id = first.resume_id.clone();
+            let (resume_id, proof) = (first.resume_id.clone(), first.resume_proof.clone());
             assert!(registry.holds(&original, first.socket));
 
             tokio::time::pause();
@@ -230,6 +230,7 @@ async fn reconnect_after_retirement(disposed_before_close: bool) {
             let (mut reconnect, mut sent) = user_session(registry.clone(), "alice");
             reconnect.identity.resume_from = Some(resume_id);
             reconnect.open().await;
+            reconnect.present_resume_proof(&proof).await;
             let session: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
             assert_eq!(session["t"], "session");
             assert_eq!(session["d"]["resumed"], false);
