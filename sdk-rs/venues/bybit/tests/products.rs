@@ -2171,6 +2171,8 @@ fn invalid_orders_response_categories_cannot_complete_account_proof() {
         r#"{"retCode":0,"retMsg":"OK","result":{"category":null,"list":[]}}"#,
         r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"category":"linear","symbol":"BTCUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#,
         r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"category":null,"symbol":"BTCUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTCUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"category":"option","symbol":"BTCUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#,
     ] {
         let mut h = ready(true);
         while h.has_request("/v5/order/realtime") {

@@ -1819,8 +1819,15 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     self.deliver(Outgoing::Frame(Arc::from(trimmed.as_slice())));
                     return;
                 }
-                let segments = segment_frame(&frame, limit)
-                    .or_else(|| segment_frame(trimmed.as_deref()?, limit));
+                let mut segments = segment_frame(&frame, limit);
+                if let Some(trimmed) = trimmed.as_deref()
+                    && let Some(without_proof) = segment_frame(trimmed, limit)
+                    && segments
+                        .as_ref()
+                        .is_none_or(|with_proof| without_proof.len() < with_proof.len())
+                {
+                    segments = Some(without_proof);
+                }
                 match segments {
                     Some(segments) => {
                         eprintln!(
@@ -4082,6 +4089,58 @@ mod tests {
             panic!("peer missed the orders delta");
         };
         assert_eq!(&*delta, snapshot);
+        assert!(!*canceled.borrow());
+    }
+
+    #[test]
+    fn oversized_proof_uses_fewer_segments_when_that_preserves_delivery() {
+        use safe_cex_engine::wire::{FrameWriter, section};
+
+        let mut writer = FrameWriter::new(Vec::new(), 0.);
+        writer.begin(section::ORDERS);
+        let order = writer.string("order");
+        writer.u32(order);
+        writer.f64s([0.; 16]);
+        writer.end();
+        writer.begin(section::ORDERS_READ);
+        writer.u32(0);
+        writer.end();
+        writer.begin(section::ORDERS_READ_TOKEN);
+        let token = writer.string("01234567-89ab-4def-8123-456789abcdef-000000000001");
+        writer.u32s([token, 1, 0]);
+        writer.end();
+        for kind in [section::BALANCE, section::TICKERS] {
+            writer.begin(kind);
+            writer.f64s([0.; 16]);
+            writer.end();
+        }
+        let frame = writer.finish();
+        let trimmed = safe_cex_engine::wire::without_orders_read_tokens(&frame).unwrap();
+        let max = (1..trimmed.len())
+            .find(|&max| {
+                segment_frame(&trimmed, max).is_some_and(|parts| parts.len() == 2)
+                    && segment_frame(&frame, max).is_some_and(|parts| parts.len() == 3)
+            })
+            .expect("proof needs three queue slots and the mandatory data needs two");
+        let mut actor = stub_account(max);
+        let (mut frames, canceled) = peer(&mut actor, 1);
+        let outgoing = &actor.peers[&1].outgoing;
+        let queued = outgoing.capacity() - 2;
+        for _ in 0..queued {
+            outgoing.try_send(Outgoing::Text("queued".into())).unwrap();
+        }
+        actor.broadcast(Outgoing::Frame(frame.into()));
+        for _ in 0..queued {
+            assert!(matches!(frames.try_recv(), Ok(Outgoing::Text(_))));
+        }
+        let parts: Vec<_> = (0..2)
+            .map(|_| match frames.try_recv().unwrap() {
+                Outgoing::Frame(frame) => frame,
+                _ => panic!("peer missed an orders delta segment"),
+            })
+            .collect();
+        let parts: Vec<_> = parts.iter().map(AsRef::as_ref).collect();
+        assert_eq!(sections_of(&parts), sections_of(&[&trimmed]));
         assert!(!*canceled.borrow());
     }
 

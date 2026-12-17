@@ -3263,7 +3263,12 @@ impl BybitLinear {
                     }
                     return;
                 }
-                if !self.read_row_trades(&row.category, &row.symbol) {
+                if !self.owns_symbol(&row.symbol)
+                    || !self.read_row_trades(&row.category, &row.symbol)
+                    || (self.variant.is_spot()
+                        && Category::for_symbol(&row.symbol) == Category::Option)
+                {
+                    *invalid = true;
                     return;
                 }
                 let mapped = map_order(&row, cx.store, cx.now, self.variant.is_hyro());
