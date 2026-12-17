@@ -260,8 +260,10 @@ enum Inbound {
 struct Inbox {
     frames: tokio::sync::mpsc::Receiver<Inbound>,
     silence: Pin<Box<tokio::time::Sleep>>,
-    /// Keepalive pings, also sent while a poll reads stores.
+    /// Keepalive pings, also sent while a poll reads stores and between writes.
     ping: tokio::time::Interval,
+    /// The hub counts as heard until then (45 s after the last frame was read).
+    heard_until: Instant,
     /// A lease was added: read at once rather than at the next poll.
     poll_now: bool,
 }
@@ -274,10 +276,14 @@ impl Inbox {
         gaps: &Mutex<Gaps>,
     ) -> Result<(), &'static str> {
         // Silence counts from when the frame was read, not when it was applied:
-        // a frame queued in time keeps the link, but late processing adds nothing.
+        // a frame queued in time keeps the link, a frame read after the hub was
+        // already silent ends it, and late processing adds nothing.
         if let Inbound::Text(_, received) | Inbound::Heard(received) = &inbound {
-            let silent = Duration::from_millis(v1::LINK_SILENT_MS);
-            self.silence.as_mut().reset(*received + silent);
+            if *received > self.heard_until {
+                return Err("hub silent");
+            }
+            self.heard_until = *received + Duration::from_millis(v1::LINK_SILENT_MS);
+            self.silence.as_mut().reset(self.heard_until);
         }
         match inbound {
             Inbound::Text(text, received) => {
@@ -311,11 +317,20 @@ impl Inbox {
         }
     }
 
-    /// One write (a frame or a ping). The message is built only once the socket
-    /// can take it, after every hub frame read meanwhile is applied, so `build`
-    /// decides under the current leases: a withdrawal, a T1 downgrade, `slow` or
-    /// a longer cadence that arrived first is never sent past. `build` may
-    /// decline (`Ok(false)`). Readiness and flush share one `SEND_TIMEOUT`.
+    /// One write (a frame or a ping), in three steps.
+    ///
+    /// 1. Wait until the sink has flushed everything before it and is ready,
+    ///    applying hub frames meanwhile. `poll_ready` alone is not enough: a
+    ///    split sink reports ready for its own empty slot while the socket is
+    ///    still busy.
+    /// 2. Apply every hub frame read so far, then `build` decides under the
+    ///    current leases, so a withdrawal, T1 downgrade, `slow` or longer
+    ///    cadence that arrived first is never sent past. It may decline.
+    /// 3. Hand the frame over and wait for the sink to commit it (a split
+    ///    sink's slot drains into the socket) WITHOUT applying hub frames, then
+    ///    flush while applying them again. Nothing decided is applied over.
+    ///
+    /// All steps share one `SEND_TIMEOUT`, and silence ends the session in any.
     async fn write(
         &mut self,
         sink: &mut impl Sink,
@@ -324,6 +339,16 @@ impl Inbox {
         build: impl FnOnce(&Leases) -> Option<Message>,
     ) -> Result<bool, &'static str> {
         let deadline = tokio::time::Instant::now() + SEND_TIMEOUT;
+        let flushed = tokio::time::timeout_at(
+            deadline,
+            std::future::poll_fn(|cx| sink.poll_flush_unpin(cx)),
+        );
+        self.guarded(
+            async { flushed.await.map_err(drop)?.map_err(drop) },
+            leases,
+            gaps,
+        )
+        .await?;
         let ready = tokio::time::timeout_at(
             deadline,
             std::future::poll_fn(|cx| sink.poll_ready_unpin(cx)),
@@ -340,6 +365,14 @@ impl Inbox {
             return Ok(false);
         };
         sink.start_send_unpin(message).map_err(|_| "send failed")?;
+        let committed = std::future::poll_fn(|cx| sink.poll_ready_unpin(cx));
+        tokio::select! {
+            biased;
+            committed = tokio::time::timeout_at(deadline, committed) => {
+                committed.map_err(|_| "send failed")?.map_err(|_| "send failed")?;
+            }
+            () = self.silence.as_mut() => return Err("hub silent"),
+        }
         let flush = tokio::time::timeout_at(
             deadline,
             std::future::poll_fn(|cx| sink.poll_flush_unpin(cx)),
@@ -351,6 +384,23 @@ impl Inbox {
         )
         .await?;
         Ok(true)
+    }
+
+    /// Sends a keepalive ping if one is due, so a long batch of writes never
+    /// holds pings back.
+    async fn ping_if_due(
+        &mut self,
+        sink: &mut impl Sink,
+        leases: &mut Leases,
+        gaps: &Mutex<Gaps>,
+    ) -> Result<(), &'static str> {
+        if futures_util::FutureExt::now_or_never(self.ping.tick()).is_some() {
+            self.write(sink, leases, gaps, |_| {
+                Some(Message::Ping(Default::default()))
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// At session end: applies every hub frame already read, so a withdrawal
@@ -420,6 +470,7 @@ async fn session(
             v1::LINK_SILENT_MS,
         ))),
         poll_now: true,
+        heard_until: Instant::now() + Duration::from_millis(v1::LINK_SILENT_MS),
         ping: {
             let mut ping = tokio::time::interval(Duration::from_millis(v1::LINK_PING_MS));
             ping.reset();
@@ -570,8 +621,9 @@ async fn serve(
         leases.expire(Instant::now());
         let observations: Vec<_> = observations.into_iter().filter(|o| (o.current)()).collect();
         for (index, _) in leases.due(&owner, &observations, Instant::now()) {
+            inbox.ping_if_due(sink, leases, gaps).await?;
             let observation = &observations[index];
-            let mut sent_t1 = false;
+            let (mut sent_t1, mut decided_under) = (false, 0);
             // Decided when the socket can take it: see `Inbox::write`.
             let build = |leases: &Leases| {
                 let &(_, t1) = leases
@@ -589,12 +641,13 @@ async fn serve(
                     ));
                     return None;
                 }
-                sent_t1 = t1;
+                (sent_t1, decided_under) = (t1, leases.revision());
                 Some(Message::text(serde_json::to_string(&frame).ok()?))
             };
             if inbox.write(sink, leases, gaps, build).await? {
-                // What was written, when: cadence and change count from this.
-                leases.record(&owner, observation, sent_t1, Instant::now());
+                // What was written, when: cadence and change count from this,
+                // unless the watch changed while the frame was in flight.
+                leases.record(&owner, observation, sent_t1, Instant::now(), decided_under);
             }
         }
     }
@@ -605,6 +658,7 @@ async fn serve(
             Log::warn(&format!("event link: gap not sent ({why:?}): {frame:?}"));
             continue;
         }
+        inbox.ping_if_due(sink, leases, gaps).await?;
         let message = Message::text(serde_json::to_string(&frame).map_err(|_| "send failed")?);
         inbox.write(sink, leases, gaps, |_| Some(message)).await?;
     }
@@ -746,14 +800,15 @@ fn lease_custody(registry: &Registry, owner: &str) -> Option<(u64, u64)> {
 /// A DELEGATED resident still running: §22 keeps COSIGNED and LOCAL accounts
 /// off the v1 account plane.
 ///
-/// It must also still hold its own router-lease permit (`Running::io_allowed`),
-/// bound to the generation it was registered under: a resident that outlived a
-/// fence keeps a retired generation, so a newer grant never makes it current.
+/// It must also still hold the router grant it was registered under
+/// (`Running::lease_current`), whether leases are enforced or only shadowed: a
+/// resident that outlived a fence or an owner-epoch change keeps a retired
+/// generation, so a newer grant never makes it current.
 fn delegated_resident(account: &Account) -> bool {
     account.signing_generation().is_multiple_of(2)
         && account.delegated().is_some()
         && account.handle.disposal_cause().is_none()
-        && account.running.io_allowed()
+        && account.running.lease_current()
 }
 
 /// Every DELEGATED resident `owner` has on this box, under the owner's router

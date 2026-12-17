@@ -38,6 +38,9 @@ pub(crate) struct Leases {
     sent: HashMap<(String, String), Sent>,
     /// `slow`: no stream goes faster than this on the current link.
     floor: Duration,
+    /// Raised whenever a lease is added, withdrawn or lapses, so a write
+    /// decided before such a change records no history (`record`).
+    revision: u64,
 }
 
 pub(crate) enum Applied {
@@ -56,12 +59,17 @@ impl Leases {
         }
         let key = (interest.owner.clone(), interest.account.clone());
         if interest.lease_ms == 0 {
-            self.terms.remove(&key);
+            if self.terms.remove(&key).is_some() {
+                self.revision += 1;
+            }
             self.forget_unwatched();
             return Applied::Withdrawn;
         }
-        if !self.terms.contains_key(&key) && self.terms.len() >= MAX_LEASES {
-            return Applied::Ignored;
+        if !self.terms.contains_key(&key) {
+            if self.terms.len() >= MAX_LEASES {
+                return Applied::Ignored;
+            }
+            self.revision += 1;
         }
         self.terms.insert(
             key,
@@ -91,6 +99,7 @@ impl Leases {
         let before = self.terms.len();
         self.terms.retain(|_, terms| terms.expires > now);
         if self.terms.len() != before {
+            self.revision += 1;
             self.forget_unwatched();
         }
     }
@@ -174,11 +183,24 @@ impl Leases {
         due
     }
 
-    /// A frame was written for this account, with or without T1, at `at`. An
-    /// account whose last lease went while the write was in flight keeps no
-    /// history, so a new watch on it still sends at once.
-    pub fn record(&mut self, owner: &str, observation: &Observation, t1: bool, at: Instant) {
-        if self.covering(owner, &observation.account.digest).is_none() {
+    /// The lease-set revision a write decides under.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// A frame decided under `revision` was written for this account, with or
+    /// without T1, at `at`. If any lease came or went while it was in flight
+    /// (a withdrawal, or a withdrawal and a new watch), nothing is recorded,
+    /// so the current watch still gets its first frame at once.
+    pub fn record(
+        &mut self,
+        owner: &str,
+        observation: &Observation,
+        t1: bool,
+        at: Instant,
+        revision: u64,
+    ) {
+        if revision != self.revision {
             return;
         }
         self.sent.insert(
@@ -330,7 +352,8 @@ mod tests {
     ) -> Vec<(usize, bool)> {
         let due = leases.due(owner, seen, now);
         for (index, t1) in &due {
-            leases.record(owner, &seen[*index], *t1, now);
+            let revision = leases.revision();
+            leases.record(owner, &seen[*index], *t1, now, revision);
         }
         due
     }
@@ -687,7 +710,8 @@ mod tests {
             vec![(0, true)],
             "a skipped write leaves it due"
         );
-        leases.record(OWNER, &seen[0], false, start);
+        let revision = leases.revision();
+        leases.record(OWNER, &seen[0], false, start, revision);
         assert_eq!(
             leases.due(OWNER, &seen, start),
             vec![(0, true)],
@@ -834,6 +858,30 @@ mod tests {
             leases.next_due(polled),
             None,
             "its past deadline waits for the change poll"
+        );
+    }
+
+    #[test]
+    fn a_watch_change_during_a_write_records_no_history() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(None, 60_000, false, 120_000), start);
+        let seen = [observation('a', 1.0, "e:1")];
+        let decided = leases.revision();
+        leases.apply(&interest(None, 60_000, false, 0), start);
+        leases.apply(&interest(None, 60_000, false, 120_000), start);
+        leases.record(OWNER, &seen[0], false, start, decided);
+        assert_eq!(
+            leases.due(OWNER, &seen, start),
+            vec![(0, false)],
+            "the rewatch still gets its first frame at once"
+        );
+        leases.apply(&interest(None, 60_000, false, 120_000), start);
+        let renewed = leases.revision();
+        leases.record(OWNER, &seen[0], false, start, renewed);
+        assert!(
+            leases.due(OWNER, &seen, start).is_empty(),
+            "a renewal keeps history"
         );
     }
 }

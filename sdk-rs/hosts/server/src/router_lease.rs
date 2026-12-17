@@ -206,6 +206,12 @@ impl Permit {
     pub fn allowed(&self) -> bool {
         self.user.allowed(self.generation)
     }
+    /// Whether this permit's grant is still the owner's current one, enforced
+    /// or only shadowed (`allowed` ignores the generation when not enforced).
+    /// The realtime events link attributes positions only to such a grant.
+    pub fn current(&self) -> bool {
+        self.user.current(self.generation)
+    }
 }
 
 #[derive(Serialize)]
@@ -256,6 +262,12 @@ impl User {
         let allowed = !state.fenced && state.generation == generation;
         state.authority_issued |= allowed;
         allowed
+    }
+    fn current(&self, generation: u64) -> bool {
+        let mut policy = self.policy.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        self.observe(&mut policy, &mut state);
+        !state.fenced && state.generation == generation
     }
     fn restore_generation(&self) -> Option<u64> {
         let policy = self.policy.lock().unwrap();

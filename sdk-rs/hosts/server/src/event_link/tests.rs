@@ -468,6 +468,7 @@ fn inbox() -> (tokio::sync::mpsc::Sender<Inbound>, Inbox) {
             v1::LINK_SILENT_MS,
         ))),
         ping,
+        heard_until: Instant::now() + Duration::from_millis(v1::LINK_SILENT_MS),
         poll_now: true,
     };
     (frames, inbox)
@@ -485,6 +486,9 @@ struct Gate(Arc<Mutex<GateState>>);
 struct GateState {
     ready_held: bool,
     flush_held: bool,
+    /// Each write's flush takes this long.
+    flush_delay: Duration,
+    flushing: Option<Pin<Box<tokio::time::Sleep>>>,
     sent: Vec<Message>,
     wakers: Vec<std::task::Waker>,
 }
@@ -543,13 +547,26 @@ impl futures_util::Sink<Message> for Gate {
         self.poll(|state| state.ready_held, cx)
     }
     fn start_send(self: Pin<&mut Self>, message: Message) -> Result<(), ()> {
-        self.0.lock().unwrap().sent.push(message);
+        let mut state = self.0.lock().unwrap();
+        state.sent.push(message);
+        if !state.flush_delay.is_zero() {
+            state.flushing = Some(Box::pin(tokio::time::sleep(state.flush_delay)));
+        }
         Ok(())
     }
     fn poll_flush(
         self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), ()>> {
+        {
+            let mut state = self.0.lock().unwrap();
+            if let Some(flushing) = state.flushing.as_mut() {
+                if flushing.as_mut().poll(cx).is_pending() {
+                    return std::task::Poll::Pending;
+                }
+                state.flushing = None;
+            }
+        }
         self.poll(|state| state.flush_held, cx)
     }
     fn poll_close(
@@ -558,6 +575,86 @@ impl futures_util::Sink<Message> for Gate {
     ) -> std::task::Poll<Result<(), ()>> {
         std::task::Poll::Ready(Ok(()))
     }
+}
+
+/// A socket-like gate for `StreamExt::split`: its read half never yields.
+struct Duplex(Gate);
+
+impl futures_util::Stream for Duplex {
+    type Item = ();
+    fn poll_next(
+        self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl futures_util::Sink<Message> for Duplex {
+    type Error = ();
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        Pin::new(&mut self.0).poll_ready(cx)
+    }
+    fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), ()> {
+        Pin::new(&mut self.0).start_send(message)
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        Pin::new(&mut self.0).poll_close(cx)
+    }
+}
+
+/// `count` accounts of the owner, each with one open position.
+fn accounts(count: u8) -> Source {
+    Arc::new(move |owner: String, _selection: Option<Vec<String>>| {
+        Box::pin(async move {
+            if owner != OWNER {
+                return Vec::new();
+            }
+            (0..count)
+                .map(|n| {
+                    let rows = [Position {
+                        id: "p".into(),
+                        symbol: "BTCUSDT".into(),
+                        side: PositionSide::Long,
+                        entry_price: 100.0,
+                        notional: 100.0,
+                        leverage: 1.0,
+                        margin_type: None,
+                        position_mode: None,
+                        unrealized_pnl: 1.0,
+                        realized_pnl: None,
+                        contracts: 1.0,
+                        liquidation_price: 0.0,
+                        margin_size: None,
+                        last_update: None,
+                    }];
+                    Observation {
+                        account: AccountRef {
+                            digest: format!("{n:x}").repeat(64),
+                            venue: "bybit".into(),
+                        },
+                        epoch: format!("exchange-01:boot:{}", n + 1),
+                        owner_epoch: 9,
+                        observed_at: crate::accounts::now_ms(),
+                        positions: positions::project(&rows, true, |_| None, |_| None),
+                        current: Box::new(|| true),
+                    }
+                })
+                .collect()
+        })
+    })
 }
 
 /// Runs the link loop over the gate, returning how it ended.
@@ -702,24 +799,21 @@ async fn a_t1_downgrade_while_the_socket_is_busy_sends_no_amounts() {
 #[tokio::test(start_paused = true)]
 async fn a_withdrawal_during_a_flush_leaves_no_history_so_a_new_watch_sends_at_once() {
     let (gate, book) = (Gate::default(), book());
-    gate.set(false, true);
+    gate.0.lock().unwrap().flush_delay = Duration::from_secs(2);
     let (frames, inbox) = inbox();
     let link = drive_gate(&gate, &book, inbox);
     let mut slow = interest(false, 120_000);
     slow["cadenceMs"] = json!(60_000);
     frames.send(text(slow.clone())).await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(gate.states().len(), 1, "started, still flushing");
+    assert_eq!(gate.states().len(), 1, "handed over, still flushing");
     frames.send(text(interest(false, 0))).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    gate.set(false, false);
-    tokio::time::sleep(Duration::from_millis(100)).await;
     frames.send(text(slow)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
         gate.states().len(),
         2,
-        "the re-added watch sends at once, not 60 s later"
+        "the rewatch during the flush sends at once, not 60 s later"
     );
     link.abort();
 }
@@ -759,7 +853,7 @@ fn grant(registry: &crate::accounts::Registry, epoch: u64) {
 
 /// The custody control with real router-lease permits: a resident registered
 /// under a grant that was fenced keeps its retired permit, so the owner's new
-/// grant never makes it current (`delegated_resident` requires `io_allowed`).
+/// grant never makes it current (`delegated_resident` requires `lease_current`).
 #[tokio::test(start_paused = true)]
 async fn a_resident_from_a_retired_grant_is_not_current_under_a_new_one() {
     let registry = crate::accounts::Registry::new(
@@ -775,7 +869,7 @@ async fn a_resident_from_a_retired_grant_is_not_current_under_a_new_one() {
     grant(&registry, 1);
     let old_resident = crate::algos::Running::default();
     old_resident.attach_lease(registry.router_leases.get("u").unwrap().permit());
-    assert!(old_resident.io_allowed());
+    assert!(old_resident.lease_current());
     assert_eq!(
         lease_custody(&registry, "u").map(|(epoch, _)| epoch),
         Some(1)
@@ -790,13 +884,121 @@ async fn a_resident_from_a_retired_grant_is_not_current_under_a_new_one() {
         "the owner's new grant is live"
     );
     assert!(
-        !old_resident.io_allowed(),
+        !old_resident.lease_current(),
         "the old resident's own permit stays retired under it"
     );
     let new_resident = crate::algos::Running::default();
     new_resident.attach_lease(registry.router_leases.get("u").unwrap().permit());
     assert!(
-        new_resident.io_allowed(),
+        new_resident.lease_current(),
         "a resident registered under it is current"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_read_after_the_hub_fell_silent_ends_the_link() {
+    let (gate, book) = (Gate::default(), book());
+    let (frames, inbox) = inbox();
+    let started = Instant::now();
+    let link = drive_gate(&gate, &book, inbox);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    frames
+        .send(Inbound::Heard(started + Duration::from_secs(46)))
+        .await
+        .unwrap();
+    let (end, _) = link.await.unwrap();
+    assert_eq!(
+        end, "hub silent",
+        "read past its deadline, it revives nothing"
+    );
+    assert!(started.elapsed() < Duration::from_secs(11));
+}
+
+/// Through the real split write half, over a socket still busy with an earlier
+/// frame: the split sink's own slot is empty, but the frame is decided only
+/// once the socket drained, so a downgrade read meanwhile wins.
+#[tokio::test(start_paused = true)]
+async fn through_a_real_split_sink_a_downgrade_read_while_the_socket_was_busy_wins() {
+    let (gate, book) = (Gate::default(), book());
+    gate.set(true, true);
+    let (mut sink, _read) = futures_util::StreamExt::split(Duplex(gate.clone()));
+    let (frames, mut inbox) = inbox();
+    let source = source(book.clone());
+    let link = tokio::spawn(async move {
+        let mut leases = Leases::default();
+        let gaps = Mutex::new(Gaps::default());
+        drive(&mut sink, &mut inbox, &source, &mut leases, &gaps, TICK).await
+    });
+    frames.send(text(interest(true, 120_000))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    frames.send(text(interest(false, 120_000))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gate.set(false, false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let states = gate.states();
+    assert!(!states.is_empty());
+    assert!(
+        states[0]["envelope"].get("t1").is_none(),
+        "nothing was staged under the old T1 terms"
+    );
+    link.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn pings_go_out_between_the_writes_of_a_long_batch() {
+    let gate = Gate::default();
+    gate.0.lock().unwrap().flush_delay = Duration::from_secs(6);
+    let (frames, mut inbox) = inbox();
+    let (mut sink, source) = (gate.clone(), accounts(5));
+    let link = tokio::spawn(async move {
+        let mut leases = Leases::default();
+        let gaps = Mutex::new(Gaps::default());
+        drive(&mut sink, &mut inbox, &source, &mut leases, &gaps, TICK).await
+    });
+    let mut lease = interest(false, 120_000);
+    lease["cadenceMs"] = json!(3_600_000);
+    frames.send(text(lease)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    frames.send(Inbound::Heard(Instant::now())).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(gate.states().len() < 5, "still inside the batch");
+    assert!(
+        gate.pings() >= 1,
+        "the 15 s ping went out between its writes"
+    );
+    link.abort();
+}
+
+/// Shadow (unenforced) leases: `Permit::allowed` stays true across an owner
+/// epoch change, but the resident's own grant is no longer current.
+#[tokio::test(start_paused = true)]
+async fn in_shadow_mode_a_resident_from_an_older_owner_epoch_is_not_current() {
+    let registry = crate::accounts::Registry::new(
+        crate::threads::EngineThreads::start(1).unwrap(),
+        Duration::from_millis(1),
+        Duration::from_secs(60),
+    )
+    .with_router_lease(crate::router_lease::Config {
+        box_id: Some("01".into()),
+        enforce: false,
+        ..Default::default()
+    });
+    grant(&registry, 1);
+    let old_resident = crate::algos::Running::default();
+    old_resident.attach_lease(registry.router_leases.get("u").unwrap().permit());
+    assert!(old_resident.lease_current());
+    grant(&registry, 2);
+    assert_eq!(
+        lease_custody(&registry, "u").map(|(epoch, _)| epoch),
+        Some(2)
+    );
+    assert!(old_resident.io_allowed(), "shadow mode never fences IO");
+    assert!(
+        !old_resident.lease_current(),
+        "but the old grant is not the owner's current one"
+    );
+    assert!(
+        !crate::algos::Running::default().lease_current(),
+        "no grant at all is never current"
     );
 }
