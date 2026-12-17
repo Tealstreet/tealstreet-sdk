@@ -5153,3 +5153,23 @@ telemetry field. Applying the generated Rule 17 calculation restores the
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | combined | 19754270 | 19753984 | 19765248 | **19765248** (+11264) | 10978 |
+
+## 2026-12-17 — TEAL-755 BloFin mark-trigger support (#4397)
+
+CI run 49994966738 measured the optimized BloFin family at 2,364,324 B
+for PR head `2e43c9f70a52223b0ec554dacadb3fb1782e06f1`, built at merge
+ref `2b81d7988b3710829af63649ceab8f2d200414be`. The web, Node and sealed
+replay module hashes agree at
+`8f18b96dfe07000180dd301c1098effd10f257c684fbfecd3d72e95ad708be72`.
+
+- [WASM family job 154108228858](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49994966738/job/154108228858)
+  reported 2,364,324 B. Its sealed family artifact is 17089566761.
+- [Replay measurement job 154108229115](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49994966738/job/154108229115)
+  reported the same byte count and hash for web and Node before the cap stopped replay.
+
+The maintainer approved a BloFin-only Rule 17 increase. Adding the 10,240 B
+reserve and rounding up to a KiB sets the cap to 2,374,656 B.
+
+| module | measured B | previous cap B | new cap B | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2364324 | 2361344 | 2374656 | 10332 |
