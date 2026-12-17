@@ -5292,3 +5292,15 @@ Rule 17 restores the 10 KiB reserve with KiB rounding.
 | module | measured B | cap before | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: |
 | combined | 19845902 | 19826688 | 19856384 | 10482 |
+
+## 2026-12-17 — TEAL-81 Backpack, WEEX, and ApexOmni measurements (#4386)
+
+Rust SDK run 49973625189 measured the following families at PR head
+`1152832529`. Family and replay measurements agree. The replay web and Node
+hashes match. Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | family / replay jobs | measured B | cap before | cap after | reserve B | web and Node SHA-256 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| backpack | 154038626118 / 154038626661 | 2400415 | 2399232 | 2411520 | 11105 | `da98615f36b9be275125cf31b19e44d90c3c0feb5e9b3d4f1aa973ed53943e50` |
+| weex | 154038626374 / 154038626704 | 2288545 | 2287616 | 2298880 | 10335 | `89fc5542788aed026f0f56e9e5440edae905eaa422eb9290ca38ca8f692a33f8` |
+| apexomni | 154038626184 / 154038626668 | 2370685 | 2369536 | 2381824 | 11139 | `4c5d4cdf36707fd8916ec20eecff50ce36878daf8a082e4a3c19544973896eec` |
