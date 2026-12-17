@@ -237,6 +237,7 @@ struct KeptProtection {
     side: OrderSide,
     source: account::Source,
     canceled_geometry: Option<Box<(Order, account::Source)>>,
+    executed: bool,
 }
 
 /// The amended order (and the entry it is attached to) as planned, and the
@@ -1760,7 +1761,14 @@ impl Blofin {
             return Ok(());
         };
         if let Some(target) = request.step.restore_target.as_deref() {
-            if !request.step.restore_ready || self.replacement_progress(store, target) {
+            let executed = self.trading.active.as_ref().is_some_and(|active| {
+                active.job.kept_protection.iter().any(|guard| {
+                    guard.executed
+                        && guard.source.inst_id == target.inst_id
+                        && guard.source.tpsl_id == target.id
+                })
+            });
+            if !request.step.restore_ready || executed || self.replacement_progress(store, target) {
                 return Err(VenueError::new(
                     "BloFin replacement aborted after execution progress",
                 ));
@@ -1826,6 +1834,7 @@ impl Blofin {
             side: order.side,
             source: source.clone(),
             canceled_geometry: None,
+            executed: false,
         })
     }
 
@@ -2293,6 +2302,19 @@ impl Blofin {
         };
         Ok(Some(vec![amend, verify]))
     }
+    pub(crate) fn note_protection_execution(&mut self, source: &account::Source) {
+        if let Some(active) = self.trading.active.as_mut() {
+            for guard in &mut active.job.kept_protection {
+                if guard.source.same_native_order(source)
+                    && compatible_algo_alias(&guard.source.algo_id, &source.algo_id)
+                    && (source.order_id.is_empty() || source.order_id == guard.source.order_id)
+                {
+                    guard.executed = true;
+                }
+            }
+        }
+    }
+
     pub(crate) fn retain_canceled_protection(
         &mut self,
         previous: &Order,
@@ -4496,7 +4518,10 @@ impl Blofin {
                         && ["stop_loss", "take_profit"].iter().any(|suffix| {
                             let projected = format!("{id}__{suffix}");
                             self.account.sources.get(&projected).is_some_and(|known| {
-                                known.inst_id == *inst_id && known.tpsl_id == *id
+                                known.tpsl_id == *id
+                                    && (known.inst_id == *inst_id
+                                        || (row.inst_id.is_empty()
+                                            && row.client_order_id.is_empty()))
                             }) && cx.store.order(&projected).is_some_and(|order| {
                                 !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
                                     && !receipts.iter().any(|receipt| {

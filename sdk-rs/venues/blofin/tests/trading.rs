@@ -3134,6 +3134,96 @@ fn private_cancel_before_exact_ack_retains_owed_stop() {
 }
 
 #[test]
+fn restore_ack_with_cross_market_id_needs_market_or_caller_evidence() {
+    for identified in [false, true] {
+        let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+        let mut eth = instruments["data"][0].clone();
+        eth["instId"] = "ETH-USDT".into();
+        eth["baseCurrency"] = "ETH".into();
+        instruments["data"].as_array_mut().unwrap().push(eth);
+        let mut h = Harness::with_instruments(&instruments.to_string());
+        h.open_private();
+        h.seed();
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"ETH-USDT","tpslId":"191","side":"sell","size":"4","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+        place_full_position_tp(&mut h);
+        h.reply(
+            "cancel-tpsl",
+            r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
+        );
+        resume_after(&mut h, 1000.0);
+        let mut ack = serde_json::json!({"code":"0","data":{"tpslId":"191","code":"0"}});
+        if identified {
+            ack["data"]["instId"] = "BTC-USDT".into();
+        }
+        h.reply("order-tpsl", &ack.to_string());
+        if identified {
+            assert!(h.failures.is_empty());
+        } else {
+            assert_eq!(
+                h.failures.last().unwrap().outcome,
+                Some(safe_cex_engine::Outcome::Unknown)
+            );
+        }
+        assert_eq!(
+            h.e.store().order("191__stop_loss").unwrap().symbol,
+            "ETHUSDT"
+        );
+    }
+}
+
+#[test]
+fn sparse_effective_frame_after_cancel_ack_fences_owed_restore() {
+    for (adding, same_market) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        if adding {
+            h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+            place_full_position_tp(&mut h);
+            h.reply(
+                "cancel-tpsl",
+                r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
+            );
+        } else {
+            seed_distinct_bracket(&mut h, 91, 55000, 4);
+            seed_distinct_bracket(&mut h, 92, 54000, 5);
+            cancel_distinct_take_profits(&mut h, &[91, 92]);
+            h.reply(
+                "cancel-tpsl",
+                r#"{"code":"0","data":[{"tpslId":"91","code":"0"},{"tpslId":"92","code":"0"}]}"#,
+            );
+        }
+        let market = if same_market { "BTC-USDT" } else { "ETH-USDT" };
+        let id = if adding { 91 } else { 92 };
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"{market}","tpslId":"{id}","state":"effective"}}]}}"#));
+        resume_after(&mut h, 1000.0);
+        if !adding {
+            h.reply(
+                "order-tpsl",
+                r#"{"code":"0","data":{"tpslId":"191","code":"0"}}"#,
+            );
+            resume_after(&mut h, 350.0);
+        }
+        assert_eq!(
+            h.pending
+                .iter()
+                .any(|request| request.url.ends_with("/order-tpsl")),
+            !same_market
+        );
+        if same_market {
+            assert!(
+                h.failures
+                    .last()
+                    .unwrap()
+                    .message
+                    .contains("execution progress")
+            );
+        }
+    }
+}
+
+#[test]
 fn contradictory_cancel_envelope_does_not_release_restoration() {
     for prior_confirmed_chunk in [false, true] {
         let mut h = Harness::new();

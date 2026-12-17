@@ -2628,6 +2628,9 @@ impl Blofin {
                                 prior.map(|(_, prior)| prior),
                                 self.account.source_writes,
                             );
+                            if native && row.state == "effective" {
+                                self.note_protection_execution(&source);
+                            }
                             self.retain_terminal_amend_source(&source, None);
                         }
                         if native {
