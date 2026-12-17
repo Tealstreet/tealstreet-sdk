@@ -1,6 +1,6 @@
 //! Per-user admission fences. Actor dispatch and the release proof share this lock.
 use crate::{accounts::Account, algos::Running};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,10 +53,20 @@ struct Drain {
     ready: bool,
     forcing: bool,
     forced: bool,
+    protect_residents: bool,
     idle: Option<IdleRelease>,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum IdleReleasePurpose {
+    #[default]
+    Recovery,
+    ReturnHome,
+}
+
 struct IdleRelease {
+    purpose: IdleReleasePurpose,
     request_id: String,
     checked_at: u64,
     expires_at: u64,
@@ -318,7 +328,11 @@ impl Users {
         {
             let mut state = entry.state.lock().unwrap();
             expire_idle(&mut state);
-            if state.drain.as_ref().is_some_and(|drain| drain.ready) {
+            if state
+                .drain
+                .as_ref()
+                .is_some_and(|drain| drain.ready || drain.protect_residents)
+            {
                 return Err(());
             }
             state.sockets += 1;
@@ -333,6 +347,17 @@ impl Users {
         request: &str,
         ttl: Duration,
     ) -> Result<Value, IdleReleaseError> {
+        self.idle_release_guarded(user, request, ttl, IdleReleasePurpose::Recovery, || false)
+    }
+
+    pub(crate) fn idle_release_guarded(
+        &self,
+        user: &str,
+        request: &str,
+        ttl: Duration,
+        purpose: IdleReleasePurpose,
+        has_retained_resident: impl FnOnce() -> bool,
+    ) -> Result<Value, IdleReleaseError> {
         let entry = self.get(user);
         let mut state = entry.state.lock().unwrap();
         expire_idle(&mut state);
@@ -340,13 +365,17 @@ impl Users {
         if let Some(drain) = &state.drain
             && let Some(idle) = &drain.idle
             && idle.request_id == request
+            && idle.purpose == purpose
         {
             return Ok(idle_proof(user, drain, idle));
         }
-        let reason = if state.spent_requests.iter().any(|spent| spent.id == request) {
+        let active_request = state.drain.as_ref().and_then(|drain| drain.idle.as_ref());
+        let reason = if active_request.is_some_and(|idle| idle.request_id == request)
+            || state.spent_requests.iter().any(|spent| spent.id == request)
+        {
             Some("request-spent")
         } else {
-            idle_refusal(&state)
+            idle_refusal(&state).or_else(|| has_retained_resident().then_some("delegated-resident"))
         };
         if let Some(reason) = reason {
             return Err(IdleReleaseError::Refused(
@@ -366,7 +395,9 @@ impl Users {
             ready: true,
             forcing: false,
             forced: false,
+            protect_residents: false,
             idle: Some(IdleRelease {
+                purpose,
                 request_id: request.into(),
                 checked_at,
                 expires_at: checked_at
@@ -393,13 +424,42 @@ impl Users {
     }
 
     pub fn start(&self, user: &str, cap_ms: u64) -> Value {
+        self.start_inner(user, cap_ms, None::<fn() -> bool>)
+            .expect("an unprotected operator drain cannot refuse a resident")
+    }
+
+    pub(crate) fn start_guarded(
+        &self,
+        user: &str,
+        cap_ms: u64,
+        has_retained_resident: impl FnOnce() -> bool,
+    ) -> Result<Value, &'static str> {
+        self.start_inner(user, cap_ms, Some(has_retained_resident))
+    }
+
+    fn start_inner(
+        &self,
+        user: &str,
+        cap_ms: u64,
+        has_retained_resident: Option<impl FnOnce() -> bool>,
+    ) -> Result<Value, &'static str> {
         let entry = self.get(user);
         {
             let mut state = entry.state.lock().unwrap();
             expire_idle(&mut state);
+            let protect_residents = has_retained_resident.is_some();
+            if let Some(has_retained_resident) = has_retained_resident {
+                if has_retained_resident() {
+                    return Err("delegated-resident");
+                }
+                // The socket reservation outlives close(), including retention publication.
+                if state.sockets > 0 {
+                    return Err("live-socket");
+                }
+            }
             // Explicit operator takeover retains the request history but never expires.
             retire_idle(&mut state);
-            state.drain.get_or_insert_with(|| Drain {
+            let drain = state.drain.get_or_insert_with(|| Drain {
                 id: crate::accounts::resume_id(),
                 started: Instant::now(),
                 cap_ms,
@@ -407,10 +467,12 @@ impl Users {
                 ready: false,
                 forcing: false,
                 forced: false,
+                protect_residents,
                 idle: None,
             });
+            drain.protect_residents |= protect_residents;
         }
-        self.status(user)
+        Ok(self.status(user))
     }
 
     pub fn status(&self, user: &str) -> Value {
@@ -701,6 +763,27 @@ mod tests {
         drop(live);
         drop(pending_socket);
         assert!(users.idle_release("pending-socket", REQUEST, TTL).is_ok());
+    }
+
+    #[tokio::test]
+    async fn protected_drain_closes_socket_admission_while_waiting_on_jobs() {
+        let users = Users::default();
+        let running = tracked(&users, "u");
+        running.refresh(&[], &[json!({"id":"active-job","status":"running"})], 0);
+        let socket = users.reserve_socket("u").unwrap();
+        assert_eq!(
+            users.start_guarded("u", DEFAULT_CAP_MS, || false),
+            Err("live-socket")
+        );
+        assert!(users.status("u")["drainId"].is_null());
+        drop(socket);
+
+        let drain = users.start_guarded("u", DEFAULT_CAP_MS, || false).unwrap();
+        assert_eq!(drain["released"], false);
+        assert_eq!(drain["hasRunningAlgo"], true);
+        assert!(users.reserve_socket("u").is_err());
+        assert!(users.cancel("u", drain["drainId"].as_str().unwrap()));
+        assert!(users.reserve_socket("u").is_ok());
     }
 
     #[tokio::test]
@@ -1475,5 +1558,55 @@ mod tests {
                 assert_eq!(placed.load(Ordering::Relaxed), 0);
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod resident_movement_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn idle_release_proof_replays_only_for_its_original_purpose() {
+        let ttl = Duration::from_secs(20);
+        for purpose in [IdleReleasePurpose::Recovery, IdleReleasePurpose::ReturnHome] {
+            let users = Users::default();
+            let issue =
+                |purpose| users.idle_release_guarded("fixture", "request", ttl, purpose, || false);
+            let proof = issue(purpose).unwrap();
+            let other = match purpose {
+                IdleReleasePurpose::Recovery => IdleReleasePurpose::ReturnHome,
+                IdleReleasePurpose::ReturnHome => IdleReleasePurpose::Recovery,
+            };
+            assert!(matches!(issue(other), Err(IdleReleaseError::Refused(body))
+                if body["reason"] == "request-spent"));
+            assert_eq!(issue(purpose).unwrap(), proof);
+        }
+    }
+
+    #[tokio::test]
+    async fn resident_checks_hold_the_same_user_lock_as_socket_and_job_admission() {
+        let users = Users::default();
+        let entry = users.get("fixture");
+        let refusal = users.start_guarded("fixture", 1_000, || {
+            assert!(entry.state.try_lock().is_err());
+            true
+        });
+        assert_eq!(refusal, Err("delegated-resident"));
+        assert!(users.status("fixture")["drainId"].is_null());
+        let refusal = users.idle_release_guarded(
+            "fixture",
+            "request",
+            Duration::from_secs(20),
+            IdleReleasePurpose::ReturnHome,
+            || {
+                assert!(entry.state.try_lock().is_err());
+                true
+            },
+        );
+        assert!(
+            matches!(refusal, Err(IdleReleaseError::Refused(body)) if body["reason"] == "delegated-resident")
+        );
+        assert!(users.status("fixture")["drainId"].is_null());
+        assert!(users.reserve_socket("fixture").is_ok());
     }
 }
