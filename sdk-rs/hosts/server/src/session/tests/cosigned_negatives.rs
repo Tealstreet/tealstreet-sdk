@@ -963,8 +963,9 @@ async fn cosigned_builder_fee_rebuild_leaves_resting_chaser_order_on_the_venue()
     .await;
     assert!(
         loaded.is_ok(),
-        "retired actor stopped: {stopped}; successor sees open child: {open}; writes: {}",
-        f.private_writes.load(Ordering::SeqCst)
+        "retired actor stopped: {stopped}; successor sees open child: {open}; writes: {}; open-order reads: {}",
+        f.private_writes.load(Ordering::SeqCst),
+        f.resting_order_reads.load(Ordering::SeqCst)
     );
     assert_eq!(
         f.private_writes.load(Ordering::SeqCst),
