@@ -298,3 +298,7 @@ failures stay informational; opaque browser errors do not imply an auth refusal.
 Managed HOW bindings expose `wasHandedOff()` as diagnostic evidence only. It turns
 true after `send`/`sendPrepared` returns successfully, and stays false when the
 Promise executor rejects before socket acceptance. Charge/refund state is separate.
+
+Managed bound requests expose `handedOffAt()` alongside `wasHandedOff()`. The
+timestamp is sampled at successful socket API acceptance before diagnostic
+logging; failed socket calls leave it absent. It grants no admission authority.

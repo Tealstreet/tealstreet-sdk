@@ -166,8 +166,11 @@ describe('axiosHttpOverWebsocketAdapter — config preservation invariant', () =
     expect(mockWs.sentMessages).toHaveLength(0);
     mockWs.replyTo = (sent) => mockWs.emitter.emit('sub:' + sent.nonce, { data_raw: '[]', status: 200, headers: {} });
     expect(bound.wasHandedOff?.()).toBe(false);
+    expect(bound.handedOffAt?.()).toBeUndefined();
+    const dispatchAt = Date.now();
     const response = bound.dispatch();
     expect(bound.wasHandedOff?.()).toBe(true);
+    expect(bound.handedOffAt?.()).toBe(dispatchAt);
     expect(mockWs.sentMessages).toHaveLength(1);
     expect(mockWs.sentMessages[0].arg).toEqual({
       headers: { 'X-Test': 'exact' },

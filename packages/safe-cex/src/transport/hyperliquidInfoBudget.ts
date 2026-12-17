@@ -22,6 +22,7 @@ const owners = new Set<InfoBudgetOwner>([
   'account-worker',
   'public-only',
 ]);
+export const closedInfoOwner = (owner: InfoBudgetOwner): InfoBudgetOwner => owners.has(owner) ? owner : 'public-only';
 const classes = new Set<InfoReadClass>(['critical', 'reconciliation', 'normal', 'bulk']);
 const MAX_SPEND_ROWS = 128;
 const MAX_SPEND_KEYS = 64;
@@ -42,13 +43,13 @@ type SpendFields = Record<`info_spend_${string}`, string | number | boolean>;
 // Retain at most 128 immutable handoffs with exact receipt-clock timestamps.
 function recordSpend(state: BudgetState, spend: Spend): void {
   const now = Date.now();
-  if (spend.at <= now - BUCKET_WINDOW_MS || spend.at > now) return;
+  if (!Number.isFinite(spend.at) || spend.at <= now - BUCKET_WINDOW_MS || spend.at > now) return;
   const rows = (state.spend ?? []).filter((row) => row.at > now - BUCKET_WINDOW_MS && row.at <= now);
   const index = rows.findIndex((row) => row.id === spend.id);
   if (index >= 0) {
     // A transaction can commit before its completion callback times out. Replays
     // merge the same handoff identity, so an uncertain commit never counts twice.
-    if (rows[index].count < spend.count) rows[index] = spend;
+    // An existing handoff is immutable, including its original timestamp.
   } else {
     if (rows.length === MAX_SPEND_ROWS)
       state.spendTruncatedUntil = Math.max(state.spendTruncatedUntil ?? 0, rows.shift()!.at + BUCKET_WINDOW_MS);
@@ -178,7 +179,7 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
             !Number.isFinite(row.ms) ||
             row.at <= now - BUCKET_WINDOW_MS ||
             row.at > now ||
-            row.count <= 0 ||
+            row.count !== 1 ||
             row.weight <= 0 ||
             row.ms <= 0
           )
@@ -230,7 +231,7 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
 }
 
 function storageAttempt<T>(
-  start: (done: (value: T) => boolean, fail: (error?: unknown) => void) => (() => void) | void,
+  start: (done: (value: T) => boolean, fail: (error?: unknown) => void, refuse: (error: unknown) => void) => (() => void) | void,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -257,7 +258,7 @@ function storageAttempt<T>(
         clearTimeout(timer);
         resolve(value);
         return true;
-      }, fail);
+      }, fail, reject);
     } catch (error) {
       fail(error);
     }
@@ -273,7 +274,7 @@ function combineSpend(a: SpendState, b: SpendState): SpendState {
     for (const row of ledger.spend ?? []) {
       if (!row || row.at <= cutoff || row.at > now) continue;
       const previous = counters.get(row.id);
-      if (!previous || previous.count < row.count) counters.set(row.id, row);
+      if (!previous && row.count === 1) counters.set(row.id, row);
     }
   }
   const rows = [...counters.values()].sort((x, y) => x.at - y.at);
@@ -362,7 +363,11 @@ class IndexedSpendStorage {
           };
           request.onerror = () => failed(request.error);
           request.onsuccess = () => {
-            this.database = request.result;
+            const database = request.result;
+            this.database = database;
+            database.onclose = () => {
+              if (this.database === database) this.database = undefined;
+            };
             this.opening = false;
             for (const pending of this.openWaiters) pending.done(request.result);
             this.openWaiters.clear();
@@ -397,7 +402,10 @@ class IndexedSpendStorage {
               const cursor = scan.result;
               if (cursor) {
                 const at = cursor.value?.touchedAt;
-                if (!Number.isFinite(at) || at <= Date.now() - BUCKET_WINDOW_MS) cursor.delete();
+                const now = Date.now();
+                const live = boundedState(cursor.value);
+                if (!Number.isFinite(at) || at > now || at <= now - BUCKET_WINDOW_MS ||
+                    (!live.spend?.length && !(live.spendTruncatedUntil! > now && live.spendTruncatedUntil! <= now + BUCKET_WINDOW_MS))) cursor.delete();
                 else retained.push({ key: cursor.key, at });
                 cursor.continue();
               } else {
@@ -534,7 +542,7 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
         const database = await this.open();
         this.diagnostics.prefetch(key);
         if (this.retryAt > Date.now()) return local();
-        return await storageAttempt<T>((done, fail) => {
+        return await storageAttempt<T>((done, fail, refuse) => {
           const transaction = database.transaction('budgets', 'readwrite');
           const store = transaction.objectStore('budgets');
           const read = store.get(key);
@@ -575,6 +583,10 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
               saved = callbackFailed ? state : changed;
               const { spend, spendTruncatedUntil, ...clock } = saved;
               store.put(clock, key);
+              // Deliver a proved deadline refusal while the clock write and its
+              // timeout/abort protection continue independently.
+              if (callbackFailed && callbackError instanceof HttpPreparationError && callbackError.code === 'HTTP_PREPARATION_TIMED_OUT')
+                refuse(callbackError);
               if (recovered || spend !== state.spend || spendTruncatedUntil !== state.spendTruncatedUntil)
                 void Promise.resolve()
                   .then(() => this.diagnostics.write(key, { spend, spendTruncatedUntil }))
@@ -883,7 +895,7 @@ export class HyperliquidInfoBudget {
     owner: InfoBudgetOwner = 'public-only',
     private readonly engine: string = infoBudgetEngine(),
   ) {
-    this.owner = owners.has(owner) ? owner : 'public-only';
+    this.owner = closedInfoOwner(owner);
   }
 
   private update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
@@ -1035,6 +1047,7 @@ export class HyperliquidInfoBudget {
     send: () => T,
     wasSent: () => boolean = () => true,
     wasHandedOff: () => boolean = wasSent,
+    handedOffAt: () => number | undefined = Date.now,
   ): Promise<T> {
     // A cancellation predating this stage is not an admission diagnosis.
     const abortedBeforeAdmission = signal.aborted;
@@ -1045,7 +1058,7 @@ export class HyperliquidInfoBudget {
     const lease = () => ({
       id: waiterId,
       until: Math.min(deadline, Date.now() + DISPATCH_LEASE_MS),
-      readClass,
+      readClass: diagnosticClass,
       ...(grant.agesAt ? { agesAt: grant.agesAt } : {}),
     });
     let observed: AdmissionObservation | undefined;
@@ -1054,14 +1067,14 @@ export class HyperliquidInfoBudget {
     let handoffStarted = false;
     let provenRefusal = false;
     let spend: Spend | undefined;
-    let handoffAt = 0;
+
     const noteSpend = (state: BudgetState) => {
       try {
         if (!spend) {
           if (!wasHandedOff()) return;
           spend = {
             id: `${dispatchRealm}:${++dispatchSequence}`,
-            at: handoffAt,
+            at: handedOffAt() ?? NaN,
             owner: this.owner,
             engine: this.engine,
             readClass: diagnosticClass,
@@ -1145,7 +1158,6 @@ export class HyperliquidInfoBudget {
             handoffCalled = true;
             try {
               handoffStarted = true;
-              handoffAt = Date.now();
               resolve({ value: send() });
             } catch (error) {
               reject(error);

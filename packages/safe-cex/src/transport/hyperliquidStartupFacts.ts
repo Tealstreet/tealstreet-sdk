@@ -1,6 +1,6 @@
 import type { InfoBudgetOwner } from './hyperliquidInfoBudget';
 
-import { infoBudgetEngine } from './hyperliquidInfoBudget';
+import { closedInfoOwner, infoBudgetEngine } from './hyperliquidInfoBudget';
 
 type Read = { sent: boolean; waitingAt?: number };
 type Route = 'direct' | 'how' | 'proxy';
@@ -8,7 +8,10 @@ type Route = 'direct' | 'how' | 'proxy';
 /** Per-account counters only. Finished requests leave no retained request or account data. */
 export class HyperliquidStartupFacts {
   readonly budgetEngine = infoBudgetEngine();
-  constructor(readonly budgetOwner: InfoBudgetOwner = 'public-only') {}
+  readonly budgetOwner: InfoBudgetOwner;
+  constructor(owner: InfoBudgetOwner = 'public-only') {
+    this.budgetOwner = closedInfoOwner(owner);
+  }
   private readonly reads = new Set<Read>();
   private waitTotal = 0;
   private waitMax = 0;

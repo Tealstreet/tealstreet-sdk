@@ -1165,7 +1165,7 @@ const httpTransport = (
             if (intent === undefined && packet.url !== preparedUrl) throw new HttpPreparationError('invalid');
           });
           const finalConfig = { ...config, url, headers, data: packet.body, timeout: remaining(), signal };
-          let httpHandedOff = false;
+          let httpHandedOffAt: number | undefined;
           const network: Request = {
             ...packet,
             ...(intent === undefined ? {} : { route: 'direct' as const }),
@@ -1173,12 +1173,13 @@ const httpTransport = (
             headers: wireHeaders(headers),
             timeoutMs: remaining(),
             signal,
-            ...(admission ? { onHttpHandoff: () => { httpHandedOff = true; } } : {}),
+            ...(admission ? { onHttpHandoff: () => { httpHandedOffAt = Date.now(); } } : {}),
           };
           if (intent === undefined) delete network.timeoutMs;
           let send: () => Promise<HttpResponse>;
           let ready: () => boolean;
-          let wasHandedOff = () => httpHandedOff;
+          let wasHandedOff = () => httpHandedOffAt !== undefined;
+          let handedOffAt = () => httpHandedOffAt;
           if (prepared.kind === 'cached') {
             ready = cacheFresh;
             send = () => {
@@ -1188,6 +1189,7 @@ const httpTransport = (
           } else if (prepared.kind === 'tunnel') {
             const inner = beforeRelease(() => validateBound(prepared.resource?.bind(finalConfig)));
             wasHandedOff = () => inner?.wasHandedOff?.() === true;
+            handedOffAt = () => inner?.handedOffAt?.();
             ready = inner ? () => inner.ready() : () => true;
             send = () => {
               const response = inner
@@ -1238,6 +1240,7 @@ const httpTransport = (
                     },
                     () => sent,
                     () => wasHandedOff(),
+                    () => handedOffAt(),
                   ),
                 ),
                 signal,

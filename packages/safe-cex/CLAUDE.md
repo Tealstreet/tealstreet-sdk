@@ -121,6 +121,7 @@ is `now - 60000 < handoffAt <= now`. At most 128 immutable handoffs are retained
 evictions set `info_spend_truncated` through the evicted handoff's original expiry.
 There is no second-bucket rounding or retained per-egress counter map. Identical
 handoff IDs merge idempotently, preserving the original timestamp across retries.
+Each identity represents exactly one send; duplicates cannot revise its contents.
 
 Attribution uses a separate IndexedDB database with atomic read/validate/merge/write
 transactions. Each egress retains one in-flight write and one merged pending
@@ -133,12 +134,18 @@ Sparse persisted data is normalized into selected fields outside clock reads.
 
 The existing charge/refund signal remains separate from actual handoff evidence:
 fetch emits `onHttpHandoff` after invocation, HOW reports socket acceptance.
-Unchecked owner and mutable grant read-class inputs are closed before diagnostics.
+Owner roles are closed before startup facts retain them; mutable grant classes
+are closed before leases or diagnostics retain them. Handoff timestamps come
+from the fetch/socket adapter, after preparation and native claim.
 Requests Log forwards admission before claim; composed dispatch refusals preserve
 `info_admission` and spender fields without sending. Observer throws and rejected
 promises are isolated without awaiting. Open callers use removable timeout waiters
 around one underlying request until actual success/error. Proven refusals schedule
 mandatory queue/refund cleanup without waiting for storage before delivery.
+A proved clock-decision refusal also delivers before its completion callback;
+the normalization write keeps its existing timeout/abort protection. Unexpected
+diagnostic database closure clears the handle; future/invalid durable rows cannot
+displace current evidence during key eviction.
 
 Recent spend is not an allocation of remaining debt: 429 resets and legacy debt
 have no spender. Cross-egress legacy inheritance copies enforcement clocks only.

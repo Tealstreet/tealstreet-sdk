@@ -4,7 +4,7 @@ import type { HyperliquidInfoBudget } from './hyperliquidInfoBudget';
 import { setImmediate } from 'node:timers';
 
 import { AxiosHeaders } from 'axios';
-import { IDBDatabase, IDBFactory, IDBObjectStore } from 'fake-indexeddb';
+import { forceCloseDatabase, IDBDatabase, IDBFactory, IDBObjectStore } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { nativeTransport } from '@tealstreet/safe-cex-wasm/host';
@@ -3031,6 +3031,105 @@ describe('storage recovery and refusal diagnostics', () => {
       cause: 'info_admission',
       admission: { info_storage: 'fallback', info_pause_ms: 30_000 },
     });
+  });
+
+  it('timestamps attribution at the adapter handoff after preparation and claim', async () => {
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    const grant = await budget.wait(ORIGIN, '{}', Date.now() + 20_000, signal());
+    let actualAt = 0;
+    await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => {
+      vi.setSystemTime(Date.now() + 2000);
+      actualAt = Date.now();
+      vi.setSystemTime(Date.now() + 50);
+    }, () => true, () => true, () => actualAt);
+    await flushDatabase();
+    expect((await backend.readSpend(ORIGIN)).spend?.[0]?.at).toBe(actualAt);
+  });
+
+  it('delivers the decision refusal before its clock transaction completion callback', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    const grant = await budget.wait(ORIGIN, '{}', Date.now() + 20_000, signal());
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    const original = IDBDatabase.prototype.transaction;
+    const hook = vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (this: IDBDatabase, ...args) {
+      const tx = original.apply(this, args);
+      if (args[0] === 'budgets') Object.defineProperty(tx, 'oncomplete', {
+        configurable: true,
+        set(callback) {
+          Object.defineProperty(tx, 'oncomplete', { configurable: true, value: (event: Event) => setTimeout(() => callback(event), 150) });
+        },
+      });
+      return tx;
+    });
+    let refusal: unknown;
+    const send = vi.fn();
+    try {
+      const work = budget.admitDispatch(ORIGIN, grant, Date.now() + 90, signal(), send).catch((error: unknown) => { refusal = error; });
+      await flushDatabase();
+      expect(refusal).toMatchObject({ cause: 'info_admission', admission: { info_storage: 'shared', info_pause_ms: 30_000 } });
+      expect(send).not.toHaveBeenCalled();
+      await work;
+      await vi.advanceTimersByTimeAsync(150);
+      await flushDatabase();
+    } finally { hook.mockRestore(); }
+  });
+
+  it('rejects multi-send rows and keeps duplicate handoffs immutable', async () => {
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const diag = (backend as unknown as { diagnostics: { write(key: string, value: unknown): void } }).diagnostics;
+    const row = { id: 'immutable:1', at: Date.now(), owner: 'public-only', readClass: 'normal', engine: 'immutable:1', count: 1, weight: 2, ms: 120 };
+    diag.write(ORIGIN, { spend: [row] });
+    await backend.readSpend(ORIGIN);
+    vi.setSystemTime(Date.now() + 50);
+    diag.write(ORIGIN, { spend: [{ ...row, at: Date.now(), count: 99 }, { ...row, at: Date.now() }] });
+    expect((await backend.readSpend(ORIGIN)).spend).toEqual([row]);
+  });
+
+  it('evicts future and invalid durable keys and reopens after unexpected close', async () => {
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    await backend.readSpend(ORIGIN);
+    const diag = (backend as unknown as { diagnostics: { database?: IDBDatabase } }).diagnostics;
+    const db = diag.database!;
+    const tx = db.transaction('spend', 'readwrite');
+    for (let i = 0; i < 64; i++) tx.objectStore('spend').put({
+      touchedAt: Date.now() + (i % 2 ? 86_400_000 : 0),
+      spend: [{ id: `invalid:${i}`, at: Date.now(), owner: 'public-only', readClass: 'normal', engine: 'invalid:1', count: i % 2 ? 1 : 99, weight: 2, ms: 120 }],
+    }, `old-${i}`);
+    await new Promise<void>((resolve) => { tx.oncomplete = () => resolve(); });
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    const grant = await budget.wait(ORIGIN, '{}', Date.now() + 20_000, signal());
+    await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    await backend.readSpend(ORIGIN);
+    const count = db.transaction('spend').objectStore('spend').count();
+    expect(await new Promise<number>((resolve) => { count.onsuccess = () => resolve(count.result); })).toBe(1);
+    // fake-indexeddb declares the constructor where its implementation accepts an instance.
+    forceCloseDatabase(db as unknown as Parameters<typeof forceCloseDatabase>[0]);
+    await flushDatabase();
+    expect(diag.database).toBeUndefined();
+    const opened = vi.spyOn(factory, 'open');
+    await backend.readSpend(ORIGIN);
+    expect(opened).toHaveBeenCalledWith('safe-cex-hyperliquid-info-spend', 1);
+    expect(diag.database).not.toBe(db);
+  });
+
+  it('closes a mutable grant class before persisting its dispatch lease', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    const grant = await budget.wait(ORIGIN, '{}', Date.now() + 20_000, signal());
+    grant.readClass = 'private-class' as never;
+    await backend.update(ORIGIN, (state) => { state.nextAt = Date.now() + 48_000; });
+    const controller = new AbortController();
+    const waiting = budget.admitDispatch(ORIGIN, grant, Date.now() + 5000, controller.signal, vi.fn()).catch(() => undefined);
+    await flushDatabase();
+    const queue = await backend.update(ORIGIN, (state) => state.dispatchQueue);
+    expect(queue).toMatchObject([{ readClass: 'normal' }]);
+    expect(JSON.stringify(queue)).not.toContain('private-class');
+    controller.abort();
+    await waiting;
   });
 
 });
