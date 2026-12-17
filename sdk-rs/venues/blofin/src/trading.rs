@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 const BROKER: &str = "b3cdedc0a20880ba";
 const CALLER_ID_MERGED: &str = "BloFin would merge this full-position leg and the other one into one TP/SL order, which keeps only one caller client order ID. Nothing was placed.";
 /// Each call's own bound; the streamed Plan has no whole-job deadline.
+const RESTORE_CALL_LIMIT: usize = 120;
 const CALL_MS: u32 = 20_000;
 
 /// BloFin's documented error codes (docs.blofin.com, "Errors", read
@@ -3240,6 +3241,14 @@ impl Blofin {
                 return self.next_job(cx);
             }
         };
+        if !job.kept_protection.is_empty()
+            && job.steps.len() + job.amend_fallback.len() > RESTORE_CALL_LIMIT
+        {
+            let error =
+                not_sent("BloFin protective cancel batch exceeds bounded restoration capacity");
+            let _ = cx.fail_preflight(&preflight, error);
+            return self.next_job(cx);
+        }
         job.prepare_writes();
         if matches!(job.commit, Commit::Margin(_))
             && (cx.store.positions().iter().any(|p| p.contracts > 0.0)
@@ -4126,7 +4135,8 @@ impl Blofin {
             .is_some_and(|step| step.restore_ready);
         if owes_restores
             && request.step.intent() == Intent::Cancel
-            && let Err(reason) = cx.plan_independent_cancel_restores(&request.context, 120, 120_000)
+            && let Err(reason) =
+                cx.plan_independent_cancel_restores(&request.context, RESTORE_CALL_LIMIT, 120_000)
         {
             return self.end(cx, active, current, reason.venue_error());
         }
@@ -4267,15 +4277,11 @@ impl Blofin {
             } => {
                 // Legacy TS:2248-2256 checks normal row messages, :2304 only
                 // checks the TP/SL envelope, and :2045 checks trigger row codes/IDs.
+                let restoring_protection = request.step.restore_target.is_some();
                 let dispatch_failed = reply.code != "0"
                     || match family {
                         0 => rows.iter().any(ResultRow::normal_dispatch_failed),
-                        1 => {
-                            request.step.restore_target.is_some()
-                                && rows
-                                    .iter()
-                                    .any(|row| row.code != "0" || row.tpsl_id.is_empty())
-                        }
+                        1 => false,
                         _ => rows.iter().any(|row| {
                             (!row.code.is_empty() && row.code != "0") || row.algo_id.is_empty()
                         }),
@@ -4319,7 +4325,9 @@ impl Blofin {
                     let refused = !row.code.is_empty() && row.code != "0";
                     let gone = matches!(&*row.code, "1000" | "102068");
                     let odd = row.has_unproven_error();
-                    if refused && !gone {
+                    let foreign =
+                        restoring_protection && !row.inst_id.is_empty() && row.inst_id != *inst_id;
+                    if refused && !gone && !foreign {
                         items.push(BatchItem::Native(native(&row.code, row.message())));
                         results.push(failed_element(
                             cx,
@@ -4329,7 +4337,9 @@ impl Blofin {
                         ));
                         maybe_live |= outcome_unknown(&row.code, row.message());
                         error = Some(format!("BloFin placement rejected: {}", row.message()));
-                    } else if refused
+                    } else if foreign
+                        || (restoring_protection && row.code != "0")
+                        || refused
                         || id.is_empty()
                         || id == "0"
                         || !seen.insert(id.to_string())
@@ -4445,7 +4455,7 @@ impl Blofin {
                     }
                     job.ids.push(id);
                 }
-                if !dispatch_failed {
+                if !(dispatch_failed || restoring_protection && (unproven || refused)) {
                     return Ok(());
                 }
                 let error = error.unwrap_or_else(|| {
@@ -4872,56 +4882,57 @@ fn tpsl_confirms_removal(
         OneOrMany::One(row) => std::slice::from_ref(row),
         OneOrMany::Many(rows) => rows,
     };
-    (200..300).contains(&response.status)
-        && check(response).is_ok()
-        && rows.iter().any(|row| {
-            let (
-                price,
-                execution,
-                reference,
-                removed,
-                expected_price,
-                expected_execution,
-                expected_reference,
-            ) = if kept == OrderType::StopLoss {
-                (
-                    row.sl_trigger_price,
-                    row.sl_order_price,
-                    &row.sl_trigger_price_type,
-                    row.tp_trigger_price,
-                    source.sl,
-                    source.sl_order_price,
-                    &source.sl_type,
-                )
-            } else {
-                (
-                    row.tp_trigger_price,
-                    row.tp_order_price,
-                    &row.tp_trigger_price_type,
-                    row.sl_trigger_price,
-                    source.tp,
-                    source.tp_order_price,
-                    &source.tp_type,
-                )
-            };
-            row.state == "live"
-                && row.size.is_some_and(|size| {
-                    whole_position_size(size.0) == whole_position_size(expected_size)
-                })
-                && row.tpsl_id == source.tpsl_id
-                && (row.inst_id.is_empty() || row.inst_id == source.inst_id)
-                && (row.algo_id.is_empty()
-                    || source.algo_id.is_empty()
-                    || row.algo_id == source.algo_id)
-                && compatible_algo_alias(&source.order_id, &row.order_id)
-                && expected_price > 0.0
-                && price.is_some_and(|price| price.0 == expected_price)
-                && (expected_execution == 0.0
-                    || execution.is_some_and(|price| price.0 == expected_execution))
-                && (expected_reference.is_empty()
-                    || reference.as_ref() == expected_reference.as_str())
-                && removed.is_some_and(|price| price.0 == 0.0)
-        })
+    let mut matching = rows.iter().filter(|row| {
+        row.tpsl_id == source.tpsl_id && (row.inst_id.is_empty() || row.inst_id == source.inst_id)
+    });
+    let Some(row) = matching.next().filter(|_| matching.next().is_none()) else {
+        return false;
+    };
+    (200..300).contains(&response.status) && check(response).is_ok() && {
+        let (
+            price,
+            execution,
+            reference,
+            removed,
+            expected_price,
+            expected_execution,
+            expected_reference,
+        ) = if kept == OrderType::StopLoss {
+            (
+                row.sl_trigger_price,
+                row.sl_order_price,
+                &row.sl_trigger_price_type,
+                row.tp_trigger_price,
+                source.sl,
+                source.sl_order_price,
+                &source.sl_type,
+            )
+        } else {
+            (
+                row.tp_trigger_price,
+                row.tp_order_price,
+                &row.tp_trigger_price_type,
+                row.sl_trigger_price,
+                source.tp,
+                source.tp_order_price,
+                &source.tp_type,
+            )
+        };
+        row.state == "live"
+            && row.size.is_some_and(|size| {
+                whole_position_size(size.0) == whole_position_size(expected_size)
+            })
+            && (row.algo_id.is_empty()
+                || source.algo_id.is_empty()
+                || row.algo_id == source.algo_id)
+            && compatible_algo_alias(&source.order_id, &row.order_id)
+            && expected_price > 0.0
+            && price.is_some_and(|price| price.0 == expected_price)
+            && (expected_execution == 0.0
+                || execution.is_some_and(|price| price.0 == expected_execution))
+            && (expected_reference.is_empty() || reference.as_ref() == expected_reference.as_str())
+            && removed.is_some_and(|price| price.0 == 0.0)
+    }
 }
 
 /// Why an accepted native edit could not be confirmed.

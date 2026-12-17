@@ -3121,7 +3121,13 @@ fn mixed_protection_cancel_restores_only_exact_confirmations() {
 
 #[test]
 fn failed_protection_restore_does_not_discard_other_owed_restores() {
-    for transport in [false, true] {
+    for response in [
+        r#"{"code":"0","data":{"tpslId":"191","code":"102014","msg":"refused"}}"#,
+        r#"{"code":"0","data":{"tpslId":"0","code":"0"}}"#,
+        r#"{"code":"0","data":{"instId":"ETH-USDT","tpslId":"191","code":"0"}}"#,
+        r#"{"code":"0","data":{"tpslId":"191"}}"#,
+        "transport",
+    ] {
         let mut h = Harness::new();
         h.open_private();
         h.seed();
@@ -3138,13 +3144,10 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
         );
         resume_after(&mut h, 1000.0);
         let first = h.take("order-tpsl");
-        if transport {
+        if response == "transport" {
             h.respond_status(first, 503, "Service Unavailable");
         } else {
-            h.respond(
-                first,
-                r#"{"code":"0","data":{"tpslId":"191","code":"102014","msg":"refused"}}"#,
-            );
+            h.respond(first, response);
             resume_after(&mut h, 350.0);
         }
         for id in 92..101 {
@@ -3379,5 +3382,37 @@ fn same_native_id_cancel_cleanup_is_scoped_to_instrument() {
                 OrderStatus::Open
             }
         );
+    }
+}
+
+#[test]
+fn guarded_cancel_reserves_capacity_for_the_whole_plan_before_dispatch() {
+    for (count, rejected) in [(110, false), (111, true)] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        for id in 1000..1000 + count {
+            if id == 1000 {
+                h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"1000","side":"sell","size":"4","tpTriggerPrice":"65000","state":"live"}]}"#);
+            } else {
+                seed_distinct_bracket(&mut h, id, 55000, 4);
+            }
+        }
+        cancel_distinct_take_profits(&mut h, &(1000..1000 + count).collect::<Vec<_>>());
+        assert_eq!(
+            h.requests
+                .iter()
+                .any(|(_, path)| path.contains("cancel-tpsl")),
+            !rejected
+        );
+        if rejected {
+            assert!(
+                h.failures
+                    .last()
+                    .unwrap()
+                    .message
+                    .contains("restoration capacity")
+            );
+        }
     }
 }

@@ -2102,7 +2102,14 @@ fn mixed_family_terminal_frame_leaves_conditional_alias_open() {
 
 #[test]
 fn verified_native_tp_removal_survives_a_sparse_parent_census() {
-    for parent in ["", r#","orderId":"foreign""#] {
+    for (parent, duplicate) in [
+        ("", ""),
+        (r#","orderId":"foreign""#, ""),
+        (
+            "",
+            r#",{"instId":"BTC-USDT","tpslId":"500","orderId":"foreign","size":"4","tpTriggerPrice":null,"slTriggerPrice":"55000","state":"live"}"#,
+        ),
+    ] {
         let mut h = Harness::new();
         attached(&mut h, "0", "live");
         h.ws(&BRACKET_FRAME.replace(
@@ -2121,8 +2128,8 @@ fn verified_native_tp_removal_survives_a_sparse_parent_census() {
             "amend-tpsl",
             r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
         );
-        h.reply("orders-tpsl-pending", &r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","size":"4","tpTriggerPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"PARENT}]}"#.replace("PARENT", parent));
-        if !parent.is_empty() {
+        h.reply("orders-tpsl-pending", &r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","size":"4","tpTriggerPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"PARENT}DUPLICATE]}"#.replace("PARENT", parent).replace("DUPLICATE", duplicate));
+        if !parent.is_empty() || !duplicate.is_empty() {
             assert!(!done(&h));
             assert!(failure(&h).unwrap().message.contains("did not confirm"));
             assert!(h.e.store().order("12__take_profit").is_some());

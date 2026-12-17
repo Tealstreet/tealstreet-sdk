@@ -271,7 +271,9 @@ impl<P> Cx<'_, P> {
         calls: usize,
         timeout_ms: u32,
     ) -> Result<(), Error> {
-        if self.write_intent(context)? != crate::classify::Intent::Cancel {
+        if context.operation() != Operation::Mutation
+            || self.write_intent(context)? != crate::classify::Intent::Cancel
+        {
             return Err(Error::Invalid);
         }
         self.core()
@@ -791,6 +793,41 @@ mod tests {
         );
         cx.now = 51.;
         assert_eq!(cx.http_leg_context(&root, mutation()), Err(Error::TimedOut));
+    }
+
+    #[test]
+    fn a_cancel_owners_read_delivery_cannot_authorize_restoration() {
+        let mut io = crate::engine::Io::<()>::default();
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            io: &mut io,
+            store: &mut store,
+        };
+        cx.io.core.independent_write_plans = true;
+        cx.io.core.request_contexts.dispatch = Some((7, crate::classify::Intent::Cancel));
+        let root = cx.http_context(Scope::Command(7), mutation()).unwrap();
+        let read = cx
+            .http_leg_context(
+                &root,
+                Policy {
+                    operation: Operation::Read,
+                    ..mutation()
+                },
+            )
+            .unwrap();
+        cx.io.core.http_delivery = Some(Delivery {
+            context: read.clone(),
+            attempt: Attempt {
+                request: RequestId(100),
+                generation: 1,
+            },
+        });
+        assert_eq!(
+            cx.plan_independent_cancel_restores(&read, 2, 50),
+            Err(Error::Invalid)
+        );
+        assert!(!cx.independent_write_plan_active(&root));
     }
 
     #[test]
