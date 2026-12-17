@@ -5253,3 +5253,19 @@ The artifact exceeded the existing cap by 2,488 B. Rule 17 restores the
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | combined | 19815864 | 19813376 | 19826688 | 19826688 | 10824 |
+
+## 2026-12-17 — TEAL-81 merged-tree family measurements (#4386)
+
+Rust SDK run 49969116960 measured the modules at PR head `e1a231d1ad`.
+The downloaded web and Node artifacts matched byte-for-byte for each family.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | job | measured B | cap before | cap after | reserve B | web and Node SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| bitunix | 154023403773 | 2272446 | 2271232 | 2283520 | 11074 | `05fde171698d8439e06223fa420ecabb87603ec906be9ce05ad4d719140ad289` |
+| mexc | 154023404183 | 2223624 | 2223104 | 2234368 | 10744 | `a2fd02e7d4b97f6d347efb67868d5f515770ec7f6004aef5c66eea59b6778634` |
+| asterdex | 154023403827 | 2572569 | 2572288 | 2583552 | 10983 | `c44c93c990d0228e0e0ed18292fea58565de07ebbd4fb91daab411cab28f413a` |
+| kraken | 154023404276 | 2544654 | 2543616 | 2555904 | 11250 | `82f81e399c4986cab2a738ad724b1ddaec48b67d9ca361511c3c9134d1f3792e` |
+| kucoin | 154023404386 | 2142000 | 2141184 | 2152448 | 10448 | `818078eefbd4ccb70b1302087b2b497593b9922c2e57d214c2d08a3e1799ff13` |
+| bitrue | 154023403878 | 2167237 | 2166784 | 2178048 | 10811 | `86d21d7d5701652f190198eb346e2a8813b4a8fa972b0022abc9ea89daf62be1` |
+| cryptocom | 154023403876 | 2071804 | 2071552 | 2082816 | 11012 | `a3bdfd7dc41274ac066fca2d65dbe48e78508f06fbe56b49129826baa9c37beb` |
