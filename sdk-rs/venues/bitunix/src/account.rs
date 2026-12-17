@@ -1629,12 +1629,12 @@ impl BitunixFutures {
             .iter()
             .filter(|r| {
                 r.status == OrderStatus::Open
-                    && (r.id == raw
-                        || self
-                            .account
-                            .native
-                            .get(&r.id)
-                            .is_some_and(|n| !n.attached && n.raw_id == raw))
+                    && self.account.native_order_id(&r.id, true) == raw
+                    && self
+                        .account
+                        .native
+                        .get(&r.id)
+                        .is_none_or(|native| !native.attached)
             })
             .map(|r| (r.id.clone(), r.kind))
             .collect();

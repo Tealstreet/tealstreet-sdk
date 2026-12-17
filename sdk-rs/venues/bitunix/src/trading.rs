@@ -381,7 +381,10 @@ fn ack_identity(raw: &str, allow_client: bool) -> Result<(Option<String>, bool),
         serde_json::from_str::<Option<Str<'_>>>(raw.get())
             .map(|id| id.map_or_else(String::new, |id| id.into_owned()))
     };
-    let order = text(row.order_id);
+    #[derive(Deserialize)]
+    struct NativeId<'a>(#[serde(borrow, deserialize_with = "crate::wire::text")] Str<'a>);
+    let order =
+        serde_json::from_str::<NativeId<'_>>(row.order_id.get()).map(|id| id.0.into_owned());
     let client = text(row.client_id);
     let malformed = order.is_err()
         || client.is_err()
@@ -3070,7 +3073,12 @@ impl BitunixFutures {
             || failures.len() != rejected.len();
         // Native: a clean code-0 answer cancels every target unless an ACK is
         // required; otherwise only the echoed IDs are proven. A sweep's targets are its rows.
-        let clean = !require_ack && !malformed && rejected.is_empty();
+        let clean = !require_ack
+            && !malformed
+            && rejected.is_empty()
+            && protection_id.is_none_or(|raw| {
+                successes.is_empty() || succeeded.iter().any(|id| id.as_str() == raw)
+            });
         let all = clean && !sweep;
         // A target's answer is evidence only from a well-formed reply that answers it exactly
         // once; a contradictory or malformed reply proves nothing, so its kept copies stay.
@@ -3385,6 +3393,14 @@ impl BitunixFutures {
         self.advance(cx, command);
     }
 
+    pub(crate) fn retire_protection_witnesses(&mut self) {
+        for live in self.trading.live.values_mut() {
+            if let Some(active) = &mut live.job.active_position {
+                active.witness = None;
+            }
+        }
+    }
+
     /// Only an explicit, live private full-position update can corroborate a typeless list row.
     pub(crate) fn observe_position_protection(
         &mut self,
@@ -3414,6 +3430,7 @@ impl BitunixFutures {
                 } else if !active.sparse_updates.contains(raw) {
                     active.private_conflict = true;
                 }
+                continue;
             }
             if active.position_id != row.position_id.as_ref()
                 && !trusted_id
@@ -3633,6 +3650,7 @@ impl BitunixFutures {
     }
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NullProtectionAck {
     #[serde(rename = "orderId")]
     _order_id: (),

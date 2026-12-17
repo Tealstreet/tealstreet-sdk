@@ -638,6 +638,8 @@ fn full_position_placement_requires_native_identity_in_direct_ack() {
         r#"{"clientId":"only-client"}"#,
         r#"{"orderId":null,"clientId":"only-client"}"#,
         r#"{"orderId":" ","clientId":null}"#,
+        r#"{"orderId":null,"id":"other","clientId":null}"#,
+        r#"{"orderId":null,"orderId":null,"clientId":null}"#,
     ] {
         let (mut e, _) = startup();
         let write = place(
@@ -890,7 +892,7 @@ fn sparse_update_for_unassigned_id_vetoes_only_its_readback_candidate() {
             &mut e,
             socket,
             &format!(
-                r#"{{"ch":"tpsl","data":{{"event":"UPDATE","orderId":"{raw}","status":"NEW","slPrice":"102000"}}}}"#
+                r#"{{"ch":"tpsl","data":{{"event":"UPDATE","orderId":"{raw}","positionId":"position-1","status":"NEW","slPrice":"102000"}}}}"#
             ),
         );
         let actions = settle_null_id(&mut e, write, 114, PROVEN_PENDING);
@@ -985,4 +987,84 @@ fn protection_cancel_ack_affects_only_the_native_order_sent() {
     assert_eq!(e.store().order(RAW).unwrap().status, OrderStatus::Open);
     event(&mut e, socket, &WS_BOTH.replace("100000", "102000"));
     assert_eq!(e.store().order(RAW).unwrap().price, 102000.0);
+}
+
+#[test]
+fn full_position_placement_accepts_lossless_numeric_id_alias() {
+    let (mut e, _) = startup();
+    let write = place(
+        &mut e,
+        118,
+        protection(OrderType::StopLoss, 100000.0),
+        NO_TPSL,
+    );
+    reply(
+        &mut e,
+        write.id,
+        r#"{"code":0,"data":{"id":9007199254740993}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 118, result }) if result == r#"["9007199254740993"]"#)), "{actions:?}");
+}
+
+#[test]
+fn retired_private_socket_cannot_prove_typeless_readback() {
+    let (mut e, socket) = startup();
+    let mut stop = protection(OrderType::StopLoss, 100000.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 119, stop, NO_TPSL);
+    event(&mut e, socket, &WS_SL.replace("Sell", "BUY"));
+    e.handle(101.0, Event::WsClosed { socket, code: 1006 });
+    let actions = settle_null_id(&mut e, write, 119, SL_ONLY);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 119, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+}
+
+#[test]
+fn foreign_cancel_success_does_not_resend_the_kept_sibling() {
+    let (mut e, socket) = startup();
+    event(&mut e, socket, &WS_BOTH.replace("UPDATE", "CREATE"));
+    let actions = prepared_now(&mut e);
+    drive(&mut e, actions, BOTH);
+    e.handle(
+        101.0,
+        Event::Command(Command::CancelOrders {
+            command: 120,
+            ids: vec!["pos-tpsl__position-1__tp".into()],
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let cancel = drive(&mut e, actions, BOTH)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/cancel_order"))
+        .unwrap();
+    reply(
+        &mut e,
+        cancel.id,
+        r#"{"code":0,"data":{"successList":[{"orderId":"foreign"}]}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 120, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+    );
+}
+
+#[test]
+fn colliding_display_id_is_not_a_parent_for_leg_add() {
+    let (mut e, socket) = startup();
+    let existing = WS_BOTH.replace("UPDATE", "CREATE");
+    event(&mut e, socket, &existing);
+    let collision = "pos-tpsl__position-1__sl";
+    let update = WS_BOTH
+        .replace("position-1", "position-2")
+        .replace("pos-tpsl", collision);
+    event(&mut e, socket, &update);
+    assert_eq!(e.store().order(collision).unwrap().price, 100000.0);
+    assert!(
+        e.store()
+            .order(&format!("{collision}__position-2__tp"))
+            .is_none()
+    );
 }
