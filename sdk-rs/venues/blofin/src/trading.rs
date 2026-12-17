@@ -2765,7 +2765,7 @@ impl Blofin {
                             "Order {leg} is attached to its entry, so it wasn’t cancelled: BloFin would cancel the entry with it. Edit it, or cancel the entry."
                         ));
                     }
-                    let mut preserved = Vec::new();
+                    let mut preserved = HashMap::new();
                     let mut blocked_fallback = None;
                     let mut seen = HashSet::new();
                     for id in &ids {
@@ -2825,7 +2825,10 @@ impl Blofin {
                                         p.protection.retain_leg(sibling.kind);
                                         p.attach_algo_orders.clear();
                                     }
-                                    preserved.extend(rows);
+                                    preserved.insert(
+                                        (source.inst_id.clone(), source.tpsl_id.clone()),
+                                        rows,
+                                    );
                                 }
                             }
                         }
@@ -2846,7 +2849,31 @@ impl Blofin {
                         return Ok(job);
                     }
                     Self::add_cancels(&mut job, targets);
-                    self.add_placements(&mut job, preserved)?;
+                    if !preserved.is_empty() {
+                        let cancels = std::mem::take(&mut job.steps);
+                        for cancel in cancels {
+                            let Effect::Cancel(targets) = &cancel.effect else {
+                                unreachable!("cancel plan contains only cancel steps");
+                            };
+                            let rows = targets
+                                .iter()
+                                .filter_map(|target| {
+                                    preserved.remove(&(target.inst_id.clone(), target.id.clone()))
+                                })
+                                .flatten()
+                                .collect();
+                            let mut chunk = Job::new(job.command, Intent::Cancel);
+                            chunk.steps.push_back(cancel);
+                            self.add_placements(&mut chunk, rows)?;
+                            job.steps.extend(chunk.steps);
+                            job.replacement_targets.extend(chunk.replacement_targets);
+                        }
+                        if !preserved.is_empty() {
+                            return Err(
+                                "BloFin could not match protection to its cancellation".into()
+                            );
+                        }
+                    }
                     // Preserve the existing native fast path and its cancel/re-place
                     // fallback for the surviving sibling.
                     if let Some((step, verify)) = amend {
@@ -4373,9 +4400,17 @@ impl Blofin {
                         None,
                     );
                 }
+                let guarded_chunk = targets.iter().any(|target| {
+                    target.family == 1
+                        && job.kept_protection.iter().any(|guard| {
+                            guard.source.tpsl_id == target.id
+                                && guard.source.inst_id == target.inst_id
+                        })
+                });
                 // TS:2445/2488 ignore normal/TP-SL row errors under envelope 0.
                 // Trigger cancellations (:2542) still inspect every row.
                 if !replacement_already_gone
+                    && (!guarded_chunk || error.is_none())
                     && reply.code == "0"
                     && targets.iter().all(|target| target.family < 2)
                 {

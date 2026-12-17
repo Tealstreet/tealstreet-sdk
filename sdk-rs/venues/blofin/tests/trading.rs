@@ -2913,3 +2913,90 @@ fn multi_id_cancel_rechecks_survivor_size_and_position_at_release() {
         );
     }
 }
+
+#[test]
+fn later_cancel_failure_preserves_stops_from_confirmed_earlier_chunk() {
+    for veto in [true, false] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let frame = |id, size| {
+            format!(
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"{size}","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}}]}}"#
+            )
+        };
+        for id in 100..111 {
+            h.ws(&frame(id, 4));
+        }
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: (100..111).map(|id| format!("{id}__take_profit")).collect(),
+            }),
+        );
+        h.collect();
+        let first = h.take("cancel-tpsl");
+        let canceled: Vec<serde_json::Value> =
+            serde_json::from_str(first.body.as_deref().unwrap()).unwrap();
+        assert_eq!(canceled.len(), 10);
+        assert_eq!(canceled[0]["tpslId"], "100");
+        assert_eq!(canceled[9]["tpslId"], "109");
+        let replies: Vec<_> = (100..110)
+            .map(|id| serde_json::json!({"tpslId": id.to_string(), "code": "0"}))
+            .collect();
+        h.respond(
+            first,
+            &serde_json::json!({"code":"0", "data":replies}).to_string(),
+        );
+        if veto {
+            h.ws(&frame(110, 5));
+        }
+        resume_after(&mut h, 1000.0);
+        for id in 200..210 {
+            let request = h.take("order-tpsl");
+            let placement: serde_json::Value =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            assert_eq!(placement["slTriggerPrice"], "55000");
+            assert_eq!(placement["slTriggerPriceType"], "mark");
+            assert!(placement.get("tpTriggerPrice").is_none());
+            h.respond(
+                request,
+                &serde_json::json!({"code":"0", "data":{"tpslId":id.to_string(),"code":"0"}})
+                    .to_string(),
+            );
+            resume_after(&mut h, 350.0);
+        }
+        if !veto {
+            h.reply("cancel-tpsl", r#"{"code":"0","data":[]}"#);
+        }
+        assert_eq!(
+            h.requests
+                .iter()
+                .filter(|(_, path)| path.contains("cancel-tpsl"))
+                .count(),
+            if veto { 1 } else { 2 }
+        );
+        assert!(
+            !h.pending
+                .iter()
+                .any(|request| request.method == Method::Post)
+        );
+        let stop = h.e.store().order("110__stop_loss").unwrap();
+        assert_eq!(stop.amount, if veto { 0.005 } else { 0.004 });
+        if veto {
+            assert!(
+                h.failures
+                    .last()
+                    .unwrap()
+                    .message
+                    .contains("protection changed")
+            );
+        } else {
+            assert_eq!(
+                h.failures.last().unwrap().outcome,
+                Some(safe_cex_engine::Outcome::Unknown)
+            );
+        }
+    }
+}

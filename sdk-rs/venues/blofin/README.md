@@ -279,5 +279,6 @@ uses null size for whole-position protection.
 Removing one leg in place requires live readback at the expected surviving
 size. A definite native refusal permits cancel-and-replace only while the
 surviving leg still matches the planned size and protection source at HTTP
-release. An inline edit that would cancel a partly filled entry requires its
+release. Each confirmed cancel chunk restores its surviving legs before the
+next cancel chunk is released. An inline edit that would cancel a partly filled entry requires its
 reported stop source before replacing the entry.
