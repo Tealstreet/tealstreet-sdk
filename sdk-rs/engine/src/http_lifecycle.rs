@@ -3022,10 +3022,11 @@ impl<V: Venue> Engine<V> {
                     },
                 );
                 if recorded.is_ok() {
-                    self.io
-                        .core
-                        .request_contexts
-                        .remember_engine_unknown(&delivery, Some(response.status));
+                    self.io.core.request_contexts.remember_engine_unknown(
+                        &delivery,
+                        Some(response.status),
+                        error.cause_code,
+                    );
                     self.venue.observe_unproven_http_response(
                         now,
                         self.io.core.protocol_clock.at(now),
