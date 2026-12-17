@@ -23,6 +23,9 @@ import type {
   RunCommandResult,
 } from '../api/CoreApi.types';
 import type { MaybePromise } from './AdapterContext';
+import type { classifyExposure } from '../order/enforcedRisk';
+
+export type ClassifyExposure = typeof classifyExposure;
 
 /**
  * What a HOST supplies so `createCoreAdapter` can build a `CoreAdapter` for
@@ -208,6 +211,12 @@ export interface HostBindings {
   admitOpeningOrders?(account: string, orders: readonly PlaceOrderOpts[]): HostOpeningAdmission | undefined;
   /** Select synchronously. Undefined (including mode OFF) retains the existing admission path. */
   openingOrderPolicy?(account: string): HostOpeningOrderPolicy | undefined;
+  /**
+   * How a placement splits into what it closes and what it opens, for a host whose risk policy is the Rust crate (the
+   * CLI, TEAL-751): the close it sends first must be the one its own gate then admits the opening against. Omitted,
+   * the TypeScript policy's `classifyExposure` decides.
+   */
+  classifyExposure?: ClassifyExposure;
 
   /**
    * When set, EVERY write refuses with this message and nothing reaches a

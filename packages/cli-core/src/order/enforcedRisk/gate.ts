@@ -503,7 +503,8 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
       } catch (error) {
         // the batch will not go: what it admitted holds nothing, and the rest are never sent
         for (const found of pending) for (const sendId of found.sendIds) releaseCliSend(found.account!, sendId);
-        for (const opt of opts) pendingSends.delete(opt);
+        // the legs after the refusal were reserved when prepared and will never reach the venue
+        releaseUnsentCliOrders(opts);
         throw error;
       }
       try {

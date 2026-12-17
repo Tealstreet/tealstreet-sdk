@@ -151,7 +151,7 @@ describe('enforced risk setting', () => {
     const frozen = { main: { BTCUSDT: { long: { value: 250, from: { kind: 'amount', value: 250 } } } } };
     let answerPatch: (response: Response) => void = () => {};
     fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answerPatch = resolve)));
-    const write = writeAutoStopFrozen({ main: { BTCUSDT: { long: null } } });
+    const write = writeAutoStopFrozen({ main: { BTCUSDT: { long: null } } }, { main: { BTCUSDT: { long: null } } });
     fetchMock.mockResolvedValueOnce(Response.json({ ...enabledBody, revision: 3, enforcedRiskAutoStopFrozen: frozen }));
     await refreshEnforcedRiskSettings();
     const installed = enforcedRiskSettingsReadSeq();
@@ -183,15 +183,23 @@ describe('enforced risk setting', () => {
   it('PATCHes only the frozen change and keeps the answer', async () => {
     const frozen = { main: { BTCUSDT: { long: { maxLoss: 50, frozenAt: 1 } } } };
     fetchMock.mockResolvedValueOnce(Response.json({ ...enabledBody, enforcedRiskAutoStopFrozen: frozen }));
-    await writeAutoStopFrozen(frozen);
+    const was = { main: { BTCUSDT: { long: null } } };
+    await expect(writeAutoStopFrozen(frozen, was)).resolves.toEqual({ conflicts: [] });
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(init.method).toBe('PATCH');
-    expect(JSON.parse(init.body as string)).toEqual({ enforcedRiskAutoStopFrozen: frozen });
+    expect(JSON.parse(init.body as string)).toEqual({
+      enforcedRiskAutoStopFrozen: frozen,
+      enforcedRiskAutoStopFrozenExpected: was,
+    });
     expect(readEnforcedRiskSnapshot()?.frozen).toEqual(frozen);
-    fetchMock.mockResolvedValueOnce(new Response('conflict', { status: 409 }));
-    await expect(writeAutoStopFrozen(frozen)).resolves.toBe('conflict');
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ ...enabledBody, frozenConflicts: [['main', 'BTCUSDT', 'long'], 'junk'] }),
+    );
+    await expect(writeAutoStopFrozen(frozen, was)).resolves.toEqual({ conflicts: [['main', 'BTCUSDT', 'long']] });
+    fetchMock.mockResolvedValueOnce(new Response('too large', { status: 413 }));
+    await expect(writeAutoStopFrozen(frozen, was)).resolves.toBe('refused');
     fetchMock.mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
-    await expect(writeAutoStopFrozen(frozen)).rejects.toThrow('503');
+    await expect(writeAutoStopFrozen(frozen, was)).rejects.toThrow('503');
   });
 
   it('blocks maintenance when the server does not send ownership evidence', async () => {

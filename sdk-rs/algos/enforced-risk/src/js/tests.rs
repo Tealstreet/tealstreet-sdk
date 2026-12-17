@@ -650,3 +650,48 @@ fn an_account_change_ends_every_queued_side_of_the_round() {
     assert_eq!(ended, json!({ "finished": true }));
     assert!(begin(&mut m, scene, T0 + 20.0).get("send").is_some());
 }
+
+#[test]
+fn a_sides_follow_up_write_goes_before_another_symbols() {
+    // Bitrue cannot amend a stop: moving one places the replacement, then cancels the old stop
+    let mut scene = two_symbol_view(true);
+    scene["exchangeName"] = json!("bitrue");
+    scene["orders"] = json!([own_stop("o1", 59_990.0, 1.0)]);
+    for trade in scene["trades"].as_object_mut().unwrap().values_mut() {
+        trade["exchangeName"] = json!("bitrue");
+    }
+    let mut m = two_symbol_maintainer();
+    let mut steps = vec![begin(&mut m, scene.clone(), T0)];
+    while steps.len() < 6 && steps.last().unwrap().get("send").is_some() {
+        let next = resolve(
+            &mut m,
+            json!({ "kind": "done", "ids": ["n"] }),
+            scene.clone(),
+            T0 + 50.0,
+        );
+        steps.push(next);
+    }
+    // the old BTC stop is cancelled right after its replacement, never behind ETH's write: by then the store could
+    // show only the old stop and the cancel would take the side's last protection
+    let sends: Vec<(String, String)> = steps
+        .iter()
+        .filter_map(|step| {
+            let send = step.get("send")?;
+            Some((
+                step["symbol"].as_str()?.to_owned(),
+                send["kind"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    let at = |symbol: &str, kind: &str| {
+        sends
+            .iter()
+            .position(|s| s == &(symbol.to_owned(), kind.to_owned()))
+    };
+    let (place, cancel) = (
+        at("BTCUSDT", "placeStop").unwrap(),
+        at("BTCUSDT", "cancel").unwrap(),
+    );
+    assert_eq!(cancel, place + 1, "{sends:?}");
+    assert!(at("ETHUSDT", "placeStop").is_some(), "{sends:?}");
+}

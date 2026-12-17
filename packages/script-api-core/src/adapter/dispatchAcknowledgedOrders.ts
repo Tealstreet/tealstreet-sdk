@@ -1,6 +1,11 @@
 import type { Market, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/types';
 import type { BatchOrderResult, OrderPartResult, PlaceOrdersResult } from '../api/CoreApi.types';
-import type { HostAcknowledgedOpening, HostOpeningAdmission, HostOpeningOrderPolicy } from './HostBindings';
+import type {
+  ClassifyExposure,
+  HostAcknowledgedOpening,
+  HostOpeningAdmission,
+  HostOpeningOrderPolicy,
+} from './HostBindings';
 
 import { serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import {
@@ -29,6 +34,8 @@ interface DispatchInputs {
   readonly dispatch: (order: PlaceOrderOpts) => Promise<readonly string[]>;
   readonly assertCurrent: () => void;
   readonly batchAdmission?: HostOpeningAdmission;
+  /** The host's split of a placement into closing and opening parts; the TypeScript policy's by default. */
+  readonly classify?: ClassifyExposure;
 }
 
 interface AcknowledgedOrdersResult extends PlaceOrdersResult {
@@ -76,6 +83,7 @@ export const dispatchAcknowledgedOrders = async ({
   dispatch,
   assertCurrent,
   batchAdmission,
+  classify = classifyExposure,
 }: DispatchInputs): Promise<{
   readonly result: AcknowledgedOrdersResult;
   readonly failure?: { readonly error: unknown };
@@ -172,7 +180,7 @@ export const dispatchAcknowledgedOrders = async ({
       const key = JSON.stringify([order.symbol, order.side]);
       const exposure = closeOnly
         ? { reducingSize: order.amount, openingSize: 0 }
-        : classifyExposure(
+        : classify(
             {
               side: order.side,
               legs: [

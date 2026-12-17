@@ -18,7 +18,8 @@ import {
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
 import { cliLedgerOf } from './ledger';
-import { setEnforcedRiskPolicy, withEnforcedRiskDefaults } from './policy';
+import { cliClassifyExposure, setEnforcedRiskPolicy, withEnforcedRiskDefaults } from './policy';
+import { classifyExposure } from '@tealstreet/script-api-core/src/order/enforcedRisk';
 
 /**
  * TEAL-471 / TEAL-751: the CLI gates openings through the enforced-risk crate, in cap mode, exactly as web does.
@@ -532,5 +533,41 @@ describe('scripts are gated through the host binding', () => {
       EnforcedRiskRefusalError,
     );
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+});
+
+describe("a script's close is split by the crate (review of #4355)", () => {
+  const long = (contracts: number): Position =>
+    ({
+      symbol: MARKET.symbol,
+      side: PositionSide.Long,
+      contracts,
+      entryPrice: 100,
+      notional: 100 * contracts,
+      leverage: 10,
+      unrealizedPnl: 0,
+      liquidationPrice: null,
+    }) as unknown as Position;
+  const sell = (amount: number, marketFilled = true) => ({
+    side: OrderSide.Sell,
+    legs: [{ price: 100, nativeSize: amount, marketFilled }],
+  });
+
+  it('closes what the position holds and opens only the excess, as the TypeScript policy did', () => {
+    setEnforcedRiskPolicy(enforcedRiskCall);
+    for (const [candidate, positions, options] of [
+      [sell(2), [long(1)], { reduceOnlyMarket: true }],
+      [sell(2), [long(1)], { reduceOnlyMarket: false }],
+      [sell(2, false), [long(1)], { reduceOnlyMarket: true }],
+      [sell(0.5), [long(1)], { reduceOnlyMarket: true, pendingCloses: 0.25 }],
+      [sell(1), [], { reduceOnlyMarket: true }],
+    ] as const) {
+      const crate = cliClassifyExposure(candidate, positions as Position[], MARKET, options);
+      expect(crate).toEqual(classifyExposure(candidate, positions as Position[], MARKET, options));
+    }
+    expect(cliClassifyExposure(sell(2), [long(1)], MARKET, { reduceOnlyMarket: true })).toMatchObject({
+      reducingSize: 1,
+      openingSize: 1,
+    });
   });
 });

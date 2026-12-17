@@ -17,7 +17,7 @@ import {
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
 import { cliLedgerOf } from './ledger';
-import { decodeWire, encodeWire, EnforcedRiskPolicyError, setEnforcedRiskPolicy } from './policy';
+import { cliClassifyExposure, decodeWire, encodeWire, EnforcedRiskPolicyError, setEnforcedRiskPolicy } from './policy';
 
 /**
  * The host plumbing around the crate (TEAL-751), against a fake `enforcedRiskCall`: what the host sends, how it
@@ -90,6 +90,8 @@ const fakeCall = (op: string, text: string): string => {
       return ok({ hedged: false, legs: { net: 0, long: 0, short: 0 } });
     case 'isWorkingOpeningRow':
       return ok(false);
+    case 'classifyExposure':
+      return ok({ reducingSize: 1, openingSize: 1, openingSide: 'short', unknown: false });
     case 'reservationOp': {
       const { state: held, op: step } = input as { state: EnforcedRiskReservations | null; op: Inputs };
       const state = held ?? { sends: [], journals: [] };
@@ -152,6 +154,23 @@ afterEach(() => {
 
 const algo = (reduceOnly = false) =>
   ({ symbol: MARKET.symbol, side: OrderSide.Buy, nativeSize: 2, reduceOnly, kind: 'TWAP' }) as const;
+
+describe('the CLI splits a script close with the crate (review of #4355)', () => {
+  it("asks the crate's classifyExposure, with the position and market as its book", () => {
+    const candidate = { side: OrderSide.Sell, legs: [{ price: 100, nativeSize: 2, marketFilled: true }] };
+    const positions = [{ symbol: MARKET.symbol, side: 'long', contracts: 1 }] as never;
+    expect(cliClassifyExposure(candidate, positions, MARKET, { reduceOnlyMarket: true })).toEqual({
+      reducingSize: 1,
+      openingSize: 1,
+      openingSide: 'short',
+      unknown: false,
+    });
+    expect(calls.at(-1)).toEqual({
+      op: 'classifyExposure',
+      input: { candidate, book: { positions, ctx: { market: MARKET } }, options: { reduceOnlyMarket: true } },
+    });
+  });
+});
 
 describe('the wire', () => {
   it('carries non-finite numbers as $f both ways, as the parity oracle does', () => {
@@ -373,6 +392,21 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
     expect(input).toMatchObject({ account: ACCOUNT, order: { amount: 1 }, ledger: null });
     expect(input.sendId).toMatch(/^cli-send:\d+$/);
     expect(cliLedgerOf(ACCOUNT).sends[0]).toMatchObject({ sendId: input.sendId, venueOrderIds: ['venue-1'] });
+  });
+
+  it('releases the reservation of a later leg when an earlier Auto SL leg of the batch refuses', async () => {
+    const autoStop = autoStopHost(async () => ({ kind: 'refused', message: 'Not sent. Auto SL could not tighten.' }));
+    // the first leg defers to the maintainer; the second is admitted and reserved when prepared
+    autoStop.active.mockReturnValueOnce(true).mockReturnValue(false);
+    admit = admitting(0.5);
+    const placeOrders = vi.fn(async () => ['venue-1', 'venue-2']);
+    const exchange = { ...exchangeWith(), placeOrders } as unknown as ExchangeLike;
+    const first = prepareCliOrder(exchange, marketBuy(1));
+    const second = prepareCliOrder(exchange, marketBuy(1));
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+    await expect(exchange.placeOrders!([first, second])).rejects.toThrow(EnforcedRiskRefusalError);
+    expect(placeOrders).not.toHaveBeenCalled();
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
   });
 
   it('refuses NotSent and sends nothing when the maintainer refuses or fails', async () => {

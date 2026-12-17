@@ -50,6 +50,8 @@ const MAX_ABORT_ANSWERS = 8;
 const MAX_RUN_STEPS = 500;
 /** A round under a new grant checks again this often until a settings read after the grant has landed. */
 const GRANT_READ_WAIT_MS = 1_000;
+/** A frozen record write's size bound, in characters of its JSON: the route refuses a body over 64 KiB. */
+const FROZEN_BATCH_BYTES = 32 * 1024;
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -60,6 +62,9 @@ interface FrozenSideChange {
   readonly side: string;
   /** The side's new record; null removes it. */
   readonly record: unknown;
+  /** What the side held on the server when this process changed it (null: none). Sent with the change, so the
+   * server leaves a side another device changed since, however late this write arrives. */
+  readonly expected: unknown;
   readonly grant: number | 'send';
   sent?: boolean;
   /** Acknowledged: kept until the installed settings read is at least this request number (sent after the ack). */
@@ -151,7 +156,12 @@ export interface AutoStopDriverEnv {
   /** Sends a settings read after every request already sent; returns the lowest request number that answers it. */
   readonly requestSettingsRead: () => number;
   /** Store the frozen max loss sides this process's rounds changed (TEAL-726). */
-  readonly persistFrozen: (change: Record<string, unknown>) => Promise<'stored' | 'conflict'>;
+  /** Resolves with the sides the server left as stored (another device changed them), or `refused` for a change it
+   * will never take (malformed, too large). Rejects when it may simply be retried. */
+  readonly persistFrozen: (
+    change: Record<string, unknown>,
+    expected: Record<string, unknown>,
+  ) => Promise<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>;
 }
 
 interface Tracked {
@@ -214,6 +224,10 @@ export const mayHaveTakenEffect = (error: unknown): boolean => {
   const outcome = typeof error === 'object' && error !== null ? (error as { outcome?: unknown }).outcome : undefined;
   return outcome !== 'notSent' && outcome !== 'rejected';
 };
+
+/** The symbols `account` has an excluded side on, in an exclusions record. */
+const excludedSymbolsOf = (excluded: unknown, account: string): string[] =>
+  isPlainRecord(excluded) && isPlainRecord(excluded[account]) ? Object.keys(excluded[account]) : [];
 
 /** Symbols a call may visit: an open position or a working order, and any the caller names. */
 const symbolsOf = (exchange: ExchangeLike, extra: readonly string[]): string[] => {
@@ -318,6 +332,38 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
    * acknowledged change is kept until a settings read sent after the acknowledgement has landed.
    */
   const frozenChanges = new Map<string, FrozenSideChange>();
+  /**
+   * Excluded sides the crate saw flat and forgot (TEAL-600). The CLI cannot write the exclusions back, so the stored
+   * record keeps them until a web or mobile device sees the side flat too; until then each read is applied without
+   * them, so a later trade on the side is maintained. Dropped once the stored record no longer lists the side.
+   */
+  const forgottenExclusions = new Set<string>();
+
+  const excludedFor = (stored: unknown): unknown => {
+    if (!isPlainRecord(stored) || forgottenExclusions.size === 0) return stored;
+    const merged = structuredClone(stored);
+    for (const key of [...forgottenExclusions]) {
+      const [account, symbol, side] = JSON.parse(key) as [string, string, string];
+      const sides = (merged[account] as Record<string, Record<string, unknown>> | undefined)?.[symbol];
+      if (!isPlainRecord(sides) || sides[side] !== true) {
+        forgottenExclusions.delete(key);
+        continue;
+      }
+      setFrozenSide(merged, account, symbol, side, null);
+    }
+    return merged;
+  };
+
+  const captureForgottenExclusions = (before: unknown, after: unknown) => {
+    if (!isPlainRecord(before)) return;
+    for (const [account, symbols] of Object.entries(before))
+      for (const [symbol, sides] of Object.entries(isPlainRecord(symbols) ? symbols : {}))
+        for (const side of ['long', 'short'])
+          if (isPlainRecord(sides) && sides[side] === true) {
+            const kept = isPlainRecord(after) ? (after[account] as Record<string, Record<string, unknown>>) : undefined;
+            if (kept?.[symbol]?.[side] !== true) forgottenExclusions.add(frozenKey(account, symbol, side));
+          }
+  };
   let frozenSending: Promise<void> | undefined;
   let frozenWarned = false;
 
@@ -342,7 +388,18 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     for (const [account, symbols] of Object.entries(changed)) {
       for (const [symbol, sides] of Object.entries(symbols as Record<string, Record<string, unknown>>)) {
         for (const [side, record] of Object.entries(sides)) {
-          frozenChanges.set(frozenKey(account, symbol, side), { account, symbol, side, record, grant });
+          const key = frozenKey(account, symbol, side);
+          const existing = frozenChanges.get(key);
+          const held = isPlainRecord(before) ? (before[account] as Record<string, Record<string, unknown>>) : undefined;
+          // an unsent change to the side keeps what the server held before it; one out on the wire will have
+          // written its own record by the time this one lands
+          const expected =
+            existing && existing.ackedUntilSeq === undefined
+              ? existing.sent
+                ? existing.record
+                : existing.expected
+              : (held?.[symbol]?.[side] ?? null);
+          frozenChanges.set(key, { account, symbol, side, record, expected, grant });
         }
       }
     }
@@ -368,29 +425,44 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       batch.push([key, change]);
     }
     if (batch.length === 0) return;
+    // one write stays well under the route's 64 KiB; what does not fit goes in the next one
     const body: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    let size = 0;
+    let taken = 0;
     for (const [, change] of batch) {
+      const cost = JSON.stringify([change.account, change.symbol, change.record, change.expected]).length + 32;
+      if (taken > 0 && size + cost > FROZEN_BATCH_BYTES) break;
+      size += cost;
+      taken++;
       change.sent = true;
       setFrozenSide(body, change.account, change.symbol, change.side, change.record, true);
+      setFrozenSide(expected, change.account, change.symbol, change.side, change.expected, true);
     }
-    const settled = (outcome: 'stored' | 'conflict' | 'failed') => {
+    batch.length = taken;
+    const settled = (outcome: { readonly conflicts: readonly (readonly string[])[] } | 'refused' | 'failed') => {
       // a read sent after the write saw it: until one is installed, a stored change stays over the stored record
       const readAfter = outcome === 'failed' ? undefined : env.requestSettingsRead();
+      const conflicted = new Set(
+        typeof outcome === 'object' ? outcome.conflicts.map(([a, sym, side]) => frozenKey(a, sym, side)) : [],
+      );
       for (const [key, change] of batch) {
         // a newer change to the side replaced this one while it was out: that one is sent next
         if (frozenChanges.get(key) !== change) continue;
-        if (outcome === 'stored') change.ackedUntilSeq = readAfter;
-        // another device changed the side since: the read decides, and the next run works from it
-        else if (outcome === 'conflict') frozenChanges.delete(key);
-        else change.sent = false;
+        if (outcome === 'failed') change.sent = false;
+        // another device changed the side since, or the server will never take it: the read decides
+        else if (outcome === 'refused' || conflicted.has(key)) frozenChanges.delete(key);
+        else change.ackedUntilSeq = readAfter;
       }
     };
     frozenSending = env
-      .persistFrozen(body)
+      .persistFrozen(body, expected)
       .then(
         (outcome) => {
           frozenWarned = false;
           settled(outcome);
+          if (outcome === 'refused')
+            env.warn('Auto stop loss could not save its frozen max loss: the server refused it');
         },
         (error: unknown) => {
           settled('failed');
@@ -414,7 +486,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   };
 
   const ensureCore = (read: AutoStopSettingsRead, entering = false): AutoStopCore | undefined => {
-    const shared = { mode: read.settings, owned: read.owned, excluded: read.excluded };
+    const shared = { mode: read.settings, owned: read.owned, excluded: excludedFor(read.excluded) };
     const key = JSON.stringify(shared);
     if (core) {
       // a run in progress applies the record at its start; one between runs follows the latest read
@@ -455,6 +527,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     coreSettingsKey = '';
     // a new core starts from the server's record; a change of the retired one may belong to another login
     frozenChanges.clear();
+    forgottenExclusions.clear();
   };
 
   const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
@@ -660,13 +733,15 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     entry.grantReadSeq = undefined;
     const grant = entry.grants;
     const frozenBefore = core.frozen();
+    const excludedBefore = core.excluded();
     let first: AutoStopStep;
     try {
       first = core.beginRound({
         account: name,
         owner: env.owner(),
         lifetime: env.lifetime(),
-        view: storeViewOf(name, entry.account.exchange, plannedStops),
+        // an excluded symbol with nothing open is still visited: the crate forgets its exclusion once it is flat
+        view: storeViewOf(name, entry.account.exchange, plannedStops, excludedSymbolsOf(excludedBefore, name)),
         now: now(),
         settingsCurrent: env.settingsCurrent(),
       });
@@ -680,7 +755,10 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       env.warn(`Auto stop loss could not check ${name}: ${errorMessage(error)}`);
     }
     // under the grant this round started with only: a later holder's freeze is never overwritten by this one's
-    if (core) captureFrozen(frozenBefore, core.frozen(), grant);
+    if (core) {
+      captureFrozen(frozenBefore, core.frozen(), grant);
+      captureForgottenExclusions(excludedBefore, core.excluded());
+    }
     flushFrozen();
   };
 

@@ -414,11 +414,14 @@ export async function disableAutoStopLoss(): Promise<DisableAutoStopLossResult> 
 /**
  * Sends the frozen max loss sides this process's Auto SL rounds changed (TEAL-726, as web's `frozenWriter`), so a
  * device taking the lease next adopts them instead of freezing again at its own balance. `change` is
- * `{account: {symbol: {long?|short?: record | null}}}`; null removes a side. `conflict` when another device changed
- * one of those sides since the server's read (409): the change is not stored and must not be sent again. Throws
- * when it was not stored for any other reason.
+ * `{account: {symbol: {long?|short?: record | null}}}` (null removes a side) and `expected` what each side held when
+ * this process changed it. Resolves with the sides the server left because another device changed them since, or
+ * `refused` for a change it will never take (400, 413). Throws when it may be retried.
  */
-export async function writeAutoStopFrozen(change: Record<string, unknown>): Promise<'stored' | 'conflict'> {
+export async function writeAutoStopFrozen(
+  change: Record<string, unknown>,
+  expected: Record<string, unknown>,
+): Promise<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'> {
   const session = captureStorageSession();
   const token = getProxyTokenFromConfig();
   if (getAuthState().state !== 'signed_in' || !token) throw new Error('not signed in');
@@ -426,16 +429,23 @@ export async function writeAutoStopFrozen(change: Record<string, unknown>): Prom
   const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
     method: 'PATCH',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ enforcedRiskAutoStopFrozen: change }),
+    body: JSON.stringify({ enforcedRiskAutoStopFrozen: change, enforcedRiskAutoStopFrozenExpected: expected }),
     signal: AbortSignal.timeout(TIMEOUT_MS * 2),
   });
   if (!session.isCurrent()) throw new Error('your login changed');
-  if (response.status === 409) return 'conflict';
+  if (response.status === 400 || response.status === 413) return 'refused';
   if (!response.ok) throw new Error(`the server answered ${response.status}`);
-  const payload = parseEnforcedRiskPayload(await response.json().catch(() => null));
+  const raw = (await response.json().catch(() => null)) as { frozenConflicts?: unknown } | null;
   if (!session.isCurrent()) throw new Error('your login changed');
+  const payload = parseEnforcedRiskPayload(raw);
   if (payload) landed(payload, seq);
-  return 'stored';
+  const conflicts = Array.isArray(raw?.frozenConflicts)
+    ? raw.frozenConflicts.filter(
+        (ref): ref is string[] =>
+          Array.isArray(ref) && ref.length === 3 && ref.every((part) => typeof part === 'string'),
+      )
+    : [];
+  return { conflicts };
 }
 
 /** REPL only: keep the setting fresh in the background. Unref'd, so it never holds the process open. */

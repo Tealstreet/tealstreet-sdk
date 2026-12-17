@@ -494,6 +494,31 @@ impl Maintainer {
         self.state.frozen().to_string()
     }
 
+    /// The Auto SL exclusions as this maintainer holds them (`trade.enforcedRiskAutoStopExcluded`), so a host
+    /// that cannot write them back can keep a side it saw flat and forgot from being restored by a later read.
+    pub fn excluded(&self) -> String {
+        let mut out = serde_json::Map::new();
+        for (account, symbols) in self.state.excluded() {
+            let mut row = serde_json::Map::new();
+            for (symbol, sides) in symbols {
+                let mut flags = serde_json::Map::new();
+                if sides.long {
+                    flags.insert("long".into(), serde_json::Value::Bool(true));
+                }
+                if sides.short {
+                    flags.insert("short".into(), serde_json::Value::Bool(true));
+                }
+                if !flags.is_empty() {
+                    row.insert(symbol.clone(), serde_json::Value::Object(flags));
+                }
+            }
+            if !row.is_empty() {
+                out.insert(account.clone(), serde_json::Value::Object(row));
+            }
+        }
+        serde_json::Value::Object(out).to_string()
+    }
+
     /// The events since the last drain, as a JSON array.
     pub fn take_events(&mut self) -> String {
         Wire::Arr(
@@ -702,8 +727,11 @@ impl Maintainer {
                 };
                 let answered = result.unwrap_or(SendResult::AccountChanged);
                 let aborted = answered == SendResult::AccountChanged;
+                // a side's next write goes next, planned on the store as it is now: queued behind the
+                // other sides it would run on a store their writes and the venue have moved since
+                // (a replacement stop gone by then would still see its original cancelled)
                 if let PassStep::Send(action) = pass.resolve(&mut ctx, answered) {
-                    round.pending.push_back(Queued {
+                    round.pending.push_front(Queued {
                         pass,
                         action,
                         symbol,

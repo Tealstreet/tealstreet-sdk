@@ -174,6 +174,7 @@ const fakeCore = () => {
     // as the crate: a `frozen` given replaces the record, one left out keeps it
     setSettings: vi.fn((settings) => {
       if ('frozen' in settings) frozenHeld = structuredClone(settings.frozen);
+      excludedHeld = structuredClone(settings.excluded);
     }),
     beginRound: vi.fn((): AutoStopStep => {
       freezeInRun?.();
@@ -204,6 +205,7 @@ const fakeCore = () => {
     takeEvents: vi.fn(() => []),
     // a fresh copy each call, as the crate returns a parse of its record
     frozen: vi.fn(() => structuredClone(frozenHeld)),
+    excluded: vi.fn(() => structuredClone(excludedHeld)),
     free: vi.fn(),
   };
   return { core, results };
@@ -219,6 +221,9 @@ let autoStopLossOn: boolean;
 let accounts: () => { name: string; exchange: ExchangeLike; accountConfig: ExchangeAccountConfig }[];
 /** The core's frozen max loss record, the stored one, when settings were last read, and what was persisted. */
 let frozenHeld: unknown;
+/** The core's exclusions, and the stored ones the settings read returns. */
+let excludedHeld: unknown;
+let storedExcluded: Record<string, unknown>;
 /** What the crate freezes when a round or tighten begins. */
 let freezeInRun: (() => void) | undefined;
 let storedFrozen: unknown;
@@ -228,7 +233,12 @@ let readSeq: number;
 let holdReads: boolean;
 let refreshes: number;
 let persisted: Record<string, unknown>[];
-let persistFrozen: (change: Record<string, unknown>) => Promise<'stored' | 'conflict'>;
+/** Last expected sides sent with a frozen write. */
+let persistedExpected: Record<string, unknown>[];
+let persistFrozen: (
+  change: Record<string, unknown>,
+  expected: Record<string, unknown>,
+) => Promise<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>;
 
 /** Advance in small steps, delivering a store frame each 500 ms, as a live private stream would. */
 const run = async (ms: number) => {
@@ -246,7 +256,11 @@ const runWhileBrowserRenews = async (ms: number) => {
   }
 };
 
-const createCore = vi.fn(() => crate.core);
+// as the crate: a new core holds the exclusions it was created with
+const createCore = vi.fn((settings: { excluded: unknown }) => {
+  excludedHeld = structuredClone(settings.excluded);
+  return crate.core;
+});
 
 beforeEach(() => {
   createCore.mockClear();
@@ -258,6 +272,8 @@ beforeEach(() => {
   autoStopLossOn = true;
   accounts = () => [{ name: 'main', exchange: venue.exchange, accountConfig }];
   frozenHeld = {};
+  excludedHeld = {};
+  storedExcluded = {};
   freezeInRun = undefined;
   storedFrozen = {};
   sentSeq = 0;
@@ -266,8 +282,10 @@ beforeEach(() => {
   refreshes = 0;
   persisted = [];
   // the server stores the change side by side, as the route does
-  persistFrozen = async (change) => {
+  persistedExpected = [];
+  persistFrozen = async (change, expected) => {
     persisted.push(change);
+    persistedExpected.push(expected);
     const next = structuredClone(storedFrozen ?? {}) as Record<string, Record<string, Record<string, unknown>>>;
     for (const [account, symbols] of Object.entries(change as Record<string, Record<string, Record<string, unknown>>>))
       for (const [symbol, sides] of Object.entries(symbols))
@@ -278,7 +296,7 @@ beforeEach(() => {
           else next[account][symbol][side] = value;
         }
     storedFrozen = next;
-    return 'stored';
+    return { conflicts: [] };
   };
   leases = createAutoStopLeases({ gateway: gateway.socket, deviceId: () => CLI });
   driver = createAutoStopDriver({
@@ -287,7 +305,7 @@ beforeEach(() => {
     accounts: () => accounts(),
     readSettings: () => ({
       settings: autoStopLossOn ? { enabled: true, autoStopLoss: true } : { enabled: true },
-      excluded: {},
+      excluded: storedExcluded,
       owned: { fresh: true },
       frozen: storedFrozen,
       plannedStops: {},
@@ -300,7 +318,7 @@ beforeEach(() => {
       if (!holdReads) readSeq = target;
       return target;
     },
-    persistFrozen: (change) => persistFrozen(change),
+    persistFrozen: (change, expected) => persistFrozen(change, expected),
     settingsCurrent: () => settingsCurrent,
     owner: () => 'user-1',
     lifetime: () => 1,
@@ -888,10 +906,10 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
 
   it('coalesces changes made while a write is out and sends them after it settles', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
-    const writes: Deferred<'stored' | 'conflict'>[] = [];
+    const writes: Deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>[] = [];
     persistFrozen = (change) => {
       persisted.push(change);
-      const next = deferred<'stored' | 'conflict'>();
+      const next = deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>();
       writes.push(next);
       return next.promise;
     };
@@ -909,7 +927,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     await run(2_000);
     await driver.idle();
     expect(persisted).toHaveLength(1);
-    writes[0].resolve('stored');
+    writes[0].resolve({ conflicts: [] });
     await vi.advanceTimersByTimeAsync(0);
     expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(300) } } }, { main: { BTCUSDT: { long: null } } }]);
   });
@@ -948,7 +966,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     persistFrozen = async (change) => {
       persisted.push(change);
-      return 'conflict';
+      return { conflicts: [['main', 'BTCUSDT', 'long']] };
     };
     driver.start();
     await run(2_000);
@@ -964,6 +982,55 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(300) } } }]);
     // the next run works from the stored record, not the refused change
     expect(frozenHeld).toEqual({});
+  });
+
+  it('sends what each side held when it changed it, and what an earlier write out on the wire will leave', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes: Deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>[] = [];
+    persistFrozen = (change, expected) => {
+      persisted.push(change);
+      persistedExpected.push(expected);
+      const next = deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>();
+      writes.push(next);
+      return next.promise;
+    };
+    driver.start();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(250));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    writes[0].resolve({ conflicts: [] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(persistedExpected).toEqual([
+      { main: { BTCUSDT: { long: null } } },
+      { main: { BTCUSDT: { long: record(300) } } },
+    ]);
+  });
+
+  it('splits a change too large for one write across several', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = () => {
+      const row: Record<string, unknown> = {};
+      for (let index = 0; index < 600; index++) row[`SYMBOL${index}USDT`] = { long: record(100 + index) };
+      frozenHeld = { main: row };
+    };
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(persisted.length).toBeGreaterThan(1);
+    for (const change of persisted) expect(JSON.stringify(change).length).toBeLessThan(64 * 1024);
+    const sent = persisted.flatMap((change) => Object.keys((change as { main: object }).main));
+    expect(new Set(sent).size).toBe(600);
   });
 
   it('tries a failed write again on the next run', async () => {
@@ -985,6 +1052,48 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     await run(2_000);
     await driver.idle();
     expect(attempts).toBe(2);
+  });
+});
+
+describe('Auto SL exclusions the crate forgot (review of #4355)', () => {
+  it('visits an excluded flat symbol, and no later read restores the exclusion the crate forgot', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    storedExcluded = { main: { ETHUSDT: { long: true } } };
+    (venue.exchange.store as { markets: unknown[] }).markets = [
+      {
+        id: 'ETHUSDT',
+        symbol: 'ETHUSDT',
+        base: 'ETH',
+        quote: 'USDT',
+        active: true,
+        precision: { amount: 0.001, price: 0.01 },
+        limits: { amount: { min: 0.001, max: 1_000 }, leverage: { min: 1, max: 100 } },
+        contractSize: 1,
+        isInverse: false,
+      },
+    ];
+    let views: { trades: Record<string, unknown> }[] = [];
+    vi.mocked(crate.core.beginRound).mockImplementation((input: unknown) => {
+      views.push((input as { view: { trades: Record<string, unknown> } }).view);
+      // the crate sees ETHUSDT flat and forgets its exclusion
+      excludedHeld = {};
+      return { finished: true };
+    });
+    driver.start();
+    await run(2_000);
+    await driver.idle();
+    expect(Object.keys(views[0].trades)).toContain('ETHUSDT');
+    // a settings change elsewhere re-applies the read: the forgotten side stays forgotten
+    vi.mocked(crate.core.setSettings).mockClear();
+    autoStopLossOn = true;
+    storedFrozen = { main: {} };
+    views = [];
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    const applied = vi.mocked(crate.core.setSettings).mock.calls.map(([settings]) => settings.excluded);
+    expect(applied.length).toBeGreaterThan(0);
+    for (const excluded of applied) expect(excluded).toEqual({});
   });
 });
 

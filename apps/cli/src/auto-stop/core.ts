@@ -133,6 +133,8 @@ export interface AutoStopCore {
   takeEvents(): AutoStopEvent[];
   /** The frozen max loss record as held now: what this process's rounds froze, to send to the server. */
   frozen(): unknown;
+  /** The exclusions as held now: a side seen flat is forgotten here before any read says so. */
+  excluded(): unknown;
   free(): void;
 }
 
@@ -146,6 +148,7 @@ export interface WasmAutoStopMaintainer {
   resolve(json: string): string;
   takeEvents(): string;
   frozen(): string;
+  excluded(): string;
   free(): void;
 }
 
@@ -165,6 +168,7 @@ export const wrapWasmMaintainer = (
     resolve: (input) => decodeWire(inner.resolve(encodeWire(input))),
     takeEvents: () => decodeWire(inner.takeEvents()),
     frozen: () => JSON.parse(inner.frozen()) as unknown,
+    excluded: () => JSON.parse(inner.excluded()) as unknown,
     free: () => inner.free(),
   };
 };

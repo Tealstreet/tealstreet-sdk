@@ -168,6 +168,7 @@ export {
   EnforcedRiskPolicyError,
   setEnforcedRiskPolicy,
   withEnforcedRiskDefaults,
+  cliClassifyExposure,
 } from './order/enforcedRisk/policy';
 export type {
   CliAdmitInput,

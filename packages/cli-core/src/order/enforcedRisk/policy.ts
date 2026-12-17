@@ -1,5 +1,6 @@
 import type { Market, Order, OrderSide, OrderType, Position } from '@tealstreet/safe-cex/src/types';
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
+import type { ClassifyExposure } from '@tealstreet/script-api-core/src/adapter/HostBindings';
 
 /**
  * The one binding between the CLI host and the enforced-risk crate (`safe-cex-enforced-risk`, TEAL-751). Every
@@ -192,6 +193,13 @@ export type CliAdmitOutcome =
     };
 
 export const cliAdmitOrder = (input: CliAdmitInput): CliAdmitOutcome => callEnforcedRisk('cliAdmitOrder', input);
+
+/**
+ * The crate's split of a placement into what it closes and what it opens, for the script adapter's dispatch
+ * (`HostBindings.classifyExposure`): the close the CLI sends first is the crate's, as its gate's admission is.
+ */
+export const cliClassifyExposure: ClassifyExposure = (candidate, positions, market, options = {}) =>
+  callEnforcedRisk('classifyExposure', { candidate, book: { positions, ctx: { market } }, options });
 
 export interface CliAlgoStartInput {
   readonly symbol: string;
