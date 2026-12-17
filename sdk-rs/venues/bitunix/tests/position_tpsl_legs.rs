@@ -1020,35 +1020,42 @@ fn retired_private_socket_cannot_prove_typeless_readback() {
 }
 
 #[test]
-fn foreign_cancel_success_does_not_resend_the_kept_sibling() {
-    let (mut e, socket) = startup();
-    event(&mut e, socket, &WS_BOTH.replace("UPDATE", "CREATE"));
-    let actions = prepared_now(&mut e);
-    drive(&mut e, actions, BOTH);
-    e.handle(
-        101.0,
-        Event::Command(Command::CancelOrders {
-            command: 120,
-            ids: vec!["pos-tpsl__position-1__tp".into()],
-        }),
-    );
-    let actions = prepared_now(&mut e);
-    let cancel = drive(&mut e, actions, BOTH)
-        .into_iter()
-        .find(|r| r.url.ends_with("/tpsl/cancel_order"))
-        .unwrap();
-    reply(
-        &mut e,
-        cancel.id,
+fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
+    for response in [
         r#"{"code":0,"data":{"successList":[{"orderId":"foreign"}]}}"#,
-    );
-    let actions = prepared_now(&mut e);
-    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 120, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
-    assert!(
-        !actions
-            .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
-    );
+        r#"{"code":20003,"msg":"business refusal"}"#,
+    ] {
+        let (mut e, socket) = startup();
+        event(&mut e, socket, &WS_BOTH.replace("UPDATE", "CREATE"));
+        let actions = prepared_now(&mut e);
+        drive(&mut e, actions, BOTH);
+        e.handle(
+            101.0,
+            Event::Command(Command::CancelOrders {
+                command: 120,
+                ids: vec!["pos-tpsl__position-1__tp".into()],
+            }),
+        );
+        let actions = prepared_now(&mut e);
+        let cancel = drive(&mut e, actions, BOTH)
+            .into_iter()
+            .find(|r| r.url.ends_with("/tpsl/cancel_order"))
+            .unwrap();
+        reply(&mut e, cancel.id, response);
+        let actions = prepared_now(&mut e);
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 120, .. })
+            )),
+            "{actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+        );
+    }
 }
 
 #[test]

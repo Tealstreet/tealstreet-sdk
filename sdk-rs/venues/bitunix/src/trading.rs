@@ -2260,7 +2260,14 @@ impl BitunixFutures {
         let Some(live) = self.trading.live.get_mut(&request.command) else {
             return false;
         };
-        let cancel = cancel_resolved && matches!(request.step.call, Call::Cancel { .. });
+        let cancel = cancel_resolved
+            && matches!(
+                request.step.call,
+                Call::Cancel {
+                    protection_order_id: None,
+                    ..
+                }
+            );
         if cancel {
             // TS cancelOrders ignores resolved native refusal bodies before rebuilding.
             for step in &mut live.job.steps {
