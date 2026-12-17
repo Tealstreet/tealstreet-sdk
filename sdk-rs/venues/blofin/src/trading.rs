@@ -215,6 +215,7 @@ struct Job {
     amend_verify: Option<Step>,
     amend_fallback: VecDeque<Step>,
     kept_protection: Vec<KeptProtection>,
+    restored_identities: HashSet<(String, String)>,
     restore_error: Option<Box<VenueError>>,
     /// An amend's replaced original, re-checked when its cancel is finally sent.
     guard: Option<StopGuard>,
@@ -235,6 +236,7 @@ struct KeptProtection {
     size: f64,
     side: OrderSide,
     source: account::Source,
+    canceled_geometry: Option<Box<(Order, account::Source)>>,
 }
 
 /// The amended order (and the entry it is attached to) as planned, and the
@@ -294,6 +296,7 @@ impl StopGuard {
 struct Step {
     restore_target: Option<Box<Target>>,
     restore_ready: bool,
+    survivor_only: bool,
     write_index: Option<usize>,
     placement: Option<PlannedPlacement>,
     receipts: Vec<OrderIdentityReceipt>,
@@ -956,6 +959,7 @@ impl Job {
             amend_verify: None,
             amend_fallback: VecDeque::new(),
             kept_protection: Vec::new(),
+            restored_identities: HashSet::new(),
             restore_error: None,
             guard: None,
             restore: VecDeque::new(),
@@ -1462,6 +1466,7 @@ impl Blofin {
                 job.steps.push_back(Step {
                     restore_target: None,
                     restore_ready: false,
+                    survivor_only: false,
                     write_index: None,
                     placement: None,
                     receipts: Vec::new(),
@@ -1508,6 +1513,7 @@ impl Blofin {
             job.steps.push_back(Step {
                 restore_target: None,
                 restore_ready: false,
+                survivor_only: false,
                 write_index: None,
                 placement: Some(placement.clone()),
                 receipts,
@@ -1527,6 +1533,7 @@ impl Blofin {
             job.steps.push_back(Step {
                 restore_target: None,
                 restore_ready: false,
+                survivor_only: false,
                 write_index: None,
                 placement: Some(placement.clone()),
                 receipts: vec![receipt],
@@ -1791,23 +1798,34 @@ impl Blofin {
         Ok(())
     }
 
+    fn recoverable_position(source: &account::Source) -> bool {
+        matches!(source.margin_mode.as_str(), "cross" | "isolated")
+            && matches!(source.position_side.as_str(), "net" | "long" | "short")
+    }
+
+    fn recoverable_size(size: f64) -> bool {
+        size.is_finite() && (size >= 0.0 || size == -1.0)
+    }
+
     fn keep_protection(&self, order: &Order) -> Result<KeptProtection, String> {
         let source = self
             .account
             .sources
             .get(&order.id)
-            .filter(|source| !source.tpsl_id.is_empty())
+            .filter(|source| !source.tpsl_id.is_empty() && Self::recoverable_position(source))
             .ok_or("BloFin protection details need to load before cancel")?;
         let size = order
             .extra
             .as_ref()
             .and_then(|extra| extra.remaining_native)
+            .filter(|size| Self::recoverable_size(*size))
             .ok_or("BloFin protection size needs to load before cancel")?;
         Ok(KeptProtection {
             id: order.id.clone(),
             size,
             side: order.side,
             source: source.clone(),
+            canceled_geometry: None,
         })
     }
 
@@ -1842,23 +1860,25 @@ impl Blofin {
         guard: &KeptProtection,
         step: &mut Step,
     ) -> Result<bool, String> {
-        let order = store
-            .order(&guard.id)
-            .filter(|order| {
-                matches!(order.status, OrderStatus::Open | OrderStatus::Canceling)
-                    && order.side == guard.side
-            })
-            .ok_or("The surviving BloFin protection is no longer live")?;
-        let source = self
-            .account
-            .sources
-            .get(&guard.id)
-            .filter(|source| {
-                source.same_native_order(&guard.source)
+        let current = store.order(&guard.id).and_then(|order| match order.status {
+            OrderStatus::Open | OrderStatus::Canceling => self
+                .account
+                .sources
+                .get(&guard.id)
+                .map(|source| (order, source)),
+            OrderStatus::Canceled if !self.account.sources.contains_key(&guard.id) => guard
+                .canceled_geometry
+                .as_deref()
+                .and_then(|(last, source)| (last.filled == order.filled).then_some((last, source))),
+            _ => None,
+        });
+        let (order, source) = current
+            .filter(|(order, source)| {
+                order.side == guard.side
+                    && source.same_native_order(&guard.source)
                     && compatible_algo_alias(&guard.source.algo_id, &source.algo_id)
                     && source.order_id == guard.source.order_id
-                    && matches!(source.margin_mode.as_str(), "cross" | "isolated")
-                    && matches!(source.position_side.as_str(), "net" | "long" | "short")
+                    && Self::recoverable_position(source)
             })
             .ok_or("The surviving BloFin protection no longer matches its native identity")?;
         if order.kind == OrderType::StopLoss {
@@ -1868,7 +1888,7 @@ impl Blofin {
             .extra
             .as_ref()
             .and_then(|extra| extra.remaining_native)
-            .filter(|size| size.is_finite() && (*size >= 0.0 || *size == -1.0))
+            .filter(|size| Self::recoverable_size(*size))
             .ok_or("The surviving BloFin protection size is unknown")?;
         let placement = step
             .placement
@@ -1885,6 +1905,8 @@ impl Blofin {
         let keep_addition = !merged || !position_changed;
         if !keep_addition {
             payload.protection.retain_leg(order.kind);
+            step.survivor_only = true;
+            step.orders.clear();
         }
         payload.protection.merge_leg(order, Some(source));
         payload.size = if whole_position_size(size) == 0.0 {
@@ -2215,6 +2237,7 @@ impl Blofin {
         let amend = Step {
             restore_target: None,
             restore_ready: false,
+            survivor_only: false,
             write_index: None,
             placement: None,
             receipts: Vec::new(),
@@ -2238,6 +2261,7 @@ impl Blofin {
         let verify = Step {
             restore_target: None,
             restore_ready: false,
+            survivor_only: false,
             write_index: None,
             placement: None,
             receipts: Vec::new(),
@@ -2269,6 +2293,31 @@ impl Blofin {
         };
         Ok(Some(vec![amend, verify]))
     }
+    pub(crate) fn retain_canceled_protection(
+        &mut self,
+        previous: &Order,
+        terminal: &Order,
+        source: &account::Source,
+    ) {
+        if terminal.status == OrderStatus::Canceled
+            && matches!(previous.status, OrderStatus::Open | OrderStatus::Canceling)
+            && previous.filled == terminal.filled
+            && let Some(active) = self.trading.active.as_mut()
+            && let Some(guard) = active.job.kept_protection.iter_mut().find(|guard| {
+                guard.id == previous.id
+                    && guard.source.same_native_order(source)
+                    && compatible_algo_alias(&guard.source.algo_id, &source.algo_id)
+                    && guard.source.order_id == source.order_id
+            })
+        {
+            let mut survivor = previous.clone();
+            survivor.price = terminal.price;
+            survivor.amount = terminal.amount;
+            survivor.extra.clone_from(&terminal.extra);
+            guard.canceled_geometry = Some(Box::new((survivor, source.clone())));
+        }
+    }
+
     pub(crate) fn retain_terminal_amend_source(
         &mut self,
         source: &crate::account::Source,
@@ -2599,6 +2648,7 @@ impl Blofin {
         let amend = Step {
             restore_target: None,
             restore_ready: false,
+            survivor_only: false,
             write_index: None,
             placement: None,
             receipts: Vec::new(),
@@ -2611,6 +2661,7 @@ impl Blofin {
         let verify = Step {
             restore_target: None,
             restore_ready: false,
+            survivor_only: false,
             write_index: None,
             placement: None,
             receipts: Vec::new(),
@@ -2658,6 +2709,7 @@ impl Blofin {
                 job.steps.push_back(Step {
                     restore_target: None,
                     restore_ready: false,
+                    survivor_only: false,
                     write_index: None,
                     placement: None,
                     receipts: Vec::new(),
@@ -2974,6 +3026,13 @@ impl Blofin {
                                 )?;
                             }
                             let guard = self.keep_protection(opposite)?;
+                            if p.margin_mode != guard.source.margin_mode
+                                || p.position_side != guard.source.position_side
+                            {
+                                return Err(
+                                    "BloFin protection belongs to a different position".into()
+                                );
+                            }
                             if target
                                 .replace((
                                     guard.source.inst_id.clone(),
@@ -3235,6 +3294,7 @@ impl Blofin {
                         job.steps.push_back(Step {
                             restore_target: None,
                             restore_ready: false,
+                            survivor_only: false,
                             write_index: None,
                             placement: None,
                             receipts: Vec::new(),
@@ -3262,6 +3322,7 @@ impl Blofin {
                     job.steps.push_back(Step {
                         restore_target: None,
                         restore_ready: false,
+                        survivor_only: false,
                         write_index: None,
                         placement: None,
                         receipts: Vec::new(),
@@ -3277,6 +3338,7 @@ impl Blofin {
                     job.steps.push_back(Step {
                         restore_target: None,
                         restore_ready: false,
+                        survivor_only: false,
                         write_index: None,
                         placement: None,
                         receipts: Vec::new(),
@@ -3415,7 +3477,19 @@ impl Blofin {
         } else {
             None
         };
-        let write_index = step.write_index;
+        let write_index = if step.survivor_only {
+            active.job.settle_write(
+                step.write_index,
+                vec![ElementResult::NotSent {
+                    error: Some(Box::new(not_sent(
+                        "BloFin omitted the requested addition from the protection restore",
+                    ))),
+                }],
+            );
+            None
+        } else {
+            step.write_index
+        };
         if let Some(index) = write_index {
             let count = step.element_count();
             active.job.pending_write = Some((index, count));
@@ -3986,6 +4060,7 @@ impl Blofin {
                 active.job.steps.push_front(Step {
                     restore_target: None,
                     restore_ready: false,
+                    survivor_only: false,
                     write_index: None,
                     placement: None,
                     receipts: Vec::new(),
@@ -4427,7 +4502,13 @@ impl Blofin {
                         maybe_live |= outcome_unknown(&row.code, row.message());
                         error = Some(format!("BloFin placement rejected: {}", row.message()));
                     } else if foreign
-                        || (restoring_protection && row.code != "0")
+                        || (restoring_protection
+                            && (row.code != "0"
+                                || !safe_cex_engine::request_context::write_identity_fits(id)
+                                || id.chars().any(char::is_whitespace)
+                                || job
+                                    .restored_identities
+                                    .contains(&(inst_id.clone(), id.to_string()))))
                         || refused
                         || id.is_empty()
                         || id == "0"
@@ -4511,6 +4592,10 @@ impl Blofin {
                         };
                     }
                 }
+                if restoring_protection && unproven {
+                    accepted.clear();
+                }
+                let survivor_only = request.step.survivor_only;
                 job.settle_write(request.write_index, results);
                 if multi_position {
                     error = Some(MULTI_POSITION_MESSAGE.to_owned());
@@ -4524,11 +4609,21 @@ impl Blofin {
                 if unproven {
                     let message = error.clone().unwrap_or_else(|| message.clone());
                     let _ = cx.http_write_unproven(context, message);
+                } else if survivor_only && !refused {
+                    let _ = cx.http_write_fact(
+                        context,
+                        WriteFact::Accepted { order_ids: vec![] },
+                        None,
+                    );
                 } else {
                     let message = error.clone().unwrap_or_default();
                     let _ = cx.http_write_batch(context, &CODES, *count, &items, message, None);
                 }
                 for id in accepted {
+                    if restoring_protection {
+                        job.restored_identities
+                            .insert((inst_id.clone(), id.clone()));
+                    }
                     if cx.store.order(&id).is_none() {
                         self.trading.acknowledged.insert(
                             id.clone(),
@@ -4542,7 +4637,9 @@ impl Blofin {
                             },
                         );
                     }
-                    job.ids.push(id);
+                    if !survivor_only {
+                        job.ids.push(id);
+                    }
                 }
                 if !(dispatch_failed || restoring_protection && (unproven || refused)) {
                     return Ok(());
@@ -4580,6 +4677,24 @@ impl Blofin {
                         })
                 };
                 let guarded_chunk = targets.iter().any(strict_tpsl);
+                // A definitive envelope cannot also prove an individual cancel.
+                if guarded_chunk
+                    && !matches!(&*reply.code, "0" | "2")
+                    && rows.iter().any(|row| row.code == "0")
+                {
+                    let error = unknown("BloFin cancellation envelope contradicts a success row");
+                    let _ = cx.http_write_unproven(context, error.message.clone());
+                    job.settle_write(
+                        request.write_index,
+                        vec![
+                            ElementResult::Unknown {
+                                error: Box::new(error.clone())
+                            };
+                            targets.len()
+                        ],
+                    );
+                    return Err(error);
+                }
                 let mut proof = HashSet::new();
                 let mut matched: Vec<Option<&ResultRow<'_>>> = vec![None; targets.len()];
                 let mut unproven = rows.len() != targets.len();

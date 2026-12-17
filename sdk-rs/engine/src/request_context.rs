@@ -29,7 +29,7 @@ pub use ownership::{
 #[path = "http_evidence.rs"]
 mod evidence;
 pub(crate) use evidence::ResponseProof;
-pub use evidence::UnprovenEvidence;
+pub use evidence::{UnprovenEvidence, write_identity_fits};
 #[path = "http_reconciliation.rs"]
 mod reconciliation;
 pub use reconciliation::ReconciliationData;

@@ -3026,6 +3026,163 @@ fn adding_full_position_tp_checks_stop_at_cancel_release() {
 }
 
 #[test]
+fn guarded_replacement_requires_recoverable_position_and_matching_addition() {
+    for (adding, geometry) in [
+        (false, ""),
+        (true, ""),
+        (true, r#","marginMode":"isolated","positionSide":"long""#),
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let (size, tp) = if adding {
+            ("-1", "")
+        } else {
+            ("4", r#","tpTriggerPrice":"65000""#)
+        };
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"{size}","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"{geometry}{tp}}}]}}"#));
+        if adding {
+            place_full_position_tp(&mut h);
+        } else {
+            seed_distinct_bracket(&mut h, 92, 54000, 5);
+            cancel_distinct_take_profits(&mut h, &[91, 92]);
+        }
+        assert!(h.requests.iter().all(|(method, _)| *method == Method::Get));
+        assert!(!h.failures.is_empty());
+    }
+}
+
+fn place_full_position_tp(h: &mut Harness) {
+    let orders = serde_json::from_str(r#"[{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":65000}]"#).unwrap();
+    h.handle(
+        1.0,
+        Event::Command(Command::PlaceOrders { command: 7, orders }),
+    );
+    h.collect();
+}
+
+#[test]
+fn private_cancel_before_exact_ack_retains_owed_stop() {
+    for adding in [false, true] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        if adding {
+            h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+            place_full_position_tp(&mut h);
+        } else {
+            seed_distinct_bracket(&mut h, 91, 55000, 4);
+            seed_distinct_bracket(&mut h, 92, 54000, 5);
+            cancel_distinct_take_profits(&mut h, &[91, 92]);
+        }
+        let cancel = h.take("cancel-tpsl");
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","state":"canceled","slTriggerPriceType":"last"}]}"#);
+        let reply = if adding {
+            r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#
+        } else {
+            r#"{"code":"0","data":[{"tpslId":"91","code":"0"},{"tpslId":"92","code":"0"}]}"#
+        };
+        h.respond(cancel, reply);
+        resume_after(&mut h, 1000.0);
+        let restore = h.take("order-tpsl");
+        let payload: serde_json::Value =
+            serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["slTriggerPrice"], "55000");
+        assert_eq!(payload["slTriggerPriceType"], "last");
+        assert_eq!(payload["size"], if adding { "-1" } else { "4" });
+    }
+}
+
+#[test]
+fn contradictory_cancel_envelope_does_not_release_restoration() {
+    for prior_confirmed_chunk in [false, true] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let start = if prior_confirmed_chunk { 81 } else { 91 };
+        for id in start..93 {
+            seed_distinct_bracket(&mut h, id, 55000 - (id - start) * 100, id - start + 4);
+        }
+        cancel_distinct_take_profits(&mut h, &(start..93).collect::<Vec<_>>());
+        if prior_confirmed_chunk {
+            let confirmations: Vec<_> = (81..91)
+                .map(|id| serde_json::json!({"tpslId":id.to_string(),"code":"0"}))
+                .collect();
+            h.reply(
+                "cancel-tpsl",
+                &serde_json::json!({"code":"0","data":confirmations}).to_string(),
+            );
+            resume_after(&mut h, 1000.0);
+            for id in 81..91 {
+                h.reply("order-tpsl", &serde_json::json!({"code":"0","data":{"tpslId":(100+id).to_string(),"code":"0"}}).to_string());
+                resume_after(&mut h, 350.0);
+            }
+        }
+        h.reply(
+            "cancel-tpsl",
+            r#"{"code":"102014","data":[{"tpslId":"91","code":"0"},{"tpslId":"92","code":"0"}]}"#,
+        );
+        assert_eq!(
+            h.requests
+                .iter()
+                .filter(|(_, path)| path.ends_with("/order-tpsl"))
+                .count(),
+            if prior_confirmed_chunk { 10 } else { 0 }
+        );
+        assert_eq!(
+            h.e.store().order("91__stop_loss").unwrap().status,
+            safe_cex_engine::model::OrderStatus::Open
+        );
+        assert_eq!(
+            h.failures.last().unwrap().outcome,
+            Some(safe_cex_engine::Outcome::Unknown)
+        );
+    }
+}
+
+#[test]
+fn survivor_only_restore_does_not_report_unplaced_take_profit() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+    place_full_position_tp(&mut h);
+    let cancel = h.take("cancel-tpsl");
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","size":"5","state":"live"}]}"#);
+    h.respond(
+        cancel,
+        r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
+    );
+    resume_after(&mut h, 1000.0);
+    let restore = h.take("order-tpsl");
+    let payload: serde_json::Value =
+        serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+    assert_eq!(payload["size"], "5");
+    assert_eq!(payload["slTriggerPriceType"], "mark");
+    assert!(payload["tpTriggerPrice"].is_null());
+    assert!(
+        h.e.store()
+            .orders()
+            .iter()
+            .all(|order| order.kind != safe_cex_engine::model::OrderType::TakeProfit)
+    );
+    h.respond(
+        restore,
+        r#"{"code":"0","data":{"tpslId":"191","code":"0"}}"#,
+    );
+    let rows = h.failures.last().unwrap().elements.as_ref().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| matches!(row.result, ElementResult::NotSent { .. }))
+    );
+    assert!(
+        rows.iter()
+            .all(|row| !matches!(row.result, ElementResult::Placed { .. }))
+    );
+}
+
+#[test]
 fn native_bracket_cancel_keeps_sibling_when_conditional_has_same_raw_id() {
     let mut h = Harness::new();
     h.open_private();
@@ -3130,6 +3287,9 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
         r#"{"code":"0","data":{"tpslId":"191"}}"#,
         r#"{"code":"102014","msg":"refused","data":null}"#,
         r#"{"code":"0","data":{"clientOrderId":"foreign","tpslId":"191","code":"0"}}"#,
+        r#"{"code":"0","data":{"tpslId":" 191","code":"0"}}"#,
+        "oversize",
+        "duplicate",
         "transport",
     ] {
         let mut h = Harness::new();
@@ -3156,7 +3316,15 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
         if response == "transport" {
             h.respond_status(first, 503, "Service Unavailable");
         } else {
-            h.respond(first, response);
+            let reply = match response {
+                "oversize" => {
+                    serde_json::json!({"code":"0","data":{"tpslId":"1".repeat(1025),"code":"0"}})
+                        .to_string()
+                }
+                "duplicate" => r#"{"code":"0","data":{"tpslId":"192","code":"0"}}"#.to_owned(),
+                _ => response.to_owned(),
+            };
+            h.respond(first, &reply);
             resume_after(&mut h, 350.0);
         }
         for id in 92..101 {
@@ -3196,6 +3364,12 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
             assert!(
                 matches!(&first.result, ElementResult::NotSent { error: Some(refusal) }
                 if refusal.outcome == Some(safe_cex_engine::Outcome::Rejected))
+            );
+        } else if response == "duplicate" {
+            assert!(matches!(&first.result, ElementResult::Placed { .. }));
+            assert!(
+                rows.iter()
+                    .any(|row| matches!(row.result, ElementResult::Unknown { .. }))
             );
         } else {
             assert!(matches!(&first.result, ElementResult::Unknown { .. }));

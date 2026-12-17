@@ -7,6 +7,11 @@ pub(super) const MAX_ATTEMPTS: usize = 256;
 pub(super) const ID_COUNT: usize = 4_096;
 const ID_BYTES: usize = 256 * 1024;
 const ID_FIELD: usize = 1_024;
+/// Whether a native identity fits in a single retained write-evidence field.
+pub fn write_identity_fits(id: &str) -> bool {
+    id.len() <= ID_FIELD
+}
+
 const TEXT_BYTES: usize = 64 * 1024;
 #[cfg(feature = "serial-plans")]
 pub(super) const RETAINED_TEXT_BYTES: usize = TEXT_BYTES;
@@ -249,7 +254,7 @@ impl EvidenceBudget {
 
     fn admit_identity(&mut self, id: &str) -> bool {
         let bytes = std::mem::size_of::<String>() + id.len();
-        if self.ids == ID_COUNT || id.len() > ID_FIELD || bytes > ID_BYTES - self.id_bytes {
+        if self.ids == ID_COUNT || !write_identity_fits(id) || bytes > ID_BYTES - self.id_bytes {
             return false;
         }
         self.ids += 1;

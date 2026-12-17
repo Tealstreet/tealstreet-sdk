@@ -2705,6 +2705,9 @@ impl Blofin {
                         }
                         for mut order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                                if let Some(previous) = cx.store.order(&order.id) {
+                                    self.retain_canceled_protection(previous, &order, &source);
+                                }
                                 self.account.amend_fences.remove(&order.id);
                                 let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
