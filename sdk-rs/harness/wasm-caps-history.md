@@ -5170,3 +5170,28 @@ Rule 17 restores the 10 KiB reserve with KiB rounding.
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | bybit | 2932371 | 2931712 | 2942976 | 2942976 | 10605 |
+
+## 2026-12-17 — TEAL-81 scoped causal orders proofs (#4386)
+
+Rust SDK run 49947163691 sealed these six families at merge source
+`f1214ed9f5b9d24efe6b036de772ec5d1596acc1` (PR head
+`56975b1b31e1873a13df0fddcbdd5cfd2a3524fd`, master
+`b1cf49bcec283f4dbe76ea85e268ea2114065a31`). The build includes scoped
+causal token proofs and the updated refresh scheduler. Rule 17 restores the
+10 KiB reserve with KiB rounding.
+
+- bingx job 153950688967, matching web and Node SHA-256 `595d51731f61935d3662ed51fc5ff48cfe178ad841f1008b0134d176f00deb91`.
+- bitget job 153950689016, matching web and Node SHA-256 `a60c59c09c469399b4a4aa2b6bba1103596df3991925075d4d3a3c19dbca6c5e`.
+- blofin job 153950689010, matching web and Node SHA-256 `54e931b8eefbfb212c5d87c1b114c55b01e7a522a5191dc51a7a5fc0de0e57c1`.
+- okx job 153950689190, matching web and Node SHA-256 `b3b5aece93583c3ab5a52ec5de1b25bd16211c3c1a6e4c5d024e91fdef92ea37`.
+- paradex job 153950689251, matching web and Node SHA-256 `c54d9785b1ddc67a6f1c0cce9452f45153b96b8b6cc83407dd05d4c1caf07751`.
+- phemex job 153950689083, matching web and Node SHA-256 `8ecf1d313f3a49097e7496bf34916d4c7f7331e3de20900c6b0749ae9645ed95`.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bingx | 2598090 | 2596864 | 2609152 | **2609152** (+12288) | 11062 |
+| bitget | 3137893 | 3136512 | 3148800 | **3148800** (+12288) | 10907 |
+| blofin | 2365131 | 2361344 | 2375680 | **2375680** (+14336) | 10549 |
+| okx | 2393039 | 2388992 | 2403328 | **2403328** (+14336) | 10289 |
+| paradex | 2577586 | 2577408 | 2588672 | **2588672** (+11264) | 11086 |
+| phemex | 2413473 | 2412544 | 2423808 | **2423808** (+11264) | 10335 |
