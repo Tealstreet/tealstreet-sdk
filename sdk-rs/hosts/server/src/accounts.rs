@@ -7325,42 +7325,47 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn newer_matching_builder_fee_observation_fences_publication() {
-        let registry = registry();
-        let authority = Arc::new(|_| true) as Outbox;
-        let init = InitPayload {
-            account_name: "acct".into(),
-            exchange_name: "bitget".into(),
-            key: "synthetic-key".into(),
-            ..Default::default()
-        };
-        let (original, _algos) =
-            held_account_for_init(Some(SignerLink::new(7, authority.clone())), &init);
-        let key = original.registry_name().to_owned();
-        register(&registry, &original);
-        let mut pending = registry
-            .begin_init_with_policy(
-                "u",
-                &key,
-                false,
-                &init.fingerprint(),
-                None,
-                BuilderFeePolicy::new(true, 2),
-            )
-            .unwrap();
-        let _socket = BuilderFeeExemptSocket::mark(&registry, 7, BuilderFeePolicy::new(false, 3));
-        registry.observe_reused_builder_fee_policy(&original, 7);
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                let authority = Arc::new(|_| true) as Outbox;
+                let init = InitPayload {
+                    account_name: "acct".into(),
+                    exchange_name: "bitget".into(),
+                    key: "synthetic-key".into(),
+                    ..Default::default()
+                };
+                let (original, _algos) =
+                    held_account_for_init(Some(SignerLink::new(7, authority.clone())), &init);
+                let key = original.registry_name().to_owned();
+                register(&registry, &original);
+                let mut pending = registry
+                    .begin_init_with_policy(
+                        "u",
+                        &key,
+                        false,
+                        &init.fingerprint(),
+                        None,
+                        BuilderFeePolicy::new(true, 2),
+                    )
+                    .unwrap();
+                let _socket =
+                    BuilderFeeExemptSocket::mark(&registry, 7, BuilderFeePolicy::new(false, 3));
+                registry.observe_reused_builder_fee_policy(&original, 7);
 
-        let (replacement, _algos) =
-            held_account_for_init(Some(SignerLink::new(8, authority)), &init);
-        *replacement.builder_fee_policy.lock().unwrap() = BuilderFeePolicy::new(true, 2);
-        assert_eq!(
-            pending
-                .publish(&registry.accounts, &replacement)
-                .err()
-                .as_deref(),
-            Some(STALE_BUILDER_FEE_POLICY)
-        );
-        assert!(original.handle.disposal_cause().is_none());
+                let (replacement, _algos) =
+                    held_account_for_init(Some(SignerLink::new(8, authority)), &init);
+                *replacement.builder_fee_policy.lock().unwrap() = BuilderFeePolicy::new(true, 2);
+                assert_eq!(
+                    pending
+                        .publish(&registry.accounts, &replacement)
+                        .err()
+                        .as_deref(),
+                    Some(STALE_BUILDER_FEE_POLICY)
+                );
+                assert!(original.handle.disposal_cause().is_none());
+            })
+            .await;
     }
 
     #[tokio::test]

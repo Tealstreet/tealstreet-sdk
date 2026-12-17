@@ -484,7 +484,9 @@ async fn order_frames_successful_reverification_drops_previous_deferred_completi
                 .await
                 .unwrap()
                 .unwrap();
-            alice.verification_completed(completion).await.unwrap();
+            Box::pin(alice.verification_completed(completion))
+                .await
+                .unwrap();
             assert!(Arc::ptr_eq(&alice.joined["synthetic-main"].account, &a));
             assert!(
                 alice.joined["synthetic-main"]
