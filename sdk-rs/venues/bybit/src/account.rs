@@ -621,6 +621,8 @@ pub(crate) fn success_with_null_list(body: &str) -> bool {
 struct DeclaredCategory<'a> {
     #[serde(borrow, default, deserialize_with = "present_category")]
     category: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    symbol: Option<&'a serde_json::value::RawValue>,
 }
 
 fn present_category<'de, D: serde::Deserializer<'de>>(
@@ -657,6 +659,7 @@ pub(crate) fn valid_snapshot_list(body: &str, cursor: &str, category: Option<Cat
         category.is_none_or(|expected| {
             DeclaredCategory {
                 category: envelope.result.category,
+                symbol: None,
             }
             .matches(expected)
         }) && envelope
@@ -3241,9 +3244,15 @@ impl BybitLinear {
                 rejected,
                 ..
             } => {
-                if serde_json::from_str::<DeclaredCategory<'_>>(item)
-                    .is_ok_and(|declared| !declared.matches(self.category))
-                {
+                if serde_json::from_str::<DeclaredCategory<'_>>(item).is_ok_and(|declared| {
+                    !declared.matches(self.category)
+                        || declared
+                            .symbol
+                            .and_then(|raw| serde_json::from_str::<&str>(raw.get()).ok())
+                            .is_some_and(|symbol| {
+                                !symbol.is_empty() && !self.owns_orders_symbol(symbol)
+                            })
+                }) {
                     *invalid = true;
                     return;
                 }
@@ -3263,10 +3272,8 @@ impl BybitLinear {
                     }
                     return;
                 }
-                if !self.owns_symbol(&row.symbol)
+                if !self.owns_orders_symbol(&row.symbol)
                     || !self.read_row_trades(&row.category, &row.symbol)
-                    || (self.variant.is_spot()
-                        && Category::for_symbol(&row.symbol) == Category::Option)
                 {
                     *invalid = true;
                     return;

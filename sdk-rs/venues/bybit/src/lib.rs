@@ -783,6 +783,20 @@ impl BybitLinear {
         self.category_for(symbol) == self.category
     }
 
+    fn spot_orders_symbol(&self, symbol: &str) -> bool {
+        self.catalogs
+            .get(&Category::Spot)
+            .is_some_and(|markets| markets.iter().any(|market| market.symbol == symbol))
+    }
+
+    fn owns_orders_symbol(&self, symbol: &str) -> bool {
+        if self.variant.is_spot() {
+            self.spot_orders_symbol(symbol)
+        } else {
+            self.owns_symbol(symbol)
+        }
+    }
+
     fn any_hedged(&self) -> bool {
         self.account.has_hedged() || self.products.iter().any(|state| state.account.has_hedged())
     }
@@ -3387,11 +3401,10 @@ impl Venue for BybitLinear {
     }
 
     fn refreshes_orders_symbol(&self, symbol: &str) -> bool {
-        let category = Category::for_symbol(symbol);
         if self.variant.is_spot() {
-            category != Category::Option
+            self.spot_orders_symbol(symbol)
         } else {
-            self.category_enabled(category)
+            self.category_enabled(Category::for_symbol(symbol))
         }
     }
 
