@@ -1197,6 +1197,7 @@ struct InitAttempt<'a> {
     budget: &'a resident_budget::Budget,
     resident_reservation: Option<resident_budget::Reservation<'a>>,
     retired_resident: Option<Arc<Account>>,
+    fee_rebuild_source: Option<Arc<Account>>,
 }
 
 impl InitAttempt<'_> {
@@ -1219,6 +1220,17 @@ impl InitAttempt<'_> {
         // Serialize the final check and insertion with a newer init's admission.
         let mut pending = self.pending.lock().unwrap();
         let mut accounts = accounts.lock().unwrap();
+        if let Some(source) = &self.fee_rebuild_source
+            && (!accounts
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, source))
+                || !source
+                    .delegated()
+                    .zip(account.delegated())
+                    .is_some_and(|(previous, next)| Arc::ptr_eq(&previous, &next)))
+        {
+            return Err("The account registration changed; account not attached".into());
+        }
         self.authority.check_admission()?;
         crate::auth::Verifier::check_expiry(self.expires_at_ms, now_ms())?;
         if let Some(current) = accounts.get(&self.key)
@@ -2351,6 +2363,7 @@ impl Registry {
             budget: &self.resident_budget,
             resident_reservation: None,
             retired_resident: None,
+            fee_rebuild_source: None,
         })
     }
 
@@ -2472,7 +2485,7 @@ impl Registry {
         holder: u64,
         token: Option<(String, u64)>,
         outbox: Outbox,
-        setup: Option<DelegatedSetup>,
+        mut setup: Option<DelegatedSetup>,
         proof: Option<ProbePermit>,
         apply: Option<Arc<Account>>,
     ) -> Result<Arc<Account>, InitError> {
@@ -2500,7 +2513,7 @@ impl Registry {
         {
             return Err(refusal.into());
         }
-        let fingerprint = if delegated {
+        let mut fingerprint = if delegated {
             crate::delegated::fingerprint(init)
         } else {
             init.fingerprint()
@@ -2599,7 +2612,17 @@ impl Registry {
                     if fee_policy_changed && account.delegated().is_some() == delegated {
                         break 'existing;
                     }
-                    if fee_policy_changed && (delegated || init.release_delegated != Some(true)) {
+                    if fee_policy_changed
+                        && init.release_delegated != Some(true)
+                        && let Some(resident) = account.delegated()
+                    {
+                        // The independently proved COSIGNED holder keeps the hosted signing mode.
+                        setup = Some(DelegatedSetup::Resident(resident));
+                        fingerprint = account.fingerprint.clone();
+                        attempt.fee_rebuild_source = Some(account);
+                        break 'existing;
+                    }
+                    if fee_policy_changed && delegated {
                         return Err("Builder fee policy changed; reattach in the current signing mode first".into());
                     }
                     if !delegated && init.release_delegated == Some(true) {
@@ -2747,12 +2770,16 @@ impl Registry {
                 }
             }
         }
-        if delegated {
+        if setup.is_some() {
             let accounts = self.accounts.lock().unwrap();
             attempt.resident_reservation = Some(self.resident_budget.reserve(
                 &accounts,
                 key.clone(),
-                init.replace_retained_account.as_deref(),
+                if delegated {
+                    init.replace_retained_account.as_deref()
+                } else {
+                    None
+                },
             )?);
         }
         let live = Live {
