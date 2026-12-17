@@ -93,7 +93,11 @@ true`, server-side, below) or when the box sent no amounts. Show `****`, never
   stablecoins, else null.
 - Errors: **401** revoked, expired or unknown credential (fall back to the
   app's snapshot until the app registers again), **429** over 30 reads a minute,
-  **503** the hub cannot answer yet. Treat any non-200 as unreachable and keep
+  or more than 2 reads in flight for one credential or 4 for one login,
+  **503** the hub cannot answer yet. Every widget instance on a device shares
+  one `widgetId` and credential, so the extension must share one in-flight
+  read across its instances (a push reload that starts a read per instance
+  would have its third refused). Treat any non-200 as unreachable and keep
   the app snapshot's rule: whichever value is newer by its own `observedAt`.
 
 ## Privacy mode (§18)
