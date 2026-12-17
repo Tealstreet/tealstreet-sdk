@@ -40,7 +40,10 @@ const setup = async (options: Partial<ExchangeOptions> = {}) => {
     setTimeout: (callback, ms) => setTimeout(callback, ms),
     clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
     prepareHttp: prepareRecordedHttp,
-    request: vi.fn(async () => ({ status: 200, body: answer.slice() })),
+    request: vi.fn(async (request) => {
+      request.onHttpHandoff?.();
+      return { status: 200, body: answer.slice() };
+    }),
     connect: vi.fn(),
   };
   const transport = createEngineTransport('hyperliquid', { key: '', secret: '', ...options }, raw);
@@ -289,4 +292,38 @@ it('does not attribute a fetch that expires after ready before dispatch', async 
     .catch((error: unknown) => error);
   expect(refusal).toMatchObject({ cause: 'info_admission' });
   expect((refusal as { admission: object }).admission).not.toHaveProperty('info_spend_1_owner');
+});
+
+it('attributes direct request() only when native fetch is actually invoked', async () => {
+  vi.spyOn(console, 'info').mockImplementation(() => undefined);
+  const { nativeTransport } = await import('@tealstreet/safe-cex-wasm/host');
+  const { createEngineTransport } = await import('./engine');
+  const fetcher = vi.fn(async () => new Response('[]', { status: 200 }));
+  vi.stubGlobal('fetch', fetcher);
+  const native = nativeTransport();
+  let invalid = true;
+  const raw = {
+    ...native,
+    request: (request: Parameters<Transport['request']>[0]) =>
+      native.request({
+        ...request,
+        headers: invalid ? { 'invalid header': 'fixture' } : request.headers,
+      }),
+  };
+  const transport = createEngineTransport('hyperliquid', { key: '', secret: '', publicDataOnly: true }, raw);
+  transports.push(transport);
+  const request = packet(10, '{"type":"allMids"}');
+  await expect(transport.request(request)).rejects.toThrow();
+  expect(fetcher).not.toHaveBeenCalled();
+  invalid = false;
+  await transport.request({ ...request, request: 11 });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  await flush();
+  const { HyperliquidInfoBudget } = await import('./hyperliquidInfoBudget');
+  const budget = new HyperliquidInfoBudget();
+  await budget.response('https://api.hyperliquid.xyz', 429, 'Retry-After: 30');
+  const refusal = await budget
+    .wait('https://api.hyperliquid.xyz', '{}', Date.now() + 90, new AbortController().signal)
+    .catch((error: unknown) => error);
+  expect(refusal).toMatchObject({ admission: { info_spend_1_count: 1, info_spend_1_ms: 120 } });
 });

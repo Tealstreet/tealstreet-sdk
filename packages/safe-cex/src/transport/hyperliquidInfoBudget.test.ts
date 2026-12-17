@@ -2830,4 +2830,18 @@ describe('storage recovery and refusal diagnostics', () => {
     expect(transaction).toHaveBeenCalledTimes(2);
     expect(transaction.mock.calls[1][1]).toEqual(snapshot(2));
   });
+  it('normalizes an unchecked JavaScript owner before persistence and diagnostics', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend, 'private-owner-do-not-retain' as never);
+    const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', Date.now() + 20_000, signal());
+    await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    await flushDatabase();
+    expect(await backend.update(ORIGIN, (state) => state.spend?.[0]?.owner)).toBe('public-only');
+    expect((await backend.readSpend(ORIGIN)).spend?.[0]?.owner).toBe('public-only');
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    const refusal = await budget.wait(ORIGIN, '{}', Date.now() + 90, signal()).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({ admission: { info_spend_1_owner: 'public-only' } });
+    expect(JSON.stringify(info.mock.calls)).not.toContain('private-owner-do-not-retain');
+  });
 });

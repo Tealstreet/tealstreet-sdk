@@ -1165,6 +1165,7 @@ const httpTransport = (
             if (intent === undefined && packet.url !== preparedUrl) throw new HttpPreparationError('invalid');
           });
           const finalConfig = { ...config, url, headers, data: packet.body, timeout: remaining(), signal };
+          let httpHandedOff = false;
           const network: Request = {
             ...packet,
             ...(intent === undefined ? {} : { route: 'direct' as const }),
@@ -1172,11 +1173,12 @@ const httpTransport = (
             headers: wireHeaders(headers),
             timeoutMs: remaining(),
             signal,
+            onHttpHandoff: () => { httpHandedOff = true; },
           };
           if (intent === undefined) delete network.timeoutMs;
           let send: () => Promise<HttpResponse>;
           let ready: () => boolean;
-          let wasHandedOff = () => physicalRequest;
+          let wasHandedOff = () => httpHandedOff;
           if (prepared.kind === 'cached') {
             ready = cacheFresh;
             send = () => {

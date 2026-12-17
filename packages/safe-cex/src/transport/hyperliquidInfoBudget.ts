@@ -814,11 +814,14 @@ export function hyperliquidInfoBudgetKey(origin: string, endpoint?: string, tunn
 export class HyperliquidInfoBudget {
   private readonly inherited = new Map<string, Promise<boolean>>();
   private readonly counters = new Map<string, Partial<Record<InfoReadClass, Spend>>>();
+  private readonly owner: InfoBudgetOwner;
   constructor(
     private readonly backend: InfoBudgetStorage = storage(),
-    private readonly owner: InfoBudgetOwner = 'public-only',
+    owner: InfoBudgetOwner = 'public-only',
     private readonly engine: string = infoBudgetEngine(),
-  ) {}
+  ) {
+    this.owner = owners.has(owner) ? owner : 'public-only';
+  }
 
   private update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
     const boundary = key.indexOf('|egress=');

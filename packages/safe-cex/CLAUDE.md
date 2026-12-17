@@ -135,6 +135,10 @@ survives enforcement fallback. Only timestamps inside the current window are
 eligible: future rows cannot contribute or evict live counters. Sparse persisted rows become dense, validated diagnostic data;
 summary failures cannot replace an admission refusal. The existing charge/refund
 signal is unchanged; attribution separately checks the actual transport handoff.
+Direct fetch emits the diagnostic-only `onHttpHandoff` callback after invoking
+fetch, so async pre-fetch Request validation failures cannot count as sends.
+Unchecked JavaScript owner inputs become a closed role at budget construction,
+before any counter, persistence, refusal field or breadcrumb can retain them.
 
 `info_spend_truncated` marks an evicted counter until its window expires. Second
 buckets can age out up to one second early. These are recent physical sends, not

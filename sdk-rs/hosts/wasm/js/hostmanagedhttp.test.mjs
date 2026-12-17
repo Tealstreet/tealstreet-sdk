@@ -382,13 +382,16 @@ test('a delayed sign action cannot restart a provider after engine retirement', 
 
 test('default fetch validates before handoff and invokes fetch synchronously exactly once', async () => {
   const calls = [];
-  const request = { ...packet, headers: {}, signal: new AbortController().signal };
+  let handedOff = 0;
+  const request = { ...packet, headers: {}, signal: new AbortController().signal, onHttpHandoff() { handedOff++; } };
   const prepared = prepareFetch(request, (value) => { calls.push(value); return Promise.resolve(new Response('ok')); });
   assert.throws(() => prepared.bind({ ...request, url: 'https://other.test/read' }), /mismatch/);
   assert.equal(calls.length, 0);
   const bound = prepared.bind(request);
   assert.equal(bound.ready(), true); assert.equal(calls.length, 0);
+  assert.equal(handedOff, 0);
   const response = bound.dispatch(); assert.equal(calls.length, 1); assert.equal(bound.ready(), false);
+  assert.equal(handedOff, 1);
   assert.throws(() => bound.dispatch());
   assert.equal((await response).status, 200);
   assert.equal(typeof nativeTransport().prepareHttp, 'function');
@@ -856,4 +859,14 @@ test('bounded native proof reads preserve secondary preparation intent', async (
     assert.equal(r.events.some(([kind]) => kind === 'httpFailed'), false);
     r.host.dispose();
   }
+});
+
+test('fetch validation failures never emit handoff observations and throwing observers cannot change fetch', async () => {
+  const fetcher = () => Promise.resolve(new Response('ok'));
+  let handoffs = 0;
+  const invalid = { ...packet, headers: { 'invalid header': 'fixture' }, onHttpHandoff() { handoffs++; } };
+  assert.throws(() => prepareFetch(invalid, fetcher).bind(invalid));
+  assert.equal(handoffs, 0);
+  const valid = { ...packet, headers: {}, onHttpHandoff() { throw new Error('observer'); } };
+  assert.equal((await prepareFetch(valid, fetcher).bind(valid).dispatch()).status, 200);
 });
