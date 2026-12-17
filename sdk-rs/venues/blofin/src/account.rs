@@ -153,6 +153,20 @@ impl Source {
         }
     }
 
+    fn clear_protection(&mut self, stop: bool) {
+        if stop {
+            self.sl = 0.0;
+            self.sl_order_price = 0.0;
+            self.sl_type.clear();
+            self.sl_reference_seq = 0;
+        } else {
+            self.tp = 0.0;
+            self.tp_order_price = 0.0;
+            self.tp_type.clear();
+            self.tp_reference_seq = 0;
+        }
+    }
+
     fn publish_references(&self, order: &mut Order) {
         let extra = order.extra.get_or_insert_with(OrderExtra::default);
         if order.kind != OrderType::StopLoss {
@@ -209,6 +223,7 @@ struct Execution {
 /// sequence, so a frame still showing a superseded pair predates an edit and must
 /// not move the row back; any other pair is a newer edit made elsewhere.
 pub(crate) struct AmendFence {
+    identity: String,
     superseded: Vec<(f64, f64)>,
     after: (f64, f64),
 }
@@ -217,23 +232,35 @@ impl AmendFence {
         near(order.price, price) && near(order.amount, amount)
     }
     fn predates(&self, order: &Order) -> bool {
-        !self.holds(order) && self.superseded.iter().any(|&pair| Self::reads(order, pair))
+        self.identity == order_execution_key(order)
+            && !self.holds(order)
+            && self.superseded.iter().any(|&pair| Self::reads(order, pair))
     }
     fn holds(&self, order: &Order) -> bool {
-        Self::reads(order, self.after)
+        self.identity == order_execution_key(order) && Self::reads(order, self.after)
     }
 }
 impl Account {
     /// A proven edit moved `id` from `before` to `after`; an earlier unreconciled
     /// edit's pairs stay superseded too, so its frames remain stale.
-    pub(crate) fn fence_amend(&mut self, id: &str, before: (f64, f64), after: (f64, f64)) {
+    pub(crate) fn fence_amend(&mut self, order: &Order, after: (f64, f64)) {
+        let before = (order.price, order.amount);
+        let identity = order_execution_key(order);
         let fence = self
             .amend_fences
-            .entry(id.to_owned())
+            .entry(order.id.clone())
             .or_insert_with(|| AmendFence {
+                identity: identity.clone(),
                 superseded: Vec::new(),
                 after,
             });
+        if fence.identity != identity {
+            *fence = AmendFence {
+                identity,
+                superseded: Vec::new(),
+                after,
+            };
+        }
         for pair in [fence.after, before] {
             let reads = |(p, a): (f64, f64)| near(p, pair.0) && near(a, pair.1);
             if !reads(after) && !fence.superseded.iter().any(|&known| reads(known)) {
@@ -1344,6 +1371,9 @@ impl Blofin {
             row.client_order_id = caller.clone().into();
         }
         let prior = prior.filter(|_| !new_caller);
+        if family == 0 && row.size.is_none_or(|size| size.0 <= 0.0) {
+            return (source, Vec::new(), [false; 2], false);
+        }
         let mut cleared = [false; 2];
         if family == 1
             && prior.is_none()
@@ -1404,9 +1434,6 @@ impl Blofin {
                         && (prior.sl > 0.0 || !source.order_id.is_empty()),
                 ];
             }
-        }
-        if family == 0 && row.size.is_none_or(|size| size.0 <= 0.0) {
-            return (source, Vec::new(), cleared, false);
         }
         if family == 1 {
             row.tp_trigger_price = Some(Number(source.tp));
@@ -2286,11 +2313,7 @@ impl Blofin {
                                 && source.tpsl_id.is_empty()
                                 && source.algo_id.is_empty()
                         }) {
-                            if stop {
-                                source.sl = 0.0;
-                            } else {
-                                source.tp = 0.0;
-                            }
+                            source.clear_protection(stop);
                         }
                     }
                     kept.retain(|order| !self.order_terminal(cx.store, order));
@@ -2308,7 +2331,13 @@ impl Blofin {
                     for order in &mut rows {
                         if let Some(source) = sources.get_mut(&order.id) {
                             source.observe_references(
-                                self.account.sources.get(&order.id),
+                                self.account.sources.get(&order.id).filter(|_| {
+                                    cx.store.order(&order.id).is_none_or(|prior| {
+                                        prior.client_order_id.is_none()
+                                            || order.client_order_id.is_none()
+                                            || prior.client_order_id == order.client_order_id
+                                    })
+                                }),
                                 observation_seq,
                             );
                             source.publish_references(order);
@@ -2639,9 +2668,6 @@ impl Blofin {
                                 | "partially_canceled"
                                 | "order_failed"
                         );
-                        if native && matches!(row.state.as_ref(), "effective" | "filled") {
-                            self.note_protection_execution(&source, &row.client_order_id);
-                        }
                         let prior_id = if !row.algo_id.is_empty()
                             && (row.order_type == "trigger"
                                 || cx
@@ -2660,6 +2686,31 @@ impl Blofin {
                                 self.account.sources.get(id).map(|prior| (id, prior))
                             })
                         };
+                        if terminal
+                            && row.client_order_id.is_empty()
+                            && prior
+                                .and_then(|(id, _)| cx.store.order(id))
+                                .is_some_and(|order| {
+                                    order.client_order_id.as_ref().is_some_and(|current| {
+                                        self.account.terminal.iter().any(
+                                            |(instrument, family, id, caller)| {
+                                                *instrument == source.inst_id
+                                                    && *family == terminal_family(order)
+                                                    && *id == order.id
+                                                    && caller
+                                                        .as_ref()
+                                                        .is_some_and(|caller| caller != current)
+                                            },
+                                        )
+                                    })
+                                })
+                        {
+                            continue;
+                        }
+                        if native && matches!(row.state.as_ref(), "effective" | "filled") {
+                            self.trading
+                                .note_protection_execution(&source, &row.client_order_id);
+                        }
                         if native && terminal && prior.is_none() {
                             self.account.source_writes += 1;
                             source.observe_references(None, self.account.source_writes);
@@ -2688,7 +2739,7 @@ impl Blofin {
                                             .as_deref()
                                             .is_some_and(|caller| caller != row.client_order_id)
                                 });
-                        if terminal && new_caller {
+                        if new_caller && (terminal || row.state == "partially_filled") {
                             continue;
                         }
                         let prior = prior.filter(|_| !new_caller);
@@ -2838,41 +2889,46 @@ impl Blofin {
                         }
                         // A row sent before a proven edit keeps no price, size or source;
                         // only its fill progress, which never runs backwards, is taken.
-                        if orders.iter().any(|order| {
-                            order.status == OrderStatus::Open
-                                && self
+                        let mapped = !orders.is_empty();
+                        orders.retain(|order| {
+                            if order.status != OrderStatus::Open
+                                || !self
                                     .account
                                     .amend_fences
                                     .get(&order.id)
                                     .is_some_and(|fence| fence.predates(order))
-                        }) {
+                            {
+                                return true;
+                            }
+                            let Some(existing) = cx.store.order(&order.id).cloned() else {
+                                return false;
+                            };
+                            if order_execution_key(order) != order_execution_key(&existing)
+                                || order.filled <= existing.filled
+                            {
+                                return false;
+                            }
                             let filled_native = |o: &Order| {
                                 o.extra.as_ref().and_then(|e| e.filled_in_placement_units)
                             };
-                            for order in &orders {
-                                let Some(existing) = cx.store.order(&order.id).cloned() else {
-                                    continue;
-                                };
-                                if order.filled <= existing.filled {
-                                    continue;
+                            let now = cx.now;
+                            cx.store.update_order(&order.id, |stored| {
+                                stored.filled = order.filled;
+                                stored.remaining = clean(stored.amount - order.filled);
+                                stored.last_update = now;
+                                let extra = stored.extra.get_or_insert_with(OrderExtra::default);
+                                if let (Some(left), Some(new), Some(old)) = (
+                                    extra.remaining_native,
+                                    filled_native(order),
+                                    filled_native(&existing),
+                                ) {
+                                    extra.remaining_native = Some(clean(left - (new - old)));
                                 }
-                                let now = cx.now;
-                                cx.store.update_order(&order.id, |stored| {
-                                    stored.filled = order.filled;
-                                    stored.remaining = clean(stored.amount - order.filled);
-                                    stored.last_update = now;
-                                    let extra =
-                                        stored.extra.get_or_insert_with(OrderExtra::default);
-                                    if let (Some(left), Some(new), Some(old)) = (
-                                        extra.remaining_native,
-                                        filled_native(order),
-                                        filled_native(&existing),
-                                    ) {
-                                        extra.remaining_native = Some(clean(left - (new - old)));
-                                    }
-                                    extra.filled_in_placement_units = filled_native(order);
-                                });
-                            }
+                                extra.filled_in_placement_units = filled_native(order);
+                            });
+                            false
+                        });
+                        if mapped && orders.is_empty() {
                             continue;
                         }
                         if native && !terminal {
@@ -2886,6 +2942,12 @@ impl Blofin {
                                     let id = format!("{}__{suffix}", source.tpsl_id);
                                     if self.account.sources.get(&id).is_some_and(|known| {
                                         known.same_native_order(&source)
+                                            && cx.store.order(&id).is_none_or(|order| {
+                                                row.client_order_id.is_empty()
+                                                    || order.client_order_id.is_none()
+                                                    || order.client_order_id.as_deref()
+                                                        == Some(row.client_order_id.as_ref())
+                                            })
                                             && (source.algo_id.is_empty()
                                                 || known.algo_id.is_empty()
                                                 || known.algo_id == source.algo_id)
@@ -3018,10 +3080,16 @@ impl Blofin {
                             let mut source = source.clone();
                             let observation_seq = self.account.source_writes + 1;
                             source.observe_references(
-                                self.account.sources.get(&order.id),
+                                self.account.sources.get(&order.id).filter(|_| {
+                                    cx.store.order(&order.id).is_none_or(|prior| {
+                                        prior.client_order_id.is_none()
+                                            || order.client_order_id.is_none()
+                                            || prior.client_order_id == order.client_order_id
+                                    })
+                                }),
                                 observation_seq,
                             );
-                            self.sync_private_protection_group(cx, &order.id, &mut source);
+                            self.sync_private_protection_group(cx, &order, &mut source);
                             source.publish_references(&mut order);
                             self.account.amend_fences.remove(&order.id);
                             self.account.source_writes += 1;
@@ -3127,15 +3195,8 @@ impl Blofin {
         }) else {
             return;
         };
-        if suffix == "stop_loss" {
-            parent.sl = 0.0;
-            parent.sl_order_price = 0.0;
-            parent.sl_type.clear();
-        } else {
-            parent.tp = 0.0;
-            parent.tp_order_price = 0.0;
-            parent.tp_type.clear();
-        }
+        parent.clear_protection(suffix == "stop_loss");
+        parent.publish_stored_references(cx.store, parent_id);
         let synthetic = format!("{parent_id}__{suffix}");
         if !self.account.sources.get(&synthetic).is_some_and(|leg| {
             leg.inst_id == native.inst_id
@@ -3154,9 +3215,10 @@ impl Blofin {
     fn sync_private_protection_group(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        order_id: &str,
+        order: &Order,
         source: &mut Source,
     ) {
+        let order_id = order.id.as_str();
         let native = !source.tpsl_id.is_empty();
         if !native && (source.order_id != order_id || !source.algo_id.is_empty()) {
             return;
@@ -3175,6 +3237,12 @@ impl Blofin {
                 continue;
             };
             if leg.inst_id != source.inst_id
+                || (native
+                    && cx.store.order(&leg_id).is_some_and(|sibling| {
+                        sibling.client_order_id.is_some()
+                            && order.client_order_id.is_some()
+                            && sibling.client_order_id != order.client_order_id
+                    }))
                 || leg.tpsl_id != source.tpsl_id
                 || (!native && (leg.order_id != order_id || !leg.algo_id.is_empty()))
             {
@@ -3225,6 +3293,21 @@ impl Blofin {
             id,
             order.client_order_id.as_deref(),
         );
+        if order.client_order_id.is_some()
+            && !self.account.fills.contains_key(&key)
+            && cx.store.order(&order.id).is_some_and(|previous| {
+                previous.symbol == order.symbol
+                    && terminal_family(previous) == terminal_family(order)
+                    && previous.client_order_id.is_none()
+                    && !matches!(previous.status, OrderStatus::Closed | OrderStatus::Canceled)
+            })
+        {
+            let untagged = execution_key(&order.symbol, terminal_family(order), id, None);
+            if let Some(prefix) = self.account.fills.remove(&untagged) {
+                self.account.fill_order.retain(|stored| *stored != untagged);
+                self.account.store_execution_record(&key, prefix);
+            }
+        }
         let proven_live = self.account.execution_is_live(&key);
         let qty = row.filled_size.0;
         let value = qty * row.average_price.0;

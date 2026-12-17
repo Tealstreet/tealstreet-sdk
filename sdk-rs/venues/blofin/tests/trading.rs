@@ -3605,19 +3605,98 @@ fn conflicting_cancel_caller_or_replaced_survivor_cannot_release_restore() {
 }
 
 #[test]
-fn duplicate_cancel_ack_does_not_consume_ack_only_route() {
+fn replacement_protection_neither_inherits_old_reference_nor_loses_its_leg_to_old_caller() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    place(
-        &mut h,
-        r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":54000}]"#,
+    let bracket = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","clientOrderId":"callerA","state":"live"}]}"#;
+    h.ws(bracket);
+    h.ws(&bracket
+        .replace(r#""slTriggerPriceType":"mark","#, "")
+        .replace("callerA", "callerB"));
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","clientOrderId":"callerA","tpTriggerPrice":null,"state":"live"}]}"#);
+    let stop = h.e.store().order("91__stop_loss").unwrap();
+    assert_eq!(stop.client_order_id.as_deref(), Some("callerB"));
+    assert_eq!(stop.extra.as_ref().unwrap().sl_trigger_type, None);
+    assert_eq!(
+        h.e.store()
+            .order("91__take_profit")
+            .unwrap()
+            .client_order_id
+            .as_deref(),
+        Some("callerB")
     );
+}
+
+#[test]
+fn listed_cancel_preserves_new_caller_from_an_untagged_old_terminal_frame() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    seed_order(&mut h, "191", r#","clientOrderId":"callerA""#);
+    h.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["191".into()],
+        }),
+    );
+    h.collect();
     h.reply(
-        "batch-orders",
+        "cancel-batch-orders",
         r#"{"code":"0","data":[{"orderId":"191","code":"0"}]}"#,
     );
-    let ask = |h: &mut Harness| {
+    seed_order(&mut h, "191", r#","clientOrderId":"callerB""#);
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"191","state":"canceled"}]}"#);
+    let order = h.e.store().order("191").unwrap();
+    assert_eq!(order.client_order_id.as_deref(), Some("callerB"));
+    assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Open);
+}
+
+#[test]
+fn symbol_cancel_keeps_both_native_families_for_the_same_id() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    seed_order(&mut h, "191", "");
+    place(
+        &mut h,
+        r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}]"#,
+    );
+    h.reply(
+        "order-tpsl",
+        r#"{"code":"0","data":{"tpslId":"191","code":"0"}}"#,
+    );
+    h.handle(
+        h.now,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 8,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-batch-orders",
+        r#"{"code":"0","data":[{"orderId":"191","code":"0"}]}"#,
+    );
+    resume_after(&mut h, 350.0);
+    let stop_cancel = h.take("cancel-tpsl");
+    assert!(
+        stop_cancel
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""tpslId":"191""#)
+    );
+}
+
+#[test]
+fn anonymous_cancel_success_does_not_bind_the_requested_order() {
+    for instrument in ["BTC-USDT", "ETH-USDT"] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        seed_order(&mut h, "191", "");
         h.handle(
             h.now,
             Event::Command(Command::CancelOrders {
@@ -3626,24 +3705,63 @@ fn duplicate_cancel_ack_does_not_consume_ack_only_route() {
             }),
         );
         h.collect();
-    };
-    ask(&mut h);
-    h.reply(
-        "cancel-batch-orders",
+        h.reply(
+            "cancel-batch-orders",
+            &serde_json::json!({"code":"0","data":[{"instId":instrument,"code":"0"}]}).to_string(),
+        );
+        assert_eq!(
+            h.failures.last().unwrap().outcome,
+            Some(safe_cex_engine::Outcome::Unknown)
+        );
+        assert_eq!(
+            h.e.store().order("191").unwrap().status,
+            safe_cex_engine::model::OrderStatus::Open
+        );
+    }
+}
+
+#[test]
+fn duplicate_or_contradictory_cancel_ack_does_not_consume_ack_only_route() {
+    for ack in [
         r#"{"code":"0","data":[{"orderId":"191","code":"0"},{"orderId":"191","code":"102014"}]}"#,
-    );
-    assert_eq!(
-        h.failures.last().unwrap().outcome,
-        Some(safe_cex_engine::Outcome::Unknown)
-    );
-    ask(&mut h);
-    let retry = h.take("cancel-batch-orders");
-    assert!(retry.body.as_deref().unwrap().contains("191"));
-    seed_order(&mut h, "191", "");
-    assert_eq!(
-        h.e.store().order("191").unwrap().status,
-        safe_cex_engine::model::OrderStatus::Open
-    );
+        r#"{"code":"102014","data":[{"orderId":"191","code":"0"}]}"#,
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        place(
+            &mut h,
+            r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":54000}]"#,
+        );
+        h.reply(
+            "batch-orders",
+            r#"{"code":"0","data":[{"orderId":"191","code":"0"}]}"#,
+        );
+        let ask = |h: &mut Harness| {
+            h.handle(
+                h.now,
+                Event::Command(Command::CancelOrders {
+                    command: 8,
+                    ids: vec!["191".into()],
+                }),
+            );
+            h.collect();
+        };
+        ask(&mut h);
+        h.reply("cancel-batch-orders", ack);
+        assert_eq!(
+            h.failures.last().unwrap().outcome,
+            Some(safe_cex_engine::Outcome::Unknown)
+        );
+        ask(&mut h);
+        let retry = h.take("cancel-batch-orders");
+        assert!(retry.body.as_deref().unwrap().contains("191"));
+        seed_order(&mut h, "191", "");
+        assert_eq!(
+            h.e.store().order("191").unwrap().status,
+            safe_cex_engine::model::OrderStatus::Open
+        );
+    }
 }
 
 #[test]
@@ -3680,6 +3798,10 @@ fn explicit_caller_generations_keep_terminal_and_fill_evidence_separate() {
         }
         h.ws(&format!(
             r#"{{"arg":{{"channel":"orders"}},"data":[{terminal}]}}"#
+        ));
+        let delayed = terminal.replace(r#""state":"filled""#, r#""state":"partially_filled""#);
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{delayed}]}}"#
         ));
         let order = h.e.store().order("191").unwrap();
         assert_eq!(order.client_order_id.as_deref(), Some("callerB"));
@@ -4153,6 +4275,7 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
         r#"{"code":"0","data":{"clientOrderId":"foreign","tpslId":"191","code":"0"}}"#,
         r#"{"code":"0","data":{"tpslId":" 191","code":"0"}}"#,
         "oversize",
+        "malformed",
         "duplicate",
         r#"{"code":"0","data":{"tpslId":"101","code":"0"}}"#,
         "transport",
@@ -4182,6 +4305,7 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
             h.respond_status(first, 503, "Service Unavailable");
         } else {
             let reply = match response {
+                "malformed" => "{".to_owned(),
                 "oversize" => {
                     serde_json::json!({"code":"0","data":{"tpslId":"1".repeat(1025),"code":"0"}})
                         .to_string()
@@ -4242,7 +4366,8 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
                     .is_some_and(|row| matches!(row.result, ElementResult::Unknown { .. }))
             );
         } else {
-            assert!(matches!(&first.result, ElementResult::Unknown { .. }));
+            assert!(matches!(&first.result, ElementResult::Unknown { error }
+                if !error.message.contains("awaiting outcome")));
         }
         assert_eq!(
             rows.iter()

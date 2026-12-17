@@ -1251,7 +1251,10 @@ fn startup_rest_partial_seeds_history_but_later_rest_cannot_consume_stream_fills
             r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"100","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled","updateTime":"{updated}"}}]}}"#
         )
     };
-    let first = event(6, 120, START + 1.0);
+    let first = event(6, 120, START + 1.0).replace(
+        r#""orderId":"123""#,
+        r#""orderId":"123","clientOrderId":"first-attribution""#,
+    );
     h.handle(
         START + 2.0,
         Event::WsMessage {

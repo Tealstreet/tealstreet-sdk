@@ -264,6 +264,38 @@ impl<P> Cx<'_, P> {
     }
 
     /// Reserve bounded restoration calls for a cancel whose ACK proves effects.
+    /// Reserve journal space for the cancel attempt and its possible restores.
+    /// This neither activates independent work nor grants release authority.
+    pub fn reserve_cancel_restore_evidence(
+        &mut self,
+        context: &Context,
+        calls: usize,
+    ) -> Result<(), Error> {
+        self.io.core.request_contexts.validate(context, self.now)?;
+        if !self.io.core.independent_write_plans
+            || context.operation() != Operation::Mutation
+            || !matches!(context.owner(), Owner::Command { .. })
+            || self.write_intent(context)? != crate::classify::Intent::Cancel
+            || !(1..=120).contains(&calls)
+        {
+            return Err(Error::Invalid);
+        }
+        let owner = self
+            .io
+            .core
+            .request_contexts
+            .owner_entry_mut(context.owner())
+            .ok_or(Error::Revoked)?;
+        if owner.independent.is_none() {
+            owner
+                .writes
+                .as_mut()
+                .ok_or(Error::State)?
+                .reserve_independent(calls + 1)?;
+        }
+        Ok(())
+    }
+
     /// The venue must enqueue restoration only for individually confirmed targets.
     pub fn plan_independent_cancel_restores(
         &mut self,

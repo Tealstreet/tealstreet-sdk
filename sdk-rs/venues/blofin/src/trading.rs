@@ -158,10 +158,24 @@ pub(crate) struct Trading {
     /// A job whose Plan the engine sealed itself: restore its Store rows and
     /// reconcile at the next callback that holds Cx.
     retired: Option<Job>,
-    /// Orders put back under new ids after a refused replacement: (original
-    /// native id, new native ids, symbol). A later cancel of the original or its
-    /// market reaches them.
+    /// Original orders and the attributed native targets restored after a
+    /// refused replacement. A later cancel can follow the original identity.
     restored: VecDeque<(Order, Vec<Target>)>,
+}
+impl Trading {
+    pub(crate) fn note_protection_execution(&mut self, source: &account::Source, caller: &str) {
+        if let Some(active) = self.active.as_mut() {
+            for guard in &mut active.job.kept_protection {
+                if guard.source.same_native_order(source)
+                    && (caller.is_empty() || guard.caller.as_deref() == Some(caller))
+                    && compatible_algo_alias(&guard.source.algo_id, &source.algo_id)
+                    && (source.order_id.is_empty() || source.order_id == guard.source.order_id)
+                {
+                    guard.executed = true;
+                }
+            }
+        }
+    }
 }
 /// How many put-back orders are remembered for a later cancel to follow.
 const RESTORED_KEPT: usize = 64;
@@ -697,6 +711,14 @@ fn lost_cancel_route<'s>(
 /// Every row the native cancel of `real` on `family` ends, whichever route asked: its
 /// listed rows, the kept copies requested here that route to it, a cancelled entry's own
 /// kept copy with the kept legs proven attached to it inline, and a tpsl's kept legs.
+fn cancel_family(order: &Order) -> u8 {
+    match order.kind {
+        OrderType::Conditional => 2,
+        OrderType::StopLoss | OrderType::TakeProfit if order.parent_id.is_none() => 1,
+        _ => 0,
+    }
+}
+
 fn cancel_store_ids(
     store: &safe_cex_engine::Store,
     sources: &HashMap<String, account::Source>,
@@ -888,6 +910,28 @@ impl Job {
         self.writes = Some(WritePlan::new(elements));
     }
 
+    fn report_unrestored_protection(&self, mut error: VenueError) -> VenueError {
+        let targets: Vec<_> = self
+            .steps
+            .iter()
+            .filter(|step| step.restore_ready)
+            .filter_map(|step| step.restore_target.as_deref())
+            .map(|target| format!("{} {}", target.inst_id, target.id))
+            .collect();
+        if targets.is_empty() {
+            return error;
+        }
+        error.message = format!(
+            "{}. Protective orders still to restore: {}",
+            error.message,
+            targets.join(", ")
+        );
+        error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
+        self.writes
+            .as_ref()
+            .map_or(error.clone(), |writes| writes.attach(error))
+    }
+
     fn keep_owed_restores(&mut self, error: VenueError) -> bool {
         let owed = self
             .steps
@@ -917,9 +961,9 @@ impl Job {
         self.pending_write = None;
     }
 
-    fn failure(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) -> VenueError {
+    fn settle_pending_failure(&mut self, error: &VenueError) {
         if let Some((index, count)) = self.pending_write.take() {
-            let result = if definite_refusal(&error) {
+            let result = if definite_refusal(error) {
                 ElementResult::NotSent {
                     error: Some(Box::new(error.clone())),
                 }
@@ -930,6 +974,10 @@ impl Job {
             };
             self.settle_write(Some(index), vec![result; count]);
         }
+    }
+
+    fn failure(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) -> VenueError {
+        self.settle_pending_failure(&error);
         let mut error = self
             .writes
             .as_ref()
@@ -1609,7 +1657,7 @@ impl Blofin {
     }
 
     fn cancel_targets(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Vec<Target>, String> {
-        self.cancel_targets_for_market(cx, ids, None)
+        self.cancel_targets_for_market(cx, ids, None, None)
     }
 
     fn cancel_targets_for_market(
@@ -1617,12 +1665,15 @@ impl Blofin {
         cx: &Cx<'_, Pending>,
         ids: &[String],
         instrument: Option<&str>,
+        family_scope: Option<u8>,
     ) -> Result<Vec<Target>, String> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for id in ids {
             let mut acknowledged = self.trading.acknowledged.values().filter(|target| {
-                target.id == *id && instrument.is_none_or(|inst| target.inst_id == inst)
+                target.id == *id
+                    && instrument.is_none_or(|inst| target.inst_id == inst)
+                    && family_scope.is_none_or(|family| target.family == family)
             });
             let route = acknowledged.next();
             if acknowledged.next().is_some() {
@@ -1632,7 +1683,9 @@ impl Blofin {
             if !id.contains("__") {
                 let mut scope = route.map(|target| (target.family, target.inst_id.as_str()));
                 for (family, market, order) in self.listed_cancel_scopes(cx.store, id) {
-                    if instrument.is_some_and(|inst| inst != market) {
+                    if instrument.is_some_and(|inst| inst != market)
+                        || family_scope.is_some_and(|scope| scope != family)
+                    {
                         continue;
                     }
                     if scope.is_some_and(|known| known != (family, market)) {
@@ -1653,6 +1706,7 @@ impl Blofin {
             let id = listed_order.map_or(id, |order| &order.id);
             let Some(order) = cx.store.order(id).filter(|order| {
                 !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                    && family_scope.is_none_or(|family| family == cancel_family(order))
                     && instrument.is_none_or(|inst| {
                         cx.store.market(&order.symbol).is_some_and(|m| m.id == inst)
                     })
@@ -1856,6 +1910,20 @@ impl Blofin {
         job.restore = restore.steps;
         Ok(())
     }
+    pub(crate) fn report_expired_restores(
+        &self,
+        owner: safe_cex_engine::request_context::Owner,
+        error: VenueError,
+    ) -> VenueError {
+        if let safe_cex_engine::request_context::Owner::Command { id, .. } = owner
+            && let Some(active) = self.trading.active.as_ref()
+            && active.job.command == id
+        {
+            return active.job.report_unrestored_protection(error);
+        }
+        error
+    }
+
     /// The final-claim re-check of an amend's destructive cancel.
     pub(crate) fn stop_release_veto(
         &self,
@@ -2463,20 +2531,6 @@ impl Blofin {
         };
         Ok(Some(vec![amend, verify]))
     }
-    pub(crate) fn note_protection_execution(&mut self, source: &account::Source, caller: &str) {
-        if let Some(active) = self.trading.active.as_mut() {
-            for guard in &mut active.job.kept_protection {
-                if guard.source.same_native_order(source)
-                    && (caller.is_empty() || guard.caller.as_deref() == Some(caller))
-                    && compatible_algo_alias(&guard.source.algo_id, &source.algo_id)
-                    && (source.order_id.is_empty() || source.order_id == guard.source.order_id)
-                {
-                    guard.executed = true;
-                }
-            }
-        }
-    }
-
     pub(crate) fn retain_canceled_protection(
         &mut self,
         previous: &Order,
@@ -2700,8 +2754,7 @@ impl Blofin {
             );
             if changed(before.price, after.0).is_some() || changed(before.amount, after.1).is_some()
             {
-                self.account
-                    .fence_amend(&row.id, (before.price, before.amount), after);
+                self.account.fence_amend(&before, after);
             }
         }
         // The next edit reads its sibling trigger back from these sources.
@@ -2782,6 +2835,16 @@ impl Blofin {
                 if !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
                     if let Some(proven) = check.rows.iter().find(|row| row.id == id) {
                         order.price = proven.price;
+                        if let Some((amount, total, contract)) = proven.size {
+                            order.amount = amount;
+                            order.remaining = account::clean((amount - order.filled).max(0.0));
+                            let extra = order.extra.get_or_insert_with(OrderExtra::default);
+                            let filled = extra
+                                .filled_in_placement_units
+                                .unwrap_or(order.filled / contract);
+                            extra.remaining_native =
+                                Some(account::clean((total - filled).max(0.0)));
+                        }
                     }
                     order.status = OrderStatus::Closed;
                     order.last_update = cx.now;
@@ -3290,18 +3353,25 @@ impl Blofin {
                         }
                         let old_match = |id: &String| {
                             id.split("__").next() == Some(root)
-                                && cx.store.order(id).is_none_or(|order| {
-                                    old.symbol == order.symbol
-                                        && (order.id == old.id
-                                            && order.kind == old.kind
-                                            && order.client_order_id == old.client_order_id
-                                            || order.parent_id.as_deref() == Some(old.id.as_str())
-                                                && cx.store.order(&old.id).is_none_or(|parent| {
-                                                    parent.symbol == old.symbol
-                                                        && parent.client_order_id
-                                                            == old.client_order_id
-                                                }))
-                                })
+                                && cx
+                                    .store
+                                    .order(id)
+                                    .or_else(|| cx.store.lost_order(id))
+                                    .is_none_or(|order| {
+                                        old.symbol == order.symbol
+                                            && (order.id == old.id
+                                                && order.kind == old.kind
+                                                && order.client_order_id == old.client_order_id
+                                                || order.parent_id.as_deref()
+                                                    == Some(old.id.as_str())
+                                                    && cx.store.order(&old.id).is_none_or(
+                                                        |parent| {
+                                                            parent.symbol == old.symbol
+                                                                && parent.client_order_id
+                                                                    == old.client_order_id
+                                                        },
+                                                    ))
+                                    })
                         };
                         if ids.iter().any(old_match) {
                             ids.retain(|id| !old_match(id));
@@ -3310,7 +3380,30 @@ impl Blofin {
                                     cx,
                                     std::slice::from_ref(&expected.id),
                                     Some(&expected.inst_id),
+                                    Some(expected.family),
                                 )?;
+                                if routes.is_empty()
+                                    && expected.caller.is_some()
+                                    && cancel_store_ids(
+                                        cx.store,
+                                        &self.account.sources,
+                                        &[],
+                                        expected.family,
+                                        &expected.id,
+                                        &expected.inst_id,
+                                    )
+                                    .iter()
+                                    .any(|id| {
+                                        cx.store.order(id).is_some_and(|order| {
+                                            matches!(
+                                                order.status,
+                                                OrderStatus::Closed | OrderStatus::Canceled
+                                            ) && order.client_order_id == expected.caller
+                                        })
+                                    })
+                                {
+                                    continue;
+                                }
                                 let route = routes
                                     .into_iter()
                                     .find(|target| {
@@ -3432,35 +3525,45 @@ impl Blofin {
                     }
                 }
                 Command::CancelSymbolOrders { symbol, .. } => {
-                    let ids = cx
+                    let Some(market) = cx.store.market(&symbol) else {
+                        return Ok(job);
+                    };
+                    let mut targets = Vec::new();
+                    let mut seen = HashSet::new();
+                    let scoped = cx
                         .store
                         .orders()
                         .iter()
-                        .filter(|o| {
-                            o.symbol == symbol
+                        .filter(|order| {
+                            order.symbol == symbol
                                 && !matches!(
-                                    o.status,
+                                    order.status,
                                     OrderStatus::Closed
                                         | OrderStatus::Canceled
                                         | OrderStatus::Creating
                                 )
                         })
-                        .map(|o| o.id.clone())
+                        .map(|order| (order.id.as_str(), cancel_family(order)))
                         .chain(
                             self.trading
                                 .acknowledged
-                                .iter()
-                                .filter(|(_, t)| {
-                                    cx.store.market(&symbol).is_some_and(|m| m.id == t.inst_id)
-                                })
-                                .map(|(_, target)| target.id.clone()),
-                        )
-                        .collect::<Vec<_>>();
-                    let instrument = cx.store.market(&symbol).map(|market| market.id.as_str());
-                    Self::add_cancels(
-                        &mut job,
-                        self.cancel_targets_for_market(cx, &ids, instrument)?,
-                    );
+                                .values()
+                                .filter(|target| target.inst_id == market.id)
+                                .map(|target| (target.id.as_str(), target.family)),
+                        );
+                    for (id, family) in scoped {
+                        for target in self.cancel_targets_for_market(
+                            cx,
+                            &[id.to_owned()],
+                            Some(&market.id),
+                            Some(family),
+                        )? {
+                            if seen.insert((target.family, target.id.clone())) {
+                                targets.push(target);
+                            }
+                        }
+                    }
+                    Self::add_cancels(&mut job, targets);
                 }
                 Command::AmendOrder {
                     id, price, amount, ..
@@ -3781,6 +3884,18 @@ impl Blofin {
                 return self.end(cx, active, None, error);
             }
         };
+        if let Effect::Cancel(targets) = &step.effect
+            && active.job.kept_protection.iter().any(|guard| {
+                targets.iter().any(|target| {
+                    target.family == 1
+                        && target.id == guard.source.tpsl_id
+                        && target.inst_id == guard.source.inst_id
+                })
+            })
+            && let Err(reason) = cx.reserve_cancel_restore_evidence(&context, RESTORE_CALL_LIMIT)
+        {
+            return self.end(cx, active, None, not_sent(reason.venue_error().message));
+        }
         let role = if step.read() {
             CredentialRole::Read { scope: None }
         } else {
@@ -4557,13 +4672,17 @@ impl Blofin {
             && let Err(reason) =
                 cx.plan_independent_cancel_restores(&request.context, RESTORE_CALL_LIMIT, 120_000)
         {
-            return self.end(cx, active, current, reason.venue_error());
+            let error = active
+                .job
+                .report_unrestored_protection(reason.venue_error());
+            return self.end(cx, active, current, error);
         }
         let answer = match answer {
             Err(error)
                 if request.step.restore_target.is_some()
                     || (owes_restores && request.step.intent() == Intent::Cancel) =>
             {
+                active.job.settle_pending_failure(&error);
                 active.job.keep_owed_restores(error);
                 Ok(())
             }
@@ -4782,6 +4901,24 @@ impl Blofin {
                                     })
                             })
                         });
+                    let put_back_collision = job.restoring
+                        && !restoring_protection
+                        && (self.listed_cancel_scopes(cx.store, id).any(
+                            |(listed_family, market, order)| {
+                                listed_family == *family
+                                    && (market == inst_id || row.inst_id.is_empty())
+                                    && !receipts.iter().any(|receipt| {
+                                        order.client_order_id.as_deref() == Some(&receipt.identity)
+                                    })
+                            },
+                        ) || self.trading.acknowledged.values().any(|target| {
+                            target.id == *id
+                                && target.family == *family
+                                && (target.inst_id == *inst_id || row.inst_id.is_empty())
+                                && !receipts.iter().any(|receipt| {
+                                    target.caller.as_deref() == Some(&receipt.identity)
+                                })
+                        }));
                     let ambiguous_route = restoring_protection
                         && self.trading.acknowledged.values().any(|target| {
                             target.family == 1
@@ -4801,6 +4938,7 @@ impl Blofin {
                         error = Some(format!("BloFin placement rejected: {}", row.message()));
                     } else if foreign
                         || collides
+                        || put_back_collision
                         || ambiguous_route
                         || (restoring
                             && (row.code != "0"
@@ -4991,10 +5129,7 @@ impl Blofin {
                 };
                 let guarded_chunk = targets.iter().any(strict_tpsl);
                 // A definitive envelope cannot also prove an individual cancel.
-                if guarded_chunk
-                    && !matches!(&*reply.code, "0" | "2")
-                    && rows.iter().any(|row| row.code == "0")
-                {
+                if !matches!(&*reply.code, "0" | "2") && rows.iter().any(|row| row.code == "0") {
                     let error = unknown("BloFin cancellation envelope contradicts a success row");
                     let _ = cx.http_write_unproven(context, error.message.clone());
                     job.settle_write(
@@ -5030,7 +5165,12 @@ impl Blofin {
                     // A gone trigger's one row answers with null identities.
                     let anonymous =
                         row.order_id.is_empty() && row.tpsl_id.is_empty() && row.algo_id.is_empty();
-                    let found = if anonymous && rows.len() == 1 && targets.len() == 1 {
+                    let found = if anonymous
+                        && rows.len() == 1
+                        && targets.len() == 1
+                        && (row.inst_id.is_empty() || row.inst_id == targets[0].inst_id)
+                        && (matches!(&*row.code, "1000" | "102068") || cancel_gone_text(row))
+                    {
                         Some(0)
                     } else {
                         let mut candidates = targets
@@ -5094,11 +5234,7 @@ impl Blofin {
                     // BloFin's tpsl and algo cancels answer code 500 with this text for an order
                     // already filled, triggered, canceled or missing; legacy counts it done too.
                     // Only under the documented code: the same text under an unlisted one stays unproven.
-                    let gone_text = row.code == "500"
-                        && row
-                            .message()
-                            .to_ascii_lowercase()
-                            .contains("filled, triggered, canceled or does not exist");
+                    let gone_text = cancel_gone_text(row);
                     let gone = matches!(&*row.code, "1000" | "102068") || gone_text;
                     // Each row speaks for itself: code 2 is "partially succeeded".
                     let accepted = row.code == "0"
@@ -5191,7 +5327,16 @@ impl Blofin {
                                     .market(&order.symbol)
                                     .is_some_and(|market| market.id != target.inst_id)
                             }) {
-                                self.remember_terminal(&target.inst_id, target.family, id);
+                                self.account.remember_canceled_identity(
+                                    &target.inst_id,
+                                    target.family,
+                                    id,
+                                    request
+                                        .cancel_clients
+                                        .get(id)
+                                        .and_then(|caller| caller.as_deref())
+                                        .or(target.caller.as_deref()),
+                                );
                             }
                         }
                         let owned = cancel_store_ids(
@@ -5221,16 +5366,16 @@ impl Blofin {
                             })
                             .collect::<Vec<_>>()
                         {
-                            if target.store_ids.is_empty() {
-                                self.account.remember_canceled_identity(
-                                    &target.inst_id,
-                                    target.family,
-                                    &id,
-                                    target.caller.as_deref(),
-                                );
-                            } else {
-                                self.remember_terminal(&target.inst_id, target.family, &id);
-                            }
+                            let caller = request
+                                .cancel_clients
+                                .get(&id)
+                                .map_or(target.caller.as_deref(), |caller| caller.as_deref());
+                            self.account.remember_canceled_identity(
+                                &target.inst_id,
+                                target.family,
+                                &id,
+                                caller,
+                            );
                             if gone {
                                 cx.store.remove_orders(&[&id]);
                             } else if !cx
@@ -5431,6 +5576,14 @@ impl Blofin {
             }
         }
     }
+}
+
+fn cancel_gone_text(row: &ResultRow<'_>) -> bool {
+    row.code == "500"
+        && row
+            .message()
+            .to_ascii_lowercase()
+            .contains("filled, triggered, canceled or does not exist")
 }
 
 fn live_tpsl_size(store: &safe_cex_engine::Store, id: &str, size: f64, own_cancel: bool) -> bool {

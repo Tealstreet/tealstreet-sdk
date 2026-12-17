@@ -411,6 +411,7 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
         "target_changed_at_release",
         "foreign_original",
         "foreign_native",
+        "retained_foreign_leg",
     ] {
         let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
         let mut eth = instruments["data"][0].clone();
@@ -418,7 +419,7 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
         eth["baseCurrency"] = "ETH".into();
         instruments["data"].as_array_mut().unwrap().push(eth);
         let mut h = Harness::with_instruments(&instruments.to_string());
-        if mode == "foreign_native" {
+        if matches!(mode, "foreign_native" | "retained_foreign_leg") {
             h.open_private();
         }
         partly_filled(&mut h);
@@ -466,6 +467,14 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
                 "ETHUSDT"
             );
         }
+        if mode == "retained_foreign_leg" {
+            h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"ETH-USDT","tpslId":"12","side":"sell","size":"4","slTriggerPrice":"55000","state":"live"}]}"#);
+            h.e.store_mut().set_orders(vec![]);
+            assert_eq!(
+                h.e.store().lost_order("12__stop_loss").unwrap().symbol,
+                "ETHUSDT"
+            );
+        }
         // A screen still showing the original cancels it by its old id.
         h.handle(
             h.now,
@@ -488,7 +497,7 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
             assert_eq!(body(&cancel)[0]["orderId"], "12");
             continue;
         }
-        if mode == "foreign_native" {
+        if matches!(mode, "foreign_native" | "retained_foreign_leg") {
             let cancel = h.take("cancel-tpsl");
             assert_eq!(body(&cancel)[0]["instId"], "ETH-USDT");
             assert_eq!(body(&cancel)[0]["tpslId"], "12");
@@ -542,12 +551,20 @@ fn ordinary_put_back_requires_matching_explicit_receipt_identity() {
     for foreign in [
         r#"{"orderId":"13","code":"0","clientOrderId":"unrelated"}"#,
         r#"{"orderId":"13","code":"0","instId":"ETH-USDT"}"#,
+        r#"{"orderId":"13","code":"0"}"#,
     ] {
         let mut h = Harness::new();
         partly_filled(&mut h);
         edit_stop(&mut h, 56000.0);
         let replacement = to_replacement(&mut h);
         h.respond(replacement, REFUSED);
+        if foreign == r#"{"orderId":"13","code":"0"}"# {
+            let mut order = h.e.store().order("12").unwrap().clone();
+            order.id = "13".into();
+            order.status = safe_cex_engine::model::OrderStatus::Open;
+            order.client_order_id = Some("unrelated".into());
+            h.e.store_mut().set_orders(vec![order]);
+        }
         h.reply(
             "batch-orders",
             &format!(r#"{{"code":"0","data":[{foreign}]}}"#),
@@ -557,6 +574,9 @@ fn ordinary_put_back_requires_matching_explicit_receipt_identity() {
             h.failures.last().unwrap().protection,
             Some(safe_cex_engine::error::Protection::Restored)
         );
+        if foreign == r#"{"orderId":"13","code":"0"}"# {
+            continue;
+        }
         h.handle(
             h.now,
             Event::Command(Command::CancelOrders {
@@ -571,6 +591,56 @@ fn ordinary_put_back_requires_matching_explicit_receipt_identity() {
                 .all(|request| !request.url.ends_with("/cancel-batch-orders"))
         );
     }
+}
+
+#[test]
+fn ordinary_put_back_cannot_claim_an_ack_only_order_with_omitted_caller() {
+    let mut h = Harness::new();
+    partly_filled(&mut h);
+    h.handle(
+        h.now,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: serde_json::from_str(
+                r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":54000}]"#,
+            )
+            .unwrap(),
+        }),
+    );
+    h.collect();
+    let first = h.take("batch-orders");
+    let caller = body(&first)[0]["clientOrderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.respond(
+        first,
+        r#"{"code":"0","data":[{"orderId":"13","code":"0"}]}"#,
+    );
+    edit_stop(&mut h, 56000.0);
+    let replacement = to_replacement(&mut h);
+    h.respond(replacement, REFUSED);
+    h.reply(
+        "batch-orders",
+        r#"{"code":"0","data":[{"orderId":"13","code":"0"}]}"#,
+    );
+    assert_eq!(h.failures.last().unwrap().outcome, Some(Outcome::Unknown));
+    assert_ne!(
+        h.failures.last().unwrap().protection,
+        Some(safe_cex_engine::error::Protection::Restored)
+    );
+    h.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 10,
+            ids: vec!["13".into()],
+        }),
+    );
+    h.collect();
+    let cancel = h.take("cancel-batch-orders");
+    assert_eq!(body(&cancel)[0]["orderId"], "13");
+    h.respond(cancel, &serde_json::json!({"code":"0","data":[{"orderId":"13","code":"0","clientOrderId":caller}]}).to_string());
+    assert_eq!(h.failures.len(), 1);
 }
 
 /// A put-back the engine seals on a 408 or 5xx says its outcome is unknown,

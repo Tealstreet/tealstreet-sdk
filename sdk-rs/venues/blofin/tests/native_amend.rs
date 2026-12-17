@@ -986,6 +986,19 @@ fn an_unproven_limit_amend_leaves_the_stored_row() {
 /// A frame the socket sent before the edit cannot move the row back; a frame
 /// showing the edit reconciles it, and a later edit made elsewhere still lands.
 #[test]
+fn a_superseded_edit_does_not_shadow_a_new_caller_generation() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","clientOrderId":"callerA","state":"live"}]}"#);
+    prove_limit_amend(&mut h, "61000");
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","orderCategory":"normal","orderType":"limit","side":"buy","size":"10","price":"60000","filledSize":"2","averagePrice":"60000","clientOrderId":"callerB","state":"live"}]}"#);
+    let order = stored(&h, "12");
+    assert_eq!(order.client_order_id.as_deref(), Some("callerB"));
+    assert_eq!(order.price, 60000.0);
+    assert!(order.filled > 0.0);
+}
+
+#[test]
 fn a_stale_frame_never_moves_a_proven_amend_back() {
     let mut h = Harness::new();
     plain(&mut h, "0", "live", "limit");

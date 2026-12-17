@@ -5194,7 +5194,7 @@ remains 2,374,656 B.
 | --- | ---: | ---: | ---: | ---: |
 | Combined | 19800545 | 19794944 | 19811328 | 10783 |
 
-## 2026-12-17 — TEAL-755 sealed WASM reserves after review fixes (#4397)
+## 2026-12-17 — TEAL-755 WASM reserves after review fixes (#4397)
 
 CI run 50024096961 measured PR head `e8d2d83be05360f6c8d265b8d68181b4ee1c1472`.
 
@@ -5214,7 +5214,7 @@ supersede the earlier TEAL-755 cap values above.
 CI run 50049630431 measured PR head `394551c6615ff05b28f9f6c837a21f4a7c2c5131`.
 The [combined consumer job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50049630431/job/154293804833)
 and [replay combined consumer job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50049630431/job/154293804860)
-each measured 19,815,458 B for the sealed web and Node artifacts, with SHA-256
+each measured 19,815,458 B for the combined web and Node artifacts, with matching SHA-256
 `ec76aced0d8e167ca4ccaee2a2f7abb806f1d46f14266a01ba39eac0fdddc567`.
 
 The approved Rule 17 calculation adds 10,240 B and rounds up to a KiB.
