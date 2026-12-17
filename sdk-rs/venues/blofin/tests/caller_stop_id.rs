@@ -198,3 +198,33 @@ fn a_plain_full_leg_never_merges_away_a_held_caller_id() {
         }
     }
 }
+
+#[test]
+fn stop_loss_defaults_to_mark_and_honors_explicit_last() {
+    for (trigger_field, expected) in [("", "mark"), (r#","slTriggerType":"last_price""#, "last")] {
+        let mut h = Harness::new();
+        h.seed();
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.1,"price":55000{trigger_field}}}]"#
+            ),
+        );
+        let request = h.take("order-tpsl");
+        let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body["slTriggerPriceType"], expected);
+    }
+}
+
+#[test]
+fn entry_carries_the_selected_stop_trigger() {
+    let mut h = Harness::new();
+    h.seed();
+    place(
+        &mut h,
+        r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.1,"price":55000,"stopLoss":54000,"slTriggerType":"mark_price"}]"#,
+    );
+    let request = h.take("batch-orders");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body[0]["slTriggerPriceType"], "mark");
+}

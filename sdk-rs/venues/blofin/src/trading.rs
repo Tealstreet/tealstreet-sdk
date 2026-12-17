@@ -1077,11 +1077,11 @@ impl Blofin {
             },
             sl_trigger_price: sl.map(num::format),
             sl_order_price: sl.map(|_| "-1".into()),
-            sl_trigger_price_type: if conditional || protective {
-                sl.map(|_| trigger(opts.sl_trigger_type).into())
-            } else {
-                None
-            },
+            sl_trigger_price_type: sl.and_then(|_| {
+                opts.sl_trigger_type
+                    .or_else(|| (conditional || protective).then_some(StopTriggerType::MarkPrice))
+                    .map(|kind| trigger(Some(kind)).into())
+            }),
         };
         let mut payload = Placement {
             broker_id: self.options.broker_attribution.then_some(BROKER),

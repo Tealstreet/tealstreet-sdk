@@ -1,5 +1,5 @@
 import type { ExchangeLike } from '../../types';
-import type { Market, OrderFillEvent, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Market, OrderFillEvent, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type {
   EnforcedRiskBook,
   EnforcedRiskCandidate,
@@ -13,6 +13,7 @@ import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/Cor
 import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
 
 import { OrderSide, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
+import { getExchangeMetadata, resolveEnforcedRiskStopTrigger } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
@@ -347,7 +348,15 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
     ...order,
     amount: part.nativeSize,
     ...(part.reduceOnly ? { reduceOnly: true } : {}),
-    ...(stopLoss !== undefined ? { stopLoss } : {}),
+    ...(stopLoss !== undefined
+      ? {
+          stopLoss,
+          slTriggerType: resolveEnforcedRiskStopTrigger(
+            getExchangeMetadata(exchange.name as ExchangeName),
+            order.slTriggerType,
+          ),
+        }
+      : {}),
   };
   const sendIds: string[] = [];
   if (part.reserve) {

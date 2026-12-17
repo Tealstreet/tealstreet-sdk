@@ -5,7 +5,7 @@ import type { CliEnforcedRiskSettingsRead } from './host';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStopTriggerType, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
 import {
   enforcedRiskBook,
@@ -128,7 +128,7 @@ describe('the CLI reads the setting before it gates', () => {
 
 describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
   it('sizes an oversized market buy down to what the core admits, with the planned stop attached, and says so', () => {
-    const sent = prepareCliOrder(exchangeWith(), marketBuy(1));
+    const sent = prepareCliOrder(exchangeWith(), marketBuy(1, { slTriggerType: OrderStopTriggerType.LastPrice }));
     // the core's own answer for the same book: one policy, not a CLI copy of it
     const core = enforceOpeningRisk(
       enforcedRiskBook({ market: MARKET, plannedStops: { long: 59_000 }, attachedStopOnResting: false }),
@@ -140,6 +140,7 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
     expect(sent.amount).toBeGreaterThan(0);
     expect(sent.amount).toBeLessThan(1);
     expect(sent.stopLoss).toBe(59_000);
+    expect(sent.slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
     expect(report).toHaveBeenCalledWith(
       expect.stringMatching(/^Sized down from 1 to 0\.\d+ to fit the max loss of 100 USDT\.$/),
     );
