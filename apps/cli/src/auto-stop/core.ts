@@ -135,7 +135,7 @@ export interface AutoStopCore {
   frozen(): unknown;
   /** The exclusions as held now: a side seen flat is forgotten here before any read says so. */
   excluded(): unknown;
-  /** The ownership record when a stop was recorded since the last call (to merge into the server's), else undefined. */
+  /** What the ownership record gained since the last call (to merge into the server's), else undefined. */
   takeOwnedRecord(): unknown;
   free(): void;
 }

@@ -243,6 +243,8 @@ let refreshes: number;
 let persisted: Record<string, unknown>[];
 /** Last expected sides sent with a frozen write. */
 let persistedExpected: Record<string, unknown>[];
+/** Sends an ownership change; by default the server takes it. */
+let persistOwned: (record: unknown) => Promise<void>;
 let persistFrozen: (
   change: Record<string, unknown>,
   expected: Record<string, unknown>,
@@ -284,6 +286,9 @@ beforeEach(() => {
   storedExcluded = {};
   ownedRecorded = undefined;
   ownedSent = [];
+  persistOwned = async (record) => {
+    ownedSent.push(record);
+  };
   freezeInRun = undefined;
   storedFrozen = {};
   sentSeq = 0;
@@ -329,9 +334,7 @@ beforeEach(() => {
       return target;
     },
     persistFrozen: (change, expected) => persistFrozen(change, expected),
-    persistOwned: async (record) => {
-      ownedSent.push(record);
-    },
+    persistOwned: (record) => persistOwned(record),
     settingsCurrent: () => settingsCurrent,
     owner: () => 'user-1',
     lifetime: () => 1,
@@ -1207,6 +1210,66 @@ describe('Auto SL ownership record (review of #4355, ly48tn #8)', () => {
     await run(2_000);
     await driver.idle();
     expect(ownedSent).toHaveLength(1);
+  });
+
+  it('keeps a change that failed to send, queues the next behind it, and sends both in turn', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    let failing = true;
+    persistOwned = async (record) => {
+      if (failing) throw new Error('offline');
+      ownedSent.push(record);
+    };
+    freezeInRun = () => {
+      ownedRecorded = { ids: { main: { 'stop-1': 1 } } };
+    };
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    expect(ownedSent).toEqual([]);
+    // a second change, recorded while the first is still unsent, must not replace it
+    freezeInRun = () => {
+      ownedRecorded = { ids: { main: { 'stop-2': 2 } } };
+    };
+    failing = false;
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(ownedSent).toEqual([{ ids: { main: { 'stop-1': 1 } } }, { ids: { main: { 'stop-2': 2 } } }]);
+  });
+});
+
+describe('Auto SL frozen write size (review of #11883, beotin #5)', () => {
+  it('splits a change by its UTF-8 bytes, so no write nears the route limit', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    persisted.length = 0;
+    persistedExpected.length = 0;
+    // 300 sides on symbols of three-byte characters: about twice the batch bound in bytes, under it in characters
+    freezeInRun = () => {
+      for (let index = 0; index < 300; index++)
+        freeze('main', `${'€'.repeat(40)}${index}`, 'long', record(index + 1))();
+    };
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = undefined;
+    await run(6_000);
+    await driver.idle();
+    expect(persisted.length).toBeGreaterThan(1);
+    const bytes = persisted.map(
+      (change, index) =>
+        new TextEncoder().encode(
+          JSON.stringify({
+            enforcedRiskAutoStopFrozen: change,
+            enforcedRiskAutoStopFrozenExpected: persistedExpected[index],
+          }),
+        ).length,
+    );
+    expect(Math.max(...bytes)).toBeLessThanOrEqual(32 * 1024);
+    const sent = persisted.flatMap((change) => Object.keys((change as Record<string, Record<string, unknown>>).main));
+    expect(new Set(sent).size).toBe(300);
   });
 });
 

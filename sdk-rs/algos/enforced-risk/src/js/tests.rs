@@ -721,6 +721,10 @@ fn a_placed_stop_is_handed_over_as_the_ownership_record_once() {
     );
     let record: Value = serde_json::from_str(&m.take_owned_record()).unwrap();
     assert!(record.to_string().contains("s1"), "{record}");
+    assert!(
+        !record.to_string().contains("adopted"),
+        "only what changed since the last call travels: {record}"
+    );
     assert_eq!(
         m.take_owned_record(),
         "",

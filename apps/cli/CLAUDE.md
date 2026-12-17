@@ -345,8 +345,8 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   current, so with reads failing or the stream down it lapses after its frame window and a device that can maintain
   takes over.
 - **Which stops are Auto SL's is sent to the server** (`writeAutoStopOwned`, the crate's `takeOwnedRecord`): a stop
-  the venue cannot tag (Bybit's Full slot) is Auto SL's only by that record, merged as a set. A failed write is kept
-  for the next run.
+  the venue cannot tag (Bybit's Full slot) is Auto SL's only by that record, merged as a set. Only what changed since
+  the last call travels, and each change is sent once, in turn; a failed one stays at the head for the next run.
 - **An Auto SL opening carries its stop** (the crate's CLI gate, as web's `applyBracketStop`): the order holds the
   bracket the reservation priced, so a fill is stopped even if the REPL drops before the maintainer's next round.
   Web sends an add bare where a Full stop already covers its fill; that check is not ported, so such an add carries

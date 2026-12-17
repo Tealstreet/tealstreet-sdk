@@ -56,8 +56,10 @@ const GRANT_READ_WAIT_MS = 1_000;
  */
 const TAKEOVER_SETTLE_MS = 2_000;
 const TAKEOVER_FALLBACK_MS = 10_000;
-/** A frozen record write's size bound, in characters of its JSON: the route refuses a body over 64 KiB. */
+/** A frozen record write's size bound, in UTF-8 bytes of its JSON: the route refuses a body over 64 KiB. */
 const FROZEN_BATCH_BYTES = 32 * 1024;
+const utf8 = new TextEncoder();
+const utf8Bytes = (text: string): number => utf8.encode(text).length;
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -444,7 +446,9 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     let size = 0;
     let taken = 0;
     for (const [, change] of batch) {
-      const cost = JSON.stringify([change.account, change.symbol, change.record, change.expected]).length + 32;
+      // UTF-8 bytes of the side in both envelopes, nested on its own: never less than what it adds to the body
+      const nest = (value: unknown) => ({ [change.account]: { [change.symbol]: { [change.side]: value ?? null } } });
+      const cost = utf8Bytes(JSON.stringify(nest(change.record))) + utf8Bytes(JSON.stringify(nest(change.expected)));
       if (taken > 0 && size + cost > FROZEN_BATCH_BYTES) break;
       size += cost;
       taken++;
@@ -492,34 +496,36 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   };
 
   /**
-   * The ownership record to send (TEAL-645): which stops are Auto SL's. A stop the venue cannot tag (Bybit's Full
+   * The ownership changes to send (TEAL-645): which stops are Auto SL's. A stop the venue cannot tag (Bybit's Full
    * slot) is known as Auto SL's only by this record, so a device taking over would otherwise read it as the trader's
-   * and never move it. The newest record replaces an unsent one: the server merges it as a set.
+   * and never move it. Each change is sent once, in turn: the server merges them as a set, in any order.
    */
-  let ownedPending: unknown;
+  const ownedPending: unknown[] = [];
   let ownedSending = false;
   const captureOwned = () => {
     const record = core?.takeOwnedRecord();
-    if (record !== undefined) ownedPending = record;
+    if (record !== undefined) ownedPending.push(record);
     flushOwned();
   };
   const flushOwned = (): void => {
-    if (ownedSending || ownedPending === undefined || !env.sessionCurrent()) return;
-    const record = ownedPending;
-    ownedPending = undefined;
+    if (ownedSending || ownedPending.length === 0 || !env.sessionCurrent()) return;
+    const record = ownedPending[0];
     ownedSending = true;
+    let sent = false;
     env
       .persistOwned(record)
       .then(
-        () => undefined,
-        (error: unknown) => {
-          // kept for the next run, unless a newer record came meanwhile
-          ownedPending ??= record;
-          env.warn(`Auto stop loss could not save which stops are its own: ${errorMessage(error)}`);
+        () => {
+          // a retired core cleared the queue meanwhile: a newer head is not this one
+          if (ownedPending[0] === record) ownedPending.shift();
+          sent = true;
         },
+        // kept at the head for the next run
+        (error: unknown) => env.warn(`Auto stop loss could not save which stops are its own: ${errorMessage(error)}`),
       )
       .finally(() => {
         ownedSending = false;
+        if (sent) flushOwned();
       });
   };
 
@@ -578,7 +584,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     // a new core starts from the server's record; a change of the retired one may belong to another login
     frozenChanges.clear();
     forgottenExclusions.clear();
-    ownedPending = undefined;
+    ownedPending.length = 0;
   };
 
   const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
