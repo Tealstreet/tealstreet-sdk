@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::out::{OUTBOUND_CAPACITY, Out};
 use crate::session::{Close, Identity, Session};
 use crate::state::{Log, Metrics};
+use crate::user_drain::IdleReleasePurpose;
 use axum::Router;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -343,14 +344,6 @@ struct IdleReleaseRequest {
     request_id: String,
     #[serde(default)]
     purpose: IdleReleasePurpose,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum IdleReleasePurpose {
-    #[default]
-    Recovery,
-    ReturnHome,
 }
 
 fn idle_request(body: &[u8]) -> Result<IdleReleaseRequest, StatusCode> {

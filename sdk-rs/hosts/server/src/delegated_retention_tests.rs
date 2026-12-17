@@ -12,7 +12,11 @@ async fn resident_transfer_movement_guards_preserve_retained_signing_and_install
         let (account, mut inbox) = resident(&registry, "transfer-guard");
         let provider = account.delegated().unwrap().provider();
         let key = KeyRef("primary.signing".into());
+        let socket = registry.user_drains.reserve_socket("transfer-guard").unwrap();
+        assert!(!registry.has_retained_delegated("transfer-guard"));
+        assert_eq!(registry.start_protected_user_drain("transfer-guard", 1000), Err("live-socket"));
         registry.park("guard-resume".into(), "transfer-guard", vec![(account.clone(), 7)]);
+        drop(socket);
         assert!(registry.has_retained_delegated("transfer-guard"));
         assert_eq!(registry.start_protected_user_drain("transfer-guard", 1000), Err("delegated-resident"));
         assert!(matches!(registry.return_home_release("transfer-guard", "return-home", Duration::from_secs(20)),

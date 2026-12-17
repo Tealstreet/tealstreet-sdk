@@ -3846,8 +3846,13 @@ impl Registry {
         request: &str,
         ttl: Duration,
     ) -> Result<Value, crate::user_drain::IdleReleaseError> {
-        self.user_drains
-            .idle_release_guarded(user, request, ttl, || self.has_retained_delegated(user))
+        self.user_drains.idle_release_guarded(
+            user,
+            request,
+            ttl,
+            crate::user_drain::IdleReleasePurpose::ReturnHome,
+            || self.has_retained_delegated(user),
+        )
     }
 
     /// Detached from the HTTP request: disconnecting an operator cannot abandon cleanup.

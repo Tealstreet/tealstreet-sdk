@@ -1926,11 +1926,16 @@ The per-user drain start additionally accepts optional boolean
 `protectResidents` (default false). With it true, an unexpired retained DELEGATED
 provider refuses the start with HTTP 409
 `{released:false,reason:"delegated-resident"}` before latch creation or conversion.
+A live or reserved socket returns HTTP 409 with reason `live-socket`. A
+protected latch also rejects new socket reservations while it waits on jobs.
+The last socket remains counted until teardown finishes publishing retention.
 
 The idle-release proof additionally accepts optional `purpose`, either
 `"return-home"` or `"recovery"` (the default). Return-home requests apply the same
 resident guard; recovery requests keep the current release rules. Unknown purposes
-refuse parsing. Both checks hold `User::state` through the registry/holder read and
+refuse parsing. A proof retry must use the original request ID and purpose.
+Reusing an active request ID with a different purpose returns `request-spent`.
+Both checks hold `User::state` through the registry/holder read and
 latch decision. Refusal does not revoke a provider, stop a job or change a latch.
 `/proof/user-drain` and the existing lease/release authorities are unchanged.
 
