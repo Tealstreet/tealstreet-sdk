@@ -8,13 +8,21 @@ type WorkerErrorSafetyTags = {
 const isUnprotected = (value: object): boolean => 'protection' in value && value.protection === 'unprotected';
 const isRestored = (value: object): boolean => 'protection' in value && value.protection === 'restored';
 
-// Legacy signal: the error carries order IDs, a partial count, or any write-plan evidence.
+// An element landed only when it was placed or applied; an Unknown one is carried by `outcome`.
+const landed = (element: unknown): boolean => {
+  if (element === null || typeof element !== 'object') return false;
+  const status = (element as Record<string, unknown>).status;
+  return status === 'placed' || status === 'applied';
+};
+
+// Some write landed: order IDs, a partial count, or a placed/applied element (TEAL-288). A lone
+// lost or refused write is not partial (TEAL-807); the page's `hasPartialEffect` uses the same test.
 const hasPartialEffect = (value: object): boolean => {
   const { partialOrderIds, partialOrderCount, elements } = value as Record<string, unknown>;
   return (
     (Array.isArray(partialOrderIds) && partialOrderIds.length > 0) ||
     (typeof partialOrderCount === 'number' && partialOrderCount > 0) ||
-    (Array.isArray(elements) && elements.length > 0)
+    (Array.isArray(elements) && elements.some(landed))
   );
 };
 
