@@ -1,6 +1,6 @@
 //! One retained-evidence budget, independent of native execution classification.
 use super::{Error, WriteResult};
-use crate::{ErrorKind, Outcome, Partial, VenueError};
+use crate::{ErrorCause, ErrorKind, Outcome, Partial, VenueError};
 use std::collections::HashSet;
 
 pub(super) const MAX_ATTEMPTS: usize = 256;
@@ -18,15 +18,15 @@ const ID_OVERFLOW: &str = " [truncated IDs: reconcile remaining identities throu
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResponseProof {
     NativeCodec,
-    Unproven(ErrorKind),
+    Unproven(ErrorKind, ErrorCause),
 }
 
 impl ResponseProof {
     pub(crate) fn from_status(status: u16) -> Self {
         match status {
-            408 => Self::Unproven(ErrorKind::Timeout),
-            429 => Self::Unproven(ErrorKind::RateLimited),
-            500.. => Self::Unproven(ErrorKind::VenueUnavailable),
+            408 => Self::Unproven(ErrorKind::Timeout, ErrorCause::WriteHttp4xx),
+            429 => Self::Unproven(ErrorKind::RateLimited, ErrorCause::WriteHttp4xx),
+            500.. => Self::Unproven(ErrorKind::VenueUnavailable, ErrorCause::WriteHttp5xx),
             _ => Self::NativeCodec,
         }
     }
@@ -34,10 +34,11 @@ impl ResponseProof {
     pub(crate) fn error(self) -> Option<VenueError> {
         match self {
             Self::NativeCodec => None,
-            Self::Unproven(kind) => Some(
+            Self::Unproven(kind, cause) => Some(
                 VenueError::new(crate::UNKNOWN_HTTP_OUTCOME_TEXT)
                     .kind(kind)
-                    .outcome(Outcome::Unknown),
+                    .outcome(Outcome::Unknown)
+                    .cause_code(cause),
             ),
         }
     }
@@ -67,7 +68,8 @@ impl UnprovenEvidence {
     pub(super) fn native(mut budget: EvidenceBudget) -> Self {
         let mut error = VenueError::new("Native response does not prove the write outcome")
             .kind(ErrorKind::Internal)
-            .outcome(Outcome::Unknown);
+            .outcome(Outcome::Unknown)
+            .cause_code(ErrorCause::WriteDecodeUnproven);
         error.message = budget.text(&error.message);
         Self {
             budget,
@@ -333,6 +335,21 @@ pub(super) fn mark_id_overflow(error: &mut VenueError) {
 mod write_plan_tests {
     use super::*;
     use crate::write_plan::{Element, ElementResult, WritePlan};
+
+    #[test]
+    fn unproven_http_status_has_a_closed_serialized_cause() {
+        for (status, cause) in [
+            (408, "WRITE_HTTP_4XX"),
+            (429, "WRITE_HTTP_4XX"),
+            (503, "WRITE_HTTP_5XX"),
+        ] {
+            let error = ResponseProof::from_status(status).error().unwrap();
+            let wire = serde_json::to_value(error).unwrap();
+            assert_eq!(wire["outcome"], "unknown");
+            assert_eq!(wire["causeCode"], cause);
+        }
+        assert!(ResponseProof::from_status(400).error().is_none());
+    }
 
     #[cfg(feature = "http-plans")]
     #[test]
