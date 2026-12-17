@@ -7,6 +7,23 @@ pub const ACK_MAX: usize = 4 * 1024;
 pub const OUTCOME_MAX: usize = 8 * 1024;
 pub const KEY_MAX: usize = 128;
 
+/// Only the router's closed diagnostic vocabulary travels in receipts.
+pub(crate) fn copy_unknown_cause(error: &Value, receipt_error: &mut Value) {
+    if receipt_error["outcome"] != "unknown" || error["outcome"] != "unknown" {
+        return;
+    }
+    if let Some(
+        code @ ("WRITE_HTTP_4XX"
+        | "WRITE_HTTP_5XX"
+        | "WRITE_TIMEOUT"
+        | "WRITE_DECODE_UNPROVEN"
+        | "WRITE_INTERRUPTED"),
+    ) = error["causeCode"].as_str()
+    {
+        receipt_error["causeCode"] = code.into();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedActions {

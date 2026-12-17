@@ -886,6 +886,38 @@ describe('DELEGATED host-neutral outbox', () => {
       box.close();
     },
   );
+  it.each(['placement', 'action'])('retains only closed causes on Unknown %s receipts', async (kind) => {
+    const f = fixture();
+    const box = await DelegatedOutbox.open(f.options);
+    const c = box.connect({
+      ...f.connection(),
+      capabilities: {
+        delegatedOrderFramesV1: true,
+        delegatedOrderLedgerV1: true,
+        delegatedOrderActionsV1: true,
+        delegatedOrderActionLedgerV1: true,
+      },
+    });
+    for (const causeCode of ['WRITE_TIMEOUT', 'unrecognized']) {
+      const id =
+        kind === 'placement'
+          ? await box.enqueue(params)
+          : await box.enqueueAction({ kind: 'cancel', order: { id: 'venue-1', symbol: 'BTCUSDT' } });
+      const seq = box.entries().find((row) => row.intentId === id)?.seq;
+      const error = { message: 'Unconfirmed', outcome: 'unknown', causeCode };
+      await box.receive(
+        c,
+        kind === 'placement'
+          ? response(id, 'order.outcome', { seq, outcome: 'unknown', venueOrderId: null, clientOrderId: id, error })
+          : response(id, 'order.actionOutcome', { seq, version: 1, outcome: 'unknown', result: null, error }),
+      );
+      const row = box.entries().find((row) => row.intentId === id);
+      expect(row?.state).toBe('unknown');
+      expect(row?.error?.causeCode).toBe(causeCode === 'WRITE_TIMEOUT' ? causeCode : undefined);
+    }
+    expect(f.writes).toHaveLength(2);
+    box.close();
+  });
   // AGT-125 (okx-t, 40-order burst): the router admits a key until it is 10 s old by its
   // own clock and ACKs it after that; four ACKs landed at 10.2-10.7 s and all four placed.
   it('keeps a handed-off intent waiting for a receipt that lands just after the admission budget', async () => {
