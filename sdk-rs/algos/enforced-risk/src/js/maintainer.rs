@@ -707,8 +707,24 @@ impl Maintainer {
                         sent: true,
                     });
                 }
-                // an aborted run answers every queued side `accountChanged` in turn; nothing replans
-                if !aborted {
+                if aborted {
+                    // the account changed (a lost grant, a new login): the whole round ends here,
+                    // every queued side unsent, so a host that stops answering cannot wedge the run
+                    for Queued {
+                        mut pass, symbol, ..
+                    } in round.pending.drain(..)
+                    {
+                        let mut ctx = PassContext {
+                            pricing: &CorePricing,
+                            maintainer: &mut self.maintainer,
+                            state: &mut self.state,
+                            view: data.store(&symbol, &remaining),
+                            settings_current,
+                            now,
+                        };
+                        pass.resolve(&mut ctx, SendResult::AccountChanged);
+                    }
+                } else {
                     self.replan_front(&account, &mut round.pending, &data, settings_current, now);
                 }
                 let step = Self::round_step(&round.pending);

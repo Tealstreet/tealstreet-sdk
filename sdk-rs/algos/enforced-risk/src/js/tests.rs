@@ -633,3 +633,20 @@ fn a_sides_stop_is_bounded_by_its_own_symbols_liquidation_only() {
             .all(|event| !event.to_string().contains("past-liquidation")),
     );
 }
+
+#[test]
+fn an_account_change_ends_every_queued_side_of_the_round() {
+    let mut m = two_symbol_maintainer();
+    let scene = two_symbol_view(true);
+    let first = begin(&mut m, scene.clone(), T0);
+    assert!(first.get("send").is_some(), "{first}");
+    // one answer ends the round, however many sides were queued
+    let ended = resolve(
+        &mut m,
+        json!({ "kind": "accountChanged" }),
+        scene.clone(),
+        T0 + 10.0,
+    );
+    assert_eq!(ended, json!({ "finished": true }));
+    assert!(begin(&mut m, scene, T0 + 20.0).get("send").is_some());
+}
