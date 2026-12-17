@@ -3188,4 +3188,51 @@ describe('storage recovery and refusal diagnostics', () => {
     expect(await new Promise<number>((resolve) => { count.onsuccess = () => resolve(count.result); })).toBe(1);
   });
 
+  it('retains another egress truncation marker independently of its future touchedAt after rollback', async () => {
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    await backend.readSpend(ORIGIN);
+    const db = (backend as unknown as { diagnostics: { database: IDBDatabase } }).diagnostics.database;
+    const at = Date.now();
+    const peer = 'https://peer.example';
+    const tx = db.transaction('spend', 'readwrite');
+    tx.objectStore('spend').put({ touchedAt: at, spendTruncatedUntil: at + 60_000, spend: [{ id: 'peer:1', engine: 'peer:1', owner: 'public-only', readClass: 'normal', count: 1, weight: 2, ms: 120, at }] }, peer);
+    await new Promise<void>((resolve) => { tx.oncomplete = () => resolve(); });
+    vi.setSystemTime(at - 1000);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    const grant = await budget.wait(ORIGIN, '{}', Date.now() + 20_000, signal());
+    await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    await backend.readSpend(ORIGIN);
+    expect(await backend.readSpend(peer)).toMatchObject({ spend: [], spendTruncatedUntil: at + 60_000 });
+    vi.setSystemTime(at + 59_999);
+    expect((await backend.readSpend(peer)).spendTruncatedUntil).toBe(at + 60_000);
+    vi.setSystemTime(at + 60_000);
+    expect((await backend.readSpend(peer)).spendTruncatedUntil).toBeUndefined();
+  });
+
+  it('invalidates cached markers when a later rollback exceeds their bound', async () => {
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const expiry = Date.now() + 60_000;
+    const diagnostics = (backend as unknown as { diagnostics: { write(key: string, value: unknown): void } }).diagnostics;
+    diagnostics.write(ORIGIN, { spendTruncatedUntil: expiry });
+    await backend.readSpend(ORIGIN);
+    vi.setSystemTime(Date.now() - 300_000);
+    expect(backend.spendSnapshot(ORIGIN).spendTruncatedUntil).toBe(expiry);
+    vi.setSystemTime(Date.now() - 1);
+    expect(backend.spendSnapshot(ORIGIN).spendTruncatedUntil).toBeUndefined();
+    expect((await backend.readSpend(ORIGIN)).spendTruncatedUntil).toBeUndefined();
+  });
+
+  it('rechecks marker bounds when formatting an observation captured before a clock rollback', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const source = new budgetModule.IndexedInfoBudgetStorage(factory);
+    await source.update(ORIGIN, (state) => { state.spendTruncatedUntil = Date.now() + 60_000; });
+    await source.readSpend(ORIGIN);
+    await new budgetModule.HyperliquidInfoBudget(source).response(ORIGIN, 429, 'Retry-After: 30');
+    const budget = new budgetModule.HyperliquidInfoBudget({ async update(key, change) {
+      try { return await source.update(key, change); }
+      catch (error) { vi.setSystemTime(Date.now() - 300_001); throw error; }
+    } });
+    await expect(budget.wait(ORIGIN, '{}', Date.now() + 90, signal())).rejects.toMatchObject({ admission: { info_spend_truncated: false } });
+  });
+
 });

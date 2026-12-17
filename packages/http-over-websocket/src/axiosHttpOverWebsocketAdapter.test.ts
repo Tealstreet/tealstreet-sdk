@@ -45,6 +45,7 @@ vi.mock('./HOWWebSocket', () => {
       this.sentMessages.push(data);
       // Microtask so the awaiting Promise sees the listener registered first.
       queueMicrotask(() => this.replyTo(data));
+      return Date.now();
     };
     sendPrepared = (message: string) => {
       this.send(JSON.parse(message));
@@ -145,7 +146,7 @@ describe('axiosHttpOverWebsocketAdapter — config preservation invariant', () =
     }
   });
 
-  it('prepares and binds without HTTP, then hands exact signed bytes off synchronously once', async () => {
+  it.each(['prepare', 'prepareLegacy'] as const)('%s binds without HTTP, then hands exact signed bytes off synchronously once', async (method) => {
     const adapter = createAxiosHttpOverWebsocketAdapter({ customParser: (body) => body });
     const controller = new AbortController();
     const initial: any = {
@@ -156,7 +157,7 @@ describe('axiosHttpOverWebsocketAdapter — config preservation invariant', () =
       signal: controller.signal,
       timeout: 1000,
     };
-    const prepared = await adapter.prepare(initial);
+    const prepared = await adapter[method](initial);
     expect(mockWs.sentMessages).toHaveLength(0);
     const final = {
       ...initial,

@@ -105,7 +105,7 @@ it('does not claim a stopped connection is still retrying after its terminal clo
   }
 });
 
-it('samples the request-frame handoff before a latency probe advances the clock', () => {
+it.each(['send', 'sendPrepared'] as const)('%s samples the request-frame handoff before a latency probe advances the clock', (method) => {
   vi.useFakeTimers();
   vi.setSystemTime(1000);
   const socket = new HOWWebSocket('wss://tunnel.test/tunnel');
@@ -113,7 +113,8 @@ it('samples the request-frame handoff before a latency probe advances the clock'
   const tracker = socket as unknown as { trackDomainFromUrl(url: string): void };
   vi.spyOn(tracker, 'trackDomainFromUrl').mockImplementation(() => { vi.setSystemTime(3000); });
   try {
-    expect(socket.sendPrepared('{}', 'https://venue.example/info')).toBe(1000);
+    const at = method === 'sendPrepared' ? socket.sendPrepared('{}', 'https://venue.example/info') : socket.send({ type: 'rpc.http', arg: { url: 'https://venue.example/info' } });
+    expect(at).toBe(1000);
     expect(socket.ws.send).toHaveBeenCalledOnce();
     expect(Date.now()).toBe(3000);
   } finally {

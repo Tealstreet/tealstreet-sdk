@@ -40,6 +40,11 @@ type Spend = {
 };
 type SpendFields = Record<`info_spend_${string}`, string | number | boolean>;
 
+function truncationExpiry(value: unknown, now = Date.now()): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > now &&
+    value <= now + BUCKET_WINDOW_MS + MAX_PAUSE_MS ? value : undefined;
+}
+
 // Retain at most 128 immutable handoffs with exact receipt-clock timestamps.
 function recordSpend(state: BudgetState, spend: Spend): void {
   const now = Date.now();
@@ -52,7 +57,7 @@ function recordSpend(state: BudgetState, spend: Spend): void {
     // An existing handoff is immutable, including its original timestamp.
   } else {
     if (rows.length === MAX_SPEND_ROWS)
-      state.spendTruncatedUntil = Math.max(state.spendTruncatedUntil ?? 0, rows.shift()!.at + BUCKET_WINDOW_MS);
+      state.spendTruncatedUntil = Math.max(truncationExpiry(state.spendTruncatedUntil, now) ?? 0, rows.shift()!.at + BUCKET_WINDOW_MS);
     rows.push(spend);
   }
   state.spend = rows;
@@ -86,7 +91,7 @@ function spendFields(state: BudgetState): SpendFields {
   }
   const fields: SpendFields = {
     info_spend_window_ms: BUCKET_WINDOW_MS,
-    info_spend_truncated: (state.spendTruncatedUntil ?? 0) > Date.now(),
+    info_spend_truncated: truncationExpiry(state.spendTruncatedUntil, now) !== undefined,
   };
   [...groups.values()]
     .sort((a, b) => b.ms - a.ms)
@@ -198,11 +203,7 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
           ];
         })
       : undefined,
-    spendTruncatedUntil:
-      typeof raw.spendTruncatedUntil === 'number' && Number.isFinite(raw.spendTruncatedUntil) &&
-      raw.spendTruncatedUntil <= now + BUCKET_WINDOW_MS + MAX_PAUSE_MS
-        ? raw.spendTruncatedUntil
-        : undefined,
+    spendTruncatedUntil: truncationExpiry(raw.spendTruncatedUntil, now),
     legacyInherited: raw.legacyInherited === true || undefined,
     dispatchQueue: Array.isArray(raw.dispatchQueue)
       ? raw.dispatchQueue
@@ -279,7 +280,7 @@ function combineSpend(a: SpendState, b: SpendState): SpendState {
     }
   }
   const rows = [...counters.values()].sort((x, y) => x.at - y.at);
-  let truncatedUntil = Math.max(a.spendTruncatedUntil ?? 0, b.spendTruncatedUntil ?? 0);
+  let truncatedUntil = Math.max(truncationExpiry(a.spendTruncatedUntil, now) ?? 0, truncationExpiry(b.spendTruncatedUntil, now) ?? 0);
   const omitted = Math.max(0, rows.length - MAX_SPEND_ROWS);
   for (let i = 0; i < omitted; i++) truncatedUntil = Math.max(truncatedUntil, rows[i].at + BUCKET_WINDOW_MS);
   return { spend: rows.slice(omitted), spendTruncatedUntil: truncatedUntil };
@@ -288,8 +289,9 @@ function combineSpend(a: SpendState, b: SpendState): SpendState {
 function pruneSpendCache(cache: Map<string, SpendState>): void {
   const now = Date.now();
   for (const [key, value] of cache) {
+    value.spendTruncatedUntil = truncationExpiry(value.spendTruncatedUntil, now);
     if (
-      !(value.spendTruncatedUntil! > now) &&
+      value.spendTruncatedUntil === undefined &&
       !value.spend?.some((row) => row.at > now - BUCKET_WINDOW_MS && row.at <= now)
     )
       cache.delete(key);
@@ -414,9 +416,14 @@ class IndexedSpendStorage {
                 const at = cursor.value?.touchedAt;
                 const now = Date.now();
                 const live = normalizedSpend(cursor.value);
-                if (!Number.isFinite(at) || at > now || at <= now - BUCKET_WINDOW_MS ||
-                    (!live.spend?.length && !(live.spendTruncatedUntil! > now))) cursor.delete();
-                else retained.push({ key: cursor.key, at });
+                const validTouch = Number.isFinite(at) && at <= now && at > now - BUCKET_WINDOW_MS;
+                const marker = truncationExpiry(live.spendTruncatedUntil, now);
+                if ((!validTouch && marker === undefined) || (!live.spend?.length && marker === undefined)) cursor.delete();
+                else {
+                  const retainedAt = validTouch ? at : Math.min(now, marker! - BUCKET_WINDOW_MS);
+                  if (!validTouch) cursor.update({ ...live, touchedAt: retainedAt });
+                  retained.push({ key: cursor.key, at: retainedAt });
+                }
                 cursor.continue();
               } else {
                 retained.sort((a, b) => b.at - a.at);

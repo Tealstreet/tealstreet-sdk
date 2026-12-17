@@ -258,12 +258,14 @@ export class HOWWebSocket {
 
   send = (data: any) => {
     const message = JSON.stringify(data);
-    this.validateAndSend(message, data, false);
+    const accepted = this.validateAndSend(message, data, false);
+    const handedOffAt = accepted ? Date.now() : undefined;
 
     // Track domains from rpc.http requests for latency monitoring
     if (data?.type === 'rpc.http' && data?.arg?.url) {
       this.trackDomainFromUrl(data.arg.url);
     }
+    return handedOffAt;
   };
 
   /** Already validated/serialized at binding; no callbacks before raw send. */

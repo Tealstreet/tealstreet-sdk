@@ -152,6 +152,9 @@ displace current evidence during key eviction. Null/malformed ledgers normalize
 to empty diagnostics. Eviction markers retain their original expiry through
 backward clock steps up to the existing five-minute clock bound; markers beyond
 that bound plus the spend window are rejected rather than clamped forward.
+The same expiry check runs on cached merge, pruning and refusal formatting.
+Durable sweeps retain valid markers independently of touchedAt after rollback,
+remove future handoffs and rank retained markers without a future timestamp.
 
 Recent spend is not an allocation of remaining debt: 429 resets and legacy debt
 have no spender. Cross-egress legacy inheritance copies enforcement clocks only.

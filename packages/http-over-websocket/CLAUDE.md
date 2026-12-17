@@ -301,4 +301,4 @@ Promise executor rejects before socket acceptance. Charge/refund state is separa
 
 Managed bound requests expose `handedOffAt()` alongside `wasHandedOff()`. The
 timestamp is sampled immediately after the request frame's socket send, before
-latency probes and diagnostic logging; failed socket calls leave it absent. It grants no admission authority.
+latency probes and diagnostic logging on both prepared and legacy paths; failed socket calls leave it absent. It grants no admission authority.
