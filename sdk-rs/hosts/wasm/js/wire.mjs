@@ -1491,7 +1491,12 @@ export class OrderRows {
     const pad = section.offset % 8;
     const copy = new ArrayBuffer(pad + section.length);
     new Uint8Array(copy, pad).set(new Uint8Array(frame.buffer, section.offset, section.length));
-    this.held = { ...orderWords(copy, { ...section, offset: pad }, count), strings: frame.strings?.copy(), context };
+    this.held = {
+      ...orderWords(copy, { ...section, offset: pad }, count),
+      strings: frame.strings?.copy(),
+      // Only revision-0 rows depend on the catalogue; keep no other.
+      context: next.revision === 1 ? undefined : context,
+    };
     this.rows = rows;
     return rows;
   }

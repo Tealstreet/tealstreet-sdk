@@ -36,6 +36,17 @@ const order = (i: number, patch: Partial<Order> = {}): Order => ({
   lastUpdate: 1,
   ...patch,
 });
+const market = (symbol: string): Market => ({
+  reduceOnlyMarket: false,
+  id: `native-${symbol}`,
+  symbol,
+  base: symbol.slice(0, 3),
+  quote: 'USDT',
+  active: true,
+  precision: { amount: 0.001, price: 0.1 },
+  limits: { amount: { min: 0.001, max: 100 }, leverage: { min: 1, max: 50 } },
+  contractSize: 1,
+});
 const census = (count: number) => Array.from({ length: count }, (_, i) => order(i));
 const ordersFrame = (orders: Order[]) => new Frame(nativeStoreFrame({ orders }, SYMBOLS));
 /** What a reader with no memory of earlier frames decodes. */
@@ -264,6 +275,72 @@ describe('FrameStore order rows across frames', () => {
     expect(store.orders[4].extra).toBeUndefined();
     expect(store.orders[5].extra).toEqual(ownership);
     store.orders.forEach((row, i) => i !== 4 && i !== 5 && expect(row).toBe(before[i]));
+  });
+
+  describe.each([
+    ['orders alone', [] as Market[]],
+    ['MARKETS interned before ORDERS', SYMBOLS.map((symbol) => market(symbol))],
+  ])("a change to one row's text in place, %s", (_, markets) => {
+    // Each pair keeps the STRINGS table's length, or every string it held, so references can still match.
+    const textEdits: [string, Partial<Order>, Partial<Order>][] = [
+      ['id, same length', {}, { id: 'torture-9f2c-order-X' }],
+      ['clientOrderId, same length', {}, { clientOrderId: 'torture-9f2c-client-X' }],
+      ['parentId, same length', { parentId: 'parent-a' }, { parentId: 'parent-b' }],
+      [
+        'clientOrderId pointed at another existing string',
+        { clientOrderId: order(1).clientOrderId },
+        { clientOrderId: order(2).clientOrderId },
+      ],
+      ['parentId pointed at another existing string', { parentId: order(1).id }, { parentId: order(2).id }],
+    ];
+    it.each(textEdits)('%s gives a new row with the fresh text', (_edit, base, edit) => {
+      const rows = census(10).map((row, i) => (i === 3 ? { ...row, ...base } : row));
+      const frameOf = (orders: Order[]) => new Frame(nativeStoreFrame({ markets, orders }, SYMBOLS));
+      const store = new FrameStore();
+      store.ingest(frameOf(rows));
+      const before = store.orders;
+      const frame = frameOf(rows.map((row, i) => (i === 3 ? { ...row, ...edit } : row)));
+      store.ingest(frame);
+      expect(store.orders).toStrictEqual(fresh(frame));
+      store.orders.forEach((row, i) => (i === 3 ? expect(row).not.toBe(before[i]) : expect(row).toBe(before[i])));
+    });
+  });
+
+  describe('source frames handed on after a read', () => {
+    const edited = census(10).map((row, i) => (i === 3 ? { ...row, price: 7, id: 'torture-9f2c-order-X' } : row));
+
+    it('keeps its own copy when the source buffer is overwritten with the next frame', () => {
+      const reader = new OrderFrameReader();
+      const source = nativeStoreFrame({ orders: census(10) }, SYMBOLS);
+      const before = reader.read(new Frame(source), { markets: [] }) ?? [];
+      const next = nativeStoreFrame({ orders: edited }, SYMBOLS);
+      expect(next.byteLength).toBe(source.byteLength);
+      new Uint8Array(source).set(new Uint8Array(next));
+      const after = reader.read(new Frame(next), { markets: [] }) ?? [];
+      expect(after).toStrictEqual(readOrderFrame(new Frame(next), { markets: [] }));
+      after.forEach((row, i) => (i === 3 ? expect(row).not.toBe(before[i]) : expect(row).toBe(before[i])));
+    });
+
+    it('keeps reusing rows after the source buffer is transferred away', () => {
+      const reader = new OrderFrameReader();
+      const source = nativeStoreFrame({ orders: census(10) }, SYMBOLS);
+      const before = reader.read(new Frame(source), { markets: [] }) ?? [];
+      structuredClone(source, { transfer: [source] });
+      expect(source.byteLength).toBe(0);
+      const frame = new Frame(nativeStoreFrame({ orders: edited }, SYMBOLS));
+      const after = reader.read(frame, { markets: [] }) ?? [];
+      expect(after).toStrictEqual(readOrderFrame(frame, { markets: [] }));
+      after.forEach((row, i) => (i === 3 ? expect(row).not.toBe(before[i]) : expect(row).toBe(before[i])));
+    });
+  });
+
+  it('untags a row whose ownership ended and keeps its other extras', () => {
+    const tags = { isFromChaser: true, chaserId: 'chase-1', chaserAttempts: 2, chaserMaxAttempts: 5 };
+    const rows = [order(0), order(1, { extra: tags }), order(2, { extra: { ...tags, remainingNative: 3 } })];
+    const untagged = new OrderFrameReader().tag(rows, {});
+    expect(untagged[0]).toBe(rows[0]);
+    expect(untagged[1]).toStrictEqual({ ...order(1), extra: undefined });
+    expect(untagged[2]).toStrictEqual(order(2, { extra: { remainingNative: 3 } }));
   });
 
   it('refuses a malformed row exactly as a fresh read does, then reuses the last good table', () => {
