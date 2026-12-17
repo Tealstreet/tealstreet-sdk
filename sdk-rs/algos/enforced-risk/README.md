@@ -30,6 +30,14 @@ fills, unread brackets, shared reservation identities and multi-term reservation
 outside this proof. The `decideStopCloser` parity family and long/short functional
 regressions cover admissions and the stranding refusals that must remain.
 
+For an unconfirmed market or resting send, same-size closer admission also
+compares delayed fills at and between events on the shared old/new price walk,
+including after the final stop. The walk retains the entry's adverse fill
+price and credits its attached stop only if the landing has reached it in
+time. Each delayed world must preserve coverage and avoid increasing loss.
+Sends that could split their fills across events require a new position or
+order observation before this proof can price them.
+
 The maintenance pass keeps a standing stop up to 5 bps closer to the market
 than the target. Clamped targets and pre-entry tightening use tick equality.
 

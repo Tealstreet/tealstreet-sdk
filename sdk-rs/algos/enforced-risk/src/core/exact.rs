@@ -54,6 +54,7 @@ pub(crate) struct ExactEntry {
     pub(crate) index: Option<usize>,
     pub(crate) price: Option<f64>,
     pub(crate) fill_price: f64,
+    pub(crate) can_land_late: bool,
     pub(crate) size: f64,
     pub(crate) partial: bool,
     pub(crate) bracket: Option<f64>,
@@ -83,6 +84,7 @@ pub(crate) struct ExactWorld {
     /// A JS 32-bit mask over the book's entries.
     pub(crate) kept: u32,
     pub(crate) order: String,
+    pub(crate) landings: Vec<(String, usize)>,
     pub(crate) scopes: Vec<(String, ExactScope)>,
     pub(crate) drop: ExactDrop,
     pub(crate) loss: f64,
@@ -114,6 +116,7 @@ pub(crate) struct ExactOptions<'a> {
     pub(crate) budget: Option<&'a ExactBudget>,
     /// Same-size closer proof: independent single-term reservations and indivisible at-once ties.
     pub(crate) closer_terms: bool,
+    pub(crate) other_trigger: Option<f64>,
 }
 
 /// A `RangeError` thrown inside the listing: past its budget, or a walk that branches within a fill.
@@ -317,6 +320,7 @@ impl Venue<'_> {
                 .map(|entry| entry.id.clone())
                 .collect::<Vec<_>>()
                 .join(","),
+            landings: Vec::new(),
             scopes: world.scopes,
             drop,
             loss: world.worst,
@@ -598,6 +602,7 @@ pub(crate) fn exact_venue_worlds(
         opening,
         budget,
         closer_terms,
+        other_trigger,
     } = options;
     let fresh = ExactBudget::fresh();
     let budget = budget.unwrap_or(&fresh);
@@ -687,6 +692,7 @@ pub(crate) fn exact_venue_worlds(
                 index: Some(optional),
                 price: Some(order.price),
                 fill_price: order.price,
+                can_land_late: false,
                 size,
                 partial: may_part(size),
                 bracket,
@@ -870,6 +876,7 @@ pub(crate) fn exact_venue_worlds(
                 Some(optional - 1)
             },
             price: (!entry.market_filled).then_some(entry.price),
+            can_land_late: closer_terms && !entry.filled,
             fill_price: if entry.market_filled {
                 at_once_fill(entry.price)
             } else {
@@ -898,6 +905,7 @@ pub(crate) fn exact_venue_worlds(
                 index: None,
                 price: None,
                 fill_price: at_once_fill(leg.price),
+                can_land_late: false,
                 size: leg.native_size,
                 partial: may_part(leg.native_size),
                 bracket,
@@ -985,6 +993,38 @@ pub(crate) fn exact_venue_worlds(
         .map(|price| resolve_max_loss(book, side, &policy.max_loss, price))
         .reduce(math_min)
         .unwrap_or(f64::NAN);
+    // Share the event levels across both terms. Midpoints cover the open
+    // intervals and exact levels cover interleaving with tied triggers.
+    let mut landing_levels: Vec<_> = std::iter::once(reference)
+        .chain(
+            stops
+                .iter()
+                .filter(|stop| stop_override.is_none_or(|edit| stop.id != edit.order_id))
+                .map(|stop| stop.price),
+        )
+        .chain(stop_override.into_iter().map(|edit| edit.price))
+        .chain(other_trigger)
+        .chain(
+            entries
+                .iter()
+                .flat_map(|entry| entry.price.into_iter().chain(entry.bracket)),
+        )
+        .map(|price| {
+            if after(price, reference) {
+                price
+            } else {
+                reference
+            }
+        })
+        .collect();
+    landing_levels.sort_by(f64::total_cmp);
+    landing_levels.dedup();
+    let between: Vec<_> = landing_levels
+        .windows(2)
+        .map(|pair| pair[0].midpoint(pair[1]))
+        .collect();
+    landing_levels.extend(between);
+    landing_levels.push(if is_long { 0.0 } else { f64::INFINITY });
     let entries: Vec<Rc<ExactEntry>> = entries.into_iter().map(Rc::new).collect();
     let venue = Venue {
         ctx,
@@ -1004,22 +1044,64 @@ pub(crate) fn exact_venue_worlds(
             .filter(|entry| entry.index.is_none_or(|index| kept & (1 << index) != 0))
             .cloned()
             .collect();
-        let at_once: Vec<Rc<ExactEntry>> = filled
-            .iter()
-            .filter(|entry| entry.price.is_none())
-            .cloned()
-            .collect();
-        for order in orderings(&at_once) {
-            for scopes in bracket_scopes(&filled, &scope_choices) {
-                // with no per-order bracket filled, dropping every bracket is the position world again
-                let per_order = scopes
-                    .iter()
-                    .any(|(_, scope)| *scope == ExactScope::PerOrder);
-                for drop in drops {
-                    if *drop != ExactDrop::All || per_order {
-                        match venue.walk_world(kept, &order, &filled, scopes.clone(), *drop) {
-                            Ok(world) => worlds.push(world),
-                            Err(Abort) => return None,
+        let mut timings = vec![(Vec::new(), Vec::new())];
+        for entry in filled {
+            let mut choices = vec![(None, entry.clone())];
+            if entry.can_land_late {
+                for (index, &level) in landing_levels.iter().enumerate() {
+                    if !after(level, entry.price.unwrap_or(reference)) {
+                        continue;
+                    }
+                    // A partial send can straddle an event. The affine walk cannot
+                    // price different fill times for different pieces of the send.
+                    if entry.partial {
+                        return None;
+                    }
+                    let mut delayed = (*entry).clone();
+                    delayed.price = Some(level);
+                    delayed.bracket = delayed.bracket.filter(|bracket| !after(level, *bracket));
+                    choices.push((Some(index), Rc::new(delayed)));
+                }
+            }
+            if timings.len() * choices.len() > budget.steps.get().max(0) as usize {
+                return None;
+            }
+            timings = timings
+                .into_iter()
+                .flat_map(|(landings, filled)| {
+                    choices.iter().map(move |(index, entry)| {
+                        let mut landings = landings.clone();
+                        let mut filled = filled.clone();
+                        if let Some(index) = index {
+                            landings.push((entry.id.clone(), *index));
+                        }
+                        filled.push(entry.clone());
+                        (landings, filled)
+                    })
+                })
+                .collect();
+        }
+        for (landings, filled) in timings {
+            let at_once: Vec<Rc<ExactEntry>> = filled
+                .iter()
+                .filter(|entry| entry.price.is_none())
+                .cloned()
+                .collect();
+            for order in orderings(&at_once) {
+                for scopes in bracket_scopes(&filled, &scope_choices) {
+                    // with no per-order bracket filled, dropping every bracket is the position world again
+                    let per_order = scopes
+                        .iter()
+                        .any(|(_, scope)| *scope == ExactScope::PerOrder);
+                    for drop in drops {
+                        if *drop != ExactDrop::All || per_order {
+                            match venue.walk_world(kept, &order, &filled, scopes.clone(), *drop) {
+                                Ok(mut world) => {
+                                    world.landings.clone_from(&landings);
+                                    worlds.push(world);
+                                }
+                                Err(Abort) => return None,
+                            }
                         }
                     }
                 }
