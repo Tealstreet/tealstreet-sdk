@@ -264,6 +264,21 @@ pub struct AccountState {
     /// A private event moved margin: the next tick reads balance even when slowed.
     pub balance_due: bool,
 }
+impl AccountState {
+    pub(crate) fn native_order_id<'a>(&'a self, id: &'a str, tpsl: bool) -> &'a str {
+        self.native
+            .get(id)
+            .map(|meta| meta.raw_id.as_str())
+            .or_else(|| {
+                if tpsl {
+                    self.lost_protection_ids.get(id).map(String::as_str)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(id)
+    }
+}
 /// The TS Bitunix tick (exchange metadata): balance every tick, the full
 /// account every 32 ticks.
 const TICK_MS: f64 = 500.0;
@@ -1938,20 +1953,7 @@ impl BitunixFutures {
                         .orders()
                         .iter()
                         .chain(cx.store.lost_orders().filter(|_| tpsl))
-                        .filter(|row| {
-                            row.id == raw
-                                || (tpsl
-                                    && self
-                                        .account
-                                        .lost_protection_ids
-                                        .get(&row.id)
-                                        .is_some_and(|id| id == raw))
-                                || self
-                                    .account
-                                    .native
-                                    .get(&row.id)
-                                    .is_some_and(|meta| meta.raw_id == raw)
-                        })
+                        .filter(|row| self.account.native_order_id(&row.id, tpsl) == raw)
                         .fold(
                             (emitted, 0.0_f64, false),
                             |(filled, updated, closed), row| {
@@ -2075,15 +2077,7 @@ impl BitunixFutures {
                             .store
                             .orders()
                             .iter()
-                            .filter(|r| {
-                                r.id == raw
-                                    || tpsl
-                                        && self
-                                            .account
-                                            .native
-                                            .get(&r.id)
-                                            .is_some_and(|n| n.raw_id == raw)
-                            })
+                            .filter(|row| self.account.native_order_id(&row.id, tpsl) == raw)
                             .map(|r| r.id.clone())
                             .collect();
                         for id in ids {

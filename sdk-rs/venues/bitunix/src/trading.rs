@@ -1926,6 +1926,8 @@ impl BitunixFutures {
             if let Some(target) = &step.protection {
                 job.active_position = Some(PositionWrite {
                     position_id: target.position_id.clone(),
+                    symbol: target.symbol.clone(),
+                    sparse_updates: HashSet::new(),
                     expected_id: target.expected_id().map(str::to_owned),
                     previous_expected_id: None,
                     overlap: overlapping,
@@ -2745,6 +2747,7 @@ impl BitunixFutures {
                 if let Some(active) = &mut live.job.active_position {
                     active.witness = None;
                     active.private_conflict = false;
+                    active.sparse_updates.clear();
                     active.previous_expected_id = active.expected_id.take();
                     active.expected_id = target.expected_id().map(str::to_owned);
                     active.awaiting_readback = false;
@@ -3090,6 +3093,17 @@ impl BitunixFutures {
             |raw: &str| matches!(sole_answer(raw), Some(Err(Some(code))) if code.0 == 20007);
         let mut canceled = Vec::new();
         for (id, raw) in ids.iter().zip(&raw_ids) {
+            if accepted(raw)
+                && (request.step.path == CANCEL_TPSL
+                    || self
+                        .account
+                        .native
+                        .get(id)
+                        .is_some_and(|meta| meta.full_position))
+            {
+                self.account.terminal.insert(raw.clone(), cx.now);
+                self.account.full_position_ids.remove(raw);
+            }
             if all || succeeded.contains(raw) {
                 canceled.push(id.clone());
                 // Updating a rowless id ends its kept copy, so that needs trustworthy evidence.
@@ -3379,6 +3393,19 @@ impl BitunixFutures {
                 || live
                     .telemetry_request
                     .is_some_and(|id| cx.http_was_released(id));
+            if follows_release
+                && !raw.is_empty()
+                && row.event == "UPDATE"
+                && (row.symbol.is_empty() || row.position_id.is_empty())
+                && (row.symbol.is_empty() || active.symbol == row.symbol.as_ref())
+                && (row.position_id.is_empty() || active.position_id == row.position_id.as_ref())
+            {
+                if active.sparse_updates.len() < 16 {
+                    active.sparse_updates.insert(raw.to_owned());
+                } else if !active.sparse_updates.contains(raw) {
+                    active.private_conflict = true;
+                }
+            }
             if active.position_id != row.position_id.as_ref()
                 && !trusted_id
                 && !active
@@ -3447,16 +3474,11 @@ impl BitunixFutures {
                 let terminal = self.account.terminal.contains_key(raw)
                     || cx.store.orders().iter().any(|order| {
                         matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed)
-                            && (order.id == raw
-                                || self
-                                    .account
-                                    .native
-                                    .get(&order.id)
-                                    .is_some_and(|meta| meta.raw_id == raw))
+                            && self.account.native_order_id(&order.id, true) == raw
                     });
                 let lost_baseline = active.previous_expected_id.as_deref() == Some(raw)
                     && active.expected_id.as_deref() != Some(raw);
-                (!terminal && !lost_baseline).then_some(row)
+                (!terminal && !lost_baseline && !active.sparse_updates.contains(raw)).then_some(row)
             });
         if let Some(mut row) = row {
             let raw = row.order_id.to_string();
@@ -3616,6 +3638,8 @@ struct NumericSuccess {
 
 struct PositionWrite {
     position_id: String,
+    symbol: String,
+    sparse_updates: HashSet<String>,
     expected_id: Option<String>,
     previous_expected_id: Option<String>,
     overlap: bool,
