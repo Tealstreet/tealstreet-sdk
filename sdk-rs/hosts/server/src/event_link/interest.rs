@@ -27,6 +27,14 @@ struct Terms {
 /// send history belongs to.
 pub(crate) type Watch = Vec<(Option<String>, u64)>;
 
+/// History written under `written` still paces `current` while every lease of
+/// `current` was already part of it: coverage that only shrank keeps its
+/// pacing, while a new lease generation (an added or renewed-after-lapse key)
+/// starts afresh.
+fn paces(written: &Watch, current: &Watch) -> bool {
+    current.iter().all(|lease| written.contains(lease))
+}
+
 struct Sent {
     at: Instant,
     shape: Shape,
@@ -140,7 +148,8 @@ impl Leases {
             .filter_map(|((owner, digest), sent)| {
                 let (cadence, _) = self.covering(owner, digest)?;
                 // History from an earlier watch is due at once (`due`).
-                (sent.watch == self.watch(owner, digest)).then(|| sent.at + cadence.max(self.floor))
+                paces(&sent.watch, &self.watch(owner, digest))
+                    .then(|| sent.at + cadence.max(self.floor))
             })
             .filter(|due| after.is_none_or(|after| *due > after))
             .min()
@@ -186,7 +195,7 @@ impl Leases {
                 .sent
                 .get(&(owner.to_owned(), digest.clone()))
                 // A frame written under an earlier watch is no history for this one.
-                .filter(|sent| sent.watch == watch)
+                .filter(|sent| paces(&sent.watch, &watch))
                 .is_none_or(|sent| {
                     let elapsed = now.saturating_duration_since(sent.at);
                     elapsed >= cadence
@@ -200,6 +209,18 @@ impl Leases {
             }
         }
         due
+    }
+
+    /// Until when a live lease covers this account (with T1, when `t1`): the
+    /// latest expiry among them, since any one is enough.
+    pub fn covered_until(&self, owner: &str, digest: &str, t1: bool) -> Option<Instant> {
+        self.terms
+            .iter()
+            .filter(|((o, account), terms)| {
+                o == owner && account.as_deref().is_none_or(|a| a == digest) && (!t1 || terms.t1)
+            })
+            .map(|(_, terms)| terms.expires)
+            .max()
     }
 
     /// The leases covering this account now, by key and generation.
@@ -229,7 +250,7 @@ impl Leases {
         at: Instant,
         watch: &Watch,
     ) {
-        if self.watch(owner, &observation.account.digest) != *watch {
+        if !paces(watch, &self.watch(owner, &observation.account.digest)) {
             return;
         }
         self.sent.insert(
@@ -974,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn when_overlapping_watches_shrink_the_remaining_cadence_rules() {
+    fn when_overlapping_watches_shrink_their_pacing_holds() {
         let start = Instant::now();
         let mut leases = Leases::default();
         leases.apply(&interest(None, 60_000, false, 120_000), start);
@@ -989,12 +1010,7 @@ mod tests {
         );
         let shrunk = start + Duration::from_secs(3);
         leases.expire(shrunk);
-        assert_eq!(
-            send(&mut leases, OWNER, &seen, shrunk).len(),
-            1,
-            "the watch changed: its first frame goes at once"
-        );
-        for later in [4, 10, 30, 62] {
+        for later in [3, 10, 30, 60] {
             assert!(
                 send(
                     &mut leases,
@@ -1003,16 +1019,13 @@ mod tests {
                     start + Duration::from_secs(later)
                 )
                 .is_empty(),
-                "the wildcard's 60 s cadence now rules ({later} s)"
+                "coverage only shrank: the last frame still paces, now at 60 s ({later} s)"
             );
         }
+        assert_eq!(leases.next_due(None), Some(fast + Duration::from_secs(60)));
         assert_eq!(
-            send(&mut leases, OWNER, &seen, start + Duration::from_secs(63)).len(),
+            send(&mut leases, OWNER, &seen, fast + Duration::from_secs(60)).len(),
             1
-        );
-        assert_eq!(
-            leases.next_due(None),
-            Some(start + Duration::from_secs(123))
         );
     }
 
@@ -1035,5 +1048,23 @@ mod tests {
             Some(start + Duration::from_secs(1)),
             "after the change it counts at once"
         );
+    }
+
+    #[test]
+    fn coverage_runs_until_the_latest_covering_lease_with_t1_where_asked() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(None, 60_000, false, 120_000), start);
+        leases.apply(&interest(Some(digest('a')), 60_000, true, 30_000), start);
+        assert_eq!(
+            leases.covered_until(OWNER, &digest('a'), false),
+            Some(start + Duration::from_secs(120))
+        );
+        assert_eq!(
+            leases.covered_until(OWNER, &digest('a'), true),
+            Some(start + Duration::from_secs(30)),
+            "amounts only as long as a T1 lease"
+        );
+        assert_eq!(leases.covered_until(OWNER, &digest('b'), true), None);
     }
 }

@@ -284,8 +284,13 @@ trait Outgoing {
     }
     fn prepare(&mut self, leases: &Leases) -> Option<Message>;
     /// Still allowed after preparing: the last lease check before the commit.
-    fn still(&self, _leases: &Leases) -> bool {
+    fn still(&mut self, _leases: &Leases) -> bool {
         true
+    }
+    /// When the leases this frame was decided under stop covering it; the
+    /// hand-over refuses at or after it.
+    fn covered_until(&self) -> Option<Instant> {
+        None
     }
     /// Runs `send` under this frame's authority; false (and not run) when it
     /// no longer holds.
@@ -310,6 +315,8 @@ struct StateFrame<'a> {
     observation: &'a Observation,
     /// The T1 tier and watch it was decided under.
     decided: Option<(bool, interest::Watch)>,
+    /// Until when its leases (a T1 lease, if it carries amounts) cover it.
+    until: Option<Instant>,
 }
 
 impl StateFrame<'_> {
@@ -346,11 +353,18 @@ impl Outgoing for StateFrame<'_> {
         Some(Message::text(serde_json::to_string(&frame).ok()?))
     }
 
-    fn still(&self, leases: &Leases) -> bool {
-        let watch = leases.watch(self.owner, &self.observation.account.digest);
-        self.decided
-            .as_ref()
-            .is_some_and(|(t1, decided)| self.due(leases) == Some(*t1) && *decided == watch)
+    fn still(&mut self, leases: &Leases) -> bool {
+        let digest = &self.observation.account.digest;
+        let watch = leases.watch(self.owner, digest);
+        let Some((t1, decided)) = &self.decided else {
+            return false;
+        };
+        self.until = leases.covered_until(self.owner, digest, *t1);
+        self.due(leases) == Some(*t1) && *decided == watch
+    }
+
+    fn covered_until(&self) -> Option<Instant> {
+        self.until
     }
 
     fn commit(&self, send: &mut dyn FnMut()) -> bool {
@@ -439,6 +453,15 @@ where
         use std::task::Poll;
         let started = Instant::now();
         std::future::poll_fn(|cx| {
+            // Judged before the socket is polled at all: reading can make the
+            // adapter flush, which must not happen past silence or a deadline.
+            let now = Instant::now();
+            if now >= self.heard_until {
+                return Poll::Ready(Err("hub silent"));
+            }
+            if deadline.is_some_and(|deadline| now >= deadline) {
+                return Poll::Ready(Err("send failed"));
+            }
             let mut caught_up = false;
             for _ in 0..MAX_READS_PER_POLL {
                 match self.socket.poll_next_unpin(cx) {
@@ -538,12 +561,13 @@ where
         if !out.still(leases) {
             return Ok(false);
         }
-        let (socket, heard_until) = (&mut self.socket, self.heard_until);
+        let (socket, heard_until, until) =
+            (&mut self.socket, self.heard_until, out.covered_until());
         let (mut message, mut sent) = (Some(message), Ok(false));
         let authorized = out.commit(&mut || {
-            // Silence and the deadline once more, after any wait on the guard.
-            let now = Instant::now();
-            if now >= heard_until || now >= deadline {
+            // Silence, the deadline and the frame's lease coverage once more,
+            // after any wait on the guard.
+            if !hand_over_allowed(Instant::now(), heard_until, deadline, until) {
                 return;
             }
             if let Some(message) = message.take() {
@@ -570,6 +594,8 @@ where
         tokio::time::timeout_at(deadline, flush)
             .await
             .map_err(|_| "send failed")??;
+        // A flush that only completed at or past the deadline is a failure.
+        self.admissible(deadline)?;
         Ok(true)
     }
 
@@ -687,6 +713,7 @@ where
                     owner: &owner,
                     observation: &observations[index],
                     decided: None,
+                    until: None,
                 };
                 if self.write(leases, gaps, &mut frame).await? {
                     let (t1, watch) = frame.decided.expect("a written frame was decided");
@@ -734,6 +761,17 @@ async fn session(
     leases.reconnected();
     gaps.lock().unwrap().reconnected();
     Session::new(socket).drive(source, leases, gaps, tick).await
+}
+
+/// The last check at the hand-over, inside the guard: not silent, before the
+/// write's deadline, and still covered by the leases it was decided under.
+fn hand_over_allowed(
+    now: Instant,
+    heard_until: Instant,
+    deadline: Instant,
+    covered_until: Option<Instant>,
+) -> bool {
+    now < heard_until && now < deadline && covered_until.is_none_or(|until| now < until)
 }
 
 /// Applies one hub frame. A new watch reads stores at once; it and a changed

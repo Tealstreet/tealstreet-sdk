@@ -1299,3 +1299,59 @@ async fn an_elapsed_deadline_goes_once_slow_is_lowered_after_an_ordinary_poll() 
     );
     link.abort();
 }
+
+#[test]
+fn the_hand_over_refuses_at_any_boundary_it_reaches() {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(1);
+    assert!(hand_over_allowed(now, later, later, Some(later)));
+    assert!(
+        hand_over_allowed(now, later, later, None),
+        "a ping or gap has no lease"
+    );
+    assert!(
+        !hand_over_allowed(now, now, later, None),
+        "silent at the deadline"
+    );
+    assert!(
+        !hand_over_allowed(now, later, now, None),
+        "the write's deadline is inclusive"
+    );
+    assert!(
+        !hand_over_allowed(now, later, later, Some(now)),
+        "the interest (or its T1 tier) lapsed while the guard was awaited"
+    );
+}
+
+/// The production adapter: a write blocked by a hub that is not reading, a hub
+/// ping arriving meanwhile (its pong queued behind the frame), and the write's
+/// deadline. The link ends at the deadline itself, never later, and does not
+/// keep polling the socket past it.
+#[tokio::test(start_paused = true)]
+async fn through_the_real_adapter_a_blocked_write_ends_at_its_deadline_despite_a_ping() {
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let (near, far) = tokio::io::duplex(256);
+    let box_side = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+    let mut hub = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+    let source = source(book());
+    let started = Instant::now();
+    let link = tokio::spawn(async move {
+        let mut leases = Leases::default();
+        let gaps = Mutex::new(Gaps::default());
+        Session::new(box_side)
+            .drive(&source, &mut leases, &gaps, TICK)
+            .await
+    });
+    hub.send(Message::text(interest(true, 120_000).to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    hub.send(Message::Ping(Default::default())).await.unwrap();
+    let ended = link.await.unwrap();
+    assert_eq!(ended, "send failed");
+    let took = started.elapsed();
+    assert!(
+        (SEND_TIMEOUT..SEND_TIMEOUT + Duration::from_millis(100)).contains(&took),
+        "{took:?}"
+    );
+}
