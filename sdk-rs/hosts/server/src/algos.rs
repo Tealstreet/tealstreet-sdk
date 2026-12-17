@@ -182,24 +182,48 @@ pub struct Running {
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
 
+/// Retirement state shared by the old host and registry. The fee fence closes
+/// command admission before replacement publication; it does not close the inbox.
+/// The inbox message wakes a running host. Open/closed and accepted/missed sends
+/// do not transfer ownership of final TWAP IDs or the stop callback.
+///
+/// - Pending host: fallback may retire it before startup, with empty final IDs.
+///   Once skipped, the host cannot start, even if its task is polled later.
+/// - Started host: only its final snapshot or exit guard can publish final IDs.
+///   If the feed exits before the fence, the fence uses that saved snapshot.
+///   If it exits after the fence, the host records IDs before waking restores.
+/// - Stop output can arrive before or after the callback is registered. The
+///   rendezvous delivers once outside the lock. A fee-fenced host leaves venue
+///   orders resting. Either teardown path may claim disposal exactly once.
 #[derive(Default)]
 struct ReleaseHandover {
     sender: Option<tokio::sync::watch::Sender<()>>,
     final_ids: Option<Vec<String>>,
     fee_stop: Option<StopNotice>,
     final_stop: Option<Kept>,
-    host_started: bool,
+    host: AlgoHostLifetime,
+    fee_stop_registered: bool,
     engine_disposed: bool,
 }
 
-struct AlgoHostExit<'a> {
-    running: &'a Running,
+#[derive(Default, PartialEq)]
+enum AlgoHostLifetime {
+    #[default]
+    Pending,
+    Started,
+    Skipped,
+}
+
+struct AlgoHostExit {
+    running: Arc<Running>,
+    handle: Option<AccountHandle>,
     final_twaps: Option<Box<dyn Fn() -> Vec<Value>>>,
     name: String,
 }
 
-impl Drop for AlgoHostExit<'_> {
+impl Drop for AlgoHostExit {
     fn drop(&mut self) {
+        self.running.finish_release_without_algo_host();
         let twaps = self
             .final_twaps
             .as_ref()
@@ -212,6 +236,11 @@ impl Drop for AlgoHostExit<'_> {
             &AlgoStore::default(),
             &self.name,
         ));
+        if self.running.algo_commands_fenced()
+            && let Some(handle) = &self.handle
+        {
+            self.running.dispose_fee_engine(handle);
+        }
     }
 }
 
@@ -322,15 +351,32 @@ impl Running {
         drop(handover.sender.take());
     }
 
-    pub(crate) fn finish_release_without_algo_host(&self) {
-        if !self.release_handover.lock().unwrap().host_started {
-            self.finish_release_handover(&[]);
-            self.publish_fee_stop(Kept::default());
+    fn start_algo_host(&self) -> bool {
+        let mut handover = self.release_handover.lock().unwrap();
+        if handover.host != AlgoHostLifetime::Pending {
+            return false;
         }
+        handover.host = AlgoHostLifetime::Started;
+        true
+    }
+
+    pub(crate) fn finish_release_without_algo_host(&self) {
+        let mut handover = self.release_handover.lock().unwrap();
+        if handover.host != AlgoHostLifetime::Pending {
+            return;
+        }
+        handover.host = AlgoHostLifetime::Skipped;
+        drop(handover);
+        self.finish_release_handover(&[]);
+        self.publish_fee_stop(Kept::default());
     }
 
     pub(crate) fn register_fee_stop(&self, stop: StopNotice) {
         let mut handover = self.release_handover.lock().unwrap();
+        if handover.fee_stop_registered {
+            return;
+        }
+        handover.fee_stop_registered = true;
         if let Some(kept) = handover.final_stop.clone() {
             drop(handover);
             stop(kept);
@@ -1715,7 +1761,47 @@ fn take_queued_fee_disposal(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_with_identity(
+pub(crate) fn run_with_identity(
+    handle: AccountHandle,
+    client: u64,
+    who: crate::audit::Who,
+    emit: Emit,
+    broadcast: Broadcast,
+    link_signer: Option<Arc<safe_cex_remote_signer::SignerLink>>,
+    placed: crate::accounts::PlacedSymbols,
+    held: Arc<AtomicBool>,
+    running: Arc<Running>,
+    twap_owner: Arc<crate::twap_owner::Binding>,
+    identity: Option<String>,
+    notify: Option<crate::algo_notify::AlgoNotify>,
+    inbox: mpsc::UnboundedReceiver<AlgoInput>,
+) -> impl std::future::Future<Output = ()> {
+    let exit = AlgoHostExit {
+        running: running.clone(),
+        handle: Some(handle.clone()),
+        final_twaps: None,
+        name: who.account.clone(),
+    };
+    run_algo_host(
+        handle,
+        client,
+        who,
+        emit,
+        broadcast,
+        link_signer,
+        placed,
+        held,
+        running,
+        twap_owner,
+        identity,
+        notify,
+        inbox,
+        exit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_algo_host(
     handle: AccountHandle,
     client: u64,
     who: crate::audit::Who,
@@ -1729,13 +1815,11 @@ pub(crate) async fn run_with_identity(
     identity: Option<String>,
     notify: Option<crate::algo_notify::AlgoNotify>,
     mut inbox: mpsc::UnboundedReceiver<AlgoInput>,
+    mut exit: AlgoHostExit,
 ) {
-    running.release_handover.lock().unwrap().host_started = true;
-    let mut exit = AlgoHostExit {
-        running: &running,
-        final_twaps: None,
-        name: who.account.clone(),
-    };
+    if !running.start_algo_host() {
+        return;
+    }
     // An algo host that cannot run never takes the account with it: the account's
     // own stop disposes the engine directly once this host is gone.
     let Ok(mut feed) = Feed::join(handle.clone(), client).await else {
@@ -2696,7 +2780,8 @@ mod tests {
     async fn builder_fee_successor_waits_for_the_final_stopped_twap_list() {
         let key = ("alice".to_owned(), "acct".to_owned());
         let released: crate::accounts::ReleasedTwaps = Default::default();
-        let old = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        let old = Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0)));
+        assert!(old.start_algo_host());
         let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
         old.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
             released.clone(),
@@ -2713,7 +2798,8 @@ mod tests {
             .await
         );
         drop(AlgoHostExit {
-            running: &old,
+            running: old.clone(),
+            handle: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "started-late"})])),
         });
@@ -2725,7 +2811,8 @@ mod tests {
     async fn builder_fee_handover_after_algo_host_exit_keeps_final_twap_ids() {
         let key = ("alice".to_owned(), "acct".to_owned());
         let released: crate::accounts::ReleasedTwaps = Default::default();
-        let old = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        let old = Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0)));
+        assert!(old.start_algo_host());
         let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
         old.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
             released.clone(),
@@ -2733,7 +2820,8 @@ mod tests {
         ));
         successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
         drop(AlgoHostExit {
-            running: &old,
+            running: old.clone(),
+            handle: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| {
                 vec![serde_json::json!({"id": "stopped-before-release"})]
@@ -2749,14 +2837,14 @@ mod tests {
     async fn builder_fee_callback_and_final_twaps_survive_a_closed_inbox() {
         let key = ("alice".to_owned(), "acct".to_owned());
         let released: crate::accounts::ReleasedTwaps = Default::default();
-        let old = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        let old = Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0)));
         let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
         old.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
             released.clone(),
             key.clone(),
         ));
         successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
-        old.release_handover.lock().unwrap().host_started = true;
+        assert!(old.start_algo_host());
         old.fence_stopped_twaps(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
         let (sender, mut inbox) = mpsc::unbounded_channel();
         inbox.close();
@@ -2774,7 +2862,8 @@ mod tests {
         old.finish_release_without_algo_host();
         assert!(delivered.lock().unwrap().is_empty());
         drop(AlgoHostExit {
-            running: &old,
+            running: old.clone(),
+            handle: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "late-twap"})])),
         });
@@ -2788,6 +2877,83 @@ mod tests {
                 .iter()
                 .any(|frame| frame.contains("late-twap"))
         );
+    }
+
+    #[tokio::test]
+    async fn builder_fee_retirement_lifecycle_delivers_once_for_each_inbox_ordering() {
+        for started in [false, true] {
+            for closed in [false, true] {
+                for exit_before_fence in [false, true] {
+                    if !started && exit_before_fence {
+                        continue; // An unstarted host has no feed that can exit.
+                    }
+                    let key = ("alice".to_owned(), "acct".to_owned());
+                    let released: crate::accounts::ReleasedTwaps = Default::default();
+                    let old = Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0)));
+                    let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+                    old.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+                        released.clone(),
+                        key.clone(),
+                    ));
+                    successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+                        released, key,
+                    ));
+                    let mut exit = started.then(|| {
+                        assert!(old.start_algo_host());
+                        AlgoHostExit {
+                            running: old.clone(),
+                            handle: None,
+                            name: "acct".into(),
+                            final_twaps: Some(Box::new(|| {
+                                vec![serde_json::json!({"id": "retiring"})]
+                            })),
+                        }
+                    });
+                    if exit_before_fence {
+                        drop(exit.take());
+                        assert!(!successor.released_twap("retiring"));
+                    }
+                    let (sender, mut inbox) = mpsc::unbounded_channel();
+                    if closed {
+                        inbox.close();
+                    }
+                    old.fence_algo_commands();
+                    old.fence_stopped_twaps(
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                    );
+                    let delivered = Arc::new(Mutex::new(Vec::new()));
+                    let output = delivered.clone();
+                    old.register_fee_stop(Box::new(move |kept| output.lock().unwrap().push(kept)));
+                    let accepted = sender
+                        .send(AlgoInput::DisposeKeepingOrders {
+                            reason: "fee policy changed".into(),
+                            stopped: None,
+                        })
+                        .is_ok();
+                    assert_eq!(accepted, !closed);
+                    if !accepted {
+                        old.finish_release_without_algo_host();
+                    }
+                    // Drop without consuming the message, including a send that was accepted
+                    // before the host task was ever polled.
+                    if !started && accepted {
+                        exit = Some(AlgoHostExit {
+                            running: old.clone(),
+                            handle: None,
+                            name: "acct".into(),
+                            final_twaps: None,
+                        });
+                    }
+                    drop(exit.take());
+                    old.register_fee_stop(Box::new(|_| panic!("stop output delivered twice")));
+                    assert!(successor.twap_restore_ready().await);
+                    assert_eq!(successor.released_twap("retiring"), started);
+                    assert_eq!(delivered.lock().unwrap().len(), 1);
+                    assert!(!old.start_algo_host());
+                    assert!(!old.send_algo_command(|| panic!("retired algo command")));
+                }
+            }
+        }
     }
 
     #[test]
