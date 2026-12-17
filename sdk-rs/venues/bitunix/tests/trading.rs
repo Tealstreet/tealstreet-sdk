@@ -1297,7 +1297,7 @@ fn app_stop_payload_with_trigger_equal_to_price_places_protection() {
 }
 #[test]
 fn a_stale_tpsl_does_not_abort_cancel_all() {
-    let (mut e, _) = startup();
+    let (mut e, socket) = startup();
     e.handle(
         1.0,
         Event::Command(Command::CancelSymbolOrders {
@@ -1343,6 +1343,14 @@ fn a_stale_tpsl_does_not_abort_cancel_all() {
     assert!(stale_answered);
     assert!(swept, "the by-symbol cancel follows the row cancels");
     assert!(!failed);
+    let stop = "protect__position-1__sl";
+    assert_eq!(e.store().order(stop).unwrap().status, OrderStatus::Open);
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"protect","positionId":"position-1","status":"NEW","slPrice":"102000"}}"#,
+    );
+    assert_eq!(e.store().order(stop).unwrap().price, 102000.0);
 }
 
 #[test]

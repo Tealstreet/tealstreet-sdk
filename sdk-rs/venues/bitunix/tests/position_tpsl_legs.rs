@@ -266,16 +266,23 @@ fn null_id_position_stop_and_edit_resolve_from_pending_protection() {
 
 #[test]
 fn ambiguous_position_stop_identity_remains_unknown_without_resending() {
-    let (mut e, _) = startup();
-    let mut stop = protection(OrderType::StopLoss, 100000.0);
-    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
-    let write = place(&mut e, 94, stop, NO_TPSL);
-    let mut pending: serde_json::Value = serde_json::from_str(PROVEN_PENDING).unwrap();
-    let mut other = pending["data"][0].clone();
-    other["id"] = "another-id".into();
-    pending["data"].as_array_mut().unwrap().push(other);
-    let actions = settle_null_id(&mut e, write, 94, &pending.to_string());
-    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 94, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    for same_id in [false, true] {
+        let (mut e, _) = startup();
+        let mut stop = protection(OrderType::StopLoss, 100000.0);
+        stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+        let write = place(&mut e, 94, stop, NO_TPSL);
+        let mut pending: serde_json::Value = serde_json::from_str(PROVEN_PENDING).unwrap();
+        let mut other = pending["data"][0].clone();
+        if same_id {
+            other["status"] = "CANCELED".into();
+        } else {
+            other["id"] = "another-id".into();
+        }
+        pending["data"].as_array_mut().unwrap().push(other);
+        let actions = settle_null_id(&mut e, write, 94, &pending.to_string());
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 94, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+        assert!(e.store().order("pos-tpsl").is_none());
+    }
 }
 
 #[test]

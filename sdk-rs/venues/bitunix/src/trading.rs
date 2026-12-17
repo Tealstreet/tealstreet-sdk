@@ -2358,8 +2358,8 @@ impl BitunixFutures {
         // Fence before parsing: a partial ACK can apply accepted effects and
         // then stop on a rejected or malformed sibling.
         cx.store.invalidate_order_snapshots();
-        let data = match error::response_data(&response, true) {
-            Ok(data) => data,
+        let (data, skipped_cancel) = match error::response_data(&response, true) {
+            Ok(data) => (data, false),
             // A symbol sweep can skip an already absent row, with no sibling to recreate.
             Err(error)
                 if request.step.path == CANCEL_TPSL
@@ -2379,11 +2379,11 @@ impl BitunixFutures {
                                 .any(|step| matches!(step.call, Call::ReconcileReplacement { .. }))
                     }) =>
             {
-                "null"
+                ("null", true)
             }
             // Its documented answer carries only the code, which already read 0 here.
             Err(error) if request.step.path == CANCEL_ALL && error.message == error::NO_DATA => {
-                "null"
+                ("null", false)
             }
             Err(error) => return self.write_refused(cx, request, &response, error),
         };
@@ -2431,6 +2431,7 @@ impl BitunixFutures {
                 clients,
                 batch: true,
             } => self.batch_answer(cx, &request, data, clients.len()),
+            Call::Cancel { .. } if skipped_cancel => Self::record(cx, &request, Ok(Vec::new())),
             Call::Cancel { ids, covered, .. } => {
                 self.cancel_answer(cx, &request, &response, data, ids, covered)
             }
@@ -3786,7 +3787,7 @@ impl PositionProtection {
             tp_qty: Option<crate::wire::StrictNum>,
             sl_qty: Option<crate::wire::StrictNum>,
         }
-        let rows: Vec<PendingProtection<'_>> = serde_json::from_str(body).ok()?;
+        let mut rows: Vec<PendingProtection<'_>> = serde_json::from_str(body).ok()?;
         if rows.len() >= 100 {
             return None;
         }
@@ -3795,7 +3796,7 @@ impl PositionProtection {
         } else {
             "SELL"
         };
-        let mut matches = rows.into_iter().filter(|candidate| {
+        let mut matches = rows.iter().enumerate().filter(|(_, candidate)| {
             let row = &candidate.row;
             let explicit = row.kind.eq_ignore_ascii_case("POSITION_TPSL")
                 && row.side.eq_ignore_ascii_case(side)
@@ -3837,8 +3838,15 @@ impl PositionProtection {
                     &row.sl_stop_type,
                 )
         });
-        let row = matches.next()?.row;
-        matches.next().is_none().then_some(row)
+        let (index, candidate) = matches.next()?;
+        if matches.next().is_some()
+            || rows.iter().enumerate().any(|(other_index, other)| {
+                other_index != index && other.row.order_id == candidate.row.order_id
+            })
+        {
+            return None;
+        }
+        Some(rows.swap_remove(index).row)
     }
 }
 fn serial(step: &Step) -> SerialCall {
