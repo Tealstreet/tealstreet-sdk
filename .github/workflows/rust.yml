@@ -375,7 +375,8 @@ jobs:
           - check: delegated-order-frames
             command: |
               cargo clippy --locked -p safe-cex-exchange-server --features delegated-order-frames --all-targets -j2 -- -D warnings
-              RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast -p safe-cex-exchange-server --features delegated-order-frames --lib --tests -j2 -- --test-threads=2
+              # Debug probe and session fixtures construct multiple native account actors on the test thread.
+              RUST_MIN_STACK=8388608 RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast -p safe-cex-exchange-server --features delegated-order-frames --lib --tests -j2 -- --test-threads=2
           # Workspace resolution unifies family features. Exercise each
           # standalone engine closure, including both Plan configurations.
           # Sharded: one serial job over every mode took 30-38 min and set the

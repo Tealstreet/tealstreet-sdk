@@ -108,6 +108,19 @@ fn runtime<const N: usize>(
     }
 }
 
+pub fn auto_stop_distance_cap(percent: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_STOP_DISTANCE_CAP.0,
+        AUTO_STOP_DISTANCE_CAP.1,
+        [("percent", Param::Number(percent))],
+    )
+}
+
+const AUTO_STOP_DISTANCE_CAP: (&str, &str) = (
+    "trade.enforced-risk-auto-stop-distance-cap",
+    "Size capped: the stop would be closer than {{percent}}% from price.",
+);
+
 fn text(value: &str) -> Param {
     Param::Text(value.to_owned())
 }
@@ -117,7 +130,8 @@ pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{sy
 
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
 /// `riskText` default (no `en/trade.json` entry exists); other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 34] = [
+pub const RUNTIME_MESSAGES: [(&str, &str); 35] = [
+    AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
     (AUTO_FLAT.0, AUTO_FLAT.1),
@@ -579,6 +593,7 @@ mod tests {
         let side = PositionSide::Long;
         let reason = || Param::reason(text("x"));
         let emitted = [
+            auto_stop_distance_cap(0.5),
             not_sent(auto_market()),
             auto_flat(),
             auto_no_stop_yet(),

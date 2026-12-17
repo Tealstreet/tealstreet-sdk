@@ -851,28 +851,41 @@ impl Trading {
             return true;
         };
         let (id, result) = match command {
-            Command::PlaceOrders { command, orders } => (command, self.place(cx, &orders)),
-            Command::CancelOrders { command, ids } => (command, self.cancel_orders(cx, &ids)),
+            Command::PlaceOrders { command, orders } => {
+                (command, self.place(cx, &orders).map_err(VenueError::from))
+            }
+            Command::CancelOrders { command, ids } => (
+                command,
+                self.cancel_orders(cx, &ids).map_err(VenueError::from),
+            ),
             Command::AmendOrder {
                 command,
                 id,
                 price,
                 amount,
             } => (command, self.amend(cx, &id, price, amount)),
-            Command::CancelSymbolOrders { command, symbol } => {
-                (command, self.cancel_all(cx, &symbol))
-            }
+            Command::CancelSymbolOrders { command, symbol } => (
+                command,
+                self.cancel_all(cx, &symbol).map_err(VenueError::from),
+            ),
             Command::SetLeverage {
                 command,
                 symbol,
                 leverage,
                 side,
-            } => (command, self.leverage(cx, &symbol, leverage, side)),
+            } => (
+                command,
+                self.leverage(cx, &symbol, leverage, side)
+                    .map_err(VenueError::from),
+            ),
             Command::SetMarginType {
                 command,
                 symbol,
                 isolated,
-            } => (command, self.margin(cx, &symbol, isolated)),
+            } => (
+                command,
+                self.margin(cx, &symbol, isolated).map_err(VenueError::from),
+            ),
             Command::SetPositionMode {
                 command,
                 hedged,
@@ -929,7 +942,12 @@ impl Trading {
             }
             Err(error) => {
                 on_entry(cx);
-                entry.reject(cx, not_sent(error).kind(ErrorKind::InvalidInput));
+                entry.reject(
+                    cx,
+                    error
+                        .outcome(Outcome::NotSent)
+                        .kind(ErrorKind::InvalidInput),
+                );
             }
         }
         true
@@ -2438,7 +2456,7 @@ impl Trading {
         id: &str,
         price: Option<f64>,
         amount: Option<f64>,
-    ) -> Result<Job, String> {
+    ) -> Result<Job, VenueError> {
         if price.is_some() == amount.is_some() {
             return Err("Amend requires exactly one price or amount change".into());
         }
@@ -2555,9 +2573,7 @@ impl Trading {
             if guard.needs_reference(cx.store, &self.references, cx.now) {
                 initial.trigger = None;
             }
-            initial
-                .check(cx.store, &self.references, cx.now)
-                .map_err(|e| e.message)?;
+            initial.check(cx.store, &self.references, cx.now)?;
             // Cancel, confirm it by its terminal status, then place; on any doubt the
             // edit ends Unknown and nothing is resent or put back (#3828).
             if let Some(original) = meta
@@ -2694,9 +2710,7 @@ impl Trading {
                 source: None,
                 closing: true,
             };
-            guard
-                .check(cx.store, &self.references, cx.now)
-                .map_err(|e| e.message)?;
+            guard.check(cx.store, &self.references, cx.now)?;
             let band = band.gate(self, cx.store, cx.now)?;
             let mut job = self.cancel(cx, &[id.into()])?;
             job.amend_source = Some(id.into());
@@ -2729,7 +2743,8 @@ impl Trading {
         if o.amount * price < min_value {
             return Err(format!(
                 "Order value is below the BingX minimum of {min_value} USDT; order not changed"
-            ));
+            )
+            .into());
         }
         let band = band.gate(self, cx.store, cx.now)?;
         let mut params = order.str("cancelReplaceMode", "STOP_ON_FAILURE");

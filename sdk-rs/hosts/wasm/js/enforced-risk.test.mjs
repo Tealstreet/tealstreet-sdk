@@ -61,6 +61,14 @@ const diff = (expected, actual, path) => {
   return undefined;
 };
 
+/** The oracle prices these families at the legacy tick bound (`parity/book.ts`
+ * `buildLegacyAutoStopBook`); `enforcedRiskCall` applies the real floor, so the case carries the bound. */
+const LEGACY_FAMILIES = new Set(['readEnforcedRiskBudget', 'autoStopPrice', 'autoStopOpening']);
+const asOracle = (family, input) =>
+  LEGACY_FAMILIES.has(family) && input.book?.policy?.kind === 'enforced'
+    ? { ...input, book: { ...input.book, policy: { ...input.book.policy, minStopDistancePct: 2 ** -1022 } } }
+    : input;
+
 test('the wasm answers every parity case as the TypeScript oracle does', withOracle, async () => {
   const child = spawn(process.execPath, ['--import', 'tsx', oracle], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
   let errors = '';
@@ -73,7 +81,7 @@ test('the wasm answers every parity case as the TypeScript oracle does', withOra
   for await (const line of linesOf(child.stdout)) {
     const { family, id, input, output } = JSON.parse(line);
     cases.set(family, (cases.get(family) ?? 0) + 1);
-    const answer = JSON.parse(engine.enforcedRiskCall(family, JSON.stringify(input)));
+    const answer = JSON.parse(engine.enforcedRiskCall(family, JSON.stringify(asOracle(family, input))));
     const found = Object.hasOwn(answer, 'ok') ? diff(output, answer.ok, 'output') : `error: ${answer.error}`;
     if (found && failures.filter((f) => f.family === family).length < REPORTED_PER_FAMILY)
       failures.push({ family, text: `${family}#${id}: ${found}` });

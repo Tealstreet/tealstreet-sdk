@@ -4804,6 +4804,10 @@ const stopSizeChange = ({
   return to > from ? 'larger' : to < from ? 'smaller' : 'same';
 };
 
+const sameSizeCloser = (side: PositionSide, edit: EnforcedRiskStopEdit) =>
+  stopSizeChange(edit) === 'same' &&
+  (side === PositionSide.Long ? edit.toPrice > edit.fromPrice : edit.toPrice < edit.fromPrice);
+
 /** Why the trade cannot be modelled right now, or the trade with the stop at its old price. */
 const stopEditDataGap = (
   book: EnforcedRiskBook,
@@ -5415,8 +5419,9 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * replacing the whole stops, earlier brackets and any set of the sized stops) and what a flat trade drops (nothing,
  * position-scoped Full brackets, or every bracket, as Bybit cancels Partial TP/SL with the position; standalone stops
  * survive). Price walks toward the stops, filling each entry it reaches
- * and firing each stop, and a fired stop is gone; a stop past the market fires first, at the market, and is walked only
- * where nothing fills at once. At a tied price every order of the events there is walked.
+ * and firing each stop, and a fired stop is gone. A same-size closer proof also lists single-term reservations and
+ * interleaves indivisible at-once fills with immediate stops at the reference, keeping the world's relative fill order.
+ * At a tied price every order of its other events is walked.
  * Normalized position scope is cancelled on flat; standalone stops survive. Missing scope supplies no new evidence.
  *
  * Each kept entry but a heard fill may fill only in part, the rest never filling: a sized stop (or a bracket left
@@ -5437,6 +5442,8 @@ const exactVenueWorlds = (
   /** An opening that fills at once, held from the start with its own attached stop as its bracket, if any. */
   opening?: { readonly legs: readonly EnforcedRiskLeg[]; readonly attachedStop?: number },
   budget: ExactBudget = { steps: MAX_EXACT_STEPS },
+  /** Additional entry worlds used only for a same-size closer proof. */
+  closerTerms = false,
 ):
   | { readonly worlds: readonly ExactWorld[]; readonly sized: ReadonlySet<string>; readonly maxLoss: number }
   | undefined => {
@@ -5460,6 +5467,7 @@ const exactVenueWorlds = (
   let optional = 0;
   let overridden = false;
   let firesAtOnce = false;
+  let atOnceTies = false;
   for (const order of book.orders) {
     if (order.side === entrySide) {
       if (!isWorkingOpeningOrder(order, entrySide, book.legOf)) continue;
@@ -5531,21 +5539,48 @@ const exactVenueWorlds = (
       ...(order.extra?.stopScope === 'position' ? { position: true as const } : {}),
     });
   }
-  // a market send in flight fills at once, if at all, at the market less the buffer; a heard one surely does
+  const extraIds = new Set<string>();
+  const extraSends = new Set<string>();
+  const addedEntryWorlds =
+    closerTerms &&
+    (firesAtOnce ||
+      (book.extraEntries ?? []).some(
+        (entry) => entry.side === entrySide && !entry.closeOnly && entry.nativeSize !== 0 && !entry.marketFilled,
+      ));
   for (const entry of book.extraEntries ?? []) {
     if (entry.side !== entrySide || entry.closeOnly || entry.nativeSize === 0) continue;
-    if (!validSize(entry.nativeSize) || !entry.marketFilled || entry.trigger !== undefined) return undefined;
+    if (!validSize(entry.nativeSize) || entry.trigger !== undefined) return undefined;
+    if (
+      !entry.marketFilled &&
+      (!closerTerms || entry.filled || !validPrice(entry.price) || !after(entry.price, reference))
+    )
+      return undefined;
     if (entry.worstFill || entry.latestRest !== undefined || entry.alternateTerms || entry.bracketUnread)
       return undefined;
+    if (addedEntryWorlds) {
+      const reservation = book.reservationOf?.(entry);
+      for (const id of new Set([entry.id, reservation?.orderId].filter((id) => id !== undefined))) {
+        if (extraIds.has(id) || book.orders.some((row) => row.id === id)) return undefined;
+        extraIds.add(id);
+      }
+      if (reservation !== undefined) {
+        if (extraSends.has(reservation.sendId)) return undefined;
+        extraSends.add(reservation.sendId);
+      }
+    }
     if (entry.stop === undefined) return undefined;
     const bracket = entry.stop ?? undefined;
-    if (bracket !== undefined && !(validPrice(bracket) && after(bracket, reference))) return undefined;
+    if (bracket !== undefined && !(validPrice(bracket) && after(bracket, entry.marketFilled ? reference : entry.price)))
+      return undefined;
     if ((entry.knownStops ?? []).some((known) => known !== bracket)) return undefined;
-    const fillPrice = (validPrice(entry.price) ? entry.price : reference) * (isLong ? 1 + buffer : 1 - buffer);
+    const fillPrice = entry.marketFilled
+      ? (validPrice(entry.price) ? entry.price : reference) * (isLong ? 1 + buffer : 1 - buffer)
+      : entry.price;
     entries.push({
       id: `entry:${entries.length}`,
       ...(entry.filled ? {} : { index: optional++ }),
       fillPrice,
+      ...(entry.marketFilled ? {} : { price: entry.price }),
       size: entry.nativeSize,
       partial: !entry.filled && mayPart(entry.nativeSize),
       ...(bracket === undefined ? {} : { bracket }),
@@ -5567,8 +5602,10 @@ const exactVenueWorlds = (
     }
   }
   if ((override && !overridden) || stops.length === 0 || entries.length > MAX_EXACT_ENTRIES) return undefined;
-  // what fills at once may fill before a stop that fires at once or after it: the gate prices neither order (TEAL-495)
-  if (firesAtOnce && entries.some((entry) => entry.price === undefined)) return undefined;
+  if (firesAtOnce && entries.some((entry) => entry.price === undefined)) {
+    if (!closerTerms || entries.some((entry) => entry.price === undefined && entry.partial)) return undefined;
+    atOnceTies = true;
+  }
   // a part filling at a stop's price before it fires and the rest after it is no world listed here
   const triggers = new Set([...stops.map((stop) => stop.price), ...entries.flatMap((entry) => entry.bracket ?? [])]);
   if (entries.some((entry) => entry.partial && entry.price !== undefined && triggers.has(entry.price)))
@@ -5650,8 +5687,11 @@ const exactVenueWorlds = (
       budget.steps -= configs;
       if (budget.steps < 0) throw new RangeError('exact venue walk past its bound');
       let price: number | undefined;
-      for (const item of [...queue, ...live]) {
-        if (item.price !== undefined && (price === undefined || after(price, item.price))) price = item.price;
+      for (const at of [
+        ...queue.map((entry) => entry.price ?? (atOnceTies ? reference : undefined)),
+        ...live.map((stop) => stop.price),
+      ]) {
+        if (at !== undefined && (price === undefined || after(price, at))) price = at;
       }
       if (price === undefined) {
         closedMost = Math.max(closedMost, total[0]);
@@ -5667,7 +5707,9 @@ const exactVenueWorlds = (
         return;
       }
       for (const entry of queue) {
-        if (entry.price !== price) continue;
+        if ((entry.price ?? (atOnceTies ? reference : undefined)) !== price) continue;
+        // Preserve the world's fixed order of at-once fills while stops interleave with them.
+        if (entry.price === undefined && entry !== queue.find((other) => other.price === undefined)) continue;
         const sizes = sizesOf(entry);
         walk(
           [...lots, { sizes, price: entry.fillPrice, id: entry.id }],
@@ -5709,6 +5751,7 @@ const exactVenueWorlds = (
         );
       }
     };
+    const initialOrder = atOnceTies ? [] : order;
     walk(
       [
         ...position.lots.map((lot) => ({
@@ -5716,13 +5759,13 @@ const exactVenueWorlds = (
           price: lot.price,
           id: 'position',
         })),
-        ...order.map((entry) => ({ sizes: sizesOf(entry), price: entry.fillPrice, id: entry.id })),
+        ...initialOrder.map((entry) => ({ sizes: sizesOf(entry), price: entry.fillPrice, id: entry.id })),
       ],
-      order.reduce((total, entry) => {
+      initialOrder.reduce((total, entry) => {
         const sizes = sizesOf(entry);
         return total.map((value, c) => value + fee(sizes[c], entry.fillPrice));
       }, Array<number>(configs).fill(0)),
-      order.reduce<readonly WalkStop[]>(
+      initialOrder.reduce<readonly WalkStop[]>(
         bracketOn,
         stops
           .filter((stop) => !stop.position || position.nativeSize > EPSILON)
@@ -5731,7 +5774,7 @@ const exactVenueWorlds = (
             size: stop.size === 'whole' ? stop.size : Array<number>(configs).fill(stop.size),
           })),
       ),
-      filled.filter((entry) => entry.price !== undefined),
+      [...filled.filter((entry) => entry.price !== undefined), ...(atOnceTies ? order : [])],
     );
     return {
       kept,
@@ -5803,6 +5846,7 @@ const exactlyAdmits = (
     },
     undefined,
     budget,
+    sameSizeCloser(side, edit),
   );
   const now = exactVenueWorlds(
     book,
@@ -5816,6 +5860,7 @@ const exactlyAdmits = (
     },
     undefined,
     budget,
+    sameSizeCloser(side, edit),
   );
   if (now === undefined) return false;
   // where the book before cannot be listed, only an edit that leaves every world within the max loss passes (TEAL-525)
@@ -5995,6 +6040,16 @@ export const decideStopEdit = (
           : edit.toNativeSize,
   };
   const model = modelTrade(book, side, book.policy, position, { stopOverride });
+  if (
+    !model.unknown &&
+    !Number.isFinite(model.committedLoss) &&
+    decision.kind === 'allow' &&
+    sameSizeCloser(side, edit)
+  ) {
+    const exact = exactVenueWorlds(book, side, book.policy, position, stopOverride, undefined, undefined, true);
+    if (exact !== undefined && exact.worlds.length > 0 && exact.worlds.every((world) => Number.isFinite(world.loss)))
+      return decision;
+  }
   // bounded in every listed world, the budget shows no warning (TEAL-525), and neither does the decision
   const warning =
     !model.unknown && Number.isFinite(listedCommittedLoss(book, side, book.policy, position, model, stopOverride))
@@ -6077,14 +6132,22 @@ const decideStopEditWithFallback = (
       };
     }
   }
-  // Rule B: where the model cannot judge it (a data gap, or a stop past the market beside an at-once fill), a stop moved
-  // closer that crosses no entry's fill is admitted as-is. A known model's refusals stand (TEAL-485).
-  return decision.kind === 'refuse' &&
+  // The no-crossing proof needs no listing, including on a book with unread terms.
+  if (
+    decision.kind === 'refuse' &&
     MODEL_GAP_REFUSALS.has(decision.reason) &&
     book.policy.kind === 'enforced' &&
     isStopCloser(book, side, book.policy, edit)
-    ? { kind: 'allow' }
-    : decision;
+  )
+    return { kind: 'allow' };
+  if (
+    decision.kind === 'refuse' &&
+    decision.reason === 'pastMarket' &&
+    sameSizeCloser(side, edit) &&
+    exactlyAdmits(book, side, edit)
+  )
+    return { kind: 'allow' };
+  return decision;
 };
 
 /** Refusals that say the trade cannot be modelled now, never that an edit adds risk. */

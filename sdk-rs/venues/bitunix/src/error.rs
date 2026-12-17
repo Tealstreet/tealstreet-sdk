@@ -1,5 +1,5 @@
 //! Classification for Bitunix command writes. Native codes must not default to success.
-use safe_cex_engine::{ErrorKind, Outcome, Response, VenueError};
+use safe_cex_engine::{ErrorCause, ErrorKind, Outcome, Response, VenueError};
 use serde::{Deserialize, Deserializer, de};
 use std::borrow::Cow;
 
@@ -39,7 +39,9 @@ pub(crate) fn not_sent(message: impl Into<String>, kind: ErrorKind) -> VenueErro
 pub(crate) fn transport(message: &str, write: bool) -> VenueError {
     let error = VenueError::new(message).kind(ErrorKind::Network);
     if write {
-        error.outcome(Outcome::Unknown)
+        error
+            .outcome(Outcome::Unknown)
+            .cause_code(ErrorCause::WriteInterrupted)
     } else {
         error
     }
@@ -47,7 +49,9 @@ pub(crate) fn transport(message: &str, write: bool) -> VenueError {
 pub(crate) fn malformed(message: impl Into<String>, write: bool) -> VenueError {
     let error = VenueError::new(message).kind(ErrorKind::Internal);
     if write {
-        error.outcome(Outcome::Unknown)
+        error
+            .outcome(Outcome::Unknown)
+            .cause_code(ErrorCause::WriteDecodeUnproven)
     } else {
         error
     }
@@ -157,6 +161,9 @@ pub(crate) fn response_data<'a>(
                 },
             );
         }
+        if error.outcome == Some(Outcome::Unknown) {
+            error.cause_code = ErrorCause::unproven_write_http(response.status);
+        }
         if response.status == 429
             && let Some(ms) = response
                 .header("retry-after")
@@ -206,6 +213,7 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.outcome, Some(Outcome::Unknown));
+            assert_eq!(error.cause_code, Some(ErrorCause::WriteDecodeUnproven));
         }
         for status in [408, 500, 503] {
             let error = response_data(
@@ -218,6 +226,7 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.outcome, Some(Outcome::Unknown));
+            assert_eq!(error.cause_code, ErrorCause::unproven_write_http(status));
             assert_ne!(error.kind, Some(ErrorKind::AuthInvalid));
             assert_eq!(error.venue_code.as_deref(), Some("10007"));
             assert_eq!(error.message, "Sign signature error");

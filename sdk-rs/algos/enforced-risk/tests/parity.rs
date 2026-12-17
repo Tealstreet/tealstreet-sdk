@@ -4,9 +4,11 @@
 
 mod parity {
     pub mod diff;
+    pub mod legacy;
 }
 
 use parity::diff::diff;
+use parity::legacy::legacy_auto_stop_case;
 use safe_cex_enforced_risk::js::wire::Wire;
 use safe_cex_enforced_risk::js::{FAMILIES, call};
 use std::collections::BTreeMap;
@@ -17,6 +19,7 @@ use std::process::{Command, Stdio};
 /// Each case through `call`, the function the wasm export runs: `None` for a family the crate does
 /// not know, else its answer or why it could not read the case.
 fn run(family: &str, input: &Wire) -> Option<Result<Wire, String>> {
+    let input = legacy_auto_stop_case(family, input);
     let answer = Wire::parse(&call(family, &input.to_text())).expect("call answers wire JSON");
     match (answer.opt("ok"), answer.opt("error")) {
         (Some(output), _) => Some(Ok(output.clone())),

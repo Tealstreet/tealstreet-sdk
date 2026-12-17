@@ -809,10 +809,7 @@ async fn action_fix_each_deferred_cancel_leg_keeps_deadline_and_owner() {
                         Some(("synthetic-expiring".into(), crate::accounts::now_ms() + 500));
                 }
                 let capture = crate::state::log_capture::capture();
-                let group = Some(Arc::new(Mutex::new(Group {
-                    remaining: 2,
-                    failures: Vec::new(),
-                })));
+                let group = Some(Arc::new(Mutex::new(Group::new(2))));
                 // Exercise the actual per-command startup continuation with two
                 // legs from one original receipt, not just call_inner's read fence.
                 for symbol in ["BTCUSDT", "ETHUSDT"] {
@@ -969,10 +966,7 @@ async fn action_fix_cancel_all_partial_handoff_settles_failed_legs_without_refus
                 kind: "cancelAll",
                 deadline,
             });
-            let group = Some(Arc::new(Mutex::new(Group {
-                remaining: 2,
-                failures: Vec::new(),
-            })));
+            let group = Some(Arc::new(Mutex::new(Group::new(2))));
             session.send_command(
                 "synthetic-main",
                 &id,
@@ -1301,12 +1295,64 @@ async fn full_position_stop_amend_lost_after_handoff_stays_unknown() {
 }
 
 #[tokio::test]
+async fn grouped_cancel_all_receipt_keeps_only_an_unambiguous_unknown_cause() {
+    fn unknown(code: &str) -> Result<Value, Value> {
+        Err(json!({"message":"symbol unresolved","outcome":"unknown","causeCode":code}))
+    }
+    for (legs, expected) in [
+        (
+            vec![Ok(Value::Null), unknown("WRITE_TIMEOUT")],
+            Some("WRITE_TIMEOUT"),
+        ),
+        (
+            vec![unknown("WRITE_TIMEOUT"), unknown("WRITE_TIMEOUT")],
+            Some("WRITE_TIMEOUT"),
+        ),
+        (
+            vec![
+                unknown("WRITE_TIMEOUT"),
+                unknown("WRITE_INTERRUPTED"),
+                unknown("WRITE_TIMEOUT"),
+            ],
+            None,
+        ),
+        (vec![Ok(Value::Null), unknown("UNKNOWN_CODE")], None),
+    ] {
+        let (out, mut sent, _) = Out::channel(4);
+        let count = legs.len();
+        let group = Arc::new(Mutex::new(Group::new(count)));
+        for (index, outcome) in legs.into_iter().enumerate() {
+            let pending = Pending {
+                request_id: json!("intent"),
+                method: "cancelAllOrders".into(),
+                reply: methods::Reply::Action {
+                    kind: "cancelAll",
+                    seq: 1,
+                    unit: true,
+                    idless_protection: false,
+                },
+                group: Some(group.clone()),
+                incomplete: None,
+                audit: None,
+            };
+            settle(&out, "main", pending, outcome);
+            if index + 1 < count {
+                assert!(sent.try_recv().is_err());
+            }
+        }
+        let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["t"], "order.actionOutcome");
+        assert_eq!(frame["d"]["outcome"], "unknown");
+        assert_eq!(frame["d"]["error"]["causeCode"].as_str(), expected);
+        assert!(frame["d"]["result"].is_null());
+        assert!(sent.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn full_write_leverage_fanout_cannot_refuse_after_another_leg_completed() {
     let (out, mut sent, _) = Out::channel(8);
-    let group = Arc::new(Mutex::new(Group {
-        remaining: 2,
-        failures: Vec::new(),
-    }));
+    let group = Arc::new(Mutex::new(Group::new(2)));
     let pending = || Pending {
         request_id: json!("same-action"),
         method: "setAllLeverage".into(),

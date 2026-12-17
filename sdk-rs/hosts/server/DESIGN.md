@@ -1143,7 +1143,7 @@ Server to client, one message per engine flush per account:
 - **Client side:** the client keeps one native `FrameStore` per account and applies frames in `seq` order. Its public rows use the generated types and retain unchanged section identities.
   - A `seq` gap, an `Invalid engine frame` or a `FrameApplyError` makes the client send the existing `{t:'msg', d:{op:'sendSnapshot', accountName}}`.
   - It then ignores deltas until a `snapshot: true` frame arrives. This reuses today's `hostedFrameClient.requestSnapshot` rate limit.
-- **Size:** FrameServer already splits a delta frame that is too big under `max_frame_bytes`. Each segment is its own `seq`.
+- **Size:** FrameServer splits delta frames that exceed `max_frame_bytes`. Each segment is its own `seq`. If omitting section 36 reduces segment count or makes a delta deliverable, the native host omits causal proof and its reserved strings while preserving ORDERS and the section 23 cover. It also omits causal proof from oversized snapshots before applying the existing snapshot limit. Missing proof leaves causal order absence unknown.
 
 All account state is carried by SCXF. The shared Rust `hosts/store-frames` producer
 adds socket health, active chasers/TWAPs, order risk, displayed positions/margin
@@ -1919,3 +1919,26 @@ reconcile every possible owner, validate this explicit shape, and deduplicate
 canonical accounts by source epoch without guessing between conflicting copies.
 This is the engine prerequisite for the single price activity's bounded algo
 rows; the legacy per-job proof route remains available during native migration.
+
+## Resident movement guards (TEAL-659 prerequisite)
+
+The per-user drain start additionally accepts optional boolean
+`protectResidents` (default false). With it true, an unexpired retained DELEGATED
+provider refuses the start with HTTP 409
+`{released:false,reason:"delegated-resident"}` before latch creation or conversion.
+A live or reserved socket returns HTTP 409 with reason `live-socket`. A
+protected latch also rejects new socket reservations while it waits on jobs.
+The last socket remains counted until teardown finishes publishing retention.
+
+The idle-release proof additionally accepts optional `purpose`, either
+`"return-home"` or `"recovery"` (the default). Return-home requests apply the same
+resident guard; recovery requests keep the current release rules. Unknown purposes
+refuse parsing. A proof retry must use the original request ID and purpose.
+Reusing an active request ID with a different purpose returns `request-spent`.
+Both checks hold `User::state` through the registry/holder read and
+latch decision. Refusal does not revoke a provider, stop a job or change a latch.
+`/proof/user-drain` and the existing lease/release authorities are unchanged.
+
+The guards add no export path or transfer capability advertisement. Planned-roll
+resident migration still requires the reviewed box-to-box protocol and router
+coordinator; these prerequisites alone do not make a resident survive a restart.

@@ -17,8 +17,22 @@ deleting the web's TypeScript happen in later TEAL-657 rows.
 | `js/`                                                                                   | the JSON boundary TS hosts call through the wasm engine (below)                                             |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`       |
 
-`decideStopEdit` and `decideOpeningAmend` are not ported yet. The
-`TradeModel` fields only they read carry a per-site `dead_code` allow.
+`decide_stop_edit` and `decide_opening_amend` judge captured stop terms and resting-entry amends.
+Both preserve the TypeScript decisions, including snap prices, capped sizes, cancellation advice
+and warning metadata. The `decideStopEdit` and `decideOpeningAmend` parity families exercise
+seeded general books and small books with stop-limits, tied prices and partial coverage;
+`tests/amends.rs` keeps their functional contracts independent of the temporary oracle.
+
+Same-size closer edits also ask the exact venue listing about independent resting
+reservations at one known set of terms. Beside an immediate stop, indivisible at-once
+fills are interleaved with stops at the reference, preserving each world's relative
+fill order, bracket scopes and flat-drop behavior. Split at-once fills, tied partial
+fills, unread brackets, shared reservation identities and multi-term reservations stay
+outside this proof. The `decideStopCloser` parity family and long/short functional
+regressions cover admissions and the stranding refusals that must remain.
+
+The maintenance pass keeps a standing stop up to 5 bps closer to the market
+than the target. Clamped targets and pre-entry tightening use tick equality.
 
 ## Parity: the TypeScript is the oracle
 
@@ -26,7 +40,8 @@ Until the TypeScript is deleted, every output must match it exactly: floats bit
 for bit, strings byte for byte, and members present or absent exactly as TS
 leaves them (JSON drops `undefined`; `null` is kept). The workspace crate `safe-cex-num` holds
 the JS number semantics (`Math.max` NaN propagation, `toFixed`/`toPrecision` ties, `String(x)`)
-and the `@tealstreet/math` step rounding this crate calls.
+the `@tealstreet/math` step rounding and the safe-cex `sizing.ts` conversions this crate calls;
+its `Market` implements `safe_cex_num::sizing::SizingMarket` for the latter.
 
 `tests/parity.rs` spawns `node --import tsx parity/oracle.ts` from the repo
 root. The oracle draws each family's cases from a fixed seed, runs the real
@@ -102,3 +117,20 @@ The maintainer replays the web host's call order: an account round runs
 at a time; a tighten is `tightenAutoStopBeforeOpening`'s state machine, its waits
 returned to the host as `{wait}` steps. Timers, leases and the venue calls stay the
 host's.
+
+### Auto SL add sizing
+
+For an add to an open position, Auto SL caps size using a stop at least
+`minStopDistancePct` away from the current reference price. The field is
+optional in enforced risk settings and in governed account overrides. Missing
+or invalid overrides inherit the global setting, and the effective default is
+0.5%. Values must be greater than zero and less than 100. When the floor falls
+between ticks, the stop rounds away from market. The max-loss and liquidation
+checks still apply, and closes and reduce-only orders bypass add sizing.
+
+The TypeScript parity fixtures still use the legacy Auto SL policy. For those
+comparisons, the harnesses (`tests/parity/legacy.rs` and the wasm test) put a
+positive distance small enough to leave the existing tick bound in force on the
+case they hand to `call`. `call` itself is the production op and always applies
+the real floor. Rust opening tests cover the active default, account
+configuration, and sizing at the floor.

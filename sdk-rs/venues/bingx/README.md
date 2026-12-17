@@ -385,7 +385,10 @@ legs are never matched by price, size or order-ID adjacency.
   The incomplete-lineage marker describes only the exporting session, so the new
   engine starts without it, as every restarted engine did before.
 
-Residuals: the tab's sessionStorage does not reach a new tab or another device,
+Each new page engine logs `bingx bracket links on restart: restored | none | refused |
+unavailable`, so an "order IDs aren’t known here" warning shows whether this tab had a
+record (TEALSTREET-NEXT-F5X recurred on 2026-12-16 with `none`: its ladder was placed
+before restart links shipped). Residuals: the tab's sessionStorage does not reach a new tab or another device,
 which still name their legs; a hosted (DELEGATED) engine keeps its own links in
 memory and is unaffected. Live check: not yet run, for want of a team BingX key;
 `tests/trading/entry_cancel_cascade.rs` covers a bracket placed before a restart,

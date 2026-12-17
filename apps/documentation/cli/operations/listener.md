@@ -13,9 +13,7 @@ a per-hook webhook fire endpoint, and a WebSocket upgrade that lets the web
 app drive the standalone CLI as a remote target. Standalone-only — there is no
 listener in the web CLI runtime. Relevant when you want to pair the web tab to
 a running CLI or keep accounts streaming on a dedicated host while you switch
-browsers. Hosted TradingView webhooks do not use this server: they arrive
-over the CLI's outbound relay connection — see
-[Hooks & webhooks](./hooks-and-webhooks.md#hosted-webhooks).
+browsers.
 
 ---
 
@@ -213,5 +211,5 @@ or desktop app that has not paired before will not offer to connect;
 see [Troubleshooting](./troubleshooting.md#the-web-app-never-offers-to-connect-to-the-cli).
 
 For the end-to-end web ↔ standalone setup, see [Pairing](./pairing.md). For
-the current webhook status and local hook primitives, see
+local hook setup, see
 [Hooks & webhooks](./hooks-and-webhooks.md).

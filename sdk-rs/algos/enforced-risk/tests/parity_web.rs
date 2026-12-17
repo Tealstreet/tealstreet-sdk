@@ -4,9 +4,12 @@
 
 mod parity {
     pub mod diff;
+    #[allow(dead_code)] // the case rewrite is `parity.rs`'s; this binary uses the book half
+    pub mod legacy;
 }
 
 use parity::diff::diff;
+use parity::legacy;
 use safe_cex_enforced_risk::host::maintainer::{
     Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
     StoreView,
@@ -80,9 +83,11 @@ fn state_of(input: &Wire) -> AutoStopState {
     let mode = input
         .opt("mode")
         .map_or(serde_json::Value::Null, Wire::to_json);
+    let mut settings = with_enforced_risk_defaults(&mode);
+    settings.min_stop_distance_percent = Some(legacy::LEGACY_STOP_DISTANCE_PERCENT);
     let owned = input.opt("record").or(input.opt("owned"));
     AutoStopState::new(
-        with_enforced_risk_defaults(&mode),
+        settings,
         &owned.map_or(serde_json::Value::Null, Wire::to_json),
         &serde_json::json!({}),
         &serde_json::json!({}),
@@ -281,7 +286,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             let positions = positions_of(input.get("book").get("positions"));
             match decide_enforced_risk_opening(
                 &state,
-                &book::build(input.get("book")).unwrap(),
+                &book::build(&legacy::legacy_auto_stop_book(input.get("book"))).unwrap(),
                 &candidate,
                 mode,
                 input.get("autoStopLoss").is_true(),

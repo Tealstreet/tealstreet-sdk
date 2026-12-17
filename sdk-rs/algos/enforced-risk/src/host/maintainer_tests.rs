@@ -39,6 +39,18 @@ fn moves_every_own_stop_to_the_auto_price() {
     );
 }
 
+#[test]
+fn keeps_a_nearby_tighter_stop_and_moves_a_looser_one() {
+    let mut world = World::new();
+    world.set_orders(vec![stop("tight", 58_020.0)]);
+    world.pass();
+    assert!(world.sent.is_empty());
+
+    world.set_orders(vec![stop("loose", 57_980.0)]);
+    world.pass();
+    assert_eq!(world.amends(), vec![("loose".into(), Some(58_000.0), None)]);
+}
+
 // TS: "places a missing whole stop through the same binding"
 #[test]
 fn places_a_missing_whole_stop() {

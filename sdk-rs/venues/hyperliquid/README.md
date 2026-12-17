@@ -118,6 +118,15 @@ attached children. REST `frontendOpenOrders` and `orderStatus` include the riche
 [order metadata](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint).
 Missing stream `reduceOnly` retains an observed value instead of becoming false.
 
+Perp account sockets subscribe once to `openOrders` with `dex: "ALL_DEXS"`.
+Hyperliquid moves a native trailing stop's `triggerPx` on that stream without
+an `orderUpdates` event. An owned `Trailing Stop Market` row publishes its
+current trigger as the existing trailing-stop order type and price. Later
+snapshots update that same order's price without replacing its size or status.
+Fixed stops, removals, and order-read coverage still follow the existing
+`orderUpdates` and `frontendOpenOrders` paths. The store's per-symbol read fence
+preserves a newer trailing price while allowing REST to reconcile other markets.
+
 Before any amend write, the fresh status read must confirm the native order type
 and reduce-only value. The outgoing amendment uses that confirmed reduce-only
 value, and final transport release refuses a later change before the first write.

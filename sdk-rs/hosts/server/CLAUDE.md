@@ -453,9 +453,11 @@ namespaces are scoped to exact venue families, not prefixes. HyroTrader's
 ambiguous 10003, and any uncoded Hyro `authInvalid` (its private-auth denial has
 no code), stay `unknown`: a disabled challenge can reject an unchanged
 valid key, as its Bybit CLAUDE contract documents. This is coarse
-recovery guidance, never proof of a specific IP or permission defect. Raw venue
-text never enters this frame; typed JS-safe venue codes may accompany the class. The fixed message, transient flag, registration
-binding and existing eight-field private diagnostic remain unchanged.
+recovery guidance alongside the fine-grained `error_kind`. Auth refusals may carry
+a bounded, scrubbed `venue_message` from the private probe. The original error text
+and registration binding remain compatible with older clients. After attach,
+both modes use the native `auth.rejected` engine event with its kind, venue code
+and scrubbed message. The private diagnostic excludes the venue message.
 
 
 ## TWAP restore binding
@@ -874,3 +876,14 @@ probes force startup, and write-owned read prerequisites use the write reserve.
 Preserve typed rateLimited/notSent refusals before handoff and existing partial
 outcome rules. Fill eviction and retry trimming stay within their owner;
 lifecycle notices retain priority over fills at total capacity within the user cap.
+
+## Resident movement guards (TEAL-659 prerequisite)
+
+`purpose:"return-home"` idle-release requests and `protectResidents:true`
+operator-drain starts refuse `delegated-resident` while an unexpired retained
+DELEGATED provider exists. The retained-account check runs under `User::state`,
+then `accounts` and holders, before installing or converting a latch. Refusal
+leaves the signer, jobs and existing latch intact. Missing purpose, explicit
+`recovery` and unprotected operator starts retain their existing behavior.
+These guards do not export or migrate keys and do not advertise
+`residentTransferV1`; the planned-roll transfer protocol is still pending.

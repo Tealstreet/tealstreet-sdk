@@ -27,6 +27,16 @@ import { deriveRemoteSigningPolicy } from './exchanges/rust/construction';
 export type { DelegatedAction, DelegatedActionResult, DelegatedActionOutcome } from './delegatedActions';
 export { createDelegatedIntentId } from './delegatedOrderFrames';
 
+const unknownWriteCauses = [
+  'WRITE_HTTP_4XX',
+  'WRITE_HTTP_5XX',
+  'WRITE_TIMEOUT',
+  'WRITE_DECODE_UNPROVEN',
+  'WRITE_INTERRUPTED',
+] as const;
+type UnknownWriteCause = (typeof unknownWriteCauses)[number];
+const readUnknownWriteCause = (value: unknown) => unknownWriteCauses.find((cause) => cause === value);
+
 export interface OutboxScope {
   owner: string;
   accountName: string;
@@ -97,7 +107,12 @@ export interface DelegatedIntent extends OutboxScope {
   retentionExpired?: boolean;
   venueOrderId?: string;
   /** `elements`: an unknown placement's per-leg results (AGT-185); never outcome evidence. */
-  error?: { message: string; outcome?: 'unknown' | 'unsupported' | ProvenNotSent; elements?: DelegatedLegResult[] };
+  error?: {
+    message: string;
+    outcome?: 'unknown' | 'unsupported' | ProvenNotSent;
+    elements?: DelegatedLegResult[];
+    causeCode?: UnknownWriteCause;
+  };
 }
 export interface OutboxStorage {
   load(scope: Readonly<OutboxScope>): Promise<DelegatedIntent[] | OutboxSnapshot>;
@@ -472,6 +487,8 @@ export class DelegatedOutbox {
           if (elements) row.error.elements = elements;
           else delete row.error.elements;
         }
+        if (record(row.error) && (row.state !== 'unknown' || !readUnknownWriteCause(row.error.causeCode)))
+          delete row.error.causeCode;
         box.intents.set(row.intentId, row);
         await box.persist(row);
       }
@@ -827,6 +844,8 @@ export class DelegatedOutbox {
           row.error = { message: data.error.message };
           const elements = data.outcome === 'unknown' ? delegatedLegResults(data.error.elements) : undefined;
           if (elements) row.error.elements = elements;
+          const causeCode = data.outcome === 'unknown' ? readUnknownWriteCause(data.error.causeCode) : undefined;
+          if (causeCode) row.error.causeCode = causeCode;
           if (data.error.outcome === 'notSent') {
             markDelegatedNotSent(row, {
               kind: 'routerRefusal',
@@ -836,6 +855,8 @@ export class DelegatedOutbox {
               venueOrderId: null,
             });
           }
+        } else if (row.state === 'placed') {
+          delete row.error;
         }
         if (typeof data.venueOrderId === 'string') row.venueOrderId = data.venueOrderId;
         if (row.state !== 'unknown') delete row.error?.elements;
@@ -911,7 +932,8 @@ export class DelegatedOutbox {
         row.error = { message: data.error.message, outcome: 'unsupported' };
       } else if (data.outcome === 'unknown' && data.error.outcome === 'unknown') {
         row.state = 'unknown';
-        row.error = { message: data.error.message, outcome: 'unknown' };
+        const causeCode = readUnknownWriteCause(data.error.causeCode);
+        row.error = { message: data.error.message, outcome: 'unknown', ...(causeCode ? { causeCode } : {}) };
       } else return false;
       delete row.result;
     }
