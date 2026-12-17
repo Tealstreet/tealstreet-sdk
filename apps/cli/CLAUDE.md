@@ -332,6 +332,30 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   (NX #11883): those sides are dropped, never resent, and a read decides. The core's record is the stored one with the unconfirmed sides over it, so another
   device's side on the same account stays; an acknowledged side is kept over it until a read sent after the write
   is installed. No read resets the record while a round or tighten is running.
+- **A grant settles before it writes** (as web's `TAKEOVER_SETTLE_MS`): a round waits 2 s for a write the previous
+  holder had in flight to show, then for an account frame after it (10 s without one), as well as for the post-grant
+  settings read. A takeover lost before that read landed clears its barrier, so this device's openings are not
+  refused as "taking over" while it stands by.
+- **The settings link is web's** (`criticalSettingsLink.ts`): `settings.subscribed`, `settings.resync` and
+  `settings.unavailable` each require a fresh read, and while the gateway's link is down a read is current for 15 s
+  (`ENFORCED_RISK_LINK_DOWN_CURRENT_MS`), not 60, with reads every 10 s. A pushed revision or resync no read has caught
+  up with makes `readEnforcedRiskSettings` answer `updating`: the gate refuses an opening (or algo start) NotSent
+  until the read lands; closes and fills still use the stored read.
+- **The lease renews only while this process can maintain**: a frame notes the lease only when the settings read is
+  current, so with reads failing or the stream down it lapses after its frame window and a device that can maintain
+  takes over.
+- **Which stops are Auto SL's is sent to the server** (`writeAutoStopOwned`, the crate's `takeOwnedRecord`): a stop
+  the venue cannot tag (Bybit's Full slot) is Auto SL's only by that record, merged as a set. A failed write is kept
+  for the next run.
+- **An Auto SL opening carries its stop** (the crate's CLI gate, as web's `applyBracketStop`): the order holds the
+  bracket the reservation priced, so a fill is stopped even if the REPL drops before the maintainer's next round.
+  Web sends an add bare where a Full stop already covers its fill; that check is not ported, so such an add carries
+  a Partial beside the Full stop (the safe direction).
+- **An exclusion the crate forgot stays forgotten here** (TEAL-600): an excluded flat symbol is visited so the crate
+  can forget the mark when it sees the side flat, and later reads are applied without it until the stored record
+  drops it. The CLI cannot write exclusions back; that waits for a web or mobile device to see the side flat.
+- **A script's close/open split is the crate's** (`HostBindings.classifyExposure` -> `cliClassifyExposure`), so the
+  close a script sends first is the one the CLI gate then admits the opening against.
 - **Renews only on private-stream frames** (`privateStreamLive`); 10 s without one releases once and stops
   claiming until frames resume.
 - **REPL only.** `startAutoStop` is called from `startRepl` alone and `stopAutoStop` on both exits (it releases

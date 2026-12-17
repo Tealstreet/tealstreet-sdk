@@ -1349,9 +1349,12 @@ fn auto_order_decision(
         }
     });
     assert_above_minimum(sizing.as_ref(), trade, scene.exchange_name)?;
-    // only the trader's own stop rides the order; the maintainer places the auto stop
+    // As web's gate (`applyBracketStop`): every entry carries the stop it was priced with, the trader's own or Auto
+    // SL's, so the reservation's bracket is the one the order holds and a fill is never left unstopped while no
+    // maintainer runs. Web sends an add bare where a Full stop already covers its fill; that check is not here yet,
+    // so such an add carries a Partial beside the Full stop (the safe direction) until it is.
     let stop_loss = match part.bracket_stop {
-        Some(Some(bracket)) if own_stop_under_auto => Some(bracket),
+        Some(Some(bracket)) => Some(bracket),
         _ => None,
     };
     Ok(OrderDecision {

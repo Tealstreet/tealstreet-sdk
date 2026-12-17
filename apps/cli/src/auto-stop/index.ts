@@ -10,12 +10,14 @@ import {
   enforcedRiskSettingsBehindPush,
   enforcedRiskSettingsCurrent,
   noteEnforcedRiskRevisionPushed,
+  noteEnforcedRiskSettingsLink,
   noteEnforcedRiskSettingsResync,
   onEnforcedRiskSettingsChanged,
   enforcedRiskSettingsReadSeq,
   readEnforcedRiskSnapshot,
   requestEnforcedRiskReadAfterNow,
   writeAutoStopFrozen,
+  writeAutoStopOwned,
 } from '../enforced-risk-settings';
 import { loadBundledRustEngine, autoStopMaintainerClass } from '../rust-engine';
 import { getStorageEpoch, getStorageOwner, isStorageSessionCurrent, onStorageOwnerChange } from '../storage-context';
@@ -70,17 +72,40 @@ const build = (opts: AutoStopSessionOptions): Session => {
     settingsReadSeq: enforcedRiskSettingsReadSeq,
     requestSettingsRead: requestEnforcedRiskReadAfterNow,
     persistFrozen: writeAutoStopFrozen,
+    persistOwned: writeAutoStopOwned,
     owner: () => getStorageOwner() ?? '',
     lifetime: () => epoch,
     sessionCurrent: () => isStorageSessionCurrent(epoch),
     warn: opts.warn,
   });
+  // as web's critical settings link: every (re)subscription, resync or interruption needs a fresh read before a write,
+  // and while the link is down a read is current for less (`ENFORCED_RISK_LINK_DOWN_CURRENT_MS`)
   const onSettingsFrame = (frame: GatewayFrame) => {
-    if (frame.type === 'settings.changed' && typeof frame.revision === 'number')
-      noteEnforcedRiskRevisionPushed(frame.revision);
-    else if (frame.type === 'settings.resync') noteEnforcedRiskSettingsResync();
+    switch (frame.type) {
+      case 'settings.changed':
+        if (typeof frame.revision === 'number') noteEnforcedRiskRevisionPushed(frame.revision);
+        return;
+      case 'settings.subscribed':
+        // `live: false`: the gateway's listener is down, so no push can arrive yet
+        noteEnforcedRiskSettingsLink(frame.live !== false);
+        noteEnforcedRiskSettingsResync();
+        return;
+      case 'settings.resync':
+        noteEnforcedRiskSettingsLink(true);
+        noteEnforcedRiskSettingsResync();
+        return;
+      case 'settings.unavailable':
+        noteEnforcedRiskSettingsLink(false);
+        noteEnforcedRiskSettingsResync();
+        return;
+      case 'settings.error':
+        noteEnforcedRiskSettingsLink(false);
+        return;
+      default:
+    }
   };
   const onStatus = (status: GatewayStatus) => {
+    noteEnforcedRiskSettingsLink(false);
     if (status === 'authed') gateway.send({ type: 'settings.subscribe' });
   };
   const offFrames = gateway.subscribeFrames('settings.', onSettingsFrame);

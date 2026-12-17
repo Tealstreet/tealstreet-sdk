@@ -73,6 +73,11 @@ impl AutoStopMaintainer {
         self.inner.excluded()
     }
 
+    #[wasm_bindgen(js_name = takeOwnedRecord)]
+    pub fn take_owned_record(&mut self) -> String {
+        self.inner.take_owned_record()
+    }
+
     #[wasm_bindgen(js_name = takeEvents)]
     pub fn take_events(&mut self) -> String {
         self.inner.take_events()

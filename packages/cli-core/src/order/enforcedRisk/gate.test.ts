@@ -172,6 +172,18 @@ describe('the CLI splits a script close with the crate (review of #4355)', () =>
   });
 });
 
+describe('a pushed settings revision no read has caught up with (review of #4355)', () => {
+  it('refuses an opening NotSent until the read lands, and lets a close through', () => {
+    admit = admitting(1);
+    settings = { status: 'updating', settings: { enabled: true }, plannedStops: {} };
+    expect(() => prepareCliOrder(exchangeWith(), marketBuy(1))).toThrow('settings are updating');
+    expect(calls.some((c) => c.op === 'cliAdmitOrder')).toBe(false);
+    expect(prepareCliOrder(exchangeWith(), marketBuy(1, { reduceOnly: true })).amount).toBe(1);
+    settings = { status: 'known', settings: { enabled: true }, plannedStops: {} };
+    expect(prepareCliOrder(exchangeWith(), marketBuy(1)).amount).toBe(1);
+  });
+});
+
 describe('the wire', () => {
   it('carries non-finite numbers as $f both ways, as the parity oracle does', () => {
     const text = encodeWire({ a: NaN, b: Infinity, c: -Infinity, d: 1, e: undefined });

@@ -27,7 +27,10 @@ const FILE = 'enforced-risk.json';
 export const ENFORCED_RISK_MAX_AGE_MS = 30_000;
 /** Auto SL writes nothing on a read older than this (TEAL-647's freshness rule, as the CLI applies it). */
 export const ENFORCED_RISK_CURRENT_MS = 60_000;
+/** While no settings push can arrive (the gateway's link is down), a read is current this long, as on web. */
+export const ENFORCED_RISK_LINK_DOWN_CURRENT_MS = 15_000;
 const REFRESH_MS = 20_000;
+const LINK_DOWN_REFRESH_MS = 10_000;
 const TIMEOUT_MS = 3_000;
 /** The companion server route's optimistic-concurrency header (TEAL-647 critical revisions). */
 export const CRITICAL_BASE_HEADER = 'X-Tealstreet-Critical-Base';
@@ -168,9 +171,9 @@ const settingsOf = (stored: Stored): EnforcedRiskModeSettings => {
 export const readEnforcedRiskSettings = (): CliEnforcedRiskSettingsRead => {
   if (getAuthState().state === 'not_logged_in') return { status: 'off' };
   const stored = load();
-  return stored
-    ? { status: 'known', settings: settingsOf(stored), plannedStops: stored.plannedStops }
-    : { status: 'off' };
+  if (!stored) return { status: 'off' };
+  const status = required !== null || resyncAfterSeq !== null ? 'updating' : 'known';
+  return { status, settings: settingsOf(stored), plannedStops: stored.plannedStops };
 };
 
 /** What the Auto SL maintainer and `risk status` read: the raw stored records beside the crate's settings. */
@@ -210,6 +213,15 @@ export const noteEnforcedRiskSettingsResync = (): void => {
  * Whether Auto SL may write on the stored read (TEAL-647): one exists, landed within `ENFORCED_RISK_CURRENT_MS`,
  * and no pushed revision is newer than it.
  */
+/**
+ * Whether the gateway can push a settings change to this process (`settings.subscribed` with a live listener, or a
+ * resync). Down, a missed change would go unnoticed for a full read interval, so a read stays current for less.
+ */
+let linkUp = false;
+export const noteEnforcedRiskSettingsLink = (up: boolean): void => {
+  linkUp = up;
+};
+
 export const enforcedRiskSettingsCurrent = (now = Date.now()): boolean => {
   const stored = load();
   if (
@@ -217,7 +229,7 @@ export const enforcedRiskSettingsCurrent = (now = Date.now()): boolean => {
     stored.owned === undefined ||
     stored.frozen === undefined ||
     !isRecord(stored.excluded) ||
-    now - stored.readAt > ENFORCED_RISK_CURRENT_MS
+    now - stored.readAt > (linkUp ? ENFORCED_RISK_CURRENT_MS : ENFORCED_RISK_LINK_DOWN_CURRENT_MS)
   )
     return false;
   return required === null && resyncAfterSeq === null;
@@ -448,12 +460,35 @@ export async function writeAutoStopFrozen(
   return { conflicts };
 }
 
+/**
+ * Merges Auto SL's ownership record (`trade.enforcedRiskAutoStopOwned`, TEAL-645) into the server's, as web's
+ * `writeAutoStopOwnedToServer` does: the server keeps the union, so a device taking over knows which untagged stops
+ * this process placed. Throws when it was not stored.
+ */
+export async function writeAutoStopOwned(record: unknown): Promise<void> {
+  const session = captureStorageSession();
+  const token = getProxyTokenFromConfig();
+  if (getAuthState().state !== 'signed_in' || !token) throw new Error('not signed in');
+  const seq = ++requestSeq;
+  const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ enforcedRiskAutoStopOwned: record }),
+    signal: AbortSignal.timeout(TIMEOUT_MS * 2),
+  });
+  if (!session.isCurrent()) throw new Error('your login changed');
+  if (!response.ok) throw new Error(`the server answered ${response.status}`);
+  const payload = parseEnforcedRiskPayload(await response.json().catch(() => null));
+  if (!session.isCurrent()) throw new Error('your login changed');
+  if (payload) landed(payload, seq);
+}
+
 /** REPL only: keep the setting fresh in the background. Unref'd, so it never holds the process open. */
 export function startEnforcedRiskRefresh(): void {
   stopEnforcedRiskRefresh();
   const tick = () => {
     void refreshEnforcedRiskSettings().finally(() => {
-      timer = setTimeout(tick, REFRESH_MS);
+      timer = setTimeout(tick, linkUp ? REFRESH_MS : LINK_DOWN_REFRESH_MS);
       timer.unref?.();
     });
   };

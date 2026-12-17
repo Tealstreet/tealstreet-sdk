@@ -135,6 +135,8 @@ export interface AutoStopCore {
   frozen(): unknown;
   /** The exclusions as held now: a side seen flat is forgotten here before any read says so. */
   excluded(): unknown;
+  /** The ownership record when a stop was recorded since the last call (to merge into the server's), else undefined. */
+  takeOwnedRecord(): unknown;
   free(): void;
 }
 
@@ -149,6 +151,7 @@ export interface WasmAutoStopMaintainer {
   takeEvents(): string;
   frozen(): string;
   excluded(): string;
+  takeOwnedRecord(): string;
   free(): void;
 }
 
@@ -169,6 +172,10 @@ export const wrapWasmMaintainer = (
     takeEvents: () => decodeWire(inner.takeEvents()),
     frozen: () => JSON.parse(inner.frozen()) as unknown,
     excluded: () => JSON.parse(inner.excluded()) as unknown,
+    takeOwnedRecord: () => {
+      const record = inner.takeOwnedRecord();
+      return record ? (JSON.parse(record) as unknown) : undefined;
+    },
     free: () => inner.free(),
   };
 };

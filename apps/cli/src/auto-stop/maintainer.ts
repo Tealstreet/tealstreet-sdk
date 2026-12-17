@@ -50,6 +50,12 @@ const MAX_ABORT_ANSWERS = 8;
 const MAX_RUN_STEPS = 500;
 /** A round under a new grant checks again this often until a settings read after the grant has landed. */
 const GRANT_READ_WAIT_MS = 1_000;
+/**
+ * After a grant a round waits this long for a write the previous holder had in flight to show, then for an account
+ * frame that arrived after it (`TAKEOVER_FALLBACK_MS` without one), as web's maintainer does.
+ */
+const TAKEOVER_SETTLE_MS = 2_000;
+const TAKEOVER_FALLBACK_MS = 10_000;
 /** A frozen record write's size bound, in characters of its JSON: the route refuses a body over 64 KiB. */
 const FROZEN_BATCH_BYTES = 32 * 1024;
 
@@ -158,6 +164,8 @@ export interface AutoStopDriverEnv {
   /** Store the frozen max loss sides this process's rounds changed (TEAL-726). */
   /** Resolves with the sides the server left as stored (another device changed them), or `refused` for a change it
    * will never take (malformed, too large). Rejects when it may simply be retried. */
+  /** Merge Auto SL's ownership record into the server's (a set: resending is harmless). */
+  readonly persistOwned: (record: unknown) => Promise<void>;
   readonly persistFrozen: (
     change: Record<string, unknown>,
     expected: Record<string, unknown>,
@@ -177,6 +185,8 @@ interface Tracked {
   /** Set by a grant: no round prices a stop, and no opening is admitted, until a settings answer at least this
    * request number (a read sent after the grant) is installed. */
   grantReadSeq?: number;
+  /** Set by a grant: the venue evidence a round needs first, a frame after `after`, or `until` passing. */
+  settling?: { readonly after: number; readonly until: number; fresh: boolean };
 }
 
 /** Where a run's writes go, and the rule each send must pass first. */
@@ -405,11 +415,15 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
   };
 
-  /** A round's change may be sent only while the grant it ran under is still this process's, adopted. */
-  const frozenSendable = (change: FrozenSideChange): boolean => {
-    if (change.grant === 'send') return true;
+  /**
+   * A round's change goes only while the grant it ran under is still this process's and adopted, and is dropped once
+   * that grant ended. A tighten's waits while the settings are not current or the account is being taken over.
+   */
+  const frozenSendable = (change: FrozenSideChange): 'send' | 'wait' | 'drop' => {
     const entry = tracked.get(change.account);
-    return entry !== undefined && entry.grants === change.grant && entry.grantReadSeq === undefined && writable(entry);
+    if (change.grant === 'send') return env.settingsCurrent() && entry?.grantReadSeq === undefined ? 'send' : 'wait';
+    if (entry === undefined || entry.grants !== change.grant) return 'drop';
+    return entry.grantReadSeq === undefined && writable(entry) ? 'send' : 'wait';
   };
 
   /** One write at a time; changes made while it is out are sent after it settles, never dropped. */
@@ -418,10 +432,9 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     const batch: [string, FrozenSideChange][] = [];
     for (const [key, change] of frozenChanges) {
       if (change.sent || change.ackedUntilSeq !== undefined) continue;
-      if (!frozenSendable(change)) {
-        frozenChanges.delete(key);
-        continue;
-      }
+      const sendable = frozenSendable(change);
+      if (sendable === 'drop') frozenChanges.delete(key);
+      if (sendable !== 'send') continue;
       batch.push([key, change]);
     }
     if (batch.length === 0) return;
@@ -478,10 +491,47 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       });
   };
 
-  /** A grant began or ended: a round's unsent change under any earlier grant is never sent. */
+  /**
+   * The ownership record to send (TEAL-645): which stops are Auto SL's. A stop the venue cannot tag (Bybit's Full
+   * slot) is known as Auto SL's only by this record, so a device taking over would otherwise read it as the trader's
+   * and never move it. The newest record replaces an unsent one: the server merges it as a set.
+   */
+  let ownedPending: unknown;
+  let ownedSending = false;
+  const captureOwned = () => {
+    const record = core?.takeOwnedRecord();
+    if (record !== undefined) ownedPending = record;
+    flushOwned();
+  };
+  const flushOwned = (): void => {
+    if (ownedSending || ownedPending === undefined || !env.sessionCurrent()) return;
+    const record = ownedPending;
+    ownedPending = undefined;
+    ownedSending = true;
+    env
+      .persistOwned(record)
+      .then(
+        () => undefined,
+        (error: unknown) => {
+          // kept for the next run, unless a newer record came meanwhile
+          ownedPending ??= record;
+          env.warn(`Auto stop loss could not save which stops are its own: ${errorMessage(error)}`);
+        },
+      )
+      .finally(() => {
+        ownedSending = false;
+      });
+  };
+
+  /**
+   * A grant began or ended: no change made before it shapes what the core reads from now on. A round's change under
+   * an earlier grant is never sent, and nothing already sent or acknowledged lies over the stored record any more:
+   * the read after the grant decides, so a freeze the next holder made in between is the one used. A write still
+   * out settles on its own; the server's per-side compare keeps it off a side another device changed.
+   */
   const dropStaleFrozen = (account: string) => {
     for (const [key, change] of frozenChanges)
-      if (change.account === account && change.grant !== 'send' && !change.sent && change.ackedUntilSeq === undefined)
+      if (change.account === account && (change.grant !== 'send' || change.sent || change.ackedUntilSeq !== undefined))
         frozenChanges.delete(key);
   };
 
@@ -528,6 +578,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     // a new core starts from the server's record; a change of the retired one may belong to another login
     frozenChanges.clear();
     forgottenExclusions.clear();
+    ownedPending = undefined;
   };
 
   const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
@@ -727,6 +778,15 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       scheduleRound(name, GRANT_READ_WAIT_MS);
       return;
     }
+    // the previous holder's last stop may still be on its way: plan from a frame that arrived after it could show
+    if (entry.settling) {
+      const at = now();
+      if (!entry.settling.fresh && at < entry.settling.until) {
+        scheduleRound(name, Math.max(entry.settling.after - at, 0) + DEBOUNCE_MS);
+        return;
+      }
+      entry.settling = undefined;
+    }
     const read = autoStopOn();
     // the read after the grant is the record this grant starts from
     if (!read || !ensureCore(read, true)) return;
@@ -758,6 +818,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     if (core) {
       captureFrozen(frozenBefore, core.frozen(), grant);
       captureForgottenExclusions(excludedBefore, core.excluded());
+      captureOwned();
     }
     flushFrozen();
   };
@@ -805,7 +866,11 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     const onUpdate = () => {
       if (!entry || tracked.get(account.name) !== entry) return;
       const store = account.exchange.store ?? {};
-      env.leases.noteFrame(account.name, store.socketHealth as PrivateSocketHealth | undefined);
+      // the lease renews only while this process could maintain: with no current settings read (failing reads, a
+      // stream that is down) it lapses after its frame window, and a device that can maintain takes over
+      if (env.settingsCurrent())
+        env.leases.noteFrame(account.name, store.socketHealth as PrivateSocketHealth | undefined);
+      if (entry.settling && now() >= entry.settling.after) entry.settling.fresh = true;
       if (store.orders !== entry.lastOrders || store.positions !== entry.lastPositions) {
         entry.lastOrders = store.orders;
         entry.lastPositions = store.positions;
@@ -827,10 +892,14 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         tracking.grants++;
         dropStaleFrozen(account.name);
         tracking.grantReadSeq = env.requestSettingsRead();
+        const at = now();
+        tracking.settling = { after: at + TAKEOVER_SETTLE_MS, until: at + TAKEOVER_FALLBACK_MS, fresh: false };
         scheduleRound(account.name, 0);
       },
       onLost: () => {
         tracking.grants++;
+        // a takeover lost before its read landed no longer holds anything here, nor refuses this device's openings
+        tracking.grantReadSeq = undefined;
         dropStaleFrozen(account.name);
       },
     });
@@ -907,8 +976,9 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       name: account,
       exchange,
       current: () => running && epochCurrent(),
-      // the sending device tightens whatever its lease standing, never on out-of-date settings
-      mayWrite: () => running && epochCurrent() && env.settingsCurrent(),
+      // the sending device tightens whatever its lease standing, never on out-of-date settings, nor while this process
+      // is taking the account over and has not read the previous holder's freeze
+      mayWrite: () => running && epochCurrent() && env.settingsCurrent() && !takingOver(),
       noteAction: (text) => {
         const entry = tracked.get(account);
         if (entry) entry.lastAction = { text, at: now() };
@@ -948,9 +1018,14 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         settingsBehindPush: env.settingsBehindPush?.() === true,
       });
       const last = await drive(target, firstStep, [symbol]);
-      // whatever the tighten ends in, a side it froze is the sending device's to record
-      if (core) captureFrozen(frozenBefore, core.frozen(), 'send');
-      flushFrozen();
+      // a side it froze is the sending device's to record, only on current settings and outside a takeover; otherwise
+      // the next read puts the core back on the stored record
+      if (core && env.settingsCurrent() && !takingOver()) {
+        captureFrozen(frozenBefore, core.frozen(), 'send');
+        flushFrozen();
+      }
+      // a stop the tighten placed is Auto SL's whatever the settings say: the record says so
+      captureOwned();
       if (last.refused) return { applied: apply({ kind: 'refused', message: last.refused.text }) };
       // a tighten cut short never admits: the stop may not hold with the order
       if (last.truncated)

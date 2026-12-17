@@ -453,7 +453,8 @@ fn an_order_is_admitted_through_the_op_and_under_auto_stop_loss_through_the_main
     let plain = ok("cliAdmitOrder", admit_input(order.clone(), vec![]));
     assert_eq!(plain["kind"], "refused", "{plain}");
     assert!(plain["ledger"].is_object());
-    // the maintainer sizes it against the auto stop, which the maintainer and not the order carries
+    // the maintainer sizes it against the auto stop, and the order carries that stop, as on web: the reservation's
+    // bracket is what the order holds, so a fill is stopped even if no maintainer runs after it
     let m = maintainer();
     let stops = vec![own_stop("own", 59_800.0, 0.0)];
     let auto: Value = serde_json::from_str(
@@ -462,7 +463,14 @@ fn an_order_is_admitted_through_the_op_and_under_auto_stop_loss_through_the_main
     )
     .unwrap();
     assert_eq!(auto["kind"], "admitted", "{auto}");
-    assert!(auto.get("stopLoss").is_none());
+    let stop = auto["stopLoss"]
+        .as_f64()
+        .expect("the order carries the auto stop");
+    assert_eq!(
+        auto["ledger"]["sends"][0]["bracketStop"].as_f64(),
+        Some(stop),
+        "{auto}"
+    );
     assert!(auto["autoStopPrice"].as_f64().unwrap() > 50_000.0);
     assert_eq!(auto["reserved"], true);
     assert_eq!(auto["ledger"]["sends"][0]["sendId"], "send-1");
@@ -694,4 +702,28 @@ fn a_sides_follow_up_write_goes_before_another_symbols() {
     );
     assert_eq!(cancel, place + 1, "{sends:?}");
     assert!(at("ETHUSDT", "placeStop").is_some(), "{sends:?}");
+}
+
+#[test]
+fn a_placed_stop_is_handed_over_as_the_ownership_record_once() {
+    let mut m = maintainer();
+    let scene = view("bybit", vec![], vec![position(1.0)]);
+    let first = begin(&mut m, scene.clone(), T0);
+    assert_eq!(first["send"]["kind"], "placeStop", "{first}");
+    // the first round marks the account adopted (legacy adoption); the stop itself waits for the venue's answer
+    let adopted = m.take_owned_record();
+    assert!(!adopted.contains("s1"), "{adopted}");
+    resolve(
+        &mut m,
+        json!({ "kind": "done", "ids": ["s1"] }),
+        scene,
+        T0 + 50.0,
+    );
+    let record: Value = serde_json::from_str(&m.take_owned_record()).unwrap();
+    assert!(record.to_string().contains("s1"), "{record}");
+    assert_eq!(
+        m.take_owned_record(),
+        "",
+        "the same record is not handed over twice"
+    );
 }

@@ -494,6 +494,16 @@ impl Maintainer {
         self.state.frozen().to_string()
     }
 
+    /// The ownership record (`trade.enforcedRiskAutoStopOwned`) when this maintainer recorded a stop since the last
+    /// call, else an empty string. The server merges it as a set (as web's `writeAutoStopOwnedToServer`), so the
+    /// host sends the whole record: the next device then knows an untaggable stop (Bybit's Full slot) is Auto SL's.
+    pub fn take_owned_record(&mut self) -> String {
+        if self.state.take_owned_changes().is_empty() {
+            return String::new();
+        }
+        self.state.owned().to_json().to_string()
+    }
+
     /// The Auto SL exclusions as this maintainer holds them (`trade.enforcedRiskAutoStopExcluded`), so a host
     /// that cannot write them back can keep a side it saw flat and forgot from being restored by a later read.
     pub fn excluded(&self) -> String {

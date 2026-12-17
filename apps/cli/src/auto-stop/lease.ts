@@ -127,7 +127,8 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
   const now = env.now ?? Date.now;
   const contenders = new Map<string, Contender>();
   const privateSeen = new Map<string, string>();
-  const pendingClaims = new Map<string, number[]>();
+  /** Unanswered claims per lease key, oldest first, each with the contender that sent it. */
+  const pendingClaims = new Map<string, { at: number; by: Contender }[]>();
   let disabled = false;
 
   const unknown = (contender: Contender) => {
@@ -171,7 +172,7 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
     contender.lastClaimAt = at;
     const queue = pendingClaims.get(contender.leaseKey) ?? [];
     pendingClaims.set(contender.leaseKey, queue);
-    if (queue.length < MAX_PENDING_CLAIMS) queue.push(at);
+    if (queue.length < MAX_PENDING_CLAIMS) queue.push({ at, by: contender });
     // past the bound an answer could no longer be matched to its claim
     else uncertain();
   };
@@ -188,7 +189,7 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
   };
 
   /** The oldest unanswered claim's send time: the gateway answers one socket's claims in order, one each. */
-  const answeredClaimAt = (key: string): number | undefined => pendingClaims.get(key)?.shift();
+  const answeredClaim = (key: string) => pendingClaims.get(key)?.shift();
 
   const release = (contender: Contender) =>
     env.gateway.send({ type: 'lease.release', account: contender.leaseKey, device: env.deviceId() });
@@ -246,18 +247,18 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
     const holder = typeof frame.holder === 'string' ? frame.holder : null;
     const at = now();
     const answersClaim = typeof frame.expiresInMs === 'number';
-    const claimSentAt = answersClaim ? answeredClaimAt(frame.account) : undefined;
-    if (
-      answersClaim &&
-      claimSentAt === undefined &&
-      [...contenders.values()].some((c) => c.leaseKey === frame.account)
-    ) {
+    const answered = answersClaim ? answeredClaim(frame.account) : undefined;
+    const claimSentAt = answered?.at;
+    if (answersClaim && answered === undefined && [...contenders.values()].some((c) => c.leaseKey === frame.account)) {
       uncertain();
       for (const contender of contenders.values()) report(contender);
       return;
     }
     for (const contender of [...contenders.values()]) {
       if (contender.leaseKey !== frame.account) continue;
+      // an answer to a claim a departed contender sent says nothing about its replacement's standing: the replacement
+      // claimed after the release, and its own answer is still to come
+      if (answered && answered.by !== contender) continue;
       if (holder !== null) contender.lastAnswerAt = at;
       contender.holder = holder;
       if (holder !== env.deviceId()) contender.grantedUntil = 0;

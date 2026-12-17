@@ -14,7 +14,16 @@ export type CliEnforcedRiskSettingsRead =
       readonly settings: EnforcedRiskModeSettings;
       readonly plannedStops: EnforcedRiskPlannedStops;
     }
-  | { readonly status: 'off' };
+  | { readonly status: 'off' }
+  /**
+   * A newer revision was pushed (or a resync) and no read has caught up: the stored read may be out of date. Openings
+   * wait for the read; closes and fills still use the stored one.
+   */
+  | {
+      readonly status: 'updating';
+      readonly settings: EnforcedRiskModeSettings;
+      readonly plannedStops: EnforcedRiskPlannedStops;
+    };
 
 /** An opening on an Auto SL account, admitted at send time: the exact `cliAdmitOrder` input. */
 export interface CliAutoStopAdmitRequest<R> {

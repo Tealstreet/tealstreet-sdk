@@ -187,5 +187,6 @@ export class AutoStopMaintainer {
   /** The frozen max loss record as held now (`trade.enforcedRiskAutoStopFrozen`), JSON. */
   frozen(): string;
   excluded(): string;
+  takeOwnedRecord(): string;
   free(): void;
 }

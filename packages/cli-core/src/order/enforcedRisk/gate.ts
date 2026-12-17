@@ -2,7 +2,7 @@ import type { ExchangeLike } from '../../types';
 import type { Market, OrderFillEvent, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
 import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
-import type { CliEnforcedRiskHost } from './host';
+import type { CliEnforcedRiskHost, CliEnforcedRiskSettingsRead } from './host';
 import type {
   CliAdmitInput,
   CliAdmitOutcome,
@@ -108,6 +108,10 @@ const gateFor = (exchange: ExchangeLike, opening: boolean, algo?: 'chase' | 'TWA
   // parsing the stored settings is the crate's: a close never waits on it (R3), an opening refuses NotSent
   const read = decide(() => host.readSettings(), opening, algo);
   if (!read || read.status === 'off') return undefined;
+  // a pushed revision may have turned the mode on, or this account from exempt to governed: an opening waits for the
+  // read that catches up rather than being decided by the one it supersedes; a close never waits (R3)
+  if (read.status === 'updating' && opening)
+    return refuse(unavailable('your enforced risk settings are updating; try again in a moment', algo));
   if (!enforcedRiskPolicyRegistered()) {
     if (!read.settings.enabled || !opening) return undefined;
     return refuse(unavailable('the enforced risk engine is not loaded', algo));
@@ -125,11 +129,15 @@ const feedEvidence = (exchange: ExchangeLike, market: Market, account: string | 
   noteCliPositions(account, exchange, market.symbol);
 };
 
+/** The stored read as the crate takes it: an `updating` one is the stored read, for what does not wait on it. */
+const knownRead = (read: CliEnforcedRiskSettingsRead) =>
+  read.status === 'updating' ? { ...read, status: 'known' as const } : read;
+
 /** Everything the crate reads for one trade. */
 const baseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase => {
   const { account } = gate;
   return {
-    settings: gate.host.readSettings(),
+    settings: knownRead(gate.host.readSettings()),
     ...(account ? { account } : {}),
     freshPositionsRead: hasFreshPositionsRead(exchange),
     trade: cliTradeSpec(exchange, market),

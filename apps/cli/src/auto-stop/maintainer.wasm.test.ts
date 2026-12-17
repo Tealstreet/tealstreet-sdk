@@ -137,6 +137,7 @@ describe('Auto SL driver on the real crate', () => {
       settingsReadSeq: () => Number.MAX_SAFE_INTEGER,
       requestSettingsRead: () => 0,
       persistFrozen: async () => ({ conflicts: [] }),
+      persistOwned: async () => {},
       settingsCurrent: () => true,
       owner: () => 'user-1',
       lifetime: () => 1,

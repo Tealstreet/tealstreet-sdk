@@ -206,6 +206,11 @@ const fakeCore = () => {
     // a fresh copy each call, as the crate returns a parse of its record
     frozen: vi.fn(() => structuredClone(frozenHeld)),
     excluded: vi.fn(() => structuredClone(excludedHeld)),
+    takeOwnedRecord: vi.fn(() => {
+      const record = ownedRecorded;
+      ownedRecorded = undefined;
+      return record;
+    }),
     free: vi.fn(),
   };
   return { core, results };
@@ -223,6 +228,9 @@ let accounts: () => { name: string; exchange: ExchangeLike; accountConfig: Excha
 let frozenHeld: unknown;
 /** The core's exclusions, and the stored ones the settings read returns. */
 let excludedHeld: unknown;
+/** An ownership record the crate made since its last drain, and the ones the driver sent. */
+let ownedRecorded: unknown;
+let ownedSent: unknown[];
 let storedExcluded: Record<string, unknown>;
 /** What the crate freezes when a round or tighten begins. */
 let freezeInRun: (() => void) | undefined;
@@ -274,6 +282,8 @@ beforeEach(() => {
   frozenHeld = {};
   excludedHeld = {};
   storedExcluded = {};
+  ownedRecorded = undefined;
+  ownedSent = [];
   freezeInRun = undefined;
   storedFrozen = {};
   sentSeq = 0;
@@ -319,6 +329,9 @@ beforeEach(() => {
       return target;
     },
     persistFrozen: (change, expected) => persistFrozen(change, expected),
+    persistOwned: async (record) => {
+      ownedSent.push(record);
+    },
     settingsCurrent: () => settingsCurrent,
     owner: () => 'user-1',
     lifetime: () => 1,
@@ -332,6 +345,17 @@ afterEach(() => {
   leases.dispose();
   vi.useRealTimers();
 });
+
+/** A frozen max loss side record, and a crate stand-in step that freezes (or, with null, removes) one side. */
+const record = (maxLoss: number) => ({ maxLoss, frozenAt: 1 });
+const freeze = (account: string, symbol: string, side: 'long' | 'short', value: unknown) => () => {
+  const all = (frozenHeld ?? {}) as Record<string, Record<string, Record<string, unknown>>>;
+  all[account] ??= {};
+  all[account][symbol] ??= {};
+  if (value === null) delete all[account][symbol][side];
+  else all[account][symbol][side] = value;
+  frozenHeld = all;
+};
 
 describe('Auto SL lease key', () => {
   it('is the web autoStopLeaseKey, byte for byte (test vectors from the same formula)', () => {
@@ -367,7 +391,7 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
 
   it('a holder that sees a browser take the lease sends nothing more, even mid-pass', async () => {
     driver.start();
-    await run(1_000);
+    await run(3_500);
     expect(leases.standing('main')).toBe('holder');
     venue.change();
     await run(1_000);
@@ -390,7 +414,7 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
 
   it('a send step reached after the grant lapsed is not executed', async () => {
     driver.start();
-    await run(1_000);
+    await run(3_500);
     venue.change();
     await run(1_000);
     expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
@@ -419,18 +443,21 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
     await vi.waitFor(
       () => {
         vi.advanceTimersByTime(10);
-        expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+        expect(leases.standing('main')).toBe('holder');
       },
       { interval: 0, timeout: 5_000 },
     );
     expect(Date.now() - releasedAt).toBeLessThanOrEqual(LEASE_HEARTBEAT_MS);
-    expect(leases.standing('main')).toBe('holder');
+    // the first stop waits for the previous holder's in-flight write to show: a frame after the settle
+    expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+    await run(3_000);
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
   });
 
   it('takes over within one claim interval of a browser lease lapsing', async () => {
     gateway.claim(BROWSER, true, leaseKey, false);
     driver.start();
-    await run(1_000);
+    await run(3_500);
     // the browser closes without a release: its lease lapses 8 s after its last claim
     const lapsesAt = gateway.holder!.lastClaim + LEASE_TTL_MS;
     let grantedAt: number | undefined;
@@ -461,7 +488,7 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
   it('writes nothing while the settings read is not current, even as holder', async () => {
     settingsCurrent = false;
     driver.start();
-    await run(2_000);
+    await run(4_500);
     expect(leases.standing('main')).toBe('holder');
     venue.change();
     await run(5_000);
@@ -470,7 +497,7 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
 
   it('stands down when the socket drops, and releases on stop', async () => {
     driver.start();
-    await run(1_000);
+    await run(3_500);
     expect(leases.standing('main')).toBe('holder');
     gateway.setStatus('closed');
     expect(leases.standing('main')).toBe('pending');
@@ -484,7 +511,7 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
 
   it('releases once and stops claiming while the private stream is silent, then claims again on frames', async () => {
     driver.start();
-    await run(1_000);
+    await run(3_500);
     expect(leases.standing('main')).toBe('holder');
     // no store frames for longer than 10 s
     await vi.advanceTimersByTimeAsync(12_000);
@@ -500,7 +527,7 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
   it('a pre-entry tighten runs on the sending device while another holds the lease, then admits', async () => {
     gateway.claim(BROWSER, true, leaseKey, false);
     driver.start();
-    await run(1_000);
+    await run(3_500);
     expect(leases.standing('main')).toBe('standby');
     const input = {
       order: { symbol: 'BTCUSDT', side: OrderSide.Buy, type: 'market', amount: 1 },
@@ -532,7 +559,7 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
   it('a pre-entry tighten sends nothing on out-of-date settings, and returns the crate refusal', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     driver.start();
-    await run(1_000);
+    await run(3_500);
     await driver.idle();
     venue.exchange.updateOrder.mockClear();
     settingsCurrent = false;
@@ -572,7 +599,7 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
   it('a pre-entry tighten waits for a running round, serialized with it', async () => {
     // the grant's own round is out at the venue
     driver.start();
-    await run(1_000);
+    await run(3_500);
     expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
     const input = { order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {} } as unknown as CliAdmitInput;
     let settled = false;
@@ -617,7 +644,7 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
     );
     (venue.exchange as unknown as { mintClientOrderId: () => string }).mintClientOrderId = () => 'minted1';
     driver.start();
-    await run(1_000);
+    await run(3_500);
     venue.change();
     await run(1_000);
     expect(venue.exchange.placeOrder).toHaveBeenCalledWith(
@@ -634,7 +661,7 @@ describe('Auto SL admission and lease hardening (review of #4355)', () => {
   it('admits queued openings one at a time, each reading the store after the one before it held', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     driver.start();
-    await run(1_000);
+    await run(3_500);
     await driver.idle();
     let held = 0;
     const seen: number[] = [];
@@ -660,7 +687,7 @@ describe('Auto SL admission and lease hardening (review of #4355)', () => {
   it('retires the maintainer as soon as Auto SL reads off, so no opening is admitted under it', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     driver.start();
-    await run(1_000);
+    await run(3_500);
     await driver.idle();
     autoStopLossOn = false;
     expect(driver.active(venue.exchange, 'main', 'BTCUSDT', 'long')).toBe(false);
@@ -679,7 +706,7 @@ describe('Auto SL admission and lease hardening (review of #4355)', () => {
   it('refuses an opening whose Auto SL was turned off while it waited for its tighten', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     driver.start();
-    await run(1_000);
+    await run(3_500);
     await driver.idle();
     venue.exchange.updateOrder.mockImplementationOnce(async () => {
       autoStopLossOn = false;
@@ -702,13 +729,13 @@ describe('Auto SL admission and lease hardening (review of #4355)', () => {
       { name: 'alias', exchange: venue.exchange, accountConfig: { ...accountConfig, name: 'alias' } },
     ];
     driver.start();
-    await run(1_000);
+    await run(3_500);
     expect(leases.contending()).toEqual(['main']);
   });
 
   it('ends a round whose grant was lost and taken back while its write was out', async () => {
     driver.start();
-    await run(1_000);
+    await run(3_500);
     expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
     // a visible browser takes the lease, then lets it go: the CLI holds a NEW grant
     gateway.claim(BROWSER, true, leaseKey, false);
@@ -799,6 +826,24 @@ describe('Auto SL lease answers (review of #4355)', () => {
     lease.dispose();
   });
 
+  it("never credits a released contender's answer to its replacement, even while that grant would still run", async () => {
+    const gw = manualGateway();
+    const lease = createAutoStopLeases({ gateway: gw.socket, deviceId: () => CLI });
+    lease.contend('main', leaseKey, { onGranted: vi.fn(), onLost: vi.fn() });
+    lease.noteFrame('main', { privateHealthy: true, privateInitialized: true });
+    await vi.advanceTimersByTimeAsync(1_000);
+    // released and re-added on the same socket; the first claim's answer arrives a second later
+    lease.leave('main', true);
+    lease.contend('main', leaseKey, { onGranted: vi.fn(), onLost: vi.fn() });
+    await vi.advanceTimersByTimeAsync(1_000);
+    gw.deliver({ type: 'lease.state', account: leaseKey, holder: CLI, expiresInMs: 8_000 });
+    expect(lease.standing('main')).not.toBe('holder');
+    // the replacement's own answer is what counts
+    gw.deliver({ type: 'lease.state', account: leaseKey, holder: CLI, expiresInMs: 8_000 });
+    expect(lease.standing('main')).toBe('holder');
+    lease.dispose();
+  });
+
   it('restarts the socket when an answer cannot be matched to its claim', async () => {
     const gw = manualGateway();
     const lease = createAutoStopLeases({ gateway: gw.socket, deviceId: () => CLI });
@@ -812,7 +857,6 @@ describe('Auto SL lease answers (review of #4355)', () => {
 });
 
 describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', () => {
-  const record = (maxLoss: number) => ({ maxLoss, frozenAt: 1 });
   const lastFrozenSet = () =>
     vi
       .mocked(crate.core.setSettings)
@@ -848,19 +892,10 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     expect(setBeforeWrite).toBeLessThan(vi.mocked(crate.core.beginRound).mock.invocationCallOrder.at(-1)!);
   });
 
-  const freeze = (account: string, symbol: string, side: 'long' | 'short', value: unknown) => () => {
-    const all = (frozenHeld ?? {}) as Record<string, Record<string, Record<string, unknown>>>;
-    all[account] ??= {};
-    all[account][symbol] ??= {};
-    if (value === null) delete all[account][symbol][side];
-    else all[account][symbol][side] = value;
-    frozenHeld = all;
-  };
-
   it('stores the side a round froze, and keeps it over a read that predates the write', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     driver.start();
-    await run(2_000);
+    await run(4_500);
     await driver.idle();
     // the read after the write is held: the installed one predates it
     holdReads = true;
@@ -892,7 +927,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
   it("sends only the sides this process changed, so another device's side on the same account stays", async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     driver.start();
-    await run(2_000);
+    await run(4_500);
     await driver.idle();
     // another device recorded an ETH short on the same account, then this holder freezes BTC
     storedFrozen = { main: { ETHUSDT: { short: record(200) } } };
@@ -914,7 +949,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
       return next.promise;
     };
     driver.start();
-    await run(2_000);
+    await run(4_500);
     await driver.idle();
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
     venue.change();
@@ -936,7 +971,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     // the first round freezes locally and its placement hangs; a browser takes the lease meanwhile
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
     driver.start();
-    await run(2_000);
+    await run(4_500);
     expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
     gateway.claim(BROWSER, true, leaseKey, false);
     await vi.advanceTimersByTimeAsync(LATENCY_MS + 1);
@@ -969,7 +1004,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
       return { conflicts: [['main', 'BTCUSDT', 'long']] };
     };
     driver.start();
-    await run(2_000);
+    await run(4_500);
     await driver.idle();
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
     venue.change();
@@ -995,7 +1030,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
       return next.promise;
     };
     driver.start();
-    await run(2_000);
+    await run(4_500);
     await driver.idle();
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
     venue.change();
@@ -1016,7 +1051,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
   it('splits a change too large for one write across several', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     driver.start();
-    await run(2_000);
+    await run(4_500);
     await driver.idle();
     freezeInRun = () => {
       const row: Record<string, unknown> = {};
@@ -1041,7 +1076,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
       throw new Error('the server answered 503');
     };
     driver.start();
-    await run(2_000);
+    await run(4_500);
     await driver.idle();
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
     venue.change();
@@ -1080,7 +1115,7 @@ describe('Auto SL exclusions the crate forgot (review of #4355)', () => {
       return { finished: true };
     });
     driver.start();
-    await run(2_000);
+    await run(4_500);
     await driver.idle();
     expect(Object.keys(views[0].trades)).toContain('ETHUSDT');
     // a settings change elsewhere re-applies the read: the forgotten side stays forgotten
@@ -1094,6 +1129,98 @@ describe('Auto SL exclusions the crate forgot (review of #4355)', () => {
     const applied = vi.mocked(crate.core.setSettings).mock.calls.map(([settings]) => settings.excluded);
     expect(applied.length).toBeGreaterThan(0);
     for (const excluded of applied) expect(excluded).toEqual({});
+  });
+});
+
+describe('Auto SL handover hardening (review of #4355, ly48tn)', () => {
+  it("lets an earlier grant's freeze no longer lie over the stored record once the lease moved", async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    // a 500 freeze is sent, and its answer is held while the lease moves
+    const writes: Deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>[] = [];
+    persistFrozen = (change) => {
+      persisted.push(change);
+      const next = deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>();
+      writes.push(next);
+      return next.promise;
+    };
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(persisted).toHaveLength(1);
+    // a browser takes over, stores 250, and lets go; the CLI holds a new grant and its read returns 250
+    freezeInRun = undefined;
+    gateway.claim(BROWSER, true, leaseKey, false);
+    await vi.advanceTimersByTimeAsync(LATENCY_MS + 1);
+    storedFrozen = { main: { BTCUSDT: { long: record(250) } } };
+    gateway.release(BROWSER, leaseKey);
+    await run(6_000);
+    await driver.idle();
+    expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+    writes[0].resolve({ conflicts: [] });
+  });
+
+  it("a takeover lost before its read landed no longer refuses this device's openings", async () => {
+    holdReads = true;
+    driver.start();
+    await run(1_000);
+    expect(leases.standing('main')).toBe('holder');
+    gateway.claim(BROWSER, true, leaseKey, false);
+    await vi.advanceTimersByTimeAsync(LATENCY_MS + 1);
+    expect(leases.standing('main')).toBe('standby');
+    const outcome = await driver.tightenThenAdmit({
+      exchange: venue.exchange,
+      account: 'main',
+      inputOf: () => ({ order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {}, held: 0 }) as never,
+      apply: (result) => result,
+    });
+    expect(outcome).not.toEqual({ kind: 'refused', message: expect.stringMatching(/taking over/) });
+  });
+
+  it('stops renewing the lease while its settings cannot be read current', async () => {
+    driver.start();
+    await run(3_500);
+    expect(leases.standing('main')).toBe('holder');
+    settingsCurrent = false;
+    await run(12_000);
+    expect(gateway.sent.some((frame) => frame.type === 'lease.release')).toBe(true);
+    expect(leases.standing('main')).not.toBe('holder');
+  });
+});
+
+describe('Auto SL ownership record (review of #4355, ly48tn #8)', () => {
+  it('sends the record when a round recorded a stop as its own, so the next device knows it', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    freezeInRun = () => {
+      ownedRecorded = { ids: { main: { 'stop-1': 1 } } };
+    };
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    expect(ownedSent).toEqual([{ ids: { main: { 'stop-1': 1 } } }]);
+    // nothing recorded since: nothing more is sent
+    freezeInRun = undefined;
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(ownedSent).toHaveLength(1);
+  });
+});
+
+describe('Auto SL takeover settle (review of #4355)', () => {
+  it('waits for a frame after the settle before the first write, with a bounded fallback', async () => {
+    driver.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(leases.standing('main')).toBe('holder');
+    // frames before the settle, and none after it: nothing is written until the fallback
+    venue.emit();
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
   });
 });
 
