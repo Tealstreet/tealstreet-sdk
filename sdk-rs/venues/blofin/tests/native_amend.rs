@@ -1957,10 +1957,16 @@ fn a_newer_parent_source_fences_delayed_readback_for_its_synthetic_leg() {
         r#"{{"arg":{{"channel":"orders"}},"data":[{parent}]}}"#
     ));
     h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"mark","state":"live"}}"#);
-    assert!(done(&h));
+    assert!(!done(&h));
+    assert!(failure(&h).unwrap().message.contains("newer order update"));
     let reference = |h: &Harness, id| stored(h, id).extra.as_ref().unwrap().sl_trigger_type;
     assert_eq!(reference(&h, "12"), Some(StopTriggerType::LastPrice));
-    assert_eq!(reference(&h, "12__stop_loss"), None);
+    assert_eq!(
+        reference(&h, "12__stop_loss"),
+        Some(StopTriggerType::LastPrice)
+    );
+    assert_eq!(stored(&h, "12__stop_loss").price, 55000.0);
+    let parent = parent.replace(r#","slTriggerPriceType":"last""#, "");
     h.reply(
         "orders-pending",
         &format!(r#"{{"code":"0","data":[{parent}]}}"#),
@@ -1972,6 +1978,7 @@ fn a_newer_parent_source_fences_delayed_readback_for_its_synthetic_leg() {
         reference(&h, "12__stop_loss"),
         Some(StopTriggerType::LastPrice)
     );
+    assert_eq!(stored(&h, "12__stop_loss").price, 56000.0);
 }
 
 #[test]
@@ -1998,4 +2005,73 @@ fn a_price_update_without_a_reference_keeps_the_reported_stop_source() {
     h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"mark","state":"live"}]}"#);
     assert!(done(&h));
     assert_eq!(stop_reference(&h), Some(StopTriggerType::MarkPrice));
+}
+
+#[test]
+fn a_readback_with_no_source_cannot_verify_an_edit_after_a_known_source_changes() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let mark = BRACKET_FRAME.replace(
+        r#""slTriggerPriceType":"last""#,
+        r#""slTriggerPriceType":"mark""#,
+    );
+    h.ws(&mark);
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
+    );
+    let read = h.take("orders-tpsl-pending");
+    h.ws(&BRACKET_FRAME.replace("55000", "56000"));
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}]}"#);
+    assert!(!done(&h));
+    assert!(failure(&h).unwrap().message.contains("newer order update"));
+    assert_eq!(stop_reference(&h), Some(StopTriggerType::LastPrice));
+    assert_eq!(stored(&h, "500__stop_loss").price, 56000.0);
+}
+
+#[test]
+fn both_synthetic_legs_plan_their_next_edit_from_updated_parent_sources() {
+    let mut h = Harness::new();
+    attached_with_sources(
+        &mut h,
+        "0",
+        "live",
+        r#","tpTriggerPriceType":"last","slTriggerPriceType":"mark""#,
+    );
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpTriggerPriceType":"mark","slTriggerPrice":"55000","slTriggerPriceType":"last"}]}"#);
+    assert_eq!(
+        stored(&h, "12__take_profit")
+            .extra
+            .as_ref()
+            .unwrap()
+            .tp_trigger_type,
+        Some(StopTriggerType::MarkPrice)
+    );
+    assert_eq!(
+        stored(&h, "12__stop_loss")
+            .extra
+            .as_ref()
+            .unwrap()
+            .sl_trigger_type,
+        Some(StopTriggerType::LastPrice)
+    );
+
+    amend(&mut h, OrderType::TakeProfit, Some(66000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","data":{"orderId":"12","code":"0"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"66000","tpTriggerPriceType":"mark","slTriggerPrice":"55000","slTriggerPriceType":"last","state":"live"}}"#);
+    assert!(done(&h));
+
+    h.actions.clear();
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","data":{"orderId":"12","code":"0"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"66000","tpTriggerPriceType":"mark","slTriggerPrice":"56000","slTriggerPriceType":"last","state":"live"}}"#);
+    assert!(done(&h));
 }

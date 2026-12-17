@@ -174,6 +174,14 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
     });
   });
 
+  it('overrides an explicit Last stop for a governed opening and preserves it outside enforced risk', () => {
+    const order = marketBuy(0.01, { stopLoss: 59_000, slTriggerType: OrderStopTriggerType.LastPrice });
+    expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
+
+    setCliEnforcedRiskHost(undefined);
+    expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.LastPrice);
+  });
+
   it('sends a fitting order as it is, without a warning', () => {
     const sent = prepareCliOrder(exchangeWith(), marketBuy(0.01));
     expect(sent.amount).toBe(0.01);

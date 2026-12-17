@@ -341,6 +341,17 @@ struct AmendCheck {
     /// `source_writes` when the edit was planned.
     planned: u64,
 }
+impl AmendCheck {
+    fn names_source(&self, source: &crate::account::Source) -> bool {
+        let id = self.key.1.as_str();
+        match self.key.0 {
+            "tpslId" => source.tpsl_id == id,
+            "algoId" => source.algo_id == id,
+            _ => source.order_id == id,
+        }
+    }
+}
+
 /// A stored row as a proven native edit leaves it.
 struct ProvenRow {
     id: String,
@@ -1979,6 +1990,38 @@ impl Blofin {
         };
         Ok(Some(vec![amend, verify]))
     }
+    fn newer_amend_reference_conflict(
+        &self,
+        check: &AmendCheck,
+        references: [Option<StopTriggerType>; 2],
+    ) -> bool {
+        let names = ["tpTriggerPriceType", "slTriggerPriceType"];
+        let expected = std::array::from_fn::<_, 2, _>(|i| {
+            references[i].or_else(|| {
+                check.texts.iter().find_map(|(field, value)| {
+                    (*field == names[i])
+                        .then(|| Self::reported_trigger(value))
+                        .flatten()
+                })
+            })
+        });
+        self.account.sources.values().any(|source| {
+            check.names_source(source)
+                && expected
+                    .into_iter()
+                    .zip([
+                        (&source.tp_type, source.tp_reference_seq),
+                        (&source.sl_type, source.sl_reference_seq),
+                    ])
+                    .any(|(expected, (newer, seq))| {
+                        seq > check.planned
+                            && expected.is_some_and(|kind| {
+                                !newer.is_empty() && newer != trigger(Some(kind))
+                            })
+                    })
+        })
+    }
+
     /// A proven native edit moves its stored rows and sources at once: with the
     /// private socket down no frame follows, and a REST census may not run (TEAL-216).
     /// A fence keeps a frame sent before the edit from moving it back.
@@ -2071,32 +2114,9 @@ impl Blofin {
                 *if sl { &mut source.sl } else { &mut source.tp } = trigger;
             }
         }
-        let mut refresh_references = false;
         if tp.is_some() || sl.is_some() {
-            let (key, id) = (check.key.0, check.key.1.as_str());
-            let named = |source: &crate::account::Source| match key {
-                "tpslId" => source.tpsl_id == id,
-                "algoId" => source.algo_id == id,
-                _ => source.order_id == id,
-            };
-            // A parent frame can advance the reference without a separate frame for its legs.
-            refresh_references = self.account.sources.iter().any(|(store_id, source)| {
-                named(source)
-                    && self
-                        .account
-                        .source_written
-                        .get(store_id)
-                        .is_some_and(|&seq| seq > check.planned)
-                    && [(tp, &source.tp_type), (sl, &source.sl_type)]
-                        .into_iter()
-                        .any(|(reported, newer)| {
-                            reported.is_some_and(|kind| {
-                                !newer.is_empty() && newer != trigger(Some(kind))
-                            })
-                        })
-            });
             for (store_id, source) in &mut self.account.sources {
-                if refresh_references || !named(source) {
+                if !check.names_source(source) {
                     continue;
                 }
                 for (kind, cached) in [(tp, &mut source.tp_type), (sl, &mut source.sl_type)] {
@@ -2116,9 +2136,6 @@ impl Blofin {
             }
         }
         cx.store.invalidate_order_snapshots();
-        if refresh_references {
-            self.reconcile_orders(cx);
-        }
     }
     /// An amend-tpsl that removes one leg of a two-leg tpsl order, when that is the whole cancel.
     fn single_leg_amend(
@@ -3450,6 +3467,14 @@ impl Blofin {
                     }
                 };
             }
+            let readback = readback.and_then(|references| {
+                if self.newer_amend_reference_conflict(check, references) {
+                    return Err(ReadBackFault::Differs(
+                        "a newer order update reports a different protection trigger source".into(),
+                    ));
+                }
+                Ok(references)
+            });
             return match readback {
                 Ok(references) => {
                     self.apply_proven_amend(cx, check, references);

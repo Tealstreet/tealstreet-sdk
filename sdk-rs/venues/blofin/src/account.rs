@@ -83,9 +83,75 @@ pub struct Source {
     pub sl: f64,
     pub tp_type: String,
     pub sl_type: String,
+    pub tp_reference_seq: u64,
+    pub sl_reference_seq: u64,
     pub tp_order_price: f64,
     pub sl_order_price: f64,
 }
+impl Source {
+    fn observe_references(&mut self, previous: Option<&Self>, seq: u64) {
+        let previous = previous.filter(|prior| {
+            self.inst_id == prior.inst_id
+                && if !self.tpsl_id.is_empty() {
+                    self.tpsl_id == prior.tpsl_id
+                } else if !self.algo_id.is_empty() {
+                    self.algo_id == prior.algo_id
+                } else {
+                    self.order_id == prior.order_id
+                        && prior.tpsl_id.is_empty()
+                        && prior.algo_id.is_empty()
+                }
+        });
+        for (price, kind, revision, prior) in [
+            (
+                self.tp,
+                &mut self.tp_type,
+                &mut self.tp_reference_seq,
+                previous.map(|p| (&p.tp_type, p.tp_reference_seq)),
+            ),
+            (
+                self.sl,
+                &mut self.sl_type,
+                &mut self.sl_reference_seq,
+                previous.map(|p| (&p.sl_type, p.sl_reference_seq)),
+            ),
+        ] {
+            if price <= 0.0 {
+                continue;
+            }
+            if kind.is_empty() {
+                if let Some((known, known_seq)) = prior {
+                    kind.clone_from(known);
+                    *revision = known_seq;
+                }
+            } else if *revision == 0 {
+                *revision = seq;
+            }
+        }
+    }
+
+    fn publish_references(&self, order: &mut Order) {
+        let extra = order.extra.get_or_insert_with(OrderExtra::default);
+        if order.kind != OrderType::StopLoss {
+            extra.tp_trigger_type = Blofin::reported_trigger(&self.tp_type);
+        }
+        if order.kind != OrderType::TakeProfit {
+            extra.sl_trigger_type = Blofin::reported_trigger(&self.sl_type);
+        }
+    }
+
+    fn absorb_newer_references(&mut self, parent: &Self) {
+        if parent.tp_reference_seq > self.tp_reference_seq {
+            self.tp_type.clone_from(&parent.tp_type);
+            self.tp_reference_seq = parent.tp_reference_seq;
+        }
+        if parent.sl_reference_seq > self.sl_reference_seq {
+            self.sl_type.clone_from(&parent.sl_type);
+            self.sl_reference_seq = parent.sl_reference_seq;
+        }
+    }
+}
+
 // BloFin reports cumulative quantities/value, not individual execution IDs.
 // Keep early observations until the first complete REST census proves a prefix.
 struct Execution {
@@ -1189,6 +1255,8 @@ impl Blofin {
             } else {
                 o.sl_trigger_price_type.to_string()
             },
+            tp_reference_seq: 0,
+            sl_reference_seq: 0,
             tp_order_price: if o.tp_order_price.0 != 0.0 {
                 o.tp_order_price.0
             } else {
@@ -1939,6 +2007,16 @@ impl Blofin {
                                     })
                             })
                         };
+                    let observation_seq = self.account.source_writes + 1;
+                    for order in &mut rows {
+                        if let Some(source) = sources.get_mut(&order.id) {
+                            source.observe_references(
+                                self.account.sources.get(&order.id),
+                                observation_seq,
+                            );
+                            source.publish_references(order);
+                        }
+                    }
                     let mut extra = Vec::new();
                     for order in &rows {
                         let Some(source) = sources.get(&order.id) else {
@@ -2367,20 +2445,27 @@ impl Blofin {
                                 self.account.observe_live_order(&order.id);
                             }
                             let mut source = source.clone();
-                            if let Some(previous) = self.account.sources.get(&order.id) {
-                                let extra = order.extra.get_or_insert_with(OrderExtra::default);
-                                if source.tp > 0.0 && source.tp_type.is_empty() {
-                                    source.tp_type.clone_from(&previous.tp_type);
-                                    if order.kind != OrderType::StopLoss {
-                                        extra.tp_trigger_type =
-                                            Self::reported_trigger(&source.tp_type);
-                                    }
-                                }
-                                if source.sl > 0.0 && source.sl_type.is_empty() {
-                                    source.sl_type.clone_from(&previous.sl_type);
-                                    if order.kind != OrderType::TakeProfit {
-                                        extra.sl_trigger_type =
-                                            Self::reported_trigger(&source.sl_type);
+                            let observation_seq = self.account.source_writes + 1;
+                            source.observe_references(
+                                self.account.sources.get(&order.id),
+                                observation_seq,
+                            );
+                            source.publish_references(&mut order);
+                            if source.order_id == order.id
+                                && source.tpsl_id.is_empty()
+                                && source.algo_id.is_empty()
+                            {
+                                for suffix in ["take_profit", "stop_loss"] {
+                                    let leg_id = format!("{}__{suffix}", order.id);
+                                    if let Some(leg) = self.account.sources.get_mut(&leg_id)
+                                        && leg.order_id == order.id
+                                        && leg.tpsl_id.is_empty()
+                                        && leg.algo_id.is_empty()
+                                    {
+                                        leg.absorb_newer_references(&source);
+                                        cx.store.update_order(&leg_id, |order| {
+                                            leg.publish_references(order)
+                                        });
                                     }
                                 }
                             }
