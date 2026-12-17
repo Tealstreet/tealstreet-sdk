@@ -801,3 +801,24 @@ fn a_grouped_commit_keeps_an_unproven_pending_symbol_owed() {
     );
     assert_eq!(refresh.start(2.), Some(eth));
 }
+
+#[test]
+fn a_fresh_ask_can_read_before_its_older_retry_is_due() {
+    let mut refresh = super::OrdersRefresh::default();
+    let btc = Some(vec!["BTC".into()]);
+    refresh.demand(1, btc.clone(), 100.);
+    refresh.ask(2, btc.clone());
+    assert_eq!(refresh.start(50.), Some(btc));
+    assert_eq!(
+        refresh.landed(
+            2,
+            50.,
+            OrderReadScope::Symbols(&["BTC"]),
+            Some(&[]),
+            &[],
+            &|_| 1,
+        ),
+        None
+    );
+    assert!(refresh.start(100.).is_none());
+}

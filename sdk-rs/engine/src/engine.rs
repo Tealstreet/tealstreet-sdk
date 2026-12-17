@@ -1970,15 +1970,6 @@ impl OrdersRefresh {
         if self.in_flight.is_some() {
             return None;
         }
-        let retry_covers_pending = self.retries.iter().any(|(_, retry, _)| {
-            self.pending.as_ref().is_some_and(|(_, pending)| {
-                retry.as_ref().is_none_or(|symbols| {
-                    pending
-                        .as_ref()
-                        .is_some_and(|asked| asked.iter().all(|symbol| symbols.contains(symbol)))
-                })
-            })
-        });
         let mut due = None;
         self.retries.retain_mut(|(epoch, scope, at)| {
             if *at > now {
@@ -1994,7 +1985,15 @@ impl OrdersRefresh {
         let (epoch, scope, retried) = if let Some((epoch, scope)) = due {
             (epoch, scope, true)
         } else {
-            if retry_covers_pending {
+            let (asked, symbols) = self.pending.as_ref()?;
+            if self.retries.iter().any(|(epoch, retry, _)| {
+                asked <= epoch
+                    && retry.as_ref().is_none_or(|covered| {
+                        symbols.as_ref().is_some_and(|wanted| {
+                            wanted.iter().all(|symbol| covered.contains(symbol))
+                        })
+                    })
+            }) {
                 return None;
             }
             let (epoch, scope) = self.pending.take()?;
@@ -2110,6 +2109,19 @@ impl OrdersRefresh {
         {
             self.pending = None;
         }
+        self.retries.retain_mut(|(epoch, scope, _)| {
+            if *epoch > read.released {
+                return true;
+            }
+            if account_landed {
+                return !clean;
+            }
+            let Some(symbols) = scope else {
+                return true;
+            };
+            symbols.retain(|symbol| !read.symbol_covered(symbol, revision));
+            !symbols.is_empty()
+        });
         if read.retried {
             return None;
         }
