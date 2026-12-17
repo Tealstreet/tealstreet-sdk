@@ -466,3 +466,84 @@ it.each<[number, number, boolean, boolean]>([
   },
   30_000,
 );
+
+it('a candle read on the same engine dispatches while staged account reads wait for issuance', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.setSystemTime(1_000_000);
+  vi.stubGlobal('indexedDB', new IDBFactory());
+  pendingDatabaseTasks = 0;
+  const { WasmEngine } = await loadNodeEngine();
+  vi.resetModules();
+  const { createEngineTransport } = await import('./engine');
+  const key = '0x7e5f4552091a69125d5dfcb7b8c2659029395bdf';
+  const store = new FrameStore();
+  const sends: Array<{ type: string; readClass?: HttpPacket['readClass'] }> = [];
+  const issuanceWaits: boolean[] = [];
+  const raw: Transport = {
+    now: () => Date.now(),
+    setTimeout: (callback, ms) => setTimeout(callback, ms),
+    clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    prepareHttp: prepareRecordedHttp,
+    async request(request) {
+      const { type } = JSON.parse(request.body!);
+      sends.push({ type, readClass: request.readClass });
+      const bodies: Record<string, unknown> = {
+        metaAndAssetCtxs: [
+          { universe: [{ name: 'BTC', szDecimals: 5, maxLeverage: 20 }] },
+          [{ midPx: '100', markPx: '100', oraclePx: '100', prevDayPx: '90' }],
+        ],
+        perpDexs: [null],
+        userRole: { role: 'user' },
+        userAbstraction: 'disabled',
+        candleSnapshot: [{ t: 0, T: 59_999, s: 'BTC', i: '1m', o: '1', c: '2', h: '3', l: '1', v: '4', n: 5 }],
+      };
+      if (!(type in bodies)) throw new Error(`Unexpected unstaged read ${type}`);
+      return { status: 200, headers: '', body: new TextEncoder().encode(JSON.stringify(bodies[type])) };
+    },
+    connect(_url, handlers) {
+      queueMicrotask(() => handlers.onOpen());
+      return { close() {}, send() {} };
+    },
+  };
+  const transport = createEngineTransport('hyperliquid', { key, secret: '' }, raw);
+  // Shared headroom never frees up, so every staged account read keeps waiting.
+  transport.backgroundReadAdmission = (_url, _weight, core) => {
+    issuanceWaits.push(core);
+    return new Promise(() => undefined);
+  };
+  transports.push(transport);
+  const host = new EngineHost(
+    new WasmEngine('hyperliquid', JSON.stringify({ key, secret: '0x' + '0'.repeat(63) + '1' })),
+    transport,
+    { onFrame: (buffer) => store.apply(new Frame(buffer)) },
+    { ownsEngine: true },
+  );
+  hosts.push(host);
+  host.start();
+  for (let elapsed = 0; elapsed < 10_000 && !issuanceWaits.length; elapsed += 100) {
+    await flushDatabase();
+    await vi.advanceTimersByTimeAsync(100);
+    host.flush();
+  }
+  expect(store.loaded.markets).toBe(true);
+  expect(issuanceWaits).toContain(true);
+  let candles: unknown;
+  let candleError: unknown;
+  void host.command({ op: 'fetchCandles', symbol: 'BTC-PERP', interval: '1m', limit: 1, from: 0, to: 60_000 }).then(
+    (value) => {
+      candles = value;
+    },
+    (error) => {
+      candleError = error;
+    },
+  );
+  for (let elapsed = 0; elapsed < 2_000 && candles === undefined && candleError === undefined; elapsed += 100) {
+    await flushDatabase();
+    await vi.advanceTimersByTimeAsync(100);
+    host.flush();
+  }
+  expect(candleError).toBeUndefined();
+  expect(candles).toHaveLength(1);
+  expect(sends.filter((row) => row.type === 'candleSnapshot')).toEqual([{ type: 'candleSnapshot', readClass: 'bulk' }]);
+  expect(sends.some((row) => ['clearinghouseState', 'frontendOpenOrders'].includes(row.type))).toBe(false);
+}, 30_000);

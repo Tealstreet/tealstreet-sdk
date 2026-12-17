@@ -597,6 +597,8 @@ impl Hyperliquid {
                 _ => unreachable!("only caller reads have queued deadlines"),
             }
         }
+        // A staged read waiting for issuance holds back only other staged reads.
+        let mut issuance_waiting = false;
         while let Some(index) = self
             .account
             .reads
@@ -615,6 +617,7 @@ impl Hyperliquid {
                         && !self.account.role_pending))
                     && (self.account.background_reads < MAX_BACKGROUND_READS
                         || !read.occupies_account_slot())
+                    && !(issuance_waiting && read.needs_shared_issuance())
             })
             .min_by_key(|(_, read)| read.priority)
             .map(|(index, _)| index)
@@ -647,7 +650,8 @@ impl Hyperliquid {
                             read.priority == ReadPriority::Core,
                         );
                     }
-                    break;
+                    issuance_waiting = true;
+                    continue;
                 }
                 issuance = self
                     .account

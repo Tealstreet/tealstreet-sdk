@@ -451,7 +451,9 @@ work only when debt plus outstanding reserved work leaves two seconds below
 the existing 48-second normal/bulk ceiling. This staging neither charges nor
 replaces physical admission; its classes, 429 floor and budgets remain unchanged.
 
-Core account reads retain precedence over other queued account work. Critical,
+Core account reads retain precedence over other queued account work. A read
+waiting for issuance holds back only other staged reads; the same engine's
+candle, history and exempt reads still dispatch into the reserved headroom. Critical,
 fence and live builder-approval reads bypass this staging, and every DEX still participates in the
 reconciliation cover. Once issued, each background read keeps its existing
 20-second deadline. Slots release on completion or host retirement, with bounded
