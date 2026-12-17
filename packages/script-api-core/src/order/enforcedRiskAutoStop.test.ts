@@ -848,11 +848,12 @@ it('omits the floor notice when the entry already requires the same stop tick', 
 });
 
 it.each([
-  { maxLoss: 2.02, unrestrictedSize: 1, attributedFloor: undefined },
-  { maxLoss: 2.6, unrestrictedSize: 2, attributedFloor: 0.5 },
+  { maxLoss: 2.02, requestedSize: 100, unrestrictedSize: 1, attributedFloor: undefined },
+  { maxLoss: 2.02, requestedSize: 1.5, unrestrictedSize: 1.5, attributedFloor: undefined },
+  { maxLoss: 2.6, requestedSize: 100, unrestrictedSize: 2, attributedFloor: 0.5 },
 ])(
-  'attributes the floor cap only when more lots fit without it at max loss $maxLoss',
-  ({ maxLoss, unrestrictedSize, attributedFloor }) => {
+  'attributes the floor cap only when more lots fit without it at max loss $maxLoss and size $requestedSize',
+  ({ maxLoss, requestedSize, unrestrictedSize, attributedFloor }) => {
     const book = enforcedRiskBook({
       ...kept(Long, 1, 100),
       referencePrice: 100,
@@ -860,7 +861,7 @@ it.each([
       bufferBps: 0,
     });
     const zeroFeeBook = { ...book, lotStep: 1, ctx: { ...book.ctx, market: { ...book.ctx.market, takerFee: 0 } } };
-    const legs = [{ price: 101, nativeSize: 100, marketFilled: true }];
+    const legs = [{ price: 101, nativeSize: requestedSize, marketFilled: true }];
     const result = autoStopOpening(zeroFeeBook, Long, legs);
     expect(result).toMatchObject({ kind: 'price', sentSize: 1, price: 99.5 });
     if (result.kind !== 'price') throw new Error('expected a sized add');
