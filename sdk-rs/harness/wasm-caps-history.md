@@ -7,6 +7,21 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-17 — #4391 raises the combined cap
+
+Both [combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49957072649/job/153983675501)
+and [replay combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49957072649/job/153983675447)
+exceeded the previous cap at the initial head. The pinned build at repaired head
+`328391da0ca20d309a6ee3756c9b74d243387fd4` measured 19807651 B for both web
+and Node (identical SHA-256
+`cafc8eacf79101a4d1e91f933922f26a4fa17bbbd17d3c48a67fad3e3b76d62c`).
+It used Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132. The cap below adds
+the Rule 17 reserve of 10240 B and rounds up to KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19807651 | 19781632 | 19818496 |
+
 ## 2026-12-17 — #4391 raises the Bitunix family cap
 
 The position TP/SL null-ID acknowledgement reconciliation (TEAL-808) links a
