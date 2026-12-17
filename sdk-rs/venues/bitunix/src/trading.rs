@@ -1920,6 +1920,7 @@ impl BitunixFutures {
                 job.active_position = Some(PositionWrite {
                     position_id: target.position_id.clone(),
                     expected_id: target.expected_id().map(str::to_owned),
+                    previous_expected_id: None,
                     overlap: overlapping,
                     private_conflict: false,
                     awaiting_readback: false,
@@ -2736,6 +2737,7 @@ impl BitunixFutures {
                 if let Some(active) = &mut live.job.active_position {
                     active.witness = None;
                     active.private_conflict = false;
+                    active.previous_expected_id = active.expected_id.take();
                     active.expected_id = target.expected_id().map(str::to_owned);
                     active.awaiting_readback = false;
                 }
@@ -3369,10 +3371,9 @@ impl BitunixFutures {
                 continue;
             };
             let raw = row.order_id.as_ref();
-            if row.symbol.is_empty()
-                && row.event == "CLOSE"
-                && active.expected_id.as_deref() == Some(raw)
-            {
+            let trusted_id = active.expected_id.as_deref() == Some(raw)
+                || active.previous_expected_id.as_deref() == Some(raw);
+            if row.symbol.is_empty() && trusted_id && crate::account::terminal_tpsl_close(row) {
                 self.account.terminal.insert(raw.to_owned(), cx.now);
                 self.account.full_position_ids.remove(raw);
             }
@@ -3381,7 +3382,7 @@ impl BitunixFutures {
                     .telemetry_request
                     .is_some_and(|id| cx.http_was_released(id));
             if active.position_id != row.position_id.as_ref()
-                && active.expected_id.as_deref() != Some(row.order_id.as_ref())
+                && !trusted_id
                 && !active
                     .witness
                     .as_ref()
@@ -3392,6 +3393,10 @@ impl BitunixFutures {
             if follows_release
                 && active.position_id == row.position_id.as_ref()
                 && !row.symbol.is_empty()
+                && active
+                    .previous_expected_id
+                    .as_deref()
+                    .is_none_or(|id| id != raw || active.expected_id.as_deref() == Some(raw))
                 && row.kind.eq_ignore_ascii_case("POSITION_TPSL")
                 && row.order_status.eq_ignore_ascii_case("NEW")
                 && matches!(row.event.as_ref(), "CREATE" | "UPDATE")
@@ -3451,7 +3456,9 @@ impl BitunixFutures {
                                     .get(&order.id)
                                     .is_some_and(|meta| meta.raw_id == raw))
                     });
-                (!terminal).then_some(row)
+                let lost_baseline = active.previous_expected_id.as_deref() == Some(raw)
+                    && active.expected_id.as_deref() != Some(raw);
+                (!terminal && !lost_baseline).then_some(row)
             });
         if let Some(mut row) = row {
             let raw = row.order_id.to_string();
@@ -3612,6 +3619,7 @@ struct NumericSuccess {
 struct PositionWrite {
     position_id: String,
     expected_id: Option<String>,
+    previous_expected_id: Option<String>,
     overlap: bool,
     private_conflict: bool,
     awaiting_readback: bool,

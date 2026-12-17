@@ -318,6 +318,14 @@ pub fn known_tif(s: &str) -> Option<TimeInForce> {
         _ => None,
     }
 }
+pub(crate) fn terminal_tpsl_close(row: &OrderRow<'_>) -> bool {
+    row.event == "CLOSE"
+        && matches!(
+            row.order_status.as_ref(),
+            "CANCELED" | "SYSTEM_CANCELED" | "FILLED" | "FAILED"
+        )
+}
+
 pub fn trigger(s: &str) -> StopTriggerType {
     if s.to_ascii_uppercase().starts_with("LAST") {
         StopTriggerType::LastPrice
@@ -1902,16 +1910,6 @@ impl BitunixFutures {
                 let tpsl = m.ch == "tpsl";
                 if let Ok(o) = serde_json::from_str::<OrderRow<'_>>(text) {
                     let raw = o.order_id.as_ref();
-                    if raw.is_empty() || o.symbol.is_empty() {
-                        if tpsl && !raw.is_empty() {
-                            self.observe_position_protection(cx, &o);
-                        }
-                        self.observe_order(cx, tpsl, order_identity(text), false);
-                        self.account.generations[2] += 1;
-                        self.debounce(cx, Axis::Orders);
-                        row_skipped(cx, Level::Warn, "Bitunix order event missing identity");
-                        return;
-                    }
                     let emitted = self.account.filled.get(raw).map_or(0.0, |v| v.0);
                     let (filled, updated, closed) = cx
                         .store
@@ -1964,8 +1962,19 @@ impl BitunixFutures {
                         self.debounce(cx, Axis::Orders);
                         return;
                     }
-                    if tpsl && !stale_timestamp {
+                    if tpsl && !raw.is_empty() && !stale_timestamp {
                         self.observe_position_protection(cx, &o);
+                    }
+                    if raw.is_empty() || o.symbol.is_empty() {
+                        self.observe_order(cx, tpsl, order_identity(text), false);
+                        self.account.generations[2] += 1;
+                        self.debounce(cx, Axis::Orders);
+                        row_skipped(cx, Level::Warn, "Bitunix order event missing identity");
+                        return;
+                    }
+                    if tpsl && o.event == "CLOSE" && !terminal_tpsl_close(&o) {
+                        self.debounce(cx, Axis::Orders);
+                        return;
                     }
                     // Capture the reconciled parent before CREATE can synthesize defaults.
                     let execution_parent = cx

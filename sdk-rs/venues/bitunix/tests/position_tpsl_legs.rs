@@ -659,30 +659,53 @@ fn full_position_placement_requires_native_identity_in_direct_ack() {
 
 #[test]
 fn sparse_private_close_survives_signature_refusal_and_replacement() {
-    let (mut e, socket) = with_full_stop(true);
-    let mut tp = protection(OrderType::TakeProfit, 90000.0);
-    tp.tp_trigger_type = Some(StopTriggerType::MarkPrice);
-    let write = place(&mut e, 109, tp, SL_ONLY);
-    event(
-        &mut e,
-        socket,
-        r#"{"ch":"tpsl","data":{"event":"CLOSE","orderId":"pos-tpsl","status":"CANCELED"}}"#,
-    );
-    reply(&mut e, write.id, r#"{"code":10007,"msg":"expired"}"#);
-    let replacement = requests(&mut e)
-        .into_iter()
-        .find(|r| r.url.ends_with("/tpsl/position/place_order"))
-        .unwrap();
-    let actions = settle_null_id(
-        &mut e,
-        replacement,
-        109,
-        &BOTH
-            .replace(
-                r#""symbol":"BTCUSDT""#,
-                r#""symbol":"BTCUSDT","type":"POSITION_TPSL","status":"NEW","side":"BUY""#,
-            )
-            .replace(r#""0.01""#, r#""0""#),
-    );
-    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 109, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    for (status, after_resign, mtime, unknown) in [
+        ("CANCELED", false, "", true),
+        ("SYSTEM_CANCELED", true, "", true),
+        ("NEW", false, "", false),
+        ("CANCELED", true, r#","mtime":"1""#, false),
+    ] {
+        let (mut e, socket) = with_full_stop(true);
+        let mut tp = protection(OrderType::TakeProfit, 90000.0);
+        tp.tp_trigger_type = Some(StopTriggerType::MarkPrice);
+        let baseline = SL_ONLY.replace(r#""slPrice":"#, r#""mtime":"1000","slPrice":"#);
+        let write = place(&mut e, 109, tp, &baseline);
+        let close = format!(
+            r#"{{"ch":"tpsl","data":{{"event":"CLOSE","orderId":"pos-tpsl","status":"{status}"{mtime}}}}}"#
+        );
+        if !after_resign {
+            event(&mut e, socket, &close);
+        }
+        reply(&mut e, write.id, r#"{"code":10007,"msg":"expired"}"#);
+        let replacement = requests(&mut e)
+            .into_iter()
+            .find(|r| r.url.ends_with("/tpsl/position/place_order"))
+            .unwrap();
+        if after_resign {
+            if !mtime.is_empty() {
+                assert!(e.store().order("pos-tpsl").unwrap().last_update > 1.0);
+            }
+            event(&mut e, socket, &close);
+        }
+        let actions = settle_null_id(
+            &mut e,
+            replacement,
+            109,
+            &BOTH
+                .replace(
+                    r#""symbol":"BTCUSDT""#,
+                    r#""symbol":"BTCUSDT","type":"POSITION_TPSL","status":"NEW","side":"BUY""#,
+                )
+                .replace(r#""0.01""#, r#""0""#),
+        );
+        assert_eq!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 109, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), unknown, "{status} {mtime} {after_resign}: {actions:?}");
+        assert_eq!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(safe_cex_engine::Notice::CommandDone { command: 109, .. })
+            )),
+            !unknown,
+            "{actions:?}"
+        );
+    }
 }
