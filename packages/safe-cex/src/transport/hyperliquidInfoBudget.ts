@@ -416,12 +416,15 @@ class IndexedSpendStorage {
                 const at = cursor.value?.touchedAt;
                 const now = Date.now();
                 const live = normalizedSpend(cursor.value);
-                const validTouch = Number.isFinite(at) && at <= now && at > now - BUCKET_WINDOW_MS;
                 const marker = truncationExpiry(live.spendTruncatedUntil, now);
-                if ((!validTouch && marker === undefined) || (!live.spend?.length && marker === undefined)) cursor.delete();
+                let newest: number | undefined;
+                for (const row of live.spend ?? []) newest = Math.max(newest ?? row.at, row.at);
+                const retainedAt = newest ?? (marker === undefined ? undefined : Math.min(now, marker - BUCKET_WINDOW_MS));
+                if (retainedAt === undefined) cursor.delete();
                 else {
-                  const retainedAt = validTouch ? at : Math.min(now, marker! - BUCKET_WINDOW_MS);
-                  if (!validTouch) cursor.update({ ...live, touchedAt: retainedAt });
+                  if (at !== retainedAt || cursor.value?.spend?.length !== live.spend?.length ||
+                      cursor.value?.spendTruncatedUntil !== live.spendTruncatedUntil)
+                    cursor.update({ ...live, touchedAt: retainedAt });
                   retained.push({ key: cursor.key, at: retainedAt });
                 }
                 cursor.continue();

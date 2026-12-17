@@ -3096,7 +3096,7 @@ describe('storage recovery and refusal diagnostics', () => {
     const tx = db.transaction('spend', 'readwrite');
     for (let i = 0; i < 64; i++) tx.objectStore('spend').put({
       touchedAt: Date.now() + (i % 2 ? 86_400_000 : 0),
-      spend: [{ id: `invalid:${i}`, at: Date.now(), owner: 'public-only', readClass: 'normal', engine: 'invalid:1', count: i % 2 ? 1 : 99, weight: 2, ms: 120 }],
+      spend: [{ id: `invalid:${i}`, at: Date.now() + (i % 2 ? 86_400_000 : 0), owner: 'public-only', readClass: 'normal', engine: 'invalid:1', count: i % 2 ? 1 : 99, weight: 2, ms: 120 }],
     }, `old-${i}`);
     await new Promise<void>((resolve) => { tx.oncomplete = () => resolve(); });
     const budget = new budgetModule.HyperliquidInfoBudget(backend);
@@ -3233,6 +3233,37 @@ describe('storage recovery and refusal diagnostics', () => {
       catch (error) { vi.setSystemTime(Date.now() - 300_001); throw error; }
     } });
     await expect(budget.wait(ORIGIN, '{}', Date.now() + 90, signal())).rejects.toMatchObject({ admission: { info_spend_truncated: false } });
+  });
+
+  it.each([false, true])('ranks a rolled-back peer by its newest live handoff independently of marker expiry: marker=%s', async (withMarker) => {
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    await backend.readSpend(ORIGIN);
+    const db = (backend as unknown as { diagnostics: { database: IDBDatabase } }).diagnostics.database;
+    const at = Date.now();
+    const peer = 'https://mixed-peer.example';
+    const row = (id: number, timestamp: number) => ({ id: `peer:${id}`, engine: 'peer:1', owner: 'public-only', readClass: 'normal', count: 1, weight: 2, ms: 120, at: timestamp });
+    const live = row(1, at - 1000);
+    const future = row(2, at);
+    const marker = withMarker ? at + 10_000 : undefined;
+    const tx = db.transaction('spend', 'readwrite');
+    tx.objectStore('spend').put({ touchedAt: at, spendTruncatedUntil: marker, spend: [live, future] }, peer);
+    await new Promise<void>((resolve) => { tx.oncomplete = () => resolve(); });
+    vi.setSystemTime(at - 500);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    const sweep = async () => {
+      const grant = await budget.wait(ORIGIN, '{}', Date.now() + 20_000, signal());
+      await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+      await backend.readSpend(ORIGIN);
+      const read = db.transaction('spend').objectStore('spend').get(peer);
+      return new Promise<{ spend: object[]; touchedAt: number; spendTruncatedUntil?: number }>((resolve) => { read.onsuccess = () => resolve(read.result); });
+    };
+    expect(await sweep()).toMatchObject({ spend: [live], touchedAt: live.at });
+    vi.setSystemTime(at + 10_000);
+    expect(await sweep()).toMatchObject({ spend: [live], touchedAt: live.at });
+    vi.setSystemTime(live.at + 59_999);
+    expect(await sweep()).toMatchObject({ spend: [live], touchedAt: live.at });
+    vi.setSystemTime(live.at + 60_000);
+    expect(await sweep()).toBeUndefined();
   });
 
 });
