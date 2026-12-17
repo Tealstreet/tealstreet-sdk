@@ -596,6 +596,83 @@ describe('a public read waiting on a tunnel that is failing', () => {
     }
   });
 
+  /** Runs `body` with fake timers and quiet consoles; a readiness-stuck tunnel socket by default. */
+  const stuckTunnel = async (body: (warn: ReturnType<typeof vi.spyOn>) => Promise<void>) => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      tunnelSocket.open = false;
+      await body(warn);
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+      vi.useRealTimers();
+    }
+  };
+  const expectRefusedAtCap = async (
+    exchange: 'bybitdemo' | 'binancespot',
+    packet: ReturnType<typeof demoInstruments> & { requestClass?: string },
+  ) => {
+    const { raw, dispatched } = rawTransport();
+    const route = createEngineTransport(
+      exchange,
+      { key: 'fixture-key', secret: 'fixture-secret', transport: tealstreetTransport, tealstreetTunnel: true },
+      raw,
+    );
+    const outcome = Promise.resolve(route.prepareHttp!(packet as never)).then(
+      () => 'prepared',
+      (reason: Error) => reason.message,
+    );
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(await outcome).toMatch(/timed out/);
+    expect(raw.prepareHttp).not.toHaveBeenCalled();
+    expect(dispatched).toHaveLength(0);
+    route.dispose!();
+  };
+
+  it('fails a Binance Spot public read whose proxy route is the public CORS proxy, not the fleet', () =>
+    stuckTunnel(async (warn) => {
+      await expectRefusedAtCap('binancespot', {
+        ...demoInstruments(18),
+        url: 'https://api.binance.com/api/v3/exchangeInfo',
+      });
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('moves to the HTTP proxy'));
+    }));
+
+  it.each([
+    { label: 'a POST', method: 'POST', requestClass: undefined },
+    { label: 'a GET hinted orderWrite', method: 'GET', requestClass: 'orderWrite' },
+  ])('fails $label carrying public intent rather than moving it to the proxy', ({ method, requestClass }) =>
+    stuckTunnel(async (warn) => {
+      await expectRefusedAtCap('bybitdemo', {
+        ...demoInstruments(19),
+        method,
+        ...(requestClass ? { requestClass } : {}),
+      });
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('moves to the HTTP proxy'));
+    }),
+  );
+
+  it('prepares on the fleet route it validated, resolving the proxy route once', () =>
+    stuckTunnel(async () => {
+      const rest = vi.spyOn(tealstreetTransport, 'rest');
+      try {
+        const { raw, dispatched } = rawTransport();
+        const route = bybitDemoTunnel(raw);
+        const original = demoInstruments(20);
+        const preparing = Promise.resolve(route.prepareHttp!(original));
+        await vi.advanceTimersByTimeAsync(30_100);
+        await (await preparing).bind(original).dispatch();
+        const proxyResolutions = rest.mock.calls.filter(([input]) => input.options.tealstreetProxy === true);
+        expect(proxyResolutions).toHaveLength(1);
+        expect(dispatched.map((request) => request.url)).toEqual([`${PROXY}${original.url}`]);
+        route.dispose!();
+      } finally {
+        rest.mockRestore();
+      }
+    }));
+
   it('fails a signed read whose tunnel readiness runs out, sending nothing through the proxy', async () => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);

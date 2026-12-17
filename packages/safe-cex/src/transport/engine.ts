@@ -507,7 +507,10 @@ const untilAborted = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =
 /** Reports HTTP preparation, relay or proxy-authorization failure once per streak; an accepted response ends it. */
 /** A public read's tunnel readiness ran out before anything was sent; it re-prepares on the proxy. */
 class TunnelReadinessReroute extends Error {
-  constructor(readonly readiness: TradeTunnelReadinessError) {
+  constructor(
+    readonly readiness: TradeTunnelReadinessError,
+    readonly route: RestTransport,
+  ) {
     super(readiness.message);
     this.name = 'TunnelReadinessReroute';
   }
@@ -744,9 +747,14 @@ const httpTransport = (
   };
   /**
    * `rerouted` re-prepares an abandoned tunnel preparation on the proxy, within its original deadline.
-   * `onReadiness` lets a tunnel preparation whose readiness cap ran out ask for that re-preparation.
+   * `onReadiness` lets a tunnel preparation whose readiness cap ran out ask for that re-preparation,
+   * which then takes the fleet route validated at that moment rather than resolving another.
    */
-  type Reroute = { abandon?: AbortSignal; rerouted?: { startedAt: number }; onReadiness?: boolean };
+  type Reroute = {
+    abandon?: AbortSignal;
+    rerouted?: { startedAt: number; route?: RestTransport };
+    onReadiness?: boolean;
+  };
   const prepare = async (request: Request, intent?: CredentialIntent, reroute: Reroute = {}): Promise<PreparedHttp> => {
     if (disposed) throw new Error('Engine transport disposed');
     const note = (stage: HttpPreparationStage, route?: 'direct' | 'proxy' | 'tunnel') => {
@@ -756,17 +764,28 @@ const httpTransport = (
     note('route_resolve');
     let proxyRoute: RestTransport | undefined;
     try {
-      proxyRoute = tunnelProxyRoute(request, intent, reroute.rerouted !== undefined);
+      proxyRoute = reroute.rerouted?.route ?? tunnelProxyRoute(request, intent, reroute.rerouted !== undefined);
     } catch {
       proxyRoute = undefined;
     }
     const tunnelAdapter = proxyRoute ? undefined : adapter;
-    // Only a fleet-forwarded proxy route qualifies; Binance Futures' public reads may resolve direct.
-    const proxyRouteNow = () => {
+    // A read the tunnel never readied may leave only for the trading fleet's own proxy endpoint:
+    // never direct (Binance Futures public reads) or the public CORS proxy (Binance Spot's).
+    const fleetProxyRoute = (): RestTransport | undefined => {
+      if (!isGet(request.method) || requestClass(request.method, request.url, request.requestClass) === 'orderWrite')
+        return undefined;
       try {
-        return tunnelProxyRoute(request, intent, true)?.proxied === true && proxyFleetForwards(request.url);
+        const route = tunnelProxyRoute(request, intent, true);
+        const fleet = proxyRouting?.restProxyHost;
+        return route?.proxied &&
+          fleet &&
+          fleet !== provider.publicCorsProxy() &&
+          route.baseURL === `${fleet}/${request.url}` &&
+          proxyFleetForwards(request.url)
+          ? route
+          : undefined;
       } catch {
-        return false;
+        return undefined;
       }
     };
     let failoverRoute: RestTransport | undefined;
@@ -1462,15 +1481,15 @@ const httpTransport = (
             `[${exchange}] Local catalogue coordination failed; the public catalogue request was not sent`,
             'catalogue_coordination',
           );
-        else if (
-          reroute.onReadiness &&
-          error instanceof TradeTunnelReadinessError &&
-          remaining() > 0 &&
-          proxyRouteNow()
-        ) {
-          diagnosticConsole.warn(`[${exchange}] ${error.message}; the public read moves to the HTTP proxy`);
-          throw new TunnelReadinessReroute(error);
-        } else reportRelayFailure(exchange, error, proxyAuthorization);
+        else {
+          const readiness = error instanceof TradeTunnelReadinessError ? error : undefined;
+          const fleetRoute = reroute.onReadiness && readiness && remaining() > 0 ? fleetProxyRoute() : undefined;
+          if (readiness && fleetRoute) {
+            diagnosticConsole.warn(`[${exchange}] ${readiness.message}; the public read moves to the HTTP proxy`);
+            throw new TunnelReadinessReroute(readiness, fleetRoute);
+          }
+          reportRelayFailure(exchange, error, proxyAuthorization);
+        }
       }
       if (intent !== undefined && error instanceof TradeTunnelTimeoutError) throw timeoutError();
       throw error;
@@ -1496,9 +1515,9 @@ const httpTransport = (
       },
       (error) => {
         stop();
-        const reroute = abandon.signal.aborted || error instanceof TunnelReadinessReroute;
-        if (!reroute || disposed || request.signal?.aborted) throw error;
-        return prepare(request, 'public', { rerouted: { startedAt } });
+        const fleetRoute = error instanceof TunnelReadinessReroute ? error.route : undefined;
+        if ((!abandon.signal.aborted && !fleetRoute) || disposed || request.signal?.aborted) throw error;
+        return prepare(request, 'public', { rerouted: { startedAt, route: fleetRoute } });
       },
     );
   };
