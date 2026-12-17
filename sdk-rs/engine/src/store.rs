@@ -980,8 +980,11 @@ impl Store {
     }
 
     #[cfg(feature = "order-locks")]
-    pub(crate) fn last_orders_mutation(&self) -> u64 {
-        self.read_covers.last_mutation()
+    pub(crate) fn orders_coverage_revision(&self, symbol: Option<&str>) -> u64 {
+        symbol.map_or_else(
+            || self.read_covers.last_mutation(),
+            |symbol| self.read_covers.symbol_revision(symbol),
+        )
     }
 
     /// Commit one read's rows for `scope`, atomically with the cover it proves.

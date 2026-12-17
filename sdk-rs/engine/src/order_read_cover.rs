@@ -156,6 +156,15 @@ impl Covers {
         self.last_mutation
     }
 
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn symbol_revision(&self, symbol: &str) -> u64 {
+        self.symbols
+            .get(symbol)
+            .copied()
+            .unwrap_or_default()
+            .max(self.full)
+    }
+
     /// The sequence a read released now records.
     pub(crate) fn sequence(&self) -> u64 {
         self.clock

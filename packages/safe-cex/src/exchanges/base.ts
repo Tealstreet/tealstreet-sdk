@@ -1846,25 +1846,28 @@ export class BaseExchange implements Exchange {
   }
 
   private applyDisplayWorkerFrame(buffer: ArrayBuffer, recover: boolean, snapshot: boolean): boolean {
+    const recoveringSections = this.workerFrameRejectedSections.size > 0;
     const accepted = this.store.withOrdersReadProof(
       () => this.applyWorkerFrameBuffer(buffer, recover, snapshot).displayAccepted,
     );
-    if (accepted) this.settleWorkerFrameRecovery();
+    if (accepted) this.settleWorkerFrameRecovery(recoveringSections);
     return accepted;
   }
 
-  protected settleWorkerFrameRecovery(): void {
-    if (
-      this.workerFrameRecoveryAttempts === 0 ||
-      this.workerFrameRejectedSections.size > 0 ||
-      this.store.needsOrdersProofSnapshot
-    ) return;
+  protected settleWorkerFrameRecovery(recoveredSections = false): void {
+    if (this.workerFrameRecoveryAttempts === 0 || this.workerFrameRejectedSections.size > 0) return;
+    const needsProof = this.store.needsOrdersProofSnapshot;
+    if (needsProof && (!recoveredSections || this.workerFrameRecoveryPending)) return;
     clearTimeout(this.workerFrameRecoveryTimer);
     this.workerFrameRecoveryTimer = undefined;
-    this.workerFrameRecoveryQueued = false;
     this.workerFrameRecoveryAttempts = 0;
     this.workerFrameRecoveryAt = 0;
-    this.workerFrameRecoveryRevision++;
+    if (needsProof) {
+      this.requestWorkerFrameRecovery();
+    } else {
+      this.workerFrameRecoveryQueued = false;
+      this.workerFrameRecoveryRevision++;
+    }
   }
 
   protected applyWorkerFrameBuffer(

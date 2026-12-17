@@ -1908,7 +1908,7 @@ struct RefreshRead {
     /// read lands only once every key has.
     keys: Vec<String>,
     mutation_at_first_commit: Option<u64>,
-    symbols: Vec<String>,
+    symbols: Vec<(String, u64)>,
     /// Symbols a commit refused (the stream changed them after the release);
     /// `refused_all` when a whole scope was refused.
     refused: Vec<String>,
@@ -2009,7 +2009,7 @@ impl OrdersRefresh {
         scope: crate::order_read_cover::OrderReadScope<'_>,
         refused: Option<&[String]>,
         unproven: &[String],
-        last_mutation: u64,
+        revision: impl Fn(Option<&str>) -> u64,
     ) -> Option<(Option<Vec<String>>, f64)> {
         use crate::order_read_cover::OrderReadScope;
         let read = self.in_flight.as_mut().filter(|read| read.epoch <= epoch)?;
@@ -2022,16 +2022,24 @@ impl OrdersRefresh {
                 return None;
             }
             for &symbol in symbols {
-                if !read.symbols.iter().any(|landed| landed == symbol) {
-                    read.symbols.push(symbol.to_owned());
+                if !read.symbols.iter().any(|(landed, _)| landed == symbol) {
+                    read.symbols
+                        .push((symbol.to_owned(), revision(Some(symbol))));
+                }
+                if refused.is_none() || unproven.iter().any(|row| row.is_empty() || row == symbol) {
+                    read.refused.push(symbol.to_owned());
                 }
             }
         }
-        let first_mutation = *read.mutation_at_first_commit.get_or_insert(last_mutation);
-        read.refused_all |= first_mutation != last_mutation;
-        read.unproven |= !unproven.is_empty();
+        let account_landed = matches!(scope, OrderReadScope::Account { .. });
+        if account_landed {
+            let last_mutation = revision(None);
+            let first_mutation = *read.mutation_at_first_commit.get_or_insert(last_mutation);
+            read.refused_all |= first_mutation != last_mutation || refused.is_none();
+            read.unproven |= !unproven.is_empty();
+        }
         match refused {
-            None => read.refused_all = true,
+            None => {}
             Some(refused) => {
                 for symbol in refused {
                     if !read.refused.contains(symbol) {
@@ -2053,23 +2061,33 @@ impl OrdersRefresh {
                 return None;
             }
         }
-        let account_landed = matches!(scope, OrderReadScope::Account { .. });
         if !account_landed
-            && !read
-                .scope
-                .as_ref()
-                .is_some_and(|asked| asked.iter().all(|symbol| read.symbols.contains(symbol)))
+            && !read.scope.as_ref().is_some_and(|asked| {
+                asked
+                    .iter()
+                    .all(|symbol| read.symbols.iter().any(|(landed, _)| landed == symbol))
+            })
         {
             return None;
         }
-        let read = self.in_flight.take().expect("checked above");
+        let mut read = self.in_flight.take().expect("checked above");
+        if !account_landed {
+            read.refused.extend(
+                read.symbols
+                    .iter()
+                    .filter(|(symbol, committed)| revision(Some(symbol)) != *committed)
+                    .map(|(symbol, _)| symbol.clone()),
+            );
+        }
         let clean = !read.unproven && !read.refused_all && read.refused.is_empty();
         if clean
             && self.pending.as_ref().is_some_and(|(asked, pending)| {
                 *asked <= read.released
                     && (account_landed
                         || pending.as_ref().is_some_and(|symbols| {
-                            symbols.iter().all(|symbol| read.symbols.contains(symbol))
+                            symbols.iter().all(|symbol| {
+                                read.symbols.iter().any(|(landed, _)| landed == symbol)
+                            })
                         }))
             })
         {
@@ -2083,10 +2101,13 @@ impl OrdersRefresh {
             if read.refused_all || read.unproven || (account_landed && !read.refused.is_empty()) {
                 scope
             } else {
-                let refused = read.refused.into_iter();
                 let owed: Vec<String> = match &scope {
-                    None => refused.collect(),
-                    Some(asked) => refused.filter(|symbol| asked.contains(symbol)).collect(),
+                    None => read.refused,
+                    Some(asked) => asked
+                        .iter()
+                        .filter(|symbol| read.refused.contains(symbol))
+                        .cloned()
+                        .collect(),
                 };
                 if owed.is_empty() {
                     return None;
@@ -3895,14 +3916,12 @@ impl<P> Cx<'_, P> {
         unproven: &[String],
     ) {
         let core = &mut self.io.core;
-        if let Some((owed, not_before)) = core.orders_refresh.landed(
-            read.epoch,
-            read.sent,
-            scope,
-            refused,
-            unproven,
-            self.store.last_orders_mutation(),
-        ) {
+        if let Some((owed, not_before)) =
+            core.orders_refresh
+                .landed(read.epoch, read.sent, scope, refused, unproven, |symbol| {
+                    self.store.orders_coverage_revision(symbol)
+                })
+        {
             let epoch = core.order_locks.advance();
             core.orders_refresh.demand(epoch, owed, not_before);
         }
