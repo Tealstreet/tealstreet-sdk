@@ -475,7 +475,7 @@ it('a candle read on the same engine dispatches while staged account reads wait 
   const { WasmEngine } = await loadNodeEngine();
   vi.resetModules();
   const { createEngineTransport } = await import('./engine');
-  const key = '0x7e5f4552091a69125d5dfcb7b8c2659029395bdf';
+  const address = '0x7e5f4552091a69125d5dfcb7b8c2659029395bdf';
   const store = new FrameStore();
   const sends: Array<{ type: string; readClass?: HttpPacket['readClass'] }> = [];
   const issuanceWaits: boolean[] = [];
@@ -505,7 +505,7 @@ it('a candle read on the same engine dispatches while staged account reads wait 
       return { close() {}, send() {} };
     },
   };
-  const transport = createEngineTransport('hyperliquid', { key, secret: '' }, raw);
+  const transport = createEngineTransport('hyperliquid', { key: address, secret: '' }, raw);
   // Shared headroom never frees up, so every staged account read keeps waiting.
   transport.backgroundReadAdmission = (_url, _weight, core) => {
     issuanceWaits.push(core);
@@ -513,7 +513,7 @@ it('a candle read on the same engine dispatches while staged account reads wait 
   };
   transports.push(transport);
   const host = new EngineHost(
-    new WasmEngine('hyperliquid', JSON.stringify({ key, secret: '0x' + '0'.repeat(63) + '1' })),
+    new WasmEngine('hyperliquid', JSON.stringify({ key: address, secret: '0x' + '0'.repeat(63) + '1' })),
     transport,
     { onFrame: (buffer) => store.apply(new Frame(buffer)) },
     { ownsEngine: true },
