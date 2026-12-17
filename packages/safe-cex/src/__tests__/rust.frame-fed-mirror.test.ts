@@ -9,6 +9,7 @@ import type { ExchangeMetadataWorkerType } from '../webworker/ExchangeMetadataWo
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
+import { SECTION } from '@tealstreet/safe-cex-wasm/wire';
 import visibleCancelOrder from '../../../../sdk-rs/engine/tests/fixtures/visible-cancel-order.json';
 import {
   PAGE_MARKETS_LOADING,
@@ -1095,34 +1096,58 @@ describe('frame-fed main-thread mirror', () => {
     }
   });
 
-  it.each(['stream', 'recovery'] as const)(
-    'rejects malformed %s capabilities before either consumer applies rows',
-    async (path) => {
-      const fake = fakeEngine();
-      const original = consumerFrame({ orders: [restingOrder] });
-      const bytes = new Uint8Array(original.byteLength + 16);
-      bytes.set(new Uint8Array(original));
-      const view = new DataView(bytes.buffer);
-      view.setUint16(6, view.getUint16(6, true) + 1, true);
-      view.setUint16(original.byteLength, 19, true);
-      view.setUint32(original.byteLength + 4, 8, true);
-      view.setUint32(original.byteLength + 12, 0xffffffff, true);
-      exchange = mirrorWith(fake, undefined, { fetchEngineSnapshot: { frame: bytes.buffer } }).exchange;
-      await exchange.frameFedReady;
-      const needsSnapshot = vi.fn();
-      exchange.on('frameFed:needsSnapshot', needsSnapshot);
-      if (path === 'recovery') {
-        expect(exchange.ingestSourceFrame(consumerFrame({ orders: [] }), true)).toBe(true);
-        expect(exchange.ingestSourceFrame(new ArrayBuffer(0), false)).toBe(false);
-        await vi.waitFor(() => expect(needsSnapshot).toHaveBeenCalledTimes(2));
-        expect(fake.applied).toHaveLength(1);
-      } else {
-        expect(exchange.ingestSourceFrame(bytes.buffer, true)).toBe(false);
-        expect(fake.applied).toHaveLength(0);
-      }
-      expect(exchange.store.orders).toEqual([]);
-    },
-  );
+  it.each([
+    ['stream', 'malformed capabilities'],
+    ['recovery', 'malformed capabilities'],
+    ['stream', 'duplicate capabilities'],
+    ['recovery', 'duplicate capabilities'],
+    ['stream', 'duplicate status'],
+    ['recovery', 'duplicate status'],
+    ['stream', 'malformed account marker'],
+    ['recovery', 'malformed account marker'],
+    ['stream', 'duplicate account marker'],
+    ['recovery', 'duplicate account marker'],
+    ['stream', 'non-finite time'],
+    ['recovery', 'non-finite time'],
+  ])('rejects %s frames with %s before either consumer applies rows', async (path, defect) => {
+    const fake = fakeEngine();
+    const original = consumerFrame({ orders: [restingOrder] });
+    const duplicate = defect.startsWith('duplicate');
+    const metadataKind = defect.endsWith('account marker')
+      ? SECTION.ACCOUNT_READ
+      : defect === 'duplicate status'
+        ? SECTION.STATUS
+        : SECTION.CAPABILITIES;
+    const payloadLength = metadataKind === SECTION.STATUS ? 16 : defect === 'duplicate account marker' ? 0 : 8;
+    const sectionLength = 8 + payloadLength;
+    const count = defect === 'non-finite time' ? 0 : duplicate ? 2 : 1;
+    const bytes = new Uint8Array(original.byteLength + count * sectionLength);
+    bytes.set(new Uint8Array(original));
+    const view = new DataView(bytes.buffer);
+    view.setUint16(6, view.getUint16(6, true) + count, true);
+    if (count === 0) view.setFloat64(8, NaN, true);
+    for (let index = 0; index < count; index++) {
+      const offset = original.byteLength + index * sectionLength;
+      view.setUint16(offset, metadataKind, true);
+      view.setUint32(offset + 4, payloadLength, true);
+      if (defect === 'malformed capabilities') view.setUint32(offset + 12, 0xffffffff, true);
+      else if (index === 1 && payloadLength > 0) view.setUint32(offset + 8, 1, true);
+    }
+    exchange = mirrorWith(fake, undefined, { fetchEngineSnapshot: { frame: bytes.buffer } }).exchange;
+    await exchange.frameFedReady;
+    const needsSnapshot = vi.fn();
+    exchange.on('frameFed:needsSnapshot', needsSnapshot);
+    if (path === 'recovery') {
+      expect(exchange.ingestSourceFrame(consumerFrame({ orders: [] }), true)).toBe(true);
+      expect(exchange.ingestSourceFrame(new ArrayBuffer(0), false)).toBe(false);
+      await vi.waitFor(() => expect(needsSnapshot).toHaveBeenCalledTimes(2));
+      expect(fake.applied).toHaveLength(1);
+    } else {
+      expect(exchange.ingestSourceFrame(bytes.buffer, true)).toBe(false);
+      expect(fake.applied).toHaveLength(0);
+    }
+    expect(exchange.store.orders).toEqual([]);
+  });
 
   // TEAL-290: a cancel waits, bounded, for the page engine's orders rather than being
   // refused for a row its UI already shows.

@@ -27,7 +27,7 @@ import uniq from 'lodash/uniq';
 import { nanoid } from 'nanoid';
 import { forEachSeries, mapSeries } from 'p-iteration';
 
-import { Frame } from '@tealstreet/safe-cex-wasm/wire';
+import { Frame, SECTION } from '@tealstreet/safe-cex-wasm/wire';
 import { sleep } from '@tealstreet/sleep/src/sleep';
 import { classifiedError, deserializeCommandError, exchangeErrorTags, markErrorReported } from '../commandOutcome';
 import { createApiWithSecondaryKey } from '../createApiWithSecondaryKey';
@@ -1874,9 +1874,16 @@ export class BaseExchange implements Exchange {
     };
     try {
       const decoded = new Frame(buffer);
+      if (!Number.isFinite(decoded.time)) throw new Error('Invalid source frame time');
       this.noteWorkerFrameTime(decoded.time);
+      for (const kind of [SECTION.STATUS, SECTION.CAPABILITIES]) {
+        const sections = decoded.of(kind);
+        sections.next();
+        if (!sections.next().done) throw new Error(`Duplicate source metadata section ${kind}`);
+      }
       const capabilities = decoded.capabilities();
       decoded.status();
+      decoded.accountRead();
       if (display && capabilities) this.adoptEngineCapabilities(capabilities);
       frame = decoded;
     } catch (error) {
