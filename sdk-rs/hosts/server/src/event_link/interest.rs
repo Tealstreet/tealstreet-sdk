@@ -21,7 +21,6 @@ struct Terms {
 
 struct Sent {
     at: Instant,
-    cadence: Duration,
     shape: Shape,
     epoch: String,
     t1: bool,
@@ -32,7 +31,9 @@ struct Sent {
 #[derive(Default)]
 pub(crate) struct Leases {
     terms: HashMap<LeaseKey, Terms>,
-    /// The last frame sent per (owner, account digest), for cadence and change.
+    /// The last frame written per (owner, account digest), for cadence and
+    /// change. Kept while a lease covers the account, whether or not its last
+    /// read answered, so `slow` holds across a read timeout.
     sent: HashMap<(String, String), Sent>,
     /// `slow`: no stream goes faster than this on the current link.
     floor: Duration,
@@ -46,7 +47,9 @@ pub(crate) enum Applied {
 }
 
 impl Leases {
-    pub fn apply(&mut self, interest: &Interest, now: Instant) -> Applied {
+    /// `received` is when the reader took the frame off the socket, so a lease
+    /// queued behind a slow write is not lengthened.
+    pub fn apply(&mut self, interest: &Interest, received: Instant) -> Applied {
         if interest.target != InterestTarget::Stream(AccountKind::Positions) {
             return Applied::Ignored;
         }
@@ -64,7 +67,7 @@ impl Leases {
             Terms {
                 cadence: Duration::from_millis(interest.cadence_ms),
                 t1: interest.t1,
-                expires: now + Duration::from_millis(interest.lease_ms),
+                expires: received + Duration::from_millis(interest.lease_ms),
             },
         );
         Applied::Leased
@@ -91,24 +94,32 @@ impl Leases {
         }
     }
 
-    /// When the earliest sent account's cadence next falls due, so a send is
-    /// not held to the next change-poll tick.
-    pub fn next_due(&self) -> Option<Instant> {
-        self.sent
-            .values()
-            .map(|sent| sent.at + sent.cadence.max(self.floor))
-            .min()
-    }
-
-    /// Whether a live lease still covers this account, and with T1 or not.
-    pub fn eligible(&self, owner: &str, digest: &str) -> Option<bool> {
+    /// The fastest cadence and any T1 among the live leases covering an account.
+    fn covering(&self, owner: &str, digest: &str) -> Option<(Duration, bool)> {
         self.terms
             .iter()
             .filter(|((o, account), _)| {
                 o == owner && account.as_deref().is_none_or(|a| a == digest)
             })
-            .map(|(_, terms)| terms.t1)
-            .reduce(|a, b| a || b)
+            .map(|(_, terms)| (terms.cadence, terms.t1))
+            .reduce(|(a, t), (b, u)| (a.min(b), t || u))
+    }
+
+    /// When the earliest watched account next falls due under the current
+    /// terms and floor, so a send is not held to the next change-poll tick.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.sent
+            .iter()
+            .filter_map(|((owner, digest), sent)| {
+                let (cadence, _) = self.covering(owner, digest)?;
+                Some(sent.at + cadence.max(self.floor))
+            })
+            .min()
+    }
+
+    /// Whether a live lease still covers this account, and with T1 or not.
+    pub fn eligible(&self, owner: &str, digest: &str) -> Option<bool> {
+        self.covering(owner, digest).map(|(_, t1)| t1)
     }
 
     /// Owners with a live lease, each once.
@@ -117,11 +128,24 @@ impl Leases {
         owners.into_iter().cloned().collect()
     }
 
+    /// The accounts `owner`'s leases name, or `None` when one covers them all,
+    /// so the box reads only stores somebody watches.
+    pub fn selection(&self, owner: &str) -> Option<Vec<String>> {
+        let mut digests = Vec::new();
+        for (o, account) in self.terms.keys() {
+            if o == owner {
+                digests.push(account.clone()?);
+            }
+        }
+        Some(digests)
+    }
+
     /// Which of `owner`'s observations to send now, and with T1 or not: at the
-    /// fastest cadence any matching lease asks (never under `slow`), and at
-    /// once on a new epoch, a change of side, size or `loaded`, or T1 turning on.
+    /// fastest cadence any covering lease asks (never under `slow`), and at
+    /// once on a new epoch, a change of side, size or `loaded`, or T1 turning
+    /// on. Nothing is recorded until the frame is written (`record`).
     pub fn due(
-        &mut self,
+        &self,
         owner: &str,
         observations: &[Observation],
         now: Instant,
@@ -129,57 +153,54 @@ impl Leases {
         let mut due = Vec::new();
         for (index, observation) in observations.iter().enumerate() {
             let digest = &observation.account.digest;
-            let matching = self.terms.iter().filter(|((o, account), _)| {
-                o == owner && account.as_ref().is_none_or(|a| a == digest)
-            });
-            let (mut cadence, mut t1, mut any) = (Duration::MAX, false, false);
-            for (_, terms) in matching {
-                cadence = cadence.min(terms.cadence);
-                t1 |= terms.t1;
-                any = true;
-            }
-            if !any {
-                self.sent.remove(&(owner.to_owned(), digest.clone()));
+            let Some((cadence, t1)) = self.covering(owner, digest) else {
                 continue;
-            }
+            };
             let cadence = cadence.max(self.floor);
-            let shape = observation.positions.shape.clone();
-            let key = (owner.to_owned(), digest.clone());
-            let send = self.sent.get(&key).is_none_or(|sent| {
-                now.saturating_duration_since(sent.at) >= cadence
-                    || sent.shape != shape
-                    || sent.epoch != observation.epoch
-                    || t1 && !sent.t1
-            });
+            let send = self
+                .sent
+                .get(&(owner.to_owned(), digest.clone()))
+                .is_none_or(|sent| {
+                    let elapsed = now.saturating_duration_since(sent.at);
+                    elapsed >= cadence
+                        || elapsed >= self.floor
+                            && (sent.shape != observation.positions.shape
+                                || sent.epoch != observation.epoch
+                                || t1 && !sent.t1)
+                });
             if send {
-                self.sent.insert(
-                    key,
-                    Sent {
-                        at: now,
-                        cadence,
-                        shape,
-                        epoch: observation.epoch.clone(),
-                        t1,
-                    },
-                );
                 due.push((index, t1));
             }
         }
-        let held: HashSet<&String> = observations.iter().map(|o| &o.account.digest).collect();
-        self.sent
-            .retain(|(o, digest), _| o != owner || held.contains(digest));
         due
     }
 
+    /// A frame was written for this account, with or without T1, at `at`.
+    pub fn record(&mut self, owner: &str, observation: &Observation, t1: bool, at: Instant) {
+        self.sent.insert(
+            (owner.to_owned(), observation.account.digest.clone()),
+            Sent {
+                at,
+                shape: observation.positions.shape.clone(),
+                epoch: observation.epoch.clone(),
+                t1,
+            },
+        );
+    }
+
+    /// Drops the send history of every account no live lease covers any more.
     fn forget_unwatched(&mut self) {
-        let owners: HashSet<&String> = self.terms.keys().map(|(owner, _)| owner).collect();
-        self.sent.retain(|(owner, _), _| owners.contains(owner));
+        let terms = &self.terms;
+        self.sent.retain(|(owner, digest), _| {
+            terms
+                .keys()
+                .any(|(o, account)| o == owner && account.as_deref().is_none_or(|a| a == digest))
+        });
     }
 }
 
 struct Pending {
     gap: LinkGap,
-    revision: u64,
     sent: bool,
 }
 
@@ -187,6 +208,9 @@ struct Pending {
 #[derive(Default)]
 pub(crate) struct Gaps {
     by_epoch: HashMap<(String, String, String), Pending>,
+    /// Every new or widened gap takes the next revision, so its id never
+    /// repeats one an earlier ack retired.
+    revisions: u64,
 }
 
 impl Gaps {
@@ -216,26 +240,20 @@ impl Gaps {
                 return false;
             }
             if (low, high) != (pending.gap.from_seq, pending.gap.to_seq) {
-                pending.revision += 1;
+                self.revisions += 1;
                 let reason = pending.gap.reason.clone();
                 pending.gap =
-                    LinkGap::new(owner, account, epoch, low, high, &reason, pending.revision);
+                    LinkGap::new(owner, account, epoch, low, high, &reason, self.revisions);
                 pending.sent = false;
             }
             return true;
         }
-        let gap = LinkGap::new(owner, account, epoch, from, to, reason, 0);
+        let gap = LinkGap::new(owner, account, epoch, from, to, reason, self.revisions + 1);
         if self.by_epoch.len() >= MAX_GAPS || !valid(&gap) {
             return false;
         }
-        self.by_epoch.insert(
-            key,
-            Pending {
-                gap,
-                revision: 0,
-                sent: false,
-            },
-        );
+        self.revisions += 1;
+        self.by_epoch.insert(key, Pending { gap, sent: false });
         true
     }
 
@@ -299,6 +317,20 @@ mod tests {
         }
     }
 
+    /// `due`, then a successful write of each frame it names.
+    fn send(
+        leases: &mut Leases,
+        owner: &str,
+        seen: &[Observation],
+        now: Instant,
+    ) -> Vec<(usize, bool)> {
+        let due = leases.due(owner, seen, now);
+        for (index, t1) in &due {
+            leases.record(owner, &seen[*index], *t1, now);
+        }
+        due
+    }
+
     fn observation(c: char, contracts: f64, epoch: &str) -> Observation {
         let rows = [Position {
             id: "p".into(),
@@ -336,7 +368,7 @@ mod tests {
         leases.apply(&interest(None, 60_000, false, 120_000), start);
         let seen = [observation('a', 1.0, "e:1"), observation('b', 1.0, "e:2")];
         assert_eq!(
-            leases.due(OWNER, &seen, start),
+            send(&mut leases, OWNER, &seen, start),
             vec![(0, false), (1, false)]
         );
         assert!(
@@ -350,7 +382,7 @@ mod tests {
                 .len(),
             2
         );
-        assert!(leases.due("other", &seen, start).is_empty());
+        assert!(send(&mut leases, "other", &seen, start).is_empty());
     }
 
     #[test]
@@ -358,19 +390,19 @@ mod tests {
         let start = Instant::now();
         let mut leases = Leases::default();
         leases.apply(&interest(None, 60_000, false, 120_000), start);
-        leases.due(OWNER, &[observation('a', 1.0, "e:1")], start);
+        send(&mut leases, OWNER, &[observation('a', 1.0, "e:1")], start);
         let soon = start + Duration::from_secs(1);
         assert_eq!(
-            leases.due(OWNER, &[observation('a', 2.0, "e:1")], soon),
+            send(&mut leases, OWNER, &[observation('a', 2.0, "e:1")], soon),
             vec![(0, false)]
         );
         assert_eq!(
-            leases.due(OWNER, &[observation('a', 2.0, "e:2")], soon),
+            send(&mut leases, OWNER, &[observation('a', 2.0, "e:2")], soon),
             vec![(0, false)]
         );
         leases.apply(&interest(None, 60_000, true, 120_000), soon);
         assert_eq!(
-            leases.due(OWNER, &[observation('a', 2.0, "e:2")], soon),
+            send(&mut leases, OWNER, &[observation('a', 2.0, "e:2")], soon),
             vec![(0, true)],
             "amounts asked for go at once"
         );
@@ -383,9 +415,12 @@ mod tests {
         leases.apply(&interest(None, 60_000, false, 120_000), start);
         leases.apply(&interest(Some(digest('a')), 5_000, true, 120_000), start);
         let seen = [observation('a', 1.0, "e:1"), observation('b', 1.0, "e:1")];
-        assert_eq!(leases.due(OWNER, &seen, start), vec![(0, true), (1, false)]);
         assert_eq!(
-            leases.due(OWNER, &seen, start + Duration::from_secs(5)),
+            send(&mut leases, OWNER, &seen, start),
+            vec![(0, true), (1, false)]
+        );
+        assert_eq!(
+            send(&mut leases, OWNER, &seen, start + Duration::from_secs(5)),
             vec![(0, true)]
         );
     }
@@ -396,7 +431,7 @@ mod tests {
         let mut leases = Leases::default();
         leases.apply(&interest(None, 5_000, false, 120_000), start);
         let seen = [observation('a', 1.0, "e:1")];
-        leases.due(OWNER, &seen, start);
+        send(&mut leases, OWNER, &seen, start);
         leases.slow(30_000);
         assert!(
             leases
@@ -617,7 +652,7 @@ mod tests {
         let mut leases = Leases::default();
         assert!(leases.next_due().is_none());
         leases.apply(&interest(None, 1_500, false, 120_000), start);
-        leases.due(OWNER, &[observation('a', 1.0, "e:1")], start);
+        send(&mut leases, OWNER, &[observation('a', 1.0, "e:1")], start);
         assert_eq!(
             leases.next_due(),
             Some(start + Duration::from_millis(1_500))
@@ -633,6 +668,144 @@ mod tests {
             leases.next_due(),
             Some(start + Duration::from_millis(4_000)),
             "under slow the next send waits for the floor, never a past deadline"
+        );
+    }
+
+    #[test]
+    fn only_a_written_frame_is_recorded() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(None, 60_000, true, 120_000), start);
+        let seen = [observation('a', 1.0, "e:1")];
+        assert_eq!(leases.due(OWNER, &seen, start), vec![(0, true)]);
+        assert_eq!(
+            leases.due(OWNER, &seen, start),
+            vec![(0, true)],
+            "a skipped write leaves it due"
+        );
+        leases.record(OWNER, &seen[0], false, start);
+        assert_eq!(
+            leases.due(OWNER, &seen, start),
+            vec![(0, true)],
+            "sent without T1 while T1 is asked: due again at once"
+        );
+    }
+
+    #[test]
+    fn a_read_timeout_keeps_the_send_record_so_slow_holds() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(None, 1_000, false, 120_000), start);
+        leases.slow(30_000);
+        send(&mut leases, OWNER, &[observation('a', 1.0, "e:1")], start);
+        assert!(
+            send(&mut leases, OWNER, &[], start + Duration::from_secs(2)).is_empty(),
+            "the read timed out"
+        );
+        assert!(
+            send(
+                &mut leases,
+                OWNER,
+                &[observation('a', 2.0, "e:1")],
+                start + Duration::from_secs(3)
+            )
+            .is_empty(),
+            "even a change waits for the floor"
+        );
+        assert_eq!(
+            send(
+                &mut leases,
+                OWNER,
+                &[observation('a', 2.0, "e:1")],
+                start + Duration::from_secs(30)
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_next_wake_follows_the_current_terms() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(None, 1_500, false, 120_000), start);
+        send(&mut leases, OWNER, &[observation('a', 1.0, "e:1")], start);
+        leases.apply(&interest(None, 60_000, false, 120_000), start);
+        assert_eq!(
+            leases.next_due(),
+            Some(start + Duration::from_secs(60)),
+            "a renewal at a slower cadence moves the wake, no busy poll"
+        );
+        leases.slow(90_000);
+        assert_eq!(leases.next_due(), Some(start + Duration::from_secs(90)));
+        leases.slow(0);
+        assert_eq!(leases.next_due(), Some(start + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn losing_its_last_lease_clears_an_accounts_history() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(Some(digest('a')), 60_000, false, 120_000), start);
+        leases.apply(&interest(Some(digest('b')), 60_000, false, 120_000), start);
+        let seen = [observation('a', 1.0, "e:1"), observation('b', 1.0, "e:1")];
+        send(&mut leases, OWNER, &seen, start);
+        leases.apply(&interest(Some(digest('a')), 60_000, false, 0), start);
+        leases.apply(&interest(Some(digest('a')), 60_000, false, 120_000), start);
+        assert_eq!(
+            send(&mut leases, OWNER, &seen, start + Duration::from_secs(1)),
+            vec![(0, false)],
+            "a re-added watch sends at once; B, still watched, waits"
+        );
+    }
+
+    #[test]
+    fn a_read_names_only_the_watched_accounts() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(Some(digest('a')), 60_000, false, 120_000), start);
+        assert_eq!(leases.selection(OWNER), Some(vec![digest('a')]));
+        leases.apply(&interest(None, 60_000, false, 120_000), start);
+        assert_eq!(leases.selection(OWNER), None, "a wildcard reads them all");
+    }
+
+    #[test]
+    fn a_gap_id_is_never_reused_after_an_ack() {
+        let account = AccountRef {
+            digest: digest('a'),
+            venue: "bybit".into(),
+        };
+        let mut gaps = Gaps::default();
+        gaps.report(
+            OWNER,
+            account.clone(),
+            "exchange-01:boot:1",
+            4,
+            6,
+            "outboxEvicted",
+        );
+        let first = gaps.unsent().remove(0);
+        gaps.ack(std::slice::from_ref(&first.id));
+        gaps.report(OWNER, account, "exchange-01:boot:1", 4, 7, "outboxEvicted");
+        let second = gaps.unsent().remove(0);
+        assert_ne!(second.id, first.id);
+        gaps.ack(&[first.id]);
+        assert_eq!(
+            gaps.len(),
+            1,
+            "a repeated old ack cannot retire the new gap"
+        );
+    }
+
+    #[test]
+    fn a_lease_runs_from_when_its_frame_was_received() {
+        let received = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(None, 60_000, false, 1_000), received);
+        leases.expire(received + Duration::from_millis(1_000));
+        assert!(
+            leases.owners().is_empty(),
+            "applied late, it still lapses on time"
         );
     }
 }

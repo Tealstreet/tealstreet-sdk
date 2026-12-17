@@ -27,7 +27,7 @@ fn digest() -> String {
 }
 
 fn source(book: Arc<Book>) -> Source {
-    Arc::new(move |owner: String| {
+    Arc::new(move |owner: String, _selection: Option<Vec<String>>| {
         let book = book.clone();
         Box::pin(async move {
             book.reads.fetch_add(1, Ordering::Relaxed);
@@ -138,13 +138,21 @@ async fn next(hub: &mut Hub) -> Value {
     within(Duration::from_secs(3), hub).await.expect("a frame")
 }
 
+/// The next frame within `wait`, or `None` only when the live link stayed
+/// quiet: a disconnect or a close fails the test.
 async fn within(wait: Duration, hub: &mut Hub) -> Option<Value> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let message = tokio::time::timeout_at(deadline, hub.next())
-            .await
-            .ok()??
-            .ok()?;
+        let Ok(message) = tokio::time::timeout_at(deadline, hub.next()).await else {
+            return None;
+        };
+        let message = message
+            .expect("the box closed the link")
+            .expect("the link failed");
+        assert!(
+            !matches!(message, Message::Close(_)),
+            "the box closed the link"
+        );
         if let Message::Text(text) = message {
             let frame: BoxFrame = serde_json::from_str(text.as_str()).unwrap();
             frame.validate().unwrap();
@@ -157,6 +165,15 @@ async fn tell(hub: &mut Hub, frame: Value) {
     let parsed: HubFrame = serde_json::from_value(frame.clone()).unwrap();
     parsed.validate().unwrap();
     hub.send(Message::text(frame.to_string())).await.unwrap();
+}
+
+/// Waits until the source has begun a read after `before` reads.
+async fn reading(book: &Book, before: u64) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while book.reads.load(Ordering::Relaxed) <= before {
+        assert!(Instant::now() < deadline, "no read began");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 fn interest(t1: bool, lease_ms: u64) -> Value {
@@ -281,7 +298,7 @@ async fn a_withdrawal_during_a_slow_read_stops_its_frame() {
     *book.delay.lock().unwrap() = Duration::from_millis(400);
     let mut hub = accept(&listener).await;
     tell(&mut hub, interest(true, 120_000)).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    reading(&book, 0).await;
     tell(&mut hub, interest(true, 0)).await;
     assert!(
         within(Duration::from_millis(900), &mut hub).await.is_none(),
@@ -296,8 +313,9 @@ async fn a_t1_downgrade_during_a_slow_read_sends_no_amounts() {
     tell(&mut hub, interest(true, 120_000)).await;
     assert!(next(&mut hub).await["envelope"].get("t1").is_some());
     *book.delay.lock().unwrap() = Duration::from_millis(400);
+    reading(&book, book.reads.load(Ordering::Relaxed) + 1).await;
+    // The slow read now under way reads the new size when its delay ends.
     *book.contracts.lock().unwrap() = 3.0;
-    tokio::time::sleep(Duration::from_millis(100)).await;
     tell(&mut hub, interest(false, 120_000)).await;
     let changed = next(&mut hub).await;
     assert!(

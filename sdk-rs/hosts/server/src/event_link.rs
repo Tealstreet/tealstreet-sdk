@@ -137,9 +137,13 @@ pub(crate) struct Observation {
     pub current: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
-/// Reads an owner's accounts on this box. The registry in production.
-pub(crate) type Source =
-    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Vec<Observation>> + Send>> + Send + Sync>;
+/// Reads an owner's accounts on this box: every one, or only the digests given
+/// when no lease covers them all. The registry in production.
+pub(crate) type Source = Arc<
+    dyn Fn(String, Option<Vec<String>>) -> Pin<Box<dyn Future<Output = Vec<Observation>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// The running link. Dropping it stops the link.
 pub struct EventLink {
@@ -241,7 +245,8 @@ type Sink = futures_util::stream::SplitSink<Socket, Message>;
 /// What the reader task saw: a hub text frame, any other frame (a ping or a
 /// pong, which still proves the hub is there), or the end of the link.
 enum Inbound {
-    Text(String),
+    /// With when it was read off the socket, which a lease runs from.
+    Text(String, Instant),
     Heard,
     Ended(&'static str),
 }
@@ -267,11 +272,25 @@ impl Inbox {
             .as_mut()
             .reset(tokio::time::Instant::now() + silent);
         match inbound {
-            Inbound::Text(text) => self.poll_now |= receive(&text, leases, gaps),
+            Inbound::Text(text, received) => {
+                self.poll_now |= receive(&text, received, leases, gaps);
+            }
             Inbound::Heard => {}
             Inbound::Ended(why) => return Err(why),
         }
         Ok(())
+    }
+
+    /// A write that also ends with the session when the hub has been silent
+    /// too long: the 45 s deadline holds across a whole send batch.
+    async fn guarded(
+        &mut self,
+        write: impl Future<Output = Result<(), ()>>,
+    ) -> Result<(), &'static str> {
+        tokio::select! {
+            written = write => written.map_err(|()| "send failed"),
+            () = self.silence.as_mut() => Err("hub silent"),
+        }
     }
 
     /// Applies every hub frame already read, without waiting.
@@ -306,7 +325,9 @@ async fn session(
     let reader = tokio::spawn(async move {
         let end = loop {
             let inbound = match stream.next().await {
-                Some(Ok(Message::Text(text))) => Inbound::Text(text.as_str().to_owned()),
+                Some(Ok(Message::Text(text))) => {
+                    Inbound::Text(text.as_str().to_owned(), Instant::now())
+                }
                 Some(Ok(Message::Close(_))) => break "closed by hub",
                 Some(Ok(_)) => Inbound::Heard,
                 Some(Err(_)) | None => break "read ended",
@@ -370,7 +391,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// Applies one hub frame. True when a lease was added, so the link reads at once.
-fn receive(text: &str, leases: &mut Leases, gaps: &Mutex<Gaps>) -> bool {
+fn receive(text: &str, received: Instant, leases: &mut Leases, gaps: &Mutex<Gaps>) -> bool {
     let Ok(frame) = serde_json::from_str::<HubFrame>(text) else {
         Log::warn("event link: unreadable hub frame dropped");
         return false;
@@ -380,7 +401,7 @@ fn receive(text: &str, leases: &mut Leases, gaps: &Mutex<Gaps>) -> bool {
         return false;
     }
     match frame {
-        HubFrame::Interest(interest) => match leases.apply(&interest, Instant::now()) {
+        HubFrame::Interest(interest) => match leases.apply(&interest, received) {
             Applied::Leased => return true,
             Applied::Withdrawn => {}
             Applied::Ignored => {
@@ -417,7 +438,7 @@ async fn serve(
 ) -> Result<(), &'static str> {
     leases.expire(Instant::now());
     let reads = leases.owners().into_iter().map(|owner| {
-        let read = source(owner.clone());
+        let read = source(owner.clone(), leases.selection(&owner));
         async move { (owner, read.await) }
     });
     let reads = futures_util::future::join_all(reads);
@@ -428,6 +449,7 @@ async fn serve(
             inbound = inbox.frames.recv() => {
                 inbox.apply(inbound.unwrap_or(Inbound::Ended("read ended")), leases, gaps)?;
             }
+            () = inbox.silence.as_mut() => return Err("hub silent"),
         }
     };
     for (owner, observations) in read {
@@ -445,8 +467,9 @@ async fn serve(
             if !(observation.current)() {
                 continue;
             }
+            let t1 = t1 && t1_now;
             let frame = BoxFrame::State {
-                envelope: Box::new(state_event(&owner, observation, t1 && t1_now)),
+                envelope: Box::new(state_event(&owner, observation, t1)),
             };
             if let Err(why) = frame.validate() {
                 Log::warn(&format!(
@@ -454,7 +477,9 @@ async fn serve(
                 ));
                 continue;
             }
-            send(sink, &frame).await.map_err(|()| "send failed")?;
+            inbox.guarded(send(sink, &frame)).await?;
+            // What was written, when: cadence and change count from this.
+            leases.record(&owner, observation, t1, Instant::now());
         }
     }
     let pending = gaps.lock().unwrap().unsent();
@@ -464,7 +489,7 @@ async fn serve(
             Log::warn(&format!("event link: gap not sent ({why:?}): {frame:?}"));
             continue;
         }
-        send(sink, &frame).await.map_err(|()| "send failed")?;
+        inbox.guarded(send(sink, &frame)).await?;
     }
     Ok(())
 }
@@ -582,18 +607,20 @@ impl Epochs {
 
 fn registry_source(registry: Arc<Registry>, box_id: String) -> Source {
     let epochs = Arc::new(Epochs::new(&box_id));
-    Arc::new(move |owner: String| {
+    Arc::new(move |owner: String, selection: Option<Vec<String>>| {
         let registry = registry.clone();
         let epochs = epochs.clone();
-        Box::pin(async move { observe(registry, epochs, owner).await })
+        Box::pin(async move { observe(registry, epochs, owner, selection).await })
     })
 }
 
-/// The owner's unfenced lease epoch and generation, if this box holds a lease
-/// with an epoch. A renewal keeps both; a fence or a new lease changes them.
+/// The owner's lease epoch and generation, if this box holds a lease with an
+/// epoch that is neither fenced nor expired (an unenforced lease past its
+/// expiry still reads unfenced, so `would_fence` is checked too). A renewal
+/// keeps both; a fence or a new lease changes them.
 fn lease_custody(registry: &Registry, owner: &str) -> Option<(u64, u64)> {
     let status = registry.router_leases.lookup(owner)?.status();
-    (!status.fenced)
+    (!status.fenced && !status.would_fence)
         .then_some(status.owner_epoch)
         .flatten()
         .map(|epoch| (epoch, status.generation))
@@ -611,7 +638,12 @@ fn delegated_resident(account: &Account) -> bool {
 /// lease. No lease, a fenced one or one with no epoch yet
 /// answers nothing: a per-account stream names its lease's `ownerEpoch` (§6.4).
 /// Each observation carries the check `serve` runs again just before sending.
-async fn observe(registry: Arc<Registry>, epochs: Arc<Epochs>, owner: String) -> Vec<Observation> {
+async fn observe(
+    registry: Arc<Registry>,
+    epochs: Arc<Epochs>,
+    owner: String,
+    selection: Option<Vec<String>>,
+) -> Vec<Observation> {
     let Some(custody) = lease_custody(&registry, &owner) else {
         return Vec::new();
     };
@@ -619,8 +651,13 @@ async fn observe(registry: Arc<Registry>, epochs: Arc<Epochs>, owner: String) ->
         .event_link_accounts(&owner)
         .into_iter()
         .filter(|account| delegated_resident(account))
-        .map(|account| {
-            let scope = account.notify_scope();
+        .map(|account| (account.notify_scope(), account))
+        .filter(|(scope, _)| {
+            selection
+                .as_ref()
+                .is_none_or(|digests| digests.contains(&scope.account_digest))
+        })
+        .map(|(scope, account)| {
             let epoch = epochs.of(&scope.account_digest, &account);
             let current = {
                 let (registry, epochs, owner) = (registry.clone(), epochs.clone(), owner.clone());
