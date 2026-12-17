@@ -1882,3 +1882,37 @@ fn a_filled_entry_whose_protection_reads_otherwise_stays_unconfirmed() {
         assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
     }
 }
+
+#[test]
+fn protective_edit_publishes_and_caches_a_source_missing_from_the_original_order() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(&BRACKET_FRAME.replace(r#","slTriggerPriceType":"last""#, ""));
+    assert_eq!(stop_reference(&h), None);
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"mark","state":"live"}]}"#);
+    assert!(done(&h));
+    assert_eq!(stop_reference(&h), Some(StopTriggerType::MarkPrice));
+
+    h.actions.clear();
+    amend(&mut h, OrderType::StopLoss, Some(56500.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
+    );
+    every_read(
+        &mut h,
+        "orders-tpsl-pending",
+        200,
+        r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56500","slTriggerPriceType":"last","state":"live"}]}"#,
+    );
+    assert!(!done(&h));
+    let error = failure(&h).expect("a changed trigger source leaves the edit unverified");
+    assert!(error.message.contains("slTriggerPriceType"), "{error:?}");
+    assert_eq!(stop_reference(&h), Some(StopTriggerType::MarkPrice));
+}

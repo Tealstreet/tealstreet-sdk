@@ -128,7 +128,9 @@ trigger shape/provenance checks remain in the venue driver. Unknown
 stored protection references normalize to the TS default `last`.
 Standalone and conditional attached stop losses default to mark when the caller
 omits a trigger source. Explicit TP/SL sources are sent for standalone stops and entry brackets.
-Order snapshots and private stream rows publish the venue-reported sources. See [BloFin's trading API](https://docs.blofin.com/index.html#trading).
+Order snapshots and private stream rows publish the venue-reported sources. A protective edit carries
+reported sources from its verification read into the store. A read that explicitly
+changes a known source leaves the edit unverified and refreshes the order census. See [BloFin's trading API](https://docs.blofin.com/index.html#trading).
 
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
 on order-algo with the documented string `reduceOnly: "true"` and lists reduce-only

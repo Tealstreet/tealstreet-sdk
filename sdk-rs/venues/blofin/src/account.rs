@@ -1007,12 +1007,8 @@ impl Blofin {
         }
         self.private_read(cx, &path, request, true);
     }
-    fn reported_trigger(primary: &str, attached: Option<&str>) -> Option<StopTriggerType> {
-        match if primary.is_empty() {
-            attached.unwrap_or_default()
-        } else {
-            primary
-        } {
+    pub(crate) fn reported_trigger(value: &str) -> Option<StopTriggerType> {
+        match value {
             "last" => Some(StopTriggerType::LastPrice),
             "mark" => Some(StopTriggerType::MarkPrice),
             "index" => Some(StopTriggerType::IndexPrice),
@@ -1040,14 +1036,16 @@ impl Blofin {
             _ => OrderStatus::Open,
         };
         let attached = o.attach_algo_orders.first();
-        let tp_trigger_type = Self::reported_trigger(
-            &o.tp_trigger_price_type,
-            attached.map(|leg| leg.tp_trigger_price_type.as_ref()),
-        );
-        let sl_trigger_type = Self::reported_trigger(
-            &o.sl_trigger_price_type,
-            attached.map(|leg| leg.sl_trigger_price_type.as_ref()),
-        );
+        let tp_trigger_type = Self::reported_trigger(if o.tp_trigger_price_type.is_empty() {
+            attached.map_or("", |leg| leg.tp_trigger_price_type.as_ref())
+        } else {
+            &o.tp_trigger_price_type
+        });
+        let sl_trigger_type = Self::reported_trigger(if o.sl_trigger_price_type.is_empty() {
+            attached.map_or("", |leg| leg.sl_trigger_price_type.as_ref())
+        } else {
+            &o.sl_trigger_price_type
+        });
         let base = Order {
             id: o.order_id.to_string(),
             parent_id: None,
@@ -1074,6 +1072,8 @@ impl Blofin {
             extra: Some(OrderExtra {
                 remaining_native: Some(clean(o.size.0 - o.filled_size.0)),
                 filled_in_placement_units: Some(o.filled_size.0),
+                tp_trigger_type,
+                sl_trigger_type,
                 // BloFin's cancel names no cause, and positions cannot prove one (its
                 // streams are unordered), so no reject reason is inferred.
                 ..OrderExtra::default()
@@ -1139,11 +1139,6 @@ impl Blofin {
             } else {
                 OrderType::Limit
             },
-            extra: Some(OrderExtra {
-                tp_trigger_type,
-                sl_trigger_type,
-                ..base.extra.unwrap_or_default()
-            }),
             ..base
         }]
     }
