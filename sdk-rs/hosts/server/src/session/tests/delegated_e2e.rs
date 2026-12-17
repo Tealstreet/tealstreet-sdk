@@ -113,6 +113,14 @@ pub(super) async fn next(sent: &mut crate::out::Receiver, op: &str) -> Value {
 
 pub(super) async fn snapshot(session: &mut Session, sent: &mut crate::out::Receiver) -> Value {
     let mut loaded = session.take_loaded();
+    snapshot_with_loaded(session, sent, &mut loaded).await
+}
+
+async fn snapshot_with_loaded(
+    session: &mut Session,
+    sent: &mut crate::out::Receiver,
+    loaded: &mut mpsc::UnboundedReceiver<(String, u64)>,
+) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             tokio::select! {
@@ -449,6 +457,7 @@ async fn delegated_hyperliquid_rebuild_changes_builder_on_next_order() {
     let registry = crate::accounts::testing::e2e_registry(USER, venue.clone());
     let (mut session, mut sent) = connection(registry.clone());
     let mut results = session.take_verified();
+    let mut loaded = session.take_loaded();
     let bytes = serde_json::to_vec(&json!({"key":signer,"secret":material})).unwrap();
 
     for (index, exempt) in [false, true, false].into_iter().enumerate() {
@@ -471,7 +480,7 @@ async fn delegated_hyperliquid_rebuild_changes_builder_on_next_order() {
         let account = registry
             .held(USER, ACCOUNT, session.socket)
             .expect("joined resident");
-        snapshot(&mut session, &mut sent).await;
+        snapshot_with_loaded(&mut session, &mut sent, &mut loaded).await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while account
                 .handle
