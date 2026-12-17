@@ -5141,3 +5141,17 @@ telemetry field. Applying the generated Rule 17 calculation restores the
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | combined | 19754270 | 19753984 | 19765248 | **19765248** (+11264) | 10978 |
+
+## 2026-12-17 — TEAL-81 causal orders read tokens (#4386)
+
+Rust SDK run 49940891664, job 153929596457, sealed the Hyperliquid family
+at merge source `06306f1b3dbd80016371a7e1cf8525febdb9804d` for PR head
+`20d53a35cd5e1ceda49ddd3fbcfa31da3a59dbb0`. The web and Node packages
+both measure 2,635,882 B and have SHA-256
+`f0feb9083a6750388c858eba29ddc311d72f7e09366778c48254cd1f49a22715`.
+The family includes causal refresh-token handling and ORDERS cover encoding.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hyperliquid | 2635882 | 2632704 | 2647040 | 2647040 | 11158 |
