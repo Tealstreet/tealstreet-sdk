@@ -79,8 +79,8 @@ export class OrderFrameReader {
 
   read(frame: Frame, store: Pick<StoreData, 'markets'>, markets?: readonly Market[]): Order[] | undefined {
     const catalogue = markets ?? store.markets;
-    // Revision-0 rows name their symbol by market index, so a new catalogue reads them afresh.
-    if (frame.first(SECTION.ORDERS)?.revision === 0 && catalogue !== this.catalogue) this.rows.clear();
+    // Rows without symbol references name their symbol by market index: a new catalogue rereads them.
+    if (frame.first(SECTION.ORDERS)?.revision !== 1 && catalogue !== this.catalogue) this.rows.clear();
     const rows = this.rows.read(frame, (table, i, text) => readOrder(table, i, catalogue, text));
     if (rows) this.catalogue = catalogue;
     return rows;

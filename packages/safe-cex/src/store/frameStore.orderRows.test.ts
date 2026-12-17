@@ -6,8 +6,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import { nativeStoreFrame } from '../__tests__/cutover/nativeFixture';
+import { OrderRejectReason } from '../generated/OrderRejectReason';
 import { OrderSide } from '../generated/OrderSide';
 import { OrderStatus } from '../generated/OrderStatus';
+import { OrderStopScope } from '../generated/OrderStopScope';
 import { OrderStopTriggerType } from '../generated/OrderStopTriggerType';
 import { OrderTimeInForce } from '../generated/OrderTimeInForce';
 import { OrderType } from '../generated/OrderType';
@@ -45,7 +47,107 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+const TRIGGERS = [OrderStopTriggerType.MarkPrice, OrderStopTriggerType.LastPrice, OrderStopTriggerType.IndexPrice];
+const EXTRAS: NonNullable<Order['extra']>[] = [
+  { remainingNative: 3 },
+  { filledInPlacementUnits: 4, remainingNotional: 300 },
+  { conditionalOrderPrice: 101, stopScope: OrderStopScope.Position },
+  { stopScope: OrderStopScope.Standalone, rejectReason: OrderRejectReason.PostOnly },
+];
+/** One edit per field the ORDERS section carries: each changes only that field's bytes. */
+const COLUMN_EDITS: [string, Partial<Order>][] = [
+  ['price', { price: 999 }],
+  ['amount', { amount: 2 }],
+  ['filled', { filled: 0.5 }],
+  ['remaining', { remaining: 0.5 }],
+  ['lastUpdate', { lastUpdate: 2 }],
+  ['takeProfit', { takeProfit: 110 }],
+  ['stopLoss', { stopLoss: 90 }],
+  ['remainingNative', { extra: { remainingNative: 3 } }],
+  ['filledInPlacementUnits', { extra: { filledInPlacementUnits: 4 } }],
+  ['remainingNotional', { extra: { remainingNotional: 300 } }],
+  ['conditionalOrderPrice', { extra: { conditionalOrderPrice: 101 } }],
+  ['status', { status: OrderStatus.Canceled }],
+  ['type', { type: OrderType.Market }],
+  ['side', { side: OrderSide.Buy }],
+  ['reduceOnly', { reduceOnly: true }],
+  ['close', { close: true }],
+  ['timeInForce', { timeInForce: OrderTimeInForce.GoodTillCancel }],
+  ['triggerType', { triggerType: OrderStopTriggerType.LastPrice }],
+  ['rejectReason', { extra: { rejectReason: OrderRejectReason.InsufficientBalance } }],
+  ['tpTriggerType', { tpTriggerType: OrderStopTriggerType.IndexPrice }],
+  ['slTriggerType', { slTriggerType: OrderStopTriggerType.MarkPrice }],
+  ['stopScope', { extra: { stopScope: OrderStopScope.Position } }],
+  ['symbol and market', { symbol: 'ETHUSDT' }],
+];
+const outcome = (read: () => unknown) => {
+  try {
+    return { value: read() };
+  } catch (error) {
+    return { error: String(error) };
+  }
+};
+
 describe('FrameStore order rows across frames', () => {
+  describe.each([
+    ['in place', (rows: Order[]) => rows],
+    ['after an inserted order', (rows: Order[]) => [order(100), ...rows]],
+  ])('a change to one column, %s', (_, place) => {
+    it.each(COLUMN_EDITS)('%s gives a new row with the fresh value', (_column, edit) => {
+      const store = new FrameStore();
+      store.ingest(ordersFrame(census(10)));
+      const before = new Map(store.orders.map((row) => [row.id, row]));
+      const frame = ordersFrame(place(census(10).map((row, i) => (i === 3 ? { ...row, ...edit } : row))));
+      store.ingest(frame);
+      expect(store.orders).toStrictEqual(fresh(frame));
+      for (const row of store.orders) {
+        if (row.id === order(3).id) expect(row).not.toBe(before.get(row.id));
+        else if (before.has(row.id)) expect(row).toBe(before.get(row.id));
+      }
+    });
+  });
+
+  it('reads every byte the decoder reads: any one-byte change matches a fresh read', () => {
+    const rows = census(3).map((row, i) => ({
+      ...row,
+      takeProfit: 110 + i,
+      stopLoss: 90 - i,
+      tpTriggerType: OrderStopTriggerType.MarkPrice,
+      slTriggerType: OrderStopTriggerType.LastPrice,
+      parentId: `parent-${i}`,
+      extra: { ...EXTRAS[0], ...EXTRAS[1], ...EXTRAS[2] },
+    }));
+    const base = nativeStoreFrame({ orders: rows }, SYMBOLS);
+    const primes = [base, nativeStoreFrame({ orders: [order(100), ...rows] }, SYMBOLS)];
+    for (let at = 16; at < base.byteLength; at++) {
+      const bytes = new Uint8Array(base.slice(0));
+      bytes[at] ^= 0x41;
+      const frame = outcome(() => new Frame(bytes.buffer));
+      if ('error' in frame) continue;
+      const expected = outcome(() => readOrderFrame(new Frame(bytes.buffer), { markets: [] }));
+      for (const prime of primes) {
+        const reader = new OrderFrameReader();
+        reader.read(new Frame(prime.slice(0)), { markets: [] });
+        expect(
+          outcome(() => reader.read(new Frame(bytes.slice().buffer), { markets: [] })),
+          `byte ${at}`,
+        ).toStrictEqual(expected);
+      }
+    }
+  });
+
+  it('reads a different table with the same ids afresh after reset() or a snapshot', () => {
+    const changed = census(10).map((row, i) => ({ ...row, price: 200 + i, symbol: 'ETHUSDT', lastUpdate: 9 }));
+    for (const restart of [(store: FrameStore) => store.reset(), undefined]) {
+      const store = new FrameStore();
+      store.ingest(ordersFrame(census(10)));
+      restart?.(store);
+      const frame = ordersFrame(changed);
+      store.ingest(frame, { snapshot: restart === undefined });
+      expect(store.orders).toStrictEqual(fresh(frame));
+    }
+  });
+
   it('decodes no order text for an unchanged ORDERS census', () => {
     const store = new FrameStore();
     store.ingest(ordersFrame(census(200)));
@@ -116,6 +218,9 @@ describe('FrameStore order rows across frames', () => {
           (r) => ({ ...r, symbol: pick(SYMBOLS) }),
           (r) => ({ ...r, id: `${r.id}x` }),
           (r) => ({ ...r, status: pick([OrderStatus.Open, OrderStatus.Canceled]), reduceOnly: random() > 0.5 }),
+          (r) => ({ ...r, price: pick([r.price, r.price + 0.5, -0]), amount: pick([1, 2]) }),
+          (r) => ({ ...r, stopLoss: pick([undefined, 0, 95]), slTriggerType: pick([undefined, ...TRIGGERS]) }),
+          (r) => ({ ...r, extra: pick([undefined, ...EXTRAS]) }),
         ])(row);
       });
       if (random() < 0.2) rows.splice(Math.floor(random() * rows.length), 1);
