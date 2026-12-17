@@ -1736,6 +1736,9 @@ impl Session {
             // An explicit release must prove possession and reach `release_delegated`.
             !(init.release_delegated == Some(true) && joined.account.delegated().is_some())
                 && joined.admitted_mode == requested_mode
+                && self
+                    .registry
+                    .matches_builder_fee_policy(&joined.account, self.socket)
                 && joined.account.matches_init(self.user(), &init)
                 && (joined.account.fingerprint == fingerprint
                     || joined.account.delegated().is_some()

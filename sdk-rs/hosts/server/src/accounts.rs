@@ -136,6 +136,7 @@ pub struct Account {
     pub handle: AccountHandle,
     /// Explicit construction mode, independent of a remote signer link.
     public_only: bool,
+    builder_fee_exempt: bool,
     pub(crate) signing: Arc<AccountSigner>,
     /// Original browser link; permanently retired for signing after handover.
     pub link: Option<Arc<SignerLink>>,
@@ -1936,6 +1937,10 @@ impl Registry {
         self.ids.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub(crate) fn matches_builder_fee_policy(&self, account: &Account, socket: u64) -> bool {
+        account.is_public() || account.builder_fee_exempt == self.builder_fee_exempt(socket)
+    }
+
     pub(crate) fn builder_fee_exempt(&self, socket: u64) -> bool {
         self.builder_fee_exempt_sockets
             .lock()
@@ -2315,11 +2320,15 @@ impl Registry {
         } else {
             identity::registry_name(user, init)?
         };
+        let builder_fee_exempt = !public_only && self.builder_fee_exempt(holder);
+        // Opposite verified policies cannot publish as interchangeable concurrent builds.
+        let admission_fingerprint =
+            builder_fee_exempt.then(|| format!("{fingerprint}\nbuilderFeeExempt"));
         let mut attempt = self.begin_init(
             user,
             &registry_name,
             public_only,
-            &fingerprint,
+            admission_fingerprint.as_deref().unwrap_or(&fingerprint),
             expires_at_ms,
         )?;
         if apply.is_some() {
@@ -2361,6 +2370,7 @@ impl Registry {
         {
             return Err("The account registration changed; settings were not applied".into());
         }
+        let mut fee_policy_rebuild = false;
         'existing: {
             let Some(account) = existing else {
                 break 'existing;
@@ -2386,6 +2396,13 @@ impl Registry {
                         if actual.as_bytes() != expected.as_bytes() {
                             return Err("Signer registration changed during verification".into());
                         }
+                    }
+                    if account.builder_fee_exempt != builder_fee_exempt {
+                        if account.delegated().is_some() != delegated {
+                            return Err("Builder fee policy changed; reattach in the current signing mode first".into());
+                        }
+                        fee_policy_rebuild = true;
+                        break 'existing;
                     }
                     if !delegated && init.release_delegated == Some(true) {
                         attempt.authority.check_admission()?;
@@ -2477,6 +2494,10 @@ impl Registry {
                 }
                 if account.fingerprint == fingerprint && account.is_public() == public_only {
                     crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
+                    if account.builder_fee_exempt != builder_fee_exempt {
+                        fee_policy_rebuild = true;
+                        break 'existing;
+                    }
                     match account.hold_requested(
                         holder,
                         Live { outbox, token },
@@ -2526,6 +2547,7 @@ impl Registry {
                 outbox.clone(),
                 &attempt.authority,
                 setup,
+                builder_fee_exempt,
             )
             .await?;
         let account = Arc::new(account);
@@ -2589,7 +2611,16 @@ impl Registry {
         if let Some(replaced) = replaced {
             // Only current settings can publish; identical inits may still race.
             // Its holders go too, so the losing socket stops calling a stopped account.
-            if apply.is_some() {
+            if fee_policy_rebuild {
+                let mut recipients = replaced.live_outboxes();
+                recipients.push(outbox);
+                self.dispose_for(
+                    &replaced,
+                    Disposal::SettingsChanged,
+                    "its builder fee policy changed",
+                    Some(tell_through(&replaced, recipients)),
+                );
+            } else if apply.is_some() {
                 self.stop_for_new_settings(&replaced, outbox, Disposal::SettingsChanged);
             } else {
                 self.dispose_for(
@@ -2669,6 +2700,7 @@ impl Registry {
         outbox: Outbox,
         authority: &InitAuthority,
         setup: Option<DelegatedSetup>,
+        builder_fee_exempt: bool,
     ) -> Result<(Account, Option<safe_cex_remote_signer::RemoteAccount>), InitError> {
         let admission = self.fairness.reserve(user)?;
         admission.admit(&self.pacer).await;
@@ -2728,9 +2760,7 @@ impl Registry {
             let signer = remote.as_ref().map(|remote| remote.provider.clone());
             (link, plan, options, remote, signer, None)
         };
-        // Taken from the building session's verified token, so a shared account keeps
-        // the value it was built with until it is rebuilt.
-        let options = if !public_only && self.builder_fee_exempt(socket) {
+        let options = if builder_fee_exempt {
             exempt_from_builder_fees(options)?
         } else {
             options
@@ -2935,6 +2965,7 @@ impl Registry {
             handle,
             link,
             public_only,
+            builder_fee_exempt,
             signing,
             token: proxy_token,
             proxy_authority_required,
@@ -4260,7 +4291,9 @@ impl Registry {
         }
         let accounts = entry
             .accounts
-            .extract_if(.., |(account, _)| account.delegated().is_none())
+            .extract_if(.., |(account, _)| {
+                account.delegated().is_none() && self.matches_builder_fee_policy(account, holder)
+            })
             .collect::<Vec<_>>();
         entry.alias_until = Some(now_ms() + 2 * self.resume_grace.as_millis() as u64);
         entry.resumed_by = Some(holder);
@@ -4696,6 +4729,7 @@ pub mod testing {
             venue_account,
             handle,
             public_only: link.is_none(),
+            builder_fee_exempt: false,
             signing: AccountSigner::new(None, Default::default(), link.clone(), None),
             link,
             token: ProxyToken::new(),
@@ -6949,6 +6983,50 @@ pub(crate) mod tests {
         }
         assert_eq!(build_fingerprint(&claimed), build_fingerprint(&plain));
         assert!(!build_fingerprint(&claimed).contains("builderFeeExempt"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn resident_rebuilds_when_verified_builder_fee_policy_changes() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut init = init_frame("");
+                init.account_name = "acct".into();
+                let mut registry = testing::e2e_registry(
+                    "u",
+                    crate::delegated_e2e_io::MockVenue::for_hyperliquid(
+                        init.key.clone(),
+                        String::new(),
+                    ),
+                );
+                testing::set_join_admission(Arc::get_mut(&mut registry).unwrap(), false);
+                let socket = registry.next_id();
+                let outbox: Outbox = Arc::new(|_| true);
+                let (original, mut algos) =
+                    held_account_for_init(Some(SignerLink::new(socket, outbox.clone())), &init);
+                register(&registry, &original);
+                let exempt_socket = BuilderFeeExemptSocket::mark(&registry, socket);
+                let exempt = registry
+                    .obtain("u", &init, false, socket, None, outbox.clone())
+                    .await
+                    .unwrap();
+                assert!(!Arc::ptr_eq(&original, &exempt));
+                assert!(exempt.builder_fee_exempt);
+                assert!(
+                    algos.try_recv().is_ok(),
+                    "the previous algo host must be notified"
+                );
+
+                drop(exempt_socket);
+                let restored = registry
+                    .obtain("u", &init, false, socket, None, outbox)
+                    .await
+                    .unwrap();
+                assert!(!Arc::ptr_eq(&exempt, &restored));
+                assert!(!restored.builder_fee_exempt);
+                assert_eq!(registry.account_count(), 1);
+            })
+            .await;
     }
 
     #[tokio::test]

@@ -672,11 +672,10 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
     or DELEGATED, gets the engine's one `builderFeeExempt` switch. Init fields can
     never set it: `InitPayload` has no such field, `engine_options` copies an
     allowlist, and the build fingerprint does not include it.
-  - The exemption is taken from the token of the session that builds the account.
-    A shared or resumed account keeps the value it was built with; a token refresh
-    is a reconnect that rejoins the existing account (same fingerprint), so a changed
-    claim applies only after the account is rebuilt (`apply-settings`, or disposal
-    after the resume window and a fresh init).
+  - A private attach compares the verified claim with the running engine's setting.
+    A change builds a successor through normal admission and reports stopped algos
+    to the joining client and existing holders. Resting orders stay at the venue.
+    Resume skips accounts with a changed policy so their next init can rebuild them.
   - At `exp + 30s` the socket closes with 1008. That 30s is the same reconnect grace as `PROXY_TOKEN_RECONNECT_GRACE_MS`.
 - **Use of the token:** it is also the per-socket proxy token behind the account's `ProxyTokenProvider` (see Routing). It is never logged.
 - **Private COSIGNED join proof:** fresh connections use the same isolated native

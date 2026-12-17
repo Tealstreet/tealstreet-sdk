@@ -8,7 +8,8 @@ changing server behavior. Validate scoped Rust changes with
 ## Builder-fee exemption
 
 `builderFeeExempt` comes only from the verified proxy-token claim, per building session,
-never from init fields or the fingerprint. Contract and shared-account semantics:
+never from init fields or the fingerprint. A changed policy rebuilds on attach
+and reports algo stops. Contract and shared-account semantics:
 `DESIGN.md` Authentication.
 
 ## Diagnostic formatting
