@@ -124,9 +124,13 @@ at most 128. Each writer retains four class counters per resolved budget key; im
 uncertain-commit replay idempotent and preserve the original handoff timestamp.
 Attribution uses a separate IndexedDB database with best-effort writes and an
 atomic read/validate/merge/write transaction, so concurrent writers retain both
-snapshots. Diagnostic reads and writes cannot lock or degrade enforcement storage;
+snapshots. Each egress retains one in-flight write and at most one merged pending
+snapshot, so diagnostic stalls cannot queue one write per handoff. Diagnostic
+reads and writes cannot lock or degrade enforcement storage;
 older clock writers cannot erase spend. Background prefetch refreshes cached evidence; refusals use available snapshots
-synchronously and never wait for diagnostic I/O. Sparse persisted rows become dense, validated diagnostic data;
+synchronously and never wait for diagnostic I/O. Same-key cached evidence also
+survives enforcement fallback. Only timestamps inside the current window are
+eligible: future rows cannot contribute or evict live counters. Sparse persisted rows become dense, validated diagnostic data;
 summary failures cannot replace an admission refusal. The existing charge/refund
 signal is unchanged; attribution separately checks the actual transport handoff.
 

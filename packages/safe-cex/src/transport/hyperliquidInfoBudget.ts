@@ -41,8 +41,8 @@ type SpendFields = Record<`info_spend_${string}`, string | number | boolean>;
 // Retain at most 128 engine/class/second counters, never request bodies or account identities.
 function recordSpend(state: BudgetState, spend: Spend): void {
   const now = Date.now();
-  if (spend.at <= now - BUCKET_WINDOW_MS) return;
-  const rows = (state.spend ?? []).filter((row) => row.at > now - BUCKET_WINDOW_MS);
+  if (spend.at <= now - BUCKET_WINDOW_MS || spend.at > now) return;
+  const rows = (state.spend ?? []).filter((row) => row.at > now - BUCKET_WINDOW_MS && row.at <= now);
   const index = rows.findIndex((row) => row.id === spend.id);
   if (index >= 0) {
     // A transaction can commit before its completion callback times out. Replays
@@ -72,8 +72,9 @@ function spendFields(state: BudgetState): SpendFields {
       engines: Set<string>;
     }
   >();
+  const now = Date.now();
   for (const row of state.spend ?? []) {
-    if (row.at <= Date.now() - BUCKET_WINDOW_MS) continue;
+    if (row.at <= now - BUCKET_WINDOW_MS || row.at > now) continue;
     const key = `${row.owner}:${row.readClass}`;
     let group = groups.get(key);
     if (!group) {
@@ -179,7 +180,8 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
             !Number.isFinite(row.count) ||
             !Number.isFinite(row.weight) ||
             !Number.isFinite(row.ms) ||
-            row.at < 0 ||
+            row.at <= now - BUCKET_WINDOW_MS ||
+            row.at > now ||
             row.count <= 0 ||
             row.weight <= 0 ||
             row.ms <= 0
@@ -268,11 +270,12 @@ function storageAttempt<T>(
 
 type SpendState = Pick<BudgetState, 'spend' | 'spendTruncatedUntil'>;
 function combineSpend(a: SpendState, b: SpendState): SpendState {
-  const cutoff = Date.now() - BUCKET_WINDOW_MS;
+  const now = Date.now();
+  const cutoff = now - BUCKET_WINDOW_MS;
   const counters = new Map<string, Spend>();
   for (const ledger of [a, b]) {
     for (const row of ledger.spend ?? []) {
-      if (!row || row.at <= cutoff) continue;
+      if (!row || row.at <= cutoff || row.at > now) continue;
       const previous = counters.get(row.id);
       if (!previous || previous.count < row.count) counters.set(row.id, row);
     }
@@ -288,7 +291,7 @@ const spendCaches = new WeakMap<IDBFactory, Map<string, SpendState>>();
 // Independent database: neither diagnostic reads nor queued writes lock clock storage.
 class IndexedSpendStorage {
   private database?: Promise<IDBDatabase>;
-  private readonly pending = new Map<string, Promise<void>>();
+  private readonly pending = new Map<string, { queued?: SpendState; done: Promise<void> }>();
   private readonly cache: Map<string, SpendState>;
   private readonly reading = new Set<string>();
   private readonly refreshedAt = new Map<string, number>();
@@ -296,7 +299,12 @@ class IndexedSpendStorage {
     return this.cache.get(key) ?? {};
   }
   prefetch(key: string): void {
-    if (this.reading.has(key) || Date.now() - (this.refreshedAt.get(key) ?? -Infinity) < DISPATCH_POLL_MS) return;
+    if (
+      this.pending.has(key) ||
+      this.reading.has(key) ||
+      Date.now() - (this.refreshedAt.get(key) ?? -Infinity) < DISPATCH_POLL_MS
+    )
+      return;
     this.reading.add(key);
     this.refreshedAt.set(key, Date.now());
     void this.read(key)
@@ -361,19 +369,33 @@ class IndexedSpendStorage {
   write(key: string, incoming: SpendState): void {
     if (!incoming.spend?.length && !incoming.spendTruncatedUntil) return;
     this.cache.set(key, combineSpend(this.snapshot(key), incoming));
-    const previous = this.pending.get(key) ?? Promise.resolve();
-    const pending = previous
-      .then(() => this.transact(key, incoming))
-      .then(() => undefined)
-      .catch(() => undefined);
-    this.pending.set(key, pending);
-    void pending.then(() => {
-      if (this.pending.get(key) === pending) this.pending.delete(key);
-    });
+    const existing = this.pending.get(key);
+    if (existing) {
+      existing.queued = combineSpend(existing.queued ?? {}, incoming);
+      return;
+    }
+    const entry: { queued?: SpendState; done: Promise<void> } = { queued: incoming, done: Promise.resolve() };
+    this.pending.set(key, entry);
+    entry.done = Promise.resolve()
+      .then(async () => {
+        while (entry.queued) {
+          const snapshot = entry.queued;
+          entry.queued = undefined;
+          try {
+            await this.transact(key, snapshot);
+          } catch {
+            /* Continue with the one merged pending snapshot. */
+          }
+        }
+      })
+      .finally(() => {
+        if (this.pending.get(key) === entry) this.pending.delete(key);
+      });
   }
+
   read(key: string): Promise<SpendState> {
     return storageAttempt<SpendState>((done, fail) => {
-      void Promise.resolve(this.pending.get(key))
+      void Promise.resolve(this.pending.get(key)?.done)
         .then(() => this.transact(key))
         .then(done, fail);
     });
@@ -750,7 +772,7 @@ const infoAdmissionFailure = (
   let summary: SpendFields = {};
   try {
     let recent: SpendState = spendState;
-    if (lookup && observed.info_storage === 'shared') {
+    if (lookup) {
       try {
         recent = combineSpend(spendState, lookup());
       } catch {
