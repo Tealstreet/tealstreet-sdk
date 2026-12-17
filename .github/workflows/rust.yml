@@ -361,8 +361,9 @@ jobs:
           - check: test
             timeout: 45
             # Workspace builds unify crypto features; prove disabled and enabled provider arms.
+            # Debug probe fixtures run the registry's per-venue construction frame on the test thread.
             command: |
-              RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast --workspace --exclude safe-cex-candle-cache --exclude safe-cex-num --exclude safe-cex-types
+              RUST_MIN_STACK=8388608 RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast --workspace --exclude safe-cex-candle-cache --exclude safe-cex-num --exclude safe-cex-types
               RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast -p safe-cex-crypto --lib signer::
               RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast -p safe-cex-crypto --features ed25519,es256,secp256k1,stark,schnorr,hmac-sha512 --lib signer::
           # Run the feature-gated integration suites independently of workspace
