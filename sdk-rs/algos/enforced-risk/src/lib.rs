@@ -28,3 +28,5 @@ pub use crate::core::decide::{
 };
 pub use crate::core::entry_stop::decide_entry_stop_amend;
 pub use crate::core::exposure::{classify_exposure, is_working_opening_order};
+pub use crate::core::opening_amend::decide_opening_amend;
+pub use crate::core::stop_edit::decide_stop_edit;

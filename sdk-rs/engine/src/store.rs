@@ -1711,7 +1711,25 @@ impl Store {
 
     /// Drain change tracking for one frame.
     pub fn take_pending(&mut self) -> Pending {
-        let changes = std::mem::take(&mut self.changes);
+        let mut changes = std::mem::take(&mut self.changes);
+        if !changes.positions && (changes.tickers_replaced || !self.dirty_tickers.is_empty()) {
+            // Refresh quote-valued position output when its conversion price changes.
+            const MARK_CHANGED: u16 = 1 << 3;
+            changes.positions = self.positions.iter().zip(&self.position_native_extras).any(
+                |(position, native)| {
+                    !native.imported[1]
+                        && crate::position_output::coin_pnl_uses_mark(
+                            position,
+                            self.market(&position.symbol),
+                            self.quantity_units,
+                        )
+                        && (changes.tickers_replaced
+                            || self.ticker_index(&position.symbol).is_some_and(|index| {
+                                self.ticker_masks[index as usize] & MARK_CHANGED != 0
+                            }))
+                },
+            );
+        }
         let mut ticker_deltas = std::mem::take(&mut self.ticker_deltas_spare);
         if !changes.tickers_replaced {
             ticker_deltas.reserve(self.dirty_tickers.len());

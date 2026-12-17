@@ -1786,7 +1786,8 @@ at `mark == entry`.
 **`unrealizedPnl` is quote-valued (USD) on every venue since AGT-391.**
 bybitinverse, binanceinverse and bitgetinverse hold settle-coin PnL natively;
 the engine's output boundary (`position_output::unrealized_pnl`) publishes it at
-the row's sizing price, `notional / contracts`, and keeps the coin amount in
+mark, retaining the row's sizing price (`notional / contracts`) until a valid
+mark is available, and keeps the coin amount in
 `extra.unrealizedPnlNative`. OKX converts in its mapper. The ROE divisor above
 still drifts with the mark, so the numerator is fixed and the ratio is not.
 
