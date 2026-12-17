@@ -548,7 +548,10 @@ fn an_interleaved_mutation_keeps_the_account_census_owed() {
     assert_eq!(refresh.start(retry), Some(None));
     assert_eq!(refresh.landed(3, retry, linear, Some(&[]), &[], 1), None);
     assert_eq!(refresh.landed(3, retry, inverse, Some(&[]), &[], 2), None);
-    assert!(refresh.pending.is_none());
+    assert!(
+        refresh.pending.is_some(),
+        "the newer ask still owns its allowance"
+    );
     assert!(refresh.in_flight.is_none());
 }
 
@@ -608,4 +611,32 @@ fn repeated_explicit_census_refusals_retry_only_once() {
         assert_eq!(refresh.landed(2, retry, account, refused, &[], 0), None);
         assert!(refresh.start(retry + 10_000.).is_none());
     }
+}
+
+#[test]
+fn an_older_refusal_keeps_a_newer_asks_retry_available() {
+    let mut refresh = super::OrdersRefresh::default();
+    let btc = Some(vec!["BTC".into()]);
+    let eth = Some(vec!["ETH".into()]);
+    let btc_scope = OrderReadScope::Symbols(&["BTC"]);
+    let eth_scope = OrderReadScope::Symbols(&["ETH"]);
+    refresh.ask(1, btc.clone());
+    assert_eq!(refresh.start(0.), Some(btc.clone()));
+    refresh.ask(2, eth.clone());
+    let (owed, retry) = refresh.landed(1, 1., btc_scope, None, &[], 0).unwrap();
+    assert_eq!(owed, btc);
+    refresh.demand(3, owed, retry);
+    assert_eq!(refresh.start(2.), Some(eth.clone()));
+    let (owed, retry) = refresh
+        .landed(3, 2., eth_scope, Some(&[]), &["ETH".to_owned()], 0)
+        .unwrap();
+    assert_eq!(owed, eth);
+    refresh.demand(4, owed, retry);
+    assert_eq!(
+        refresh.start(retry),
+        Some(Some(vec!["BTC".into(), "ETH".into()]))
+    );
+    assert_eq!(refresh.landed(4, retry, btc_scope, None, &[], 0), None);
+    assert_eq!(refresh.landed(4, retry, eth_scope, None, &[], 0), None);
+    assert!(refresh.start(retry + 10_000.).is_none());
 }

@@ -3051,6 +3051,11 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   private applyEngineFrame(buffer: ArrayBuffer, recover: boolean, snapshot = false) {
+    const accepted = this.store.withOrdersReadProof(() => this.applyDirectFrame(buffer, snapshot) === true);
+    if (!accepted && recover) this.recoverEngineFrame();
+  }
+
+  private applyDirectFrame(buffer: ArrayBuffer, snapshot: boolean): boolean | undefined {
     if (this.isDisposed) return;
     let frame: Frame | undefined;
     let notified: Set<string> | undefined;
@@ -3076,16 +3081,15 @@ export class RustEngineExchange extends BaseExchange {
       this.store.invalidateMarketIdentity();
       rejected('frame', error);
       diagnosticConsole.error('Invalid engine frame', error);
-      if (recover) this.recoverEngineFrame();
       return;
     }
     const decoded = frame;
     const previousMarkets = this.store.markets;
     let needsSnapshot = false;
     try {
-      this.store.apply(frame, !this.frameConsumerDecodesMarketData || this.feedBookListeners.size > 0);
+      this.store.apply(frame, !this.frameConsumerDecodesMarketData || this.feedBookListeners.size > 0, snapshot);
     } catch (error) {
-      needsSnapshot = error instanceof FrameApplyError;
+      needsSnapshot = true;
       if (error instanceof FrameApplyError && error.bookRejected) rejected('books', error);
       diagnosticConsole.error('Engine frame apply failed', error);
     }
@@ -3213,9 +3217,9 @@ export class RustEngineExchange extends BaseExchange {
           }
       }
       if (sendSharedSnapshot) this.dispatchFrameEvent(() => this.sharedPublicFeed?.send({ op: 'snapshot' }));
-      if (needsSnapshot && recover) this.recoverEngineFrame();
     }
     for (const wake of this.startupWaiters) wake();
+    return !needsSnapshot && !sharedFailure;
   }
 
   private recoverEngineFrame() {

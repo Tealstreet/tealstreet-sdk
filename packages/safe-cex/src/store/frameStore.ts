@@ -554,7 +554,7 @@ export class FrameStore {
   }
 
   private applyFrame(frame: Frame, applyBooks: boolean, snapshot: boolean): void {
-    if (this.needsSnapshot) throw new FrameApplyError('Frame sequence gap requires snapshot');
+    if (this.needsSnapshot && !snapshot) throw new FrameApplyError('Frame sequence gap requires snapshot');
     let accountRead: boolean | undefined;
     try {
       accountRead = frame.accountRead?.();
@@ -562,7 +562,10 @@ export class FrameStore {
       this.invalidateOrdersReadProof();
       throw new FrameApplyError(String(error));
     }
-    if (snapshot) this.nativeSections.reset();
+    if (snapshot) {
+      this.needsSnapshot = false;
+      this.nativeSections.reset();
+    }
     const clockSample = frame.time - Date.now();
     if (frame.time > 0 && Number.isFinite(clockSample)) {
       this.sourceClockSamples[this.sourceClockNext] = clockSample;

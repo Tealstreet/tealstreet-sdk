@@ -1891,13 +1891,9 @@ pub(crate) const ORDERS_REFRESH_DEADLINE_MS: f64 = 30_000.;
 #[derive(Default)]
 struct OrdersRefresh {
     in_flight: Option<RefreshRead>,
-    /// Asks since that read began: the newest epoch, the merged scope, and
-    /// the earliest it may be read (a refused read's follow-up waits).
-    pending: Option<(u64, Option<Vec<String>>, f64)>,
-    /// The asks pending were already re-read once after a lost read.
-    retried: bool,
-    /// That re-read was lost too: only a new ask starts another.
-    stalled: bool,
+    /// New asks are coalesced separately from work that already spent its retry.
+    pending: Option<(u64, Option<Vec<String>>)>,
+    retry: Option<(u64, Option<Vec<String>>, f64)>,
 }
 
 /// The refresh read out, and what its landed parts have proved so far.
@@ -1907,6 +1903,7 @@ struct RefreshRead {
     epoch: u64,
     scope: Option<Vec<String>>,
     deadline: f64,
+    retried: bool,
     /// The account scope keys committed (Bybit's categories): an account
     /// read lands only once every key has.
     keys: Vec<String>,
@@ -1936,11 +1933,11 @@ impl OrdersRefresh {
         Some(a)
     }
 
-    /// Demand a read at or after `epoch` for `scope`, no sooner than `not_before`.
+    /// Retry attempted scopes without consuming the allowance of pending asks.
     fn demand(&mut self, epoch: u64, scope: Option<Vec<String>>, not_before: f64) {
-        self.pending = Some(match self.pending.take() {
-            Some((pending_epoch, pending, waits)) => (
-                epoch.max(pending_epoch),
+        self.retry = Some(match self.retry.take() {
+            Some((older, pending, waits)) => (
+                epoch.max(older),
                 Self::merge(pending, scope),
                 waits.max(not_before),
             ),
@@ -1948,29 +1945,44 @@ impl OrdersRefresh {
         });
     }
 
-    /// A page's own ask reads now: only an automatic follow-up waits.
     fn ask(&mut self, epoch: u64, scope: Option<Vec<String>>) {
-        self.demand(epoch, scope, f64::NEG_INFINITY);
-        if let Some((.., at)) = &mut self.pending {
-            *at = f64::NEG_INFINITY;
-        }
-        self.retried = false;
-        self.stalled = false;
+        self.pending = Some((
+            epoch,
+            match self.pending.take() {
+                Some((_, pending)) => Self::merge(pending, scope),
+                None => scope,
+            },
+        ));
     }
 
-    /// The scope to read now, when asks wait, none is due later, and no read is out.
     fn start(&mut self, now: f64) -> Option<Option<Vec<String>>> {
-        if self.stalled
-            || self.in_flight.is_some()
-            || self.pending.as_ref().is_some_and(|(.., at)| *at > now)
-        {
+        if self.in_flight.is_some() {
             return None;
         }
-        let (epoch, scope, _) = self.pending.take()?;
+        let retry_covers_pending = self.retry.as_ref().is_some_and(|(_, retry, _)| {
+            self.pending.as_ref().is_some_and(|(_, pending)| {
+                retry.as_ref().is_none_or(|symbols| {
+                    pending
+                        .as_ref()
+                        .is_some_and(|asked| asked.iter().all(|symbol| symbols.contains(symbol)))
+                })
+            })
+        });
+        let (epoch, scope, retried) = if !retry_covers_pending && self.pending.is_some() {
+            let (epoch, scope) = self.pending.take().expect("checked above");
+            (epoch, scope, false)
+        } else {
+            if self.retry.as_ref().is_some_and(|(.., at)| *at > now) {
+                return None;
+            }
+            let (epoch, scope, _) = self.retry.take()?;
+            (epoch, scope, true)
+        };
         self.in_flight = Some(RefreshRead {
             epoch,
             scope: scope.clone(),
             deadline: now + ORDERS_REFRESH_DEADLINE_MS,
+            retried,
             keys: Vec::new(),
             mutation_at_first_commit: None,
             symbols: Vec::new(),
@@ -2047,36 +2059,36 @@ impl OrdersRefresh {
             return None;
         }
         let read = self.in_flight.take().expect("checked above");
-        let mut scope = read.scope;
-        if self.pending.as_ref().is_some_and(|(asked, pending, _)| {
-            *asked <= read.released
-                && !read.unproven
-                && !read.refused_all
-                && (account_landed && (pending.is_some() || read.refused.is_empty())
-                    || pending.as_ref().is_some_and(|symbols| {
-                        symbols.iter().all(|symbol| read.symbols.contains(symbol))
-                    }))
-        }) {
-            let (_, pending, _) = self.pending.take().expect("checked above");
-            scope = Self::merge(scope, pending);
+        let clean = !read.unproven && !read.refused_all && read.refused.is_empty();
+        if clean
+            && self.pending.as_ref().is_some_and(|(asked, pending)| {
+                *asked <= read.released
+                    && (account_landed
+                        || pending.as_ref().is_some_and(|symbols| {
+                            symbols.iter().all(|symbol| read.symbols.contains(symbol))
+                        }))
+            })
+        {
+            self.pending = None;
         }
-        let retry_account = account_landed && (!read.refused.is_empty() || read.unproven);
-        let owed = if read.refused_all || retry_account {
-            scope
-        } else {
-            let refused = read.refused.into_iter();
-            let owed: Vec<String> = match &scope {
-                None => refused.collect(),
-                Some(asked) => refused.filter(|symbol| asked.contains(symbol)).collect(),
-            };
-            if owed.is_empty() {
-                return None;
-            }
-            Some(owed)
-        };
-        if std::mem::replace(&mut self.retried, true) {
+        if read.retried {
             return None;
         }
+        let scope = read.scope;
+        let owed =
+            if read.refused_all || read.unproven || (account_landed && !read.refused.is_empty()) {
+                scope
+            } else {
+                let refused = read.refused.into_iter();
+                let owed: Vec<String> = match &scope {
+                    None => refused.collect(),
+                    Some(asked) => refused.filter(|symbol| asked.contains(symbol)).collect(),
+                };
+                if owed.is_empty() {
+                    return None;
+                }
+                Some(owed)
+            };
         Some((owed, read.sent + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
     }
 
@@ -2091,18 +2103,23 @@ impl OrdersRefresh {
             return;
         }
         let read = self.in_flight.take().expect("checked above");
-        self.demand(read.epoch, read.scope, f64::NEG_INFINITY);
-        self.stalled = std::mem::replace(&mut self.retried, true);
+        if !read.retried {
+            self.demand(read.epoch, read.scope, f64::NEG_INFINITY);
+        }
     }
 
     /// When the reconcile timer must wake: the read out's deadline, or a
     /// follow-up waiting for its time.
     fn deadline(&self) -> Option<f64> {
-        match (&self.in_flight, &self.pending) {
-            (Some(read), _) => Some(read.deadline),
-            (None, Some((.., at))) if at.is_finite() && !self.stalled => Some(*at),
-            _ => None,
-        }
+        self.in_flight
+            .as_ref()
+            .map(|read| read.deadline)
+            .or_else(|| {
+                self.retry
+                    .as_ref()
+                    .map(|(.., at)| *at)
+                    .filter(|at| at.is_finite())
+            })
     }
 }
 

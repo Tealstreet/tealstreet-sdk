@@ -66,7 +66,7 @@ struct CausalCover {
     epoch: u64,
     retain_until: f64,
     token: String,
-    requested: Option<Vec<String>>,
+    requested: Option<HashSet<Box<str>>>,
     scopes: HashSet<Box<str>>,
     account: bool,
     symbols: HashSet<Box<str>>,
@@ -96,10 +96,10 @@ impl Covers {
         }
         self.causal.retain(|cover| cover.retain_until > now);
         let requested = requested.map(|symbols| {
-            let mut symbols = symbols.to_vec();
-            symbols.sort_unstable();
-            symbols.dedup();
             symbols
+                .iter()
+                .map(|symbol| symbol.as_str().into())
+                .collect()
         });
         if let Some(cover) = self.causal.iter().find(|cover| cover.token == token) {
             return cover.requested == requested;
@@ -130,12 +130,12 @@ impl Covers {
                 cover.retain_until > now && (cover.account || !cover.symbols.is_empty())
             })
             .map(|cover| {
-                let requested = cover.requested.as_deref();
+                let requested = cover.requested.as_ref();
                 let from_account = cover.account.then_some(requested).flatten();
                 let symbols = from_account
                     .into_iter()
                     .flatten()
-                    .map(String::as_str)
+                    .map(|symbol| &**symbol)
                     .chain(
                         cover
                             .symbols
@@ -281,7 +281,7 @@ impl Covers {
                         if cover
                             .requested
                             .as_ref()
-                            .is_some_and(|asked| !asked.iter().any(|wanted| wanted == symbol))
+                            .is_some_and(|asked| !asked.contains(*symbol))
                         {
                             continue;
                         }

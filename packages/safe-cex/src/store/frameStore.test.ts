@@ -529,7 +529,8 @@ describe('orders read covers', () => {
 
     expect(() => store.ingest(frame, { seq: -1 })).toThrow('Invalid frame sequence');
     expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
-    store.ingest(frame, { snapshot: true });
+    store.apply(frame, true, true);
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(true);
 
     let observedProof: boolean | undefined;
     const unsubscribe = store.subscribeAccountObservations(() => {
