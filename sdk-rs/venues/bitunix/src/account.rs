@@ -1915,8 +1915,15 @@ impl BitunixFutures {
                         .store
                         .orders()
                         .iter()
+                        .chain(cx.store.lost_orders().filter(|_| tpsl))
                         .filter(|row| {
                             row.id == raw
+                                || (tpsl
+                                    && matches!(
+                                        (row.id.rsplit_once("__"), row.kind),
+                                        (Some((id, "tp")), OrderType::TakeProfit)
+                                            | (Some((id, "sl")), OrderType::StopLoss) if id == raw
+                                    ))
                                 || self
                                     .account
                                     .native
@@ -1962,6 +1969,10 @@ impl BitunixFutures {
                         self.debounce(cx, Axis::Orders);
                         return;
                     }
+                    if tpsl && o.event == "CLOSE" && !terminal_tpsl_close(&o) {
+                        self.debounce(cx, Axis::Orders);
+                        return;
+                    }
                     if tpsl && !raw.is_empty() && !stale_timestamp {
                         self.observe_position_protection(cx, &o);
                     }
@@ -1970,10 +1981,6 @@ impl BitunixFutures {
                         self.account.generations[2] += 1;
                         self.debounce(cx, Axis::Orders);
                         row_skipped(cx, Level::Warn, "Bitunix order event missing identity");
-                        return;
-                    }
-                    if tpsl && o.event == "CLOSE" && !terminal_tpsl_close(&o) {
-                        self.debounce(cx, Axis::Orders);
                         return;
                     }
                     // Capture the reconciled parent before CREATE can synthesize defaults.
