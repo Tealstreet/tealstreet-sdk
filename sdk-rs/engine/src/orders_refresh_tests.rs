@@ -10,6 +10,7 @@ use crate::{Method, RequestId, Response, SocketId, TimerId};
 #[derive(Default)]
 struct Source {
     refreshes: bool,
+    symbols_only: bool,
     /// Sends its own orders read at start, as a venue's startup census does.
     startup_read: bool,
     /// The account scope keys (one read each); empty: one key, "all".
@@ -58,6 +59,9 @@ impl Venue for Source {
     fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
     fn refreshes_orders(&self) -> bool {
         self.refreshes
+    }
+    fn refreshes_account_orders(&self) -> bool {
+        self.refreshes && !self.symbols_only
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, ()>, symbols: Option<&[String]>) {
         self.reads.push(symbols.map(<[String]>::to_vec));
@@ -474,4 +478,46 @@ fn the_last_category_epoch_cannot_answer_for_an_older_category() {
 #[test]
 fn every_category_claimed_after_the_ask_can_answer_it() {
     mixed_category_release_epochs(true);
+}
+
+#[test]
+fn a_late_released_symbol_read_does_not_answer_another_symbols_ask() {
+    let mut refresh = super::OrdersRefresh::default();
+    refresh.ask(1, Some(vec!["BTC".into()]));
+    assert_eq!(refresh.start(0.), Some(Some(vec!["BTC".into()])));
+    refresh.ask(2, Some(vec!["ETH".into()]));
+    assert_eq!(
+        refresh.landed(2, 1., OrderReadScope::Symbols(&["BTC"]), Some(&[]), &[]),
+        None
+    );
+    assert_eq!(refresh.start(2.), Some(Some(vec!["ETH".into()])));
+}
+
+#[test]
+fn a_symbol_only_source_refuses_an_account_token_but_accepts_a_symbol_token() {
+    let mut h = Harness::with(Source {
+        refreshes: true,
+        symbols_only: true,
+        ..Source::default()
+    });
+    let ask = |command, symbols| {
+        Event::Command(Command::Venue {
+            command,
+            action: VenueAction::RefreshOrdersWithToken {
+                symbols,
+                token: format!("01234567-89ab-4def-8123-456789abcdef-{command:012x}"),
+            },
+        })
+    };
+    h.engine.handle(1., ask(7, None));
+    assert!(h.engine.drain_actions().any(|action| matches!(
+        action,
+        Action::Notice(crate::Notice::CommandFailed { command: 7, .. })
+    )));
+    assert!(h.reads().is_empty());
+
+    h.engine.handle(2., ask(8, Some(vec!["BTC".into()])));
+    h.collect(2.);
+    assert_eq!(h.done, vec![8]);
+    assert_eq!(h.reads(), &[Some(vec!["BTC".into()])]);
 }

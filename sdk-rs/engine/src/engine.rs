@@ -1910,10 +1910,12 @@ struct RefreshRead {
     /// The account scope keys committed (Bybit's categories): an account
     /// read lands only once every key has.
     keys: Vec<String>,
+    symbols: Vec<String>,
     /// Symbols a commit refused (the stream changed them after the release);
     /// `refused_all` when a whole scope was refused.
     refused: Vec<String>,
     refused_all: bool,
+    unproven: bool,
     /// The earliest send and order-lock epoch among the landed parts: a
     /// complete read is only as new as its oldest part (H3).
     sent: f64,
@@ -1936,9 +1938,11 @@ impl OrdersRefresh {
     /// Demand a read at or after `epoch` for `scope`, no sooner than `not_before`.
     fn demand(&mut self, epoch: u64, scope: Option<Vec<String>>, not_before: f64) {
         self.pending = Some(match self.pending.take() {
-            Some((_, pending, waits)) => {
-                (epoch, Self::merge(pending, scope), waits.max(not_before))
-            }
+            Some((pending_epoch, pending, waits)) => (
+                epoch.max(pending_epoch),
+                Self::merge(pending, scope),
+                waits.max(not_before),
+            ),
             None => (epoch, scope, not_before),
         });
     }
@@ -1967,8 +1971,10 @@ impl OrdersRefresh {
             scope: scope.clone(),
             deadline: now + ORDERS_REFRESH_DEADLINE_MS,
             keys: Vec::new(),
+            symbols: Vec::new(),
             refused: Vec::new(),
             refused_all: false,
+            unproven: false,
             sent: f64::INFINITY,
             released: u64::MAX,
         });
@@ -1982,10 +1988,27 @@ impl OrdersRefresh {
         &mut self,
         epoch: u64,
         sent: f64,
-        account: Option<(&str, &[&str])>,
+        scope: crate::order_read_cover::OrderReadScope<'_>,
         refused: Option<&[String]>,
+        unproven: &[String],
     ) -> Option<(Option<Vec<String>>, f64)> {
+        use crate::order_read_cover::OrderReadScope;
         let read = self.in_flight.as_mut().filter(|read| read.epoch <= epoch)?;
+        if let OrderReadScope::Symbols(symbols) = scope {
+            let asked = read.scope.as_ref()?;
+            if !symbols
+                .iter()
+                .any(|symbol| asked.iter().any(|wanted| wanted == symbol))
+            {
+                return None;
+            }
+            for &symbol in symbols {
+                if !read.symbols.iter().any(|landed| landed == symbol) {
+                    read.symbols.push(symbol.to_owned());
+                }
+            }
+        }
+        read.unproven |= !unproven.is_empty();
         match refused {
             None => read.refused_all = true,
             Some(refused) => {
@@ -1998,7 +2021,7 @@ impl OrdersRefresh {
         }
         read.sent = read.sent.min(sent);
         read.released = read.released.min(epoch);
-        if let Some((key, keys)) = account {
+        if let OrderReadScope::Account { key, account: keys } = scope {
             if !read.keys.iter().any(|landed| landed == key) {
                 read.keys.push(key.to_owned());
             }
@@ -2009,13 +2032,25 @@ impl OrdersRefresh {
                 return None;
             }
         }
+        let account_landed = matches!(scope, OrderReadScope::Account { .. });
+        if !account_landed
+            && !read
+                .scope
+                .as_ref()
+                .is_some_and(|asked| asked.iter().all(|symbol| read.symbols.contains(symbol)))
+        {
+            return None;
+        }
         let read = self.in_flight.take().expect("checked above");
         let mut scope = read.scope;
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(asked, ..)| *asked <= read.released)
-        {
+        if self.pending.as_ref().is_some_and(|(asked, pending, _)| {
+            *asked <= read.released
+                && !read.unproven
+                && (account_landed
+                    || pending.as_ref().is_some_and(|symbols| {
+                        symbols.iter().all(|symbol| read.symbols.contains(symbol))
+                    }))
+        }) {
             let (_, pending, _) = self.pending.take().expect("checked above");
             scope = Self::merge(scope, pending);
         }
@@ -3811,7 +3846,7 @@ impl<P> Cx<'_, P> {
         let committed = self
             .store
             .commit_orders_read(read, scope, in_scope, rows, unproven);
-        self.orders_read_landed(read, scope, committed.as_deref());
+        self.orders_read_landed(read, scope, committed.as_deref(), unproven);
         committed
     }
 
@@ -3825,17 +3860,12 @@ impl<P> Cx<'_, P> {
         read: crate::order_read_cover::OrderReadMark,
         scope: crate::order_read_cover::OrderReadScope<'_>,
         refused: Option<&[String]>,
+        unproven: &[String],
     ) {
-        let account = match scope {
-            crate::order_read_cover::OrderReadScope::Account { key, account } => {
-                Some((key, account))
-            }
-            crate::order_read_cover::OrderReadScope::Symbols(_) => None,
-        };
         let core = &mut self.io.core;
         if let Some((owed, not_before)) = core
             .orders_refresh
-            .landed(read.epoch, read.sent, account, refused)
+            .landed(read.epoch, read.sent, scope, refused, unproven)
         {
             let epoch = core.order_locks.advance();
             core.orders_refresh.demand(epoch, owed, not_before);
@@ -3870,7 +3900,7 @@ impl<P> Cx<'_, P> {
         let committed = self
             .store
             .commit_orders_read(read, scope, in_scope, rows, unproven);
-        self.orders_read_landed(read, scope, committed.as_deref());
+        self.orders_read_landed(read, scope, committed.as_deref(), unproven);
         committed
     }
 
@@ -4986,6 +5016,11 @@ pub trait Venue {
 
     fn refreshes_orders(&self) -> bool {
         false
+    }
+
+    /// Whether a tokenized refresh can prove an account-wide orders census.
+    fn refreshes_account_orders(&self) -> bool {
+        self.refreshes_orders()
     }
 
     /// A repair root ended or a snapshot mint was refused. Runs outside any
@@ -7149,6 +7184,21 @@ impl<V: Venue> Engine<V> {
                     let logical = cx.io.core.polls.fired(timer).unwrap_or(timer);
                     self.venue.on_timer(&mut cx, logical);
                 }
+            }
+            Event::Command(Command::Venue {
+                command,
+                action: VenueAction::RefreshOrdersWithToken { ref symbols, .. },
+            }) if !cfg!(feature = "order-locks")
+                || cx.io.core.frame_fed
+                || !self.venue.refreshes_orders()
+                || (symbols.is_none() && !self.venue.refreshes_account_orders()) =>
+            {
+                cx.refuse_before_entry(
+                    command,
+                    VenueError::new("This source cannot refresh orders for the requested scope")
+                        .kind(ErrorKind::Unsupported)
+                        .outcome(crate::Outcome::NotSent),
+                );
             }
             Event::Command(Command::Venue {
                 command,

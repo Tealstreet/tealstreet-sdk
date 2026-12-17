@@ -87,7 +87,8 @@ The source clock offset is the largest recent `frame.time - Date.now()`. A read 
 For causal absence checks, call `exchange.requestOrdersRead([symbol])` after the ask and
 keep its returned token. Wait for `store.hasOrdersReadCover(symbol, token)` and inspect
 `store.orders` in the same tick. Use an empty string to check account-wide coverage.
-Missing coverage means the result is unknown. Both worker and hosted sources receive
+Missing coverage means the result is unknown. Phemex accepts symbol-scoped token
+requests and rejects account-wide token requests. Both worker and hosted sources receive
 the token through `refreshAccountOrders` and echo it beside committed ORDERS in SCXF
 section 36. The source tracks the latest tokenized request. A coalesced read can satisfy
 earlier tokens from the same exchange instance when it covers their symbols.
