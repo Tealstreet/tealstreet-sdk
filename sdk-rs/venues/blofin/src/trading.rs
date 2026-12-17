@@ -1836,6 +1836,76 @@ impl Blofin {
                     && source.sl_order_price == survivor.sl_order_price
             })
     }
+    fn refresh_owed_protection(
+        &self,
+        store: &safe_cex_engine::Store,
+        guard: &KeptProtection,
+        step: &mut Step,
+    ) -> Result<bool, String> {
+        let order = store
+            .order(&guard.id)
+            .filter(|order| {
+                matches!(order.status, OrderStatus::Open | OrderStatus::Canceling)
+                    && order.side == guard.side
+            })
+            .ok_or("The surviving BloFin protection is no longer live")?;
+        let source = self
+            .account
+            .sources
+            .get(&guard.id)
+            .filter(|source| {
+                source.same_native_order(&guard.source)
+                    && compatible_algo_alias(&guard.source.algo_id, &source.algo_id)
+                    && source.order_id == guard.source.order_id
+                    && matches!(source.margin_mode.as_str(), "cross" | "isolated")
+                    && matches!(source.position_side.as_str(), "net" | "long" | "short")
+            })
+            .ok_or("The surviving BloFin protection no longer matches its native identity")?;
+        if order.kind == OrderType::StopLoss {
+            require_preserved_stop_source(Some(source))?;
+        }
+        let size = order
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.remaining_native)
+            .filter(|size| size.is_finite() && (*size >= 0.0 || *size == -1.0))
+            .ok_or("The surviving BloFin protection size is unknown")?;
+        let placement = step
+            .placement
+            .as_mut()
+            .ok_or("BloFin restoration payload is missing")?;
+        let [payload] = placement.payloads.as_mut_slice() else {
+            return Err("BloFin restoration must name a single position".into());
+        };
+        let merged = payload.protection.tp_trigger_price.is_some()
+            && payload.protection.sl_trigger_price.is_some();
+        let position_changed = whole_position_size(size) != whole_position_size(guard.size)
+            || source.margin_mode != guard.source.margin_mode
+            || source.position_side != guard.source.position_side;
+        let keep_addition = !merged || !position_changed;
+        if !keep_addition {
+            payload.protection.retain_leg(order.kind);
+        }
+        payload.protection.merge_leg(order, Some(source));
+        payload.size = if whole_position_size(size) == 0.0 {
+            "-1".into()
+        } else {
+            num::format(size)
+        };
+        payload.margin_mode.clone_from(&source.margin_mode);
+        payload.position_side.clone_from(&source.position_side);
+        for pending in &mut step.orders {
+            pending.amount = order.amount;
+            pending.remaining = order.remaining;
+            if pending.kind == order.kind {
+                pending.price = order.price;
+            }
+        }
+        placement.body = serde_json::to_string(payload).map_err(|error| error.to_string())?;
+        step.body.clone_from(&placement.body);
+        Ok(keep_addition)
+    }
+
     fn replacement_progress(&self, store: &safe_cex_engine::Store, target: &Target) -> bool {
         let moved = |id: &str| {
             self.filled_native(id) > target.filled_native
@@ -4302,6 +4372,18 @@ impl Blofin {
                             Some(native(&reply.code, &reply.msg)),
                             &mut error,
                         );
+                        if restoring_protection {
+                            let result = if definite_refusal(&error) {
+                                ElementResult::NotSent {
+                                    error: Some(Box::new(error.clone())),
+                                }
+                            } else {
+                                ElementResult::Unknown {
+                                    error: Box::new(error.clone()),
+                                }
+                            };
+                            job.settle_write(request.write_index, vec![result; *count]);
+                        }
                         return Err(error);
                     }
                     let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
@@ -4325,8 +4407,15 @@ impl Blofin {
                     let refused = !row.code.is_empty() && row.code != "0";
                     let gone = matches!(&*row.code, "1000" | "102068");
                     let odd = row.has_unproven_error();
-                    let foreign =
-                        restoring_protection && !row.inst_id.is_empty() && row.inst_id != *inst_id;
+                    let foreign = restoring_protection
+                        && ((!row.inst_id.is_empty() && row.inst_id != *inst_id)
+                            || (!row.client_order_id.is_empty()
+                                && !request
+                                    .step
+                                    .receipts
+                                    .iter()
+                                    .any(|receipt| receipt.identity == row.client_order_id)));
+
                     if refused && !gone && !foreign {
                         items.push(BatchItem::Native(native(&row.code, row.message())));
                         results.push(failed_element(
@@ -4574,8 +4663,35 @@ impl Blofin {
                     // Each row speaks for itself: code 2 is "partially succeeded".
                     let accepted = row.code == "0"
                         || (reply.code == "0" && row.code.is_empty() && !row.has_unproven_error());
-                    if strict_tpsl(target) && row.code == "0" {
-                        proof.insert((target.inst_id.clone(), target.id.clone()));
+                    if row.code == "0"
+                        && let Some(guard) = job.kept_protection.iter().find(|guard| {
+                            target.family == 1
+                                && guard.source.tpsl_id == target.id
+                                && guard.source.inst_id == target.inst_id
+                        })
+                    {
+                        let mut valid = true;
+                        for step in job.steps.iter_mut().filter(|step| {
+                            step.restore_target.as_deref().is_some_and(|planned| {
+                                planned.family == target.family
+                                    && planned.id == target.id
+                                    && planned.inst_id == target.inst_id
+                            })
+                        }) {
+                            match self.refresh_owed_protection(cx.store, guard, step) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    error = Some("BloFin restored only the surviving protection because its position changed".into());
+                                }
+                                Err(reason) => {
+                                    valid = false;
+                                    error = Some(reason);
+                                }
+                            }
+                        }
+                        if valid {
+                            proof.insert((target.inst_id.clone(), target.id.clone()));
+                        }
                     }
                     let replacing = !job.replacement_targets.is_empty() || strict_tpsl(target);
                     if gone && replacing {

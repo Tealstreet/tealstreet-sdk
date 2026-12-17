@@ -3089,6 +3089,7 @@ fn mixed_protection_cancel_restores_only_exact_confirmations() {
         seed_distinct_bracket(&mut h, 91, 55000, 4);
         seed_distinct_bracket(&mut h, 92, 54000, 5);
         cancel_distinct_take_profits(&mut h, &[91, 92]);
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","size":"6","slTriggerPriceType":"last"}]}"#);
         h.reply(
             "cancel-tpsl",
             &format!(r#"{{"code":"0","data":[{{"tpslId":"91","code":"0"}}{other}]}}"#),
@@ -3098,7 +3099,8 @@ fn mixed_protection_cancel_restores_only_exact_confirmations() {
         let payload: serde_json::Value =
             serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
         assert_eq!(payload["slTriggerPrice"], "55000");
-        assert_eq!(payload["size"], "4");
+        assert_eq!(payload["size"], "6");
+        assert_eq!(payload["slTriggerPriceType"], "last");
         h.respond(
             restore,
             r#"{"code":"0","data":{"tpslId":"191","code":"0"}}"#,
@@ -3126,6 +3128,8 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
         r#"{"code":"0","data":{"tpslId":"0","code":"0"}}"#,
         r#"{"code":"0","data":{"instId":"ETH-USDT","tpslId":"191","code":"0"}}"#,
         r#"{"code":"0","data":{"tpslId":"191"}}"#,
+        r#"{"code":"102014","msg":"refused","data":null}"#,
+        r#"{"code":"0","data":{"clientOrderId":"foreign","tpslId":"191","code":"0"}}"#,
         "transport",
     ] {
         let mut h = Harness::new();
@@ -3144,6 +3148,11 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
         );
         resume_after(&mut h, 1000.0);
         let first = h.take("order-tpsl");
+        let client = serde_json::from_str::<serde_json::Value>(first.body.as_deref().unwrap())
+            .unwrap()["clientOrderId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         if response == "transport" {
             h.respond_status(first, 503, "Service Unavailable");
         } else {
@@ -3176,7 +3185,27 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
             1
         );
         assert!(h.e.store().order("101__stop_loss").is_some());
-        assert!(!h.failures.is_empty());
+        use safe_cex_engine::write_plan::ElementResult;
+        let error = h.failures.last().unwrap();
+        let rows = error.elements.as_ref().unwrap();
+        let first = rows
+            .iter()
+            .find(|row| row.element.client_order_id.as_deref() == Some(&client))
+            .unwrap();
+        if response.contains("102014") {
+            assert!(
+                matches!(&first.result, ElementResult::NotSent { error: Some(refusal) }
+                if refusal.outcome == Some(safe_cex_engine::Outcome::Rejected))
+            );
+        } else {
+            assert!(matches!(&first.result, ElementResult::Unknown { .. }));
+        }
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row.result, ElementResult::Placed { .. }))
+                .count(),
+            9
+        );
     }
 }
 
@@ -3290,6 +3319,7 @@ fn full_position_tp_batch_restores_confirmed_chunk_before_later_veto() {
         .iter()
         .map(|row| serde_json::json!({"instId":row["instId"],"tpslId":row["tpslId"],"code":"0"}))
         .collect();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"ALT0-USDT","tpslId":"100","slTriggerPriceType":"last"}]}"#);
     h.respond(
         first,
         &serde_json::json!({"code":"0","data":ack}).to_string(),
@@ -3307,6 +3337,10 @@ fn full_position_tp_batch_restores_confirmed_chunk_before_later_veto() {
             (55000 - (id - 100) * 100).to_string()
         );
         assert_eq!(body["tpTriggerPrice"], "65000");
+        assert_eq!(
+            body["slTriggerPriceType"],
+            if id == 100 { "last" } else { "mark" }
+        );
         h.respond(
             restore,
             &serde_json::json!({"code":"0","data":{"tpslId":(200+n).to_string(),"code":"0"}})
