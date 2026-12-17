@@ -560,6 +560,42 @@ describe('a public read waiting on a tunnel that is failing', () => {
     }
   });
 
+  it('fails a public read whose only fallback is a direct route, sending nothing', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      tunnelSocket.open = false;
+      const { raw, dispatched } = rawTransport();
+      const route = createEngineTransport(
+        'binance',
+        { key: 'fixture-key', secret: 'fixture-secret', transport: tealstreetTransport, tealstreetTunnel: true },
+        raw,
+      );
+      const preparing = Promise.resolve(
+        route.prepareHttp!({
+          ...instruments(17),
+          url: 'https://fapi.binance.com/fapi/v1/exchangeInfo',
+          timeoutMs: 90_000,
+        }),
+      );
+      const outcome = preparing.then(
+        () => 'prepared',
+        (reason: Error) => reason.message,
+      );
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(await outcome).toMatch(/timed out/);
+      expect(raw.prepareHttp, 'Binance Futures public reads resolve direct, not to the proxy').not.toHaveBeenCalled();
+      expect(dispatched).toHaveLength(0);
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('moves to the HTTP proxy'));
+      route.dispose!();
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('fails a signed read whose tunnel readiness runs out, sending nothing through the proxy', async () => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);

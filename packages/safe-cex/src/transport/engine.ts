@@ -761,9 +761,10 @@ const httpTransport = (
       proxyRoute = undefined;
     }
     const tunnelAdapter = proxyRoute ? undefined : adapter;
+    // Only a fleet-forwarded proxy route qualifies; Binance Futures' public reads may resolve direct.
     const proxyRouteNow = () => {
       try {
-        return tunnelProxyRoute(request, intent, true) !== undefined;
+        return tunnelProxyRoute(request, intent, true)?.proxied === true && proxyFleetForwards(request.url);
       } catch {
         return false;
       }
