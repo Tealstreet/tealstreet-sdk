@@ -690,9 +690,13 @@ export class Frame {
 
   /** A synchronous read does not represent a fresh streaming observation. */
   accountRead() {
-    const section = this.first(SECTION.ACCOUNT_READ);
-    if (section && section.length !== 0) throw new Error('Invalid account read marker');
-    return section !== undefined;
+    const markers = this.of(SECTION.ACCOUNT_READ);
+    const first = markers.next().value;
+    if (!first) return false;
+    if (first.revision !== 0 || first.length !== 0 || !markers.next().done) {
+      throw new Error('Invalid account read marker');
+    }
+    return true;
   }
 
   /**
@@ -735,10 +739,12 @@ export class Frame {
     const first = orders.next().value;
     if (!first || !orders.next().done) return [];
     const covers = [];
+    const seen = new Set();
     for (const section of this.of(SECTION.ORDERS_READ_TOKEN)) {
       if (section.offset <= first.offset) return [];
       const cover = this.readOrdersReadToken(section);
-      if (!cover) return [];
+      if (!cover || seen.has(cover.token)) return [];
+      seen.add(cover.token);
       covers.push(cover);
     }
     return covers;

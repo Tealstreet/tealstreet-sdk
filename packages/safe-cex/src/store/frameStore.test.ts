@@ -535,8 +535,27 @@ describe('orders read covers', () => {
     expect(fresh.orders).toBe(previous);
     expect(fresh.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
 
+    const validMarker = { kind: 21, revision: 0, payload: new Uint8Array(0) };
+    const duplicateMarker = scxf(3_001, [
+      noOrders,
+      strings([first, second, 'BTCUSDT']),
+      tokenCover(0),
+      validMarker,
+      invalidMarker,
+    ]);
+    expect(() => fresh.ingest(duplicateMarker)).toThrow('Invalid account read marker');
+    expect(fresh.orders).toBe(previous);
+    expect(fresh.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
+
     const duplicate = scxf(3_001, [noOrders, noOrders, strings([first, second, 'BTCUSDT']), tokenCover(0)]);
     store.ingest(duplicate);
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
+
+    const accountCover = tokenCover(0);
+    new DataView(accountCover.payload.buffer).setUint32(4, 1, true);
+    const conflict = scxf(3_002, [noOrders, strings([first, second, 'BTCUSDT']), tokenCover(0), accountCover]);
+    store.ingest(conflict);
+    expect(store.hasOrdersReadCover('', first)).toBe(false);
     expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
   });
 
