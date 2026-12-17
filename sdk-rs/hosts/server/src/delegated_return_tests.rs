@@ -542,7 +542,7 @@ async fn delegated_release_keeps_the_builder_fee_watermark_until_successor_publi
                     false,
                     fingerprint,
                     None,
-                    BuilderFeePolicy::new(false, 20),
+                    BuilderFeePolicy::new(false, 32),
                 )
                 .unwrap();
             assert!(
@@ -562,7 +562,7 @@ async fn delegated_release_keeps_the_builder_fee_watermark_until_successor_publi
                 false,
                 fingerprint,
                 None,
-                BuilderFeePolicy::new(true, 25),
+                BuilderFeePolicy::new(true, 31),
             );
             assert_eq!(stale.err().as_deref(), Some(STALE_BUILDER_FEE_POLICY));
             let newer = registry

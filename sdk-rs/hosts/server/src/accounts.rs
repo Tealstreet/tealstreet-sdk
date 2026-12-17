@@ -3635,6 +3635,7 @@ impl Registry {
         const CHANGED: &str = "The account registration changed; account not attached";
         let key = (account.user.clone(), account.registry_name().to_owned());
         let leave_resting_orders = {
+            let pending = self.pending_inits.lock().unwrap();
             // One step with the currency check: a DELEGATED publish or upgrade that wins the
             // accounts lock first makes this release stale, and one that loses it sees the bar.
             let mut accounts = self.accounts.lock().unwrap();
@@ -3648,7 +3649,13 @@ impl Registry {
                 return Ok(false);
             }
             let current_policy = *account.builder_fee_policy.lock().unwrap();
-            if !current_policy.accepts(builder_fee_policy) {
+            let observed_policy = pending
+                .get(&key)
+                .filter(|entry| !entry.public_only)
+                .map_or(current_policy, |entry| {
+                    current_policy.newest(entry.builder_fee_policy)
+                });
+            if !observed_policy.accepts(builder_fee_policy) {
                 return Err(STALE_BUILDER_FEE_POLICY.into());
             }
             let leave_resting_orders = current_policy.exempt != builder_fee_policy.exempt;
@@ -3657,7 +3664,7 @@ impl Registry {
                 key.clone(),
                 DelegatedBar {
                     until,
-                    builder_fee_policy: current_policy.newest(builder_fee_policy),
+                    builder_fee_policy: observed_policy.newest(builder_fee_policy),
                 },
             );
             account.running.fence_stopped_twaps(until);
