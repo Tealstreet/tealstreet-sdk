@@ -11,12 +11,41 @@ import {
 } from './enforcedRiskSettings';
 
 describe('enforced risk settings', () => {
+  it.each([undefined, null, 0, -1, 100, Infinity, NaN, '1'])('defaults an invalid stop distance (%s)', (value) => {
+    expect(withEnforcedRiskDefaults({ minStopDistancePct: value }).minStopDistancePct).toBe(0.5);
+  });
+
+  it('resolves valid account floors and inherits the global floor for other governed accounts', () => {
+    const maxLoss = { kind: 'amount', value: 100 };
+    const settings = withEnforcedRiskDefaults({
+      enabled: true,
+      minStopDistancePct: 0.75,
+      accountOverrides: {
+        custom: { maxLoss, minStopDistancePct: 2 },
+        invalid: { maxLoss, minStopDistancePct: 100 },
+        exempt: { exempt: true, minStopDistancePct: 3 },
+      },
+    });
+    expect(settings.accountOverrides.custom).toEqual({ maxLoss, minStopDistancePct: 2 });
+    expect(settings.accountOverrides.invalid).toEqual({ maxLoss });
+    expect(resolveEnforcedRiskAccount(settings, 'custom')).toMatchObject({ minStopDistancePct: 2 });
+    expect(resolveEnforcedRiskAccount(settings, 'invalid')).toMatchObject({ minStopDistancePct: 0.75 });
+    expect(resolveEnforcedRiskAccount(settings, 'other')).toMatchObject({ minStopDistancePct: 0.75 });
+    expect(resolveEnforcedRiskAccount(settings, 'exempt')).toEqual({ kind: 'exempt' });
+  });
+
+  it('preserves a configured stop distance through the settings wire shape', () => {
+    const settings = withEnforcedRiskDefaults({ autoStopLoss: true, minStopDistancePct: 1.25 });
+    expect(JSON.parse(JSON.stringify(settings)).minStopDistancePct).toBe(1.25);
+  });
+
   it('defaults to off at 1% of adjusted balance with a 5 bps buffer', () => {
     expect(withEnforcedRiskDefaults(undefined)).toEqual({
       enabled: false,
       maxLoss: { kind: 'percentOfAdjustedBalance', value: 1 },
       maxLossByKind: { percentOfAdjustedBalance: 1 },
       bufferBps: 5,
+      minStopDistancePct: 0.5,
       accountOverrides: {},
     });
     expect(withEnforcedRiskDefaults(null)).toBe(DEFAULT_ENFORCED_RISK_MODE);
@@ -39,6 +68,7 @@ describe('enforced risk settings', () => {
       maxLoss: { kind: 'percentOfAdjustedBalance', value: 1 },
       maxLossByKind: { percentOfAdjustedBalance: 1 },
       bufferBps: 12,
+      minStopDistancePct: 0.5,
       accountOverrides: {
         main: { maxLoss: { kind: 'amount', value: 250 } },
         scalps: { exempt: true },
