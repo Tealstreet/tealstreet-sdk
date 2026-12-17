@@ -631,11 +631,18 @@ fn present_category<'de, D: serde::Deserializer<'de>>(
     serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
+fn decode_identity_text(raw: &serde_json::value::RawValue) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    serde_json::from_str::<&str>(raw.get())
+        .map(Cow::Borrowed)
+        .or_else(|_| serde_json::from_str::<String>(raw.get()).map(Cow::Owned))
+        .ok()
+}
+
 impl DeclaredCategory<'_> {
     fn matches(&self, expected: Category) -> bool {
         self.category.is_none_or(|category| {
-            serde_json::from_str::<&str>(category.get())
-                .is_ok_and(|value| value == expected.as_str())
+            decode_identity_text(category).is_some_and(|value| value == expected.as_str())
         })
     }
 }
@@ -1548,6 +1555,13 @@ impl BybitLinear {
             return is_inverse_symbol(symbol);
         }
         is_linear(category, symbol) && (!self.variant.is_hyro() || symbol.ends_with("USDT"))
+    }
+
+    fn unlisted_spot_order(&self, category: Option<&str>, symbol: &str) -> bool {
+        self.variant.is_spot()
+            && category == Some(Category::Spot.as_str())
+            && Category::for_symbol(symbol) == Category::Linear
+            && !self.owns_orders_symbol(symbol)
     }
 
     /// A REST row answers the category requested: spot rows carry it only at the top level.
@@ -3248,9 +3262,14 @@ impl BybitLinear {
                     !declared.matches(self.category)
                         || declared
                             .symbol
-                            .and_then(|raw| serde_json::from_str::<&str>(raw.get()).ok())
+                            .and_then(decode_identity_text)
                             .is_some_and(|symbol| {
-                                !symbol.is_empty() && !self.owns_orders_symbol(symbol)
+                                !symbol.is_empty()
+                                    && !self.owns_orders_symbol(&symbol)
+                                    && !self.unlisted_spot_order(
+                                        declared.category.and_then(decode_identity_text).as_deref(),
+                                        &symbol,
+                                    )
                             })
                 }) {
                     *invalid = true;
@@ -3270,6 +3289,10 @@ impl BybitLinear {
                     } else {
                         self.reject_order_item(cx, rejected, item);
                     }
+                    return;
+                }
+                if self.unlisted_spot_order(row.category.as_deref(), &row.symbol) {
+                    rejected.reject_in(Some(row.order_id.to_string()), &row.symbol);
                     return;
                 }
                 if !self.owns_orders_symbol(&row.symbol)
