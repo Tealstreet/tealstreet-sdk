@@ -2731,12 +2731,15 @@ fn native_tp_removal_waits_for_explicit_absence_before_canceling_the_projection(
     for (tp, verified) in [
         ("", false),
         (r#","tpTriggerPrice":"65000""#, false),
+        (r#","tpTriggerPrice":"malformed""#, false),
+        (r#","tpTriggerPrice":null,"algoId":"other""#, false),
+        (r#","tpTriggerPrice":"0""#, true),
         (r#","tpTriggerPrice":null"#, true),
     ] {
         let mut h = Harness::new();
         h.open_private();
         h.seed();
-        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","state":"live"}]}"#);
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","algoId":"original","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
         h.handle(
             1.0,
             Event::Command(Command::CancelOrders {
@@ -2753,7 +2756,7 @@ fn native_tp_removal_waits_for_explicit_absence_before_canceling_the_projection(
             h.e.store().order("91__take_profit").unwrap().status,
             OrderStatus::Open
         );
-        h.reply("orders-tpsl-pending", &format!(r#"{{"code":"0","data":[{{"tpslId":"91","instId":"BTC-USDT","slTriggerPrice":"55000"{tp}}}]}}"#));
+        h.reply("orders-tpsl-pending", &format!(r#"{{"code":"0","data":[{{"tpslId":"91","instId":"BTC-USDT","slTriggerPrice":"55000","slTriggerPriceType":"mark"{tp}}}]}}"#));
         assert_eq!(
             h.e.store().order("91__take_profit").unwrap().status,
             if verified {
@@ -2763,5 +2766,43 @@ fn native_tp_removal_waits_for_explicit_absence_before_canceling_the_projection(
             }
         );
         assert_eq!(h.failures.is_empty(), verified);
+        assert!(
+            h.requests
+                .iter()
+                .all(|(method, path)| { *method == Method::Get || path.contains("amend-tpsl") })
+        );
     }
+}
+
+#[test]
+fn refused_tp_removal_preserves_a_stop_whose_source_changed_in_flight() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let frame = |reference| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"{reference}","tpTriggerPrice":"65000","state":"live"}}]}}"#
+        )
+    };
+    h.ws(&frame("mark"));
+    h.requests.clear();
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["91__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.ws(&frame("last"));
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"102014","msg":"amend refused","data":null}"#,
+    );
+    assert!(
+        h.requests
+            .iter()
+            .all(|(method, path)| { *method == Method::Get || path.contains("amend-tpsl") })
+    );
+    assert!(h.e.store().order("91__stop_loss").is_some());
 }

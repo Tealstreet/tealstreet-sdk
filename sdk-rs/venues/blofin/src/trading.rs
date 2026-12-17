@@ -312,6 +312,7 @@ enum Effect {
         inst_id: String,
         tpsl_id: String,
         kept: OrderType,
+        survivor: Box<crate::account::Source>,
     },
     Verify(Target),
     /// A native in-place stop edit (amend-order, amend-tpsl or amend-algo): a
@@ -2299,6 +2300,7 @@ impl Blofin {
 
     /// An amend-tpsl that removes one leg of a two-leg tpsl order, when that is the whole cancel.
     fn single_leg_amend(
+        &self,
         cx: &Cx<'_, Pending>,
         ids: &[String],
         targets: &[Target],
@@ -2323,6 +2325,15 @@ impl Blofin {
         }
         // BloFin: a trigger price of 0 removes that leg.
         let removing_tp = leg == OrderType::TakeProfit;
+        let suffix = if removing_tp {
+            "stop_loss"
+        } else {
+            "take_profit"
+        };
+        let survivor = self
+            .account
+            .sources
+            .get(&format!("{}__{suffix}", target.id))?;
         let body = Amend {
             inst_id: &target.inst_id,
             tpsl_id: &target.id,
@@ -2349,6 +2360,7 @@ impl Blofin {
             effect: Effect::VerifyTpsl {
                 inst_id: target.inst_id.clone(),
                 tpsl_id: target.id.clone(),
+                survivor: Box::new(survivor.clone()),
                 kept: if removing_tp {
                     OrderType::StopLoss
                 } else {
@@ -2740,7 +2752,7 @@ impl Blofin {
                         }
                     }
                     let targets = self.cancel_targets(cx, &ids)?;
-                    let amend = Self::single_leg_amend(
+                    let amend = self.single_leg_amend(
                         cx,
                         &ids,
                         &targets,
@@ -3736,40 +3748,58 @@ impl Blofin {
             inst_id,
             tpsl_id,
             kept,
+            survivor,
         } = &request.step.effect
         {
-            if tpsl_confirms_removal(&response, inst_id, tpsl_id, *kept) {
-                let suffix = if *kept == OrderType::StopLoss {
-                    "take_profit"
-                } else {
-                    "stop_loss"
-                };
-                let removed = format!("{tpsl_id}__{suffix}");
-                if self
-                    .account
-                    .sources
-                    .get(&removed)
-                    .is_some_and(|source| source.inst_id == *inst_id && source.tpsl_id == *tpsl_id)
-                {
-                    self.remember_terminal(&removed);
-                    self.account.sources.remove(&removed);
-                    self.account.source_written.remove(&removed);
-                    cx.store.set_order_status(&removed, OrderStatus::Canceled);
-                }
+            let keeping_sl = *kept == OrderType::StopLoss;
+            let (kept_suffix, removed_suffix) = if keeping_sl {
+                ("stop_loss", "take_profit")
             } else {
-                if active.job.amend_fallback.is_empty() {
-                    self.reconcile_orders(cx);
-                    return self.end(
-                        cx,
-                        active,
-                        current,
-                        VenueError::new("BloFin did not confirm the TP/SL edit; check Open Orders"),
-                    );
-                }
-                let fallback = std::mem::take(&mut active.job.amend_fallback);
-                for step in fallback.into_iter().rev() {
-                    active.job.steps.push_front(step);
-                }
+                ("take_profit", "stop_loss")
+            };
+            let kept_id = format!("{tpsl_id}__{kept_suffix}");
+            let removed = format!("{tpsl_id}__{removed_suffix}");
+            let confirmed = self
+                .account
+                .sources
+                .get_mut(&kept_id)
+                .is_some_and(|source| {
+                    if !source.same_native_order(survivor)
+                        || (!survivor.algo_id.is_empty() && source.algo_id != survivor.algo_id)
+                        || !tpsl_confirms_removal(&response, source, *kept)
+                    {
+                        return false;
+                    }
+                    if keeping_sl {
+                        source.tp = 0.0;
+                        source.tp_order_price = 0.0;
+                        source.tp_type.clear();
+                    } else {
+                        source.sl = 0.0;
+                        source.sl_order_price = 0.0;
+                        source.sl_type.clear();
+                    }
+                    true
+                });
+            if !confirmed {
+                self.reconcile_orders(cx);
+                return self.end(
+                    cx,
+                    active,
+                    current,
+                    VenueError::new("BloFin did not confirm the TP/SL edit; check Open Orders"),
+                );
+            }
+            if self
+                .account
+                .sources
+                .get(&removed)
+                .is_some_and(|source| source.inst_id == *inst_id && source.tpsl_id == *tpsl_id)
+            {
+                self.remember_terminal(&removed);
+                self.account.sources.remove(&removed);
+                self.account.source_written.remove(&removed);
+                cx.store.set_order_status(&removed, OrderStatus::Canceled);
             }
             active.job.amend_fallback.clear();
             return self.drive(cx, active, At::Data(&request.slot, &request.context));
@@ -4331,6 +4361,33 @@ impl Blofin {
                 if !definite_refusal(&error) || job.amend_fallback.is_empty() {
                     return Err(error);
                 }
+                let Some(Effect::VerifyTpsl {
+                    tpsl_id,
+                    kept,
+                    survivor,
+                    ..
+                }) = job.amend_verify.as_ref().map(|step| &step.effect)
+                else {
+                    return Err(error);
+                };
+                let suffix = if *kept == OrderType::StopLoss {
+                    "stop_loss"
+                } else {
+                    "take_profit"
+                };
+                let id = format!("{tpsl_id}__{suffix}");
+                if !self.account.sources.get(&id).is_some_and(|source| {
+                    source.same_native_order(survivor)
+                        && source.algo_id == survivor.algo_id
+                        && source.tp == survivor.tp
+                        && source.sl == survivor.sl
+                        && source.tp_type == survivor.tp_type
+                        && source.sl_type == survivor.sl_type
+                        && source.tp_order_price == survivor.tp_order_price
+                        && source.sl_order_price == survivor.sl_order_price
+                }) {
+                    return Err(error);
+                }
                 let fallback = std::mem::take(&mut job.amend_fallback);
                 for step in fallback.into_iter().rev() {
                     job.steps.push_front(step);
@@ -4388,40 +4445,56 @@ impl Blofin {
 /// Whether a tpsl read shows `tpsl_id` still holding the `kept` leg's trigger.
 fn tpsl_confirms_removal(
     response: &Response<'_>,
-    inst_id: &str,
-    tpsl_id: &str,
+    source: &crate::account::Source,
     kept: OrderType,
 ) -> bool {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Leg<'a> {
-        #[serde(borrow, default)]
-        tpsl_id: crate::wire::Str<'a>,
-        #[serde(borrow, default)]
-        inst_id: crate::wire::Str<'a>,
-        #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
-        tp_trigger_price: Option<crate::wire::Number>,
-        #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
-        sl_trigger_price: Option<crate::wire::Number>,
-    }
+    use serde_json::Value;
+    let Ok(reply) = serde_json::from_str::<Data<OneOrMany<Value>>>(response.body) else {
+        return false;
+    };
+    let rows = match &reply.data {
+        OneOrMany::One(row) => std::slice::from_ref(row),
+        OneOrMany::Many(rows) => rows,
+    };
+    let (prefix, removed, trigger, execution, reference) = if kept == OrderType::StopLoss {
+        (
+            "sl",
+            "tpTriggerPrice",
+            source.sl,
+            source.sl_order_price,
+            &source.sl_type,
+        )
+    } else {
+        (
+            "tp",
+            "slTriggerPrice",
+            source.tp,
+            source.tp_order_price,
+            &source.tp_type,
+        )
+    };
+    let number = |value: &Value| {
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.parse::<f64>().ok())
+    };
     (200..300).contains(&response.status)
         && check(response).is_ok()
-        && serde_json::from_str::<Data<OneOrMany<Leg<'_>>>>(response.body).is_ok_and(|reply| {
-            let rows: Vec<&Leg<'_>> = match &reply.data {
-                OneOrMany::One(row) => vec![row],
-                OneOrMany::Many(rows) => rows.iter().collect(),
-            };
-            rows.iter().any(|row| {
-                let (kept_price, removed_price) = if kept == OrderType::TakeProfit {
-                    (row.tp_trigger_price, row.sl_trigger_price)
-                } else {
-                    (row.sl_trigger_price, row.tp_trigger_price)
-                };
-                row.tpsl_id == tpsl_id
-                    && (row.inst_id.is_empty() || row.inst_id == inst_id)
-                    && kept_price.is_some_and(|price| price.0 > 0.0)
-                    && removed_price.is_some_and(|price| price.0 == 0.0)
-            })
+        && rows.iter().any(|row| {
+            row["tpslId"].as_str() == Some(&source.tpsl_id)
+                && row["instId"].as_str().is_none_or(|id| id == source.inst_id)
+                && row["algoId"]
+                    .as_str()
+                    .is_none_or(|id| source.algo_id.is_empty() || id == source.algo_id)
+                && number(&row[format!("{prefix}TriggerPrice")]) == Some(trigger)
+                && trigger > 0.0
+                && (execution == 0.0
+                    || number(&row[format!("{prefix}OrderPrice")]) == Some(execution))
+                && (reference.is_empty()
+                    || row[format!("{prefix}TriggerPriceType")].as_str() == Some(reference))
+                && row
+                    .get(removed)
+                    .is_some_and(|value| value.is_null() || number(value) == Some(0.0))
         })
 }
 
