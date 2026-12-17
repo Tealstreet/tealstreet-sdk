@@ -1082,6 +1082,25 @@ describe('frame-fed main-thread mirror', () => {
     }
   });
 
+  it('delivers fills from later deltas while both mirror baselines are unavailable', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    const request = vi.spyOn(exchange, 'callMethodInWorker').mockRejectedValue(new Error('snapshot unavailable'));
+    const fill = vi.fn();
+    exchange.on('fill', fill);
+    expect(exchange.ingestSourceFrame(consumerFrame({ orders: [restingOrder] }), true)).toBe(true);
+    expect(exchange.ingestSourceFrame(new ArrayBuffer(0), false)).toBe(false);
+    const delta = consumerFrame({ orders: [] }, undefined, { fillId: 'during-gap', fillSymbol: 'BTCUSDT' });
+    expect(exchange.ingestSourceFrame(delta, false)).toBe(false);
+    expect(fill).toHaveBeenCalledOnce();
+    expect(exchange.store.orders).toHaveLength(1);
+    expect(exchange.store.needsOrdersProofSnapshot).toBe(true);
+    expect(fake.applied).toHaveLength(1);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+    expect(fill).toHaveBeenCalledOnce();
+  });
+
   it.each([false, true])('re-requests stale recovery snapshots even if both consumers drop the delta (%s)', async (pageRefuses) => {
     vi.useFakeTimers();
     const timed = (time: number, orders: Order[]) => {

@@ -846,3 +846,28 @@ fn a_fresh_disjoint_ask_does_not_release_an_older_cooled_scope() {
     assert_eq!(refresh.start(99.), None);
     assert_eq!(refresh.start(100.), Some(btc));
 }
+
+#[test]
+fn overlapping_pending_scope_keeps_refused_symbol_on_cooldown() {
+    let mut refresh = super::OrdersRefresh::default();
+    let btc = Some(vec!["BTC".into()]);
+    let both = Some(vec!["BTC".into(), "ETH".into()]);
+    refresh.ask(1, both.clone());
+    refresh.start(0.);
+    refresh.ask(2, both);
+    let (owed, deadline) = refresh
+        .landed(
+            2,
+            1.,
+            OrderReadScope::Symbols(&["BTC", "ETH"]),
+            Some(&["BTC".into()]),
+            &[],
+            &|_| 1,
+        )
+        .unwrap();
+    assert_eq!(owed, btc);
+    refresh.demand(3, owed, deadline);
+    assert_eq!(refresh.start(2.), None);
+    refresh.ask(4, btc.clone());
+    assert_eq!(refresh.start(3.), Some(btc));
+}

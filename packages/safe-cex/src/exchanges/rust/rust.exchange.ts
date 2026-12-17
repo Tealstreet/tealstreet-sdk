@@ -1596,16 +1596,14 @@ export class RustEngineExchange extends BaseExchange {
     const pageStarved = host !== undefined && !page;
     if (pageStarved && !this.pageOrdersStale && sourceFrameMayHaveOrders(frame)) this.pageOrdersStale = true;
     if (!display) this.store.invalidateOrdersReadProof();
-    if (!display && !page) {
-      try {
-        // Dropped deltas still supersede a pending recovery snapshot.
-        this.noteWorkerFrameTime(new Frame(frame).time);
-      } catch {
-        // A malformed frame cannot advance the source watermark.
-      }
-      return false;
-    }
-    const { frame: decoded, displayAccepted } = this.applyWorkerFrameBuffer(frame, recover, snapshot, display);
+    // Even while both baselines recover, original fills and the source watermark advance.
+    const { frame: decoded, displayAccepted } = this.applyWorkerFrameBuffer(
+      frame,
+      recover && (display || page),
+      snapshot,
+      display,
+    );
+    if (!display && !page) return false;
     if (!decoded) {
       this.sourceBaseline = false;
       this.pageBaseline = false;

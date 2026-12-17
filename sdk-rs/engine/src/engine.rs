@@ -1982,22 +1982,38 @@ impl OrdersRefresh {
         } else {
             let mut ready = None;
             self.pending.retain_mut(|(asked, symbols)| {
-                if self.retries.iter().any(|(epoch, retry, _)| {
-                    *asked <= *epoch
-                        && retry.as_ref().is_none_or(|covered| {
-                            symbols.as_ref().is_some_and(|wanted| {
-                                wanted.iter().all(|symbol| covered.contains(symbol))
+                let cooling = |symbol: Option<&str>| {
+                    self.retries.iter().any(|(epoch, retry, _)| {
+                        *asked <= *epoch
+                            && retry.as_ref().is_none_or(|covered| {
+                                symbol.is_some_and(|symbol| covered.iter().any(|row| row == symbol))
                             })
-                        })
-                }) {
-                    return true;
-                }
-                let symbols = symbols.take();
+                    })
+                };
+                let eligible = if let Some(symbols) = symbols {
+                    let mut eligible = Vec::new();
+                    symbols.retain(|symbol| {
+                        if cooling(Some(symbol)) {
+                            return true;
+                        }
+                        eligible.push(symbol.clone());
+                        false
+                    });
+                    if eligible.is_empty() {
+                        return !symbols.is_empty();
+                    }
+                    Some(eligible)
+                } else {
+                    if cooling(None) {
+                        return true;
+                    }
+                    None
+                };
                 ready = Some(match ready.take() {
-                    Some((epoch, pending)) => ((*asked).max(epoch), Self::merge(pending, symbols)),
-                    None => (*asked, symbols),
+                    Some((epoch, pending)) => ((*asked).max(epoch), Self::merge(pending, eligible)),
+                    None => (*asked, eligible),
                 });
-                false
+                symbols.as_ref().is_some_and(|symbols| !symbols.is_empty())
             });
             let (epoch, scope) = ready?;
             (epoch, scope, false)
@@ -2099,17 +2115,19 @@ impl OrdersRefresh {
             (!symbols.is_empty()).then_some(Some(symbols))
         };
         let clean = owed.is_none();
-        if clean {
-            self.pending.retain(|(asked, pending)| {
-                *asked > read.released
-                    || (!account_landed
-                        && pending.as_ref().is_none_or(|symbols| {
-                            !symbols
-                                .iter()
-                                .all(|symbol| read.symbol_covered(symbol, revision))
-                        }))
-            });
-        }
+        self.pending.retain_mut(|(asked, pending)| {
+            if *asked > read.released {
+                return true;
+            }
+            if account_landed {
+                return !clean;
+            }
+            let Some(symbols) = pending else {
+                return true;
+            };
+            symbols.retain(|symbol| !read.symbol_covered(symbol, revision));
+            !symbols.is_empty()
+        });
         self.retries.retain_mut(|(epoch, scope, _)| {
             if *epoch > read.released {
                 return true;

@@ -1952,7 +1952,7 @@ export class BaseExchange implements Exchange {
         (rows) => this.workerFrameRejectedSections.acceptCandles(rows),
       );
     }
-    if (frame && display) {
+    if (frame) {
       const decoded = frame;
       deliver(
         () => applier.fills(decoded),
