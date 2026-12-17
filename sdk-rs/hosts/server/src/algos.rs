@@ -2143,9 +2143,9 @@ pub(crate) async fn run_with_identity(
     // Completions emitted while settling below still refine these rows; progress cannot revive them.
     running.algo_snapshots.lock().unwrap().invalidate();
     // Disposal contract: stop TWAPs, let chaser cancels settle, then the scope, then the engine.
-    let (disposing, reason, stopped, server_stopped, preserve_orders) = match ended {
-        Some((reason, stopped, server_stopped, preserve_orders)) => {
-            (true, reason, stopped, server_stopped, preserve_orders)
+    let (disposing, reason, stopped, server_stopped, leave_resting_orders) = match ended {
+        Some((reason, stopped, server_stopped, leave_resting_orders)) => {
+            (true, reason, stopped, server_stopped, leave_resting_orders)
         }
         None => (false, "algo feed ended".to_owned(), None, None, false),
     };
@@ -2159,7 +2159,8 @@ pub(crate) async fn run_with_identity(
         let _ = queued.send(());
     }
     let stop_notices = |may_rest| stop_notices(&chasers, &twaps, &port.store(), reason, may_rest);
-    let (stopped_notices, unsettled_notices) = (stop_notices(preserve_orders), stop_notices(true));
+    let (stopped_notices, unsettled_notices) =
+        (stop_notices(leave_resting_orders), stop_notices(true));
     // Kept for the next init only when no browser is there to be sent them.
     let unheard_notices = || port.take_unheard_for_dispose();
     let twap_ends = twaps.iter().filter_map(|twap| {
@@ -2177,7 +2178,7 @@ pub(crate) async fn run_with_identity(
             kept.notices.extend(errors);
             kept.notices.extend(unsettled_notices.iter().cloned());
             kept.ends = ends;
-            if preserve_orders {
+            if leave_resting_orders {
                 kept.ends.extend(twap_ends);
             }
             if kept != Kept::default() {
@@ -2188,14 +2189,14 @@ pub(crate) async fn run_with_identity(
             for notice in &stopped_notices {
                 (port.broadcast)(Some(notice.frame(&name)));
             }
-            if preserve_orders {
+            if leave_resting_orders {
                 for frame in twap_ends {
                     (port.broadcast)(Some(frame));
                 }
             }
         }
     }
-    if !preserve_orders {
+    if !leave_resting_orders {
         twap.terminate_all();
     }
     let errors_before = port.errors.get();
@@ -2205,7 +2206,7 @@ pub(crate) async fn run_with_identity(
     };
     // The main loop has ended, so the cancels' answers and the rows they close
     // must still be read here, or every drain waits out its deadline.
-    let deadline_passed = if preserve_orders {
+    let deadline_passed = if leave_resting_orders {
         false
     } else {
         let pumped = async {

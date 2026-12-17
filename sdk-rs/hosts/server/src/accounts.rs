@@ -3406,7 +3406,7 @@ impl Registry {
         stopped: Option<crate::algos::StopNotice>,
         cause: DisposalCause,
         server_stopped: Option<tokio::sync::oneshot::Sender<()>>,
-        preserve_orders: bool,
+        leave_resting_orders: bool,
     ) {
         if let Some(resident) = &account.delegated() {
             let mut accounts = self.accounts.lock().unwrap();
@@ -3448,7 +3448,7 @@ impl Registry {
             return;
         }
         let handed = account.algos.as_ref().is_some_and(|algos| {
-            let message = if preserve_orders {
+            let message = if leave_resting_orders {
                 crate::algos::AlgoInput::DisposeKeepingOrders {
                     reason: reason.to_owned(),
                     stopped,
@@ -3568,7 +3568,7 @@ impl Registry {
     ) -> Result<bool, String> {
         const CHANGED: &str = "The account registration changed; account not attached";
         let key = (account.user.clone(), account.registry_name().to_owned());
-        let preserve_orders = {
+        let leave_resting_orders = {
             // One step with the currency check: a DELEGATED publish or upgrade that wins the
             // accounts lock first makes this release stale, and one that loses it sees the bar.
             let mut accounts = self.accounts.lock().unwrap();
@@ -3585,7 +3585,7 @@ impl Registry {
             if !current_policy.accepts(builder_fee_policy) {
                 return Err(STALE_BUILDER_FEE_POLICY.into());
             }
-            let preserve_orders = current_policy.exempt != builder_fee_policy.exempt;
+            let leave_resting_orders = current_policy.exempt != builder_fee_policy.exempt;
             let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
             self.delegated_bars
                 .lock()
@@ -3604,11 +3604,11 @@ impl Registry {
             // A TWAP the host starts before it reads `Dispose` is recorded from its final list.
             account.running.mark_released(until);
             // In the same step: no join can attach to the released account and miss the notice.
-            if preserve_orders {
+            if leave_resting_orders {
                 account.handle.begin_disposal(DisposalCause::Removed);
             }
             accounts.remove(&key);
-            preserve_orders
+            leave_resting_orders
         };
         // Parked, retained and offline registrations hold no outbox; the bar refuses them
         // with `mode_released` when they return.
@@ -3630,7 +3630,7 @@ impl Registry {
         }
         self.dispose_for(
             account,
-            if preserve_orders {
+            if leave_resting_orders {
                 Disposal::BuilderFeePolicyChanged {
                     mode_released: true,
                 }
