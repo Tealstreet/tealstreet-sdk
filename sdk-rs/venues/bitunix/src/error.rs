@@ -101,7 +101,7 @@ pub(crate) fn native(code: Option<Code>, message: String, write: bool) -> VenueE
     }
     error
 }
-pub(crate) const NO_DATA: &str = "Bitunix response has no data";
+const NO_DATA: &str = "Bitunix response has no data";
 
 pub(crate) fn unproven_evidence(
     response: Response<'_>,
@@ -123,6 +123,13 @@ pub(crate) fn unproven_evidence(
         }
         evidence.venue_message(&envelope.msg);
     }
+}
+
+pub(crate) fn empty_success(response: &Response<'_>) -> bool {
+    (200..300).contains(&response.status)
+        && response.body.trim_start().starts_with('{')
+        && serde_json::from_str::<Envelope<'_>>(response.body)
+            .is_ok_and(|envelope| envelope.code.0 == 0 && envelope.data.is_none())
 }
 
 pub(crate) fn response_data<'a>(

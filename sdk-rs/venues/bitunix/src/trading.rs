@@ -2260,37 +2260,28 @@ impl BitunixFutures {
         self.advance(cx, command);
         true
     }
-    fn failure_continues(&mut self, request: &Request, cancel_resolved: bool) -> bool {
-        let Some(live) = self.trading.live.get_mut(&request.command) else {
-            return false;
-        };
-        let cancel = cancel_resolved
-            && matches!(
-                request.step.call,
-                Call::Cancel {
-                    protection_order_id: None,
-                    ..
-                }
-            );
-        if cancel {
-            // TS cancelOrders ignores resolved native refusal bodies before rebuilding.
-            for step in &mut live.job.steps {
-                if let Call::ReconcileReplacement { payload, .. } = &step.call {
-                    *step = Step {
-                        protection: None,
-                        path: PLACE,
-                        body: text(payload),
-                        call: Call::Place {
-                            clients: payload.client_id.clone().into_iter().collect(),
-                            batch: false,
-                        },
-                        delay: 0.0,
-                    };
-                }
-            }
-        }
-        cancel || matches!(request.step.call, Call::Place { batch: true, .. })
+    fn failure_continues(&self, request: &Request, status: u16) -> bool {
+        matches!(request.step.call, Call::Place { batch: true, .. })
+            || ((200..300).contains(&status)
+                && matches!(
+                    request.step.call,
+                    Call::Cancel {
+                        protection_order_id: None,
+                        ..
+                    }
+                )
+                && self.trading.live.get(&request.command).is_some_and(|live| {
+                    // A previously confirmed TP/SL cancel authorized this independent put-back.
+                    live.job.kept.is_some()
+                        && !live.job.steps.is_empty()
+                        && live
+                            .job
+                            .steps
+                            .iter()
+                            .all(|step| matches!(step.call, Call::Place { .. }))
+                }))
     }
+
     /// A call failed in transport; a released write is Unknown.
     pub(crate) fn trade_failed(
         &mut self,
@@ -2362,35 +2353,34 @@ impl BitunixFutures {
         // Fence before parsing: a partial ACK can apply accepted effects and
         // then stop on a rejected or malformed sibling.
         cx.store.invalidate_order_snapshots();
-        let (data, skipped_cancel) = match error::response_data(&response, true) {
-            Ok(data) => (data, None),
-            // A symbol sweep can skip an already absent row, with no sibling to recreate.
-            Err(error)
-                if request.step.path == CANCEL_TPSL
-                    && (200..300).contains(&response.status)
-                    && error.venue_code.as_deref() == Some("20007")
-                    && self.trading.live.get(&command).is_some_and(|live| {
-                        live.job.kept.is_none()
-                            && live
-                                .job
-                                .steps
-                                .iter()
-                                .any(|step| matches!(step.call, Call::CancelSymbol { .. }))
-                            && !live
-                                .job
-                                .steps
-                                .iter()
-                                .any(|step| matches!(step.call, Call::ReconcileReplacement { .. }))
-                    }) =>
-            {
-                ("null", Some(error.message))
-            }
-            // Its documented answer carries only the code, which already read 0 here.
-            Err(error) if request.step.path == CANCEL_ALL && error.message == error::NO_DATA => {
-                ("null", None)
-            }
-            Err(error) => return self.write_refused(cx, request, &response, error),
-        };
+        let (data, skipped_cancel) =
+            match error::response_data(&response, true) {
+                Ok(data) => (data, None),
+                // A symbol sweep can skip an already absent row, with no sibling to recreate.
+                Err(error)
+                    if request.step.path == CANCEL_TPSL
+                        && (200..300).contains(&response.status)
+                        && error.venue_code.as_deref() == Some("20007")
+                        && self.trading.live.get(&command).is_some_and(|live| {
+                            live.job.kept.is_none()
+                                && live
+                                    .job
+                                    .steps
+                                    .iter()
+                                    .any(|step| matches!(step.call, Call::CancelSymbol { .. }))
+                                && !live.job.steps.iter().any(|step| {
+                                    matches!(step.call, Call::ReconcileReplacement { .. })
+                                })
+                        }) =>
+                {
+                    ("null", Some(error.message))
+                }
+                // Its documented answer carries only the code, which already read 0 here.
+                Err(_) if request.step.path == CANCEL_ALL && error::empty_success(&response) => {
+                    ("null", None)
+                }
+                Err(error) => return self.write_refused(cx, request, &response, error),
+            };
         if request.step.path == FULL_TPSL || request.step.path == AMEND_FULL {
             let object = data.trim_start().starts_with('{');
             let numeric_success = response.body.trim_start().starts_with('{')
@@ -2556,7 +2546,7 @@ impl BitunixFutures {
                     error.outcome == Some(Outcome::Unknown),
                 );
                 let continues = error.outcome != Some(Outcome::Unknown)
-                    && self.failure_continues(&request, (200..300).contains(&response.status));
+                    && self.failure_continues(&request, response.status);
                 if let Some(live) = self.trading.live.get_mut(&command) {
                     live.current = Some((request.slot, request.context));
                 }
@@ -2713,14 +2703,7 @@ impl BitunixFutures {
         if refused && self.amend_fallback(cx, &request, &message) {
             return;
         }
-        let cancel_resolved = (200..300).contains(&response.status)
-            && (self
-                .trading
-                .live
-                .get(&command)
-                .is_some_and(|live| !live.amend)
-                || (error.venue_code.is_none() && error.message == error::NO_DATA));
-        if refused && self.failure_continues(&request, cancel_resolved) {
+        if refused && self.failure_continues(&request, response.status) {
             if let Some(live) = self.trading.live.get_mut(&command) {
                 live.failure.get_or_insert(error);
             }
@@ -3130,6 +3113,7 @@ impl BitunixFutures {
         let succeeded: HashSet<&String> = echoed.iter().collect();
         let failures: Vec<_> = rejected
             .iter()
+            .filter(|raw| raw.get().trim_start().starts_with('{'))
             .filter_map(|raw| serde_json::from_str::<Item<'_>>(raw.get()).ok())
             .collect();
         let malformed = !rows_valid
@@ -3303,7 +3287,7 @@ impl BitunixFutures {
             }
         }
         if clean {
-            return Self::record(cx, request, Ok(canceled));
+            return Self::record(cx, request, Ok(Vec::new()));
         }
         let mut items: Vec<_> = if ordinary {
             targets

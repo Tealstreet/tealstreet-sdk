@@ -294,7 +294,7 @@ fn after_failure_cancel_request_loss_stops_kept_parent_rebuild() {
 }
 
 #[test]
-fn after_failure_resolved_cancel_refusal_still_rebuilds_parent_like_ts() {
+fn after_failure_resolved_cancel_refusal_does_not_rebuild_parent() {
     let (mut e, _) = startup();
     e.handle(
         1.0,
@@ -312,23 +312,11 @@ fn after_failure_resolved_cancel_refusal_still_rebuilds_parent_like_ts() {
         r#"{"code":20003,"msg":"cancellation refused"}"#,
     );
     let actions = after_failure_actions(&mut e);
-    let writes = after_failure_writes(&actions);
-    assert_eq!(
-        writes.len(),
-        1,
-        "TS rebuilds after a resolved cancellation response"
-    );
-    assert!(writes[0].url.ends_with("/place_order"));
-    reply(
-        &mut e,
-        writes[0].id,
-        r#"{"code":0,"data":{"orderId":"rebuilt"}}"#,
-    );
-    let actions = after_failure_actions(&mut e);
     assert!(after_failure_writes(&actions).is_empty());
-    assert!(actions.iter().any(|a| matches!(
-        a,
-        Action::Notice(Notice::CommandFailed { command: 997, .. })
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::CommandFailed { command: 997, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::Rejected)
     )));
 }
 
@@ -1472,10 +1460,99 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
                 e.store().order("one").unwrap().status,
                 OrderStatus::Canceled
             );
+            assert!(
+                error
+                    .partial
+                    .iter()
+                    .all(|partial| partial.order_ids.is_empty())
+            );
+            assert!(error.elements.as_ref().unwrap().iter().any(|row| matches!(
+                &row.result,
+                safe_cex_engine::write_plan::ElementResult::Applied { target_order_id: Some(id), .. }
+                    if id == "one"
+            )));
         } else {
             assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
             assert!(error.partial.is_none(), "{error:?}");
         }
+    }
+}
+
+#[test]
+fn ordinary_cancel_refusal_stops_symbol_sweep() {
+    let (mut e, _) = startup();
+    let rows = e
+        .store()
+        .orders()
+        .iter()
+        .filter(|row| !row.id.starts_with("protect"))
+        .cloned()
+        .collect();
+    e.store_mut().set_orders(rows);
+    e.handle(
+        1.0,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 84,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    let cancel = requests(&mut e).remove(0);
+    assert!(cancel.url.ends_with("/trade/cancel_orders"));
+    reply(
+        &mut e,
+        cancel.id,
+        r#"{"code":20003,"msg":"cancellation refused"}"#,
+    );
+    let actions = after_failure_actions(&mut e);
+    assert!(after_failure_writes(&actions).is_empty());
+    assert!(actions.iter().any(|action| matches!(action,
+        Action::Notice(Notice::CommandFailed { command: 84, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::Rejected)
+    )));
+    assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Open);
+}
+
+#[test]
+fn symbol_sweep_does_not_treat_no_data_error_text_as_an_ack() {
+    for (status, body, outcome) in [
+        (
+            200,
+            r#"{"code":20003,"msg":"Bitunix response has no data"}"#,
+            safe_cex_engine::Outcome::Rejected,
+        ),
+        (
+            503,
+            r#"{"code":20003,"msg":"Bitunix response has no data"}"#,
+            safe_cex_engine::Outcome::Unknown,
+        ),
+    ] {
+        let (mut e, _) = startup();
+        e.store_mut().set_orders(Vec::new());
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelSymbolOrders {
+                command: 83,
+                symbol: "BTCUSDT".into(),
+            }),
+        );
+        let sweep = requests(&mut e).remove(0);
+        assert!(sweep.url.ends_with("/trade/cancel_all_orders"));
+        e.handle(
+            2.0,
+            Event::HttpResponse {
+                request: sweep.id,
+                response: safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let actions = after_failure_actions(&mut e);
+        assert!(actions.iter().any(|action| matches!(action,
+            Action::Notice(Notice::CommandFailed { command: 83, error }) if error.outcome == Some(outcome)
+        )));
+        assert!(after_failure_writes(&actions).is_empty());
     }
 }
 
