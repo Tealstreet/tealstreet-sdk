@@ -2688,15 +2688,40 @@ describe('an unknown placement’s per-leg results', () => {
     }
   });
 
-  it('drops them once a later receipt settles the row, even one without an error', async () => {
-    const { box, id, c } = await settle({ outcome: 'unknown', error: { message: 'raw', outcome: 'unknown', elements: legs } });
-    await box.receive(
-      c,
-      response(id, 'order.outcome', { outcomeSeq: 2, clientOrderId: id, outcome: 'placed', venueOrderId: 'entry', error: null }),
-    );
-    expect(box.entries()[0].state).toBe('placed');
-    expect(box.entries()[0].error ?? {}).not.toHaveProperty('elements');
+  it('clears the prior Unknown error after a replay proves placement without resending', async () => {
+    const unknownError = { message: 'raw', outcome: 'unknown', elements: legs, causeCode: 'WRITE_TIMEOUT' };
+    const { f, box, id } = await settle({ outcome: 'unknown', error: unknownError });
+    expect(box.entries()[0]).toMatchObject({ state: 'unknown', error: { elements: legs, causeCode: 'WRITE_TIMEOUT' } });
     box.close();
+
+    const restored = await DelegatedOutbox.open(f.options);
+    const connection = restored.connect(f.connection());
+    await restored.flush(connection);
+    await restored.receive(
+      connection,
+      response(id, 'order.outcome', {
+        outcomeSeq: 2,
+        clientOrderId: id,
+        outcome: 'placed',
+        venueOrderId: 'entry',
+        error: null,
+      }),
+    );
+    await restored.receive(
+      connection,
+      response(id, 'order.outcome', { outcomeSeq: 1, clientOrderId: id, outcome: 'unknown', error: unknownError }),
+    );
+    expect(restored.entries()[0]).toMatchObject({ state: 'placed', venueOrderId: 'entry' });
+    expect(restored.entries()[0].error).toBeUndefined();
+    expect([...f.rows.values()][0].error).toBeUndefined();
+    restored.close();
+
+    const replayed = await DelegatedOutbox.open(f.options);
+    await replayed.flush(replayed.connect(f.connection()));
+    expect(replayed.entries()[0]).toMatchObject({ state: 'placed', venueOrderId: 'entry' });
+    expect(replayed.entries()[0].error).toBeUndefined();
+    expect(f.writes).toHaveLength(1);
+    replayed.close();
   });
 
   it('restores a list only onto a row that is still unknown', async () => {

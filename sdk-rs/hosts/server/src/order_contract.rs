@@ -8,17 +8,25 @@ pub const OUTCOME_MAX: usize = 8 * 1024;
 pub const KEY_MAX: usize = 128;
 
 /// Only the router's closed diagnostic vocabulary travels in receipts.
-pub(crate) fn copy_unknown_cause(error: &Value, receipt_error: &mut Value) {
-    if receipt_error["outcome"] != "unknown" || error["outcome"] != "unknown" {
-        return;
+pub(crate) fn unknown_cause(error: &Value) -> Option<&str> {
+    if error["outcome"] != "unknown" {
+        return None;
     }
-    if let Some(
-        code @ ("WRITE_HTTP_4XX"
-        | "WRITE_HTTP_5XX"
-        | "WRITE_TIMEOUT"
-        | "WRITE_DECODE_UNPROVEN"
-        | "WRITE_INTERRUPTED"),
-    ) = error["causeCode"].as_str()
+    match error["causeCode"].as_str() {
+        code @ Some(
+            "WRITE_HTTP_4XX"
+            | "WRITE_HTTP_5XX"
+            | "WRITE_TIMEOUT"
+            | "WRITE_DECODE_UNPROVEN"
+            | "WRITE_INTERRUPTED",
+        ) => code,
+        _ => None,
+    }
+}
+
+pub(crate) fn copy_unknown_cause(error: &Value, receipt_error: &mut Value) {
+    if receipt_error["outcome"] == "unknown"
+        && let Some(code) = unknown_cause(error)
     {
         receipt_error["causeCode"] = code.into();
     }

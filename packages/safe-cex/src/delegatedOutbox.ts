@@ -855,6 +855,8 @@ export class DelegatedOutbox {
               venueOrderId: null,
             });
           }
+        } else if (row.state === 'placed') {
+          delete row.error;
         }
         if (typeof data.venueOrderId === 'string') row.venueOrderId = data.venueOrderId;
         if (row.state !== 'unknown') delete row.error?.elements;
