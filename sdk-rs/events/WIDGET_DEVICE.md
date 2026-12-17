@@ -29,6 +29,12 @@ tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D
 - `privacy` is the device's report (below).
 - The server checks every frame with `WidgetClientFrame::validate` and answers
   `widget.error` `invalid` when it fails.
+- **Caps.** One socket registers at most 16 widgets; past that a new `widgetId`
+  answers `widget.error` `rate_limited` (re-registering one already on the
+  socket still works, and a new socket starts again). One login holds at most
+  64 unexpired registrations across devices; at that cap a new `widgetId`
+  registers and the least recently kept one is revoked, as a reinstall leaves
+  its old `widgetId` behind until it expires. A revoked credential reads 401.
 
 ## The widget credential
 
@@ -49,7 +55,9 @@ tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D
   `DELETE /widget/v1/credential` with `Authorization: Bearer <credential>`
   revokes that credential and its registration. Send it from the app's sign-out
   path whenever `widget.unregister` could not be sent; it answers 204, and 401
-  for a credential already revoked.
+  for a credential already revoked. A **503** means the hub could not complete
+  it (a store failure, or no capacity within 8 s): retry it, since the
+  credential stays live until a revoke succeeds or it expires.
 - **Every credential expires 30 days after the last authed `widget.register`
   that kept it.** That bounds every revocation the server never heard (an
   uninstall, an offline sign-out, an iOS before 26 with no dead-token signal):
