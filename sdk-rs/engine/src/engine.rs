@@ -1892,7 +1892,7 @@ pub(crate) const ORDERS_REFRESH_DEADLINE_MS: f64 = 30_000.;
 struct OrdersRefresh {
     in_flight: Option<RefreshRead>,
     /// New asks are coalesced separately from work that already spent its retry.
-    pending: Option<(u64, Option<Vec<String>>)>,
+    pending: Vec<(u64, Option<Vec<String>>)>,
     retries: Vec<(u64, Option<Vec<String>>, f64)>,
 }
 
@@ -1957,13 +1957,8 @@ impl OrdersRefresh {
     }
 
     fn ask(&mut self, epoch: u64, scope: Option<Vec<String>>) {
-        self.pending = Some((
-            epoch,
-            match self.pending.take() {
-                Some((_, pending)) => Self::merge(pending, scope),
-                None => scope,
-            },
-        ));
+        self.pending.retain(|(_, pending)| *pending != scope);
+        self.pending.push((epoch, scope));
     }
 
     fn start(&mut self, now: f64) -> Option<Option<Vec<String>>> {
@@ -1985,18 +1980,26 @@ impl OrdersRefresh {
         let (epoch, scope, retried) = if let Some((epoch, scope)) = due {
             (epoch, scope, true)
         } else {
-            let (asked, symbols) = self.pending.as_ref()?;
-            if self.retries.iter().any(|(epoch, retry, _)| {
-                asked <= epoch
-                    && retry.as_ref().is_none_or(|covered| {
-                        symbols.as_ref().is_some_and(|wanted| {
-                            wanted.iter().all(|symbol| covered.contains(symbol))
+            let mut ready = None;
+            self.pending.retain_mut(|(asked, symbols)| {
+                if self.retries.iter().any(|(epoch, retry, _)| {
+                    *asked <= *epoch
+                        && retry.as_ref().is_none_or(|covered| {
+                            symbols.as_ref().is_some_and(|wanted| {
+                                wanted.iter().all(|symbol| covered.contains(symbol))
+                            })
                         })
-                    })
-            }) {
-                return None;
-            }
-            let (epoch, scope) = self.pending.take()?;
+                }) {
+                    return true;
+                }
+                let symbols = symbols.take();
+                ready = Some(match ready.take() {
+                    Some((epoch, pending)) => ((*asked).max(epoch), Self::merge(pending, symbols)),
+                    None => (*asked, symbols),
+                });
+                false
+            });
+            let (epoch, scope) = ready?;
             (epoch, scope, false)
         };
         self.in_flight = Some(RefreshRead {
@@ -2096,18 +2099,16 @@ impl OrdersRefresh {
             (!symbols.is_empty()).then_some(Some(symbols))
         };
         let clean = owed.is_none();
-        if clean
-            && self.pending.as_ref().is_some_and(|(asked, pending)| {
-                *asked <= read.released
-                    && (account_landed
-                        || pending.as_ref().is_some_and(|symbols| {
-                            symbols
+        if clean {
+            self.pending.retain(|(asked, pending)| {
+                *asked > read.released
+                    || (!account_landed
+                        && pending.as_ref().is_none_or(|symbols| {
+                            !symbols
                                 .iter()
                                 .all(|symbol| read.symbol_covered(symbol, revision))
                         }))
-            })
-        {
-            self.pending = None;
+            });
         }
         self.retries.retain_mut(|(epoch, scope, _)| {
             if *epoch > read.released {

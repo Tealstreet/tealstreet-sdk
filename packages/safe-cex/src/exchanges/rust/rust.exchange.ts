@@ -3095,6 +3095,7 @@ export class RustEngineExchange extends BaseExchange {
           diagnosticConsole.error('Engine fill section failed', fillError);
         }
       }
+      if (!this.isDisposed) this.dispatchFrameEvent(() => this.onFrame?.(buffer, snapshot));
       return;
     }
     const decoded = frame;

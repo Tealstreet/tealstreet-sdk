@@ -549,7 +549,7 @@ fn an_interleaved_mutation_keeps_the_account_census_owed() {
         refresh.landed(2, 2., inverse, Some(&[]), &[], &|_| 1),
         Some((None, 1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
     );
-    assert!(refresh.pending.is_some());
+    assert!(!refresh.pending.is_empty());
     let retry = 1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS;
     refresh.demand(3, None, retry);
     assert_eq!(refresh.start(retry), Some(None));
@@ -562,7 +562,7 @@ fn an_interleaved_mutation_keeps_the_account_census_owed() {
         None
     );
     assert!(
-        refresh.pending.is_some(),
+        !refresh.pending.is_empty(),
         "the newer ask still owns its allowance"
     );
     assert!(refresh.in_flight.is_none());
@@ -821,4 +821,28 @@ fn a_fresh_ask_can_read_before_its_older_retry_is_due() {
         None
     );
     assert!(refresh.start(100.).is_none());
+}
+
+#[test]
+fn a_fresh_disjoint_ask_does_not_release_an_older_cooled_scope() {
+    let mut refresh = super::OrdersRefresh::default();
+    let btc = Some(vec!["BTC".into()]);
+    let eth = Some(vec!["ETH".into()]);
+    refresh.ask(1, btc.clone());
+    refresh.demand(2, btc.clone(), 100.);
+    refresh.ask(3, eth.clone());
+    assert_eq!(refresh.start(50.), Some(eth));
+    assert_eq!(
+        refresh.landed(
+            3,
+            50.,
+            OrderReadScope::Symbols(&["ETH"]),
+            Some(&[]),
+            &[],
+            &|_| 1
+        ),
+        None
+    );
+    assert_eq!(refresh.start(99.), None);
+    assert_eq!(refresh.start(100.), Some(btc));
 }

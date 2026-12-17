@@ -51,6 +51,7 @@ type FixtureOptions = {
   reversedMarkets?: boolean;
   fillSymbol?: string;
   loaded?: number;
+  ordersToken?: string;
 };
 
 // Independent binary sections exercise the real readers and caller recovery.
@@ -78,6 +79,7 @@ const fixture = ({
   reversedMarkets = false,
   fillSymbol = 'BTCUSDT',
   loaded,
+  ordersToken,
 }: FixtureOptions = {}) => {
   const fillIds = Array.from({ length: fills }, (_, i) => `execution-${i + 1}`);
   const strings = ['BTCUSDT', 'BTC', 'USDT', 'order-1', '1m', 'ETHUSDT', 'ETH', ...fillIds];
@@ -132,6 +134,10 @@ const fixture = ({
     );
   }
   if (loaded !== undefined) table(SECTION.STATUS, [loaded, 0], [0]);
+  if (ordersToken) {
+    const tokenRef = strings.push(ordersToken) - 1;
+    table(SECTION.ORDERS_READ_TOKEN, [tokenRef, 1, 0], []);
+  }
   const encoded = strings.map((value) => new TextEncoder().encode(value));
   const stringBytes = new Uint8Array(
     align8(4 + (strings.length + 1) * 4 + encoded.reduce((size, value) => size + value.length, 0)),
@@ -637,6 +643,37 @@ describe('Rust frame recovery callers', () => {
       exchange.dispose();
     },
   );
+
+  it('forwards rejected worker frames so page fills and proof invalidation survive failed recovery', async () => {
+    const token = '01234567-89ab-4def-8123-456789abcdef-000000000001';
+    const worker = new RustEngineExchange('binance', { key: '', secret: '' }, new FrameStore());
+    const store = new FrameStore();
+    const main = new BaseExchange('binance', { key: '', secret: '' }, store);
+    const unavailable = vi.fn(() => {
+      throw new Error('snapshot unavailable');
+    });
+    installHost(worker, unavailable);
+    const request = vi.spyOn(main, 'callMethodInWorker').mockRejectedValue(new Error('worker unavailable'));
+    worker.framesCarryMarketData = true;
+    worker.onFrame = (frame, snapshot) => { main.applyWorkerFrame(frame, snapshot); };
+    const fill = vi.fn();
+    main.on('fill', fill);
+    try {
+      receive(worker, fixture({ ordersToken: token, fills: 0 }));
+      expect(store.hasOrdersReadCover('BTCUSDT', token)).toBe(true);
+      const bad = fixture();
+      new DataView(bad).setFloat64(8, NaN, true);
+      receive(worker, bad);
+      await settle();
+      expect(unavailable).toHaveBeenCalledOnce();
+      expect(request).toHaveBeenCalledOnce();
+      expect(fill).toHaveBeenCalledTimes(2);
+      expect(store.hasOrdersReadCover('BTCUSDT', token)).toBe(false);
+    } finally {
+      worker.dispose();
+      main.dispose();
+    }
+  });
 
   it('delivers original fills once when source metadata is rejected', async () => {
     const store = new FrameStore();

@@ -1812,14 +1812,15 @@ impl<V: Venue, T: Transport> Account<V, T> {
             }
             Outgoing::Frame(frame) if frame.len() > self.config.max_frame_bytes => {
                 let limit = self.config.max_frame_bytes;
-                let segments = segment_frame(&frame, limit).or_else(|| {
-                    let trimmed = safe_cex_engine::wire::without_orders_read_tokens(&frame)?;
-                    if trimmed.len() <= limit {
-                        Some(vec![Arc::from(trimmed)])
-                    } else {
-                        segment_frame(&trimmed, limit)
-                    }
-                });
+                let trimmed = safe_cex_engine::wire::without_orders_read_tokens(&frame);
+                if let Some(trimmed) = &trimmed
+                    && trimmed.len() <= limit
+                {
+                    self.deliver(Outgoing::Frame(Arc::from(trimmed.as_slice())));
+                    return;
+                }
+                let segments = segment_frame(&frame, limit)
+                    .or_else(|| segment_frame(trimmed.as_deref()?, limit));
                 match segments {
                     Some(segments) => {
                         eprintln!(
@@ -4012,12 +4013,24 @@ mod tests {
 
     #[test]
     fn oversized_proof_leaves_orders_deliverable() {
+        check_oversized_proof_delivery(false);
+    }
+
+    #[test]
+    fn oversized_proof_does_not_fill_the_last_peer_slot_with_only_part_of_a_delta() {
+        check_oversized_proof_delivery(true);
+    }
+
+    fn check_oversized_proof_delivery(segmentable: bool) {
         use safe_cex_engine::wire::{FrameWriter, section, sections};
 
         let mut writer = FrameWriter::new(Vec::new(), 0.);
         writer.begin(section::ORDERS);
         let order = writer.string("order");
         writer.u32(order);
+        if segmentable {
+            writer.f64s([0.; 8]);
+        }
         writer.end();
         writer.begin(section::ORDERS_READ);
         writer.u32(0);
@@ -4026,13 +4039,24 @@ mod tests {
         let token = writer.string("01234567-89ab-4def-8123-456789abcdef-000000000001");
         writer.u32s([token, 1, 0]);
         writer.end();
+        if segmentable {
+            writer.begin(section::BALANCE);
+            writer.f64s([0.; 16]);
+            writer.end();
+        }
         let frame = writer.finish();
-        let max = frame.len() - 8;
-        assert!(segment_frame(&frame, max).is_none());
+        let trimmed = safe_cex_engine::wire::without_orders_read_tokens(&frame).unwrap();
+        let max = trimmed.len();
+        let segments = segment_frame(&frame, max);
+        assert_eq!(segments.as_ref().map(Vec::len), segmentable.then_some(2));
         let mut actor = stub_account(max);
         let snapshot = actor.fit_snapshot(frame.clone());
         assert!(snapshot.len() <= max);
-        let expected = vec![section::ORDERS, section::ORDERS_READ, section::STRINGS];
+        let mut expected = vec![section::ORDERS, section::ORDERS_READ];
+        if segmentable {
+            expected.push(section::BALANCE);
+        }
+        expected.push(section::STRINGS);
         assert_eq!(
             sections(&snapshot)
                 .map(|(kind, _)| kind)
@@ -4040,7 +4064,20 @@ mod tests {
             expected
         );
         let (mut frames, canceled) = peer(&mut actor, 1);
+        if segmentable {
+            while actor.peers[&1].outgoing.capacity() > 1 {
+                actor.peers[&1]
+                    .outgoing
+                    .try_send(Outgoing::Text("queued".into()))
+                    .unwrap();
+            }
+        }
         actor.broadcast(Outgoing::Frame(Arc::from(frame)));
+        if segmentable {
+            for _ in 0..31 {
+                assert!(matches!(frames.try_recv(), Ok(Outgoing::Text(_))));
+            }
+        }
         let Ok(Outgoing::Frame(delta)) = frames.try_recv() else {
             panic!("peer missed the orders delta");
         };
