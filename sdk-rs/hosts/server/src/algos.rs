@@ -175,11 +175,33 @@ pub struct Running {
     released: OnceLock<crate::accounts::ReleasedTwapGuard>,
     /// Set by an explicit Cosigned choice, with its deadline, before it queues `Dispose`.
     release_marked: Mutex<Option<tokio::time::Instant>>,
-    release_handover: Mutex<Option<tokio::sync::watch::Sender<()>>>,
+    release_handover: Mutex<ReleaseHandover>,
     commands_fenced: Mutex<bool>,
     unheard_budget: &'static UnheardBudget,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
+}
+
+#[derive(Default)]
+struct ReleaseHandover {
+    sender: Option<tokio::sync::watch::Sender<()>>,
+    final_ids: Option<Vec<String>>,
+}
+
+struct AlgoHostExit<'a> {
+    running: &'a Running,
+    final_twaps: Option<Box<dyn Fn() -> Vec<Value>>>,
+}
+
+impl Drop for AlgoHostExit<'_> {
+    fn drop(&mut self) {
+        let twaps = self
+            .final_twaps
+            .as_ref()
+            .map(|snapshot| snapshot())
+            .unwrap_or_default();
+        self.running.finish_release_handover(&twaps);
+    }
 }
 
 impl Running {
@@ -196,7 +218,7 @@ impl Running {
             restores: OnceLock::new(),
             released: OnceLock::new(),
             release_marked: Mutex::new(None),
-            release_handover: Mutex::new(None),
+            release_handover: Mutex::default(),
             commands_fenced: Mutex::new(false),
             unheard_budget: &UNHEARD,
             #[cfg(all(test, feature = "delegated-order-frames"))]
@@ -246,35 +268,47 @@ impl Running {
     }
 
     pub(crate) fn fence_stopped_twaps(&self, until: tokio::time::Instant) {
+        let mut handover = self.release_handover.lock().unwrap();
         self.mark_released(until);
         if let Some(guard) = self.released.get() {
-            *self.release_handover.lock().unwrap() = Some(guard.begin_handover());
-            guard.record(
-                self.jobs()
-                    .0
-                    .into_iter()
-                    .filter(|work| work.kind == "twap")
-                    .map(|work| work.id),
-                until,
-            );
+            if let Some(ids) = &handover.final_ids {
+                guard.record(ids.iter().cloned(), until);
+            } else {
+                if handover.sender.is_none() {
+                    handover.sender = Some(guard.begin_handover());
+                }
+                guard.record(
+                    self.jobs()
+                        .0
+                        .into_iter()
+                        .filter(|work| work.kind == "twap")
+                        .map(|work| work.id),
+                    until,
+                );
+            }
         }
     }
-    /// The TWAPs a release's `Dispose` or fence stops, from the host's last list before it
-    /// stops them.
-    fn record_released_twaps(&self, twaps: &[Value]) {
-        let Some(until) = *self.release_marked.lock().unwrap() else {
-            return;
-        };
-        if let Some(guard) = self.released.get() {
-            guard.record(
-                twaps
-                    .iter()
-                    .filter_map(|row| row.get("id").and_then(Value::as_str))
-                    .map(str::to_owned),
-                until,
-            );
+
+    /// Publish the final job IDs before waking successor restores.
+    fn finish_release_handover(&self, twaps: &[Value]) {
+        let mut handover = self.release_handover.lock().unwrap();
+        let ids = handover.final_ids.get_or_insert_with(|| {
+            twaps
+                .iter()
+                .filter_map(|row| row.get("id").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        });
+        if let Some(until) = *self.release_marked.lock().unwrap()
+            && let Some(guard) = self.released.get()
+        {
+            guard.record(ids.iter().cloned(), until);
         }
-        drop(self.release_handover.lock().unwrap().take());
+        drop(handover.sender.take());
+    }
+
+    pub(crate) fn finish_release_without_algo_host(&self) {
+        self.finish_release_handover(&[]);
     }
 
     async fn twap_restore_ready(&self) -> bool {
@@ -1607,6 +1641,10 @@ pub(crate) async fn run_with_identity(
     notify: Option<crate::algo_notify::AlgoNotify>,
     mut inbox: mpsc::UnboundedReceiver<AlgoInput>,
 ) {
+    let mut exit = AlgoHostExit {
+        running: &running,
+        final_twaps: None,
+    };
     // An algo host that cannot run never takes the account with it: the account's
     // own stop disposes the engine directly once this host is gone.
     let Ok(mut feed) = Feed::join(handle.clone(), client).await else {
@@ -1695,6 +1733,11 @@ pub(crate) async fn run_with_identity(
         )
     };
     let twap = Rc::new(factory.guard_owner(Rc::new(move || binding.snapshot())));
+    exit.final_twaps = Some(Box::new({
+        let twap = twap.clone();
+        let name = name.clone();
+        move || twap.active_twaps(&name)
+    }));
     // Exec's chase/TWAP handoff shares this account's book and TWAP schedule,
     // under the server's trusted account name, never one from the payload.
     // A nuke ends with the venue's cancel-all, scoped as hosted `cancelAllOrders`.
@@ -1844,7 +1887,7 @@ pub(crate) async fn run_with_identity(
                         }
                     }
                     let paused = twap.active_twaps(&name);
-                    running.record_released_twaps(&paused);
+                    running.finish_release_handover(&paused);
                     // No cancellation cleanup: already-dispatched orders may still rest or fill.
                     scope.dispose();
                     let mut kept = Kept::default();
@@ -2188,7 +2231,7 @@ pub(crate) async fn run_with_identity(
     };
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
-    running.record_released_twaps(&twaps);
+    running.finish_release_handover(&twaps);
     if let Some(queued) = server_stopped {
         if let Some(tap) = &tap {
             tap.server_stopped(&chasers, &twaps);
@@ -2526,13 +2569,12 @@ mod tests {
 
         let running = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
         running.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
-        running.record_released_twaps(&[serde_json::json!({"id": "plain-dispose"})]);
         assert!(
             !running.released_twap("plain-dispose"),
             "only a release records"
         );
         running.mark_released(until);
-        running.record_released_twaps(&[serde_json::json!({"id": "started-late"})]);
+        running.finish_release_handover(&[serde_json::json!({"id": "started-late"})]);
         assert!(running.released_twap("started-late"));
     }
     #[tokio::test]
@@ -2555,9 +2597,35 @@ mod tests {
             ))
             .await
         );
-        old.record_released_twaps(&[serde_json::json!({"id": "started-late"})]);
+        drop(AlgoHostExit {
+            running: &old,
+            final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "started-late"})])),
+        });
         assert!(restore.await);
         assert!(successor.released_twap("started-late"));
+    }
+
+    #[tokio::test]
+    async fn builder_fee_handover_after_algo_host_exit_keeps_final_twap_ids() {
+        let key = ("alice".to_owned(), "acct".to_owned());
+        let released: crate::accounts::ReleasedTwaps = Default::default();
+        let old = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        old.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+            released.clone(),
+            key.clone(),
+        ));
+        successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
+        drop(AlgoHostExit {
+            running: &old,
+            final_twaps: Some(Box::new(|| {
+                vec![serde_json::json!({"id": "stopped-before-release"})]
+            })),
+        });
+        old.fence_stopped_twaps(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert!(old.release_handover.lock().unwrap().sender.is_none());
+        assert!(successor.twap_restore_ready().await);
+        assert!(successor.released_twap("stopped-before-release"));
     }
 
     #[test]

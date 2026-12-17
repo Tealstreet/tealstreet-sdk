@@ -3554,6 +3554,7 @@ impl Registry {
                     .send(crate::algos::AlgoInput::RouterFence { stopped })
                     .is_ok()
             }) {
+                account.running.finish_release_without_algo_host();
                 account.handle.dispose();
                 if let Some(link) = &account.link {
                     link.mark_unavailable();
@@ -3577,6 +3578,7 @@ impl Registry {
             algos.send(message).is_ok()
         });
         if !handed {
+            account.running.finish_release_without_algo_host();
             if let Some(link) = &account.link {
                 link.mark_unavailable();
             }
