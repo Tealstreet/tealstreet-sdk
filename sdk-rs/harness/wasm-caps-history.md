@@ -5269,3 +5269,26 @@ Rule 17 restores the 10 KiB reserve with KiB rounding.
 | kucoin | 154023404386 | 2142000 | 2141184 | 2152448 | 10448 | `818078eefbd4ccb70b1302087b2b497593b9922c2e57d214c2d08a3e1799ff13` |
 | bitrue | 154023403878 | 2167237 | 2166784 | 2178048 | 10811 | `86d21d7d5701652f190198eb346e2a8813b4a8fa972b0022abc9ea89daf62be1` |
 | cryptocom | 154023403876 | 2071804 | 2071552 | 2082816 | 11012 | `a3bdfd7dc41274ac066fca2d65dbe48e78508f06fbe56b49129826baa9c37beb` |
+
+## 2026-12-17 — TEAL-81 Bitget retry-scope measurement (#4386)
+
+Rust SDK run 49971450211 at PR head `3a19500ab8` measured 3,149,291 B
+in family job 154031356629 and replay jobs 154031357183 and 154031357029.
+Both replay jobs report matching web and Node SHA-256
+`cf257a382ba30aca98d335f94e2d1df2e76a7d6e0d4408cc5c30745f3d0b29db`.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| bitget | 3149291 | 3148800 | 3160064 | 10773 |
+
+## 2026-12-17 — TEAL-81 combined retry-scope measurement (#4386)
+
+Rust SDK run 49971450211, combined jobs 154031355491 and 154031355413, measured
+19,845,902 B for web and Node at PR head `3a19500ab8`, both with SHA-256
+`421b6a0292fe3804685926fe39491f4e4a77e3d823901927b06bce4c368d82ab`.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19845902 | 19826688 | 19856384 | 10482 |
