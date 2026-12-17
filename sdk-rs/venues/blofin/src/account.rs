@@ -1225,6 +1225,9 @@ impl Blofin {
             }),
             _ => self.account.sources.get_key_value(row.algo_id.as_ref()),
         };
+        if family == 1 && prior.is_some_and(|(_, prior)| !source.same_native_order(prior)) {
+            return (source, Vec::new(), false);
+        }
         let mut cleared = false;
         if let Some((id, prior)) = prior.filter(|(_, prior)| source.same_native_order(prior)) {
             if source.algo_id.is_empty() {
@@ -1265,14 +1268,17 @@ impl Blofin {
                     row.order_id = prior.order_id.clone().into();
                     source.order_id.clone_from(&prior.order_id);
                 }
-                if let Some(order) = cx.store.order(id) {
-                    Self::inherit_order_size_and_side(row, order, true);
-                }
+            }
+            if let Some(order) = cx.store.order(id) {
+                Self::inherit_order_size_and_side(row, order, family == 1);
             }
             cleared = family == 1
                 && (prior.tp > 0.0 || prior.sl > 0.0)
                 && source.tp == 0.0
                 && source.sl == 0.0;
+        }
+        if family == 0 && row.size.is_none() {
+            return (source, Vec::new(), false);
         }
         if family == 1 {
             row.tp_trigger_price = Some(Number(source.tp));
@@ -2465,10 +2471,10 @@ impl Blofin {
                                 .into_iter()
                                 .map(|suffix| format!("{}__{suffix}", row.tpsl_id))
                                 .find(|id| {
-                                    self.account.sources.get(id).is_some_and(|prior| {
-                                        prior.inst_id == source.inst_id
-                                            && prior.tpsl_id == source.tpsl_id
-                                    })
+                                    self.account
+                                        .sources
+                                        .get(id)
+                                        .is_some_and(|prior| prior.tpsl_id == source.tpsl_id)
                                 })
                         } else if !row.algo_id.is_empty()
                             && (row.order_type == "trigger"
@@ -2486,9 +2492,13 @@ impl Blofin {
                             .and_then(|id| self.account.sources.get(id).map(|prior| (id, prior)));
                         if native
                             && prior.is_some_and(|(_, prior)| {
-                                !source.algo_id.is_empty()
-                                    && !prior.algo_id.is_empty()
-                                    && source.algo_id != prior.algo_id
+                                !source.same_native_order(prior)
+                                    || (!source.algo_id.is_empty()
+                                        && !prior.algo_id.is_empty()
+                                        && source.algo_id != prior.algo_id)
+                                    || (!source.order_id.is_empty()
+                                        && !prior.order_id.is_empty()
+                                        && source.order_id != prior.order_id)
                             })
                         {
                             continue;
@@ -2500,6 +2510,10 @@ impl Blofin {
                         }) {
                             if source.algo_id.is_empty() {
                                 source.algo_id.clone_from(&prior.algo_id);
+                            }
+                            if native && row.order_id.is_empty() {
+                                row.order_id = prior.order_id.clone().into();
+                                source.order_id.clone_from(&prior.order_id);
                             }
                             source.tp = tp_price.map_or(prior.tp, |price| price.0);
                             source.sl = sl_price.map_or(prior.sl, |price| price.0);

@@ -1942,6 +1942,30 @@ fn refresh_native_stop(h: &mut Harness, fields: &str) {
 }
 
 #[test]
+fn native_protection_id_cannot_move_to_another_instrument() {
+    let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+    let mut eth = instruments["data"][0].clone();
+    eth["instId"] = serde_json::json!("ETH-USDT");
+    eth["baseCurrency"] = serde_json::json!("ETH");
+    instruments["data"].as_array_mut().unwrap().push(eth);
+    let mut h = Harness::with_instruments(&instruments.to_string());
+    h.open_private();
+    h.seed();
+    h.ws(BRACKET_FRAME);
+    h.ws(&BRACKET_FRAME
+        .replace("BTC-USDT", "ETH-USDT")
+        .replace("55000", "54000"));
+    assert_eq!(stored(&h, "500__stop_loss").symbol, "BTCUSDT");
+    fire_census(&mut h);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"instId":"ETH-USDT","tpslId":"500","side":"sell","size":"4","slTriggerPrice":"54000","state":"live"}]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    assert_eq!(stored(&h, "500__stop_loss").symbol, "BTCUSDT");
+    assert_eq!(stored(&h, "500__stop_loss").price, 55000.0);
+}
+
+#[test]
 fn sparse_native_census_preserves_size_and_side() {
     let mut h = Harness::new();
     h.open_private();
@@ -1966,10 +1990,11 @@ fn linked_native_clear_does_not_restore_a_synthetic_stop() {
     attached(&mut h, "0", "live");
     h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","orderId":"12","tpslId":"500","side":"buy","size":"4","slTriggerPrice":"55000","state":"live"}]}"#);
     assert!(h.e.store().order("500__stop_loss").is_some());
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500"}]}"#);
     fire_census(&mut h);
     h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","size":"10","price":"60000","state":"live"}]}"#);
     h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
-    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","orderId":"12","slTriggerPrice":null,"state":"live"}]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","slTriggerPrice":null,"state":"live"}]}"#);
     h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
     h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
     assert!(h.e.store().order("500__stop_loss").is_none());
