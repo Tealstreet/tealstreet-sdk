@@ -458,6 +458,20 @@ describe('R1 and R5: over-risked', () => {
     expect(budget?.remaining).toBeLessThan(0);
     expect(decide(book, marketBuy(60_000, 0.001))).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
     expect(decide(book, marketBuy(60_000, 0.001, { attachedStop: 59_990 }))).toMatchObject({ reason: 'overRisked' });
+    // the trader is told the way out (TEAL-629)
+    expect(enforceOpeningRisk(book, marketBuy(60_000, 0.001), 'refuse')).toMatchObject({
+      send: false,
+      message:
+        'Not sent. The trade already risks more than the max loss. Reducing or closing the position still works.',
+    });
+    // with no position, the risk is all resting entries: there is nothing to reduce or close
+    const flat = enforcedRiskBook({ orders: [limitEntry(LONG, 60_000, 0.2, { id: 'entry', stopLoss: 59_000 })] });
+    const add = marketBuy(60_000, 0.001, { attachedStop: 59_500 });
+    expect(decide(flat, add)).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
+    expect(enforceOpeningRisk(flat, add, 'cap')).toMatchObject({
+      send: false,
+      message: 'Not sent. The trade already risks more than the max loss.',
+    });
     // moving the stop closer is allowed even while still over; farther is refused
     expect(editStop(book, LONG, 'stop', 59_200, 'snap')).toEqual({ kind: 'allow' });
     expect(editStop(book, LONG, 'stop', 58_800, 'snap')).toEqual({
@@ -1179,9 +1193,9 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
     'open: confirmed, timed-out and refused unread entry-stop amends count venue truth (seed %i)',
     { timeout: 600_000, meta: { testBudget: { runsEnv: 'ENTRY_STOP_RUNS', reason: 'Full unread entry-stop amendment sweep.' } } },
     (seed) => {
-      // Previously 40_000 runs took 75–105 s per seed in SDK checks (48968043239).
+      // 10_000 runs took 103 s on master and 127 s on a loaded PR runner (seed 1400001, TEAL-724).
       // Keep routine CI below about 60 s; ENTRY_STOP_RUNS=40000 retains the full sweep.
-      const RUNS = Number(process.env.ENTRY_STOP_RUNS ?? 10_000);
+      const RUNS = Number(process.env.ENTRY_STOP_RUNS ?? 4_000);
       const stats = {
         allowed: 0,
         refused: 0,
@@ -2161,7 +2175,7 @@ describe('restingNeedsStop offers only what the gate admits (TEAL-482)', () => {
       send: false,
       decision: { reason: 'restingNeedsStop' },
       messageInfo: expect.any(Object),
-      message: `${NO_ATTACH} A market order would not be sent either. Not even one lot fits within the max loss.`,
+      message: `${NO_ATTACH} A market order would not be sent either. Even the smallest size would take this trade past its max loss.`,
     });
     expect(decide(book, marketBuy(60_000, 0.01))).toMatchObject({ reason: 'exceedsMaxLoss' });
   });
@@ -9483,7 +9497,7 @@ describe("Luke's review (TEAL-485)", () => {
           reason: 'invalidFeeOrBuffer',
           maxLossPrice: null,
           messageInfo: expect.any(Object),
-          message: `Stop not moved. The market's taker fee or the safety buffer is invalid. ${way}`,
+          message: `Stop not moved. The market's taker fee or the safety buffer is invalid. Check the safety buffer in Trading settings. ${way}`,
         });
         const wrong = stopOrder(side, at(90), 0, { id: 'stop', extra: { conditionalOrderPrice: at(99) } });
         expect(editStop(book([wrong]), side, 'stop', at(93), 'refuse')).toEqual({
@@ -16226,6 +16240,62 @@ describe("Luke's review (TEAL-485)", () => {
       });
     }
   });
+});
+
+describe('TEAL-695: independent venue worlds for newly modelled closer edits', () => {
+  for (const side of [LONG, SHORT]) {
+    const isLong = side === LONG;
+    const at = (price: number) => (isLong ? price : 200 - price);
+    const stop = (price: number, size: number | 'whole'): VenueStop => ({ price: at(price), exit: at(price), size });
+    const worlds = (
+      stops: readonly VenueStop[],
+      entries: readonly VenueEntry[],
+      mode: 'perOrder' | 'wholeStops' | 'everyStop',
+      dropOnFlat: false | 'brackets' | 'all',
+    ) => {
+      let worst = -Infinity;
+      for (let mask = 0; mask < 1 << entries.length; mask++)
+        worst = Math.max(
+          worst,
+          walkVenue({
+            isLong,
+            fee: 0,
+            buffer: 0,
+            held: [{ id: 'held', size: 1, price: 100 }],
+            stops,
+            entries: entries.filter((_, i) => mask & (1 << i)),
+            mode,
+            dropOnFlat,
+          }).loss,
+        );
+      return worst;
+    };
+    it(`${side}: each single-term bracket scope and flat-drop world loses no more than before`, () => {
+      const entries = [{ id: 'entry', size: 0.5, price: at(85), bracket: at(60) }];
+      for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const)
+        for (const drop of [false, 'brackets', 'all'] as const) {
+          const before = worlds([stop(70, 2)], entries, mode, drop);
+          const after = worlds([stop(85, 2)], entries, mode, drop);
+          expect(after).toBeLessThanOrEqual(Math.max(5, before));
+        }
+    });
+    it(`${side}: immediate events include stop-first and fill-first outcomes, and expose a real strand`, () => {
+      const pending = { id: 'pending', size: 0.5, price: 100, at: 100 };
+      const entry = { id: 'entry', size: 0.5, price: at(95), bracket: at(80) };
+      const before = [stop(100, 'whole'), stop(90, 'whole')];
+      const after = [stop(100, 'whole'), stop(96, 'whole')];
+      expect(worlds(before, [pending, entry], 'perOrder', false)).toBe(7.5);
+      expect(worlds(after, [pending, entry], 'perOrder', false)).toBe(9.5);
+      for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const)
+        for (const drop of [false, 'brackets', 'all'] as const)
+          expect(worlds(after, [pending, entry], mode, drop)).toBeLessThanOrEqual(
+            Math.max(20, worlds(before, [pending, entry], mode, drop)),
+          );
+      const bare = { id: entry.id, size: entry.size, price: entry.price };
+      expect(Number.isFinite(worlds(before, [pending, bare], 'perOrder', false))).toBe(true);
+      expect(worlds(after, [pending, bare], 'perOrder', false)).toBe(Infinity);
+    });
+  }
 });
 
 describe('TEAL-551: the unbounded trade warning', () => {

@@ -53,14 +53,18 @@ Each exchange normalizes market symbols differently. The `symbol` field on marke
 
 ## Symbol resolution (`symbolResolver.ts`, TEAL-569)
 
-`symbolResolver.ts` is the TS parity copy of `sdk-rs/safe-cex-types/src/symbol_resolver.rs`:
+`symbolResolver.ts` is the TS parity copy of `sdk-rs/symbols/src/resolver.rs`:
 `baseQuote`, the TradingView venue table (`tradingViewVenue`, `tradingViewSymbol`) and
 `resolveMarket`, which maps any written symbol (app symbol, venue id, `EXCHANGE:TICKER.P`,
 another venue's spelling, a bare base) onto one of an account's own markets, success first.
 Canonical is the Binance spelling from `toBinance`. Both languages run
-`sdk-rs/safe-cex-types/tests/fixtures/symbol-resolution.json`; change the Rust module, this file
+`sdk-rs/symbols/tests/fixtures/symbol-resolution.json`; change the Rust module, this file
 and the fixture together. A copy rather than wasm, because these are synchronous hot-path helpers
 and mobile, position-alerts and the command bar load no wasm engine.
+`resolveMarket` returns a `ResolveRefusal` (`isResolveRefusal`), never `null`: an unknown
+`exchange` string is refused by name before any input is read, and a dated contract resolves
+only from its own symbol or id, as does an input naming an expiry (TEAL-676); see
+`sdk-rs/symbols/CLAUDE.md`.
 
 - Multipliers are instruments, not aliases: `1000PEPE` never matches `PEPE` (a 1000x price).
   A venue `base` is trusted over its symbol only for the `k` marker (Bitunix lists `1000PEPEUSDT`
@@ -76,7 +80,7 @@ and mobile, position-alerts and the command bar load no wasm engine.
 | BTC      | XBT   | kraken, kucoin |
 | DOGE     | XDG   | krakenspot     |
 
-`resolveMarket` refuses only when nothing matches. Before splitting off a quote it reads a
+Past an unknown exchange, `resolveMarket` refuses only when nothing matches. Before splitting off a quote it reads a
 bare ticker that is itself a listed base whole (`TUSD` is TrueUSD, not `T`/`USD`); a
 separator or `EXCHANGE:` prefix names a pair (`T/USD`, `KRAKEN:TUSD`), so those split first
 and read whole only as a fallback (`FX:EURUSD`). A TradingView ticker (`AUSD` for Kraken's

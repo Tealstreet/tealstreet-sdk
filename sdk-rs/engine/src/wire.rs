@@ -64,6 +64,8 @@ pub mod section {
     pub const PUBLIC_MESSAGE_HANDLER_STATS: u16 = 34;
     /// HTTP outcomes [ok, rateLimit, auth, network, other], emitted with STATUS.
     pub const REQUEST_STATS: u16 = 35;
+    /// Repeatable ORDERS companion: token string ref, account flag, count, symbol refs.
+    pub const ORDERS_READ_TOKEN: u16 = 36;
 }
 
 pub mod status_flag {
@@ -138,6 +140,7 @@ pub struct FrameWriter<'a> {
     strings: Vec<&'a str>,
     prefixes: Vec<(std::ops::Range<u32>, &'a str)>,
     string_index: HashMap<u32, u32>,
+    proof_strings: Vec<(usize, &'a str)>,
 }
 
 impl<'a> FrameWriter<'a> {
@@ -154,6 +157,7 @@ impl<'a> FrameWriter<'a> {
             strings: Vec::new(),
             prefixes: Vec::new(),
             string_index: HashMap::new(),
+            proof_strings: Vec::new(),
         }
     }
 
@@ -172,6 +176,13 @@ impl<'a> FrameWriter<'a> {
         let mut hasher = DefaultHasher::new();
         value.hash(&mut hasher);
         self.intern(value, hasher.finish() as u32)
+    }
+
+    /// Proof-only references are resolved last so an oversized native frame
+    /// can shed proof without changing references used by the required rows.
+    pub(crate) fn proof_string(&mut self, value: &'a str) {
+        self.proof_strings.push((self.buf.len(), value));
+        self.u32(NONE);
     }
 
     fn intern(&mut self, value: &'a str, mut hash: u32) -> u32 {
@@ -274,6 +285,19 @@ impl<'a> FrameWriter<'a> {
 
     /// Append the strings section, patch the section count and return the frame.
     pub fn finish(mut self) -> Vec<u8> {
+        for (index, (at, value)) in std::mem::take(&mut self.proof_strings)
+            .into_iter()
+            .enumerate()
+        {
+            let reference = if index == 0 {
+                let reference = self.strings.len() as u32;
+                self.strings.push(value);
+                reference
+            } else {
+                self.string(value)
+            };
+            self.buf[at..at + 4].copy_from_slice(&reference.to_le_bytes());
+        }
         if !self.strings.is_empty() {
             let strings = std::mem::take(&mut self.strings);
             // Interning is complete. Release its temporary index before growing
@@ -330,6 +354,56 @@ pub fn sections(frame: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
         at += 8 + length;
         Some((kind, payload))
     })
+}
+
+/// Rebuild a locally encoded frame without optional causal proof. The first
+/// proof's token starts the suffix reserved by FrameWriter for proof strings.
+pub fn without_orders_read_tokens(frame: &[u8]) -> Option<Vec<u8>> {
+    let u32_at = |bytes: &[u8], at: usize| {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
+    };
+    let proof = sections(frame)
+        .find(|(kind, _)| *kind == section::ORDERS_READ_TOKEN)?
+        .1;
+    let retained = u32_at(proof, 0)?;
+    let strings = sections(frame)
+        .find(|(kind, _)| *kind == section::STRINGS)?
+        .1;
+    let total = u32_at(strings, 0)?;
+    if retained >= total {
+        return None;
+    }
+    let text_start = total.checked_add(2)?.checked_mul(4)?;
+    let offsets_end = retained.checked_add(2)?.checked_mul(4)?;
+    let retained_bytes = u32_at(strings, offsets_end - 4)?;
+    let text = strings.get(text_start..text_start.checked_add(retained_bytes)?)?;
+    let mut out = frame.get(..16)?.to_vec();
+    let mut count = 0_u16;
+    let mut at = 16;
+    for (kind, payload) in sections(frame) {
+        let end = at + 8 + payload.len();
+        if kind != section::ORDERS_READ_TOKEN && kind != section::STRINGS {
+            out.extend_from_slice(&frame[at..end]);
+            count += 1;
+        }
+        at = end;
+    }
+    if at != frame.len() {
+        return None;
+    }
+    out[6..8].copy_from_slice(&count.to_le_bytes());
+    if retained > 0 {
+        let mut payload = (retained as u32).to_le_bytes().to_vec();
+        payload.extend_from_slice(&strings[4..offsets_end]);
+        payload.extend_from_slice(text);
+        payload.resize(payload.len().next_multiple_of(8), 0);
+        out.extend_from_slice(&section::STRINGS.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out[6..8].copy_from_slice(&(count + 1).to_le_bytes());
+    }
+    Some(out)
 }
 
 /// The executions a frame's `FILLS` section carries (revisions 1 and 2), as
@@ -822,4 +896,33 @@ mod tests {
         frame[4..6].copy_from_slice(&(FORMAT + 1).to_le_bytes());
         assert_eq!(sections(&frame).count(), 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn trimming_proof_preserves_the_exact_required_string_table() {
+    fn encode(proof: bool) -> Vec<u8> {
+        let mut writer = FrameWriter::new(Vec::new(), 0.);
+        writer.begin(section::ORDERS);
+        let order = writer.string("shared");
+        writer.u32(order);
+        writer.end();
+        if proof {
+            writer.begin(section::ORDERS_READ_TOKEN);
+            writer.proof_string("shared");
+            writer.u32s([0, 1]);
+            writer.proof_string("BTC");
+            writer.end();
+        }
+        writer.begin(section::SETTINGS);
+        let symbol = writer.string("BTC");
+        writer.u32(symbol);
+        writer.end();
+        writer.finish()
+    }
+
+    assert_eq!(
+        without_orders_read_tokens(&encode(true)),
+        Some(encode(false))
+    );
 }

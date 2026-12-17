@@ -27,3 +27,16 @@ ID (one starting with neither `broker_tag()` nor `BROKER`), because the merged a
 So the TS wrapper mints a stop's ID as `ts` + 30 alphanumerics, never broker-prefixed, and offers
 none for a whole-position stop, which must stay free to merge. Bracket entries still refuse a caller ID: their legs' `algoClOrdId`s are the bracket link.
 See `tests/caller_stop_id.rs` and packages/safe-cex/CLIENT_ORDER_IDS.md.
+
+A native 60018 "instId doesn't exist" retires that public topic, warns once per `instId` (an
+`index-tickers` underlying is its own id) and refreshes the catalogue (`retire_missing_public_topic`).
+A refusal of a topic we no longer stream whose instrument or underlying a catalogue removed
+(`departed_instruments`) is a silent echo; a streamed topic always retires (TEALSTREET-NEXT-E76).
+An instrument OKX still lists keeps its other channels: some channels legitimately lack an instId.
+The catalogue refreshes only after such a refusal; nothing polls for delistings.
+
+An edit refused because its target already ended (51503 on amend-order, 51291 "The bot doesn't
+exist or has already stopped" on amend-algos) is `Rejected` with `ErrorCause::OrderGone` when the
+edit changed nothing (`gone_code`). It drops "your stop is unchanged" and schedules the amend census,
+whose read takes the ended row out of the book (TEALSTREET-NEXT-ENQ, F9N). A join or leg deletion's
+51291 is not an edit and keeps its own handling.

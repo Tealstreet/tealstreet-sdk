@@ -72,7 +72,7 @@ impl ProbeOutcome {
 
 pub(crate) use crate::envelope::InitRefusalStage as RefusalStage;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub(crate) struct ProbeRefusal {
     pub transient: bool,
     pub unavailable: bool,
@@ -81,10 +81,23 @@ pub(crate) struct ProbeRefusal {
     pub stage: RefusalStage,
     pub error_kind: Option<ErrorKind>,
     pub venue_code: Option<i64>,
+    pub venue_message: Option<String>,
     /// An explicit Cosigned choice barred this DELEGATED join: answered `mode_released`.
     pub released: bool,
     pub resident_limit: Option<crate::envelope::ResidentRefusal>,
 }
+// Venue text is only for the addressed client frame, never a debug diagnostic.
+impl std::fmt::Debug for ProbeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeRefusal")
+            .field("transient", &self.transient)
+            .field("stage", &self.stage)
+            .field("error_kind", &self.error_kind)
+            .field("venue_code", &self.venue_code)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ProbeRefusal {
     pub const INVALID: Self = Self {
         transient: false,
@@ -94,6 +107,7 @@ impl ProbeRefusal {
         stage: RefusalStage::Unverified,
         error_kind: None,
         venue_code: None,
+        venue_message: None,
         released: false,
         resident_limit: None,
     };
@@ -147,6 +161,7 @@ impl ProbeRefusal {
             stage: RefusalStage::PrivateRead,
             error_kind: Some(kind),
             venue_code: None,
+            venue_message: None,
             released: false,
             resident_limit: None,
         }
@@ -158,6 +173,7 @@ impl From<ProbeRefusal> for crate::envelope::InitRefusalMetadata {
         Self {
             error_kind: refusal.error_kind,
             venue_code: refusal.venue_code,
+            venue_message: refusal.venue_message,
             stage: (!matches!(refusal.stage, RefusalStage::Unverified)).then_some(refusal.stage),
         }
     }
@@ -294,6 +310,16 @@ fn notice_refusal(text: &str) -> Option<ProbeRefusal> {
             refusal.venue_code = fields["venueCode"]
                 .as_str()
                 .and_then(|code| code.parse::<i64>().ok());
+            if matches!(
+                kind,
+                ErrorKind::AuthInvalid | ErrorKind::AuthExpired | ErrorKind::AuthPermission
+            ) {
+                refusal.venue_message = fields
+                    .get("venueMessage")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|message| !message.is_empty() && message.len() <= 512)
+                    .map(safe_cex_engine::diagnostic::scrub);
+            }
             Some(refusal)
         }
         None if notice["type"] == "startupFailed" => {
@@ -472,6 +498,8 @@ mod tests {
                 assert_eq!(refusal.error_kind.unwrap().as_str(), kind);
                 assert_eq!(refusal.venue_code, Some(code.parse().unwrap()));
                 assert!(!format!("{refusal:?}").contains("synthetic-secret"));
+                let metadata = crate::envelope::InitRefusalMetadata::from(refusal);
+                assert!(!format!("{metadata:?}").contains("synthetic-secret"));
             }
         }
         for code in [

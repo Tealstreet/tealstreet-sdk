@@ -7,6 +7,36 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-17 — #4387 raises the combined cap
+
+The closed trigger codes for Unknown writes (TEAL-808) link into the combined WASM module.
+At head `dae6482feac86ff89999efce741a2e29ab74704d`, the replay combined consumers job
+([run 49947336606, job 153951398031](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49947336606/job/153951398031))
+measured 19783936 B, 2304 B above the previous ceiling. Rule 17 adds 10240 B of
+reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19783936 | 19781632 | 19794944 |
+
+## 2026-12-16 — #4356 raises the binance and combined caps
+
+The Binance Spot subscribe refusal and its server-time failure text are scrubbed on every
+target (TEALSTREET-NEXT-EFC), so wasm now links the engine's diagnostic text scrubber. At
+#4356 head `bb803085`, Rust SDK run 49751094668 measures, with the JSON-aware `scrub`, the
+binance family at 2731684 B (job 153263688975) and the combined module at 19784512 B (job
+153263688164), both over their caps; every other family passes. This change calls the
+plain-text `scrub_text` instead. CI's own build commands (`rust:build-wasm`, wasm-bindgen
+0.2.129, binaryen 132) measure that switch locally at -11267 B for the binance family and
+-13804 B combined, projecting 2720417 B and 19770708 B. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB. The raise is the commit that adds this entry; its CI
+run is the confirming measurement.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2720417 projected (2731684 at `bb803085`, job 153263688975) | 2718720 | 2731008 |
+| combined | 19770708 projected (19784512 at `bb803085`, job 153263688164) | 19753984 | 19781632 |
+
 ## 2026-12-14 — #4300 raises the bingx cap at fb9a52fd
 
 The Tealstreet Demo venue (`paper`, TEAL-590) adds an `ExchangeName` arm with its generated
@@ -5108,3 +5138,181 @@ inactive, refresh schedule) on top of TEAL-429's option-interest synchronization
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bybit | 2920898 (job 151283147796) | 2920448 | 2931712 |
+
+## 2026-12-16 — Bybit private-auth classification and telemetry (#4357)
+
+At source `d0b6a520ab902d234a9cf2f940feadbc66a5813a`, Rust SDK run
+49757163960 jobs 153284044853 and 153284045035 independently measured
+optimized web and Node combined modules at 19,754,270 B, both SHA-256
+`c1a0bdb608542e627d830247e9c2630570ad2e9c530dbd57c5f15fa86f2f6091`.
+The consumer assertions pass; the size is 286 B over the former ceiling.
+The build includes Bybit private-auth refusal classification and its closed
+telemetry field. Applying the generated Rule 17 calculation restores the
+10 KiB reserve with KiB rounding; profiles and family caps are unchanged.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19754270 | 19753984 | 19765248 | **19765248** (+11264) | 10978 |
+
+## 2026-12-17 — TEAL-81 causal orders read tokens (#4386)
+
+Rust SDK run 49940891664, job 153929596457, sealed the Hyperliquid family
+at merge source `06306f1b3dbd80016371a7e1cf8525febdb9804d` for PR head
+`20d53a35cd5e1ceda49ddd3fbcfa31da3a59dbb0`. The web and Node packages
+both measure 2,635,882 B and have SHA-256
+`f0feb9083a6750388c858eba29ddc311d72f7e09366778c48254cd1f49a22715`.
+The family includes causal refresh-token handling and ORDERS cover encoding.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hyperliquid | 2635882 | 2632704 | 2647040 | 2647040 | 11158 |
+
+## 2026-12-17 — TEAL-81 orders refresh scope tracking (#4386)
+
+Rust SDK run 49942907029 sealed the Bybit family at merge source
+`f201f64353049071316a8a8fd2424a23bba7ae27` for PR head
+`598bd854a0a8b2bff69725f0dbff03283bfa6bbe`. Both the family job
+153936362958 and replay measurement job 153936363556 hit the same ceiling.
+The web and Node artifacts both measure 2,932,371 B and have SHA-256
+`3dfe9302513b530aeeff510a56babb77497f088138100c6d700c45152d976744`.
+This build includes the refresh scope accounting for disjoint pending asks.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bybit | 2932371 | 2931712 | 2942976 | 2942976 | 10605 |
+
+## 2026-12-17 — TEAL-81 scoped causal orders proofs (#4386)
+
+Rust SDK run 49947163691 sealed these six families at merge source
+`f1214ed9f5b9d24efe6b036de772ec5d1596acc1` (PR head
+`56975b1b31e1873a13df0fddcbdd5cfd2a3524fd`, master
+`b1cf49bcec283f4dbe76ea85e268ea2114065a31`). The build includes scoped
+causal token proofs and the updated refresh scheduler. Rule 17 restores the
+10 KiB reserve with KiB rounding.
+
+- bingx job 153950688967, matching web and Node SHA-256 `595d51731f61935d3662ed51fc5ff48cfe178ad841f1008b0134d176f00deb91`.
+- bitget job 153950689016, matching web and Node SHA-256 `a60c59c09c469399b4a4aa2b6bba1103596df3991925075d4d3a3c19dbca6c5e`.
+- blofin job 153950689010, matching web and Node SHA-256 `54e931b8eefbfb212c5d87c1b114c55b01e7a522a5191dc51a7a5fc0de0e57c1`.
+- okx job 153950689190, matching web and Node SHA-256 `b3b5aece93583c3ab5a52ec5de1b25bd16211c3c1a6e4c5d024e91fdef92ea37`.
+- paradex job 153950689251, matching web and Node SHA-256 `c54d9785b1ddc67a6f1c0cce9452f45153b96b8b6cc83407dd05d4c1caf07751`.
+- phemex job 153950689083, matching web and Node SHA-256 `8ecf1d313f3a49097e7496bf34916d4c7f7331e3de20900c6b0749ae9645ed95`.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bingx | 2598090 | 2596864 | 2609152 | **2609152** (+12288) | 11062 |
+| bitget | 3137893 | 3136512 | 3148800 | **3148800** (+12288) | 10907 |
+| blofin | 2365131 | 2361344 | 2375680 | **2375680** (+14336) | 10549 |
+| okx | 2393039 | 2388992 | 2403328 | **2403328** (+14336) | 10289 |
+| paradex | 2577586 | 2577408 | 2588672 | **2588672** (+11264) | 11086 |
+| phemex | 2413473 | 2412544 | 2423808 | **2423808** (+11264) | 10335 |
+
+## 2026-12-17 — TEAL-81 combined causal orders proofs (#4386)
+
+Rust SDK run 49948559891 measured the combined module independently in
+jobs 153955260088 and 153955260067 at merge source
+`462013e3729412cfc42a4979912d448aecc94ee2` for PR head `e2c34a8959`.
+Both jobs measured 19,802,640 B for web and Node, all with SHA-256
+`7fe10da41c49c0ad492a98088b09ae85835bbf8b4965284b5d4ac4b0ecdc438a`.
+The build includes causal orders refresh handling in the combined engine.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19802640 | 19781632 | 19813376 | 19813376 | 10736 |
+
+## 2026-12-17 — TEAL-81 refresh compatibility and recovery hardening (#4386)
+
+Rust SDK run 49950979813 measured these family overruns at merge source
+`aa5932b5b24e876d91a38cc6bc1549aa26f10444` (PR head `16dabb8ebc`,
+master `608601a13d`). Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+- binance check 153963667223, matching web and Node SHA-256 `65fa1ff9acba5813ab4c4184a68c49efe3eacd166ce6600cf0e3a35526a03ccc`.
+- coinbase check 153963667466, matching web and Node SHA-256 `a15d7afebe155db53f6350728949781be5a439ea54b3e3ff8003446a5e4b8978`.
+- kucoinspot check 153963668113, matching web and Node SHA-256 `7ea66c9bdc1ae215e5331e9715af12c53f047aa44e56d014ba737ae878cdfa03`.
+- txflow check 153963667527, matching web and Node SHA-256 `2d213b61b5c52af45142bc46ba937646a1865ead05df0ad476ff2026531587c1`.
+- woo check 153963667607, matching web and Node SHA-256 `2785af66f58106b4f23256a83f657aa4c396bae2c8a7199933f7be9ff2f8adca`.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| binance | 2732613 | 2731008 | 2743296 | **2743296** (+12288) | 10683 |
+| coinbase | 2598449 | 2597888 | 2609152 | **2609152** (+11264) | 10703 |
+| kucoinspot | 2857987 | 2856960 | 2869248 | **2869248** (+12288) | 11261 |
+| txflow | 2411537 | 2409472 | 2422784 | **2422784** (+13312) | 11247 |
+| woo | 3127727 | 3126272 | 3138560 | **3138560** (+12288) | 10833 |
+
+## 2026-12-17 — TEAL-81 combined replay budget (#4386)
+
+Rust SDK run 49959554336, combined jobs 153992132616 and 153992132720, measured
+19,815,864 B for web and Node at PR head `47e318fd10`. The sealed SHA-256
+was `21b48599c2b41b9876dda17470386220b104d38b6800d377e1ea11170904b5f2`.
+The artifact exceeded the existing cap by 2,488 B. Rule 17 restores the
+10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19815864 | 19813376 | 19826688 | 19826688 | 10824 |
+
+## 2026-12-17 — TEAL-81 merged-tree family measurements (#4386)
+
+Rust SDK run 49969116960 measured the modules at PR head `e1a231d1ad`.
+The downloaded web and Node artifacts matched byte-for-byte for each family.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | job | measured B | cap before | cap after | reserve B | web and Node SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| bitunix | 154023403773 | 2272446 | 2271232 | 2283520 | 11074 | `05fde171698d8439e06223fa420ecabb87603ec906be9ce05ad4d719140ad289` |
+| mexc | 154023404183 | 2223624 | 2223104 | 2234368 | 10744 | `a2fd02e7d4b97f6d347efb67868d5f515770ec7f6004aef5c66eea59b6778634` |
+| asterdex | 154023403827 | 2572569 | 2572288 | 2583552 | 10983 | `c44c93c990d0228e0e0ed18292fea58565de07ebbd4fb91daab411cab28f413a` |
+| kraken | 154023404276 | 2544654 | 2543616 | 2555904 | 11250 | `82f81e399c4986cab2a738ad724b1ddaec48b67d9ca361511c3c9134d1f3792e` |
+| kucoin | 154023404386 | 2142000 | 2141184 | 2152448 | 10448 | `818078eefbd4ccb70b1302087b2b497593b9922c2e57d214c2d08a3e1799ff13` |
+| bitrue | 154023403878 | 2167237 | 2166784 | 2178048 | 10811 | `86d21d7d5701652f190198eb346e2a8813b4a8fa972b0022abc9ea89daf62be1` |
+| cryptocom | 154023403876 | 2071804 | 2071552 | 2082816 | 11012 | `a3bdfd7dc41274ac066fca2d65dbe48e78508f06fbe56b49129826baa9c37beb` |
+
+## 2026-12-17 — TEAL-81 Bitget retry-scope measurement (#4386)
+
+Rust SDK run 49971450211 at PR head `3a19500ab8` measured 3,149,291 B
+in family job 154031356629 and replay jobs 154031357183 and 154031357029.
+Both replay jobs report matching web and Node SHA-256
+`cf257a382ba30aca98d335f94e2d1df2e76a7d6e0d4408cc5c30745f3d0b29db`.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| bitget | 3149291 | 3148800 | 3160064 | 10773 |
+
+## 2026-12-17 — TEAL-81 combined retry-scope measurement (#4386)
+
+Rust SDK run 49971450211, combined jobs 154031355491 and 154031355413, measured
+19,845,902 B for web and Node at PR head `3a19500ab8`, both with SHA-256
+`421b6a0292fe3804685926fe39491f4e4a77e3d823901927b06bce4c368d82ab`.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19845902 | 19826688 | 19856384 | 10482 |
+
+## 2026-12-17 — TEAL-81 Backpack, WEEX, and ApexOmni measurements (#4386)
+
+Rust SDK run 49973625189 measured the following families at PR head
+`1152832529`. Family and replay measurements agree. The replay web and Node
+hashes match. Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | family / replay jobs | measured B | cap before | cap after | reserve B | web and Node SHA-256 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| backpack | 154038626118 / 154038626661 | 2400415 | 2399232 | 2411520 | 11105 | `da98615f36b9be275125cf31b19e44d90c3c0feb5e9b3d4f1aa973ed53943e50` |
+| weex | 154038626374 / 154038626704 | 2288545 | 2287616 | 2298880 | 10335 | `89fc5542788aed026f0f56e9e5440edae905eaa422eb9290ca38ca8f692a33f8` |
+| apexomni | 154038626184 / 154038626668 | 2370685 | 2369536 | 2381824 | 11139 | `4c5d4cdf36707fd8916ec20eecff50ce36878daf8a082e4a3c19544973896eec` |
+
+## 2026-12-17 — TEAL-81 Bybit and Hyperliquid cooldown measurements (#4386)
+
+Rust SDK run 49984442374 measured these families at PR head `ae348ce700`.
+Family and replay sizes agree, and replay web and Node hashes match.
+Hyperliquid Spot reuses the same family binary. Rule 17 restores the 10 KiB
+reserve with KiB rounding.
+
+| module | family / replay jobs | measured B | cap before | cap after | reserve B | web and Node SHA-256 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| bybit | 154074092342 / 154074092538 | 2944058 | 2942976 | 2955264 | 11206 | `f05577e463d660d3c4ff625d68e18a2dcb42507270055f58516f2eb7dd979dd1` |
+| hyperliquid | 154074092419 / 154074092688 / 154074092602 | 2647243 | 2647040 | 2658304 | 11061 | `5eb9e3d16ebabb03970e83fb9bf4f69eb04be3e67cba1691f9bb987a9942035b` |

@@ -122,6 +122,8 @@ export interface HttpPacket {
   signal?: AbortSignal;
   /** Host-only observation; never serialized or used for admission authority. */
   onPreparationStage?(stage: HttpPreparationStage, route?: 'direct' | 'proxy' | 'tunnel'): void;
+  /** Diagnostic-only observation after invoking fetch; never grants admission. */
+  onHttpHandoff?(): void;
 }
 export type HttpPreparationStage = 'route_resolve' | 'proxy_token' | 'tunnel' | 'transport_prepare' | 'catalogue_wait' | 'budget_wait';
 

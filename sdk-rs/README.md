@@ -107,6 +107,47 @@ EIP-712 venues encode their fixed domain and message words locally. Shared crypt
 combines their hashes with the EIP-191 `0x1901` prefix and signs the digest; the
 dynamic ABI parser is used only by independent tests.
 
+## Position unrealized PnL (TEAL-146)
+
+Public `Position.unrealizedPnl` is USD-valued on inverse markets. The engine's
+output boundary converts settle-coin PnL at a finite positive ticker mark and
+preserves the coin amount in `extra.unrealizedPnlNative`. Before that mark is
+available it retains the snapshot's `abs(notional) / abs(contracts)` valuation;
+if neither valuation is usable, the existing numeric display default is zero.
+Zero native PnL needs no price. A last trade or entry price never overrides a
+valid mark. Changes to that market's mark republish position output even if
+the private position row has not changed.
+
+| SDK product                                                                                           | Venue PnL field and unit                                  | Conversion owner                                                                                  |
+| ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Bybit inverse perpetuals and dated futures (`bybitinverse`, plus `bybit` with `enableInverseMarkets`) | `unrealisedPnl`, settle coin                              | Engine output; internal positions and balance calculations retain native inputs                   |
+| Binance COIN-M perpetuals and delivery futures (`binanceinverse`, `Variant::CoinM`)                   | REST `unRealizedProfit`, private stream `up`, margin coin | Engine output                                                                                     |
+| Bitget Classic COIN-FUTURES (`bitgetinverse`)                                                         | `unrealizedPL`, margin coin                               | Engine output; inverse UTA remains unsupported                                                    |
+| OKX inverse swaps and supported EEA X-Perps (`okx`, `okxdemo`, `okxeu`, `okxeudemo`)                            | `upl`, settlement currency                                | OKX's mapper already converts base-coin `upl` at mark; engine output passes its USD value through |
+
+The other current discovery paths do not expose inverse positions: Kraken lists
+only `PF_` products (excluding `PI_`/`FI_` inverse contracts); KuCoin selects
+USDT-settled, non-expiring futures; Phemex selects USDT/USDC `PerpetualV2`.
+Binance PM uses the USD-M catalogue. Other venue mappers do not set inverse
+market metadata. These exclusions do not claim those exchanges lack inverse
+products.
+
+`Store::public_positions`, binary position frames, host display projections and
+algo snapshots share this output policy. Frame-fed consumers already receive
+USD PnL and republish it unchanged, even with a local catalogue and a different
+mark. Do not multiply the public field by a price again. OKX's converted PnL
+must not be labeled as a native coin amount.
+
+NX's `UnrealizedPnlColumn` already reads the public USD field directly and uses
+the native extra only for its coin tooltip. No NX consumer conversion is needed.
+The mobile inverse-placeholder removal remains a consumer follow-up after its
+SDK/host version includes this contract.
+
+The historical `parity/MANIFEST-SPEC.md` was removed with the old JS-emulating
+port in `e3c58fb1eb`. Its representation and deliberate-divergence decisions
+do not require a second currency field here: AGT-391 already established this
+USD/native pair. The retained TS references mirror the mark-first policy.
+
 ## Commands
 
 From `sdk-rs/`, with the toolchain pinned by `rust-toolchain.toml`:

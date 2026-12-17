@@ -81,6 +81,17 @@ struct Audit {
 struct Group {
     remaining: usize,
     failures: Vec<String>,
+    unknown_cause: Result<Option<String>, ()>,
+}
+
+impl Group {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            failures: Vec::new(),
+            unknown_cause: Ok(None),
+        }
+    }
 }
 
 /// One joined client of an account. Dropping its `ClientLink` (by aborting the
@@ -659,7 +670,7 @@ impl Session {
                 }
                 Err(refusal) => {
                     if let Some(diagnostic) = &probe.diagnostic {
-                        diagnostic.refused(refusal);
+                        diagnostic.refused(refusal.clone());
                     }
                     self.drop_early(&completed.account_name);
                     out.send(if let Some(conflict) = refusal.settings {
@@ -880,7 +891,7 @@ impl Session {
         let permit = match self.registry.probe_permit(self.user(), &init) {
             Ok(permit) => permit,
             Err(refusal) => {
-                diagnostic.refused(refusal.at(RefusalStage::Permit));
+                diagnostic.refused(refusal.clone().at(RefusalStage::Permit));
                 self.handovers.forget(&init.account_name);
                 self.drop_early(&init.account_name);
                 self.refuse_handover(&init.account_name, refusal.at(RefusalStage::Permit));
@@ -2905,12 +2916,7 @@ impl Session {
                 }
             }
         }
-        let group = (plans.len() > 1).then(|| {
-            Arc::new(Mutex::new(Group {
-                remaining: plans.len(),
-                failures: Vec::new(),
-            }))
-        });
+        let group = (plans.len() > 1).then(|| Arc::new(Mutex::new(Group::new(plans.len()))));
         for plan in plans {
             match plan {
                 Plan::Reply(result) => {
@@ -3557,6 +3563,13 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
                 group
                     .failures
                     .push(error["message"].as_str().unwrap_or("failed").to_owned());
+                if let Some(code) = crate::order_contract::unknown_cause(error) {
+                    match &group.unknown_cause {
+                        Ok(None) => group.unknown_cause = Ok(Some(code.to_owned())),
+                        Ok(Some(previous)) if previous != code => group.unknown_cause = Err(()),
+                        _ => {}
+                    }
+                }
             }
             if group.remaining > 0 {
                 return false;
@@ -3564,7 +3577,7 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             if group.failures.is_empty() {
                 Ok(Value::Null)
             } else {
-                Err(failure_detail(
+                let mut detail = failure_detail(
                     "Error",
                     &format!(
                         "{name} {} failed: {}",
@@ -3576,7 +3589,14 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
                         group.failures.join("; ")
                     ),
                     false,
-                ))
+                );
+                if matches!(pending.reply, methods::Reply::Action { .. })
+                    && let Ok(Some(code)) = &group.unknown_cause
+                {
+                    detail["outcome"] = "unknown".into();
+                    detail["causeCode"] = code.as_str().into();
+                }
+                Err(detail)
             }
         }
     };
@@ -7262,6 +7282,25 @@ mod tests {
             sent.try_recv().unwrap();
             assert!(sent.try_recv().is_err(), "{event}");
         }
+    }
+
+    #[test]
+    fn a_mid_session_auth_expiry_keeps_the_classified_venue_reason() {
+        let (out, mut sent, _) = Out::channel(16);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let notice = json!({
+            "type":"event", "code":"auth.rejected", "level":"error",
+            "message":"Bybit rejected the API key (33004): Your api key has expired.",
+            "fields":{"kind":"authExpired", "venueCode":"33004", "venueMessage":"Your api key has expired."},
+        });
+
+        notice_to_msg(&out, "acct", &notice, &pending);
+
+        let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            frame["d"],
+            json!({"op":"engine-event", "accountName":"acct", "data":notice})
+        );
     }
 
     #[test]

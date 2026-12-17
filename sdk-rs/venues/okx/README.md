@@ -6,8 +6,16 @@ Native public WS `60018` refusals retire only an exact currently desired topic,
 bound by returned `arg`, OKX's `...channel:<channel>,instId:<instId> doesn't
 exist. ...` message (TEALSTREET-NEXT-E76, any channel) or the exact
 `<channel> subscribe for <instId> doesn't exist`. A retired topic is excluded
-from reconnect replay and reported once, as a warning; a repeat refusal of it
-(a reconnect race) is not reported again. OKX answers the unsubscribe that a
+from reconnect replay. Its refusal is reported as one warning per `instId`: a
+burst refusing several channels of one instrument warns once, and an
+`index-tickers` underlying is its own `instId`, so it warns separately. A
+repeat refusal of a retired topic (a reconnect race) is not reported again.
+A refusal that names no topic we stream is silent when a catalogue has since
+removed its instrument or underlying: it answers a subscribe sent before that
+removal, as each channel's refusal of a delisted instrument does once the first
+one's refresh drops it (TEALSTREET-NEXT-E76). Any other such refusal stays an
+error. A refusal of a topic we stream always retires it, warning unless its
+`instId` already warned, so a relisted instrument warns again. OKX answers the unsubscribe that a
 retirement or a departed instrument sends with `60035` (`Unsubscribe failed ...
 doesn't exist`); a `60035` naming a public topic no longer desired is dropped,
 since nothing was streaming, while one naming a desired topic stays an error
@@ -32,8 +40,9 @@ instrument leaves the store, or when the newest catalogue lists it again after a
 complete one omitted it; either way a relisting subscribes every channel afresh.
 A topic refused while OKX lists its instrument stays retired. The retired and
 omitted sets only hold store instruments, so both are bounded by the catalogue.
-Private/business errors, unbound refusals and other public topics are unchanged,
-and stay errors.
+The departed set holds what catalogues removed this session; a relisting releases
+its id. Private/business errors, unbound refusals other than a departed
+instrument's, and other public topics are unchanged, and stay errors.
 
 ## Historical fill fees
 
@@ -422,6 +431,13 @@ source reports the edit in its frames.
 
 Trailing edits (cancel and re-place) are cancel and placement jobs, not edits,
 and ask for no census.
+
+An edit refused because its target already ended, and which changed nothing
+(51503 on `amend-order`, 51291 "The bot doesn't exist or has already stopped" on
+`amend-algos`, as a refused row or a whole-envelope refusal), is `Rejected` with
+`ErrorCause::OrderGone` and asks for the same census: the ended row's own frame
+may never come, so only that read takes it out of the book (TEALSTREET-NEXT-ENQ,
+F9N). Its message does not say the stop is unchanged.
 
 A leg join (placement) or leg deletion (cancel) through `amend-algos` is a
 placement or cancel job, but its ack is the same accepted-only ack (TEAL-231).

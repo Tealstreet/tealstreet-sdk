@@ -19,6 +19,7 @@ serde_json = { version = "1.0.152", features = ["float_roundtrip", "raw_value"] 
 ts-rs = { workspace = true, features = ["no-serde-warnings"] }
 
 [dev-dependencies]
+safe-cex-symbols.workspace = true
 quote = "1.0.47"
 syn.workspace = true
 

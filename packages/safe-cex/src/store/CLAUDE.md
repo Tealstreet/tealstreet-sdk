@@ -74,17 +74,31 @@ Native subscription diagnostics retain their existing table protocol. Section 33
 
 ## Orders read covers
 
-`ordersReadCover(symbol)` answers "has an orders read sent after time T landed?" (AGT-426).
+`ordersReadCover(symbol)` estimates when a source orders read was sent (AGT-426).
 It reads SCXF `ORDERS_READ` (section 23, docs/plans/RUST_FRAME_FED_READ_COVER.md §4.2):
 the send time of the source's last orders read that spoke for `symbol` (the newer of its
 own and the account's; `''` is the account alone), on this realm's `Date.now()`. Covers
 commit only with the ORDERS rows beside them; ORDERS or a snapshot without the section, or
 `reset()`, clears them, so undefined means "unproven", never "no orders". Section 23 is read
 leniently: a malformed or unknown revision withholds covers and never fails the frame.
-The source clock offset is the largest recent `frame.time - Date.now()`, so a cover can be
-late by the fastest recent frame's transit; callers keep a margin (NX asks ≥ 3 s after the
-uncertain write). To judge absence after an ask at T: wait until the cover is ≥ T, then read
-`orders` in the same tick; on timeout say nothing. Covers prove absence, streams only presence.
+The source clock offset is the largest recent `frame.time - Date.now()`. A read sent at
+2,999 ms with 100 ms transit can project to 3,099 ms and appear to follow an ask at 3,000 ms.
+
+For causal absence checks, call `exchange.requestOrdersRead([symbol])` after the ask and
+keep its returned token. Check after the frame ingestion call returns; synchronous
+store listeners run before causal proof becomes visible. Wait for `store.hasOrdersReadCover(symbol, token)` and inspect
+`store.orders` in the same tick. Use an empty string to check account-wide coverage.
+On a transport sequence gap or baseline loss, call `store.invalidateOrdersReadProof()`
+before dropping frames. A fresh snapshot re-establishes eligibility. A throwing observer
+leaves proof intact when the frame commits. Missing coverage means the result is unknown.
+Phemex accepts symbol-scoped token requests and rejects account-wide token requests.
+Both worker and hosted sources receive
+the token through `refreshAccountOrders` and echo it beside committed ORDERS in SCXF
+section 36. A frame can carry several section 36 covers. `Frame.ordersReadTokens()`
+returns them newest first and `Frame.ordersReadToken()` returns the first.
+A token covers only the requested scope, even when an account census supplies the
+evidence. The source retains recent tokens independently across page namespaces and refuses
+new tokens when its retention limit is reached.
 
 ## Baselines and recovery
 

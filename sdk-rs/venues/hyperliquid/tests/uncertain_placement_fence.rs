@@ -3,9 +3,10 @@ mod support;
 
 use safe_cex_engine::model::PlaceOrderOpts;
 use safe_cex_engine::{
-    Action, Command, Engine, Event, HttpRequest, Notice, Outcome, Response, Venue,
+    Action, Command, Engine, Event, HttpRequest, Notice, Outcome, Response, SocketId, Venue,
 };
 use safe_cex_venue_hyperliquid::{Hyperliquid, Options};
+use serde_json::json;
 use support::prepared_now;
 
 const SPOT_META: &str = r#"[{"tokens":[{"name":"USDC","index":0,"szDecimals":8},{"name":"HFUN","index":2,"szDecimals":2}],"universe":[{"name":"@1","tokens":[2,0],"index":1}]},[{"coin":"@1","midPx":"1","markPx":"1","prevDayPx":"1","dayNtlVlm":"100"}]]"#;
@@ -24,7 +25,7 @@ fn response(engine: &mut Engine<Hyperliquid>, now: f64, request: &HttpRequest, b
     );
 }
 
-fn boot(spot: bool) -> (Engine<Hyperliquid>, HttpRequest) {
+fn boot(spot: bool) -> (Engine<Hyperliquid>, HttpRequest, SocketId) {
     let options = Options {
         key: Some("0x14791697260e4c9a71f18484c9f997b308e59325".into()),
         application_id: Some("0x14791697260e4c9a71f18484c9f997b308e59325".into()),
@@ -33,6 +34,7 @@ fn boot(spot: bool) -> (Engine<Hyperliquid>, HttpRequest) {
     let mut engine = support::private_engine(options, support::TEST_SECRET.into(), spot);
     engine.start(1_000.0);
     let mut old_read = None;
+    let mut account_socket = None;
     for _ in 0..20 {
         let actions: Vec<_> = prepared_now(&mut engine).into_iter().collect();
         if actions.is_empty() {
@@ -41,6 +43,7 @@ fn boot(spot: bool) -> (Engine<Hyperliquid>, HttpRequest) {
         for action in actions {
             match action {
                 Action::WsConnect { socket, .. } => {
+                    account_socket = Some(socket);
                     engine.handle(1_000.0, Event::WsOpened { socket });
                 }
                 Action::Http(request) => {
@@ -69,7 +72,11 @@ fn boot(spot: bool) -> (Engine<Hyperliquid>, HttpRequest) {
         }
     }
     assert!(!engine.store().markets().is_empty());
-    (engine, old_read.expect("real in-flight open-orders read"))
+    (
+        engine,
+        old_read.expect("real in-flight open-orders read"),
+        account_socket.expect("account socket"),
+    )
 }
 
 fn place(engine: &mut Engine<Hyperliquid>, now: f64, command: u32, spot: bool) -> Vec<Action> {
@@ -136,10 +143,22 @@ enum ReconcileReply {
     Duplicate,
     Malformed,
     Lost,
+    TrailingUpdate,
 }
 
 fn unknown_then_stale_then_fresh(spot: bool, reply: ReconcileReply) {
-    let (mut engine, old_read) = boot(spot);
+    let (mut engine, old_read, socket) = boot(spot);
+    let trailing_row = |trigger| {
+        json!({"coin":"BTC","oid":71,"side":"A","limitPx":"90","sz":"1","origSz":"1",
+            "orderType":"Trailing Stop Market","isTrigger":true,"triggerPx":trigger,
+            "reduceOnly":true})
+    };
+    let trailing_snapshot = |trigger| {
+        json!({"channel":"openOrders","data":{"dex":"ALL_DEXS",
+            "user":"0x14791697260e4c9a71f18484c9f997b308e59325",
+            "orders":[trailing_row(trigger)]}})
+        .to_string()
+    };
     let first = place(&mut engine, 2_000.0, 101, spot);
     let first = write(&first);
     engine.handle(
@@ -171,7 +190,12 @@ fn unknown_then_stale_then_fresh(spot: bool, reply: ReconcileReply) {
         &prepared_now(&mut engine).into_iter().collect::<Vec<_>>(),
         106,
     );
-    response(&mut engine, 2_900.0, &old_read, "[]");
+    let initial_orders = if matches!(reply, ReconcileReply::TrailingUpdate) {
+        json!([trailing_row("95")]).to_string()
+    } else {
+        "[]".into()
+    };
+    response(&mut engine, 2_900.0, &old_read, &initial_orders);
     let actions: Vec<_> = prepared_now(&mut engine).into_iter().collect();
     let fresh = actions
         .into_iter()
@@ -206,9 +230,25 @@ fn unknown_then_stale_then_fresh(spot: bool, reply: ReconcileReply) {
                     error: "reconcile response lost",
                 },
             ),
+            ReconcileReply::TrailingUpdate => {
+                assert_eq!(engine.store().order("71").unwrap().price, 95.0);
+                support::message(&mut engine, socket, 3_900.0, &trailing_snapshot("97"));
+                let pending_order: serde_json::Value = serde_json::from_str(&row).unwrap();
+                let mut other_market = pending_order.clone();
+                other_market["coin"] = json!("ETH");
+                other_market["oid"] = json!(8);
+                let census = json!([trailing_row("95"), pending_order, other_market]);
+                response(&mut engine, 4_000.0, &fresh, &census.to_string());
+                assert_eq!(engine.store().order("71").unwrap().price, 97.0);
+                assert!(engine.store().order("7").is_none());
+                assert!(engine.store().order("8").is_some());
+            }
             ReconcileReply::Clean => unreachable!(),
         }
         let mut actions: Vec<_> = prepared_now(&mut engine).into_iter().collect();
+        if matches!(reply, ReconcileReply::TrailingUpdate) {
+            actions = support::advance_packet_timers(&mut engine, actions, 6_499.0);
+        }
         let retry = place(&mut engine, 6_500.0, 105, spot);
         refused(&retry, 105);
         actions.extend(retry);
@@ -298,6 +338,11 @@ fn perps_unknown_placement_is_fenced_until_a_fresh_complete_read() {
 }
 
 #[test]
+fn trailing_update_keeps_the_fence_until_its_symbol_is_reconciled() {
+    unknown_then_stale_then_fresh(false, ReconcileReply::TrailingUpdate);
+}
+
+#[test]
 fn spot_unknown_placement_is_fenced_until_a_fresh_complete_read() {
     unknown_then_stale_then_fresh(true, ReconcileReply::Clean);
 }
@@ -326,7 +371,7 @@ fn failed_reconciliation_is_reasked_without_replaying_the_write() {
 #[test]
 fn a_fence_an_unreadable_order_holds_says_why() {
     let spot = false;
-    let (mut engine, old_read) = boot(spot);
+    let (mut engine, old_read, _) = boot(spot);
     let first = place(&mut engine, 2_000.0, 101, spot);
     let first = write(&first);
     engine.handle(

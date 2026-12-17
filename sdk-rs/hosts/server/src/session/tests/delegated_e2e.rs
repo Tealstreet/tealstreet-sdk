@@ -325,6 +325,7 @@ async fn delegated_refusal_case(case: &str) {
                 "wrong-pair" => envelope::InitRefusalMetadata {
                     error_kind: Some(safe_cex_engine::ErrorKind::AuthInvalid),
                     venue_code: Some(10003),
+                    venue_message: Some("synthetic refusal".into()),
                     stage: Some(RefusalStage::PrivateRead),
                 },
                 "replay" => envelope::InitRefusalMetadata {

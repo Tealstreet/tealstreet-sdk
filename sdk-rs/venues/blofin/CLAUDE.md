@@ -18,3 +18,13 @@ offers none for a whole-position stop, which must stay free to merge. Brackets s
 The tickers channel writes `last` as last, mark and index, and records all three as observed on every
 row (`observe_ticker_fields`). Without that, a flat but live price aged past `FRESH_TICKER_MS` and
 the protective-edit guard refused the edit for want of a fresh price (the #4220 pattern).
+
+An accepted amend-tpsl is read back from `orders-tpsl-pending`; a tpsl order missing there after
+the re-reads is read once from `orders-tpsl-history` (Sentry F97). Triggered (`effective`) with the
+edit is proven; `canceled`/`order_failed` reads "no longer open"; still missing keeps "is not listed".
+BloFin's docs show amend-tpsl returning the same `tpslId`, so the read keeps the planned id.
+
+A limit move that races a fill is acked code 0, then failed on the orders channel (`amendResult` -1);
+order-detail reads `filled` at the old price (live 2026-12-16, Sentry ETG). That read ends the edit as
+"filled before BloFin applied the edit" only when the edited price/size alone differs and every
+protection field reads as stored, and never for a leg edit (it reads its entry). See README.

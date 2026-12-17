@@ -640,6 +640,7 @@ impl Lighter {
                     bybit_bbo: None,
                     bybit_slippage_tolerance_ticks: None,
                     implied_volatility: None,
+                    attached_stop_scope: None,
                 };
                 let mut steps = match self.prepare_orders(cx, vec![opts]) {
                     Ok(steps) => steps,
@@ -1627,7 +1628,17 @@ impl Lighter {
                 let reply = match parsed {
                     Ok(reply) => reply,
                     Err(_) => {
-                        let _ = cx.http_write_unproven(&context, UNCERTAIN_RESULT);
+                        let cause = Some(safe_cex_engine::ErrorCause::WriteDecodeUnproven);
+                        let fact = safe_cex_engine::classify::unproven_reply(UNCERTAIN_RESULT)
+                            .with_unknown_cause(cause);
+                        let _ = cx.http_write_fact(
+                            &context,
+                            WriteFact::Failed {
+                                fact,
+                                known_effects: false,
+                            },
+                            None,
+                        );
                         self.submission_uncertain(cx, &submission.effect);
                         let mut error = if matches!(response.status, 405 | 429) {
                             uncertain(format!("{UNCERTAIN_RESULT}; {RATE_MESSAGE}"))

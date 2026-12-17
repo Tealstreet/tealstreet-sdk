@@ -704,6 +704,7 @@ impl Account {
         );
         outbox(crate::envelope::account_signing_mode(
             label,
+            &self.notify_scope().account_digest,
             requested,
             actual,
             // A browser signer survives, so a Cosigned choice returns it in place (AGT-383).
@@ -715,6 +716,7 @@ impl Account {
     fn broadcast_signing_mode(&self) {
         let holders = self.holders.lock().unwrap();
         let actual = self.actual_signing_mode();
+        let digest = self.notify_scope().account_digest;
         for ((holder, label), (requested, outbox, _)) in &holders.confirmed {
             if holders
                 .labels
@@ -729,6 +731,7 @@ impl Account {
             {
                 outbox(crate::envelope::account_signing_mode(
                     label,
+                    &digest,
                     *requested,
                     actual,
                     self.link.is_some(),
@@ -3879,6 +3882,49 @@ impl Registry {
         self.algos_ended
             .send_modify(|revision| *revision = revision.wrapping_add(1));
         status
+    }
+
+    pub(crate) fn start_protected_user_drain(
+        &self,
+        user: &str,
+        cap_ms: u64,
+    ) -> Result<Value, &'static str> {
+        let status = self
+            .user_drains
+            .start_guarded(user, cap_ms, || self.has_retained_delegated(user))?;
+        self.algos_ended
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+        Ok(status)
+    }
+
+    pub(crate) fn has_retained_delegated(&self, user: &str) -> bool {
+        let accounts = self.accounts.lock().unwrap();
+        accounts.values().any(|account| {
+            if account.user != user {
+                return false;
+            }
+            let holders = account.holders.lock().unwrap();
+            !holders.disposed
+                && holders.retention.is_some()
+                && account
+                    .delegated()
+                    .is_some_and(|resident| resident.available())
+        })
+    }
+
+    pub(crate) fn return_home_release(
+        &self,
+        user: &str,
+        request: &str,
+        ttl: Duration,
+    ) -> Result<Value, crate::user_drain::IdleReleaseError> {
+        self.user_drains.idle_release_guarded(
+            user,
+            request,
+            ttl,
+            crate::user_drain::IdleReleasePurpose::ReturnHome,
+            || self.has_retained_delegated(user),
+        )
     }
 
     /// Detached from the HTTP request: disconnecting an operator cannot abandon cleanup.

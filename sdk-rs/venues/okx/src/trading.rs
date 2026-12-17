@@ -303,6 +303,16 @@ pub struct Acknowledged {
     link: Option<String>,
     pub version: u64,
 }
+/// OKX's refusal of an edit whose target already ended: 51503 for an order, 51291
+/// for an algo (TEALSTREET-NEXT-ENQ, F9N).
+fn gone_code(path: &str, code: &str) -> bool {
+    match path {
+        "/api/v5/trade/amend-order" => code == "51503",
+        "/api/v5/trade/amend-algos" => code == "51291",
+        _ => false,
+    }
+}
+
 struct Job {
     /// An amend that cancels a stop before placing its replacement.
     replacing_stop: Option<(String, OrderSide, OrderType)>,
@@ -3233,11 +3243,12 @@ impl Okx {
                     || (matches!(a.s_code, "" | "0")
                         && (!a.ord_id.is_empty() || !a.algo_id.is_empty()))
             });
-        // 51503 ("already filled or canceled") refusing an amend that changed nothing yet.
+        // 51503 ("already filled or canceled") or, for a stop, 51291 ("The bot doesn't
+        // exist or has already stopped") refusing an edit that changed nothing yet.
         let order_gone = definitive
             && !job.effective
-            && step.path == "/api/v5/trade/amend-order"
-            && first_code == Some("51503");
+            && matches!(job.finish, Finish::Amend(_))
+            && first_code.is_some_and(|code| gone_code(step.path, code));
         let errors: Vec<_> = failed
             .map(|a| format!("{} (code {})", a.s_msg, a.s_code))
             .collect();
@@ -3581,14 +3592,13 @@ impl Okx {
             verdict,
             Ok(Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_))
         ) {
-            // 51503 ("already filled or canceled") refusing an amend that changed nothing.
-            if code == Some("51503")
-                && request.path == "/api/v5/trade/amend-order"
+            // The edited order or stop already ended, and this edit changed nothing.
+            if code.is_some_and(|code| gone_code(request.path, code))
                 && self
                     .trading
                     .jobs
                     .get(&request.command)
-                    .is_some_and(|job| !job.effective)
+                    .is_some_and(|job| !job.effective && matches!(job.finish, Finish::Amend(_)))
             {
                 error.cause_code = Some(ErrorCause::OrderGone);
             }
@@ -3685,6 +3695,10 @@ impl Okx {
             error = unknown_outcome(error);
             error.message = unknown_text.into();
         }
+        // Its own terminal frame may never come: only a read takes it out of the book (F9N).
+        if !uncertain && error.cause_code == Some(ErrorCause::OrderGone) {
+            self.schedule_amend_census(cx);
+        }
         if !uncertain
             && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
             && let Some(request) = current
@@ -3779,6 +3793,8 @@ impl Okx {
             && current.is_some_and(|request| request.path == "/api/v5/trade/amend-algos")
             // A cancel job's amend-algos call is a leg deletion, not a stop edit.
             && !job.continue_cancel_errors
+            // A stop that already ended is not standing unchanged.
+            && error.cause_code != Some(ErrorCause::OrderGone)
         {
             error.message = format!("{}; your stop is unchanged by this edit", error.message);
             error.presents = true;
