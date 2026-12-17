@@ -5384,3 +5384,19 @@ reserve with KiB rounding.
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | bybit | 154074092342 / 154074092538 | 2944058 | 2942976 | 2955264 | 11206 | `f05577e463d660d3c4ff625d68e18a2dcb42507270055f58516f2eb7dd979dd1` |
 | hyperliquid | 154074092419 / 154074092688 / 154074092602 | 2647243 | 2647040 | 2658304 | 11061 | `5eb9e3d16ebabb03970e83fb9bf4f69eb04be3e67cba1691f9bb987a9942035b` |
+
+## 2026-12-17 — TEAL-755 BloFin family reserve after master merge (#4397)
+
+The [master replay job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50053549811/job/154306774226)
+sealed BloFin at 2,371,899 B on `778108a9`. The merged PR at `263db79`
+measured 2,401,811 B in both the
+[family job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50054598760/job/154311045671)
+and the [replay measurement job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50054598760/job/154311046718).
+
+The 29,912 B increase over master covers sparse frame and census reconstruction,
+amend and TP-removal proof and identity handling, and sparse numeric decoding.
+Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| Module | Measured B | Previous cap B | New cap B | Reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2401811 | 2387968 | 2412544 | 10733 |
