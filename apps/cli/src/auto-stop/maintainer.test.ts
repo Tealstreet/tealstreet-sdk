@@ -625,6 +625,23 @@ describe('Auto SL admission and lease hardening (review of #4355)', () => {
     expect(leases.contending()).toEqual(['main']);
   });
 
+  it('ends a round whose grant was lost and taken back while its write was out', async () => {
+    driver.start();
+    await run(1_000);
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+    // a visible browser takes the lease, then lets it go: the CLI holds a NEW grant
+    gateway.claim(BROWSER, true, leaseKey, false);
+    await run(500);
+    expect(leases.standing('main')).toBe('standby');
+    gateway.release(BROWSER, leaseKey);
+    await run(LEASE_HEARTBEAT_MS + 500);
+    expect(leases.standing('main')).toBe('holder');
+    venue.placed[0].resolve(['stop-1']);
+    await run(500);
+    // the old round's next write (the amend to 59,100) never goes out under the new grant
+    expect(venue.exchange.updateOrder).not.toHaveBeenCalledWith(expect.objectContaining({ update: { price: 59_100 } }));
+  });
+
   it('gives every REPL process its own lease device', () => {
     expect(autoStopDeviceId()).not.toBe(autoStopDeviceId());
   });

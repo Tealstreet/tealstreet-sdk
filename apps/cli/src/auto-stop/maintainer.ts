@@ -91,6 +91,8 @@ interface Tracked {
   lastPositions: unknown;
   debounce?: ReturnType<typeof setTimeout>;
   lastAction?: { text: string; at: number };
+  /** Bumped on every grant and every loss: a round writes only under the grant it started with. */
+  grants: number;
 }
 
 /** Where a run's writes go, and the rule each send must pass first. */
@@ -345,14 +347,20 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
   };
 
-  /** A round's target: the tracked account, writable only while this process holds a live grant. */
-  const roundTarget = (entry: Tracked): WriteTarget => ({
-    name: entry.account.name,
-    exchange: entry.account.exchange,
-    current: () => running && tracked.get(entry.account.name) === entry && env.sessionCurrent(),
-    mayWrite: () => writable(entry),
-    noteAction: (text) => (entry.lastAction = { text, at: now() }),
-  });
+  /**
+   * A round's target: the tracked account, writable only while this process holds the grant the round started
+   * under. A lease lost and taken back mid-round is a new grant: the old round sends nothing more.
+   */
+  const roundTarget = (entry: Tracked): WriteTarget => {
+    const grant = entry.grants;
+    return {
+      name: entry.account.name,
+      exchange: entry.account.exchange,
+      current: () => running && tracked.get(entry.account.name) === entry && env.sessionCurrent(),
+      mayWrite: () => writable(entry) && entry.grants === grant,
+      noteAction: (text) => (entry.lastAction = { text, at: now() }),
+    };
+  };
 
   const recheckAccount = (k: string): string | undefined => k.split('\u0000')[1];
   const sleep = (ms: number) => new Promise<void>((resolve) => unref(setTimeout(resolve, Math.max(ms, 0))));
@@ -411,15 +419,22 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
    * `accountChanged` without being executed, so the run ends and nothing more reaches the venue. A run is always
    * driven to its end: the crate holds one run at a time.
    */
-  const drive = async (target: WriteTarget, first: AutoStopStep, extra: readonly string[]): Promise<FinishedStep> => {
+  const drive = async (
+    target: WriteTarget,
+    first: AutoStopStep,
+    extra: readonly string[],
+  ): Promise<FinishedStep & { truncated?: true }> => {
     const { name, exchange } = target;
     let step = first;
     let aborted = 0;
     for (let steps = 0; !('finished' in step); steps++) {
       drainEvents();
       if (!core || steps > MAX_RUN_STEPS || aborted > MAX_ABORT_ANSWERS) {
+        if (!core) return { finished: true, truncated: true };
         env.warn(`Auto stop loss stopped checking ${name}: its run did not finish.`);
-        return { finished: true };
+        // the crate still holds the run: a fresh maintainer starts from the next sync
+        retireCore();
+        return { finished: true, truncated: true };
       }
       let result: AutoStopSendResult;
       if (isWait(step)) {
@@ -432,7 +447,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         result = await execute(target, (step as SendStep).send);
         if (result.kind === 'accountChanged') aborted++;
       }
-      if (!core) return { finished: true };
+      if (!core) return { finished: true, truncated: true };
       step = core.resolve({
         result,
         view: storeViewOf(name, exchange, plannedStops, extra),
@@ -524,11 +539,18 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       unsubscribe: subscribeStore(account, onUpdate),
       lastOrders: account.exchange.store?.orders,
       lastPositions: account.exchange.store?.positions,
+      grants: 0,
     };
     tracked.set(account.name, entry);
+    const tracking = entry;
     env.leases.contend(account.name, leaseKey, {
-      onGranted: () => scheduleRound(account.name, 0),
-      onLost: () => undefined,
+      onGranted: () => {
+        tracking.grants++;
+        scheduleRound(account.name, 0);
+      },
+      onLost: () => {
+        tracking.grants++;
+      },
     });
   };
 
@@ -635,6 +657,11 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       });
       const last = await drive(target, firstStep, [symbol]);
       if (last.refused) return { applied: apply({ kind: 'refused', message: last.refused.text }) };
+      // a tighten cut short never admits: the stop may not hold with the order
+      if (last.truncated)
+        return {
+          applied: apply({ kind: 'refused', message: 'Auto stop loss could not finish moving the stop. Not sent.' }),
+        };
       if (last.retired || !target.current())
         throw new Error('your login changed while auto stop loss was moving the stop');
       if (!stillOn()) return { applied: apply(turnedOff) };

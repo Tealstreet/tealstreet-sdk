@@ -395,11 +395,18 @@ export const admitCliOpeningOrders = (
   const slots: (PendingSend | undefined)[] = admitted.map((held) =>
     !held ? undefined : 'deferred' in held ? { sendIds: [], exchange, deferred: held } : pendingOf(exchange, held),
   );
+  /** The call already settled (its dispatch timed out): a later admission holds nothing and sends nothing. */
+  let settled = false;
   const admitDeferred = async () => {
     for (const [index, slot] of slots.entries()) {
       if (!slot?.deferred) continue;
       const held = await admitAtSend(exchange, slot.deferred);
       slots[index] = held && pendingOf(exchange, held);
+      if (settled) {
+        releaseAll([slots[index]]);
+        slots[index] = undefined;
+        return refuse(unavailable('the order was settled before its admission finished'));
+      }
       const { order } = slot.deferred;
       if (
         held &&
@@ -421,6 +428,7 @@ export const admitCliOpeningOrders = (
     ...(sizing.length > 0 ? { sizing } : {}),
     ...(slots.some((slot) => slot?.deferred) ? { beforeSend: admitDeferred } : {}),
     reserve: () => (outcome) => {
+      settled = true;
       for (const slot of slots) if (slot && !slot.deferred) settle(slot, outcome, batch);
     },
   };

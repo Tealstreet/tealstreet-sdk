@@ -420,6 +420,22 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
     await expect(resized.beforeSend!()).rejects.toThrow(/sent only at the size and stop it is admitted with/);
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
   });
+
+  it('holds nothing when the call was settled before its Auto SL admission finished', async () => {
+    let finish: () => void = () => {};
+    const admitted = new Promise<void>((resolve) => (finish = resolve));
+    autoStopHost(async ({ input }) => {
+      await admitted;
+      return admitting(1)(input as never);
+    });
+    const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(1)])!;
+    const before = admission.beforeSend!();
+    // the dispatch timed out and settled the call as not sent
+    admission.reserve()({ error: Object.assign(new Error('timed out'), { outcome: 'notSent' }) });
+    finish();
+    await expect(before).rejects.toThrow(EnforcedRiskRefusalError);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
 });
 
 describe('an algo start applies the crate answer', () => {
