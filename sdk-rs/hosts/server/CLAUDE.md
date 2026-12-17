@@ -9,7 +9,7 @@ changing server behavior. Validate scoped Rust changes with
 
 `builderFeeExempt` comes only from the verified proxy-token claim, per building session,
 never from init fields or the fingerprint. A changed policy rebuilds on attach
-and reports algo stops. Verified token issuance orders conflicting policies. Contract and shared-account semantics:
+and reports algo stops. The verified database revision orders conflicting policies. Contract and shared-account semantics:
 `DESIGN.md` Authentication.
 
 ## Diagnostic formatting

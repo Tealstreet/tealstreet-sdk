@@ -673,8 +673,9 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
     and DELEGATED resume skip residents with a changed confirmed policy.
   - An omitted or malformed answer or an unverifiable `iat` keeps a resident's
     current policy and defaults to fees on when there is no resident. A conflicting
-    confirmed policy requires a strictly newer `iat` than the running or pending
-    policy.
+    confirmed policy requires a strictly newer signed `builderFeePolicyRevision`
+    than the running or pending policy. The revision comes from the database
+    observation, so token signing order and same-second signing cannot reorder it.
   - At `exp + 30s` the socket closes with 1008. That 30s is the same reconnect grace as `PROXY_TOKEN_RECONNECT_GRACE_MS`.
 - **Use of the token:** it is also the per-socket proxy token behind the account's `ProxyTokenProvider` (see Routing). It is never logged.
 - **Private COSIGNED join proof:** fresh connections use the same isolated native
