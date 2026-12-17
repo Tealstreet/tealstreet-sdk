@@ -10,7 +10,6 @@ export type Stream = {
 epoch?: string, 
 /**
  * The router's lease epoch for the owner; null when the box holds no lease.
- * Always on the wire, null included (§6.1): a missing key does not parse.
  */
 ownerEpoch: number | null, 
 /**

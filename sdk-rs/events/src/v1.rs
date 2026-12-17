@@ -161,12 +161,6 @@ impl AccountJoinV1 {
     }
 }
 
-/// A nullable field that must still be present: `Option` alone reads a
-/// missing key as null.
-fn explicit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
-    Option::<u64>::deserialize(deserializer)
-}
-
 /// Where a frame sits in its account's history (§6.4).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -177,8 +171,6 @@ pub struct Stream {
     #[cfg_attr(feature = "ts", ts(optional))]
     pub epoch: Option<String>,
     /// The router's lease epoch for the owner; null when the box holds no lease.
-    /// Always on the wire, null included (§6.1): a missing key does not parse.
-    #[serde(deserialize_with = "explicit")]
     pub owner_epoch: Option<u64>,
     /// Transitions only: per (owner, account, epoch), from 1, gapless.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2095,7 +2087,8 @@ impl BoxFrame {
                 envelope.validate()?;
                 let stream = envelope.meta.stream.as_ref().ok_or(Invalid::Stream)?;
                 // A per-account stream is leased: it names its epoch and the lease's
-                // `ownerEpoch`. An owner-level frame names no epoch and may send null (§6.4).
+                // `ownerEpoch`, missing or null refused. An owner-level frame names no
+                // epoch and its `ownerEpoch` may be null (§6.4).
                 check(
                     envelope.meta.account.is_none()
                         || stream.epoch.as_deref().is_some_and(valid_epoch)

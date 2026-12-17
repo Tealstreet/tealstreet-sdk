@@ -198,16 +198,20 @@ fn the_structured_epoch_binds_the_link_not_every_v1_producer() {
 }
 
 #[test]
-fn owner_epoch_is_an_explicit_key_even_when_null() {
+fn a_link_state_frame_refuses_a_missing_or_null_owner_epoch() {
     let mut wire = serde_json::to_value(state(positions(T1::Absent))).unwrap();
     wire["envelope"]["stream"]
         .as_object_mut()
         .unwrap()
         .remove("ownerEpoch");
-    assert!(serde_json::from_value::<BoxFrame>(wire.clone()).is_err());
+    let missing: BoxFrame = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(missing.validate(), Err(Invalid::Stream));
     wire["envelope"]["stream"]["ownerEpoch"] = json!(null);
-    let frame: BoxFrame = serde_json::from_value(wire).unwrap();
-    assert_eq!(frame.validate(), Err(Invalid::Stream));
+    let null: BoxFrame = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(null.validate(), Err(Invalid::Stream));
+    // Outside the link a v1 envelope may still omit it, as NX's fixtures do.
+    let envelope: AccountEventV1 = serde_json::from_value(wire["envelope"].clone()).unwrap();
+    envelope.validate().unwrap();
 }
 
 #[test]
@@ -215,8 +219,28 @@ fn an_owner_level_state_frame_may_send_a_null_owner_epoch() {
     let algos = json!({"type":"state","envelope":{"owner":OWNER,"v":1,"id":"a".repeat(64),
         "class":"state","account":null,"stream":{"ownerEpoch":null},"observedAt":1,
         "source":"system","kind":"algos","t0":{"loaded":true,"ownerEpoch":null,"accounts":[]}}});
-    let frame: BoxFrame = serde_json::from_value(algos).unwrap();
+    let frame: BoxFrame = serde_json::from_value(algos.clone()).unwrap();
     frame.validate().unwrap();
+    let emitted = serde_json::to_value(&frame).unwrap();
+    assert_eq!(
+        emitted["envelope"]["stream"],
+        json!({"ownerEpoch": null}),
+        "an emitted owner-level frame states its null ownerEpoch"
+    );
+}
+
+#[test]
+fn an_envelope_with_an_empty_stream_still_parses_outside_the_link() {
+    // NX's widget fixture (`events/widget/tests.rs` `position()`) sends `"stream":{}`.
+    let mut wire = serde_json::to_value(positions(T1::Absent)).unwrap();
+    wire["stream"] = json!({});
+    let envelope: AccountEventV1 = serde_json::from_value(wire).unwrap();
+    envelope.validate().unwrap();
+    assert_eq!(
+        state(envelope).validate(),
+        Err(Invalid::Stream),
+        "the link still needs the epoch and ownerEpoch"
+    );
 }
 
 #[test]
