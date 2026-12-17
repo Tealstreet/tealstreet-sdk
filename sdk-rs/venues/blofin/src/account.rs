@@ -2266,6 +2266,17 @@ impl Blofin {
                 ) -> Result<Option<Number>, D::Error> {
                     Number::deserialize(d).map(Some)
                 }
+                // Malformed trigger text is an omission, while explicit null removes the leg.
+                fn present_trigger_price<'de, D: serde::Deserializer<'de>>(
+                    d: D,
+                ) -> Result<Option<Number>, D::Error> {
+                    let raw = <&serde_json::value::RawValue>::deserialize(d)?;
+                    Ok(
+                        serde_json::from_str::<Option<safe_cex_engine::de::Number>>(raw.get())
+                            .ok()
+                            .map(|price| Number(price.map_or(0.0, |price| price.0))),
+                    )
+                }
                 #[derive(Deserialize)]
                 struct StreamOrder<'a> {
                     #[serde(flatten, borrow)]
@@ -2275,13 +2286,13 @@ impl Blofin {
                     #[serde(
                         rename = "tpTriggerPrice",
                         default,
-                        deserialize_with = "crate::wire::present_nullable_number"
+                        deserialize_with = "present_trigger_price"
                     )]
                     tp_price: Option<Number>,
                     #[serde(
                         rename = "slTriggerPrice",
                         default,
-                        deserialize_with = "crate::wire::present_nullable_number"
+                        deserialize_with = "present_trigger_price"
                     )]
                     sl_price: Option<Number>,
                     #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]

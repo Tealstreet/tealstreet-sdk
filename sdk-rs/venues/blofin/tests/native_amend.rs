@@ -2358,6 +2358,17 @@ fn native_tpsl_first_alias_can_explicitly_remove_a_leg() {
 }
 
 #[test]
+fn malformed_native_trigger_cannot_remove_a_live_leg() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(BRACKET_FRAME);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","tpTriggerPrice":"invalid"}]}"#);
+    assert_eq!(stored(&h, "500__take_profit").price, 65000.0);
+    assert_eq!(stored(&h, "500__stop_loss").price, 55000.0);
+}
+
+#[test]
 fn sparse_trigger_and_execution_prices_are_merged_independently() {
     let mut h = Harness::new();
     attached(&mut h, "0", "live");
