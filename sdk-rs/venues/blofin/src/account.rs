@@ -89,19 +89,21 @@ pub struct Source {
     pub sl_order_price: f64,
 }
 impl Source {
+    pub(crate) fn same_native_order(&self, prior: &Self) -> bool {
+        self.inst_id == prior.inst_id
+            && if !self.tpsl_id.is_empty() {
+                self.tpsl_id == prior.tpsl_id
+            } else if !self.algo_id.is_empty() {
+                self.algo_id == prior.algo_id
+            } else {
+                self.order_id == prior.order_id
+                    && prior.tpsl_id.is_empty()
+                    && prior.algo_id.is_empty()
+            }
+    }
+
     fn observe_references(&mut self, previous: Option<&Self>, seq: u64) {
-        let previous = previous.filter(|prior| {
-            self.inst_id == prior.inst_id
-                && if !self.tpsl_id.is_empty() {
-                    self.tpsl_id == prior.tpsl_id
-                } else if !self.algo_id.is_empty() {
-                    self.algo_id == prior.algo_id
-                } else {
-                    self.order_id == prior.order_id
-                        && prior.tpsl_id.is_empty()
-                        && prior.algo_id.is_empty()
-                }
-        });
+        let previous = previous.filter(|prior| self.same_native_order(prior));
         for (price, kind, revision, prior) in [
             (
                 self.tp,
@@ -151,7 +153,7 @@ impl Source {
         }
     }
 
-    fn absorb_newer_references(&mut self, parent: &Self) {
+    pub(crate) fn absorb_newer_references(&mut self, parent: &Self) {
         if parent.tp_reference_seq > self.tp_reference_seq {
             self.tp_type.clone_from(&parent.tp_type);
             self.tp_reference_seq = parent.tp_reference_seq;
@@ -2346,6 +2348,18 @@ impl Blofin {
                                 source.sl_order_price = prior.sl_order_price;
                             }
                             if let Some(order) = cx.store.order(id) {
+                                if filled.is_none() {
+                                    source.execution_baseline = prior.execution_baseline;
+                                    row.filled_size = Number(
+                                        self.filled_native(id).max(
+                                            order
+                                                .extra
+                                                .as_ref()
+                                                .and_then(|extra| extra.filled_in_placement_units)
+                                                .unwrap_or_default(),
+                                        ),
+                                    );
+                                }
                                 if size.is_none() {
                                     row.size = Number(
                                         order
@@ -2410,7 +2424,8 @@ impl Blofin {
                         {
                             self.account.execution_progress(&order.id, 0.0, Some(0.0));
                         }
-                        if matches!(row.state.as_ref(), "partially_filled" | "filled")
+                        if filled.is_some()
+                            && matches!(row.state.as_ref(), "partially_filled" | "filled")
                             && !orders.is_empty()
                         {
                             self.execution(cx, &row, &orders[0], updated.0, created.0);
@@ -2459,7 +2474,13 @@ impl Blofin {
                                 self.account.amend_fences.remove(&order.id);
                                 let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
-                                self.account.sources.remove(&order.id);
+                                if let Some(previous) = self.account.sources.remove(&order.id) {
+                                    self.retain_terminal_amend_source(&previous);
+                                }
+                                let mut terminal_source = source.clone();
+                                terminal_source
+                                    .observe_references(None, self.account.source_writes + 1);
+                                self.retain_terminal_amend_source(&terminal_source);
                                 self.account.source_written.remove(&order.id);
                                 // BloFin accepts a reduce-only order with nothing to reduce and then
                                 // cancels it without a word. Say what happened, once, and claim no
@@ -2665,6 +2686,9 @@ impl Blofin {
             leg.absorb_newer_references(source);
             if native {
                 source.absorb_newer_references(leg);
+            } else {
+                leg.tp = source.tp;
+                leg.sl = source.sl;
             }
             leg.publish_stored_references(cx.store, &leg_id);
         }

@@ -223,6 +223,7 @@ struct Job {
     verify_reads: u8,
     /// Re-reads of an accepted native edit that did not yet read as edited.
     amend_reads: u8,
+    terminal_amend_source: Option<crate::account::Source>,
     report: crate::unknown_telemetry::Report,
 }
 /// The amended order (and the entry it is attached to) as planned, and the
@@ -868,6 +869,7 @@ impl Job {
             restoring: false,
             verify_reads: 0,
             amend_reads: 0,
+            terminal_amend_source: None,
             report: Default::default(),
         }
     }
@@ -1791,16 +1793,14 @@ impl Blofin {
                 body.new_tp_trigger_price = Some(num::format(trigger));
                 fields.push(("tpTriggerPrice", trigger));
             }
-            if sibling(sl) > 0.0 {
-                fields.push((
-                    if sl {
-                        "tpTriggerPrice"
-                    } else {
-                        "slTriggerPrice"
-                    },
-                    sibling(sl),
-                ));
-            }
+            fields.push((
+                if sl {
+                    "tpTriggerPrice"
+                } else {
+                    "slTriggerPrice"
+                },
+                sibling(sl),
+            ));
             rows.push(ProvenRow {
                 id: order.id.clone(),
                 observed: (order.price, order.amount),
@@ -1993,10 +1993,23 @@ impl Blofin {
         };
         Ok(Some(vec![amend, verify]))
     }
+    pub(crate) fn retain_terminal_amend_source(&mut self, source: &crate::account::Source) {
+        if let Some(known) = self
+            .trading
+            .active
+            .as_mut()
+            .and_then(|active| active.job.terminal_amend_source.as_mut())
+            && known.same_native_order(source)
+        {
+            known.absorb_newer_references(source);
+        }
+    }
+
     fn newer_amend_reference_conflict(
         &self,
         check: &AmendCheck,
         references: [Option<StopTriggerType>; 2],
+        terminal_source: Option<&crate::account::Source>,
     ) -> bool {
         let mut expected: [Option<&str>; 2] = [None, None];
         for (slot, kind) in expected.iter_mut().zip(references) {
@@ -2010,13 +2023,17 @@ impl Blofin {
             };
             expected[index].get_or_insert(value);
         }
-        self.account.sources.values().any(|source| {
-            check.names_source(source)
-                && ((source.tp_reference_seq > check.planned
-                    && expected[0].is_some_and(|want| source.tp_type != want))
-                    || (source.sl_reference_seq > check.planned
-                        && expected[1].is_some_and(|want| source.sl_type != want)))
-        })
+        self.account
+            .sources
+            .values()
+            .chain(terminal_source)
+            .any(|source| {
+                check.names_source(source)
+                    && ((source.tp_reference_seq > check.planned
+                        && expected[0].is_some_and(|want| source.tp_type != want))
+                        || (source.sl_reference_seq > check.planned
+                            && expected[1].is_some_and(|want| source.sl_type != want)))
+            })
     }
 
     /// A proven native edit moves its stored rows and sources at once: with the
@@ -2046,6 +2063,48 @@ impl Blofin {
         let changed = |before: f64, after: f64| {
             (!crate::account::near(before, after)).then_some((before, after))
         };
+        if let Some((sl, _, _)) = check.leg
+            && check.key.0 == "orderId"
+        {
+            let id = &check.key.1;
+            let Some(parent) = cx.store.order(id) else {
+                return false;
+            };
+            let Some(source) = self
+                .account
+                .sources
+                .get(id)
+                .filter(|source| check.names_source(source))
+            else {
+                return false;
+            };
+            let Some(market) = cx
+                .store
+                .market(&parent.symbol)
+                .filter(|market| market.id == check.inst_id)
+            else {
+                return false;
+            };
+            if parent.status != OrderStatus::Open
+                || parent.filled != 0.0
+                || check.fields.iter().any(|(field, expected)| {
+                    let actual = match *field {
+                        "price" => parent.price,
+                        "size" => parent
+                            .extra
+                            .as_ref()
+                            .and_then(|extra| extra.remaining_native)
+                            .unwrap_or(parent.amount / market.contract_size.unwrap_or(1.0)),
+                        "tpTriggerPrice" if sl => source.tp,
+                        "slTriggerPrice" if !sl => source.sl,
+                        _ => return false,
+                    };
+                    changed(actual, *expected).is_some()
+                })
+            {
+                return false;
+            }
+        }
         // An attached leg row sees no frame of its own: its entry's frame moves only the
         // source. A source not reading this edit's trigger is newer than the proof if it
         // reads otherwise than planned, or was written since (an edit back to it).
@@ -2638,6 +2697,7 @@ impl Blofin {
                         return Err("BloFin attached stop size follows its entry".into());
                     }
                     if let Some(steps) = self.native_amend(cx, order, price, amount)? {
+                        job.terminal_amend_source = self.account.sources.get(&id).cloned();
                         job.steps.extend(steps);
                         return Ok(job);
                     }
@@ -3491,7 +3551,11 @@ impl Blofin {
                 };
             }
             let readback = readback.and_then(|(references, terminal_proof)| {
-                if self.newer_amend_reference_conflict(check, references) {
+                if self.newer_amend_reference_conflict(
+                    check,
+                    references,
+                    active.job.terminal_amend_source.as_ref(),
+                ) {
                     return Err(ReadBackFault::Differs(
                         "a newer order update reports a different protection trigger source".into(),
                     ));
@@ -4327,7 +4391,10 @@ fn verify_amend(
     let Some(row) = row else {
         return Err(ReadBackFault::Unlisted(format!("{key} {id} is not listed")));
     };
-    if matches!(&*row.state, "canceled" | "order_failed") {
+    if matches!(
+        &*row.state,
+        "canceled" | "partially_canceled" | "order_failed"
+    ) {
         return Err(ReadBackFault::Ended(row.state.to_string()));
     }
     let terminal_proof = matches!(&*row.state, "filled" | "effective");

@@ -2198,3 +2198,61 @@ fn a_readback_cannot_mutate_a_replaced_projected_row() {
     assert!(failure(&h).unwrap().message.contains("local order changed"));
     assert_eq!(stored(&h, "12").price, 60000.0);
 }
+
+#[test]
+fn a_newer_sibling_and_parent_geometry_blocks_old_proof_and_guides_the_next_edit() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    let read = h.take("order-detail");
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"61000","state":"live","tpTriggerPrice":"67000","slTriggerPrice":"56000"}]}"#);
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(!done(&h));
+    assert!(failure(&h).unwrap().message.contains("local order changed"));
+    assert_eq!(stored(&h, "12__stop_loss").price, 55000.0);
+
+    h.actions.clear();
+    amend(&mut h, OrderType::StopLoss, Some(56500.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"67000","slTriggerPrice":"56500","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h));
+}
+
+#[test]
+fn a_source_only_frame_survives_a_known_partial_fill() {
+    let mut h = Harness::new();
+    plain(&mut h, "2", "partially_filled", "limit");
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","slTriggerPriceType":"mark"}]}"#);
+    let order = stored(&h, "12");
+    assert_eq!(order.filled, 0.002);
+    assert_eq!(
+        order.extra.as_ref().unwrap().sl_trigger_type,
+        Some(StopTriggerType::MarkPrice)
+    );
+}
+
+#[test]
+fn a_partially_canceled_readback_does_not_confirm_an_open_edit() {
+    let mut h = Harness::new();
+    let read = tpsl_edit_leaves_pending(&mut h);
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"partially_canceled"}]}"#);
+    assert!(!done(&h));
+    assert!(failure(&h).unwrap().message.contains("partially_canceled"));
+}
+
+#[test]
+fn a_terminal_frame_keeps_conflicting_source_evidence_for_effective_history() {
+    let mut h = Harness::new();
+    let read = tpsl_edit_leaves_pending(&mut h);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","slTriggerPriceType":"mark","state":"live"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","state":"effective"}]}"#);
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"effective"}]}"#);
+    assert!(!done(&h));
+    assert!(
+        failure(&h)
+            .unwrap()
+            .message
+            .contains("different protection trigger source")
+    );
+}
