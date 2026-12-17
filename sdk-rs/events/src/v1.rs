@@ -11,8 +11,9 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// The router's owner cap; the full tenant-prefixed subject, never stripped (§3 rule 7).
-pub const MAX_OWNER_BYTES: usize = 512;
+/// The router's owner cap, in UTF-16 code units as its custody validator counts
+/// them; the full tenant-prefixed subject, never stripped (§3 rule 7).
+pub const MAX_OWNER_UTF16_UNITS: usize = 512;
 /// A transition batch on the link (§7).
 pub const MAX_EVENTS_PER_FRAME: usize = 50;
 /// The jobs an `algos` account entry shows, in TEAL-340's order (§6.3).
@@ -160,6 +161,12 @@ impl AccountJoinV1 {
     }
 }
 
+/// A nullable field that must still be present: `Option` alone reads a
+/// missing key as null.
+fn explicit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Option::<u64>::deserialize(deserializer)
+}
+
 /// Where a frame sits in its account's history (§6.4).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -170,6 +177,8 @@ pub struct Stream {
     #[cfg_attr(feature = "ts", ts(optional))]
     pub epoch: Option<String>,
     /// The router's lease epoch for the owner; null when the box holds no lease.
+    /// Always on the wire, null included (§6.1): a missing key does not parse.
+    #[serde(deserialize_with = "explicit")]
     pub owner_epoch: Option<u64>,
     /// Transitions only: per (owner, account, epoch), from 1, gapless.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1453,7 +1462,9 @@ pub fn valid_venue(venue: &str) -> bool {
 }
 
 pub fn valid_owner(owner: &str) -> bool {
-    !owner.is_empty() && owner.len() <= MAX_OWNER_BYTES && !owner.chars().any(char::is_control)
+    !owner.is_empty()
+        && owner.encode_utf16().count() <= MAX_OWNER_UTF16_UNITS
+        && !owner.chars().any(char::is_control)
 }
 
 /// A camelCase code (`noClient48h`): at most three digits and a letter outside
@@ -1481,14 +1492,37 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_:".contains(&b))
 }
 
-/// An epoch id (§6.4): `box:boot:counter`. A box label may hold a `.`, which
-/// other ids may not.
+/// An epoch id (§6.4): `box:boot:counter`, exactly three parts: the box label
+/// (`valid_box`), its boot id (`valid_boot`) and a counter from 1.
 pub fn valid_epoch(epoch: &str) -> bool {
-    !epoch.is_empty()
-        && epoch.len() <= 128
-        && epoch
+    let mut parts = epoch.split(':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(box_id), Some(boot), Some(counter), None) => {
+            valid_box(box_id)
+                && valid_boot(boot)
+                && !counter.is_empty()
+                && counter.len() <= 20
+                && counter.bytes().all(|b| b.is_ascii_digit())
+                && !counter.starts_with('0')
+        }
+        _ => false,
+    }
+}
+
+/// A box label, as `X-Tealstreet-Box` carries it.
+pub fn valid_box(box_id: &str) -> bool {
+    (1..=64).contains(&box_id.len())
+        && box_id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// A process boot id (the box's is a UUID).
+pub fn valid_boot(boot: &str) -> bool {
+    (1..=40).contains(&boot.len())
+        && boot
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
 fn check(ok: bool, why: Invalid) -> Result<(), Invalid> {
@@ -1764,7 +1798,7 @@ pub enum BoxFrame {
     /// Transitions, in order per account (Phase 3).
     Events { events: Vec<AccountEventV1> },
     /// One state frame, sent at cadence while interest is live; never acked.
-    State { event: Box<AccountEventV1> },
+    State { envelope: Box<AccountEventV1> },
     /// Transitions the outbox evicted, named rather than silently lost.
     Gap(LinkGap),
 }
@@ -1846,14 +1880,12 @@ pub struct LinkRefusal {
 /// target; a lease of 0 withdraws it. Leases last at most 2 minutes and the hub
 /// renews them every 60 s (§8).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(try_from = "InterestWire", into = "InterestWire")]
 pub struct Interest {
     pub owner: String,
     /// An account digest, or `None` (`*` on the wire) for every account.
-    #[serde(with = "any_account")]
     pub account: Option<String>,
     /// `stream` (one state kind) or `kinds` (transitions, Phase 3).
-    #[serde(flatten)]
     pub target: InterestTarget,
     pub cadence_ms: u64,
     /// Send the amounts (§6.5). Without it the box sends none.
@@ -1862,13 +1894,67 @@ pub struct Interest {
 }
 
 /// What an interest asks for: exactly one of `stream` or `kinds` on the wire.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum InterestTarget {
     /// A state kind: `positions`, `account` or `algos` (§8).
     Stream(AccountKind),
     /// Transition kinds whose T1 the hub wants (§6.5, Phase 3).
     Kinds(Vec<AccountKind>),
+}
+
+/// `Interest` as JSON: both selectors optional here, so naming both or
+/// neither is refused at parse rather than one silently winning.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InterestWire {
+    owner: String,
+    #[serde(with = "any_account")]
+    account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream: Option<AccountKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kinds: Option<Vec<AccountKind>>,
+    cadence_ms: u64,
+    t1: bool,
+    lease_ms: u64,
+}
+
+impl TryFrom<InterestWire> for Interest {
+    type Error = &'static str;
+    fn try_from(wire: InterestWire) -> Result<Self, Self::Error> {
+        let target = match (wire.stream, wire.kinds) {
+            (Some(stream), None) => InterestTarget::Stream(stream),
+            (None, Some(kinds)) => InterestTarget::Kinds(kinds),
+            (Some(_), Some(_)) => return Err("interest names both stream and kinds"),
+            (None, None) => return Err("interest names neither stream nor kinds"),
+        };
+        Ok(Self {
+            owner: wire.owner,
+            account: wire.account,
+            target,
+            cadence_ms: wire.cadence_ms,
+            t1: wire.t1,
+            lease_ms: wire.lease_ms,
+        })
+    }
+}
+
+impl From<Interest> for InterestWire {
+    fn from(interest: Interest) -> Self {
+        let (stream, kinds) = match interest.target {
+            InterestTarget::Stream(stream) => (Some(stream), None),
+            InterestTarget::Kinds(kinds) => (None, Some(kinds)),
+        };
+        Self {
+            owner: interest.owner,
+            account: interest.account,
+            stream,
+            kinds,
+            cadence_ms: interest.cadence_ms,
+            t1: interest.t1,
+            lease_ms: interest.lease_ms,
+        }
+    }
 }
 
 mod any_account {
@@ -1901,7 +1987,9 @@ impl std::fmt::Debug for BoxFrame {
                 .debug_struct("Events")
                 .field("count", &events.len())
                 .finish(),
-            Self::State { event } => f.debug_struct("State").field("event", event).finish(),
+            Self::State { envelope } => {
+                f.debug_struct("State").field("envelope", envelope).finish()
+            }
             Self::Gap(gap) => f.debug_tuple("Gap").field(gap).finish(),
         }
     }
@@ -1957,14 +2045,7 @@ impl BoxFrame {
                 boot,
                 protocol,
             } => {
-                check(
-                    (1..=64).contains(&box_id.len())
-                        && box_id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-                    Invalid::Id,
-                )?;
-                check(valid_id(boot), Invalid::Id)?;
+                check(valid_box(box_id) && valid_boot(boot), Invalid::Id)?;
                 check(*protocol == LINK_PROTOCOL, Invalid::Bounds)
             }
             Self::Events { events } => {
@@ -1972,19 +2053,23 @@ impl BoxFrame {
                     (1..=MAX_EVENTS_PER_FRAME).contains(&events.len()),
                     Invalid::Bounds,
                 )?;
-                for event in events {
+                // A kind this build does not know is skipped, never a reason to
+                // refuse its siblings (§6.6); the ingester ignores it.
+                for event in events.iter().filter(|e| e.body.kind().is_some()) {
                     check(event.meta.class == EventClass::Transition, Invalid::Class)?;
                     event.validate()?;
                 }
                 Ok(())
             }
-            Self::State { event } => {
-                check(event.meta.class == EventClass::State, Invalid::Class)?;
-                event.validate()?;
-                let stream = event.meta.stream.as_ref().ok_or(Invalid::Stream)?;
-                // A per-account frame names its epoch; an owner-level one cannot (§6.4).
+            Self::State { envelope } => {
+                check(envelope.meta.class == EventClass::State, Invalid::Class)?;
+                envelope.validate()?;
+                let stream = envelope.meta.stream.as_ref().ok_or(Invalid::Stream)?;
+                // A per-account stream is leased: it names its epoch and the lease's
+                // `ownerEpoch`. An owner-level frame names no epoch and may send null (§6.4).
                 check(
-                    event.meta.account.is_none() || stream.epoch.is_some(),
+                    envelope.meta.account.is_none()
+                        || stream.epoch.is_some() && stream.owner_epoch.is_some(),
                     Invalid::Stream,
                 )
             }
@@ -2201,17 +2286,22 @@ mod tests {
     }
 
     #[test]
-    fn validate_admits_the_routers_512_byte_owner_and_no_more() {
+    fn validate_admits_the_routers_512_unit_owner_and_no_more() {
         let mut event = fill();
-        event.owner = format!("disrupt:{}", "x".repeat(MAX_OWNER_BYTES - 8));
+        event.owner = format!("disrupt:{}", "x".repeat(MAX_OWNER_UTF16_UNITS - 8));
         event.validate().unwrap();
         event.owner.push('x');
         assert_eq!(event.validate(), Err(Invalid::Owner));
-        event.owner = "é".repeat(MAX_OWNER_BYTES / 2 + 1);
+        // The router counts UTF-16 units, as JavaScript's `length` does.
+        event.owner = "é".repeat(MAX_OWNER_UTF16_UNITS);
+        event.validate().unwrap();
+        event.owner = "😀".repeat(MAX_OWNER_UTF16_UNITS / 2);
+        event.validate().unwrap();
+        event.owner.push('é');
         assert_eq!(
             event.validate(),
             Err(Invalid::Owner),
-            "the cap counts bytes"
+            "a surrogate pair is two units"
         );
     }
 

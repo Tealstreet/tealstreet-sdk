@@ -103,56 +103,125 @@ fn hello_names_box_boot_and_protocol() {
 fn a_state_frame_carries_one_envelope_and_round_trips() {
     for t1 in [T1::Absent, T1::Present(amounts())] {
         let frame = BoxFrame::State {
-            event: Box::new(positions(t1)),
+            envelope: Box::new(positions(t1)),
         };
         let wire = serde_json::to_value(&frame).unwrap();
         assert_eq!(wire["type"], "state");
-        assert_eq!(wire["event"]["kind"], "positions");
-        assert_eq!(wire["event"]["stream"]["ownerEpoch"], 7);
-        assert_eq!(wire["event"]["stream"]["epoch"], "exchange-01.tokyo:3f0c:1");
+        assert_eq!(
+            wire.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["envelope", "type"],
+            "§7: state {{envelope}}"
+        );
+        assert_eq!(wire["envelope"]["kind"], "positions");
+        assert_eq!(wire["envelope"]["stream"]["ownerEpoch"], 7);
+        assert_eq!(
+            wire["envelope"]["stream"]["epoch"],
+            "exchange-01.tokyo:3f0c:1"
+        );
         assert!(serde_json::from_value::<BoxFrame>(wire).unwrap() == frame);
         frame.validate().unwrap();
     }
     let wire = serde_json::to_value(BoxFrame::State {
-        event: Box::new(positions(T1::Absent)),
+        envelope: Box::new(positions(T1::Absent)),
     })
     .unwrap();
     assert!(
-        wire["event"].get("t1").is_none(),
+        wire["envelope"].get("t1").is_none(),
         "without T1 interest the amounts are absent"
     );
 }
 
+fn state(event: AccountEventV1) -> BoxFrame {
+    BoxFrame::State {
+        envelope: Box::new(event),
+    }
+}
+
 #[test]
-fn a_state_frame_needs_its_stream_and_a_state_kind() {
+fn a_state_frame_needs_its_stream_identity() {
     let mut event = positions(T1::Absent);
     event.meta.stream = None;
     assert_eq!(
-        BoxFrame::State {
-            event: Box::new(event)
-        }
-        .validate(),
+        state(event).validate(),
         Err(Invalid::Stream),
         "every link frame says which epoch it is from"
     );
     let mut event = positions(T1::Absent);
     event.meta.stream.as_mut().unwrap().epoch = None;
-    assert_eq!(
-        BoxFrame::State {
-            event: Box::new(event)
-        }
-        .validate(),
-        Err(Invalid::Stream)
-    );
+    assert_eq!(state(event).validate(), Err(Invalid::Stream));
     let mut event = positions(T1::Absent);
-    event.meta.stream.as_mut().unwrap().epoch = Some("box with space:1".into());
+    event.meta.stream.as_mut().unwrap().owner_epoch = None;
     assert_eq!(
-        BoxFrame::State {
-            event: Box::new(event)
-        }
-        .validate(),
-        Err(Invalid::Stream)
+        state(event).validate(),
+        Err(Invalid::Stream),
+        "a leased per-account stream names the lease's ownerEpoch"
     );
+    for malformed in [
+        "box with space:3f0c:1",
+        "exchange-01:1",
+        "exchange-01:3f0c:1:2",
+        "exchange-01:3f0c:0",
+        "exchange-01:3f0c:x",
+        ":3f0c:1",
+        "exchange-01::1",
+    ] {
+        let mut event = positions(T1::Absent);
+        event.meta.stream.as_mut().unwrap().epoch = Some(malformed.into());
+        assert_eq!(state(event).validate(), Err(Invalid::Stream), "{malformed}");
+    }
+}
+
+#[test]
+fn owner_epoch_is_an_explicit_key_even_when_null() {
+    let mut wire = serde_json::to_value(state(positions(T1::Absent))).unwrap();
+    wire["envelope"]["stream"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ownerEpoch");
+    assert!(serde_json::from_value::<BoxFrame>(wire.clone()).is_err());
+    wire["envelope"]["stream"]["ownerEpoch"] = json!(null);
+    let frame: BoxFrame = serde_json::from_value(wire).unwrap();
+    assert_eq!(frame.validate(), Err(Invalid::Stream));
+}
+
+#[test]
+fn an_owner_level_state_frame_may_send_a_null_owner_epoch() {
+    let algos = json!({"type":"state","envelope":{"owner":OWNER,"v":1,"id":"a".repeat(64),
+        "class":"state","account":null,"stream":{"ownerEpoch":null},"observedAt":1,
+        "source":"system","kind":"algos","t0":{"loaded":true,"ownerEpoch":null,"accounts":[]}}});
+    let frame: BoxFrame = serde_json::from_value(algos).unwrap();
+    frame.validate().unwrap();
+}
+
+#[test]
+fn an_unknown_kind_in_a_batch_does_not_refuse_its_siblings() {
+    let mut known = positions(T1::Absent);
+    known.meta.class = EventClass::Transition;
+    known.meta.stream = Some(Stream {
+        epoch: Some("exchange-01:3f0c:1".into()),
+        owner_epoch: Some(7),
+        seq: Some(1),
+        as_of_seq: None,
+    });
+    known.body = AccountBody::OrderCancelled {
+        t0: tealstreet_events::v1::OrderCancelledT0 {
+            symbol: "BTCUSDT".into(),
+            side: tealstreet_events::v1::OrderSide::Buy,
+            cause: tealstreet_events::v1::CancelCause::User,
+        },
+    };
+    let mut wire = serde_json::to_value(BoxFrame::Events {
+        events: vec![known.clone(), known],
+    })
+    .unwrap();
+    wire["events"][1]["kind"] = json!("order.future");
+    wire["events"][1]["t0"] = json!({"anything": true});
+    let frame: BoxFrame = serde_json::from_value(wire).unwrap();
+    frame.validate().unwrap();
+    let BoxFrame::Events { events } = frame else {
+        panic!("not events")
+    };
+    assert!(events[1].body == AccountBody::Unknown);
 }
 
 #[test]
@@ -241,6 +310,18 @@ fn interest_may_name_transition_kinds_instead_of_a_stream() {
     let neither = json!({"type":"interest","owner":OWNER,"account":"*",
         "cadenceMs":60_000,"t1":true,"leaseMs":120_000});
     assert!(serde_json::from_value::<HubFrame>(neither).is_err());
+    let both = json!({"type":"interest","owner":OWNER,"account":"*","stream":"positions",
+        "kinds":["fill"],"cadenceMs":60_000,"t1":true,"leaseMs":120_000});
+    assert!(
+        serde_json::from_value::<HubFrame>(both).is_err(),
+        "exactly one selector, never one silently winning"
+    );
+    let additive = json!({"type":"interest","owner":OWNER,"account":"*","stream":"positions",
+        "cadenceMs":60_000,"t1":true,"leaseMs":120_000,"later":{"field":1}});
+    serde_json::from_value::<HubFrame>(additive)
+        .unwrap()
+        .validate()
+        .unwrap();
 }
 
 #[test]
@@ -332,7 +413,7 @@ fn debug_never_prints_the_owner_or_an_amount() {
         format!(
             "{:?}",
             BoxFrame::State {
-                event: Box::new(positions(T1::Present(amounts())))
+                envelope: Box::new(positions(T1::Present(amounts())))
             }
         ),
         format!(

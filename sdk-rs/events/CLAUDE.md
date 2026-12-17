@@ -53,7 +53,7 @@ implementations, so nothing restates these types by hand.
   `host_notify::notification_id` calls it, the hub mints `hostLost` with it,
   and the router reproduces its pinned test vector in TypeScript.
 - **`validate` is the one check**: producers run it before sending, the hub at
-  ingest. It admits the router's 512-byte owner and every venue spelling the
+  ingest. It admits the router's owner of 512 UTF-16 units and every venue spelling the
   gateway accepts today (`lighter-robinhood`). A reason code is camelCase
   with at most three digits and a letter outside a-f, so an id cannot pass as one. `WidgetClientFrame::validate` is
   the same for the device frames: the gateway runs it, not a check of its own.
@@ -64,8 +64,11 @@ implementations, so nothing restates these types by hand.
   type parses as `Unknown`, which the box ignores). Box and hub only, so no
   TypeScript; `tests/link.rs` pins every spelling. `interest` names its owner,
   an account digest or `*`, one state kind, `cadenceMs`, `t1` and `leaseMs` (0
-  withdraws). A link `state` frame must carry `stream`, and a per-account one
-  its `epoch` (`box:boot:n`, `valid_epoch`: a box label may hold `.`). A gap's
+  withdraws); naming both selectors or neither does not parse. A link
+  `state {envelope}` must carry `stream`, and a per-account one its `epoch`
+  (`box:boot:n`, `valid_epoch`) and a non-null `ownerEpoch`; `ownerEpoch` is
+  always a present key. An `events` batch skips kinds this build does not
+  know rather than refusing their siblings (§6.6). A gap's
   `id` hashes owner, account, epoch, `fromSeq` and its revision
   (`LinkGap::new`). Frame `Debug` prints no owner and no amount.
 - **Restated enums, each pinned.** The gateway's copy needs nothing from this
