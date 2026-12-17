@@ -5304,3 +5304,15 @@ hashes match. Rule 17 restores the 10 KiB reserve with KiB rounding.
 | backpack | 154038626118 / 154038626661 | 2400415 | 2399232 | 2411520 | 11105 | `da98615f36b9be275125cf31b19e44d90c3c0feb5e9b3d4f1aa973ed53943e50` |
 | weex | 154038626374 / 154038626704 | 2288545 | 2287616 | 2298880 | 10335 | `89fc5542788aed026f0f56e9e5440edae905eaa422eb9290ca38ca8f692a33f8` |
 | apexomni | 154038626184 / 154038626668 | 2370685 | 2369536 | 2381824 | 11139 | `4c5d4cdf36707fd8916ec20eecff50ce36878daf8a082e4a3c19544973896eec` |
+
+## 2026-12-17 — TEAL-81 Bybit and Hyperliquid cooldown measurements (#4386)
+
+Rust SDK run 49984442374 measured these families at PR head `ae348ce700`.
+Family and replay sizes agree, and replay web and Node hashes match.
+Hyperliquid Spot reuses the same family binary. Rule 17 restores the 10 KiB
+reserve with KiB rounding.
+
+| module | family / replay jobs | measured B | cap before | cap after | reserve B | web and Node SHA-256 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| bybit | 154074092342 / 154074092538 | 2944058 | 2942976 | 2955264 | 11206 | `f05577e463d660d3c4ff625d68e18a2dcb42507270055f58516f2eb7dd979dd1` |
+| hyperliquid | 154074092419 / 154074092688 / 154074092602 | 2647243 | 2647040 | 2658304 | 11061 | `5eb9e3d16ebabb03970e83fb9bf4f69eb04be3e67cba1691f9bb987a9942035b` |
