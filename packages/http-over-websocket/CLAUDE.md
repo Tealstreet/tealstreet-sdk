@@ -73,7 +73,10 @@ behavior changes, update or delete that snapshot in the same PR.
   `onTunnelFailing`), unsigned public-intent reads move to the HTTP proxy:
   new ones at once, and one still waiting in tunnel readiness abandons that
   preparation (nothing has been sent) and re-prepares on the proxy within its
-  original deadline. Signed requests wait for the outage, as before.
+  original deadline. A tunnel that fails no handshake but is still not ready at
+  the 30 s readiness cap (dial stuck on the 8443 lane, or open without clock sync
+  or auth) moves that public read the same way, logging one warning instead of a
+  relay failure (TEAL-819). Signed requests wait for the outage, as before.
 - `ReconnectingWebSocket` handles connection resilience
 - Token-based authentication with expiry checking
 - Latency tracking for tunnel (client↔proxy) and exchange (proxy↔exchange)

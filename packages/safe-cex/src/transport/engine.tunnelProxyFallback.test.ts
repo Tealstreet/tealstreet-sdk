@@ -490,6 +490,81 @@ describe('a public read waiting on a tunnel that is failing', () => {
     }
   });
 
+  // TEAL-819 (TEALSTREET-NEXT-F5W): a tunnel that never opens, or opens and never becomes ready,
+  // fails no 443 handshake, so it is never "failing"; the read used to spend its 30 s readiness cap
+  // and fail, and the engine's retry spent another (64 s into a Bybit Demo discovery read).
+  const demoInstruments = (request: number, intent: 'public' | 'primary' = 'public') => ({
+    ...instruments(request, intent),
+    url: 'https://api-demo.bybit.com/v5/market/instruments-info?category=linear',
+    timeoutMs: 90_000,
+  });
+  const bybitDemoTunnel = (raw: Transport) =>
+    createEngineTransport('bybitdemo', { key: 'fixture-key', secret: 'fixture-secret', transport: tealstreetTransport, tealstreetTunnel: true }, raw);
+
+  it('moves to the HTTP proxy when tunnel readiness runs out with no failed handshake', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      tunnelSocket.open = false;
+      const { raw, dispatched } = rawTransport();
+      const failures: string[] = [];
+      const route = createEngineTransport(
+        'bybitdemo',
+        { key: 'fixture-key', secret: 'fixture-secret', transport: tealstreetTransport, tealstreetTunnel: true },
+        raw,
+        undefined,
+        (message) => failures.push(message),
+      );
+      const original = demoInstruments(15);
+      const preparing = Promise.resolve(route.prepareHttp!(original));
+      const state = settled(preparing);
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(state.done, 'readiness keeps its 30 s cap').toBe(false);
+      await vi.advanceTimersByTimeAsync(1_100);
+      const prepared = await preparing;
+      await prepared.bind(original).dispatch();
+      expect(tunnelSent()).toHaveLength(0);
+      expect(dispatched.map((request) => request.url)).toEqual([`${PROXY}${original.url}`]);
+      // The read keeps its own deadline: 90 s less the 30 s spent in readiness.
+      expect(vi.mocked(raw.prepareHttp!).mock.calls[0][0].timeoutMs).toBeLessThanOrEqual(60_000);
+      expect(failures, 'a recovered read is not a relay failure').toEqual([]);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        expect.stringMatching(/^\[bybitdemo\] HTTP tunnel was not ready within 30 s .*moves to the HTTP proxy$/),
+      );
+      route.dispose!();
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('fails a signed read whose tunnel readiness runs out, sending nothing through the proxy', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      tunnelSocket.open = false;
+      const { raw, dispatched } = rawTransport();
+      const route = bybitDemoTunnel(raw);
+      const preparing = Promise.resolve(route.prepareHttp!(demoInstruments(16, 'primary')));
+      const outcome = preparing.then(
+        () => 'prepared',
+        (reason: Error) => reason.message,
+      );
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(await outcome).toMatch(/timed out/);
+      expect(raw.prepareHttp).not.toHaveBeenCalled();
+      expect(dispatched).toHaveLength(0);
+      route.dispose!();
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('leaves a signed read waiting on the tunnel', async () => {
     vi.useFakeTimers();
     try {

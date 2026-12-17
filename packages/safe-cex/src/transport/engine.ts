@@ -18,6 +18,7 @@ import { AxiosHeaders } from 'axios';
 
 import {
   FROZEN_EXPIRY_MS,
+  TradeTunnelReadinessError,
   TradeTunnelTimeoutError,
 } from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
 import {
@@ -504,6 +505,14 @@ const untilAborted = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =
   });
 
 /** Reports HTTP preparation, relay or proxy-authorization failure once per streak; an accepted response ends it. */
+/** A public read's tunnel readiness ran out before anything was sent; it re-prepares on the proxy. */
+class TunnelReadinessReroute extends Error {
+  constructor(readonly readiness: TradeTunnelReadinessError) {
+    super(readiness.message);
+    this.name = 'TunnelReadinessReroute';
+  }
+}
+
 interface ProxyAuthorizationNotice {
   failed(message: string, source?: 'catalogue_coordination'): void;
   accepted(): void;
@@ -733,8 +742,11 @@ const httpTransport = (
     proxyAuthorization?.failed(message);
     throw new Error(message);
   };
-  /** `rerouted` re-prepares an abandoned tunnel preparation on the proxy, within its original deadline. */
-  type Reroute = { abandon?: AbortSignal; rerouted?: { startedAt: number } };
+  /**
+   * `rerouted` re-prepares an abandoned tunnel preparation on the proxy, within its original deadline.
+   * `onReadiness` lets a tunnel preparation whose readiness cap ran out ask for that re-preparation.
+   */
+  type Reroute = { abandon?: AbortSignal; rerouted?: { startedAt: number }; onReadiness?: boolean };
   const prepare = async (request: Request, intent?: CredentialIntent, reroute: Reroute = {}): Promise<PreparedHttp> => {
     if (disposed) throw new Error('Engine transport disposed');
     const note = (stage: HttpPreparationStage, route?: 'direct' | 'proxy' | 'tunnel') => {
@@ -749,6 +761,13 @@ const httpTransport = (
       proxyRoute = undefined;
     }
     const tunnelAdapter = proxyRoute ? undefined : adapter;
+    const proxyRouteNow = () => {
+      try {
+        return tunnelProxyRoute(request, intent, true) !== undefined;
+      } catch {
+        return false;
+      }
+    };
     let failoverRoute: RestTransport | undefined;
     try {
       failoverRoute = proxyRoute ? undefined : directProxyRoute(request, intent);
@@ -1442,7 +1461,15 @@ const httpTransport = (
             `[${exchange}] Local catalogue coordination failed; the public catalogue request was not sent`,
             'catalogue_coordination',
           );
-        else reportRelayFailure(exchange, error, proxyAuthorization);
+        else if (
+          reroute.onReadiness &&
+          error instanceof TradeTunnelReadinessError &&
+          remaining() > 0 &&
+          proxyRouteNow()
+        ) {
+          diagnosticConsole.warn(`[${exchange}] ${error.message}; the public read moves to the HTTP proxy`);
+          throw new TunnelReadinessReroute(error);
+        } else reportRelayFailure(exchange, error, proxyAuthorization);
       }
       if (intent !== undefined && error instanceof TradeTunnelTimeoutError) throw timeoutError();
       throw error;
@@ -1450,7 +1477,9 @@ const httpTransport = (
   };
   // An unsigned public read has nothing an egress IP vouches for, so once the tunnel is
   // visibly failing it takes the HTTP proxy: at once, or by abandoning a tunnel
-  // preparation still in readiness. Nothing has been sent before a preparation resolves.
+  // preparation still in readiness. A tunnel that never fails a handshake but is still not
+  // ready at the readiness cap (TEAL-819) sends the read there too, within its deadline.
+  // Nothing has been sent before a preparation resolves.
   // Not async: off the tunnel path the preparation resolves exactly as an
   // unwrapped prepare, so the engine's dispatch order stays its own.
   const preparePublic = (request: Request): Promise<PreparedHttp> => {
@@ -1459,14 +1488,15 @@ const httpTransport = (
     if (tunnelFailing()) return prepare(request, 'public', { rerouted: { startedAt } });
     const abandon = new AbortController();
     const stop = onTunnelFailing(() => abandon.abort(ENGINE_CANCEL_REASON()));
-    return prepare(request, 'public', { abandon: abandon.signal }).then(
+    return prepare(request, 'public', { abandon: abandon.signal, onReadiness: true }).then(
       (prepared) => {
         stop();
         return prepared;
       },
       (error) => {
         stop();
-        if (!abandon.signal.aborted || disposed || request.signal?.aborted) throw error;
+        const reroute = abandon.signal.aborted || error instanceof TunnelReadinessReroute;
+        if (!reroute || disposed || request.signal?.aborted) throw error;
         return prepare(request, 'public', { rerouted: { startedAt } });
       },
     );
