@@ -120,21 +120,21 @@ Admission refusals include the top three role/read-class spenders in the precedi
 count. Closed roles distinguish page candle sources, frame-fed writers, account
 workers and public-only engines; engine identities never leave the ledger.
 The shared ledger coalesces writer/class/second cumulative snapshots and retains
-at most 128. Each writer retains only four counters; immutable snapshots make
+at most 128. Each writer retains four class counters per resolved budget key; immutable snapshots make
 uncertain-commit replay idempotent and preserve the original handoff timestamp.
 Attribution uses a separate IndexedDB database with best-effort writes and an
 atomic read/validate/merge/write transaction, so concurrent writers retain both
 snapshots. Diagnostic reads and writes cannot lock or degrade enforcement storage;
-older clock writers cannot erase spend. Refusals attempt a bounded diagnostic
-lookup and retain local evidence if it fails; ordinary admissions never await it. Sparse persisted rows become dense, validated diagnostic data;
+older clock writers cannot erase spend. Background prefetch refreshes cached evidence; refusals use available snapshots
+synchronously and never wait for diagnostic I/O. Sparse persisted rows become dense, validated diagnostic data;
 summary failures cannot replace an admission refusal. The existing charge/refund
 signal is unchanged; attribution separately checks the actual transport handoff.
 
 `info_spend_truncated` marks an evicted counter until its window expires. Second
 buckets can age out up to one second early. These are recent physical sends, not
 an allocation of remaining debt: 429 resets and inherited legacy debt have no
-spender. Recovery preserves a sole live ledger independently of normalized debt clocks;
-when both ledgers are live it retains the maximum-debt snapshot. Cross-egress legacy inheritance
+spender. Recovery unions live snapshots by counter identity and maximum cumulative count,
+independently of enforcement debt clocks. Cross-egress legacy inheritance
 copies enforcement clocks only. A failed post-handoff persistence replays only the
 spend update, preserving the physical send without sending again. Eviction markers
 retain their expiry through backward clock steps.

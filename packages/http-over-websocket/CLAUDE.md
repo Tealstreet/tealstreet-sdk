@@ -294,3 +294,7 @@ no new polling timer or keepalive protocol is introduced.
 Node/Bun WebSocket upgrade refusals with HTTP 401/403 use the same visible auth
 error reporting and Bad auth state as `rpc.auth` failures. Other transport
 failures stay informational; opaque browser errors do not imply an auth refusal.
+
+Managed HOW bindings expose `wasHandedOff()` as diagnostic evidence only. It turns
+true after `send`/`sendPrepared` returns successfully, and stays false when the
+Promise executor rejects before socket acceptance. Charge/refund state is separate.

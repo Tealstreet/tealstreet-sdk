@@ -73,6 +73,7 @@ const mockWs = howWebSocketSG as unknown as {
   emitter: Emitter.TinyEmitter;
   sentMessages: any[];
   sendToken: ReturnType<typeof vi.fn>;
+  sendPrepared: (message: string, url?: string) => void;
   replyTo: (sent: any) => void;
 };
 const mockWsJA = howWebSocketJA as unknown as {
@@ -164,7 +165,9 @@ describe('axiosHttpOverWebsocketAdapter — config preservation invariant', () =
     expect(bound.ready()).toBe(true);
     expect(mockWs.sentMessages).toHaveLength(0);
     mockWs.replyTo = (sent) => mockWs.emitter.emit('sub:' + sent.nonce, { data_raw: '[]', status: 200, headers: {} });
+    expect(bound.wasHandedOff?.()).toBe(false);
     const response = bound.dispatch();
+    expect(bound.wasHandedOff?.()).toBe(true);
     expect(mockWs.sentMessages).toHaveLength(1);
     expect(mockWs.sentMessages[0].arg).toEqual({
       headers: { 'X-Test': 'exact' },
@@ -1408,6 +1411,20 @@ it('attaches caller config (with custom keys + headers) to the resolved tunnel r
       adapter.dispose();
       vi.useRealTimers();
     }
+  });
+
+  it('reports no handoff when socket send rejects inside the dispatch promise', async () => {
+    const adapter = createAxiosHttpOverWebsocketAdapter();
+    const config: any = { url: 'https://example.com/info', method: 'POST', headers: {}, data: '{}', timeout: 1000 };
+    const prepared = await adapter.prepare(config);
+    const bound = prepared.bind(config);
+    const send = vi.spyOn(mockWs, 'sendPrepared').mockImplementation(() => { throw new Error('socket refused'); });
+    try {
+      expect(bound.ready()).toBe(true);
+      await expect(bound.dispatch()).rejects.toThrow('socket refused');
+      expect(bound.wasHandedOff?.()).toBe(false);
+      expect(mockWs.sentMessages).toHaveLength(0);
+    } finally { send.mockRestore(); prepared.cancel(); adapter.dispose(); }
   });
 
 });

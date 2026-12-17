@@ -57,12 +57,7 @@ function recordSpend(state: BudgetState, spend: Spend): void {
 }
 
 function mergeSpend(a: BudgetState, b: BudgetState): Spend[] | undefined {
-  const now = Date.now();
-  const liveA = a.spend?.some((row) => row.at > now - BUCKET_WINDOW_MS);
-  const liveB = b.spend?.some((row) => row.at > now - BUCKET_WINDOW_MS);
-  if (!liveA) return b.spend;
-  if (!liveB) return a.spend;
-  return a.nextAt >= b.nextAt ? a.spend : b.spend;
+  return combineSpend(a, b).spend;
 }
 
 function spendFields(state: BudgetState): SpendFields {
@@ -169,7 +164,7 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
     typeof value === 'number' && Number.isFinite(value) ? Math.max(now, Math.min(value, now + maximum)) : now;
   return {
     spend: Array.isArray(raw.spend)
-      ? Array.from(raw.spend.slice(0, MAX_SPEND_ROWS)).flatMap((row) => {
+      ? Array.from(Array.prototype.slice.call(raw.spend, 0, MAX_SPEND_ROWS) as Spend[]).flatMap((row) => {
           if (
             !row ||
             typeof row.id !== 'string' ||
@@ -273,21 +268,46 @@ function storageAttempt<T>(
 
 type SpendState = Pick<BudgetState, 'spend' | 'spendTruncatedUntil'>;
 function combineSpend(a: SpendState, b: SpendState): SpendState {
-  const state = {
-    ...emptyState(),
-    spendTruncatedUntil: Math.max(a.spendTruncatedUntil ?? 0, b.spendTruncatedUntil ?? 0),
-  };
-  const result: BudgetState = state;
-  for (const row of a.spend ?? []) recordSpend(result, row);
-  for (const row of b.spend ?? []) recordSpend(result, row);
-  return { spend: result.spend, spendTruncatedUntil: result.spendTruncatedUntil };
+  const cutoff = Date.now() - BUCKET_WINDOW_MS;
+  const counters = new Map<string, Spend>();
+  for (const ledger of [a, b]) {
+    for (const row of ledger.spend ?? []) {
+      if (!row || row.at <= cutoff) continue;
+      const previous = counters.get(row.id);
+      if (!previous || previous.count < row.count) counters.set(row.id, row);
+    }
+  }
+  const rows = [...counters.values()].sort((x, y) => x.at - y.at);
+  let truncatedUntil = Math.max(a.spendTruncatedUntil ?? 0, b.spendTruncatedUntil ?? 0);
+  const omitted = Math.max(0, rows.length - MAX_SPEND_ROWS);
+  for (let i = 0; i < omitted; i++) truncatedUntil = Math.max(truncatedUntil, rows[i].at + BUCKET_WINDOW_MS);
+  return { spend: rows.slice(omitted), spendTruncatedUntil: truncatedUntil };
 }
 
+const spendCaches = new WeakMap<IDBFactory, Map<string, SpendState>>();
 // Independent database: neither diagnostic reads nor queued writes lock clock storage.
 class IndexedSpendStorage {
   private database?: Promise<IDBDatabase>;
   private readonly pending = new Map<string, Promise<void>>();
-  constructor(private readonly factory: IDBFactory) {}
+  private readonly cache: Map<string, SpendState>;
+  private readonly reading = new Set<string>();
+  private readonly refreshedAt = new Map<string, number>();
+  snapshot(key: string): SpendState {
+    return this.cache.get(key) ?? {};
+  }
+  prefetch(key: string): void {
+    if (this.reading.has(key) || Date.now() - (this.refreshedAt.get(key) ?? -Infinity) < DISPATCH_POLL_MS) return;
+    this.reading.add(key);
+    this.refreshedAt.set(key, Date.now());
+    void this.read(key)
+      .catch(() => undefined)
+      .finally(() => this.reading.delete(key));
+  }
+  constructor(private readonly factory: IDBFactory) {
+    let cache = spendCaches.get(factory);
+    if (!cache) spendCaches.set(factory, (cache = new Map()));
+    this.cache = cache;
+  }
   private open(): Promise<IDBDatabase> {
     if (this.database) return this.database;
     const attempt = storageAttempt<IDBDatabase>((done, fail) => {
@@ -330,13 +350,17 @@ class IndexedSpendStorage {
           fail(error);
         }
       };
-      tx.oncomplete = () => done(result);
+      tx.oncomplete = () => {
+        this.cache.set(key, combineSpend(this.snapshot(key), result));
+        done(this.snapshot(key));
+      };
       tx.onerror = tx.onabort = () => fail(tx.error);
       return () => tx.abort();
     });
   }
   write(key: string, incoming: SpendState): void {
     if (!incoming.spend?.length && !incoming.spendTruncatedUntil) return;
+    this.cache.set(key, combineSpend(this.snapshot(key), incoming));
     const previous = this.pending.get(key) ?? Promise.resolve();
     const pending = previous
       .then(() => this.transact(key, incoming))
@@ -358,6 +382,7 @@ class IndexedSpendStorage {
 
 export interface InfoBudgetStorage {
   readSpend?(key: string): Promise<SpendState>;
+  spendSnapshot?(key: string): SpendState;
   update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T>;
 }
 
@@ -376,6 +401,9 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
   }
   readSpend(key: string): Promise<SpendState> {
     return this.diagnostics.read(key);
+  }
+  spendSnapshot(key: string): SpendState {
+    return this.diagnostics.snapshot(key);
   }
   private open(): Promise<IDBDatabase> {
     if (this.database) return this.database;
@@ -428,6 +456,7 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
       let callbackError: unknown;
       try {
         const database = await this.open();
+        this.diagnostics.prefetch(key);
         if (this.retryAt > Date.now()) return local();
         return await storageAttempt<T>((done, fail) => {
           const transaction = database.transaction('budgets', 'readwrite');
@@ -441,7 +470,12 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
           read.onsuccess = () => {
             if (expired) return;
             try {
-              let state = boundedState(read.result ?? emptyState());
+              const {
+                spend: _ignoredSpend,
+                spendTruncatedUntil: _ignoredTruncation,
+                ...storedClock
+              } = read.result ?? emptyState();
+              let state = boundedState(storedClock);
               const cached = this.snapshots.get(key);
               if (cached) state.spend = mergeSpend(state, cached);
               mergedRevision = this.localRevision;
@@ -467,7 +501,9 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
               const { spend, spendTruncatedUntil, ...clock } = saved;
               store.put(clock, key);
               if (recovered || spend !== state.spend || spendTruncatedUntil !== state.spendTruncatedUntil)
-                this.diagnostics.write(key, { spend, spendTruncatedUntil });
+                void Promise.resolve()
+                  .then(() => this.diagnostics.write(key, { spend, spendTruncatedUntil }))
+                  .catch(() => undefined);
             } catch (error) {
               fail(error);
             }
@@ -701,12 +737,12 @@ function observeAdmission(
 }
 
 // Only an existing deadline refusal inside admission gets this diagnostic label and its facts.
-const infoAdmissionFailure = async (
+const infoAdmissionFailure = (
   error: unknown,
   facts: Pick<InfoAdmissionFacts, 'info_weight' | 'info_read_class' | 'info_admission_stage'>,
   observed: AdmissionObservation | undefined,
-  lookup?: () => Promise<SpendState>,
-): Promise<unknown> => {
+  lookup?: () => SpendState,
+): unknown => {
   if (!(error instanceof HttpPreparationError) || error.code !== 'HTTP_PREPARATION_TIMED_OUT') return error;
   const refusal = new HttpPreparationError('timedOut', 'info_admission');
   if (!observed) return refusal;
@@ -716,7 +752,7 @@ const infoAdmissionFailure = async (
     let recent: SpendState = spendState;
     if (lookup && observed.info_storage === 'shared') {
       try {
-        recent = combineSpend(spendState, await lookup());
+        recent = combineSpend(spendState, lookup());
       } catch {
         /* Keep local evidence. */
       }
@@ -756,7 +792,7 @@ export function hyperliquidInfoBudgetKey(origin: string, endpoint?: string, tunn
 /** Admission precedes managed HTTP claim; only a physical handoff consumes tokens. */
 export class HyperliquidInfoBudget {
   private readonly inherited = new Map<string, Promise<boolean>>();
-  private readonly counters: Partial<Record<InfoReadClass, Spend>> = {};
+  private readonly counters = new Map<string, Partial<Record<InfoReadClass, Spend>>>();
   constructor(
     private readonly backend: InfoBudgetStorage = storage(),
     private readonly owner: InfoBudgetOwner = 'public-only',
@@ -895,11 +931,11 @@ export class HyperliquidInfoBudget {
       cancelWait();
       throw abortedBeforeAdmission
         ? error
-        : await infoAdmissionFailure(
+        : infoAdmissionFailure(
             error,
             { info_weight: weight, info_read_class: readClass, info_admission_stage: 'prepare' },
             observed,
-            this.backend.readSpend ? () => this.backend.readSpend!(origin) : undefined,
+            this.backend.spendSnapshot ? () => this.backend.spendSnapshot!(origin) : undefined,
           );
     }
   }
@@ -935,7 +971,9 @@ export class HyperliquidInfoBudget {
         if (!spend) {
           if (!wasHandedOff()) return;
           const at = Math.floor(handoffAt / 1000) * 1000;
-          const previous = this.counters[readClass];
+          let counters = this.counters.get(origin);
+          if (!counters) this.counters.set(origin, (counters = {}));
+          const previous = counters[readClass];
           const sameBucket = previous?.at === at;
           spend = {
             id: sameBucket ? previous.id : `${dispatchRealm}:${++dispatchSequence}`,
@@ -947,7 +985,7 @@ export class HyperliquidInfoBudget {
             weight: (sameBucket ? previous.weight : 0) + grant.weight,
             ms: (sameBucket ? previous.ms : 0) + cost,
           };
-          this.counters[readClass] = spend;
+          counters[readClass] = spend;
         }
         recordSpend(state, spend);
       } catch {
@@ -1047,11 +1085,11 @@ export class HyperliquidInfoBudget {
     } catch (error) {
       throw handoffStarted || abortedBeforeAdmission
         ? error
-        : await infoAdmissionFailure(
+        : infoAdmissionFailure(
             error,
             { info_weight: grant.weight, info_read_class: readClass, info_admission_stage: 'dispatch' },
             observed,
-            this.backend.readSpend ? () => this.backend.readSpend!(origin) : undefined,
+            this.backend.spendSnapshot ? () => this.backend.spendSnapshot!(origin) : undefined,
           );
     } finally {
       grant.cancelWait?.();

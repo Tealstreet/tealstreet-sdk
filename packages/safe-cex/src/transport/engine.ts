@@ -1176,6 +1176,7 @@ const httpTransport = (
           if (intent === undefined) delete network.timeoutMs;
           let send: () => Promise<HttpResponse>;
           let ready: () => boolean;
+          let wasHandedOff = () => physicalRequest;
           if (prepared.kind === 'cached') {
             ready = cacheFresh;
             send = () => {
@@ -1184,6 +1185,7 @@ const httpTransport = (
             };
           } else if (prepared.kind === 'tunnel') {
             const inner = beforeRelease(() => validateBound(prepared.resource?.bind(finalConfig)));
+            wasHandedOff = () => inner?.wasHandedOff?.() === true;
             ready = inner ? () => inner.ready() : () => true;
             send = () => {
               const response = inner
@@ -1233,7 +1235,7 @@ const httpTransport = (
                       }
                     },
                     () => sent,
-                    () => physicalRequest,
+                    () => wasHandedOff(),
                   ),
                 ),
                 signal,
