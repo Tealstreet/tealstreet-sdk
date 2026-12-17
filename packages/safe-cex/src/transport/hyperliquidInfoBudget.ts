@@ -34,6 +34,7 @@ type BudgetState = {
   generation: number;
   failures: number;
   dispatchQueue?: DispatchWaiter[];
+  refundableCharges?: string[];
 };
 const emptyState = (): BudgetState => ({ nextAt: 0, pausedUntil: 0, generation: 0, failures: 0 });
 const mergeState = (a: BudgetState, b: BudgetState): BudgetState => ({
@@ -43,6 +44,12 @@ const mergeState = (a: BudgetState, b: BudgetState): BudgetState => ({
   generation: Math.max(a.generation, b.generation),
   failures: Math.max(a.failures, b.failures),
   dispatchQueue: a.dispatchQueue,
+  refundableCharges: [
+    ...new Set([
+      ...(a.generation >= b.generation ? (a.refundableCharges ?? []) : []),
+      ...(b.generation >= a.generation ? (b.refundableCharges ?? []) : []),
+    ]),
+  ],
 });
 class StorageTimeoutError extends Error {}
 let warned = false;
@@ -90,6 +97,9 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
               : {}),
           }))
       : [],
+    refundableCharges: Array.isArray(raw.refundableCharges)
+      ? raw.refundableCharges.filter((id) => typeof id === 'string' && id.length <= 64)
+      : undefined,
     nextAt: timestamp(raw.nextAt, MAX_PAUSE_MS + BUCKET_WINDOW_MS),
     pausedUntil: timestamp(raw.pausedUntil, MAX_PAUSE_MS),
     generation: Number.isSafeInteger(raw.generation) && raw.generation! >= 0 ? raw.generation! : 0,
@@ -220,7 +230,10 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
                 const local429 = this.unseen429.get(key);
                 const generation = Math.max(state.generation, local.generation);
                 state = mergeState(state, local);
-                if (local429 !== undefined) state.generation = generation + 1;
+                if (local429 !== undefined) {
+                  state.generation = generation + 1;
+                  state.refundableCharges = undefined;
+                }
                 recovered = { local429 };
               }
               const changed = { ...state };
@@ -520,7 +533,10 @@ export class HyperliquidInfoBudget {
         // Memory inheritance is provisional: only a shared legacy read followed
         // by a committed shared target write may retire migration (e0166af6c).
         inherited = this.backend
-          .update(legacyKey, (state, shared) => ({ state: { ...state, dispatchQueue: [] }, shared }))
+          .update(legacyKey, (state, shared) => ({
+            state: { ...state, dispatchQueue: [], refundableCharges: undefined },
+            shared,
+          }))
           .then((legacy) =>
             this.backend.update(key, (state, shared) => {
               if (state.legacyInherited) return true;
@@ -659,6 +675,7 @@ export class HyperliquidInfoBudget {
       ...(grant.agesAt ? { agesAt: grant.agesAt } : {}),
     });
     let observed: AdmissionObservation | undefined;
+    const chargeId = `${dispatchRealm}:${++dispatchSequence}`;
     let charged = false;
     let dispatched = false;
     let handoffStarted = false;
@@ -696,6 +713,7 @@ export class HyperliquidInfoBudget {
           if (state.dispatchQueue[0]?.id !== waiterId) return { at: Math.min(deadline, now + DISPATCH_POLL_MS) };
           if (at > now) return { at: Math.min(at, now + DISPATCH_POLL_MS) };
           state.nextAt = Math.max(now, state.nextAt) + reservationCost;
+          state.refundableCharges = [...(state.refundableCharges ?? []), chargeId];
           cost = reservationCost;
           state.dispatchQueue = state.dispatchQueue.filter((row) => row.id !== waiterId);
           return undefined;
@@ -734,6 +752,7 @@ export class HyperliquidInfoBudget {
               reject(error);
             } finally {
               dispatched = wasSent();
+              if (dispatched) state.refundableCharges = state.refundableCharges?.filter((id) => id !== chargeId);
             }
           })
             .then((waiting) => {
@@ -761,8 +780,10 @@ export class HyperliquidInfoBudget {
         await this.update(origin, (state) => {
           state.dispatchQueue = state.dispatchQueue?.filter((row) => row.id !== waiterId);
           // A 429 replaced the old token generation; refunds cannot weaken that floor.
-          if (charged && state.generation === grant.generation)
+          if (charged && state.generation === grant.generation && state.refundableCharges?.includes(chargeId)) {
+            state.refundableCharges = state.refundableCharges.filter((id) => id !== chargeId);
             state.nextAt = Math.max(Date.now(), state.nextAt - cost);
+          }
         }).catch(() => warnHyperliquidInfoBudgetUnavailable());
       }
     }
@@ -793,6 +814,7 @@ export class HyperliquidInfoBudget {
       // A rate limit empties the bucket; queued reads refill only after the pause.
       state.nextAt = state.pausedUntil + BUCKET_WINDOW_MS;
       state.generation += 1;
+      state.refundableCharges = undefined;
     });
   }
 }

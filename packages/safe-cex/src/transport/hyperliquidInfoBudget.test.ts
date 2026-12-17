@@ -1061,6 +1061,44 @@ it.each(['cancel', 'pause'] as const)(
   },
 );
 
+it.each(['admission', 'handoff'] as const)(
+  'applies a replayed refund once after %s refusal while preserving concurrent spend',
+  async (refusal) => {
+    const storage = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const budget = new budgetModule.HyperliquidInfoBudget(storage);
+    const peer = client();
+    const update = storage.update.bind(storage);
+    const startedAt = Date.now();
+    const deadline = startedAt + 1;
+    const dispatchSignal = signal();
+    const grant = await budget.wait(ORIGIN, ORDERS, deadline, dispatchSignal, 'critical');
+    const failure = new Error('refused before send');
+    const send = vi.fn(() => {
+      throw failure;
+    });
+    const updates = vi.spyOn(storage, 'update');
+    updates
+      .mockImplementationOnce(async (key, change) => {
+        const reservation = await update(key, change);
+        if (refusal === 'admission') vi.setSystemTime(deadline);
+        return reservation;
+      })
+      .mockImplementationOnce(update)
+      .mockImplementationOnce(async (key, change) => {
+        const result = await update(key, change);
+        await spend(peer, 20);
+        await update(key, change);
+        return result;
+      });
+    await spend(peer, 20);
+    await expect(budget.admitDispatch(ORIGIN, grant, deadline, dispatchSignal, send, () => false)).rejects.toThrow();
+    expect(send).toHaveBeenCalledTimes(refusal === 'handoff' ? 1 : 0);
+    expect(updates).toHaveBeenCalledTimes(3);
+    await updates.mock.results[2]?.value;
+    expect(await update(ORIGIN, (state) => state.nextAt)).toBe(startedAt + 2400);
+  },
+);
+
 it('does not let newer cheap reads overtake an older cross-realm dispatch waiter', async () => {
   const a = client();
   await spend(a);
