@@ -224,15 +224,15 @@ export const resolveEnforcedRiskAccount = (
   if (!settings.enabled) return { kind: 'off' };
   const override = Object.hasOwn(settings.accountOverrides, account) ? settings.accountOverrides[account] : undefined;
   if (override && 'exempt' in override) return { kind: 'exempt' };
+  const minStopDistancePct = isValidMinStopDistancePct(override?.minStopDistancePct)
+    ? override.minStopDistancePct
+    : settings.minStopDistancePct;
   return {
     kind: 'enforced',
     maxLoss: override?.maxLoss ?? settings.maxLoss,
     bufferBps: settings.bufferBps,
-    minStopDistancePct: isValidMinStopDistancePct(override?.minStopDistancePct)
-      ? override.minStopDistancePct
-      : isValidMinStopDistancePct(settings.minStopDistancePct)
-        ? settings.minStopDistancePct
-        : DEFAULT_MIN_STOP_DISTANCE_PCT,
+    ...(isValidMinStopDistancePct(minStopDistancePct) &&
+      minStopDistancePct !== DEFAULT_MIN_STOP_DISTANCE_PCT && { minStopDistancePct }),
   };
 };
 

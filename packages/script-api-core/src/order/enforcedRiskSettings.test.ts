@@ -177,13 +177,11 @@ describe('enforced risk settings', () => {
       kind: 'enforced',
       maxLoss: { kind: 'amount', value: 500 },
       bufferBps: 5,
-      minStopDistancePct: 0.5,
     });
     expect(resolveEnforcedRiskAccount(settings, 'renamed')).toEqual({
       kind: 'enforced',
       maxLoss: { kind: 'amount', value: 100 },
       bufferBps: 5,
-      minStopDistancePct: 0.5,
     });
   });
 

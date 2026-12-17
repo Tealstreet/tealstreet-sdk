@@ -4345,7 +4345,8 @@ export const autoStopOpening = (
   if (!found) return closing > 0 ? closeOnly() : whole;
   const { best, bestLegs } = found;
   const sentSize = bestLegs.reduce((total, leg) => total + leg.nativeSize, 0);
-  if (raw.kind === 'none' && 'nearest' in raw && raw.minStopDistancePct !== undefined) {
+  const floorPercent = 'minStopDistancePct' in raw ? raw.minStopDistancePct : undefined;
+  if (raw.kind === 'none' && 'nearest' in raw && typeof floorPercent === 'number') {
     const atFloor = at(bestLegs, true);
     if (atFloor.kind === 'price' && atFloor.price === raw.nearest) {
       // A stricter stop bound can still admit the same number of whole lots.
@@ -4359,7 +4360,7 @@ export const autoStopOpening = (
         legs: bestLegs,
         requestedSize,
         sentSize,
-        ...(unrestrictedSize > sentSize * (1 + 1e-9) && { minStopDistancePct: raw.minStopDistancePct }),
+        ...(unrestrictedSize > sentSize * (1 + 1e-9) && { minStopDistancePct: floorPercent }),
       };
     }
   }

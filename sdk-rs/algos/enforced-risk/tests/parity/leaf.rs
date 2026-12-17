@@ -295,9 +295,9 @@ fn stored_settings(input: &Wire) -> Wire {
         .get_or_insert(settings::DEFAULT_MIN_STOP_DISTANCE_PERCENT);
     let mut policy = settings::resolve_enforced_risk_account(&mode, account);
     if let settings::AccountPolicy::Enforced(enforced) = &mut policy {
-        enforced
+        enforced.min_stop_distance_percent = enforced
             .min_stop_distance_percent
-            .get_or_insert(settings::DEFAULT_MIN_STOP_DISTANCE_PERCENT);
+            .filter(|percent| *percent != settings::DEFAULT_MIN_STOP_DISTANCE_PERCENT);
     }
     obj([
         ("defaults", Wire::of(&defaults)),
