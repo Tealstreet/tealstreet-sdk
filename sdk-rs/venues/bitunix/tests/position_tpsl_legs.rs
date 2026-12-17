@@ -721,3 +721,68 @@ fn sparse_private_close_survives_signature_refusal_and_replacement() {
         );
     }
 }
+
+#[test]
+fn sparse_close_uses_both_lost_leg_timestamps_after_tpsl_snapshot() {
+    let (mut e, socket) = startup();
+    let initial = prepared_now(&mut e);
+    drive(&mut e, initial, NO_TPSL);
+    let event_with_time =
+        WS_BOTH.replace(r#""event":"UPDATE""#, r#""event":"CREATE","mtime":"1000""#);
+    event(&mut e, socket, &event_with_time);
+    let snapshot = prepared_now(&mut e);
+    drive(
+        &mut e,
+        snapshot,
+        &BOTH.replace(r#""tpPrice":"#, r#""mtime":"1000","tpPrice":"#),
+    );
+    let sl = "pos-tpsl__position-1__sl";
+    let tp = "pos-tpsl__position-1__tp";
+    assert!(e.store().order(sl).is_some() && e.store().order(tp).is_some());
+    e.handle(
+        101.0,
+        Event::Command(Command::AmendOrder {
+            command: 110,
+            id: sl.into(),
+            price: Some(101000.0),
+            amount: None,
+        }),
+    );
+    let write = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+        .unwrap();
+
+    // An unrelated event schedules an ordinary snapshot while the write is released.
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"other"}}"#,
+    );
+    let snapshot = prepared_now(&mut e);
+    drive(&mut e, snapshot, NO_TPSL);
+    for id in [sl, tp] {
+        assert!(e.store().order(id).is_none(), "{id}");
+        assert!(e.store().lost_order(id).unwrap().last_update > 1.0, "{id}");
+    }
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"CLOSE","orderId":"pos-tpsl","status":"CANCELED","mtime":"1"}}"#,
+    );
+    let pending = BOTH
+        .replace("100000", "101000")
+        .replace(
+            r#""symbol":"BTCUSDT""#,
+            r#""symbol":"BTCUSDT","type":"POSITION_TPSL","status":"NEW","side":"BUY""#,
+        )
+        .replace(r#""0.01""#, r#""0""#);
+    let actions = settle_null_id(&mut e, write, 110, &pending);
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(safe_cex_engine::Notice::CommandDone { command: 110, .. })
+        )),
+        "{actions:?}"
+    );
+}

@@ -1922,7 +1922,7 @@ impl BitunixFutures {
                                     && matches!(
                                         (row.id.rsplit_once("__"), row.kind),
                                         (Some((id, "tp")), OrderType::TakeProfit)
-                                            | (Some((id, "sl")), OrderType::StopLoss) if id == raw
+                                            | (Some((id, "sl")), OrderType::StopLoss) if id == raw || id.split_once("__").is_some_and(|(native, _)| native == raw)
                                     ))
                                 || self
                                     .account
