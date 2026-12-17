@@ -3368,6 +3368,14 @@ impl BitunixFutures {
             let Some(active) = live.job.active_position.as_mut() else {
                 continue;
             };
+            let raw = row.order_id.as_ref();
+            if row.symbol.is_empty()
+                && row.event == "CLOSE"
+                && active.expected_id.as_deref() == Some(raw)
+            {
+                self.account.terminal.insert(raw.to_owned(), cx.now);
+                self.account.full_position_ids.remove(raw);
+            }
             let follows_release = active.awaiting_readback
                 || live
                     .telemetry_request
