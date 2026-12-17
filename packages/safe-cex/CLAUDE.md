@@ -2861,9 +2861,9 @@ native code.
 Hyperliquid `/info` admission shares a token bucket across account workers through
 IndexedDB. Prepare may wait but reserves no weight. Admission durably reserves
 weight before the final shared Retry-After/generation gate and physical handoff.
-Cancellation or Claim without dispatch consumes the reservation’s refund marker
-in the same ledger update that returns its weight. Replaying cleanup cannot
-refund twice. A 429 invalidates these markers, and physical handoff retires them.
+Cancellation or Claim without dispatch records a refund receipt in the same
+ledger update that returns the reservation’s weight. Recovery preserves receipts
+within the same generation so replayed cleanup cannot refund twice.
 Once IDB has worked in a realm, storage failure waits within the original read
 deadline rather than sending from an unshared memory budget. Never-opened IDB
 keeps the memory-only behavior.
