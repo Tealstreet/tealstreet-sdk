@@ -161,7 +161,7 @@ pub(crate) struct Trading {
     /// Orders put back under new ids after a refused replacement: (original
     /// native id, new native ids, symbol). A later cancel of the original or its
     /// market reaches them.
-    restored: VecDeque<(String, Vec<String>, String)>,
+    restored: VecDeque<(String, Vec<Target>)>,
 }
 /// How many put-back orders are remembered for a later cancel to follow.
 const RESTORED_KEPT: usize = 64;
@@ -217,6 +217,7 @@ struct Job {
     amend_fallback: VecDeque<Step>,
     kept_protection: Vec<KeptProtection>,
     restored_identities: HashSet<(String, String)>,
+    put_back_targets: Vec<Target>,
     restore_error: Option<Box<VenueError>>,
     /// An amend's replaced original, re-checked when its cancel is finally sent.
     guard: Option<StopGuard>,
@@ -965,6 +966,7 @@ impl Job {
             amend_fallback: VecDeque::new(),
             kept_protection: Vec::new(),
             restored_identities: HashSet::new(),
+            put_back_targets: Vec::new(),
             restore_error: None,
             guard: None,
             restore: VecDeque::new(),
@@ -2044,10 +2046,11 @@ impl Blofin {
                 store
                     .market(&order.symbol)
                     .is_some_and(|market| market.id == target.inst_id)
-            }) && (self.filled_native(id) > target.filled_native
-                || store.order(id).is_some_and(|order| {
-                    order.status == OrderStatus::Closed || order.filled > target.filled
-                }))
+            }) && (store.market_by_id(&target.inst_id).is_some_and(|market| {
+                self.filled_native(&market.symbol, target.family, id) > target.filled_native
+            }) || store.order(id).is_some_and(|order| {
+                order.status == OrderStatus::Closed || order.filled > target.filled
+            }))
         };
         if target.family == 1 {
             target.store_ids.iter().any(|id| moved(id))
@@ -3209,16 +3212,27 @@ impl Blofin {
                     self.add_placements(&mut job, retained)?;
                 }
                 Command::CancelOrders { mut ids, .. } => {
-                    for (old, new, _) in &self.trading.restored {
+                    let mut aliases = Vec::new();
+                    for (old, restored) in &self.trading.restored {
                         let old_match = |id: &String| id.split("__").next() == Some(old.as_str());
                         if ids.iter().any(old_match) {
                             ids.retain(|id| !old_match(id));
-                            ids.extend(
-                                new.iter()
-                                    .filter(|id| !ids.contains(id))
-                                    .cloned()
-                                    .collect::<Vec<_>>(),
-                            );
+                            for expected in restored {
+                                let routes = self.cancel_targets_for_market(
+                                    cx,
+                                    std::slice::from_ref(&expected.id),
+                                    Some(&expected.inst_id),
+                                )?;
+                                let route = routes
+                                    .into_iter()
+                                    .find(|target| {
+                                        target.family == expected.family
+                                            && expected.caller.is_some()
+                                            && target.caller == expected.caller
+                                    })
+                                    .ok_or("BloFin could not verify the restored cancel target")?;
+                                aliases.push(route);
+                            }
                         }
                     }
                     // An inline leg's native cancel target is its entry: alone, that cancel
@@ -3242,11 +3256,9 @@ impl Blofin {
                     let mut seen = HashSet::new();
                     for id in &ids {
                         if let Some(order) = cx.store.order(id)
-                            && let Some(native) = self
-                                .account
-                                .sources
-                                .get(id)
-                                .filter(|source| !source.tpsl_id.is_empty())
+                            && let Some(native) = self.account.sources.get(id).filter(|source| {
+                                !source.tpsl_id.is_empty() && !ids.contains(&source.tpsl_id)
+                            })
                             && !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
                             && matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
                         {
@@ -3295,7 +3307,16 @@ impl Blofin {
                             }
                         }
                     }
-                    let targets = self.cancel_targets(cx, &ids)?;
+                    let mut targets = self.cancel_targets(cx, &ids)?;
+                    for alias in aliases {
+                        if !targets.iter().any(|target| {
+                            target.family == alias.family
+                                && target.inst_id == alias.inst_id
+                                && target.id == alias.id
+                        }) {
+                            targets.push(alias);
+                        }
+                    }
                     let amend = self.single_leg_amend(
                         cx,
                         &ids,
@@ -3947,8 +3968,7 @@ impl Blofin {
                 }
                 self.trading.restored.push_back((
                     old.split("__").next().unwrap_or(&old).to_owned(),
-                    active.job.ids.clone(),
-                    guard.order.symbol.clone(),
+                    std::mem::take(&mut active.job.put_back_targets),
                 ));
             }
             let error = error.partial_ids(&active.job.ids);
@@ -4786,7 +4806,7 @@ impl Blofin {
                         };
                     }
                 }
-                if restoring_protection && unproven {
+                if contradiction || restoring_protection && unproven {
                     accepted.clear();
                 }
                 let survivor_only = request.step.survivor_only;
@@ -4812,21 +4832,24 @@ impl Blofin {
                         job.restored_identities
                             .insert((inst_id.clone(), id.clone()));
                     }
+                    let target = Target {
+                        id: id.clone(),
+                        inst_id: inst_id.clone(),
+                        family: *family,
+                        store_ids: vec![],
+                        caller,
+                        filled: 0.0,
+                        filled_native: 0.0,
+                    };
+                    if job.restoring {
+                        job.put_back_targets.push(target.clone());
+                    }
                     if !self.listed_cancel_scopes(cx.store, &id).any(
                         |(listed_family, market, _)| listed_family == *family && market == inst_id,
                     ) {
-                        self.trading.acknowledged.insert(
-                            (*family, inst_id.clone(), id.clone()),
-                            Target {
-                                id: id.clone(),
-                                inst_id: inst_id.clone(),
-                                family: *family,
-                                store_ids: vec![],
-                                caller,
-                                filled: 0.0,
-                                filled_native: 0.0,
-                            },
-                        );
+                        self.trading
+                            .acknowledged
+                            .insert((*family, inst_id.clone(), id.clone()), target);
                     }
                     if !survivor_only {
                         job.ids.push(id);
@@ -5032,6 +5055,15 @@ impl Blofin {
                             target.id.clone(),
                         ));
                         cx.store.invalidate_order_snapshots();
+                        for id in &target.store_ids {
+                            if cx.store.order(id).is_some_and(|order| {
+                                cx.store
+                                    .market(&order.symbol)
+                                    .is_some_and(|market| market.id != target.inst_id)
+                            }) {
+                                self.remember_terminal(&target.inst_id, target.family, id);
+                            }
+                        }
                         let owned = cancel_store_ids(
                             cx.store,
                             &self.account.sources,

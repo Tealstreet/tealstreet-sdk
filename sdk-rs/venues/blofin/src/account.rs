@@ -88,6 +88,14 @@ pub struct Source {
     pub tp_order_price: f64,
     pub sl_order_price: f64,
 }
+fn execution_key(symbol: &str, family: u8, id: &str) -> String {
+    format!("{symbol}\0{family}\0{id}")
+}
+
+fn order_execution_key(order: &Order) -> String {
+    execution_key(&order.symbol, terminal_family(order), &order.id)
+}
+
 fn terminal_family(order: &Order) -> u8 {
     match order.kind {
         OrderType::Conditional => 2,
@@ -176,6 +184,7 @@ impl Source {
 // BloFin reports cumulative quantities/value, not individual execution IDs.
 // Keep early observations until the first complete REST census proves a prefix.
 struct Execution {
+    key: String,
     fill: Fill,
     qty: f64,
     value: f64,
@@ -475,10 +484,11 @@ impl Blofin {
         qty: f64,
         value: Option<f64>,
     ) {
+        let display = id.rsplit('\0').next().unwrap_or(id);
         match execution_prefix(self.account.execution_baseline(id), qty, value) {
             Ok(true) => self.account.execution_progress(id, qty, value),
             Ok(false) => {}
-            Err(error) => cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {id}: {error}; retained proven execution baseline")),
+            Err(error) => cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {display}: {error}; retained proven execution baseline")),
         }
     }
     /// The signed-GET selection every private read shares, with its native
@@ -744,9 +754,9 @@ impl Blofin {
                 .terminal_contains(&market.id, terminal_family(order), &order.id)
         })
     }
-    pub(crate) fn filled_native(&self, id: &str) -> f64 {
+    pub(crate) fn filled_native(&self, symbol: &str, family: u8, id: &str) -> f64 {
         self.account
-            .execution_baseline(id)
+            .execution_baseline(&execution_key(symbol, family, id))
             .map_or(0.0, |value| value.0)
     }
     pub(crate) fn signed(&self) -> bool {
@@ -2153,7 +2163,11 @@ impl Blofin {
                                 .as_ref()
                                 .and_then(|extra| extra.filled_in_placement_units)
                                 .unwrap_or(0.0)
-                                >= self.filled_native(&order.id)
+                                >= self.filled_native(
+                                    &order.symbol,
+                                    terminal_family(order),
+                                    &order.id,
+                                )
                                 || current.iter().any(|existing| existing.id == order.id))
                     });
                     let retained: HashSet<_> = rows.iter().map(|order| order.id.clone()).collect();
@@ -2619,7 +2633,12 @@ impl Blofin {
                                 if filled.is_none() {
                                     source.execution_baseline = prior.execution_baseline;
                                     row.filled_size = Number(
-                                        self.filled_native(id).max(
+                                        self.filled_native(
+                                            &order.symbol,
+                                            terminal_family(order),
+                                            id,
+                                        )
+                                        .max(
                                             order
                                                 .extra
                                                 .as_ref()
@@ -2705,9 +2724,16 @@ impl Blofin {
                         if filled.is_some_and(|qty| qty.0 == 0.0)
                             && let Some(order) = orders.first()
                             && matches!(order.kind, OrderType::Limit | OrderType::Market)
-                            && self.account.execution_baseline(&order.id).is_none()
+                            && self
+                                .account
+                                .execution_baseline(&order_execution_key(order))
+                                .is_none()
                         {
-                            self.account.execution_progress(&order.id, 0.0, Some(0.0));
+                            self.account.execution_progress(
+                                &order_execution_key(order),
+                                0.0,
+                                Some(0.0),
+                            );
                         }
                         if filled.is_some()
                             && matches!(row.state.as_ref(), "partially_filled" | "filled")
@@ -2803,7 +2829,11 @@ impl Blofin {
                                     && row.state == "canceled"
                                     && row.cancel_source != "user_canceled"
                                     && filled.is_some_and(|qty| qty.0 == 0.0)
-                                    && self.filled_native(&order.id) == 0.0
+                                    && self.filled_native(
+                                        &order.symbol,
+                                        terminal_family(&order),
+                                        &order.id,
+                                    ) == 0.0
                                     && cx.store.order(&order.id).is_some_and(|existing| {
                                         existing.filled == 0.0
                                             && !matches!(
@@ -2850,7 +2880,12 @@ impl Blofin {
                                     && terminal_family(existing) == terminal_family(&order)
                             });
                             if same_scope
-                                && (row.filled_size.0 < self.filled_native(&order.id)
+                                && (row.filled_size.0
+                                    < self.filled_native(
+                                        &order.symbol,
+                                        terminal_family(&order),
+                                        &order.id,
+                                    )
                                     || stored.is_some_and(|existing| {
                                         matches!(
                                             existing.status,
@@ -2864,14 +2899,22 @@ impl Blofin {
                                 // Only accepted, authenticated open rows admit liveness.
                                 // A new-session creation proves a zero starting prefix;
                                 // otherwise a missing quantity remains unknown.
-                                if self.account.execution_baseline(&order.id).is_none()
+                                if self
+                                    .account
+                                    .execution_baseline(&order_execution_key(&order))
+                                    .is_none()
                                     && self
                                         .account
                                         .execution_order_is_new(cx, created.0, updated.0)
                                 {
-                                    self.account.execution_progress(&order.id, 0.0, Some(0.0));
+                                    self.account.execution_progress(
+                                        &order_execution_key(&order),
+                                        0.0,
+                                        Some(0.0),
+                                    );
                                 }
-                                self.account.observe_live_order(&order.id);
+                                self.account
+                                    .observe_live_order(&order_execution_key(&order));
                             }
                             let mut source = source.clone();
                             let observation_seq = self.account.source_writes + 1;
@@ -3077,12 +3120,13 @@ impl Blofin {
         } else {
             &row.order_id
         };
-        let proven_live = self.account.execution_is_live(id);
+        let key = execution_key(&order.symbol, terminal_family(order), id);
+        let proven_live = self.account.execution_is_live(&key);
         let qty = row.filled_size.0;
         let value = qty * row.average_price.0;
         if qty > 0.0 && (row.average_price.0 <= 0.0 || !value.is_finite() || value <= 0.0) {
             if !proven_live && updated > 0.0 && updated < session_started {
-                self.account.historical_execution_floor(id, qty);
+                self.account.historical_execution_floor(&key, qty);
             } else {
                 cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {id}: invalid cumulative quote value; retained proven execution baseline"));
             }
@@ -3094,6 +3138,7 @@ impl Blofin {
             .and_then(|m| m.contract_size)
             .unwrap_or(1.0);
         let execution = Execution {
+            key: key.clone(),
             fill: Fill {
                 id: None,
                 order_id: id.to_string(),
@@ -3114,7 +3159,7 @@ impl Blofin {
             },
         };
         let session_order = self.account.execution_order_is_new(cx, created, updated);
-        let known_prefix = self.account.execution_baseline(id.as_ref()).is_some();
+        let known_prefix = self.account.execution_baseline(&key).is_some();
         if !(proven_live && known_prefix)
             && !session_order
             && (!self.account.orders_seeded || !known_prefix)
@@ -3123,7 +3168,7 @@ impl Blofin {
             if self.account.orders_seeded {
                 // A delayed terminal row absent from the startup open-order census
                 // cannot distinguish old fills from its unobserved startup suffix.
-                self.seed_execution_prefix(cx, id, qty, Some(execution.value));
+                self.seed_execution_prefix(cx, &key, qty, Some(execution.value));
                 cx.notice(if updated == 0.0 || updated >= reporting_started {
                         Level::Error
                     } else {
@@ -3136,20 +3181,17 @@ impl Blofin {
                     .account
                     .startup_executions
                     .iter()
-                    .filter(|queued| queued.fill.order_id == id.as_ref())
-                    .fold(
-                        self.account.execution_baseline(id.as_ref()),
-                        |prefix, queued| {
-                            if matches!(
-                                execution_prefix(prefix, queued.qty, Some(queued.value)),
-                                Ok(true)
-                            ) {
-                                Some((queued.qty, Some(queued.value)))
-                            } else {
-                                prefix
-                            }
-                        },
-                    );
+                    .filter(|queued| queued.key == key)
+                    .fold(self.account.execution_baseline(&key), |prefix, queued| {
+                        if matches!(
+                            execution_prefix(prefix, queued.qty, Some(queued.value)),
+                            Ok(true)
+                        ) {
+                            Some((queued.qty, Some(queued.value)))
+                        } else {
+                            prefix
+                        }
+                    });
                 if let Err(error) = execution_prefix(prefix, qty, Some(execution.value)) {
                     cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {id}: {error}; retained proven execution baseline"));
                     return;
@@ -3161,15 +3203,10 @@ impl Blofin {
                     // baseline, so later cumulative rows cannot replay its prefix.
                     let previous = self
                         .account
-                        .execution_baseline(&old.fill.order_id)
+                        .execution_baseline(&old.key)
                         .map_or(0.0, |p| p.0);
                     if old.qty > previous {
-                        self.seed_execution_prefix(
-                            cx,
-                            &old.fill.order_id,
-                            old.qty,
-                            Some(old.value),
-                        );
+                        self.seed_execution_prefix(cx, &old.key, old.qty, Some(old.value));
                     }
                 }
                 self.account.startup_executions.push_back(execution);
@@ -3187,25 +3224,24 @@ impl Blofin {
         for order in rows {
             if matches!(order.kind, OrderType::Limit | OrderType::Market)
                 && let Some(source) = sources.get(&order.id)
-                && self.account.execution_baseline(&order.id).is_none()
+                && self
+                    .account
+                    .execution_baseline(&order_execution_key(order))
+                    .is_none()
             {
                 let (qty, value) = source.execution_baseline;
-                self.seed_execution_prefix(cx, &order.id, qty, value);
+                self.seed_execution_prefix(cx, &order_execution_key(order), qty, value);
             }
         }
         let pending = std::mem::take(&mut self.account.startup_executions);
         let mut unknown = HashMap::<String, (f64, f64)>::new();
         for execution in &pending {
-            if self
-                .account
-                .execution_baseline(&execution.fill.order_id)
-                .is_none()
-            {
+            if self.account.execution_baseline(&execution.key).is_none() {
                 let previous = unknown
-                    .get(&execution.fill.order_id)
+                    .get(&execution.key)
                     .map(|&(qty, value)| (qty, Some(value)));
                 match execution_prefix(previous, execution.qty, Some(execution.value)) {
-                    Ok(true) => { unknown.insert(execution.fill.order_id.clone(), (execution.qty, execution.value)); }
+                    Ok(true) => { unknown.insert(execution.key.clone(), (execution.qty, execution.value)); }
                     Ok(false) => {}
                     Err(error) => cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: {error}; retained proven execution baseline", execution.fill.order_id)),
                 }
@@ -3220,20 +3256,23 @@ impl Blofin {
         self.account.reporting_started = cx.protocol_now();
         self.account.reporting_started_at = cx.now;
         for execution in pending {
-            if self
-                .account
-                .execution_baseline(&execution.fill.order_id)
-                .is_none()
-            {
+            if self.account.execution_baseline(&execution.key).is_none() {
                 // The bounded tracker may have evicted a queued order while
                 // seeding a large census. Never turn that eviction into a zero prefix.
-                if let Some(source) = sources.get(&execution.fill.order_id) {
+                if let Some(source) = sources.get(&execution.fill.order_id).filter(|source| {
+                    execution.key
+                        == execution_key(&execution.fill.symbol, 0, &execution.fill.order_id)
+                        && cx
+                            .store
+                            .market(&execution.fill.symbol)
+                            .is_some_and(|market| market.id == source.inst_id)
+                }) {
                     let (qty, value) = source.execution_baseline;
-                    self.seed_execution_prefix(cx, &execution.fill.order_id, qty, value);
+                    self.seed_execution_prefix(cx, &execution.key, qty, value);
                 } else {
                     self.seed_execution_prefix(
                         cx,
-                        &execution.fill.order_id,
+                        &execution.key,
                         execution.qty,
                         Some(execution.value),
                     );
@@ -3245,6 +3284,7 @@ impl Blofin {
     }
     fn emit_execution(&mut self, cx: &mut Cx<'_, Pending>, execution: Execution) {
         let Execution {
+            key,
             mut fill,
             qty,
             value,
@@ -3255,24 +3295,21 @@ impl Blofin {
         } = execution;
         let previous = self
             .account
-            .execution_baseline(&fill.order_id)
+            .execution_baseline(&key)
             .unwrap_or((0.0, Some(0.0)));
         if qty <= previous.0 {
             if qty == previous.0 && previous.1.is_none() {
-                self.account
-                    .execution_progress(&fill.order_id, qty, Some(value));
+                self.account.execution_progress(&key, qty, Some(value));
             }
             return;
         }
         let (session_started, _) = self.account.execution_marks(cx.now, cx.protocol_now());
-        let historical = !self.account.execution_is_live(&fill.order_id)
-            && updated > 0.0
-            && updated < session_started;
+        let historical =
+            !self.account.execution_is_live(&key) && updated > 0.0 && updated < session_started;
         // Missing historical quote value cannot prove the suffix price. This
         // observation supplies the quote baseline for subsequent live executions.
         let Some(previous_value) = previous.1 else {
-            self.account
-                .execution_progress(&fill.order_id, qty, Some(value));
+            self.account.execution_progress(&key, qty, Some(value));
             if !historical {
                 cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: missing cumulative quote baseline; cannot recover execution price; refreshed execution baseline", fill.order_id));
             }
@@ -3282,15 +3319,14 @@ impl Blofin {
             execution_prefix(Some((previous.0, Some(previous_value))), qty, Some(value))
         {
             if historical {
-                self.account.historical_execution_floor(&fill.order_id, qty);
+                self.account.historical_execution_floor(&key, qty);
             } else {
                 cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: {error}; retained proven execution baseline", fill.order_id));
             }
             return;
         }
         if historical {
-            self.account
-                .execution_progress(&fill.order_id, qty, Some(value));
+            self.account.execution_progress(&key, qty, Some(value));
             return;
         }
         let prepared = Cursor::seed(previous.0, Some(previous_value))
@@ -3319,10 +3355,10 @@ impl Blofin {
         };
         let next = prepared.next();
         self.account
-            .execution_progress(&fill.order_id, next.quantity(), next.value());
+            .execution_progress(&key, next.quantity(), next.value());
         // Provenance belongs to the bounded prefix, so it survives updates but
         // cannot outlive eviction or a replacement source's state.
-        self.account.observe_live_order(&fill.order_id);
+        self.account.observe_live_order(&key);
         fill.price = prepared.price();
         fill.amount = prepared.amount();
         #[cfg(not(target_arch = "wasm32"))]

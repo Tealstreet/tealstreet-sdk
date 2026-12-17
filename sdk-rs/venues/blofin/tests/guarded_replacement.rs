@@ -398,9 +398,10 @@ fn a_cancel_of_the_stop_while_it_is_replaced_is_refused_visibly() {
 
 #[test]
 fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
-    for reused in [false, true] {
+    for (reused, target_reused) in [(false, false), (true, false), (false, true)] {
         let mut h = Harness::new();
         partly_filled(&mut h);
+        let old_entry = h.e.store().order("12").unwrap().clone();
         let old_projection = h.e.store().order("12__stop_loss").unwrap().clone();
         edit_stop(&mut h, 56000.0);
         let replacement = to_replacement(&mut h);
@@ -420,6 +421,14 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
             replacement.price += 100.0;
             h.e.store_mut().set_orders(vec![replacement]);
         }
+        if target_reused {
+            let mut unrelated = old_entry;
+            unrelated.id = "13".into();
+            unrelated.parent_id = None;
+            unrelated.status = safe_cex_engine::model::OrderStatus::Open;
+            unrelated.client_order_id = Some("unrelated".into());
+            h.e.store_mut().set_orders(vec![unrelated]);
+        }
         // A screen still showing the original cancels it by its old id.
         h.handle(
             h.now,
@@ -429,6 +438,21 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
             }),
         );
         h.collect();
+        if target_reused {
+            assert!(
+                h.pending
+                    .iter()
+                    .all(|request| !request.url.ends_with("/cancel-batch-orders"))
+            );
+            assert!(
+                h.failures
+                    .last()
+                    .unwrap()
+                    .message
+                    .contains("verify the restored cancel target")
+            );
+            continue;
+        }
         let cancel = h.take("cancel-batch-orders");
         assert!(
             cancel.body.as_deref().unwrap().contains("\"13\""),

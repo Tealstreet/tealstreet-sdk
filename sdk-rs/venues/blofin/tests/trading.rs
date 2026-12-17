@@ -3402,6 +3402,103 @@ fn conditional_can_reuse_a_terminal_ordinary_display_id() {
 }
 
 #[test]
+fn whole_native_cancel_takes_precedence_over_a_projected_leg() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    seed_distinct_bracket(&mut h, 91, 55000, 4);
+    h.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["91".into(), "91__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
+    );
+    assert!(
+        h.pending
+            .iter()
+            .all(|request| !request.url.ends_with("/order-tpsl"))
+    );
+    assert_eq!(
+        h.e.store().order("91__stop_loss").unwrap().status,
+        safe_cex_engine::model::OrderStatus::Canceled
+    );
+}
+
+#[test]
+fn contradictory_placement_envelope_creates_no_cancel_route() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    place(
+        &mut h,
+        r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":54000}]"#,
+    );
+    h.reply(
+        "batch-orders",
+        r#"{"code":"1","data":[{"orderId":"191","code":"0"}]}"#,
+    );
+    h.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["191".into()],
+        }),
+    );
+    h.collect();
+    assert!(
+        h.pending
+            .iter()
+            .all(|request| !request.url.ends_with("/cancel-batch-orders"))
+    );
+}
+
+#[test]
+fn foreign_terminal_fill_prefix_does_not_hide_a_new_order_in_either_feed() {
+    for rest in [false, true] {
+        let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+        let mut eth = instruments["data"][0].clone();
+        eth["instId"] = "ETH-USDT".into();
+        eth["baseCurrency"] = "ETH".into();
+        instruments["data"].as_array_mut().unwrap().push(eth);
+        let mut h = Harness::with_instruments(&instruments.to_string());
+        h.open_private();
+        h.seed();
+        seed_order(&mut h, "91", "");
+        h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"91","filledSize":"4","averagePrice":"60000","state":"filled"}]}"#);
+        assert_eq!(
+            h.e.store().order("91").unwrap().status,
+            safe_cex_engine::model::OrderStatus::Closed
+        );
+        h.e.store_mut().remove_orders(&["91"]);
+        let eth = r#"{"instId":"ETH-USDT","orderId":"91","orderCategory":"normal","orderType":"limit","side":"buy","size":"4","price":"60000","state":"live"}"#;
+        if rest {
+            h.handle(10_000.0, Event::TimerFired { timer: h.tick });
+            h.collect();
+            h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+            h.reply("balances", r#"{"code":"0","data":[]}"#);
+            h.reply(
+                "orders-pending",
+                &format!(r#"{{"code":"0","data":[{eth}]}}"#),
+            );
+            h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+            h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+            h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+        } else {
+            h.ws(&format!(
+                r#"{{"arg":{{"channel":"orders"}},"data":[{eth}]}}"#
+            ));
+        }
+        assert_eq!(h.e.store().order("91").unwrap().symbol, "ETHUSDT");
+    }
+}
+
+#[test]
 fn raw_cancel_prefers_live_stop_and_accepts_both_legs_retained() {
     for live_stop in [true, false] {
         let mut h = Harness::new();
@@ -3553,6 +3650,9 @@ fn delayed_cancel_ack_cannot_cancel_a_reoccupied_projection() {
     let stop = h.e.store().order("91__stop_loss").unwrap();
     assert_eq!(stop.symbol, "ETHUSDT");
     assert_eq!(stop.status, safe_cex_engine::model::OrderStatus::Open);
+    h.e.store_mut().remove_orders(&["91__stop_loss"]);
+    h.ws(btc);
+    assert!(h.e.store().order("91__stop_loss").is_none());
 }
 
 #[test]
