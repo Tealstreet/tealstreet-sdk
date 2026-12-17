@@ -367,6 +367,11 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
 - **The lease renews only while this process can maintain**: a frame notes the lease only when the settings read is
   current, so with reads failing or the stream down it lapses after its frame window and a device that can maintain
   takes over.
+- **The gate reaches the maintainer through `cliAutoStopHost`** (`auto-stop/index.ts`, set in `repl.ts`): an answered
+  Auto SL entry and the stop it carried are recorded as Auto SL's (`noteOwnEntry`), a trader's size-less stop takes the
+  side's Full slot before it is sent and hands it back on a definitive refusal (`takeFullSlot` / `restoreFullSlot`),
+  and an opening algo on an Auto SL side is priced at the side's frozen max loss (`algoStart`), refused while settings
+  are behind or a takeover read is out. Outside the REPL there is no driver: algos on such a side are refused.
 - **Which stops are Auto SL's is sent to the server** (`writeAutoStopOwned`, the crate's `takeOwnedRecord`): a stop
   the venue cannot tag (Bybit's Full slot) is Auto SL's only by that record, merged as a set. Only what changed since
   the last call travels, and each change is sent once, in turn; a failed one stays at the head for the next run.

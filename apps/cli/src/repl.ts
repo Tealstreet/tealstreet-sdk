@@ -136,7 +136,7 @@ import {
   stopEnforcedRiskRefresh,
 } from './enforced-risk-settings';
 import { cmdWebhookClaim, cmdWebhookRelease, cmdWebhookStatus } from './listener/webhook-repl';
-import { autoStopActive, startAutoStop, stopAutoStop, tightenThenAdmitAutoStop } from './auto-stop';
+import { cliAutoStopHost, startAutoStop, stopAutoStop } from './auto-stop';
 import { runAutoStopCommand, runRiskCommand } from './auto-stop/commands';
 import { cmdClientsList, cmdClientsRevoke } from './listener/clients';
 import { cmdHookList, cmdHookCreate, cmdHookRevoke, cmdHookRotate, cmdHookShow } from './listener/hook-repl';
@@ -206,7 +206,7 @@ setCliEnforcedRiskHost({
     (session.currentExchange === exchange ? session.currentAccountName || undefined : undefined),
   report: (message) => adapter.printWarning(message),
   // Auto SL (TEAL-751): where the REPL's maintainer governs a side, its openings are tightened, then admitted
-  autoStop: { active: autoStopActive, tightenThenAdmit: tightenThenAdmitAutoStop },
+  autoStop: cliAutoStopHost,
 });
 
 let promptConfig: PromptConfig = PROMPT_PRESETS.default;

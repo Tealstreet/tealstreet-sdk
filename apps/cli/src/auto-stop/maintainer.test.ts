@@ -1338,6 +1338,52 @@ describe('Auto SL frozen write size (review of #11883, beotin #5)', () => {
   });
 });
 
+describe('Auto SL gate hooks (reviews of #4355 at c107c54, S7/A2, S8/A3, A9)', () => {
+  it('records an answered own entry in the core and sends the ownership change at once', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    const noteOwnEntry = vi.fn(() => {
+      ownedRecorded = { entries: { main: { 'e-1': 1 } } };
+    });
+    (crate.core as { noteOwnEntry?: unknown }).noteOwnEntry = noteOwnEntry;
+    driver.noteOwnEntry(venue.exchange, 'main', {
+      symbol: 'BTCUSDT',
+      side: 'long',
+      trigger: 59_000,
+      restless: true,
+      entryIds: ['e-1'],
+      mayBePlaced: true,
+    });
+    await driver.idle();
+    expect(noteOwnEntry).toHaveBeenCalledWith(expect.objectContaining({ account: 'main', entryIds: ['e-1'] }));
+    expect(ownedSent).toContainEqual({ entries: { main: { 'e-1': 1 } } });
+  });
+
+  it('refuses an opening algo while the takeover read is out, and asks the core otherwise', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const algoStart = vi.fn(() => ({ kind: 'admit' }) as never);
+    (crate.core as { algoStart?: unknown }).algoStart = algoStart;
+    holdReads = true;
+    driver.start();
+    await run(1_000);
+    expect(leases.standing('main')).toBe('holder');
+    const input = { input: {} as never, sendId: 's-1' } as never;
+    expect(driver.algoStart(venue.exchange, 'main', input)).toEqual({
+      kind: 'refused',
+      message: expect.stringMatching(/taking over/),
+    });
+    expect(algoStart).not.toHaveBeenCalled();
+    holdReads = false;
+    readSeq = sentSeq;
+    await run(4_000);
+    await driver.idle();
+    expect(driver.algoStart(venue.exchange, 'main', input)).toEqual({ kind: 'admit' });
+    expect(algoStart).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('Auto SL takeover settle (review of #4355)', () => {
   it('waits for a frame after the settle before the first write, with a bounded fallback', async () => {
     driver.start();

@@ -4,7 +4,7 @@
 // old login's socket is still up) and builds it again for the new user.
 
 import type { ExchangeLike, RelaySocket } from '@tealstreet/cli-core';
-import type { CliAutoStopAdmitRequest } from '@tealstreet/cli-core/src/order/enforcedRisk/host';
+import type { CliAutoStopAdmitRequest, CliAutoStopHost } from '@tealstreet/cli-core/src/order/enforcedRisk/host';
 import { getProxyTokenFromConfig } from '../auth';
 import {
   enforcedRiskSettingsBehindPush,
@@ -183,3 +183,18 @@ export const autoStopSessionStatus = (): AutoStopSessionStatus => {
 
 /** After `autosl off` or a login: look at the settings and accounts now rather than at the next tick. */
 export const syncAutoStop = (): void => session?.driver.sync();
+
+/** The gate's Auto SL host (`setCliEnforcedRiskHost`'s `autoStop`): every call goes to this session's driver. */
+export const cliAutoStopHost: CliAutoStopHost = {
+  active: autoStopActive,
+  tightenThenAdmit: tightenThenAdmitAutoStop,
+  noteOwnEntry: (exchange, account, answer) => session?.driver.noteOwnEntry(exchange, account, answer),
+  takeFullSlot: (exchange, account, symbol, side) =>
+    session?.driver.takeFullSlot(exchange, account, symbol, side) ?? { taken: [] },
+  restoreFullSlot: (exchange, account, ids) => session?.driver.restoreFullSlot(exchange, account, ids),
+  algoStart: (exchange, account, input) =>
+    session?.driver.algoStart(exchange, account, input) ?? {
+      kind: 'refused',
+      message: 'Not started. Auto stop loss runs only in the interactive CLI.',
+    },
+};

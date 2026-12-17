@@ -11,13 +11,19 @@ import { cliLedgerOf, sentBracketsOf } from '@tealstreet/cli-core/src/order/enfo
 import {
   callEnforcedRisk,
   type CliAdmitOutcome,
+  type CliAlgoStartInput,
+  type CliAlgoStartOutcome,
   type CliGateBase,
   type CliGateOrder,
   type EnforcedRiskModeSettings,
   type EnforcedRiskPlannedStops,
 } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 import type { ExchangeAccountConfig, ExchangeLike } from '@tealstreet/cli-core';
-import type { CliAutoStopAdmitRequest } from '@tealstreet/cli-core/src/order/enforcedRisk/host';
+import type {
+  CliAutoStopAdmitRequest,
+  CliAutoStopEntryAnswer,
+  CliTraderFullStopHandoff,
+} from '@tealstreet/cli-core/src/order/enforcedRisk/host';
 import { OrderTimeInForce, OrderType, type Order, type PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type {
   AutoStopAction,
@@ -275,6 +281,14 @@ export interface AutoStopDriver {
    * the device that sends the order whatever its lease standing (TEAL-648, as web); only rounds need the lease.
    */
   tightenThenAdmit<R>(request: CliAutoStopAdmitRequest<R>): Promise<R>;
+  noteOwnEntry(exchange: ExchangeLike, account: string, answer: CliAutoStopEntryAnswer): void;
+  takeFullSlot(exchange: ExchangeLike, account: string, symbol: string, side: AutoStopSide): CliTraderFullStopHandoff;
+  restoreFullSlot(exchange: ExchangeLike, account: string, ids: readonly string[]): void;
+  algoStart(
+    exchange: ExchangeLike,
+    account: string,
+    input: CliGateBase & { readonly input: CliAlgoStartInput; readonly sendId: string },
+  ): CliAlgoStartOutcome;
   /** Resolves once every queued pass has finished (tests). */
   idle(): Promise<void>;
 }
@@ -1160,6 +1174,43 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
   };
 
+  // web's settle: an answered entry and the stop it carried are Auto SL's, sent to the server at once
+  const noteOwnEntry: AutoStopDriver['noteOwnEntry'] = (exchange, account, answer) => {
+    if (!running || !core?.noteOwnEntry || !env.sessionCurrent()) return;
+    core.noteOwnEntry({ account, exchangeName: exchange.name, ...answer, now: now() });
+    captureOwned();
+  };
+  const takeFullSlot: AutoStopDriver['takeFullSlot'] = (exchange, account, symbol, side) => {
+    if (!running || !core?.noteTraderFullStop || !env.sessionCurrent()) return { taken: [] };
+    const answer = core.noteTraderFullStop({
+      account,
+      exchangeName: exchange.name,
+      symbol,
+      side,
+      orders: exchange.store?.orders ?? [],
+      now: now(),
+    });
+    if ('refused' in answer) return { refused: answer.refused.text };
+    captureOwned();
+    return answer;
+  };
+  const restoreFullSlot: AutoStopDriver['restoreFullSlot'] = (_exchange, account, ids) => {
+    if (!running || !core?.restoreOwnAutoStops || !env.sessionCurrent()) return;
+    core.restoreOwnAutoStops({ account, ids, now: now() });
+    captureOwned();
+  };
+  // an opening algo is priced as a direct order: the side's frozen max loss, never mid-takeover or on stale settings
+  const algoStart: AutoStopDriver['algoStart'] = (_exchange, account, input) => {
+    const refused = (message: string): CliAlgoStartOutcome => ({ kind: 'refused', message });
+    if (!running || !core?.algoStart || !env.sessionCurrent())
+      return refused('Not started. Auto stop loss is not running in this CLI session.');
+    if (!env.settingsCurrent())
+      return refused('Not started. Your enforced risk settings are updating. Try again in a moment.');
+    if (tracked.get(account)?.grantReadSeq !== undefined)
+      return refused('Not started. Auto stop loss is taking over this account. Try again in a moment.');
+    return core.algoStart({ ...input, at: now() });
+  };
+
   async function tightenThenAdmit<R>({ exchange, account, inputOf, apply }: CliAutoStopAdmitRequest<R>): Promise<R> {
     if (!running || !core) throw new Error('auto stop loss is not running in this CLI session');
     const first = inputOf();
@@ -1299,6 +1350,10 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }),
     active,
     tightenThenAdmit,
+    noteOwnEntry,
+    takeFullSlot,
+    restoreFullSlot,
+    algoStart,
     idle: async () => {
       for (;;) {
         const current = chain;
