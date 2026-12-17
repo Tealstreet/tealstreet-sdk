@@ -32,6 +32,7 @@ const pageEngine = (
   {
     detail = {},
     elapseMs = 0,
+    engineElapseMs = 0,
     wallStepMs = 0,
     resendHangs = false,
     publicDataOnly = true,
@@ -39,6 +40,7 @@ const pageEngine = (
   }: {
     detail?: Record<string, unknown>;
     elapseMs?: number;
+    engineElapseMs?: number;
     wallStepMs?: number;
     resendHangs?: boolean;
     publicDataOnly?: boolean;
@@ -49,6 +51,7 @@ const pageEngine = (
   const waits: number[] = [];
   let now = 1_000_000;
   let wall = 2_000_000_000_000;
+  let engineNow = 5_000_000;
   const timers: (() => void)[] = [];
   vi.spyOn(performance, 'now').mockImplementation(() => now);
   vi.spyOn(Date, 'now').mockImplementation(() => wall);
@@ -59,6 +62,7 @@ const pageEngine = (
       waits.push(timeoutMs);
       now += elapseMs;
       wall += wallStepMs;
+      engineNow += engineElapseMs;
       onSend?.(value);
       const failed = sends.filter((sent) => sent === op).length <= failures;
       if (!failed && resendHangs) return '[]';
@@ -88,6 +92,7 @@ const pageEngine = (
   exchanges.push(value);
   Object.assign(value as unknown as Record<string, unknown>, {
     capabilityRecord: JSON.parse(engineCapabilities('binance')),
+    engineNow: () => engineNow,
     host: {
       command: (command: unknown, options?: unknown) => host.command(command as never, options as never),
       dispose: () => {},
@@ -95,7 +100,15 @@ const pageEngine = (
     },
   });
   return {
-    exchange: value as unknown as { command: (command: Record<string, unknown>) => Promise<unknown> },
+    // The page candle source states its own deadline; a worker-served read does not.
+    exchange: {
+      command: (command: Record<string, unknown>, options: { timeoutMs?: number } = { timeoutMs: 5_000 }) =>
+        (
+          value as unknown as {
+            command: (command: Record<string, unknown>, options: { timeoutMs?: number }) => Promise<unknown>;
+          }
+        ).command(command, options),
+    },
     sends,
     waits,
     expireTimers: () => timers.splice(0).forEach((fire) => fire()),
@@ -237,5 +250,39 @@ describe('a read lost to a tunnel disconnect', () => {
     });
     expect(sends).toEqual(['fetchFills']);
     expect(captureException).not.toHaveBeenCalled();
+  });
+
+  it('does not resend a read whose caller states no deadline of its own', async () => {
+    const { exchange, sends } = pageEngine(1);
+    await expect(exchange.command({ op: 'fetchCandles' }, {})).rejects.toMatchObject({ message: DISCONNECT });
+    expect(sends).toEqual(['fetchCandles']);
+    expect(captureException).toHaveBeenCalledOnce();
+  });
+
+  it("measures elapsed time on the host's own clock too", async () => {
+    const { exchange, sends } = pageEngine(1, DISCONNECT, { engineElapseMs: 4_500 });
+    await expect(exchange.command({ op: 'fetchCandles' })).rejects.toMatchObject({ message: DISCONNECT });
+    expect(sends).toEqual(['fetchCandles']);
+    expect(captureException).toHaveBeenCalledOnce();
+  });
+});
+
+describe('a rejection whose fields cannot be read', () => {
+  it('reaches the caller unchanged', async () => {
+    setWasmEngineLoader(() => new Promise(() => {}));
+    const value = new RustEngineExchange('binance', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+    exchanges.push(value);
+    const rejection = new Error('order serializer failed');
+    Object.defineProperty(rejection, 'kind', {
+      get() {
+        throw new Error('kind getter');
+      },
+    });
+    Object.assign(value as unknown as Record<string, unknown>, {
+      capabilityRecord: JSON.parse(engineCapabilities('binance')),
+      host: { command: () => Promise.reject(rejection), dispose: () => {}, flush: () => {} },
+    });
+    const command = (value as unknown as { command: (c: { op: string }, o: object) => Promise<unknown> }).command;
+    await expect(command({ op: 'placeOrders' }, { timeoutMs: 5_000 })).rejects.toBe(rejection);
   });
 });

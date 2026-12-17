@@ -560,17 +560,22 @@ const TRANSIENT_READ_OPS: ReadonlySet<string> = new Set([
 /**
  * A listed read whose tunnel socket closed before any answer (TEAL-820, EVS): one close fails
  * every read in flight on it, so the read is sent once more on the reconnected tunnel.
- * Only the host's untyped transport text, classified network with no venue evidence, qualifies.
+ * Only the host's untyped transport text, classified network with no venue evidence, qualifies;
+ * an error whose fields cannot be read safely does not.
  */
 const isReadLostToDisconnect = (op: string, error: unknown): boolean => {
-  const classified = classifiedError(error);
-  return (
-    TRANSIENT_READ_OPS.has(op) &&
-    classified?.kind === 'network' &&
-    classified.venueCode === undefined &&
-    isTransportFailure(classified) &&
-    (error as { message?: unknown }).message === 'HTTP transport request failed (cause: disconnect)'
-  );
+  if (!TRANSIENT_READ_OPS.has(op)) return false;
+  try {
+    const classified = classifiedError(error);
+    return (
+      classified?.kind === 'network' &&
+      classified.venueCode === undefined &&
+      isTransportFailure(classified) &&
+      (error as { message?: unknown }).message === 'HTTP transport request failed (cause: disconnect)'
+    );
+  } catch {
+    return false;
+  }
 };
 /** A resend with less of its caller's wait left than this cannot outlast a tunnel reconnect. */
 const DISCONNECT_RESEND_MIN_MS = 1_000;
@@ -3509,8 +3514,8 @@ export class RustEngineExchange extends BaseExchange {
     // Unreported: the account has nothing to read, which is not an error the user caused.
     if (this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(op))
       return Promise.reject(notReadOnPublicData(op));
-    const budgetMs = timeoutMs ?? this.commandTimeoutMs;
-    const deadlineAt = performance.now() + budgetMs;
+    // Both clocks at the first handoff: the host enforces its own, which an explicit transport owns.
+    let firstHandoff: { monotonic: number; engine: number } | undefined;
     const send = async (wire: { op: string; [field: string]: unknown }, resend = false): Promise<T> => {
       if (resend && this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(op)) throw notReadOnPublicData(op);
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(op);
@@ -3537,8 +3542,14 @@ export class RustEngineExchange extends BaseExchange {
         throw error;
       }
       // One caller deadline covers both sends; the resend gets what is left of it at handoff.
-      const waitMs = resend ? Math.floor(Math.min(budgetMs, deadlineAt - performance.now())) : timeoutMs;
-      if (resend && !(waitMs! >= DISCONNECT_RESEND_MIN_MS)) throw RESEND_EXPIRED;
+      let waitMs = timeoutMs;
+      if (resend) {
+        const elapsedMs = firstHandoff
+          ? Math.max(performance.now() - firstHandoff.monotonic, this.engineNow() - firstHandoff.engine, 0)
+          : NaN;
+        waitMs = Math.floor(timeoutMs! - elapsedMs);
+        if (!(waitMs >= DISCONNECT_RESEND_MIN_MS && waitMs <= timeoutMs!)) throw RESEND_EXPIRED;
+      } else firstHandoff = { monotonic: performance.now(), engine: this.engineNow() };
       const options = {
         ...(assertCurrent ? { assertCurrent } : {}),
         ...(timing ? { onStage: timing.mark } : {}),
@@ -3550,7 +3561,9 @@ export class RustEngineExchange extends BaseExchange {
       try {
         return await send(command);
       } catch (error) {
-        if (!isReadLostToDisconnect(op, error) || this.isDisposed) throw error;
+        // Only a caller that states its own deadline (the page candle source) gets a resend: a
+        // worker-served read cannot see its mirror's wait, which may already have ended.
+        if (timeoutMs === undefined || !isReadLostToDisconnect(op, error) || this.isDisposed) throw error;
         // A plain copy whose op is still the admitted read; serialization runs no caller code later.
         let wire: { op: string; [field: string]: unknown };
         try {
@@ -3564,9 +3577,13 @@ export class RustEngineExchange extends BaseExchange {
         } catch (resendError) {
           // Too little time left, or a shortened wait expiring before the engine's own request
           // budget (ED8): the read is still the one lost to the disconnect, not a wedged engine.
-          if (resendError === RESEND_EXPIRED || (resendError as { code?: unknown })?.code === 'COMMAND_TIMEOUT')
-            throw error;
-          throw resendError;
+          let hostTimeout = resendError === RESEND_EXPIRED;
+          try {
+            hostTimeout ||= (resendError as { code?: unknown })?.code === 'COMMAND_TIMEOUT';
+          } catch {
+            /* An unreadable resend failure is reported as itself. */
+          }
+          throw hostTimeout ? error : resendError;
         }
       }
     } catch (error) {
