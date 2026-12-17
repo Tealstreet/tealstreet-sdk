@@ -330,6 +330,7 @@ struct AmendCheck {
     /// The native id field and value naming the order in the read.
     key: (&'static str, String),
     inst_id: String,
+    algo_alias: String,
     /// Native fields and the values they must now read.
     fields: Vec<(&'static str, f64)>,
     /// Native text fields and the values they must now read, such as a leg's trigger type.
@@ -349,11 +350,30 @@ impl AmendCheck {
         }
         let id = self.key.1.as_str();
         match self.key.0 {
-            "tpslId" => source.tpsl_id == id,
+            "tpslId" => {
+                source.tpsl_id == id && compatible_algo_alias(&self.algo_alias, &source.algo_id)
+            }
             "algoId" => source.algo_id == id,
             _ => source.order_id == id && source.tpsl_id.is_empty() && source.algo_id.is_empty(),
         }
     }
+}
+
+fn compatible_algo_alias(expected: &str, reported: &str) -> bool {
+    expected.is_empty() || reported.is_empty() || expected == reported
+}
+
+fn require_preserved_stop_source(source: Option<&account::Source>) -> Result<(), String> {
+    if source
+        .and_then(|source| Blofin::reported_trigger(&source.sl_type))
+        .is_none()
+    {
+        return Err(
+            "The BloFin stop-loss trigger source needs to load before the order can be replaced"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// A stored row as a proven native edit leaves it.
@@ -1983,6 +2003,7 @@ impl Blofin {
                 order_id: order.id.clone(),
                 key,
                 inst_id: source.inst_id.clone(),
+                algo_alias: source.algo_id.clone(),
                 fields,
                 texts,
                 rows,
@@ -2000,7 +2021,11 @@ impl Blofin {
             .as_mut()
             .and_then(|active| active.job.terminal_amend_source.as_mut())
             && known.same_native_order(source)
+            && compatible_algo_alias(&known.algo_id, &source.algo_id)
         {
+            if known.algo_id.is_empty() {
+                known.algo_id.clone_from(&source.algo_id);
+            }
             known.absorb_newer_references(source);
         }
     }
@@ -2216,6 +2241,34 @@ impl Blofin {
         cx.store.invalidate_order_snapshots();
         true
     }
+    fn publish_terminal_amend(&mut self, cx: &mut Cx<'_, Pending>, check: &AmendCheck) {
+        let ids: Vec<_> = self
+            .account
+            .sources
+            .iter()
+            .filter(|(_, source)| check.names_source(source))
+            .filter_map(|(id, _)| {
+                let order = cx.store.order(id)?;
+                (cx.store.market(&order.symbol)?.id == check.inst_id).then(|| id.clone())
+            })
+            .collect();
+        for id in ids {
+            self.remember_terminal(&id);
+            self.account.amend_fences.remove(&id);
+            self.account.source_written.remove(&id);
+            self.account.sources.remove(&id);
+            cx.store.update_order(&id, |order| {
+                if !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                    if let Some(proven) = check.rows.iter().find(|row| row.id == id) {
+                        order.price = proven.price;
+                    }
+                    order.status = OrderStatus::Closed;
+                    order.last_update = cx.now;
+                }
+            });
+        }
+    }
+
     /// An amend-tpsl that removes one leg of a two-leg tpsl order, when that is the whole cancel.
     fn single_leg_amend(
         cx: &Cx<'_, Pending>,
@@ -2376,12 +2429,8 @@ impl Blofin {
                 "The BloFin trigger’s details need to load before it can be replaced".into(),
             );
         }
-        if order.kind == OrderType::Conditional
-            && source.is_some_and(|source| {
-                source.sl > 0.0 && Self::reported_trigger(&source.sl_type).is_none()
-            })
-        {
-            return Err("The BloFin stop-loss trigger source needs to load before the entry can be replaced".into());
+        if order.kind == OrderType::Conditional && source.is_some_and(|source| source.sl > 0.0) {
+            require_preserved_stop_source(source)?;
         }
         if let Some(price) = price {
             positive(num::adjust(price, m.precision.price), "amend price")?;
@@ -2570,6 +2619,11 @@ impl Blofin {
                             {
                                 return Err(CALLER_ID_MERGED.into());
                             }
+                            if opposite.kind == OrderType::StopLoss {
+                                require_preserved_stop_source(
+                                    self.account.sources.get(&opposite.id),
+                                )?;
+                            }
                             p.protection
                                 .merge_leg(opposite, self.account.sources.get(&opposite.id));
                             cancel_ids.push(opposite.id.clone());
@@ -2609,6 +2663,7 @@ impl Blofin {
                         ));
                     }
                     let mut preserved = Vec::new();
+                    let mut blocked_fallback = None;
                     let mut seen = HashSet::new();
                     for id in &ids {
                         let real = id.split("__").next().unwrap_or(id);
@@ -2631,6 +2686,14 @@ impl Blofin {
                                     && matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
                             }) {
                                 if seen.insert(sibling.id.clone()) {
+                                    if sibling.kind == OrderType::StopLoss
+                                        && let Err(error) = require_preserved_stop_source(
+                                            self.account.sources.get(&sibling.id),
+                                        )
+                                    {
+                                        blocked_fallback = Some(error);
+                                        continue;
+                                    }
                                     let size = (sibling.amount <= 0.0).then_some(0.0);
                                     job.replacing_stop = Some((
                                         sibling.id.clone(),
@@ -2649,7 +2712,20 @@ impl Blofin {
                         }
                     }
                     let targets = self.cancel_targets(cx, &ids)?;
-                    let amend = Self::single_leg_amend(cx, &ids, &targets, !preserved.is_empty());
+                    let amend = Self::single_leg_amend(
+                        cx,
+                        &ids,
+                        &targets,
+                        !preserved.is_empty() || blocked_fallback.is_some(),
+                    );
+                    if let Some(error) = blocked_fallback {
+                        let Some((step, verify)) = amend else {
+                            return Err(error);
+                        };
+                        job.amend_verify = Some(verify);
+                        job.steps.push_back(step);
+                        return Ok(job);
+                    }
                     Self::add_cancels(&mut job, targets);
                     self.add_placements(&mut job, preserved)?;
                     // Preserve the existing native fast path and its cancel/re-place
@@ -3576,6 +3652,9 @@ impl Blofin {
             });
             return match readback {
                 Ok(terminal_proof) => {
+                    if terminal_proof {
+                        self.publish_terminal_amend(cx, check);
+                    }
                     if terminal_proof || request.step.path == TPSL_HISTORY {
                         self.reconcile_orders(cx);
                     }
@@ -3617,6 +3696,15 @@ impl Blofin {
         }
         if let Effect::VerifyTpsl { tpsl_id, kept, .. } = &request.step.effect {
             if !tpsl_keeps_leg(&response, tpsl_id, *kept) {
+                if active.job.amend_fallback.is_empty() {
+                    self.reconcile_orders(cx);
+                    return self.end(
+                        cx,
+                        active,
+                        current,
+                        VenueError::new("BloFin did not confirm the TP/SL edit; check Open Orders"),
+                    );
+                }
                 let fallback = std::mem::take(&mut active.job.amend_fallback);
                 for step in fallback.into_iter().rev() {
                     active.job.steps.push_front(step);
@@ -4182,7 +4270,7 @@ impl Blofin {
                     )],
                 );
                 // Only a definite refusal falls back; one that may have landed must not stack a cancel.
-                if !definite_refusal(&error) {
+                if !definite_refusal(&error) || job.amend_fallback.is_empty() {
                     return Err(error);
                 }
                 let fallback = std::mem::take(&mut job.amend_fallback);
@@ -4397,6 +4485,7 @@ fn verify_amend(
         row.id(key) == id.as_str()
             && (row.inst_id.is_empty() || row.inst_id == expected.inst_id.as_str())
             && (*key != "orderId" || (row.tpsl_id.is_empty() && row.algo_id.is_empty()))
+            && (*key != "tpslId" || compatible_algo_alias(&expected.algo_alias, &row.algo_id))
     };
     let row = match &reply.data {
         OneOrMany::One(row) => Some(row).filter(matches),

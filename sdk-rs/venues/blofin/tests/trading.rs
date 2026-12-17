@@ -2,7 +2,7 @@
 mod support;
 mod trusted;
 use safe_cex_engine::model::PlaceOrderOpts;
-use safe_cex_engine::{Action, Command, Event, Notice};
+use safe_cex_engine::{Action, Command, Event, Method, Notice};
 use support::*;
 fn place(h: &mut Harness, raw: &str) {
     let orders: Vec<PlaceOrderOpts> = serde_json::from_str(raw).unwrap();
@@ -2670,5 +2670,57 @@ fn opening_triggers_still_validate_their_shape() {
             !h.pending.iter().any(|r| r.url.contains("order-algo")),
             "{refused}"
         );
+    }
+}
+
+#[test]
+fn adding_or_removing_a_whole_position_take_profit_keeps_an_unknown_source_stop_intact() {
+    for removing in [false, true] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let tp = if removing {
+            r#","tpTriggerPrice":"65000","tpTriggerPriceType":"mark""#
+        } else {
+            ""
+        };
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","state":"live"{tp}}}]}}"#));
+        h.requests.clear();
+        if removing {
+            h.handle(
+                1.0,
+                Event::Command(Command::CancelOrders {
+                    command: 7,
+                    ids: vec!["91__take_profit".into()],
+                }),
+            );
+            h.collect();
+        } else {
+            place(
+                &mut h,
+                r#"[{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":65000}]"#,
+            );
+        }
+        if removing {
+            h.reply(
+                "amend-tpsl",
+                r#"{"code":"102014","msg":"amend refused","data":null}"#,
+            );
+            assert!(
+                h.requests
+                    .iter()
+                    .all(|(method, path)| *method == Method::Get || path.contains("amend-tpsl"))
+            );
+        } else {
+            assert!(h.requests.iter().all(|(method, _)| *method == Method::Get));
+            assert!(
+                h.failures
+                    .last()
+                    .unwrap()
+                    .message
+                    .contains("stop-loss trigger source")
+            );
+        }
+        assert!(h.e.store().order("91__stop_loss").is_some());
     }
 }

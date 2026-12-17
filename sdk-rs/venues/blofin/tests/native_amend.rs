@@ -1662,6 +1662,10 @@ fn a_read_back_that_never_shows_the_edit_is_unconfirmed_after_bounded_reads() {
 /// edit is called unconfirmed.
 fn tpsl_edit_leaves_pending(h: &mut Harness) -> safe_cex_engine::HttpRequest {
     bracket(h);
+    tpsl_edit_history_read(h)
+}
+
+fn tpsl_edit_history_read(h: &mut Harness) -> safe_cex_engine::HttpRequest {
     amend(h, OrderType::StopLoss, Some(56000.0), None);
     h.reply(
         "amend-tpsl",
@@ -2362,4 +2366,68 @@ fn a_conditional_with_unknown_attached_stop_source_is_not_canceled_for_an_edit()
             .contains("stop-loss trigger source")
     );
     assert!(!destructive(&h));
+}
+
+#[test]
+fn tpsl_readback_accepts_an_omitted_alias_and_rejects_a_conflicting_alias() {
+    for alias in ["", r#","algoId":"foreign""#] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(&BRACKET_FRAME.replace(r#""tpslId":"500""#, r#""tpslId":"500","algoId":"A1""#));
+        amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+        h.reply(
+            "amend-tpsl",
+            r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
+        );
+        let detail = format!(
+            r#"{{"code":"0","data":[{{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"last","state":"live"{alias}}}]}}"#
+        );
+        if alias.is_empty() {
+            h.reply("orders-tpsl-pending", &detail);
+            assert!(done(&h));
+        } else {
+            for _ in 0..3 {
+                h.reply("orders-tpsl-pending", &detail);
+                fire_next_timer(&mut h);
+            }
+            h.reply("orders-tpsl-history", &detail);
+            assert!(!done(&h));
+            assert!(failure(&h).unwrap().message.contains("is not listed"));
+        }
+    }
+}
+
+#[test]
+fn terminal_proof_fences_a_stale_open_census() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.reply(
+        "order-detail",
+        &FILLED_AT_60000.replace("60000.0", "61000.0"),
+    );
+    assert!(done(&h));
+    let order = stored(&h, "12");
+    assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Closed);
+    assert_eq!(order.price, 61000.0);
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","size":"10","price":"60000","state":"live"}]}"#);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    assert!(h.e.store().order("12").is_none());
+}
+
+#[test]
+fn a_foreign_terminal_alias_cannot_override_the_known_stop_source() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(&BRACKET_FRAME.replace(r#""tpslId":"500""#, r#""tpslId":"500","algoId":"A1""#));
+    let read = tpsl_edit_history_read(&mut h);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","slTriggerPriceType":"last","state":"effective"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","algoId":"foreign","slTriggerPriceType":"mark","state":"effective"}]}"#);
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"last","state":"effective"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h));
 }

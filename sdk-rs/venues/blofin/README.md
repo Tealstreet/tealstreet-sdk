@@ -128,8 +128,10 @@ trigger shape/provenance checks remain in the venue driver. Unknown
 stored protection references normalize to the TS default `last`.
 Standalone and conditional attached stop losses default to mark when the caller
 omits a trigger source. Explicit TP/SL sources are sent for standalone stops
-and entry brackets. Cancel-and-replace of a conditional entry requires a known
-source for its attached stop loss.
+and entry brackets. Cancel-and-replace that preserves a conditional entry’s
+attached stop or a whole-position stop requires its known trigger source.
+The in-place TP removal can still run when its cancel-and-replace fallback
+cannot preserve the stop.
 Order snapshots and private stream rows publish venue-reported sources. Partial
 private updates inherit the known leg fields for the same native order. A
 protective edit copies verified sources into the store. Newer conflicting
