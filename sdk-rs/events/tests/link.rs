@@ -172,6 +172,32 @@ fn a_state_frame_needs_its_stream_identity() {
 }
 
 #[test]
+fn the_structured_epoch_binds_the_link_not_every_v1_producer() {
+    // NX's delivery fixtures and other producers keep any v1 id as an epoch.
+    let mut event = positions(T1::Absent);
+    event.meta.stream.as_mut().unwrap().epoch = Some("box01-boot1-1".into());
+    event.validate().unwrap();
+    assert_eq!(state(event.clone()).validate(), Err(Invalid::Stream));
+    event.meta.class = EventClass::Transition;
+    let stream = event.meta.stream.as_mut().unwrap();
+    stream.seq = Some(1);
+    event.body = AccountBody::OrderCancelled {
+        t0: tealstreet_events::v1::OrderCancelledT0 {
+            symbol: "BTCUSDT".into(),
+            side: tealstreet_events::v1::OrderSide::Buy,
+            cause: tealstreet_events::v1::CancelCause::User,
+        },
+    };
+    event.validate().unwrap();
+    let batch = |event: AccountEventV1| BoxFrame::Events {
+        events: vec![event],
+    };
+    assert_eq!(batch(event.clone()).validate(), Err(Invalid::Stream));
+    event.meta.stream.as_mut().unwrap().epoch = Some("exchange-01:3f0c:1".into());
+    batch(event).validate().unwrap();
+}
+
+#[test]
 fn owner_epoch_is_an_explicit_key_even_when_null() {
     let mut wire = serde_json::to_value(state(positions(T1::Absent))).unwrap();
     wire["envelope"]["stream"]
@@ -316,6 +342,22 @@ fn interest_may_name_transition_kinds_instead_of_a_stream() {
         serde_json::from_value::<HubFrame>(both).is_err(),
         "exactly one selector, never one silently winning"
     );
+    for nulled in [
+        json!({"stream":"positions","kinds":null}),
+        json!({"kinds":["fill"],"stream":null}),
+        json!({"stream":null}),
+        json!({"kinds":null}),
+    ] {
+        let mut frame = json!({"type":"interest","owner":OWNER,"account":"*",
+            "cadenceMs":60_000,"t1":true,"leaseMs":120_000});
+        for (key, value) in nulled.as_object().unwrap() {
+            frame[key] = value.clone();
+        }
+        assert!(
+            serde_json::from_value::<HubFrame>(frame).is_err(),
+            "a null selector key is refused: {nulled}"
+        );
+    }
     let additive = json!({"type":"interest","owner":OWNER,"account":"*","stream":"positions",
         "cadenceMs":60_000,"t1":true,"leaseMs":120_000,"later":{"field":1}});
     serde_json::from_value::<HubFrame>(additive)

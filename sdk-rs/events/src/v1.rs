@@ -1557,7 +1557,12 @@ impl EventMeta {
         }
         if let Some(stream) = &self.stream {
             check(
-                stream.epoch.as_deref().is_none_or(valid_epoch),
+                // Any producer's id, as before the link; the link holds box-made
+                // frames to the structured form (`BoxFrame::validate`).
+                stream
+                    .epoch
+                    .as_deref()
+                    .is_none_or(|epoch| valid_id(epoch) || valid_epoch(epoch)),
                 Invalid::Stream,
             )?;
             let transition = self.class == EventClass::Transition;
@@ -1910,13 +1915,28 @@ struct InterestWire {
     owner: String,
     #[serde(with = "any_account")]
     account: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     stream: Option<AccountKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     kinds: Option<Vec<AccountKind>>,
     cadence_ms: u64,
     t1: bool,
     lease_ms: u64,
+}
+
+/// A selector key may be absent, never null: null does not parse.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 impl TryFrom<InterestWire> for Interest {
@@ -2058,6 +2078,15 @@ impl BoxFrame {
                 for event in events.iter().filter(|e| e.body.kind().is_some()) {
                     check(event.meta.class == EventClass::Transition, Invalid::Class)?;
                     event.validate()?;
+                    check(
+                        event
+                            .meta
+                            .stream
+                            .as_ref()
+                            .and_then(|stream| stream.epoch.as_deref())
+                            .is_none_or(valid_epoch),
+                        Invalid::Stream,
+                    )?;
                 }
                 Ok(())
             }
@@ -2069,7 +2098,8 @@ impl BoxFrame {
                 // `ownerEpoch`. An owner-level frame names no epoch and may send null (§6.4).
                 check(
                     envelope.meta.account.is_none()
-                        || stream.epoch.is_some() && stream.owner_epoch.is_some(),
+                        || stream.epoch.as_deref().is_some_and(valid_epoch)
+                            && stream.owner_epoch.is_some(),
                     Invalid::Stream,
                 )
             }
