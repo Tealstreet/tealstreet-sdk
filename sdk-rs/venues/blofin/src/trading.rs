@@ -4623,12 +4623,6 @@ impl Blofin {
                 if unproven {
                     let message = error.clone().unwrap_or_else(|| message.clone());
                     let _ = cx.http_write_unproven(context, message);
-                } else if survivor_only && !refused {
-                    let _ = cx.http_write_fact(
-                        context,
-                        WriteFact::Accepted { order_ids: vec![] },
-                        None,
-                    );
                 } else {
                     let message = error.clone().unwrap_or_default();
                     let _ = cx.http_write_batch(context, &CODES, *count, &items, message, None);

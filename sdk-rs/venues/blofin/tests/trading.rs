@@ -3183,43 +3183,54 @@ fn contradictory_cancel_envelope_does_not_release_restoration() {
 #[test]
 fn survivor_only_restore_does_not_report_unplaced_take_profit() {
     use safe_cex_engine::write_plan::ElementResult;
-    let mut h = Harness::new();
-    h.open_private();
-    h.seed();
-    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
-    place_full_position_tp(&mut h);
-    let cancel = h.take("cancel-tpsl");
-    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","size":"5","state":"live"}]}"#);
-    h.respond(
-        cancel,
-        r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
-    );
-    resume_after(&mut h, 1000.0);
-    let restore = h.take("order-tpsl");
-    let payload: serde_json::Value =
-        serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
-    assert_eq!(payload["size"], "5");
-    assert_eq!(payload["slTriggerPriceType"], "mark");
-    assert!(payload["tpTriggerPrice"].is_null());
-    assert!(
-        h.e.store()
-            .orders()
-            .iter()
-            .all(|order| order.kind != safe_cex_engine::model::OrderType::TakeProfit)
-    );
-    h.respond(
-        restore,
-        r#"{"code":"0","data":{"tpslId":"191","code":"0"}}"#,
-    );
-    let rows = h.failures.last().unwrap().elements.as_ref().unwrap();
-    assert!(
-        rows.iter()
-            .any(|row| matches!(row.result, ElementResult::NotSent { .. }))
-    );
-    assert!(
-        rows.iter()
-            .all(|row| !matches!(row.result, ElementResult::Placed { .. }))
-    );
+    for proven in [true, false] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+        place_full_position_tp(&mut h);
+        let cancel = h.take("cancel-tpsl");
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","size":"5","state":"live"}]}"#);
+        h.respond(
+            cancel,
+            r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
+        );
+        resume_after(&mut h, 1000.0);
+        let restore = h.take("order-tpsl");
+        let payload: serde_json::Value =
+            serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["size"], "5");
+        assert_eq!(payload["slTriggerPriceType"], "mark");
+        assert!(payload["tpTriggerPrice"].is_null());
+        assert!(
+            h.e.store()
+                .orders()
+                .iter()
+                .all(|order| order.kind != safe_cex_engine::model::OrderType::TakeProfit)
+        );
+        h.respond(
+            restore,
+            if proven {
+                r#"{"code":"0","data":{"tpslId":"191","code":"0"}}"#
+            } else {
+                r#"{"code":"0","data":{"tpslId":"191"}}"#
+            },
+        );
+        let failure = h.failures.last().unwrap();
+        assert_eq!(
+            failure.outcome == Some(safe_cex_engine::Outcome::Unknown),
+            !proven
+        );
+        let rows = failure.elements.as_ref().unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row.result, ElementResult::NotSent { .. }))
+        );
+        assert!(
+            rows.iter()
+                .all(|row| !matches!(row.result, ElementResult::Placed { .. }))
+        );
+    }
 }
 
 #[test]
@@ -3368,6 +3379,7 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
             h.respond(first, &reply);
             resume_after(&mut h, 350.0);
         }
+        let mut duplicate_receipt = None;
         for id in 92..101 {
             let restore = h.take("order-tpsl");
             let payload: serde_json::Value =
@@ -3377,6 +3389,9 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
                 (55000 - (id - 91) * 100).to_string()
             );
             assert_eq!(payload["size"], (id - 87).to_string());
+            if id == 92 {
+                duplicate_receipt = Some(payload["clientOrderId"].as_str().unwrap().to_owned());
+            }
             h.respond(
                 restore,
                 &serde_json::json!({"code":"0","data":{"tpslId":(id+100).to_string(),"code":"0"}})
@@ -3410,7 +3425,8 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
             assert!(matches!(&first.result, ElementResult::Placed { .. }));
             assert!(
                 rows.iter()
-                    .any(|row| matches!(row.result, ElementResult::Unknown { .. }))
+                    .find(|row| row.element.client_order_id == duplicate_receipt)
+                    .is_some_and(|row| matches!(row.result, ElementResult::Unknown { .. }))
             );
         } else {
             assert!(matches!(&first.result, ElementResult::Unknown { .. }));
