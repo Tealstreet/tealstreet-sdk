@@ -59,6 +59,13 @@ async fn fixture_with_resting_orders(authenticate: bool, keep_orders: bool) -> F
     let writes = private_writes.clone();
     let proof_rejections = rejected.clone();
     let order_requests = orders.clone();
+    let resting_order = || {
+        json!({
+            "orderId":"loopback-order","category":"linear","symbol":"BTCUSDT",
+            "orderType":"Limit","side":"Buy","positionIdx":0,"qty":"0.001","price":"59999",
+            "orderStatus":"New","cumExecQty":"0","leavesQty":"0.001"
+        })
+    };
     let app = axum::Router::new().route("/ws", axum::routing::get(move |ws: axum::extract::WebSocketUpgrade| {
         let orders = socket_orders.clone();
         let reads = resting_reads.clone();
@@ -71,11 +78,7 @@ async fn fixture_with_resting_orders(authenticate: bool, keep_orders: bool) -> F
                     if socket.send(axum::extract::ws::Message::Text(response.to_string().into())).await.is_err() { break; }
                     if keep_orders && request["args"].as_array().is_some_and(|args| args.iter().any(|arg| arg == "order")) && !orders.lock().unwrap().is_empty() {
                         reads.fetch_add(1, Ordering::SeqCst);
-                        let frame = json!({"topic":"order","data":[{
-                            "orderId":"loopback-order","category":"linear","symbol":"BTCUSDT",
-                            "orderType":"Limit","side":"Buy","positionIdx":0,"qty":"0.001","price":"59999",
-                            "orderStatus":"New","cumExecQty":"0","leavesQty":"0.001"
-                        }]});
+                        let frame = json!({"topic":"order","data":[resting_order()]});
                         if socket.send(axum::extract::ws::Message::Text(frame.to_string().into())).await.is_err() { break; }
                     }
                 }
@@ -133,6 +136,12 @@ async fn fixture_with_resting_orders(authenticate: bool, keep_orders: bool) -> F
                 json!({"category":"linear","list":[{"symbol":"BTCUSDT","lastPrice":"60000","markPrice":"60000","indexPrice":"60000","bid1Price":"59999","ask1Price":"60001","fundingRate":"0.0001","nextFundingTime":"1760342400000"}]})
             } else if uri.path().contains("account/info") {
                 json!({"unifiedMarginStatus":4,"marginMode":"REGULAR_MARGIN"})
+            } else if keep_orders && uri.path().ends_with("/order/realtime") {
+                let query = uri.query().unwrap_or_default();
+                let owns_order = query.split('&').any(|part| part == "category=linear")
+                    && !query.split('&').any(|part| part.starts_with("settleCoin=") && part != "settleCoin=USDT");
+                let rows = if owns_order && !orders.lock().unwrap().is_empty() { vec![resting_order()] } else { Vec::new() };
+                json!({"category":"linear","list":rows,"nextPageCursor":""})
             } else if uri.path().contains("position/list") {
                 json!({"category":"linear","list":[{"symbol":"BTCUSDT","positionIdx":0,
                     "side":"Buy","size":"0.001","leverage":"10","avgPrice":"50000",

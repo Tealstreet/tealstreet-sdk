@@ -1803,23 +1803,31 @@ impl Session {
         if snapshot_only {
             // Resumed (or repeated) with what it was built from: a fresh snapshot only.
             let out = out.account(&init.account_name);
+            let account = self.joined[&init.account_name].account.clone();
+            let outcome = self
+                .registry
+                .with_current_fee_policy(&account, self.socket, || {
+                    if account.link.is_some() && account.delegated().is_none() {
+                        account.hold_registration(
+                            self.socket,
+                            out.outbox(),
+                            self.identity.token.clone(),
+                            &init.account_name,
+                            requested_mode,
+                        )
+                    } else {
+                        account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
+                        crate::accounts::HoldOutcome::Held
+                    }
+                });
+            if outcome != crate::accounts::HoldOutcome::Held {
+                self.drop_early(&init.account_name);
+                self.account_stop_error(&account, "account stopped", &out);
+                return Ok(());
+            }
             let joined = self.joined.get_mut(&init.account_name).unwrap();
             let previous = std::mem::replace(&mut joined.out, out.clone());
             previous.retire_order_receipts();
-            let account = joined.account.clone();
-            if account.link.is_some() {
-                account.hold_registration(
-                    self.socket,
-                    out.outbox(),
-                    self.identity.token.clone(),
-                    &init.account_name,
-                    requested_mode,
-                );
-            } else {
-                account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
-            }
-            self.registry
-                .observe_reused_builder_fee_policy(&account, self.socket);
             previous.finish_registration(&out);
             if self
                 .resnapshot(&init.account_name, Some(interval.clone()))

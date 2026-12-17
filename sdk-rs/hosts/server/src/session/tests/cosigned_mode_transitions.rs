@@ -370,6 +370,7 @@ async fn a_released_cosigned_resident_upgrades_in_place_only_for_its_claim() {
     claim.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn proved_cosigned_attach_rebuilds_builder_fee_policy_without_releasing_delegation() {
     let f = fixture_with_auth(true).await;

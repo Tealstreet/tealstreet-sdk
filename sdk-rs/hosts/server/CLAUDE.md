@@ -224,6 +224,8 @@ through `return_delegated` under the `accounts`, holders and signer locks.
 A confirmed fee change requires a rebuild. If the request requires an in-place
 return, the host refuses the transition. Otherwise the rebuild reports stopped
 algos and leaves resting orders at the venue.
+- Phase 1 accepts a gap in hosted control before the successor is ready because fee changes are rare. The fence stops new enqueues, notices reach holders, and resting orders stay at the venue.
+- A proved fee rebuild that keeps delegation retains the hosted signer. Later COSIGNED return uses the normal rebuild path because that successor has no browser signer link.
 
 On an in-place return:
 `AccountSigner::return_to_browser` (the reverse of `upgrade_proven`) reinstalls the

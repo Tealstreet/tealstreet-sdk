@@ -232,6 +232,7 @@ struct AlgoHostExit {
     link: Option<Arc<safe_cex_remote_signer::SignerLink>>,
     scope: Option<Scope>,
     final_chases: Option<Box<dyn Fn() -> Vec<ActiveChaser>>>,
+    port: Option<Rc<Port>>,
     final_twaps: Option<Box<dyn Fn() -> Vec<Value>>>,
     name: String,
 }
@@ -253,12 +254,16 @@ impl Drop for AlgoHostExit {
             .as_ref()
             .map(|snapshot| snapshot())
             .unwrap_or_default();
-        self.running.publish_fee_stop(fee_stop_output(
-            &chases,
-            &twaps,
-            &AlgoStore::default(),
-            &self.name,
-        ));
+        let mut kept = fee_stop_output(&chases, &twaps, &AlgoStore::default(), &self.name);
+        if self.running.algo_commands_fenced() {
+            if let Some(port) = &self.port {
+                let (notices, ends) = port.take_unheard_for_dispose();
+                kept.notices.extend(notices);
+                kept.ends.extend(ends);
+            }
+            self.running.clear_work();
+        }
+        self.running.publish_fee_stop(kept);
         if self.running.algo_commands_fenced()
             && let Some(handle) = &self.handle
         {
@@ -453,15 +458,28 @@ impl Running {
     }
 
     async fn twap_restore_ready(&self) -> bool {
-        if self.release_marked.lock().unwrap().is_some() {
-            return false;
-        }
-        if let Some(guard) = self.released.get() {
-            return tokio::time::timeout(SHUTDOWN_DEADLINE, guard.wait_for_handover())
-                .await
-                .is_ok();
-        }
-        true
+        let waiting = {
+            let _handover = self.release_handover.lock().unwrap();
+            if self.release_marked.lock().unwrap().is_some() {
+                return false;
+            }
+            self.released
+                .get()
+                .map(|guard| guard.handover_waiters())
+                .unwrap_or_default()
+        };
+        tokio::time::timeout(SHUTDOWN_DEADLINE, async {
+            for mut wait in waiting {
+                let _ = wait.changed().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    fn clear_work(&self) {
+        *self.work.lock().unwrap() = (Vec::new(), 0);
+        self.set(0, 0);
     }
 
     /// A TWAP an explicit Cosigned choice stopped on this account; no saved copy restores it.
@@ -1828,6 +1846,7 @@ pub(crate) fn run_with_identity(
         link: link_signer.clone(),
         scope: None,
         final_chases: None,
+        port: None,
         final_twaps: None,
         name: who.account.clone(),
     };
@@ -1906,6 +1925,7 @@ async fn run_algo_host(
         running: running.clone(),
         tap: tap.clone(),
     });
+    exit.port = Some(port.clone());
     let scope = Scope::new();
     exit.scope = Some(scope.clone());
     #[cfg(test)]
@@ -2623,7 +2643,11 @@ async fn run_algo_host(
         &who,
         reason,
         &crate::audit::algo_op("terminateAll", "{}"),
-        shutdown_result(deadline_passed, port.errors.get() != errors_before),
+        if leave_resting_orders {
+            serde_json::json!({"message": "venue cancels skipped; resting orders kept"})
+        } else {
+            shutdown_result(deadline_passed, port.errors.get() != errors_before)
+        },
     );
     // Its cancels can fail too, with no browser to tell: a fuller notice replaces the first.
     if let Some(stopped) = &stopped {
@@ -2636,8 +2660,7 @@ async fn run_algo_host(
     }
     scope.dispose();
     handle.leave(feed.client());
-    *running.work.lock().unwrap() = (Vec::new(), 0);
-    running.set(0, 0);
+    running.clear_work();
     if !disposing {
         crate::state::Log::warn(&format!(
             "{name}: algo feed ended; algos stopped, the account keeps running"
@@ -2869,11 +2892,43 @@ mod tests {
             link: None,
             scope: None,
             final_chases: None,
+            port: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "started-late"})])),
         });
         assert!(restore.await);
         assert!(successor.released_twap("started-late"));
+    }
+
+    #[tokio::test]
+    async fn builder_fee_restore_wait_does_not_capture_its_own_later_retirement() {
+        let key = ("alice".to_owned(), "acct".to_owned());
+        let released: crate::accounts::ReleasedTwaps = Default::default();
+        let predecessor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        let current = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        predecessor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+            released.clone(),
+            key.clone(),
+        ));
+        current.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
+        let until = tokio::time::Instant::now() + Duration::from_secs(60);
+        predecessor.fence_stopped_twaps(until);
+        let restore = current.twap_restore_ready();
+        tokio::pin!(restore);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(restore.as_mut(), cx).is_pending()
+            ))
+            .await
+        );
+        current.fence_stopped_twaps(until);
+        predecessor.finish_release_handover(&[]);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), restore)
+                .await
+                .unwrap()
+        );
+        assert!(!current.twap_restore_ready().await);
     }
 
     #[tokio::test]
@@ -2894,6 +2949,7 @@ mod tests {
             link: None,
             scope: None,
             final_chases: None,
+            port: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| {
                 vec![serde_json::json!({"id": "stopped-before-release"})]
@@ -2939,6 +2995,7 @@ mod tests {
             link: None,
             scope: None,
             final_chases: None,
+            port: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "late-twap"})])),
         });
@@ -2981,6 +3038,7 @@ mod tests {
                             link: None,
                             scope: None,
                             final_chases: None,
+                            port: None,
                             name: "acct".into(),
                             final_twaps: Some(Box::new(|| {
                                 vec![serde_json::json!({"id": "retiring"})]
@@ -3021,6 +3079,7 @@ mod tests {
                             link: None,
                             scope: None,
                             final_chases: None,
+                            port: None,
                             name: "acct".into(),
                             final_twaps: None,
                         });
@@ -3097,6 +3156,7 @@ mod tests {
                     final_twaps: None,
                     scope: None,
                     final_chases: Some(Box::new(move || vec![chaser.clone()])),
+                    port: None,
                 };
                 assert!(link.is_available());
                 drop(exit);

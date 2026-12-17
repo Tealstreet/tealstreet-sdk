@@ -433,17 +433,14 @@ impl ReleasedTwapGuard {
         done
     }
 
-    pub(crate) async fn wait_for_handover(&self) {
-        let waiting = self
-            .released
+    pub(crate) fn handover_waiters(&self) -> Vec<tokio::sync::watch::Receiver<()>> {
+        self.released
             .lock()
             .unwrap()
             .handovers
             .get(&self.key)
-            .cloned();
-        for mut wait in waiting.into_iter().flatten() {
-            let _ = wait.changed().await;
-        }
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Records TWAPs a release stopped, each until that release's deadline.
@@ -2047,24 +2044,48 @@ impl Registry {
             || account.builder_fee_policy.lock().unwrap().exempt == incoming.exempt
     }
 
-    /// Serialize confirmed reuse observations with replacement publication.
-    pub(crate) fn observe_reused_builder_fee_policy(&self, account: &Arc<Account>, socket: u64) {
+    /// A repeated attachment and its verified observation commit before any replacement.
+    pub(crate) fn with_current_fee_policy(
+        &self,
+        account: &Arc<Account>,
+        socket: u64,
+        attach: impl FnOnce() -> HoldOutcome,
+    ) -> HoldOutcome {
         let incoming = self.builder_fee_policy(socket);
+        let accounts = self.accounts.lock().unwrap();
+        let key = (account.user.clone(), account.registry_name().to_owned());
+        if !accounts
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, account))
+            || account.handle.disposal_cause().is_some()
+            || (!account.is_public()
+                && incoming.confirmed()
+                && incoming.exempt != account.builder_fee_policy.lock().unwrap().exempt)
+        {
+            return HoldOutcome::Refused;
+        }
+        let outcome = attach();
+        if outcome == HoldOutcome::Held {
+            self.record_reused_fee_policy(account, &key, incoming);
+        }
+        outcome
+    }
+
+    // Caller holds the accounts lock, serializing the observation with publication.
+    fn record_reused_fee_policy(
+        &self,
+        account: &Account,
+        key: &(String, String),
+        incoming: BuilderFeePolicy,
+    ) {
         if account.is_public() || !incoming.confirmed() {
             return;
         }
-        let accounts = self.accounts.lock().unwrap();
-        let key = (account.user.clone(), account.registry_name().to_owned());
-        if accounts
-            .get(&key)
-            .is_some_and(|current| Arc::ptr_eq(current, account))
-        {
-            let mut policy = account.builder_fee_policy.lock().unwrap();
-            if policy.exempt == incoming.exempt {
-                *policy = policy.newest(incoming);
-                if let Some(bar) = self.delegated_bars.lock().unwrap().get_mut(&key) {
-                    bar.builder_fee_policy = bar.builder_fee_policy.newest(incoming);
-                }
+        let mut policy = account.builder_fee_policy.lock().unwrap();
+        if policy.exempt == incoming.exempt {
+            *policy = policy.newest(incoming);
+            if let Some(bar) = self.delegated_bars.lock().unwrap().get_mut(key) {
+                bar.builder_fee_policy = bar.builder_fee_policy.newest(incoming);
             }
         }
     }
@@ -2639,7 +2660,6 @@ impl Registry {
                                 token.clone(),
                                 &init.account_name,
                             )? {
-                                self.observe_reused_builder_fee_policy(&account, holder);
                                 return Ok(account);
                             }
                         } else if init.release_in_place_only == Some(true) {
@@ -2720,18 +2740,19 @@ impl Registry {
                             account.broadcast_signing_mode();
                         }
                     }
-                    match account.hold_requested(
-                        holder,
-                        Live { outbox, token },
-                        &init.account_name,
-                        Some(requested),
-                    ) {
+                    match self.with_current_fee_policy(&account, holder, || {
+                        account.hold_requested(
+                            holder,
+                            Live { outbox, token },
+                            &init.account_name,
+                            Some(requested),
+                        )
+                    }) {
                         HoldOutcome::Held => {}
                         // An in-place return to COSIGNED won the race since the mode check.
                         HoldOutcome::Released => return Err(DELEGATED_RELEASED.into()),
                         HoldOutcome::Refused => return Err("account stopped".into()),
                     }
-                    self.observe_reused_builder_fee_policy(&account, holder);
                     return Ok(account);
                 }
                 if !account.is_public() && account.delegated().is_some() != delegated {
@@ -2744,17 +2765,18 @@ impl Registry {
                     {
                         break 'existing;
                     }
-                    match account.hold_requested(
-                        holder,
-                        Live { outbox, token },
-                        &init.account_name,
-                        Some(requested),
-                    ) {
+                    match self.with_current_fee_policy(&account, holder, || {
+                        account.hold_requested(
+                            holder,
+                            Live { outbox, token },
+                            &init.account_name,
+                            Some(requested),
+                        )
+                    }) {
                         HoldOutcome::Held => {}
                         HoldOutcome::Released => return Err(DELEGATED_RELEASED.into()),
                         HoldOutcome::Refused => return Err("account stopped".into()),
                     }
-                    self.observe_reused_builder_fee_policy(&account, holder);
                     return Ok(account);
                 }
                 if apply.is_none()
@@ -4657,6 +4679,20 @@ impl Registry {
         accounts
             .into_iter()
             .filter_map(|(account, park_holder)| {
+                let incoming = self.builder_fee_policy(holder);
+                let key = (user.to_owned(), account.registry_name().to_owned());
+                let current = self.accounts.lock().unwrap();
+                if !current
+                    .get(&key)
+                    .is_some_and(|resident| Arc::ptr_eq(resident, &account))
+                    || account.delegated().is_some()
+                    || account.handle.disposal_cause().is_some()
+                    || (incoming.confirmed()
+                        && !account.is_public()
+                        && account.builder_fee_policy.lock().unwrap().exempt != incoming.exempt)
+                {
+                    return None;
+                }
                 let labels = {
                     let mut holders = account.holders.lock().unwrap();
                     // An in-place return to COSIGNED ended this park (AGT-383).
@@ -4681,7 +4717,7 @@ impl Registry {
                     } else {
                         outbox.clone()
                     };
-                    account.hold_requested(
+                    if account.hold_requested(
                         holder,
                         Live {
                             outbox: routed,
@@ -4689,9 +4725,12 @@ impl Registry {
                         },
                         &label,
                         Some(crate::envelope::AccountSigningMode::Cosigned),
-                    );
+                    ) != HoldOutcome::Held
+                    {
+                        return None;
+                    }
                 }
-                self.observe_reused_builder_fee_policy(&account, holder);
+                self.record_reused_fee_policy(&account, &key, incoming);
                 Some(account)
             })
             .collect()
@@ -4770,14 +4809,16 @@ impl Registry {
             }
             account
         };
-        let current = self
-            .accounts
-            .lock()
-            .unwrap()
-            .get(&(user.to_owned(), account.registry_name().to_owned()))
+        let incoming = self.builder_fee_policy(socket);
+        let key = (user.to_owned(), account.registry_name().to_owned());
+        let accounts = self.accounts.lock().unwrap();
+        let current = accounts
+            .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, &account));
         // A disposed, replaced or expired account is never revived by a resume.
         let held = current
+            && (!incoming.confirmed()
+                || account.builder_fee_policy.lock().unwrap().exempt == incoming.exempt)
             && account.hold_requested(
                 socket,
                 Live {
@@ -4788,7 +4829,7 @@ impl Registry {
                 Some(crate::envelope::AccountSigningMode::Delegated),
             ) == HoldOutcome::Held;
         if held {
-            self.observe_reused_builder_fee_policy(&account, socket);
+            self.record_reused_fee_policy(&account, &key, incoming);
         }
         held.then_some(account)
     }
@@ -6966,6 +7007,7 @@ pub(crate) mod tests {
             .run_until(async {
                 let registry = registry();
                 let (account, mut algos) = held_account();
+                register(&registry, &account);
                 registry.park("r1".into(), "u", vec![(account, 7)]);
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 let outbox: Outbox = Arc::new(|_| true);
@@ -6987,6 +7029,7 @@ pub(crate) mod tests {
             .run_until(async {
                 let registry = registry();
                 let (account, mut algos) = held_account();
+                register(&registry, &account);
                 let taken_over = registry.open_session("r1", "u");
                 // The old socket loop as http.rs runs it: it never saw the drop,
                 // and closes and parks only when the resume tells it to.
@@ -7517,7 +7560,19 @@ pub(crate) mod tests {
                     .unwrap();
                 let _socket =
                     BuilderFeeExemptSocket::mark(&registry, 7, BuilderFeePolicy::new(false, 3));
-                registry.observe_reused_builder_fee_policy(&original, 7);
+                registry.park("builder-policy".into(), "u", vec![(original.clone(), 7)]);
+                let resumed = registry.resume(
+                    "builder-policy",
+                    "u",
+                    7,
+                    ("synthetic".into(), u64::MAX),
+                    &|_| authority.clone(),
+                );
+                assert!(
+                    resumed
+                        .first()
+                        .is_some_and(|account| Arc::ptr_eq(account, &original))
+                );
 
                 let (replacement, _algos) =
                     held_account_for_init(Some(SignerLink::new(8, authority)), &init);
