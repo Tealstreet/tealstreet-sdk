@@ -549,6 +549,7 @@ impl crate::engine::CoreCx<'_> {
             _ => return Err(Error::Revoked),
         }
         let mut leg = (context.operation() == Operation::Mutation).then(|| context.leg());
+        let mut reconciliation = None;
         if !self.io.core.request_contexts.independent_live(plan.owner()) {
             let writes = self
                 .io
@@ -562,7 +563,7 @@ impl crate::engine::CoreCx<'_> {
                 && leg.is_some_and(|leg| writes.can_read_pending_identity(leg))
             {
                 // Retain the original write fact for the read's identity proof.
-                leg = None;
+                reconciliation = leg.take();
             } else {
                 writes.validate_serial_continuation(leg)?;
             }
@@ -593,6 +594,15 @@ impl crate::engine::CoreCx<'_> {
                 Next::Parked => 0,
             },
         })?;
+        if let Some(leg) = reconciliation {
+            self.io
+                .core
+                .request_contexts
+                .owner_entry_mut(plan.owner())
+                .and_then(|owner| owner.writes.as_mut())
+                .expect("validated serial journal")
+                .retain_serial_identity_for_read(leg);
+        }
         self.commit_serial_continuation(plan, context, leg, next, schedule, wake)
     }
 

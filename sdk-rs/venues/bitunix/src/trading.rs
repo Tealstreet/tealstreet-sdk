@@ -55,6 +55,8 @@ fn unknown_inventory_row(
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Payload {
+    #[serde(skip)]
+    closing_side: Option<OrderSide>,
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,6 +179,7 @@ enum Call {
     },
 }
 struct Step {
+    protection: Option<Box<PositionProtection>>,
     path: &'static str,
     body: String,
     call: Call,
@@ -231,6 +234,8 @@ struct Job {
     kept: Option<(String, String, OrderSide, OrderType)>,
     /// The kept leg's placement went out, so a failure leaves the position without it.
     kept_sent: bool,
+    /// Position identity and evidence of another in-flight write on that slot.
+    active_position: Option<(String, bool)>,
 }
 struct CancelReport {
     targets: Vec<String>,
@@ -663,6 +668,7 @@ impl BitunixFutures {
                             ..Default::default()
                         };
                         job.steps.push_back(Step {
+                            protection: None,
                             path: CANCEL_ALL,
                             body: text(&payload),
                             call: Call::CancelSymbol {
@@ -695,6 +701,7 @@ impl BitunixFutures {
                 }
                 Ok(Job {
                     steps: VecDeque::from([Step {
+                        protection: None,
                         path: "/api/v1/futures/account/change_leverage",
                         body: text(&Body {
                             margin_coin: "USDT",
@@ -722,6 +729,7 @@ impl BitunixFutures {
                 } else {
                     Ok(Job {
                         steps: VecDeque::from([Step {
+                            protection: None,
                             path: "/api/v1/futures/account/change_margin_mode",
                             body: text(&Body {
                                 symbol: &symbol,
@@ -741,6 +749,7 @@ impl BitunixFutures {
                 } else {
                     Ok(Job {
                         steps: VecDeque::from([Step {
+                            protection: None,
                             path: "/api/v1/futures/account/change_position_mode",
                             body: format!(
                                 r#"{{"positionMode":"{}"}}"#,
@@ -892,6 +901,7 @@ impl BitunixFutures {
             let position_id = self.resolve_position(cx, o, true)?;
             let full = o.amount == 0.0;
             p.position_id = Some(position_id.clone());
+            p.closing_side = Some(o.side);
             let price = num::format(positive(
                 num::adjust(o.price.unwrap_or(0.0), m.precision.price),
                 "TP/SL price",
@@ -1040,6 +1050,11 @@ impl BitunixFutures {
             for path in [FULL_TPSL, TPSL] {
                 for (_, p) in plan.iter().filter(|(kind, _)| *kind == path) {
                     job.steps.push_back(Step {
+                        protection: if path == FULL_TPSL {
+                            PositionProtection::from_payload(p, None)
+                        } else {
+                            None
+                        },
                         path,
                         body: text(p),
                         call: Call::Place {
@@ -1090,6 +1105,7 @@ impl BitunixFutures {
                         text(&chunk[0])
                     };
                     job.steps.push_back(Step {
+                        protection: None,
                         path: if batch { BATCH } else { PLACE },
                         body,
                         call: Call::Place { clients, batch },
@@ -1242,6 +1258,7 @@ impl BitunixFutures {
                     ..Default::default()
                 };
                 job.steps.push_back(Step {
+                    protection: None,
                     path: CANCEL_TPSL,
                     body: text(&p),
                     call: Call::Cancel {
@@ -1262,6 +1279,7 @@ impl BitunixFutures {
                     let (path, p) = self.kept_leg(cx, kept)?;
                     job.kept = Some((kept.id.clone(), kept.symbol.clone(), kept.side, kept.kind));
                     kept_steps.push(Step {
+                        protection: None,
                         path,
                         body: text(&p),
                         call: Call::Place {
@@ -1310,6 +1328,7 @@ impl BitunixFutures {
             );
             let covered = ids.iter().flat_map(|id| kept_legs(cx.store, id)).collect();
             job.steps.push_back(Step {
+                protection: None,
                 path: CANCEL,
                 body: text(&Cancel {
                     symbol: &symbol,
@@ -1326,6 +1345,7 @@ impl BitunixFutures {
         job.steps.extend(kept_steps);
         for (parent, p) in replacements {
             job.steps.push_back(Step {
+                protection: None,
                 path: "/api/v1/futures/trade/get_order_detail",
                 body: String::new(),
                 call: Call::ReconcileReplacement {
@@ -1637,6 +1657,12 @@ impl BitunixFutures {
         };
         Ok(Job {
             steps: VecDeque::from([Step {
+                protection: if path == AMEND_FULL && n.full_position {
+                    p.closing_side = Some(o.side);
+                    PositionProtection::from_payload(&p, Some((&n.raw_id, id)))
+                } else {
+                    None
+                },
                 path,
                 body: text(&p),
                 call: Call::Amend {
@@ -1767,7 +1793,7 @@ impl BitunixFutures {
         cx: &mut Cx<'_, Pending>,
         command: u32,
         slot: Slot,
-        step: Step,
+        mut step: Step,
         resent: bool,
     ) {
         let Some(live) = self.trading.live.get(&command) else {
@@ -1843,6 +1869,38 @@ impl BitunixFutures {
             && let Some(live) = self.trading.live.get_mut(&command)
         {
             live.settings_released = true;
+        }
+        if !resent && let Some(target) = &mut step.protection {
+            let mut overlapping = false;
+            for (other, live) in &mut self.trading.live {
+                if *other != command
+                    && let Some((position, conflict)) = &mut live.job.active_position
+                    && *position == target.position_id
+                {
+                    *conflict = true;
+                    overlapping = true;
+                }
+            }
+            self.trading
+                .live
+                .get_mut(&command)
+                .expect("live job")
+                .job
+                .active_position = Some((target.position_id.clone(), overlapping));
+            target.already_matched = self.account.native.values().any(|row| {
+                row.position_id == target.position_id
+                    && !row.attached
+                    && target
+                        .original_id
+                        .as_ref()
+                        .is_none_or(|id| id == &row.raw_id)
+                    && target.matches_triggers(
+                        row.tp,
+                        row.tp_stop.map(stop_value).unwrap_or_default(),
+                        row.sl,
+                        row.sl_stop.map(stop_value).unwrap_or_default(),
+                    )
+            });
         }
         let pending = Pending::Trade(Request {
             command,
@@ -2131,6 +2189,7 @@ impl BitunixFutures {
             .collect();
         if let Some(live) = self.trading.live.get_mut(&command) {
             live.job.steps.push_front(Step {
+                protection: None,
                 path: PLACE,
                 body: text(p),
                 call: Call::Amend {
@@ -2142,6 +2201,7 @@ impl BitunixFutures {
                 delay: 0.0,
             });
             live.job.steps.push_front(Step {
+                protection: None,
                 path: CANCEL,
                 body: text(&Cancel {
                     symbol: &symbol,
@@ -2168,6 +2228,7 @@ impl BitunixFutures {
             for step in &mut live.job.steps {
                 if let Call::ReconcileReplacement { payload, .. } = &step.call {
                     *step = Step {
+                        protection: None,
                         path: PLACE,
                         body: text(payload),
                         call: Call::Place {
@@ -2270,7 +2331,20 @@ impl BitunixFutures {
         if matches!(request.step.path, FULL_TPSL | AMEND_FULL)
             && serde_json::from_str::<NullProtectionAck>(data).is_ok()
         {
-            return self.reconcile_position_protection(cx, request);
+            if response.body.trim_start().starts_with('{')
+                && data.trim_start().starts_with('{')
+                && serde_json::from_str::<NumericSuccess>(response.body)
+                    .is_ok_and(|ack| ack.code == 0)
+                && request.step.protection.is_some()
+            {
+                return self.reconcile_position_protection(cx, request);
+            }
+            return self.write_refused(
+                cx,
+                request,
+                &response,
+                error::malformed("Unproven Bitunix position TP/SL acknowledgement", true),
+            );
         }
         let accepted = match &request.step.call {
             Call::Place {
@@ -2366,6 +2440,7 @@ impl BitunixFutures {
         match accepted {
             Ok(()) => {
                 if let Some(live) = self.trading.live.get_mut(&command) {
+                    live.job.active_position = None;
                     live.current = Some((request.slot, request.context));
                 }
                 self.advance(cx, command);
@@ -3147,39 +3222,9 @@ impl BitunixFutures {
     }
     fn reconcile_position_protection(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
         let command = request.command;
-        let mut target = match serde_json::from_str::<PositionProtection>(&request.step.body) {
-            Ok(target) => target,
-            Err(_) => {
-                return self.end(
-                    cx,
-                    command,
-                    error::malformed("Bitunix protection identity is missing", true),
-                );
-            }
+        let Some(target) = request.step.protection else {
+            return;
         };
-        let raw = match &request.step.call {
-            Call::Amend { id, parent, .. } => {
-                target.suffix = id.strip_prefix(parent).unwrap_or_default().to_owned();
-                Some(parent.as_str())
-            }
-            _ => None,
-        };
-        target.side = raw
-            .and_then(|id| cx.store.order(id))
-            .map(|order| order.side)
-            .or_else(|| {
-                [("long", OrderSide::Sell), ("short", OrderSide::Buy)]
-                    .into_iter()
-                    .find_map(|(label, side)| {
-                        let key = format!("{}:{label}", target.symbol);
-                        self.account
-                            .position_ids
-                            .get(&key)
-                            .or_else(|| self.account.ws_position_ids.get(&key))
-                            .filter(|id| *id == &target.position_id)
-                            .map(|_| side)
-                    })
-            });
         let Ok(receipt) = cx.http_pending_placement(&request.context) else {
             return self.end(
                 cx,
@@ -3192,11 +3237,12 @@ impl BitunixFutures {
         };
         live.current = Some((request.slot, request.context));
         live.job.steps.push_front(Step {
+            protection: None,
             path: crate::account::TPSL,
             body: String::new(),
             call: Call::ReconcilePositionProtection {
                 receipt: Box::new(receipt),
-                target: Box::new(target),
+                target,
             },
             delay: 0.0,
         });
@@ -3217,9 +3263,18 @@ impl BitunixFutures {
             return;
         };
         live.current = Some((request.slot, request.context));
-        let id = error::response_data(&response, false)
-            .ok()
-            .and_then(|body| target.unique_id(body));
+        let overlapped = live
+            .job
+            .active_position
+            .take()
+            .is_some_and(|(_, conflict)| conflict);
+        let id = (!overlapped)
+            .then(|| {
+                error::response_data(&response, false)
+                    .ok()
+                    .and_then(|body| target.unique_id(body))
+            })
+            .flatten();
         if let Some(raw) = id {
             let id = format!("{raw}{}", target.suffix);
             if cx
@@ -3307,6 +3362,7 @@ impl BitunixFutures {
             let mut p = (**payload).clone();
             p.qty = Some(num::format(remaining));
             Ok(Some(Step {
+                protection: None,
                 path: PLACE,
                 body: text(&p),
                 call: Call::Place {
@@ -3345,67 +3401,103 @@ struct NullProtectionAck {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+struct NumericSuccess {
+    code: u8,
+}
+
 struct PositionProtection {
     symbol: String,
     position_id: String,
-    tp_price: Option<String>,
-    sl_price: Option<String>,
-    tp_stop_type: Option<String>,
-    sl_stop_type: Option<String>,
-    #[serde(skip)]
-    side: Option<OrderSide>,
-    #[serde(skip)]
+    tp: Option<(f64, &'static str)>,
+    sl: Option<(f64, &'static str)>,
+    side: OrderSide,
+    original_id: Option<String>,
     suffix: String,
+    already_matched: bool,
+}
+
+fn stop_value(value: StopTriggerType) -> &'static str {
+    stop(Some(value))
 }
 
 impl PositionProtection {
-    fn unique_id(&self, body: &str) -> Option<String> {
-        let rows: Vec<crate::wire::OrderRow<'_>> = serde_json::from_str(body).ok()?;
-        let matches_leg = |want: &Option<String>,
-                           stop: &Option<String>,
-                           actual: Option<crate::wire::Num>,
-                           actual_stop: &str| {
-            want.as_ref().is_none_or(|price| {
-                price
-                    .parse::<f64>()
-                    .ok()
-                    .is_some_and(|price| actual.is_some_and(|actual| actual.0 == price))
-                    && stop
-                        .as_deref()
-                        .is_some_and(|stop| stop.eq_ignore_ascii_case(actual_stop))
-            })
+    fn from_payload(payload: &Payload, original: Option<(&str, &str)>) -> Option<Box<Self>> {
+        let leg = |price: Option<&str>, trigger: Option<&'static str>| {
+            Some((price?.parse().ok()?, trigger?))
         };
-        let mut matches = rows.into_iter().filter(|row| {
+        Some(Box::new(Self {
+            symbol: payload.symbol.clone()?,
+            position_id: payload.position_id.clone()?,
+            tp: leg(payload.tp_price.as_deref(), payload.tp_stop_type),
+            sl: leg(payload.sl_price.as_deref(), payload.sl_stop_type),
+            side: payload.closing_side?,
+            original_id: original.map(|(raw, _)| raw.to_owned()),
+            suffix: original
+                .and_then(|(raw, id)| id.strip_prefix(raw))
+                .unwrap_or_default()
+                .to_owned(),
+            already_matched: false,
+        }))
+    }
+
+    fn matches_triggers(
+        &self,
+        tp: Option<f64>,
+        tp_stop: &str,
+        sl: Option<f64>,
+        sl_stop: &str,
+    ) -> bool {
+        let leg = |wanted: Option<(f64, &str)>, actual: Option<f64>, trigger: &str| match wanted {
+            Some((price, stop)) => actual == Some(price) && stop.eq_ignore_ascii_case(trigger),
+            None => actual.is_none(),
+        };
+        leg(self.tp, tp, tp_stop) && leg(self.sl, sl, sl_stop)
+    }
+
+    fn unique_id(&self, body: &str) -> Option<String> {
+        if self.already_matched {
+            return None;
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PendingProtection<'a> {
+            #[serde(flatten, borrow)]
+            row: crate::wire::OrderRow<'a>,
+            qty: Option<crate::wire::StrictNum>,
+            tp_qty: Option<crate::wire::StrictNum>,
+            sl_qty: Option<crate::wire::StrictNum>,
+        }
+        let rows: Vec<PendingProtection<'_>> = serde_json::from_str(body).ok()?;
+        let mut matches = rows.into_iter().filter(|candidate| {
+            let row = &candidate.row;
             row.symbol == self.symbol.as_str()
                 && row.position_id == self.position_id.as_str()
                 && !row.order_id.trim().is_empty()
-                && (row.kind.is_empty() || row.kind.eq_ignore_ascii_case("POSITION_TPSL"))
-                && (row.order_status.is_empty()
-                    || row.order_status.eq_ignore_ascii_case("NEW")
+                && self
+                    .original_id
+                    .as_ref()
+                    .is_none_or(|id| row.order_id == id.as_str())
+                && row.kind.eq_ignore_ascii_case("POSITION_TPSL")
+                && (row.order_status.eq_ignore_ascii_case("NEW")
                     || row.order_status.eq_ignore_ascii_case("OPEN"))
-                && self.side.is_some_and(|side| {
-                    row.side.is_empty()
-                        || row.side.eq_ignore_ascii_case(if side == OrderSide::Buy {
-                            "BUY"
-                        } else {
-                            "SELL"
-                        })
-                })
-                && matches_leg(
-                    &self.tp_price,
-                    &self.tp_stop_type,
-                    row.tp_price,
+                && row
+                    .side
+                    .eq_ignore_ascii_case(if self.side == OrderSide::Buy {
+                        "BUY"
+                    } else {
+                        "SELL"
+                    })
+                && [&candidate.qty, &candidate.tp_qty, &candidate.sl_qty]
+                    .into_iter()
+                    .all(|qty| qty.as_ref().is_none_or(|qty| qty.0 == 0.0))
+                && self.matches_triggers(
+                    row.tp_price.map(|n| n.0),
                     &row.tp_stop_type,
-                )
-                && matches_leg(
-                    &self.sl_price,
-                    &self.sl_stop_type,
-                    row.sl_price,
+                    row.sl_price.map(|n| n.0),
                     &row.sl_stop_type,
                 )
         });
-        let id = matches.next()?.order_id.into_owned();
+        let id = matches.next()?.row.order_id.into_owned();
         matches.next().is_none().then_some(id)
     }
 }
@@ -3586,6 +3678,7 @@ mod serial_auth_tests {
     #[test]
     fn serial_reads_and_writes_keep_the_declared_preflight_credential_policy() {
         let step = |path: &'static str, call: Call| Step {
+            protection: None,
             path,
             body: String::new(),
             call,

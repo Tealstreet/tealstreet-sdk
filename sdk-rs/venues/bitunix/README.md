@@ -5,9 +5,13 @@
 The full-position place and modify endpoints can accept a write with code zero
 and explicit null order and client IDs. The serial command retains that
 acceptance while it reads pending TP/SL once on Primary with a five-second
-timeout. It returns an ID only when one row matches the position, symbol,
-closing side and submitted trigger fields. Missing, ambiguous or unreadable
-evidence leaves the command Unknown. The read never resends the write.
+timeout. It returns an ID only when one explicitly open, full-position row
+matches the position, symbol, closing side and exactly the submitted triggers.
+A row already matching before the write or overlapping writes on the same
+position cannot prove a change. An amend also
+requires the same trusted native ID as the original stop. Missing, ambiguous
+or unreadable evidence leaves the command Unknown. The read never resends the
+write.
 
 ## Cancelling a dropped row (TEAL-289)
 

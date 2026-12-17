@@ -179,6 +179,8 @@ fn a_position_tpsl_with_both_legs_lists_two_orders() {
     assert_ne!(legs[0].0, legs[1].0);
 }
 
+const PROVEN_PENDING: &str = r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"pos-tpsl","positionId":"position-1","type":"POSITION_TPSL","side":"BUY","status":"NEW","slPrice":"100000","slStopType":"MARK_PRICE"}]}"#;
+
 const NULL_ID_ACK: &str = r#"{"code":0,"data":{"orderId":null,"clientId":null},"msg":"Success"}"#;
 
 fn settle_null_id(
@@ -228,7 +230,7 @@ fn null_id_position_stop_and_edit_resolve_from_pending_protection() {
     let mut stop = protection(OrderType::StopLoss, 43400.0);
     stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
     let write = place(&mut e, 92, stop, NO_TPSL);
-    let pending = SL_ONLY.replace("100000", "43400");
+    let pending = PROVEN_PENDING.replace("100000", "43400");
     let actions = settle_null_id(&mut e, write, 92, &pending);
     assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 92, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
 
@@ -267,7 +269,7 @@ fn ambiguous_position_stop_identity_remains_unknown_without_resending() {
     let mut stop = protection(OrderType::StopLoss, 100000.0);
     stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
     let write = place(&mut e, 94, stop, NO_TPSL);
-    let mut pending: serde_json::Value = serde_json::from_str(SL_ONLY).unwrap();
+    let mut pending: serde_json::Value = serde_json::from_str(PROVEN_PENDING).unwrap();
     let mut other = pending["data"][0].clone();
     other["id"] = "another-id".into();
     pending["data"].as_array_mut().unwrap().push(other);
@@ -289,6 +291,59 @@ fn frame_fed_position_stop_resolves_the_same_null_id_reply() {
     let mut stop = protection(OrderType::StopLoss, 43400.0);
     stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
     let write = place(&mut e, 95, stop, NO_TPSL);
-    let actions = settle_null_id(&mut e, write, 95, &SL_ONLY.replace("100000", "43400"));
+    let actions = settle_null_id(
+        &mut e,
+        write,
+        95,
+        &PROVEN_PENDING.replace("100000", "43400"),
+    );
     assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 95, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+}
+
+#[test]
+fn partial_untyped_and_preexisting_rows_cannot_prove_a_null_id_write() {
+    // Same typeless partial row as audit_findings.rs, at the requested trigger.
+    let partial = r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"half","positionId":"position-1","tpPrice":null,"slPrice":"100000","tpQty":null,"slQty":"0.005","slStopType":"MARK_PRICE","slOrderType":"MARKET"}]}"#;
+    for (preexisting, pending) in [
+        (NO_TPSL, SL_ONLY.to_owned()),
+        (NO_TPSL, partial.to_owned()),
+        (
+            NO_TPSL,
+            PROVEN_PENDING.replace(r#""slPrice":"#, r#""slQty":"0.01","slPrice":"#),
+        ),
+        (
+            NO_TPSL,
+            PROVEN_PENDING.replace(
+                r#""slPrice":"#,
+                r#""tpPrice":"90000","tpStopType":"MARK_PRICE","slPrice":"#,
+            ),
+        ),
+        (PROVEN_PENDING, PROVEN_PENDING.to_owned()),
+    ] {
+        let (mut e, _) = startup();
+        let mut stop = protection(OrderType::StopLoss, 100000.0);
+        stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+        let write = place(&mut e, 96, stop, preexisting);
+        let actions = settle_null_id(&mut e, write, 96, &pending);
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 96, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    }
+}
+
+#[test]
+fn positional_data_and_quoted_zero_do_not_authorize_position_identity_reads() {
+    for ack in [
+        r#"{"code":0,"data":[null,null],"msg":"Success"}"#,
+        r#"{"code":"0","data":{"orderId":null,"clientId":null},"msg":"Success"}"#,
+    ] {
+        let (mut e, _) = startup();
+        let write = place(
+            &mut e,
+            97,
+            protection(OrderType::StopLoss, 43400.0),
+            NO_TPSL,
+        );
+        reply(&mut e, write.id, ack);
+        let actions = prepared_now(&mut e);
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 97, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    }
 }

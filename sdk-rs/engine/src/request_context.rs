@@ -1554,6 +1554,7 @@ pub struct CommandWrites {
 #[cfg(feature = "serial-plans")]
 #[derive(Default)]
 struct StreamedWrites {
+    reconciling_leg: Option<u64>,
     refusals_complete: bool,
     ids: Vec<String>,
     settled: usize,
@@ -2006,6 +2007,13 @@ impl CommandWrites {
         self.evidence = budget;
         self.attempts[index].result = Some(result);
         self.attempts[index].pending_identity = false;
+        #[cfg(feature = "serial-plans")]
+        if let Some(stream) = self.stream.as_mut()
+            && let Some(leg) = stream.reconciling_leg.take()
+        {
+            debug_assert_eq!(leg, self.attempts[index].leg);
+            self.compact_serial(leg);
+        }
         Ok(())
     }
     /// A pending placement the venue's authoritative order state proves never
@@ -2885,6 +2893,13 @@ impl CommandWrites {
                             None | Some(WriteResult::Failed(_) | WriteResult::PartialUnknown(_))
                         ))
             })
+    }
+
+    pub(crate) fn retain_serial_identity_for_read(&mut self, leg: u64) {
+        self.stream
+            .as_mut()
+            .expect("serial journal")
+            .reconciling_leg = Some(leg);
     }
 
     /// Continuation custody: nothing uncertain, and (for a write) the leg's
