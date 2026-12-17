@@ -4,7 +4,7 @@ use super::Observation;
 use super::positions::Shape;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-use tealstreet_events::v1::{AccountKind, AccountRef, Interest, InterestTarget, LinkGap};
+use tealstreet_events::v1::{AccountKind, AccountRef, BoxFrame, Interest, InterestTarget, LinkGap};
 
 /// Distinct (owner, account, stream) leases one link keeps; more are refused.
 pub(crate) const MAX_LEASES: usize = 16_384;
@@ -21,6 +21,7 @@ struct Terms {
 
 struct Sent {
     at: Instant,
+    cadence: Duration,
     shape: Shape,
     epoch: String,
     t1: bool,
@@ -73,7 +74,10 @@ impl Leases {
         self.floor = Duration::from_millis(floor_ms);
     }
 
-    /// A new link: `slow` was the old link's, and every watched account sends at once.
+    /// A new link keeps every lease (§8: one lapses only 2 minutes after its last
+    /// renewal, so a link blip never blanks a widget; the hub re-sends or
+    /// withdraws on `hello`). `slow` was the old link's, and every watched
+    /// account sends at once.
     pub fn reconnected(&mut self) {
         self.floor = Duration::ZERO;
         self.sent.clear();
@@ -85,6 +89,26 @@ impl Leases {
         if self.terms.len() != before {
             self.forget_unwatched();
         }
+    }
+
+    /// When the earliest sent account's cadence next falls due, so a send is
+    /// not held to the next change-poll tick.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.sent
+            .values()
+            .map(|sent| sent.at + sent.cadence.max(self.floor))
+            .min()
+    }
+
+    /// Whether a live lease still covers this account, and with T1 or not.
+    pub fn eligible(&self, owner: &str, digest: &str) -> Option<bool> {
+        self.terms
+            .iter()
+            .filter(|((o, account), _)| {
+                o == owner && account.as_deref().is_none_or(|a| a == digest)
+            })
+            .map(|(_, terms)| terms.t1)
+            .reduce(|a, b| a || b)
     }
 
     /// Owners with a live lease, each once.
@@ -115,10 +139,11 @@ impl Leases {
                 any = true;
             }
             if !any {
+                self.sent.remove(&(owner.to_owned(), digest.clone()));
                 continue;
             }
             let cadence = cadence.max(self.floor);
-            let shape = observation.positions.shape();
+            let shape = observation.positions.shape.clone();
             let key = (owner.to_owned(), digest.clone());
             let send = self.sent.get(&key).is_none_or(|sent| {
                 now.saturating_duration_since(sent.at) >= cadence
@@ -131,6 +156,7 @@ impl Leases {
                     key,
                     Sent {
                         at: now,
+                        cadence,
                         shape,
                         epoch: observation.epoch.clone(),
                         t1,
@@ -164,7 +190,8 @@ pub(crate) struct Gaps {
 }
 
 impl Gaps {
-    /// Records evicted transitions `from..=to`. False when the ledger is full.
+    /// Records evicted transitions `from..=to`. False when the ledger is full
+    /// or the gap would not pass `BoxFrame::validate`: nothing invalid is kept.
     pub fn report(
         &mut self,
         owner: &str,
@@ -177,6 +204,17 @@ impl Gaps {
         let key = (owner.to_owned(), account.digest.clone(), epoch.to_owned());
         if let Some(pending) = self.by_epoch.get_mut(&key) {
             let (low, high) = (pending.gap.from_seq.min(from), pending.gap.to_seq.max(to));
+            if !valid(&LinkGap::new(
+                owner,
+                account.clone(),
+                epoch,
+                from,
+                to,
+                reason,
+                0,
+            )) {
+                return false;
+            }
             if (low, high) != (pending.gap.from_seq, pending.gap.to_seq) {
                 pending.revision += 1;
                 let reason = pending.gap.reason.clone();
@@ -186,13 +224,14 @@ impl Gaps {
             }
             return true;
         }
-        if self.by_epoch.len() >= MAX_GAPS {
+        let gap = LinkGap::new(owner, account, epoch, from, to, reason, 0);
+        if self.by_epoch.len() >= MAX_GAPS || !valid(&gap) {
             return false;
         }
         self.by_epoch.insert(
             key,
             Pending {
-                gap: LinkGap::new(owner, account, epoch, from, to, reason, 0),
+                gap,
                 revision: 0,
                 sent: false,
             },
@@ -231,6 +270,10 @@ impl Gaps {
     pub fn len(&self) -> usize {
         self.by_epoch.len()
     }
+}
+
+fn valid(gap: &LinkGap) -> bool {
+    BoxFrame::Gap(gap.clone()).validate().is_ok()
 }
 
 #[cfg(test)]
@@ -280,6 +323,7 @@ mod tests {
             },
             epoch: epoch.into(),
             owner_epoch: 1,
+            current: Box::new(|| true),
             observed_at: 1,
             positions: project(&rows, true, |_| None, |_| None),
         }
@@ -382,6 +426,36 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_survives_a_reconnect_and_lapses_two_minutes_after_its_last_renewal() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(None, 60_000, true, 120_000), start);
+        leases.reconnected();
+        leases.expire(start + Duration::from_secs(119));
+        assert_eq!(
+            leases.owners(),
+            vec![OWNER.to_owned()],
+            "a link blip keeps it"
+        );
+        assert_eq!(
+            leases.eligible(OWNER, &digest('a')),
+            Some(true),
+            "with its T1 terms"
+        );
+        leases.apply(
+            &interest(None, 60_000, true, 120_000),
+            start + Duration::from_secs(60),
+        );
+        leases.expire(start + Duration::from_secs(179));
+        assert_eq!(leases.owners().len(), 1, "renewed at 60 s, good to 180 s");
+        leases.expire(start + Duration::from_secs(180));
+        assert!(
+            leases.owners().is_empty(),
+            "no renewal: gone after 2 minutes"
+        );
+    }
+
+    #[test]
     fn leases_expire_or_are_withdrawn_and_other_streams_are_ignored() {
         let start = Instant::now();
         let mut leases = Leases::default();
@@ -430,13 +504,34 @@ mod tests {
             venue: "bybit".into(),
         };
         let mut gaps = Gaps::default();
-        assert!(gaps.report(OWNER, account.clone(), "e:1", 3, 5, "outboxEvicted"));
+        assert!(gaps.report(
+            OWNER,
+            account.clone(),
+            "exchange-01:boot:1",
+            3,
+            5,
+            "outboxEvicted"
+        ));
         let first = gaps.unsent();
         assert_eq!(first.len(), 1);
         assert!(gaps.unsent().is_empty(), "sent once per link");
-        gaps.report(OWNER, account.clone(), "e:1", 4, 5, "outboxEvicted");
+        gaps.report(
+            OWNER,
+            account.clone(),
+            "exchange-01:boot:1",
+            4,
+            5,
+            "outboxEvicted",
+        );
         assert!(gaps.unsent().is_empty(), "inside the span: no new revision");
-        gaps.report(OWNER, account.clone(), "e:1", 6, 9, "outboxEvicted");
+        gaps.report(
+            OWNER,
+            account.clone(),
+            "exchange-01:boot:1",
+            6,
+            9,
+            "outboxEvicted",
+        );
         let widened = gaps.unsent();
         assert_eq!((widened[0].from_seq, widened[0].to_seq), (3, 9));
         assert_ne!(widened[0].id, first[0].id);
@@ -460,14 +555,84 @@ mod tests {
                 digest: digest('a'),
                 venue: "bybit".into(),
             };
-            assert!(gaps.report(OWNER, account, &format!("e:{n}"), 1, 1, "outboxEvicted"));
+            assert!(gaps.report(
+                OWNER,
+                account,
+                &format!("exchange-01:boot:{}", n + 1),
+                1,
+                1,
+                "outboxEvicted"
+            ));
         }
         let account = AccountRef {
             digest: digest('a'),
             venue: "bybit".into(),
         };
-        assert!(!gaps.report(OWNER, account.clone(), "e:new", 1, 1, "outboxEvicted"));
-        assert!(gaps.report(OWNER, account, "e:0", 1, 2, "outboxEvicted"));
+        assert!(!gaps.report(
+            OWNER,
+            account.clone(),
+            "exchange-01:boot:99999",
+            1,
+            1,
+            "outboxEvicted"
+        ));
+        assert!(gaps.report(OWNER, account, "exchange-01:boot:1", 1, 2, "outboxEvicted"));
         assert_eq!(gaps.len(), MAX_GAPS);
+    }
+
+    #[test]
+    fn an_invalid_gap_never_enters_the_ledger() {
+        let account = AccountRef {
+            digest: digest('a'),
+            venue: "bybit".into(),
+        };
+        let mut gaps = Gaps::default();
+        for (epoch, from, to, reason) in [
+            ("e:1", 1, 2, "outboxEvicted"),
+            ("exchange-01:boot:1", 5, 2, "outboxEvicted"),
+            ("exchange-01:boot:1", 0, 2, "outboxEvicted"),
+            ("exchange-01:boot:1", 1, 2, "the outbox was full"),
+        ] {
+            assert!(!gaps.report(OWNER, account.clone(), epoch, from, to, reason));
+        }
+        assert_eq!(gaps.len(), 0);
+        assert!(gaps.report(
+            OWNER,
+            account.clone(),
+            "exchange-01:boot:1",
+            1,
+            2,
+            "outboxEvicted"
+        ));
+        assert!(
+            !gaps.report(OWNER, account, "exchange-01:boot:1", 4, 9, "free text"),
+            "a widening must be valid too"
+        );
+        assert_eq!(gaps.unsent()[0].to_seq, 2);
+    }
+
+    #[test]
+    fn the_next_send_is_due_at_its_cadence_not_the_next_poll() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        assert!(leases.next_due().is_none());
+        leases.apply(&interest(None, 1_500, false, 120_000), start);
+        leases.due(OWNER, &[observation('a', 1.0, "e:1")], start);
+        assert_eq!(
+            leases.next_due(),
+            Some(start + Duration::from_millis(1_500))
+        );
+        leases.slow(4_000);
+        let later = start + Duration::from_millis(1_500);
+        assert!(
+            leases
+                .due(OWNER, &[observation('a', 1.0, "e:1")], later)
+                .is_empty()
+        );
+        assert_eq!(
+            leases.next_due(),
+            Some(start + Duration::from_millis(4_000)),
+            "under slow the next send waits for the floor, never a past deadline"
+        );
     }
 }

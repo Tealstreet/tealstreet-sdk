@@ -782,20 +782,26 @@ field, and never log the token. Contract, env vars and delivery semantics:
 ## Realtime events link (TEAL-653)
 
 `src/event_link.rs` is the box's end of REALTIME_EVENTS_v1 §7/§8: one WebSocket to
-the hub at the host-notify host's `/internal/events` (`TEALSTREET_EVENT_LINK_URL`
-overrides it, `off` turns it off; no host notify, no link), with the host-notify
-bearer and `X-Tealstreet-Box`. It sends `hello`, keeps `interest` leases (they
-outlive a reconnect and expire on their own), and for each watched owner reads every
-private account it holds, either mode, once a second (`TICK`); it sends a `positions`
-state frame at the lease's cadence, never faster than `slow`, and at once on a new
-epoch, a change of side, size or `loaded`, or T1 turning on. T1 goes only under a
-lease with `t1`. An owner with no router lease, a fenced one or one without an
-epoch yet sends nothing: per-account frames carry the lease's `ownerEpoch`. `loaded` is `positions_complete()`
-and is cleared by any leg that cannot prove flat, as `live_position` rules. Epochs are
-`box:boot:n`, `n` raised per account object and signing mode (`Epochs`). Gaps
-(`EventLink::report_gap`, for Phase 3's outbox) are kept one per epoch, widened
-in place and resent each link until acked. Frames are only the events crate's
-types; never add a field there that is not in it.
+the hub at the host-notify host's `/internal/events`, with the host-notify bearer and
+`X-Tealstreet-Box`. `TEALSTREET_EVENT_LINK_URL` overrides the path or scheme but must
+name the host-notify host, since the bearer belongs to it; `off` turns the link off,
+and no host notify means no link. It sends `hello`, keeps `interest` leases (§8: they
+outlive a reconnect and lapse only 2 minutes after their last renewal, so a link
+blip never blanks a widget; the hub re-sends or withdraws on `hello`), and reads hub frames on their own task so
+a withdrawal or T1 downgrade lands while stores are read or frames written. It
+publishes only DELEGATED residents still running (§22: no COSIGNED or LOCAL), and only
+under the owner's unfenced router lease with an epoch: per-account frames carry its
+`ownerEpoch`. Stores are polled each `TICK` for a change of side, size or `loaded`, and
+a send wakes at its exact cadence (never faster than `slow`). `observedAt` is stamped
+in the engine turn that reads the rows. Every frame is checked right before it is
+written: the lease still covers the account (T1 only if it still asks), and lease
+epoch and generation, account object and signing generation are unchanged. `loaded` is
+`positions_complete()`, false while any leg's size is unreadable; such a leg is a row
+with an unknown size. Epochs are `box:boot:n`, `n` raised per account object and
+signing generation (`Epochs`), so a return and re-claim between reads is a new epoch. Gaps (`EventLink::report_gap`, for Phase 3's outbox) are
+validated before the ledger keeps them, kept one per epoch, widened in place and
+resent each link until acked. The link closes after 45 s with no hub frame and on a
+socket write past `SEND_TIMEOUT`. Frames are only the events crate's types.
 
 ## DELEGATED reconnect resume
 

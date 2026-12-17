@@ -779,6 +779,12 @@ impl Account {
         )
     }
 
+    /// Raised by every change of the resident signer (an upgrade, a return, a
+    /// re-claim), and odd while one is in progress: a mode generation.
+    pub(crate) fn signing_generation(&self) -> u64 {
+        self.signing.label_version()
+    }
+
     pub fn is_public(&self) -> bool {
         self.public_only
     }

@@ -15,7 +15,11 @@ type Hub = WebSocketStream<TcpStream>;
 
 struct Book {
     contracts: Mutex<f64>,
+    /// How long one read takes.
+    delay: Mutex<Duration>,
     reads: AtomicU64,
+    /// What the emission-time check answers: false once the lease or account moved.
+    current: AtomicBool,
 }
 
 fn digest() -> String {
@@ -27,6 +31,8 @@ fn source(book: Arc<Book>) -> Source {
         let book = book.clone();
         Box::pin(async move {
             book.reads.fetch_add(1, Ordering::Relaxed);
+            let delay = *book.delay.lock().unwrap();
+            tokio::time::sleep(delay).await;
             if owner != OWNER {
                 return Vec::new();
             }
@@ -55,12 +61,20 @@ fn source(book: Arc<Book>) -> Source {
                 owner_epoch: 9,
                 observed_at: crate::accounts::now_ms(),
                 positions: positions::project(&rows, true, |_| None, |_| Some(101.0)),
+                current: {
+                    let book = book.clone();
+                    Box::new(move || book.current.load(Ordering::Relaxed))
+                },
             }]
         })
     })
 }
 
 async fn start() -> (TcpListener, EventLink, Arc<Book>) {
+    start_polling(TICK).await
+}
+
+async fn start_polling(tick: Duration) -> (TcpListener, EventLink, Arc<Book>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let host_notify = crate::host_notify::Config::parse(
@@ -78,9 +92,11 @@ async fn start() -> (TcpListener, EventLink, Arc<Book>) {
     .unwrap();
     let book = Arc::new(Book {
         contracts: Mutex::new(0.5),
+        delay: Mutex::new(Duration::ZERO),
         reads: AtomicU64::new(0),
+        current: AtomicBool::new(true),
     });
-    let link = EventLink::start_with(config, source(book.clone()), TICK);
+    let link = EventLink::start_with(config, source(book.clone()), tick);
     (listener, link, book)
 }
 
@@ -146,6 +162,42 @@ async fn tell(hub: &mut Hub, frame: Value) {
 fn interest(t1: bool, lease_ms: u64) -> Value {
     json!({"type":"interest","owner":OWNER,"account":"*","stream":"positions",
         "cadenceMs":1_000,"t1":t1,"leaseMs":lease_ms})
+}
+
+#[tokio::test]
+async fn a_cadence_between_polls_is_sent_on_time() {
+    // The production 1 s change poll; a 1.5 s cadence must not slip to 2 s.
+    let (listener, _link, _book) = start_polling(super::TICK).await;
+    let mut hub = accept(&listener).await;
+    let mut lease = interest(false, 120_000);
+    lease["cadenceMs"] = json!(1_500);
+    tell(&mut hub, lease).await;
+    next(&mut hub).await;
+    let at = Instant::now();
+    next(&mut hub).await;
+    let waited = at.elapsed();
+    assert!(
+        (Duration::from_millis(1_400)..Duration::from_millis(1_700)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_observation_no_longer_current_at_emission_is_not_sent() {
+    let (listener, _link, book) = start().await;
+    let mut hub = accept(&listener).await;
+    book.current.store(false, Ordering::Relaxed);
+    tell(&mut hub, interest(true, 120_000)).await;
+    assert!(
+        within(Duration::from_millis(600), &mut hub).await.is_none(),
+        "a fenced, moved or retired account sends nothing"
+    );
+    assert!(
+        book.reads.load(Ordering::Relaxed) > 0,
+        "it was read, then refused"
+    );
+    book.current.store(true, Ordering::Relaxed);
+    assert_eq!(next(&mut hub).await["type"], "state");
 }
 
 #[tokio::test]
@@ -224,6 +276,37 @@ async fn a_watched_owners_positions_reach_the_hub_within_cadence() {
 }
 
 #[tokio::test]
+async fn a_withdrawal_during_a_slow_read_stops_its_frame() {
+    let (listener, _link, book) = start().await;
+    *book.delay.lock().unwrap() = Duration::from_millis(400);
+    let mut hub = accept(&listener).await;
+    tell(&mut hub, interest(true, 120_000)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tell(&mut hub, interest(true, 0)).await;
+    assert!(
+        within(Duration::from_millis(900), &mut hub).await.is_none(),
+        "the withdrawal lands while the store is read"
+    );
+}
+
+#[tokio::test]
+async fn a_t1_downgrade_during_a_slow_read_sends_no_amounts() {
+    let (listener, _link, book) = start().await;
+    let mut hub = accept(&listener).await;
+    tell(&mut hub, interest(true, 120_000)).await;
+    assert!(next(&mut hub).await["envelope"].get("t1").is_some());
+    *book.delay.lock().unwrap() = Duration::from_millis(400);
+    *book.contracts.lock().unwrap() = 3.0;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tell(&mut hub, interest(false, 120_000)).await;
+    let changed = next(&mut hub).await;
+    assert!(
+        changed["envelope"].get("t1").is_none(),
+        "amounts withdrawn mid-read are not sent"
+    );
+}
+
+#[tokio::test]
 async fn an_owner_this_box_does_not_hold_sends_nothing() {
     let (listener, _link, book) = start().await;
     let mut hub = accept(&listener).await;
@@ -234,6 +317,22 @@ async fn an_owner_this_box_does_not_hold_sends_nothing() {
     assert!(
         book.reads.load(Ordering::Relaxed) > 0,
         "the box looked and holds none"
+    );
+}
+
+#[tokio::test]
+async fn a_lease_survives_a_same_boot_reconnect() {
+    let (listener, _link, _book) = start().await;
+    let mut hub = accept(&listener).await;
+    tell(&mut hub, interest(true, 120_000)).await;
+    assert_eq!(next(&mut hub).await["type"], "state");
+    drop(hub);
+    let mut hub = accept(&listener).await;
+    let resumed = next(&mut hub).await;
+    assert_eq!(resumed["type"], "state", "no re-sent interest needed (§8)");
+    assert!(
+        resumed["envelope"].get("t1").is_some(),
+        "under the lease's own terms"
     );
 }
 
@@ -296,6 +395,21 @@ fn the_link_rides_on_host_notify_and_can_be_turned_off() {
         "no host notify: no link"
     );
     assert!(Config::parse(Some("wss://hub.example/internal/events"), None).is_err());
+    assert!(
+        Config::parse(
+            Some("wss://hub.example/internal/events"),
+            host_notify.as_ref()
+        )
+        .is_err(),
+        "the host-notify bearer goes only to its own host"
+    );
+    assert!(
+        Config::parse(
+            Some("wss://news.tealstreet.io/internal/events-canary"),
+            host_notify.as_ref()
+        )
+        .is_ok()
+    );
     for bad in [
         "https://news.tealstreet.io/internal/events",
         "ws://news.tealstreet.io/internal/events",
@@ -311,6 +425,15 @@ fn the_link_rides_on_host_notify_and_can_be_turned_off() {
             Some("ws://127.0.0.1:9/internal/events"),
             host_notify.as_ref()
         )
-        .is_ok()
+        .is_err(),
+        "a loopback link is not the host-notify host"
     );
+    let loopback = crate::host_notify::Config::parse(
+        Some("http://127.0.0.1:9/internal/host-notifications"),
+        Some("box-secret"),
+        Some("exchange-01"),
+        None,
+    )
+    .unwrap();
+    assert!(Config::parse(Some("ws://127.0.0.1:9/internal/events"), loopback.as_ref()).is_ok());
 }

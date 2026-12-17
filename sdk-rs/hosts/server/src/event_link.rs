@@ -28,8 +28,13 @@ mod tests;
 use interest::{Applied, Gaps, Leases};
 use positions::Projection;
 
-/// How often leases are checked and watched stores read for a change.
+/// How often leases are checked and watched stores read for a change. A send
+/// due at its cadence wakes the link at that moment instead (`Leases::next_due`).
 pub const TICK: Duration = Duration::from_secs(1);
+/// The link never polls more often than this, whatever falls due.
+pub const MIN_WAKE: Duration = Duration::from_millis(50);
+/// One socket write; a slower one closes the link.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// One account's store read; a slower one sends nothing this tick.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(1);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -98,6 +103,12 @@ impl Config {
             }
         };
         let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        // The bearer is the host-notify one: it goes only to the host it was issued for (§7).
+        if url.host_str() != host_notify.url.host_str() {
+            return Err(
+                "TEALSTREET_EVENT_LINK_URL must name TEALSTREET_HOST_NOTIFY_URL's host".into(),
+            );
+        }
         if !(url.scheme() == "wss" || url.scheme() == "ws" && loopback)
             || !url.username().is_empty()
             || url.password().is_some()
@@ -121,6 +132,9 @@ pub(crate) struct Observation {
     pub owner_epoch: u64,
     pub observed_at: u64,
     pub positions: Projection,
+    /// Still the same lease epoch, unfenced, the same account and the same
+    /// epoch: checked right before sending, after every awaited read.
+    pub current: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Reads an owner's accounts on this box. The registry in production.
@@ -171,7 +185,7 @@ impl EventLink {
 
 async fn run(config: Config, source: Source, gaps: Arc<Mutex<Gaps>>, tick: Duration) {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    // Leases outlive a link: they expire on their own, and the hub re-sends on `hello`.
+    // Leases outlive a link (§8): they lapse on their own, and the hub re-sends on `hello`.
     let mut leases = Leases::default();
     let mut backoff = FIRST_BACKOFF;
     loop {
@@ -222,73 +236,157 @@ async fn connect(config: &Config) -> Result<Socket, String> {
     }
 }
 
+type Sink = futures_util::stream::SplitSink<Socket, Message>;
+
+/// What the reader task saw: a hub text frame, any other frame (a ping or a
+/// pong, which still proves the hub is there), or the end of the link.
+enum Inbound {
+    Text(String),
+    Heard,
+    Ended(&'static str),
+}
+
+/// Hub frames, read by their own task so a withdrawal or a T1 downgrade takes
+/// effect while the box is reading stores or writing (`Inbox::drain`).
+struct Inbox {
+    frames: tokio::sync::mpsc::Receiver<Inbound>,
+    silence: Pin<Box<tokio::time::Sleep>>,
+    /// A lease was added: read at once rather than at the next poll.
+    poll_now: bool,
+}
+
+impl Inbox {
+    fn apply(
+        &mut self,
+        inbound: Inbound,
+        leases: &mut Leases,
+        gaps: &Mutex<Gaps>,
+    ) -> Result<(), &'static str> {
+        let silent = Duration::from_millis(v1::LINK_SILENT_MS);
+        self.silence
+            .as_mut()
+            .reset(tokio::time::Instant::now() + silent);
+        match inbound {
+            Inbound::Text(text) => self.poll_now |= receive(&text, leases, gaps),
+            Inbound::Heard => {}
+            Inbound::Ended(why) => return Err(why),
+        }
+        Ok(())
+    }
+
+    /// Applies every hub frame already read, without waiting.
+    fn drain(&mut self, leases: &mut Leases, gaps: &Mutex<Gaps>) -> Result<(), &'static str> {
+        while let Ok(inbound) = self.frames.try_recv() {
+            self.apply(inbound, leases, gaps)?;
+        }
+        Ok(())
+    }
+}
+
 async fn session(
-    mut socket: Socket,
+    socket: Socket,
     config: &Config,
     source: &Source,
     leases: &mut Leases,
     gaps: &Mutex<Gaps>,
     tick: Duration,
 ) -> &'static str {
+    let (mut sink, mut stream) = socket.split();
     let hello = BoxFrame::Hello {
         box_id: config.box_id.clone(),
         boot: crate::state::boot_id().to_owned(),
         protocol: v1::LINK_PROTOCOL,
     };
-    if send(&mut socket, &hello).await.is_err() {
+    if send(&mut sink, &hello).await.is_err() {
         return "hello failed";
     }
     leases.reconnected();
     gaps.lock().unwrap().reconnected();
-    let mut heard = Instant::now();
+    let (frames, received) = tokio::sync::mpsc::channel(64);
+    let reader = tokio::spawn(async move {
+        let end = loop {
+            let inbound = match stream.next().await {
+                Some(Ok(Message::Text(text))) => Inbound::Text(text.as_str().to_owned()),
+                Some(Ok(Message::Close(_))) => break "closed by hub",
+                Some(Ok(_)) => Inbound::Heard,
+                Some(Err(_)) | None => break "read ended",
+            };
+            if frames.send(inbound).await.is_err() {
+                return;
+            }
+        };
+        let _ = frames.send(Inbound::Ended(end)).await;
+    });
+    let _reader = AbortOnDrop(reader);
+    let mut inbox = Inbox {
+        frames: received,
+        silence: Box::pin(tokio::time::sleep(Duration::from_millis(
+            v1::LINK_SILENT_MS,
+        ))),
+        poll_now: true,
+    };
     let mut ping = tokio::time::interval(Duration::from_millis(v1::LINK_PING_MS));
     ping.reset();
-    let mut ticker = tokio::time::interval(tick);
+    let mut next_poll = Instant::now();
+    let mut served = next_poll.checked_sub(MIN_WAKE).unwrap_or(next_poll);
     loop {
+        if std::mem::take(&mut inbox.poll_now) {
+            next_poll = Instant::now();
+        }
+        let wake = leases
+            .next_due()
+            .map_or(next_poll, |due| due.min(next_poll))
+            .max(served + MIN_WAKE);
         tokio::select! {
-            message = socket.next() => {
-                let Some(Ok(message)) = message else {
-                    return "read ended";
-                };
-                heard = Instant::now();
-                match message {
-                    Message::Text(text) => receive(text.as_str(), leases, gaps),
-                    Message::Close(_) => return "closed by hub",
-                    _ => {}
+            inbound = inbox.frames.recv() => {
+                let inbound = inbound.unwrap_or(Inbound::Ended("read ended"));
+                if let Err(why) = inbox.apply(inbound, leases, gaps) {
+                    return why;
                 }
             }
+            () = inbox.silence.as_mut() => return "hub silent",
             _ = ping.tick() => {
-                if heard.elapsed() >= Duration::from_millis(v1::LINK_SILENT_MS) {
-                    return "hub silent";
-                }
-                if socket.send(Message::Ping(Default::default())).await.is_err() {
+                if bounded(sink.send(Message::Ping(Default::default()))).await.is_err() {
                     return "ping failed";
                 }
             }
-            _ = ticker.tick() => {
-                if serve(&mut socket, source, leases, gaps).await.is_err() {
-                    return "send failed";
+            () = tokio::time::sleep_until(wake.into()) => {
+                served = Instant::now();
+                next_poll = served + tick;
+                if let Err(why) = serve(&mut sink, &mut inbox, source, leases, gaps).await {
+                    return why;
                 }
             }
         }
     }
 }
 
-fn receive(text: &str, leases: &mut Leases, gaps: &Mutex<Gaps>) {
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Applies one hub frame. True when a lease was added, so the link reads at once.
+fn receive(text: &str, leases: &mut Leases, gaps: &Mutex<Gaps>) -> bool {
     let Ok(frame) = serde_json::from_str::<HubFrame>(text) else {
         Log::warn("event link: unreadable hub frame dropped");
-        return;
+        return false;
     };
     if frame.validate().is_err() {
         Log::warn(&format!("event link: invalid hub frame dropped: {frame:?}"));
-        return;
+        return false;
     }
     match frame {
-        HubFrame::Interest(interest) => {
-            if let Applied::Ignored = leases.apply(&interest, Instant::now()) {
+        HubFrame::Interest(interest) => match leases.apply(&interest, Instant::now()) {
+            Applied::Leased => return true,
+            Applied::Withdrawn => {}
+            Applied::Ignored => {
                 Log::info(&format!("event link: interest not served: {interest:?}"));
             }
-        }
+        },
         HubFrame::Slow { state_floor_ms } => leases.slow(state_floor_ms),
         HubFrame::Ack { ids, refused } => {
             if !refused.is_empty() {
@@ -303,26 +401,52 @@ fn receive(text: &str, leases: &mut Leases, gaps: &Mutex<Gaps>) {
         }
         HubFrame::Unknown => {}
     }
+    false
 }
 
-/// One tick: expire leases, read each watched owner's accounts (all owners at
-/// once, so one slow store delays no other), send what is due, then any gap.
+/// One poll: read each watched owner's accounts (all at once, so one slow
+/// store delays no other) while still applying hub frames, then send what is
+/// due, then any gap. Each frame is checked against the leases and the
+/// observation's custody right before it is written, after every await.
 async fn serve(
-    socket: &mut Socket,
+    sink: &mut Sink,
+    inbox: &mut Inbox,
     source: &Source,
     leases: &mut Leases,
     gaps: &Mutex<Gaps>,
-) -> Result<(), ()> {
+) -> Result<(), &'static str> {
     leases.expire(Instant::now());
-    let owners = leases.owners();
-    let reads = owners.into_iter().map(|owner| {
+    let reads = leases.owners().into_iter().map(|owner| {
         let read = source(owner.clone());
         async move { (owner, read.await) }
     });
-    for (owner, observations) in futures_util::future::join_all(reads).await {
+    let reads = futures_util::future::join_all(reads);
+    tokio::pin!(reads);
+    let read = loop {
+        tokio::select! {
+            read = &mut reads => break read,
+            inbound = inbox.frames.recv() => {
+                inbox.apply(inbound.unwrap_or(Inbound::Ended("read ended")), leases, gaps)?;
+            }
+        }
+    };
+    for (owner, observations) in read {
+        inbox.drain(leases, gaps)?;
+        leases.expire(Instant::now());
+        let observations: Vec<_> = observations.into_iter().filter(|o| (o.current)()).collect();
         for (index, t1) in leases.due(&owner, &observations, Instant::now()) {
+            inbox.drain(leases, gaps)?;
+            leases.expire(Instant::now());
+            let observation = &observations[index];
+            // A lease withdrawn or a T1 downgraded since `due` wins.
+            let Some(t1_now) = leases.eligible(&owner, &observation.account.digest) else {
+                continue;
+            };
+            if !(observation.current)() {
+                continue;
+            }
             let frame = BoxFrame::State {
-                envelope: Box::new(state_event(&owner, &observations[index], t1)),
+                envelope: Box::new(state_event(&owner, observation, t1 && t1_now)),
             };
             if let Err(why) = frame.validate() {
                 Log::warn(&format!(
@@ -330,19 +454,32 @@ async fn serve(
                 ));
                 continue;
             }
-            send(socket, &frame).await?;
+            send(sink, &frame).await.map_err(|()| "send failed")?;
         }
     }
     let pending = gaps.lock().unwrap().unsent();
     for gap in pending {
-        send(socket, &BoxFrame::Gap(gap)).await?;
+        let frame = BoxFrame::Gap(gap);
+        if let Err(why) = frame.validate() {
+            Log::warn(&format!("event link: gap not sent ({why:?}): {frame:?}"));
+            continue;
+        }
+        send(sink, &frame).await.map_err(|()| "send failed")?;
     }
     Ok(())
 }
 
-async fn send(socket: &mut Socket, frame: &BoxFrame) -> Result<(), ()> {
+async fn send(sink: &mut Sink, frame: &BoxFrame) -> Result<(), ()> {
     let text = serde_json::to_string(frame).map_err(|_| ())?;
-    socket.send(Message::text(text)).await.map_err(|_| ())
+    bounded(sink.send(Message::text(text))).await
+}
+
+/// A socket write that has `SEND_TIMEOUT` to finish.
+async fn bounded<E>(write: impl Future<Output = Result<(), E>>) -> Result<(), ()> {
+    match tokio::time::timeout(SEND_TIMEOUT, write).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
 }
 
 /// A `positions` state frame. State is never stored, so its id only has to be
@@ -401,16 +538,17 @@ fn jitter(backoff: Duration) -> Duration {
 }
 
 /// Epochs (§6.4): `box:boot:n`, `n` raised whenever a resident starts on an
-/// account. A new account object (a restart, a move, a rebuild) or a change of
-/// signing mode (an in-place upgrade or return) is a new resident.
+/// account. A new account object (a restart, a move, a rebuild) or any change
+/// of its resident signer (an upgrade, a return, a re-claim, even several
+/// between two reads) is a new resident: it is keyed by the signing generation.
 struct Epochs {
     prefix: String,
     next: AtomicU64,
-    /// By account digest: the resident, whether it was DELEGATED, its counter.
+    /// By account digest: the resident, its signing generation, its counter.
     seen: Mutex<HashMap<String, Resident>>,
 }
 
-type Resident = (Weak<Account>, bool, u64);
+type Resident = (Weak<Account>, u64, u64);
 
 impl Epochs {
     fn new(box_id: &str) -> Self {
@@ -422,18 +560,19 @@ impl Epochs {
     }
 
     fn of(&self, digest: &str, account: &Arc<Account>) -> String {
-        let delegated = account.delegated().is_some();
+        let generation = account.signing_generation();
         let mut seen = self.seen.lock().unwrap();
         seen.retain(|_, (resident, ..)| resident.strong_count() > 0);
         let n = match seen.get(digest) {
-            Some((resident, mode, n))
-                if std::ptr::eq(resident.as_ptr(), Arc::as_ptr(account)) && *mode == delegated =>
+            Some((resident, seen_generation, n))
+                if std::ptr::eq(resident.as_ptr(), Arc::as_ptr(account))
+                    && *seen_generation == generation =>
             {
                 *n
             }
             _ => {
                 let n = self.next.fetch_add(1, Ordering::Relaxed);
-                seen.insert(digest.to_owned(), (Arc::downgrade(account), delegated, n));
+                seen.insert(digest.to_owned(), (Arc::downgrade(account), generation, n));
                 n
             }
         };
@@ -446,30 +585,63 @@ fn registry_source(registry: Arc<Registry>, box_id: String) -> Source {
     Arc::new(move |owner: String| {
         let registry = registry.clone();
         let epochs = epochs.clone();
-        Box::pin(async move { observe(&registry, &epochs, &owner).await })
+        Box::pin(async move { observe(registry, epochs, owner).await })
     })
 }
 
-/// Every private account `owner` has on this box, both signing modes, under
-/// the owner's router lease. No lease, a fenced one or one with no epoch yet
+/// The owner's unfenced lease epoch and generation, if this box holds a lease
+/// with an epoch. A renewal keeps both; a fence or a new lease changes them.
+fn lease_custody(registry: &Registry, owner: &str) -> Option<(u64, u64)> {
+    let status = registry.router_leases.lookup(owner)?.status();
+    (!status.fenced)
+        .then_some(status.owner_epoch)
+        .flatten()
+        .map(|epoch| (epoch, status.generation))
+}
+
+/// A DELEGATED resident still running: §22 keeps COSIGNED and LOCAL accounts
+/// off the v1 account plane.
+fn delegated_resident(account: &Account) -> bool {
+    account.signing_generation().is_multiple_of(2)
+        && account.delegated().is_some()
+        && account.handle.disposal_cause().is_none()
+}
+
+/// Every DELEGATED resident `owner` has on this box, under the owner's router
+/// lease. No lease, a fenced one or one with no epoch yet
 /// answers nothing: a per-account stream names its lease's `ownerEpoch` (§6.4).
-async fn observe(registry: &Registry, epochs: &Epochs, owner: &str) -> Vec<Observation> {
-    let Some(status) = registry.router_leases.lookup(owner).map(|l| l.status()) else {
-        return Vec::new();
-    };
-    let (false, Some(owner_epoch)) = (status.fenced, status.owner_epoch) else {
+/// Each observation carries the check `serve` runs again just before sending.
+async fn observe(registry: Arc<Registry>, epochs: Arc<Epochs>, owner: String) -> Vec<Observation> {
+    let Some(custody) = lease_custody(&registry, &owner) else {
         return Vec::new();
     };
     let reads = registry
-        .event_link_accounts(owner)
+        .event_link_accounts(&owner)
         .into_iter()
+        .filter(|account| delegated_resident(account))
         .map(|account| {
             let scope = account.notify_scope();
             let epoch = epochs.of(&scope.account_digest, &account);
+            let current = {
+                let (registry, epochs, owner) = (registry.clone(), epochs.clone(), owner.clone());
+                let (account, digest, epoch) =
+                    (account.clone(), scope.account_digest.clone(), epoch.clone());
+                move || {
+                    lease_custody(&registry, &owner) == Some(custody)
+                        && delegated_resident(&account)
+                        && registry
+                            .event_link_accounts(&owner)
+                            .iter()
+                            .any(|held| Arc::ptr_eq(held, &account))
+                        && epochs.of(&digest, &account) == epoch
+                }
+            };
             async move {
-                let observed_at = crate::accounts::now_ms();
-                let read = account.handle.read(positions::read);
-                let positions = tokio::time::timeout(READ_TIMEOUT, read)
+                // Stamped in the engine turn that reads the rows (§8 `observedAt`).
+                let read = account
+                    .handle
+                    .read(|store| (crate::accounts::now_ms(), positions::read(store)));
+                let (observed_at, positions) = tokio::time::timeout(READ_TIMEOUT, read)
                     .await
                     .ok()
                     .flatten()?;
@@ -479,9 +651,10 @@ async fn observe(registry: &Registry, epochs: &Epochs, owner: &str) -> Vec<Obser
                         venue: scope.venue,
                     },
                     epoch,
-                    owner_epoch,
+                    owner_epoch: custody.0,
                     observed_at,
                     positions,
+                    current: Box::new(current),
                 })
             }
         });

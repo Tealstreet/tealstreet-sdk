@@ -10,33 +10,16 @@ use tealstreet_events::v1::{
 pub(crate) struct Projection {
     pub t0: PositionsT0,
     pub t1: PositionsT1,
+    pub shape: Shape,
 }
 
-/// What sends a frame at once (§8): a position's side or size, or `loaded`.
-/// No `Debug`: it holds sizes.
+/// What sends a frame at once (§8): any leg's side or size, or `loaded`. Built
+/// from every leg by symbol and side, not from the shown rows, so a change in
+/// notional order or past the row cap still counts. No `Debug`: it holds sizes.
 #[derive(Clone, PartialEq)]
 pub(crate) struct Shape {
     loaded: bool,
-    row_count: u32,
-    legs: Vec<(String, v1::PositionSide, Option<u64>)>,
-}
-
-impl Projection {
-    pub fn shape(&self) -> Shape {
-        Shape {
-            loaded: self.t0.loaded,
-            row_count: self.t0.row_count,
-            legs: self
-                .t0
-                .rows
-                .iter()
-                .zip(&self.t1.rows)
-                .map(|(row, amounts)| {
-                    (row.symbol.clone(), row.side, amounts.size.map(f64::to_bits))
-                })
-                .collect(),
-        }
-    }
+    legs: Vec<(String, u8, Option<u64>)>,
 }
 
 pub(crate) fn read(store: &Store) -> Projection {
@@ -48,28 +31,24 @@ pub(crate) fn read(store: &Store) -> Projection {
     )
 }
 
-/// Open legs only, the largest exposure first. `loaded` is the store's
-/// completeness proof and holds only when every leg could be shown: a leg
-/// whose size cannot be read, or that has notional with zero contracts, makes
-/// the frame unable to prove flat (TEAL-294), as `live_position` reads it.
+/// Open legs only, the largest exposure first. A leg whose size cannot be read
+/// (non-finite contracts, or notional left with zero contracts) is still
+/// exposure: it is a row with an unknown size, and the frame cannot prove flat
+/// (TEAL-294, as `live_position` reads it), so `loaded` is false. `loaded` is
+/// otherwise the store's completeness proof. `rowCount` counts every leg, one
+/// whose symbol the lane cannot carry included (§6.3).
 pub(crate) fn project<'a>(
     positions: &'a [Position],
     complete: bool,
     market: impl Fn(&str) -> Option<&'a Market>,
     mark: impl Fn(&str) -> Option<f64>,
 ) -> Projection {
-    let mut provable = complete;
-    let mut open: Vec<(&Position, Option<&Market>)> = Vec::new();
-    for position in positions {
-        if !position.contracts.is_finite() || position.contracts == 0.0 && position.notional != 0.0
-        {
-            provable = false;
-            continue;
-        }
-        if position.contracts != 0.0 {
-            open.push((position, market(&position.symbol)));
-        }
-    }
+    let known_size = |p: &Position| p.contracts.is_finite() && p.contracts != 0.0;
+    let mut open: Vec<(&Position, Option<&Market>)> = positions
+        .iter()
+        .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
+        .map(|p| (p, market(&p.symbol)))
+        .collect();
     let exposure = |p: &Position| {
         let notional = p.notional.abs();
         if notional.is_finite() { notional } else { 0.0 }
@@ -103,7 +82,7 @@ pub(crate) fn project<'a>(
                         .flatten(),
                 },
                 PositionRowT1 {
-                    size: Some(position.contracts.abs()),
+                    size: known_size(position).then(|| position.contracts.abs()),
                     entry_price: positive(position.entry_price),
                     mark_price: mark(&position.symbol).and_then(positive),
                     upnl: position
@@ -121,7 +100,17 @@ pub(crate) fn project<'a>(
         .filter(|(row, _)| v1::valid_symbol(&row.symbol))
         .take(MAX_POSITION_ROWS)
         .collect();
-    let loaded = provable && rows.iter().all(|(row, _)| v1::valid_symbol(&row.symbol));
+    let loaded = complete
+        && open.iter().all(|(p, _)| known_size(p))
+        && rows.iter().all(|(row, _)| v1::valid_symbol(&row.symbol));
+    let mut legs: Vec<_> = open
+        .iter()
+        .map(|(p, _)| {
+            let size = known_size(p).then(|| p.contracts.abs().to_bits());
+            (p.symbol.clone(), side(p.side), size)
+        })
+        .collect();
+    legs.sort();
     let totals = loaded.then(|| {
         v1::sum_upnl(
             rows.iter()
@@ -138,6 +127,7 @@ pub(crate) fn project<'a>(
             rows: shown.iter().map(|(_, amounts)| amounts.clone()).collect(),
             totals,
         },
+        shape: Shape { loaded, legs },
     }
 }
 
@@ -268,6 +258,9 @@ mod tests {
             let projection = run(&[unreadable], true, &markets);
             assert!(!projection.t0.loaded);
             assert!(projection.t1.totals.is_none());
+            assert_eq!(projection.t0.row_count, 1, "exposure still counts");
+            assert_eq!(projection.t0.rows[0].symbol, "BTCUSDT", "and still shows");
+            assert!(projection.t1.rows[0].size.is_none(), "with an unknown size");
         }
     }
 
@@ -308,10 +301,10 @@ mod tests {
             true,
             &markets,
         )
-        .shape();
+        .shape;
         let mut repriced = leg("BTCUSDT", PositionSide::Long, 1.0, 120.0);
         repriced.unrealized_pnl = 9.0;
-        assert!(run(&[repriced], true, &markets).shape() == base);
+        assert!(run(&[repriced], true, &markets).shape == base);
         for changed in [
             run(
                 &[leg("BTCUSDT", PositionSide::Long, 2.0, 100.0)],
@@ -329,7 +322,26 @@ mod tests {
                 &markets,
             ),
         ] {
-            assert!(changed.shape() != base);
+            assert!(changed.shape != base);
         }
+    }
+
+    #[test]
+    fn shape_follows_every_leg_not_the_shown_order_or_cap() {
+        let mut rows: Vec<_> = (0..70)
+            .map(|n| leg(&format!("C{n}USDT"), PositionSide::Long, 1.0, f64::from(n)))
+            .collect();
+        let base = run(&rows, true, &[]).shape;
+        rows.swap(0, 69);
+        rows[0].notional = 1_000.0;
+        assert!(
+            run(&rows, true, &[]).shape == base,
+            "a new notional order is no change of side or size"
+        );
+        rows[1].contracts = 2.0;
+        assert!(
+            run(&rows, true, &[]).shape != base,
+            "a leg past the 64 shown rows still changes the shape"
+        );
     }
 }
