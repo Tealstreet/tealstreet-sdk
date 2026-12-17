@@ -254,6 +254,16 @@ async fn connect(config: &Config) -> Result<Socket, String> {
     }
 }
 
+/// How a write ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Written {
+    Sent,
+    /// Declined: no longer due, no longer allowed, or refused under the guard.
+    Skipped,
+    /// Hub input kept arriving past `CATCH_UP_LIMIT`: nothing was decided.
+    Busy,
+}
+
 /// How a wait ended: its step finished, a ping fell due, or the idle wake must
 /// be re-armed (a new watch, or a changed `slow`); only waits that allow
 /// interruption return the last two.
@@ -360,7 +370,9 @@ impl Outgoing for StateFrame<'_> {
             return false;
         };
         self.until = leases.covered_until(self.owner, digest, *t1);
-        self.due(leases) == Some(*t1) && *decided == watch
+        // The full custody check once more, registry membership included, as
+        // the last step before the guard (which cannot take the registry lock).
+        self.due(leases) == Some(*t1) && *decided == watch && (self.observation.current)()
     }
 
     fn covered_until(&self) -> Option<Instant> {
@@ -530,7 +542,7 @@ where
         leases: &mut Leases,
         gaps: &Mutex<Gaps>,
         out: &mut impl Outgoing,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<Written, &'static str> {
         use std::task::Poll;
         let deadline = Instant::now() + SEND_TIMEOUT;
         let ready = self.wait(
@@ -547,19 +559,19 @@ where
         match tokio::time::timeout_at(deadline, ready).await {
             Ok(Ok(_)) => {}
             // Input never stopped arriving: skip this frame, keep the link.
-            Ok(Err("input busy")) => return Ok(false),
+            Ok(Err("input busy")) => return Ok(Written::Busy),
             Ok(Err(why)) => return Err(why),
             Err(_) => return Err("send failed"),
         }
         self.admissible(deadline)?;
         leases.expire(Instant::now());
         let Some(message) = out.prepare(leases) else {
-            return Ok(false);
+            return Ok(Written::Skipped);
         };
         self.admissible(deadline)?;
         leases.expire(Instant::now());
         if !out.still(leases) {
-            return Ok(false);
+            return Ok(Written::Skipped);
         }
         let (socket, heard_until, until) =
             (&mut self.socket, self.heard_until, out.covered_until());
@@ -578,11 +590,11 @@ where
             }
         });
         if !authorized {
-            return Ok(false);
+            return Ok(Written::Skipped);
         }
         if !sent.map_err(|()| "send failed")? {
             self.admissible(deadline)?;
-            return Ok(false);
+            return Ok(Written::Skipped);
         }
         let flush = self.wait(
             leases,
@@ -596,7 +608,7 @@ where
             .map_err(|_| "send failed")??;
         // A flush that only completed at or past the deadline is a failure.
         self.admissible(deadline)?;
-        Ok(true)
+        Ok(Written::Sent)
     }
 
     /// Silence and the write's deadline, both inclusive.
@@ -704,7 +716,14 @@ where
                 Waited::Rearm => {}
             }
         };
+        // Once hub input has kept arriving past one frame's catch-up limit, the
+        // rest of this batch's state frames are skipped without waiting again:
+        // the next poll decides afresh, and gaps and pings still go.
+        let mut busy = false;
         for (owner, observations) in read {
+            if busy {
+                break;
+            }
             leases.expire(Instant::now());
             let observations: Vec<_> = observations.into_iter().filter(|o| (o.current)()).collect();
             for (index, _) in leases.due(&owner, &observations, Instant::now()) {
@@ -715,7 +734,12 @@ where
                     decided: None,
                     until: None,
                 };
-                if self.write(leases, gaps, &mut frame).await? {
+                let written = self.write(leases, gaps, &mut frame).await?;
+                if written == Written::Busy {
+                    busy = true;
+                    break;
+                }
+                if written == Written::Sent {
                     let (t1, watch) = frame.decided.expect("a written frame was decided");
                     // Cadence and change count from this, unless this account's
                     // watch was withdrawn or replaced while it was in flight.
@@ -999,9 +1023,11 @@ async fn observe(
             // slip in between check and commit.
             //
             // Accepted Phase 1 limitation (lead, 2026-12-18): a signer return
-            // (`AccountSigner::return_to_browser`) or a native disposal does
-            // not take the router-grant lock, so one landing in the few
-            // instructions between this check and `start_send` can let one
+            // (`AccountSigner::return_to_browser`), a native disposal, or a
+            // registry release, removal or replacement does not take the
+            // router-grant lock (and the registry lock cannot be taken under
+            // it), so one landing in the few instructions between the last
+            // custody check (`StateFrame::still`) and `start_send` can let one
             // more `positions` frame out under the ending epoch. It is bounded
             // to that one read-only frame, true when it was read, sent to the
             // same owner's hub under an epoch current microseconds earlier:

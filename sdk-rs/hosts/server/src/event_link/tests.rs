@@ -1355,3 +1355,116 @@ async fn through_the_real_adapter_a_blocked_write_ends_at_its_deadline_despite_a
         "{took:?}"
     );
 }
+
+/// `source` with its polls counted.
+fn counted(source: Source, polls: Arc<AtomicU64>) -> Source {
+    Arc::new(move |owner: String, selection: Option<Vec<String>>| {
+        polls.fetch_add(1, Ordering::Relaxed);
+        source(owner, selection)
+    })
+}
+
+/// Endless input over five watched accounts: one catch-up limit per poll,
+/// not one per account, so polls keep their pace and pings still go.
+#[tokio::test(start_paused = true)]
+async fn endless_input_costs_one_catch_up_limit_per_poll_not_per_account() {
+    let (gate, wire) = (Gate::default(), Wire::default());
+    wire.tell(interest(false, 120_000));
+    let polls = Arc::new(AtomicU64::new(0));
+    let socket = Endless(gate.clone(), wire);
+    let source = counted(accounts(5), polls.clone());
+    let link = tokio::spawn(async move {
+        let mut leases = Leases::default();
+        let gaps = Mutex::new(Gaps::default());
+        Session::new(socket)
+            .drive(&source, &mut leases, &gaps, TICK)
+            .await
+    });
+    for _ in 0..40 {
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let polls = polls.load(Ordering::Relaxed);
+    assert!(
+        polls >= 12,
+        "about one poll per catch-up limit over 20 s, not one per five: {polls}"
+    );
+    assert!(gate.pings() >= 1);
+    assert!(gate.states().is_empty());
+    link.abort();
+}
+
+/// A socket whose input arrives in short trickles: each poll finds a few
+/// frames and then nothing, so input does catch up and frames are decided.
+struct Trickle(Gate, Wire, Arc<AtomicU64>);
+
+impl futures_util::Stream for Trickle {
+    type Item = Result<Message, ()>;
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Message, ()>>> {
+        if let Some(message) = self.1.0.lock().unwrap().0.pop_front() {
+            return std::task::Poll::Ready(Some(Ok(message)));
+        }
+        // Three pongs, then a gap the reader sees as caught up.
+        if self.2.fetch_add(1, Ordering::Relaxed) % 4 == 3 {
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        std::task::Poll::Ready(Some(Ok(Message::Pong(Default::default()))))
+    }
+}
+
+impl futures_util::Sink<Message> for Trickle {
+    type Error = ();
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        Pin::new(&mut self.0).poll_ready(cx)
+    }
+    fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), ()> {
+        Pin::new(&mut self.0).start_send(message)
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        Pin::new(&mut self.0).poll_close(cx)
+    }
+}
+
+/// Input that keeps arriving but under the per-poll budget catches up, so
+/// state frames are decided and sent: the cutoff applies only to input that
+/// never stops.
+#[tokio::test(start_paused = true)]
+async fn input_under_the_read_budget_still_lets_frames_be_decided() {
+    let (gate, wire) = (Gate::default(), Wire::default());
+    wire.tell(interest(false, 120_000));
+    let socket = Trickle(gate.clone(), wire, Arc::new(AtomicU64::new(0)));
+    let source = accounts(3);
+    let link = tokio::spawn(async move {
+        let mut leases = Leases::default();
+        let gaps = Mutex::new(Gaps::default());
+        Session::new(socket)
+            .drive(&source, &mut leases, &gaps, TICK)
+            .await
+    });
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(gate.states().len(), 3, "every account's first frame went");
+    link.abort();
+}
