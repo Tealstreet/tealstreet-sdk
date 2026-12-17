@@ -640,28 +640,28 @@ fn add_caps_when_full_size_would_move_liquidation_inside_the_floor() {
 }
 
 #[test]
-fn host_does_not_fall_back_to_a_floor_outside_the_venue_band() {
+fn a_floor_past_the_venue_band_is_the_stop() {
+    // TS searchAutoStop clamps to the floor, as to an entry resting past the band; the venue answers it
     let side = PositionSide::Long;
     let mut book = add_book(side);
     book.auto_stop_max_adverse_move_bps = Some(PerSide {
         long: Some(10.0),
         short: None,
     });
-    let decision = decide_enforced_risk_opening(
-        &state(),
-        &book,
-        &market_buy(60_000.0, 0.8),
-        GateMode::Cap,
-        true,
-        OpeningOptions {
-            preview: true,
-            ..options()
-        },
-        &[],
-        T0,
-    );
-    assert!(
-        matches!(decision, OpeningDecision::Refuse { .. }),
-        "{decision:?}"
-    );
+    let AutoStopOpening::Price(at) = price_add(&book, side, 0.8) else {
+        panic!("a smaller add fits at the floor");
+    };
+    assert_eq!(at.price, 59_700.0);
+    assert!(at.sent_size > 0.0 && at.sent_size < at.requested_size);
+}
+
+#[test]
+fn a_floor_on_the_tick_is_not_pushed_a_tick_out() {
+    // TEAL-828: 0.5% of 2.2 is a whole 11 ticks, which floating point lands just off the grid
+    for (side, floor) in [(PositionSide::Short, 2.211), (PositionSide::Long, 2.189)] {
+        let mut book = add_book(side);
+        book.reference_price = Some(2.2);
+        book.ctx.market.precision.price = 0.001;
+        assert_eq!(auto_stop_add_floor(&book, side), Some((floor, 0.5)));
+    }
 }

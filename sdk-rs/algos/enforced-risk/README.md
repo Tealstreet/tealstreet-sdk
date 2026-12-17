@@ -104,4 +104,12 @@ checks still apply, and closes and reduce-only orders bypass add sizing.
 
 The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
 harnesses supply a positive distance small enough to leave that bound in force.
-Opening tests cover the active default, configuration, and sizing at the floor.
+The `autoStopOpeningFloor` and `autoStopPriceFloor` families keep the floor live
+(TEAL-828): default, configured and invalid floors, with the reference set so the
+floor lands exactly on a tick or between ticks. They compare the floor price, every
+result field, and `minStopDistancePct`, which is present only when the floor
+lowered the admitted whole-lot count. The suite fails if a draw stops reaching a
+floor-caused cap, an at-floor size that keeps its lots, either grid case, or the
+short-side reference 2.2 at tick 0.001 whose floor is 2.211. Floors beyond the venue band or
+liquidation follow the TypeScript. The band clamps to the floor. A search whose
+floor lies past the liquidation bound answers `liquidation`, which is not sized down.
