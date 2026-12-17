@@ -128,7 +128,8 @@ transactions. Each egress retains one in-flight write and one merged pending
 snapshot; empty drains retire synchronously. Cache, prefetch and durable storage
 are capped at 64 diagnostic keys; expired entries are pruned on access/write.
 Diagnostic I/O never locks or degrades enforcement. Background prefetch refreshes
-available evidence; refusals synchronously merge same-key cached evidence in both
+available evidence; future refresh timestamps expire on rollback and negative
+elapsed time cannot suppress a read. Refusals merge cached evidence in both
 shared and fallback mode. Future/expired rows cannot contribute or evict live rows.
 Sparse persisted data is normalized into selected fields outside clock reads.
 

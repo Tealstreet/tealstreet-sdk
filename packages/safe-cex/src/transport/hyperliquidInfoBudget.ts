@@ -321,7 +321,7 @@ class IndexedSpendStorage {
   private prune(): void {
     const now = Date.now();
     pruneSpendCache(this.cache);
-    for (const [key, at] of this.refreshedAt) if (at <= now - BUCKET_WINDOW_MS) this.refreshedAt.delete(key);
+    for (const [key, at] of this.refreshedAt) if (at > now || at <= now - BUCKET_WINDOW_MS) this.refreshedAt.delete(key);
     while (this.refreshedAt.size > MAX_SPEND_KEYS) this.refreshedAt.delete(this.refreshedAt.keys().next().value!);
   }
   snapshot(key: string): SpendState {
@@ -331,10 +331,11 @@ class IndexedSpendStorage {
   prefetch(key: string): void {
     this.prune();
     if (this.reading.size >= MAX_SPEND_KEYS) return;
+    const elapsed = Date.now() - (this.refreshedAt.get(key) ?? -Infinity);
     if (
       this.pending.has(key) ||
       this.reading.has(key) ||
-      Date.now() - (this.refreshedAt.get(key) ?? -Infinity) < DISPATCH_POLL_MS
+      (elapsed >= 0 && elapsed < DISPATCH_POLL_MS)
     )
       return;
     this.reading.add(key);

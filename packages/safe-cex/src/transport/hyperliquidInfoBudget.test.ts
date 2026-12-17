@@ -3266,4 +3266,30 @@ describe('storage recovery and refusal diagnostics', () => {
     expect(await sweep()).toBeUndefined();
   });
 
+  it('refreshes peer spend after rollback in a refusal-only realm with a future refresh timestamp', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const reader = new budgetModule.HyperliquidInfoBudget(backend, 'page-candle-source');
+    await reader.response(ORIGIN, 200, '');
+    await flushDatabase();
+    expect(backend.spendSnapshot(ORIGIN).spend).toBeUndefined();
+    vi.resetModules();
+    const peerModule = await import('./hyperliquidInfoBudget');
+    const peerBackend = new peerModule.IndexedInfoBudgetStorage(factory);
+    const peer = new peerModule.HyperliquidInfoBudget(peerBackend, 'account-worker');
+    vi.setSystemTime(Date.now() - 1000);
+    await peerBackend.update(ORIGIN, (state) => { state.pausedUntil = 0; });
+    const grant = await peer.wait(ORIGIN, '{"type":"allMids"}', Date.now() + 20_000, signal());
+    await peer.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    await peerBackend.readSpend(ORIGIN);
+    await peer.response(ORIGIN, 429, 'Retry-After: 30');
+    const refused = () => reader.wait(ORIGIN, '{}', Date.now() + 90, signal()).catch((error: unknown) => error);
+    await refused();
+    await flushDatabase();
+    expect(await refused()).toMatchObject({ admission: {
+      info_storage: 'shared', info_spend_1_owner: 'account-worker', info_spend_1_count: 1,
+    } });
+    expect(backend.spendSnapshot(ORIGIN).spend).toHaveLength(1);
+  });
+
 });
