@@ -5209,3 +5209,23 @@ Rule 17 restores the 10 KiB reserve with KiB rounding.
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | combined | 19802640 | 19781632 | 19813376 | 19813376 | 10736 |
+
+## 2026-12-17 — TEAL-81 refresh compatibility and recovery hardening (#4386)
+
+Rust SDK run 49950979813 measured these family overruns at merge source
+`aa5932b5b24e876d91a38cc6bc1549aa26f10444` (PR head `16dabb8ebc`,
+master `608601a13d`). Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+- binance check 153963667223, matching web and Node SHA-256 `65fa1ff9acba5813ab4c4184a68c49efe3eacd166ce6600cf0e3a35526a03ccc`.
+- coinbase check 153963667466, matching web and Node SHA-256 `a15d7afebe155db53f6350728949781be5a439ea54b3e3ff8003446a5e4b8978`.
+- kucoinspot check 153963668113, matching web and Node SHA-256 `7ea66c9bdc1ae215e5331e9715af12c53f047aa44e56d014ba737ae878cdfa03`.
+- txflow check 153963667527, matching web and Node SHA-256 `2d213b61b5c52af45142bc46ba937646a1865ead05df0ad476ff2026531587c1`.
+- woo check 153963667607, matching web and Node SHA-256 `2785af66f58106b4f23256a83f657aa4c396bae2c8a7199933f7be9ff2f8adca`.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| binance | 2732613 | 2731008 | 2743296 | **2743296** (+12288) | 10683 |
+| coinbase | 2598449 | 2597888 | 2609152 | **2609152** (+11264) | 10703 |
+| kucoinspot | 2857987 | 2856960 | 2869248 | **2869248** (+12288) | 11261 |
+| txflow | 2411537 | 2409472 | 2422784 | **2422784** (+13312) | 11247 |
+| woo | 3127727 | 3126272 | 3138560 | **3138560** (+12288) | 10833 |
