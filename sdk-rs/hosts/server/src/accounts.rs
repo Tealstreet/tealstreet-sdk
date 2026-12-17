@@ -1608,6 +1608,10 @@ fn deliver_owed(
         }
     }
     let waiting = !refused && remaining.iter().any(|stop| stop.kept.is_none());
+    // As before per-recipient claims: once every owner has heard, nobody else is told.
+    if remaining.is_empty() && record.owed.is_empty() {
+        record.other = None;
+    }
     if let Some(holder) = own.or(from)
         && !remaining.is_empty()
     {
