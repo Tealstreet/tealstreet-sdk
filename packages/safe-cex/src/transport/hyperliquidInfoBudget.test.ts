@@ -1097,6 +1097,71 @@ it.each(['admission', 'handoff'] as const)(
   },
 );
 
+it('replays a detached refusal refund once and releases its receipt slot exactly once', async () => {
+  vi.spyOn(console, 'info').mockImplementation(() => undefined);
+  const storage = new budgetModule.IndexedInfoBudgetStorage(factory);
+  const budget = new budgetModule.HyperliquidInfoBudget(storage);
+  const peer = client();
+  const update = storage.update.bind(storage);
+  const grants = await Promise.all(Array.from({ length: 3 }, () =>
+    budget.wait(ORIGIN, ORDERS, Date.now() + 20_000, signal(), 'critical')));
+  const startedAt = Date.now();
+  await spend(peer, 20);
+  const updates = vi.spyOn(storage, 'update');
+  const receipts: string[] = [];
+  const send = vi.fn();
+  const refuse = async (index: number) => {
+    const deadline = Date.now() + 1;
+    let release!: () => void;
+    let settled = false;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    updates
+      .mockImplementationOnce(async (key, change) => {
+        const value = await update(key, change);
+        vi.setSystemTime(deadline);
+        return value;
+      })
+      .mockImplementationOnce(update)
+      .mockImplementationOnce(async (key, change) => {
+        const value = await update(key, (state, shared) => {
+          const result = change(state, shared);
+          receipts[index] = [...state.refundReceipts!].sort((a, b) => b[1] - a[1])[0][0];
+          return result;
+        });
+        if (index === 0) {
+          await spend(peer, 20);
+          const debt = await update(key, (state) => state.nextAt);
+          await update(key, change);
+          expect(await update(key, (state) => state.nextAt)).toBe(debt);
+          expect(debt).toBe(startedAt + 2400);
+        }
+        await held;
+        settled = true;
+        return value;
+      });
+    await expect(budget.admitDispatch(ORIGIN, grants[index], deadline, signal(), send, () => false))
+      .rejects.toMatchObject({ cause: 'info_admission' });
+    const cleanup = updates.mock.results.at(-1)!.value;
+    await flushDatabase();
+    expect(settled).toBe(false);
+    return { release, cleanup };
+  };
+  const first = await refuse(0);
+  first.release();
+  await first.cleanup;
+  await flushDatabase();
+  const second = await refuse(1);
+  const third = await refuse(2);
+  expect(receipts[1]).toBe(receipts[0]);
+  expect(receipts[2]).not.toBe(receipts[0]);
+  expect(new Set(receipts.slice(1)).size).toBe(2);
+  second.release();
+  third.release();
+  await Promise.all([second.cleanup, third.cleanup]);
+  await flushDatabase();
+  expect(send).not.toHaveBeenCalled();
+});
+
 it('does not refund twice when cleanup replays during a second storage outage', async () => {
   const storage = new budgetModule.IndexedInfoBudgetStorage(factory);
   const budget = new budgetModule.HyperliquidInfoBudget(storage);
