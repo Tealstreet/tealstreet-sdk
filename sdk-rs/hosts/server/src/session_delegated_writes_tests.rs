@@ -470,6 +470,7 @@ async fn joined_without_runtime_opt_in(
             resume_from: None,
             resumable: false,
             builder_fee_exempt: false,
+            blofin_broker_id: None,
         },
         out.clone(),
     );

@@ -672,6 +672,14 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
     or DELEGATED, gets the engine's one `builderFeeExempt` switch. Init fields can
     never set it: `InitPayload` has no such field, `engine_options` copies an
     allowlist, and the build fingerprint does not include it.
+  - Optional `blofinBrokerId` (TEAL-634): the BloFin BrokerID NX resolves from the
+    user's referring affiliate. Only a 1-32 ASCII-alphanumeric string is kept; any
+    other value is none, without refusing the token. A session whose token carries it
+    marks its socket (`BlofinBrokerSocket`), and every private `blofin` account that
+    socket builds, COSIGNED or DELEGATED, gets it as `extra.blofinBrokerId`, which the
+    venue sends as the payload `brokerId` only. Like the exemption, init fields can
+    never set it and the build fingerprint does not include it, and the next bullet's
+    build-time rule applies to it too.
   - The exemption is taken from the token of the session that builds the account.
     A shared or resumed account keeps the value it was built with; a token refresh
     is a reconnect that rejoins the existing account (same fingerprint), so a changed
