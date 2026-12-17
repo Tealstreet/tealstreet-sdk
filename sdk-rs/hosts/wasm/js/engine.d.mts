@@ -6,7 +6,7 @@ export class WasmEngine implements WasmEngineLike {
   capabilities(): string;
   construction(): string;
   /** Native construction failures throw Error with JSON-encoded venueError detail. */
-  constructor(venue: string, optionsJson: string, signerSetupJson?:string);
+  constructor(venue: string, optionsJson: string, signerSetupJson?: string);
   /** Configure identity/ID and jitter entropy before startup; signing stays independent. */
   setEntropy(source: EntropyProvider): void;
   /** Explicit independent override for signing nonces and salts, before startup only. */
@@ -76,3 +76,141 @@ export default function init(module?: unknown): Promise<unknown>;
 
 /** Resolved account choices without construction or I/O. */
 export function resolveConstruction(venue: string, optionsJson: string): string;
+
+/**
+ * Enforced risk and Auto SL (TEAL-751), combined build only (feature `enforced-risk`): the
+ * `safe-cex-enforced-risk` crate over JSON, so a TS host runs the one implementation. Every number
+ * that is not finite travels as `{"$f": "NaN" | "Infinity" | "-Infinity"}`, in and out.
+ *
+ * `enforcedRiskCall(op, input)` answers `{"ok": output}`, or `{"error": message}` for an unknown op
+ * or an input it cannot read. Every parity family (`sdk-rs/algos/enforced-risk/parity/*Families.ts`)
+ * is an op under its own name with the oracle's input and output. The host ops:
+ *
+ * - `cliAdmitOrder` — cli-core `admitGated`, the decision half. Input:
+ *   `{settings?: {status:'known', settings: ModeSettings, plannedStops} | {status:'off'},
+ *     account?: string, freshPositionsRead: boolean, trade: TradeSpec, chases?: RunningChase[],
+ *     twaps?: RunningTwap[], ledger: Reservations | null, sentBrackets?: {long?, short?},
+ *     order: {symbol, side, type, amount, price?, triggerPrice?, stopLoss?, reduceOnly?, close?,
+ *       timeInForce?, opening?},
+ *     sendId: string, at: number}`. `settings` absent is no registered host; `ledger` null is an
+ *   account with no ledger yet. Output: `{kind:'ungoverned'}` (send the order unchanged) |
+ *   `{kind:'refused', message, ledger?}` | `{kind:'admitted', amount, reduceOnly?: true,
+ *   stopLoss?, reserved, sentBrackets, sizing?: {symbol, requestedSize, sentSize, maxLoss?,
+ *   currency, reason}, autoStopPrice?, autoStopLeg?: {trigger, restless}, ledger}`. Send
+ *   `{...order, amount, reduceOnly?, stopLoss?}`;
+ *   print `sizing.reason` first; `reserved` means the send holds a reservation under `sendId`;
+ *   store `ledger` and `sentBrackets` whenever present (a refusal after the book was read keeps
+ *   the resting reservations it wrote). `autoStopPrice` and `autoStopLeg` come only from
+ *   `AutoStopMaintainer.admitOrder`; `autoStopLeg` (the order carries Auto SL's own stop) goes to
+ *   `noteOwnEntry` once the send is answered. `opening: true` prices all of it as an opening (its
+ *   closing part was already sent).
+ * - `cliAlgoStart` — cli-core `gateCliAlgoStart`. The same base input with `trade: TradeSpec | null`
+ *   (null: unlisted), `input: {symbol, side, nativeSize, reduceOnly, kind: 'chase' | 'TWAP'}` and
+ *   `sendId?` (a TWAP's start reservation). Output: `{kind:'ungoverned'}` | `{kind:'refused',
+ *   message, ledger?}` | `{kind:'start', nativeSize, report?, reserved, ledger}`.
+ * - `cliGovernedAccount` — `governedPolicy` for a fill: the base input with `trade`. Output:
+ *   `{kind:'ungoverned'}` | `{kind:'governed', account}` | `{kind:'refused', message}`.
+ * - `reservationOp` — `{state: Reservations | null, op}`, `op` one ledger call with the TS
+ *   function's arguments as members: `{op:'reserveSend', send}`, `{op:'acknowledgeSend', id, ack}`,
+ *   `{op:'releaseNotSent', id}`, `{op:'clearReservation', sendId, at}`, `{op:'reserveAmend', amend}`,
+ *   `{op:'recordFill', event, positionBefore}`, `{op:'absorbFills', account, symbol, positions}`,
+ *   `{op:'applyVenueRead', account, symbol, read}`. Output `{state}` | `{error: {code, message}}`.
+ * - `legPositions` — `{positions, symbol, market}` → `{hedged, legs: {long, short, net}}`, a leg
+ *   `null` where a row's size cannot be read.
+ * - `isWorkingOpeningRow` — `{order, side, orders}` → boolean.
+ * - `withEnforcedRiskDefaults` — the raw stored `trade.enforcedRiskMode` (any JSON) → ModeSettings.
+ * - `tagAutoStopClientOrderId` — `{minted}` (the venue's `mintClientOrderId`) → the auto stop
+ *   tagged id, or null where the venue's format cannot carry the tag (send none).
+ *
+ * `TradeSpec`: one trade as the host's store shows it: `{exchangeName, market, minimumAmount,
+ * reduceOnlyMarket, balanceInQuote, adjustedBalance, positions, positionsLoaded, orders,
+ * nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
+ * `adjustedBalance` is the margin-currency slice plus its uPnL (NaN unloaded), `referencePrice` the
+ * ticker's positive last, `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
+ * `RunningChase`: `{id, symbol, side, reduceOnly, twapId?, isStopped, remainingSize}`;
+ * `RunningTwap`: `{id, symbol, side, reduceOnly, completed, ordersSizes, inFlight?: number}`.
+ */
+export function enforcedRiskCall(op: string, input: string): string;
+
+/**
+ * The Auto SL maintainer's page state for one signed-in process (web `enforcedRiskAutoStop.ts`).
+ * Methods take and return JSON text; they throw on an input they cannot read. At most one round or
+ * tighten runs at a time: drive each to `finished` before starting the next.
+ *
+ * `view` (the account's store, every call): `{exchangeName, orders, positions: (Position &
+ * {liquidationPrice?})[], positionsLoaded, positionsComplete, ordersLoaded?, nativeRemaining?,
+ * trades: {[symbol]: TradeSpec (positions and orders may be left out: the view's are used)},
+ * plannedStops?, sentBrackets?: {[symbol]: {long?, short?}}, ledger?, chases?, twaps?}`.
+ *
+ * A step: `{send: Action, symbol, side}` (execute it, then `resolve` with its result and the store
+ * as it is then) | `{wait: ms}` (resolve `{kind:'poll'}` after `ms`) | `{finished: true}` |
+ * `{finished: true, refused: RuntimeMessage}` (a tighten: refuse the order with `refused.text`) |
+ * `{finished: true, retired: true}` (the account changed: send nothing).
+ * `Action`: `{kind:'amend', order, price?, amount?}` | `{kind:'placeStop', symbol, side, price,
+ * amount, reduceOnly: true}` (`amount` 0 is a Full stop; mint its client order id through
+ * `tagAutoStopClientOrderId`) | `{kind:'cancel', orders}`.
+ * A result: `{kind:'done', ids?}` | `{kind:'failed', message, mayHaveTakenEffect}` (false only for
+ * a definitive notSent/rejected) | `{kind:'accountChanged'}` | `{kind:'poll'}`.
+ * `RuntimeMessage`: `{key, params, text}`, the web's i18n key and its English text.
+ */
+export class AutoStopMaintainer {
+  /** `{mode, owned?, frozen?, excluded?}`: the raw stored settings and Auto SL records. */
+  constructor(settingsJson: string);
+  /** A newer settings read: the same shape; records left out are kept. */
+  setSettings(settingsJson: string): void;
+  /** `{account, market, exchangeName, side?}`: `autoStopActive` (`autoStopActiveForSide` with a side). */
+  active(inputJson: string): boolean;
+  /** `cliAdmitOrder`, deciding as web does where Auto SL is active for the order's side. */
+  admitOrder(inputJson: string): string;
+  /** `cliAlgoStart`, a side Auto SL runs priced at its frozen max loss as `admitOrder` prices it. */
+  algoStart(inputJson: string): string;
+  /**
+   * `{account, exchangeName, symbol, side: 'long' | 'short', entryIds, trigger, restless,
+   * mayBePlaced, now}`: an opening admitted with `autoStopLeg` was answered. `entryIds` are its
+   * venue ids (with a journal's placed entry legs); `mayBePlaced` is false only for a definitive
+   * notSent/rejected. Records the entries and the leg as Auto SL's; drain with `takeOwnedRecord`.
+   */
+  noteOwnEntry(inputJson: string): void;
+  /**
+   * `{account, exchangeName, symbol, side: 'long' | 'short', orders, now}`: the trader sets the
+   * side's Full stop. `{refused: RuntimeMessage}` (send nothing) | `{taken: string[]}`: the slot is
+   * the trader's from now on; hand `taken` to `restoreOwnAutoStops` if the send is definitively
+   * refused.
+   */
+  noteTraderFullStop(inputJson: string): string;
+  /** `{account, ids, now}`: the ids are Auto SL's again. */
+  restoreOwnAutoStops(inputJson: string): void;
+  /**
+   * `{account, owner?, lifetime?, view, now, settingsCurrent}`: the account's round (every symbol it
+   * holds, both sides), as web's maintenance runs it. `owner`/`lifetime` key its memory (default
+   * `cli`/`0`; a new lifetime per sign-in). Returns the first step.
+   */
+  beginRound(inputJson: string): string;
+  /**
+   * `{account, owner?, lifetime?, order: CliGateOrder, trade: TradeSpec, view, now, settingsCurrent,
+   * settingsBehindPush?}`: web's `tightenAutoStopBeforeOpening` for this opening. `order` is
+   * `cliAdmitOrder`'s order and the crate prices its legs exactly as admission does (the host
+   * computes none); `trade` also stands in for `view.trades[order.symbol]` when the view lacks it.
+   * `{symbol, side: 'long' | 'short', legs}` in place of `order` and `trade` is still accepted.
+   * Finishes at once, sending nothing, for a reduce-only or close order and where Auto SL is not
+   * active for the order's side. The CLI's Auto SL send path: run it to `finished`, then
+   * `admitOrder`, then send (a `refused` or `retired` finish refuses the order).
+   */
+  beginTighten(inputJson: string): string;
+  /** `{result, view, now, settingsCurrent}`: the next step of the running round or tighten. */
+  resolve(inputJson: string): string;
+  /**
+   * Events since the last call, as a JSON array. Each names the side's `account`, `symbol`, `side`:
+   * `{kind:'warn', m, message: RuntimeMessage}` (show until cleared) | `{kind:'clearWarning', m}` |
+   * `{kind:'nearLiquidation', m, committedLoss, currency, message}` (an info notice) |
+   * `{kind:'recheckAfter', k, delayMs}` (run the account's round `delayMs + 100` later, replacing an
+   * earlier timer for `k`) | `{kind:'cancelRecheck', k}`.
+   */
+  takeEvents(): string;
+  /** The frozen max loss record as held now (`trade.enforcedRiskAutoStopFrozen`), JSON. */
+  frozen(): string;
+  excluded(): string;
+  /** What the ownership record gained since the last call, merged into one record (JSON), else "". */
+  takeOwnedRecord(): string;
+  free(): void;
+}

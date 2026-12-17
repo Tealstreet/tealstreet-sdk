@@ -25,7 +25,7 @@ Concrete pairings:
 | Chain operators / loops / repeat / if / wait / retry behavior                                                                                | [`cli/reference/workflow.md`](../documentation/cli/reference/workflow.md)                                                                                                                                                                      |
 | New / removed `$constant` or math grammar                                                                                                    | [`cli/reference/variables.md`](../documentation/cli/reference/variables.md)                                                                                                                                                                    |
 | `set @x` / `sets @x` / `track max/min @x` / alias / capture syntax                                                                           | [`cli/reference/aliases-and-vars.md`](../documentation/cli/reference/aliases-and-vars.md)                                                                                                                                                      |
-| Recipe-shaped patterns (trailing stop, bracket, fan-out, TWAP, listener-from-web)                                                           | [`cli/quickstart.md`](../documentation/cli/quickstart.md) and the matching `cli/recipes/*.md` deep-dive                                                                                                                                        |
+| Recipe-shaped patterns (trailing stop, bracket, fan-out, TWAP, listener-from-web)                                                            | [`cli/quickstart.md`](../documentation/cli/quickstart.md) and the matching `cli/recipes/*.md` deep-dive                                                                                                                                        |
 | Local hook subsystem                                                                                                                         | [`cli/operations/hooks-and-webhooks.md`](../documentation/cli/operations/hooks-and-webhooks.md)                                                                                                                                                |
 | Trusted-clients allowlist + pairing UX                                                                                                       | [`cli/operations/trusted-clients.md`](../documentation/cli/operations/trusted-clients.md) and `operations/pairing.md`                                                                                                                          |
 | Recording / SQLite schema changes                                                                                                            | [`cli/operations/recording.md`](../documentation/cli/operations/recording.md)                                                                                                                                                                  |
@@ -180,6 +180,8 @@ src/
 ├── cross-trade-store.ts     # ~/.tealstreet/cross-trade.json persistence (StoredCrossTradeConfig = safe-cex CrossTradeConfig + id/updatedAt/deletedAt; LWW + tombstones, mirrors config.ts:accounts)
 ├── commands/cross-trade.ts  # `tealstreet cross-trade list|add|enable|disable|remove|run` Commander surface
 ├── audit-log.ts             # ~/.tealstreet/audit.log append-only write-op trail (TSBUG-107; off by default, `audit` cmd)
+├── enforced-risk-settings.ts # synced enforced-risk settings read/PATCH (TEAL-471, TEAL-751)
+├── auto-stop/               # REPL Auto SL host: news-gateway socket, maintainer lease, crate-driven driver, `autosl`/`risk`
 ├── scripts-store.ts         # ~/.tealstreet/scripts/*.ts file-based loader (SPEC §5.1) + initial-load promise for the dispatcher race-fix
 ├── script-dispatcher.ts     # parseScriptInvocation — pure helper for runStep's `script:<name>` arm (SPEC §6.1)
 ├── bun-transpile.ts         # Bun.Transpiler primitive for `runScriptFromHost` (fn-ref skips it; here for forward-compat)
@@ -265,7 +267,12 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
   read or an expired login keeps it, so an outage never switches an enabled mode off; signed out, nothing is
   enforced. With no stored read, any failure (an expired login, or the 404 of a server without the route) warns
   once per login that the mode is not enforced. Read at REPL start, every 20 s, and before any command whose last read is older than 30 s.
-  cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`).
+  cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`). The stored values stay raw so the
+  crate applies defaults, exclusions and ownership evidence from one snapshot. A read without the ownership field
+  cannot authorize a maintainer write. Enable Auto SL in web/mobile, whose owner-bound flow prepares exclusions and
+  ownership before saving. `autosl off` PATCHes `{autoStopLoss:false}`
+  with `X-Tealstreet-Critical-Base` from the same login. The companion NX route clears exclusions and returns the
+  committed snapshot. Older in-flight GET responses cannot roll back its revision.
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
 - `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
@@ -275,6 +282,120 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
 - `scripts/` — User-authored custom scripts (one `.ts` file per script) plus three seeded files: `tsconfig.json` (only-if-missing), `types.d.ts` (regenerated on every CLI launch so ambient types stay in sync with the running binary's script-API surface — content comes from `@tealstreet/script-authoring`'s `script-types-bundle.ts`, see Phase 6 gotcha below), `hello.ts` (only-if-missing example). Loaded via dynamic `import()` by `src/scripts-store.ts`; the directory IS the registry (no JSON manifest). Invoked via the `script:<name>` REPL prefix — see SPEC §6.1 + `apps/documentation/cli/reference/commands.md#scripts`. REPL `script reload` re-scans. Phase 5's dispatcher arm in `repl.ts:runStep` awaits `awaitScriptsLoaded()` so a cold-REPL `script:foo` doesn't race the fire-and-forget initial load.
 - `cli.log` — User-scoped log file (appended on startup)
 - `market-data.db` — SQLite for market data snapshots
+
+### Auto SL in the REPL (`src/auto-stop/`, TEAL-751)
+
+The CLI HOSTS the enforced-risk crate's `AutoStopMaintainer` (combined wasm engine, registered with the policy
+in `rust-engine.ts`); there is no TS Auto SL policy here. `maintainer.ts` reads the store into the crate's views,
+executes the writes it asks for (reduce-only stop whose client id is the venue's `mintClientOrderId` tagged by the
+crate's `tagAutoStopClientOrderId`, none when it returns null; `updateOrder`; `cancelOrders`), schedules its
+rechecks and prints its warnings once (`console.warn`). The crate's view takes the store's positions as they are
+(flat rows with `liquidationPrice`) and one `trades[symbol]` spec per symbol (`maintainer.wasm.test.ts` drives a
+real round). `lease.ts` is the CLI's
+port of the web's `autoStopMaintainerLease.ts`; `gateway.ts` is the one authed news-gateway socket for `lease.*`
+and `settings.*` (a second socket beside the webhook relay's, which cli-core owns).
+
+- **The lease key is web's `autoStopLeaseKey`, byte for byte** (test vector in `maintainer.test.ts`), so the CLI
+  and browsers contend for one lease. The CLI claims `visible: false` every 2 s: a visible browser takes the lease
+  from it at once, and it never takes one from a browser. **The device id is per REPL process**
+  (`autoStopDeviceId`), never per install: the gateway renews any socket naming the holder's device, so two REPLs
+  sharing a persisted id were both holder. Two labels of one venue account contend once (the first label).
+- **The gateway's answers name no claim, so they are credited strictly in order** (`answeredClaimAt`): an answer
+  is never moved to a newer claim than the one it answered, and never falls back to the last claim. A
+  departed contender's claims stay queued, so a late answer to one is never credited to its replacement. A
+  `lease.error` (it answers a claim without naming it), an answer with no claim, or a full claim queue make the
+  order uncertain: every contender goes `pending` and the socket restarts, since no answer to an old socket's
+  claim reaches a new one. A grant credited too late would outlive the gateway's. **A stale-stream release retires
+  every claim still out** (`generation`): they keep their FIFO slots, so later answers still match in order, but a
+  delayed answer to one grants nothing to the same contender after it resumes.
+- **Background rounds write only as `holder` with an unexpired grant, checked before EVERY send step.** Stricter
+  than web: no `fallback` standing. Standby, no answer, a closed or silent socket, `lease.error`, or settings not
+  current (a pushed revision newer than the read, or a read older than 60 s) send nothing. A grant lost mid-round
+  answers the crate `accountChanged` and the round ends.
+- **Simulation sends nothing** (`simulation on`, persisted in `simulation.json`; `repl.ts` passes
+  `preprocessStore.getSimulation`): the driver's sync stands down and releases every lease, and the drive loop checks
+  it again immediately before every place, amend and cancel, so turning it on stops a round already running. A
+  pre-entry tighten under simulation refuses its opening. An unreadable flag counts as on.
+- **The pre-entry tighten runs on the device that sends the order, whatever its standing** (as web, TEAL-648):
+  `tightenThenAdmitAutoStop` (exported from `auto-stop/index.ts` for the gate) runs the crate's tighten to its end,
+  then returns `admitOrder` under this process's Auto SL state; `autoStopActive` says when the gate takes that
+  path (false outside the REPL). **The admission is read after the tighten and applied in the same synchronous
+  step, inside the driver's queue** (`inputOf`, `apply`): two openings never admit against one budget, and a fill
+  or a lower limit that landed during the tighten is read. A confirmed Auto SL off retires the maintainer at once
+  (`active` reads the settings, not the 5 s sync), and an opening queued under it is refused, never admitted
+  without its stop. It still writes only on current settings, waits up to 5 s for a running round
+  (serialized with rounds; one that waited longer is refused and never runs later).
+- **The frozen max loss record follows the lease** (TEAL-726, as web's `frozenWriter`). The settings read carries
+  `enforcedRiskAutoStopFrozen`, and a route without it reads as not current, so nothing writes. **Settings requests
+  are numbered when sent, and answers are ordered by that number, never by clock**: an older answer never replaces
+  a newer one (frozen writes do not move the critical revision), a pushed revision and a `settings.resync` are
+  tracked apart, and a new grant writes nothing, and admits no opening, until an answer to a request sent after the
+  grant is installed (`requestEnforcedRiskReadAfterNow`, `enforcedRiskSettingsReadSeq`). **Changes are side by
+  side**: each round or tighten diffs the core's record before and after and queues the sides it changed, tagged
+  with the grant it ran under (`send` for a pre-entry tighten). A side whose grant ended is dropped, never sent, so
+  the next holder's freeze is never overwritten. One PATCH (`writeAutoStopFrozen`) is out at a time; sides changed
+  meanwhile go after it settles. **Writes are fenced by the frozen record's write counter** (NX #11883):
+  `enforcedRiskAutoStopFrozenRevision` on every read and PATCH snapshot (0 when absent), and the PATCH body is
+  `{enforcedRiskAutoStopFrozen, enforcedRiskAutoStopFrozenBase: <number>}`; there are no expected sides or per-side
+  ids, and sending the old `Expected` key is a 400. **The base is the newer, by request number, of the installed
+  read's counter and this process's last taken write's `frozenRevision`** (`frozenBase`): a read sent before that
+  write never rewinds it, so a follow-up queued behind the CLI's own write lands, and a batch split across writes
+  names each previous write's counter in turn. If the record moved since the base (anyone's write, web's included),
+  the server writes nothing and names every side: they are all dropped, the returned counter is NOT adopted, and no
+  frozen write goes out until the read requested after it is installed (`frozenReadBarrier`). A failed write keeps
+  its changes and recomputes the base when it is retried on the next run. The core's record is the stored one with
+  the unconfirmed sides over it, so another device's side on the same account stays; an acknowledged side is kept
+  over it until a read sent after the write is installed. No read resets the record while a round or tighten is
+  running. **When the grant's read is installed, an unsent change from before it is checked against the side it
+  adopted** (`changedFrom`, local only): one whose side differs is dropped and the read decides; unsent changes
+  never price a stop over another device's record. **Grant numbers are unique across instances and a round's change
+  is bound to its tracked entry**: a replaced exchange instance under the same name drops the old one's unsent
+  changes, and a round that ends after the replacement captures nothing. Account/symbol maps are null-prototype
+  (`emptyRecord`, `own`), so an account named `constructor` is written like any other.
+- **A grant settles before it writes** (as web's `TAKEOVER_SETTLE_MS`): a round waits 2 s for a write the previous
+  holder had in flight to show, then for an account frame after it (10 s without one), as well as for the post-grant
+  settings read. **Only an account observation ends it early** (`accountObserved`: private stream initialized and
+  healthy, positions and orders loaded); a ticker on a dead private stream does not. No round runs while the book is
+  not loaded (`bookLoaded`), the fallback included. A takeover lost before that read landed clears its barrier, so this device's openings are not
+  refused as "taking over" while it stands by.
+- **The settings link is web's** (`criticalSettingsLink.ts`): `settings.subscribed`, `settings.resync` and
+  `settings.unavailable` each require a fresh read, and while the gateway's link is down a read is current for 15 s
+  (`ENFORCED_RISK_LINK_DOWN_CURRENT_MS`), not 60, with reads every 10 s. A pushed revision or resync no read has caught
+  up with makes `readEnforcedRiskSettings` answer `updating`: the gate refuses an opening (or algo start) NotSent
+  until the read lands; closes and fills still use the stored read. With no stored read it answers `updating` too
+  (closes under the crate's defaults), never `off`: a pushed revision may have turned the mode on.
+- **The lease renews only while this process can maintain**: a frame notes the lease only when the settings read is
+  current, so with reads failing or the stream down it lapses after its frame window and a device that can maintain
+  takes over.
+- **The gate reaches the maintainer through `cliAutoStopHost`** (`auto-stop/index.ts`, set in `repl.ts`): an answered
+  Auto SL entry and the stop it carried are recorded as Auto SL's (`noteOwnEntry`), a trader's size-less stop takes the
+  side's Full slot before it is sent and hands it back on a definitive refusal (`takeFullSlot` / `restoreFullSlot`),
+  and an opening algo on an Auto SL side is priced at the side's frozen max loss (`algoStart`), refused while settings
+  are behind or a takeover read is out. Outside the REPL there is no driver: algos on such a side are refused.
+- **Which stops are Auto SL's is sent to the server** (`writeAutoStopOwned`, the crate's `takeOwnedRecord`): a stop
+  the venue cannot tag (Bybit's Full slot) is Auto SL's only by that record, merged as a set. Only what changed since
+  the last call travels, and each change is sent once, in turn; a failed one stays at the head for the next run.
+- **An Auto SL opening carries its stop** (the crate's CLI gate, as web's `applyBracketStop`): the order holds the
+  bracket the reservation priced, so a fill is stopped even if the REPL drops before the maintainer's next round.
+  Web sends an add bare where a Full stop already covers its fill; that check is not ported, so such an add carries
+  a Partial beside the Full stop (the safe direction).
+- **An exclusion the crate forgot is scoped to its revision and written back** (TEAL-600): an excluded flat symbol is
+  visited so the crate can forget the mark when it sees the side flat. Each forgotten mark keeps the critical
+  `revision` of the read it was seen under; reads at that revision are applied without it until the stored record
+  drops it, and a read at another revision drops the mark (an off/on cycle may have excluded a new trade there).
+  `writeAutoStopExcludedForget` PATCHes `{enforcedRiskAutoStopExcludedForget: [[account, symbol, side], ...]}` with
+  `X-Tealstreet-Critical-Base`, one revision and at most 32 KiB per write. 200 answers the sides removed; 409
+  `critical_settings_moved` drops that revision's marks and the next read decides; any other failure keeps the mark
+  and retries after the next round. A mark read without a revision stays local.
+- **A script's close/open split is the crate's** (`HostBindings.classifyExposure` -> `cliClassifyExposure`), so the
+  close a script sends first is the one the CLI gate then admits the opening against.
+- **Renews only on private-stream frames** (`privateStreamLive`); 10 s without one releases once and stops
+  claiming until frames resume.
+- **REPL only.** `startAutoStop` is called from `startRepl` alone and `stopAutoStop` on both exits (it releases
+  every lease first); a login change rebuilds it. One-shot commands never open the socket and have no maintainer,
+  so `autoStopActive` is false there and the gate takes its plain path. `session.test.ts` pins the wiring.
+- `autosl off` is refused from a webhook body or web-tab `cmd:exec` locally in `repl.ts`; cli-core's
+  `webhookRefusal` list should carry `autosl` too.
 
 ### `login` / `logout` / `auth` exist as subcommands AND REPL commands
 

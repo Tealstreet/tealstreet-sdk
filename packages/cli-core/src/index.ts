@@ -155,7 +155,28 @@ export {
 export { getCliBrand, setCliBrand, TEALSTREET_CLI_BRAND } from './brand';
 export type { CliBrand } from './brand';
 export { setCliEnforcedRiskHost } from './order/enforcedRisk/host';
-export type { CliEnforcedRiskHost, CliEnforcedRiskSettingsRead } from './order/enforcedRisk/host';
+export type {
+  CliAutoStopAdmitRequest,
+  CliAutoStopHost,
+  CliEnforcedRiskHost,
+  CliEnforcedRiskSettingsRead,
+} from './order/enforcedRisk/host';
+export {
+  callEnforcedRisk,
+  decodeWire,
+  encodeWire,
+  EnforcedRiskPolicyError,
+  setEnforcedRiskPolicy,
+  withEnforcedRiskDefaults,
+  cliClassifyExposure,
+} from './order/enforcedRisk/policy';
+export type {
+  CliAdmitInput,
+  CliAdmitOutcome,
+  EnforcedRiskCall,
+  EnforcedRiskModeSettings,
+  EnforcedRiskPlannedStops,
+} from './order/enforcedRisk/policy';
 export {
   admitCliOpeningOrders,
   EnforcedRiskRefusalError,

@@ -136,6 +136,8 @@ import {
   stopEnforcedRiskRefresh,
 } from './enforced-risk-settings';
 import { cmdWebhookClaim, cmdWebhookRelease, cmdWebhookStatus } from './listener/webhook-repl';
+import { cliAutoStopHost, startAutoStop, stopAutoStop } from './auto-stop';
+import { runAutoStopCommand, runRiskCommand } from './auto-stop/commands';
 import { cmdClientsList, cmdClientsRevoke } from './listener/clients';
 import { cmdHookList, cmdHookCreate, cmdHookRevoke, cmdHookRotate, cmdHookShow } from './listener/hook-repl';
 import { getAdapterContext, runWithAdapterContext } from './listener/adapter-context';
@@ -203,6 +205,8 @@ setCliEnforcedRiskHost({
     exchangeManager.getAll().find((entry) => entry.exchange === exchange)?.accountName ??
     (session.currentExchange === exchange ? session.currentAccountName || undefined : undefined),
   report: (message) => adapter.printWarning(message),
+  // Auto SL (TEAL-751): where the REPL's maintainer governs a side, its openings are tightened, then admitted
+  autoStop: cliAutoStopHost,
 });
 
 let promptConfig: PromptConfig = PROMPT_PRESETS.default;
@@ -1289,6 +1293,24 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     } else {
       throw stepFailure('Usage: audit [on|off|status|tail [N]]');
     }
+    return;
+  }
+
+  // Auto SL and enforced risk (TEAL-751). Changing the synced setting is refused from a webhook body or web tab.
+  if (command === 'autosl' || command.startsWith('autosl ')) {
+    const sub = command.slice('autosl'.length).trim().toLowerCase();
+    const ctxSource = getAdapterContext()?.source;
+    if (sub === 'off' && (ctxSource === 'cmd-exec' || ctxSource === 'webhook')) {
+      throw stepFailure('"autosl off" changes your synced settings and can only be typed at the CLI prompt.');
+    }
+    // the command printed its own error
+    if (!(await runAutoStopCommand(adapter, sub)))
+      throw Object.assign(new Error('autosl failed'), { alreadyReported: true });
+    return;
+  }
+  if (command === 'risk' || command.startsWith('risk ')) {
+    if (!(await runRiskCommand(adapter, command.slice('risk'.length))))
+      throw Object.assign(new Error('risk failed'), { alreadyReported: true });
     return;
   }
 
@@ -2572,6 +2594,18 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
 
   startAliasSync(preprocessStore, (message) => adapter.printWarning(message));
   startEnforcedRiskRefresh();
+  // Auto SL maintainer (TEAL-751): REPL only, and it writes only while this CLI holds the account's lease
+  startAutoStop({
+    accounts: () =>
+      exchangeManager.getAll().map((running) => ({
+        name: running.accountName,
+        exchange: running.exchange,
+        accountConfig: running.accountConfig,
+      })),
+    warn: (text) => console.warn(text),
+    // simulation covers every write: Auto SL places, moves and cancels nothing while it is on
+    simulating: () => preprocessStore.getSimulation(),
+  });
 
   // Hosted webhooks (docs/plans/WEBHOOK_RELAY_v1.md). Each delivered body goes
   // onto the SAME queue typed input uses, so an alert never interleaves with a
@@ -2634,6 +2668,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
           }
           stopListener();
           stopWebhookRelay();
+          stopAutoStop();
           stopAliasSync();
           stopEnforcedRiskRefresh();
           // Stop all exchanges (primary and enabled)
@@ -2680,6 +2715,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
 
     stopListener();
     stopWebhookRelay();
+    stopAutoStop();
     stopAliasSync();
     stopEnforcedRiskRefresh();
 

@@ -3,34 +3,31 @@
 //! divergence fails. Nothing is written to disk and no expected value is checked in.
 
 mod parity {
-    pub mod book;
-    pub mod cli;
-    pub mod core;
-    pub mod leaf;
-    pub mod reservations;
-    pub mod wire;
+    pub mod diff;
+    pub mod legacy;
 }
 
-use parity::wire::{Wire, diff};
+use parity::diff::diff;
+use parity::legacy::legacy_auto_stop_case;
+use safe_cex_enforced_risk::js::wire::Wire;
+use safe_cex_enforced_risk::js::{FAMILIES, call};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-/// Families the oracle prints and this suite runs. A family missing from either side fails.
-fn run(family: &str, input: &Wire) -> Option<Wire> {
-    parity::leaf::run(family, input)
-        .or_else(|| parity::core::run(family, input))
-        .or_else(|| parity::reservations::run(family, input))
-        .or_else(|| parity::cli::run(family, input))
+/// Each case through `call`, the function the wasm export runs: `None` for a family the crate does
+/// not know, else its answer or why it could not read the case.
+fn run(family: &str, input: &Wire) -> Option<Result<Wire, String>> {
+    let input = legacy_auto_stop_case(family, input);
+    let answer = Wire::parse(&call(family, &input.to_text())).expect("call answers wire JSON");
+    match (answer.opt("ok"), answer.opt("error")) {
+        (Some(output), _) => Some(Ok(output.clone())),
+        (None, Some(error)) if error.str().is_ok_and(|e| e.starts_with("unknown op ")) => None,
+        (None, Some(error)) => Some(Err(error.str().unwrap_or_default().to_string())),
+        (None, None) => Some(Err("call answered neither ok nor error".into())),
+    }
 }
-
-const RUST_FAMILIES: [&[&str]; 4] = [
-    parity::leaf::FAMILIES,
-    parity::core::FAMILIES,
-    parity::reservations::FAMILIES,
-    parity::cli::FAMILIES,
-];
 
 const MAX_REPORTED_PER_FAMILY: usize = 5;
 
@@ -62,9 +59,9 @@ fn enforced_risk_matches_the_typescript_oracle() {
     let mut unknown: Vec<String> = Vec::new();
     for line in BufReader::new(stdout).lines() {
         let line = line.expect("oracle line");
-        let case = Wire::from_json(serde_json::from_str(&line).expect("oracle JSON"));
-        let family = case.get("family").str().to_string();
-        let id = case.get("id").num();
+        let case = Wire::parse(&line).expect("oracle JSON");
+        let family = case.get("family").str().expect("family").to_string();
+        let id = case.get("id").num().expect("id");
         let input = case.get("input");
         let expected = case.get("output");
         *cases.entry(family.clone()).or_default() += 1;
@@ -77,13 +74,14 @@ fn enforced_risk_matches_the_typescript_oracle() {
                 }
                 continue;
             }
-            Ok(Some(actual)) => diff(expected, &actual, "output"),
+            Ok(Some(Ok(actual))) => diff(expected, &actual, "output"),
+            Ok(Some(Err(error))) => Some(format!("unreadable: {error}")),
             Err(panic) => Some(format!("panicked: {}", panic_text(&panic))),
         };
         if let Some(found) = found {
             let list = failures.entry(family.clone()).or_default();
             list.push(if list.len() < MAX_REPORTED_PER_FAMILY {
-                format!("{family}#{id}: {found}\n  input: {}", input.to_json())
+                format!("{family}#{id}: {found}\n  input: {}", input.to_text())
             } else {
                 String::new()
             });
@@ -121,7 +119,7 @@ fn enforced_risk_matches_the_typescript_oracle() {
     // a family that stops producing cases, or one only Rust knows, would otherwise pass unseen
     let only = std::env::var("ENFORCED_RISK_PARITY_ONLY").unwrap_or_default();
     let only: Vec<&str> = only.split(',').filter(|name| !name.is_empty()).collect();
-    let silent: Vec<&str> = RUST_FAMILIES
+    let silent: Vec<&str> = FAMILIES
         .iter()
         .flat_map(|families| families.iter().copied())
         .filter(|name| only.is_empty() || only.contains(name))

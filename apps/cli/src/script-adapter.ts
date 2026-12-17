@@ -11,6 +11,7 @@ import type {
 
 import {
   admitCliOpeningOrders,
+  cliClassifyExposure,
   executeCommand,
   type CLIPlatformAdapter,
   type CLISession,
@@ -147,6 +148,8 @@ export const createStandaloneHostBindings = (
       const exchange = exchangeManager.getExchange(account);
       return exchange ? admitCliOpeningOrders(exchange, orders) : undefined;
     },
+    // the close a script sends before its opening is split by the crate, as the gate that admits the opening is
+    classifyExposure: cliClassifyExposure,
 
     /** The audit log. It fires from inside the body's own catch, so a
      *  `closePosition` that throws between legs still records the ids that DID

@@ -7,6 +7,35 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-17 — #4355 raises the combined cap again, for its review fixes
+
+The review fixes on #4355 (TEAL-751) add to the same crate and binding: the Full-slot checks web's gate makes for an
+add, the tighten's re-plan, the entry, leg and trader Full-stop ownership hooks (`noteOwnEntry`, `noteTraderFullStop`,
+`restoreOwnAutoStops`), the algo start under a frozen side (`algoStart`) and the ownership deltas. Still the combined
+build alone: no family cap moves. At head `6c008f22178cf7476db96e8036aa5f3eabc7d413`, the replay combined consumers
+job ([run 50115321701, job 154524435163](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50115321701/job/154524435163))
+measured 21589584 B, 27216 B above the cap. Rule 17 adds 10240 B of reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 21589584 | 21562368 | 21600256 |
+
+## 2026-12-17 — #4355 raises the combined cap
+
+The CLI runs enforced risk and Auto SL from the `safe-cex-enforced-risk` crate (TEAL-751):
+feature `enforced-risk`, on in the combined build's `default` only, adds the crate, its JSON
+boundary (`enforcedRiskCall`) and the `AutoStopMaintainer` export. No venue family links it, so
+no family cap moves, and the web, which loads family modules, does not download it. The
+combined module is embedded by the CLI and the MCP server only. At head
+`26978ce929b25acf82356da6f277ab144919d7d3`, the combined consumers job
+([run 50081066016, job 154402816546](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50081066016/job/154402816546))
+measured 21551607 B, 1695223 B above the cap (the replay combined consumers job, 154402816854,
+measured the same). Rule 17 adds 10240 B of reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 21551607 | 19856384 | 21562368 |
+
 ## 2026-12-17 — #4387 raises the combined cap
 
 The closed trigger codes for Unknown writes (TEAL-808) link into the combined WASM module.

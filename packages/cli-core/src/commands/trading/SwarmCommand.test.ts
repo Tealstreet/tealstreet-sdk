@@ -12,11 +12,11 @@ import {
   type Balance,
 } from '@tealstreet/safe-cex/src/types';
 import type { ExchangeLike } from '../../types';
-import { LINEAR_BTCUSDT } from '@tealstreet/script-api-core/src/order/enforcedRisk.fixtures';
-import { DEFAULT_ENFORCED_RISK_MODE } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
+import type { EnforcedRiskReservations } from '../../order/enforcedRisk/policy';
 import { resetCliEnforcedRiskLedgers } from '../../order/enforcedRisk/gate';
 import { setCliEnforcedRiskHost } from '../../order/enforcedRisk/host';
 import { cliLedgerOf } from '../../order/enforcedRisk/ledger';
+import { decodeWire, encodeWire, setEnforcedRiskPolicy } from '../../order/enforcedRisk/policy';
 
 function pos(p: Partial<Position> = {}): Position {
   return {
@@ -512,21 +512,52 @@ describe('SwarmCommand — options (TEAL-426)', () => {
 });
 
 describe('SwarmCommand under enforced risk mode (TEAL-471)', () => {
+  /** A crate stand-in admitting every rung with the planned stop, reserved under the id the host minted. */
+  const admitAll = (op: string, text: string): string => {
+    const input = decodeWire<unknown>(text);
+    if (op === 'cliAdmitOrder') {
+      const { ledger, sendId, order } = input as {
+        ledger: EnforcedRiskReservations | null;
+        sendId: string;
+        order: { amount: number };
+      };
+      const row = { sendId, symbol: 'BTCUSDT', side: OrderSide.Buy, venueOrderIds: [], clientIds: [] };
+      return encodeWire({
+        ok: {
+          kind: 'admitted',
+          amount: order.amount,
+          stopLoss: 59_000,
+          ledger: { sends: [...(ledger?.sends ?? []), row], journals: ledger?.journals ?? [] },
+          reserved: true,
+          sentBrackets: { long: 59_000 },
+        },
+      });
+    }
+    if (op === 'reservationOp') {
+      const { state, op: step } = input as {
+        state: EnforcedRiskReservations;
+        op: { op: string; id: string; ack: { venueOrderIds?: string[] } };
+      };
+      if (step.op !== 'acknowledgeSend') return encodeWire({ ok: { state } });
+      const sends = state.sends.map((r) =>
+        r.sendId === step.id ? { ...r, venueOrderIds: step.ack.venueOrderIds ?? r.venueOrderIds } : r,
+      );
+      return encodeWire({ ok: { state: { ...state, sends } } });
+    }
+    if (op === 'legPositions') return encodeWire({ ok: { hedged: false, legs: { net: 0, long: 0, short: 0 } } });
+    return encodeWire({ error: `unknown op ${op}` });
+  };
+
   it('settles every gated rung by the venue answer: it prepares before reading placeOrder', async () => {
     resetCliEnforcedRiskLedgers();
+    setEnforcedRiskPolicy(admitAll);
     setCliEnforcedRiskHost({
-      readSettings: () => ({
-        status: 'known',
-        settings: { ...DEFAULT_ENFORCED_RISK_MODE, enabled: true },
-        plannedStops: { main: { BTCUSDT: { long: 59_000 } } },
-      }),
+      readSettings: () => ({ status: 'known', settings: { enabled: true }, plannedStops: {} }),
       accountOf: () => 'main',
       report: vi.fn(),
     });
     try {
       const ex = makeExchange();
-      ex.store.markets = [{ ...LINEAR_BTCUSDT, reduceOnlyMarket: true }];
-      ex.store.loaded = { positions: true } as never;
       ex.store.tickers = [{ symbol: 'BTCUSDT', last: 60_000, bid: 60_000, ask: 60_000 } as never];
       const venue = ex.placeOrder as ReturnType<typeof vi.fn>;
       const r = await new SwarmCommand().execute(ctx(['swarm', 'buy', '$300', 'into', '3'], ex));
@@ -537,6 +568,7 @@ describe('SwarmCommand under enforced risk mode (TEAL-471)', () => {
       expect(cliLedgerOf('main').sends.map((r) => r.venueOrderIds)).toEqual([['order-1'], ['order-1'], ['order-1']]);
     } finally {
       setCliEnforcedRiskHost(undefined);
+      setEnforcedRiskPolicy(undefined);
       resetCliEnforcedRiskLedgers();
     }
   });
