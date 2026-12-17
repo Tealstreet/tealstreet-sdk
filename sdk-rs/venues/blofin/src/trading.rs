@@ -2051,11 +2051,14 @@ impl Blofin {
             }
         }
         for target in targets.iter().filter(|target| target.family == 0) {
+            // An untagged row (a census omits clientOrderId) is no evidence of another
+            // caller, so an acknowledged target still releases against its kept copy.
             if self
                 .listed_cancel_scopes(store, &target.id)
                 .any(|(family, market, order)| {
                     family == target.family
                         && market == target.inst_id
+                        && order.client_order_id.is_some()
                         && order.client_order_id != target.caller
                 })
             {
