@@ -45,6 +45,8 @@ function indexRows<T extends { symbol: string; id: string }>(
 // Recent frame stamps estimate the source clock's offset from this realm's.
 const SOURCE_CLOCK_SAMPLES = 20;
 
+class FrameStoreObserverError extends AggregateError {}
+
 export class FrameApplyError extends Error {
   constructor(
     message: string,
@@ -225,6 +227,9 @@ export class FrameStore {
     try {
       accepted = update();
       return accepted;
+    } catch (error) {
+      accepted = error instanceof FrameStoreObserverError;
+      throw error;
     } finally {
       this.ordersProofUpdates--;
       if (!accepted) this.invalidateOrdersReadProof();
@@ -306,7 +311,7 @@ export class FrameStore {
         errors.push(error);
       }
     }
-    if (errors.length) throw new AggregateError(errors, 'FrameStore observation subscriber failed');
+    if (errors.length) throw new FrameStoreObserverError(errors, 'FrameStore observation subscriber failed');
   }
 
   private readonly sectionVersions: Partial<Record<FrameSection, number>> = {};
@@ -432,7 +437,7 @@ export class FrameStore {
       this.notifying = false;
     }
     if (errors.length)
-      throw new AggregateError(
+      throw new FrameStoreObserverError(
         observationError ? [observationError, ...errors] : errors,
         'FrameStore subscriber failed',
       );

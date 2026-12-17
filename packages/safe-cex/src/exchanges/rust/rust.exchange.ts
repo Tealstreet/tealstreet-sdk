@@ -1588,7 +1588,7 @@ export class RustEngineExchange extends BaseExchange {
     return this.store.withOrdersReadProof(() => this.ingestAcceptedSourceFrame(frame, snapshot));
   };
 
-  private ingestAcceptedSourceFrame(frame: ArrayBuffer, snapshot: boolean): boolean {
+  private ingestAcceptedSourceFrame(frame: ArrayBuffer, snapshot: boolean, recover = true): boolean {
     const host = this.frameFed && !this.engineFailure ? this.host : undefined;
     const display = snapshot || this.sourceBaseline;
     const page = host !== undefined && (snapshot || this.pageBaseline);
@@ -1605,17 +1605,20 @@ export class RustEngineExchange extends BaseExchange {
       }
       return false;
     }
-    let rejected = false;
+    const { frame: decoded, displayAccepted } = this.applyWorkerFrameBuffer(frame, recover, snapshot, display);
+    if (!decoded) {
+      this.sourceBaseline = false;
+      this.pageBaseline = false;
+      if (host && sourceFrameMayHaveOrders(frame)) this.pageOrdersStale = true;
+      this.emitter.emit('frameFed:needsSnapshot');
+      return false;
+    }
+    let rejected = display && !displayAccepted;
     // The source owns every account section, including algos and derived rows.
-    if (display) {
-      if (this.applyWorkerFrame(frame, snapshot)) {
-        this.sourceBaseline = true;
-        this.nativeLoaded = new Frame(frame).status()?.loaded ?? this.nativeLoaded;
-        for (const wake of this.startupWaiters) wake();
-      } else {
-        this.sourceBaseline = false;
-        rejected = true;
-      }
+    if (display) this.sourceBaseline = displayAccepted;
+    if (displayAccepted) {
+      this.nativeLoaded = decoded.status()?.loaded ?? this.nativeLoaded;
+      for (const wake of this.startupWaiters) wake();
     }
     // The page write engine reads only account sections, so a display rejection
     // (books, candles, fills) must not starve the orders its cancels need (TEAL-290).
@@ -1676,17 +1679,8 @@ export class RustEngineExchange extends BaseExchange {
   // The worker's recovery snapshot is a source snapshot too: a page engine that lost its
   // baseline takes it rather than waiting out the host's backoff (TEAL-290).
   protected override applyWorkerRecoverySnapshot(buffer: ArrayBuffer): boolean {
-    return this.store.withOrdersReadProof(() => {
-      const displayAccepted = super.applyWorkerRecoverySnapshot(buffer);
-      const host = this.frameFed && !this.engineFailure ? this.host : undefined;
-      if (!this.isWorkerMirror || this.isDisposed || !host) return displayAccepted;
-      const pageAccepted = this.feedPageEngine(host, buffer, true);
-      if (!pageAccepted) {
-        this.store.invalidateOrdersReadProof();
-        this.emitter.emit('frameFed:needsSnapshot');
-      }
-      return displayAccepted && pageAccepted;
-    });
+    if (!this.isWorkerMirror || this.isDisposed) return super.applyWorkerRecoverySnapshot(buffer);
+    return this.store.withOrdersReadProof(() => this.ingestAcceptedSourceFrame(buffer, true, false));
   }
 
   /**
@@ -3086,7 +3080,7 @@ export class RustEngineExchange extends BaseExchange {
     try {
       frame = new Frame(buffer);
     } catch (error) {
-      this.store.invalidateMarketIdentity();
+      this.invalidateFrameMarketIdentity();
       rejected('frame', error);
       diagnosticConsole.error('Invalid engine frame', error);
       return;

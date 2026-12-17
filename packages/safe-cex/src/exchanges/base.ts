@@ -1837,15 +1837,20 @@ export class BaseExchange implements Exchange {
    * object messages are emitted, so subscribers cannot tell the difference.
    */
   applyWorkerFrame(buffer: ArrayBuffer, snapshot = false): boolean {
-    return this.store.withOrdersReadProof(() => this.applyWorkerFrameBuffer(buffer, true, snapshot));
+    return this.store.withOrdersReadProof(() => this.applyWorkerFrameBuffer(buffer, true, snapshot).displayAccepted);
   }
 
   /** A frame-recovery snapshot from the worker; a frame-fed mirror also hands it to its page engine. */
   protected applyWorkerRecoverySnapshot(buffer: ArrayBuffer): boolean {
-    return this.store.withOrdersReadProof(() => this.applyWorkerFrameBuffer(buffer, false, true));
+    return this.store.withOrdersReadProof(() => this.applyWorkerFrameBuffer(buffer, false, true).displayAccepted);
   }
 
-  private applyWorkerFrameBuffer(buffer: ArrayBuffer, recover: boolean, snapshot = false): boolean {
+  protected applyWorkerFrameBuffer(
+    buffer: ArrayBuffer,
+    recover: boolean,
+    snapshot: boolean,
+    display = true,
+  ): { frame?: Frame; displayAccepted: boolean } {
     const applier = this.store;
     let frame: Frame | undefined;
     let needsSnapshot = false;
@@ -1868,28 +1873,21 @@ export class BaseExchange implements Exchange {
         this.dispatchFrameEvent(() => this.emitter.emit('workerCandleFrameRejected', signal));
     };
     try {
-      frame = new Frame(buffer);
+      const decoded = new Frame(buffer);
+      this.noteWorkerFrameTime(decoded.time);
+      const capabilities = decoded.capabilities();
+      decoded.status();
+      if (display && capabilities) this.adoptEngineCapabilities(capabilities);
+      frame = decoded;
     } catch (error) {
-      applier.invalidateMarketIdentity();
+      this.invalidateFrameMarketIdentity();
       rejected('frame', error);
       diagnosticConsole.error('Invalid engine frame', error);
     }
-    if (frame) {
+    if (frame && display) {
       const decoded = frame;
-      // A partially rejected frame can still publish newer account sections.
-      this.noteWorkerFrameTime(decoded.time);
-      try {
-        const capabilities = decoded.capabilities();
-        if (capabilities) this.adoptEngineCapabilities(capabilities);
-      } catch (error) {
-        rejected('frame', error);
-        diagnosticConsole.error('Engine capabilities section failed', error);
-        if (recover) this.requestWorkerFrameRecovery();
-        return false;
-      }
       try {
         applier.ingest(decoded, { snapshot });
-        if (applier.hasMarketIdentity && decoded.markets()) this.workerFrameRejectedSections.acceptMarketSnapshot();
       } catch (error) {
         if (error instanceof FrameApplyError) {
           needsSnapshot = true;
@@ -1898,6 +1896,8 @@ export class BaseExchange implements Exchange {
         }
         diagnosticConsole.error('Engine frame apply failed', error);
       }
+      if (!needsSnapshot && applier.hasMarketIdentity && decoded.markets())
+        this.workerFrameRejectedSections.acceptMarketSnapshot();
       const deliver = <T>(
         read: () => T[],
         event: string,
@@ -1946,7 +1946,15 @@ export class BaseExchange implements Exchange {
       applier.invalidateOrdersReadProof();
       if (recover) this.requestWorkerFrameRecovery();
     }
-    return !needsSnapshot;
+    return { frame, displayAccepted: display && !needsSnapshot };
+  }
+
+  protected invalidateFrameMarketIdentity(): void {
+    try {
+      this.store.invalidateMarketIdentity();
+    } catch (error) {
+      diagnosticConsole.error('Engine frame market invalidation subscriber failed', error);
+    }
   }
 
   private requestWorkerFrameRecovery() {

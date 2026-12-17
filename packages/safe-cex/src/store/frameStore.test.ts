@@ -540,8 +540,7 @@ describe('orders read covers', () => {
     expect(() => store.ingest(frame)).toThrow('observation subscriber failed');
     unsubscribe();
     expect(observedProof).toBe(false);
-    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
-    store.ingest(frame, { snapshot: true });
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(true);
 
     store.invalidateOrdersReadProof();
     store.ingest(frame);

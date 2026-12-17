@@ -89,9 +89,10 @@ keep its returned token. Check after the frame ingestion call returns; synchrono
 store listeners run before causal proof becomes visible. Wait for `store.hasOrdersReadCover(symbol, token)` and inspect
 `store.orders` in the same tick. Use an empty string to check account-wide coverage.
 On a transport sequence gap or baseline loss, call `store.invalidateOrdersReadProof()`
-before dropping frames. A fresh snapshot re-establishes eligibility. Missing coverage
-means the result is unknown. Phemex accepts symbol-scoped token
-requests and rejects account-wide token requests. Both worker and hosted sources receive
+before dropping frames. A fresh snapshot re-establishes eligibility. A throwing observer
+leaves proof intact when the frame commits. Missing coverage means the result is unknown.
+Phemex accepts symbol-scoped token requests and rejects account-wide token requests.
+Both worker and hosted sources receive
 the token through `refreshAccountOrders` and echo it beside committed ORDERS in SCXF
 section 36. A frame can carry several section 36 covers. `Frame.ordersReadTokens()`
 returns them newest first and `Frame.ordersReadToken()` returns the first.

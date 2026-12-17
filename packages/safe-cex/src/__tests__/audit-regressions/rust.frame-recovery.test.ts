@@ -567,6 +567,49 @@ describe('Rust frame recovery callers', () => {
     },
   );
 
+  it.each(['direct', 'worker'] as const)(
+    'recovers a malformed %s envelope even when market invalidation has a throwing subscriber',
+    async (path) => {
+      const store = new FrameStore();
+      const direct = path === 'direct';
+      const exchange = direct
+        ? new RustEngineExchange('binance', { key: '', secret: '' }, store)
+        : new BaseExchange('binance', { key: '', secret: '' }, store);
+      const snapshot = vi.fn(() => fixture({ total: 100 }));
+      if (exchange instanceof RustEngineExchange) installHost(exchange, snapshot);
+      else vi.spyOn(exchange, 'callMethodInWorker').mockImplementation(async () => bundle(snapshot()) as never);
+      const apply = (frame: ArrayBuffer) => {
+        if (exchange instanceof RustEngineExchange) receive(exchange, frame);
+        else exchange.applyWorkerFrame(frame);
+      };
+      apply(
+        fixture({
+          loaded:
+            LOADED_FLAG.MARKETS |
+            LOADED_FLAG.BALANCE |
+            LOADED_FLAG.ORDERS |
+            LOADED_FLAG.POSITIONS |
+            LOADED_FLAG.POSITIONS_COMPLETE,
+        }),
+      );
+      expect(store.loaded.positionsComplete).toBe(true);
+      const subscriber = vi.fn(() => {
+        throw new Error('market invalidation observer failed');
+      });
+      const unsubscribe = store.subscribe(subscriber);
+      try {
+        expect(() => apply(new ArrayBuffer(0))).not.toThrow();
+        expect(subscriber).toHaveBeenCalled();
+        await settle();
+        expect(snapshot).toHaveBeenCalledOnce();
+        expect(store.balance.total).toBe(100);
+      } finally {
+        unsubscribe();
+        exchange.dispose();
+      }
+    },
+  );
+
   it('isolates main-thread listener errors from recovery and still emits later fills and sections', async () => {
     const exchange = new BaseExchange('binance', { key: '', secret: '' }, new FrameStore());
     const rpc = vi.spyOn(exchange, 'callMethodInWorker');

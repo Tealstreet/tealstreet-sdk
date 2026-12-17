@@ -1095,21 +1095,34 @@ describe('frame-fed main-thread mirror', () => {
     }
   });
 
-  it('rejects a source frame with malformed capabilities before applying its display rows', async () => {
-    exchange = mirrorWith(fakeEngine()).exchange;
-    await exchange.frameFedReady;
-    const original = consumerFrame({ orders: [restingOrder] });
-    const bytes = new Uint8Array(original.byteLength + 16);
-    bytes.set(new Uint8Array(original));
-    const view = new DataView(bytes.buffer);
-    view.setUint16(6, view.getUint16(6, true) + 1, true);
-    view.setUint16(original.byteLength, 19, true);
-    view.setUint32(original.byteLength + 4, 8, true);
-    view.setUint32(original.byteLength + 12, 0xffffffff, true);
-    const ingest = vi.spyOn(exchange.store, 'ingest');
-    expect(exchange.ingestSourceFrame(bytes.buffer, true)).toBe(false);
-    expect(ingest).not.toHaveBeenCalled();
-  });
+  it.each(['stream', 'recovery'] as const)(
+    'rejects malformed %s capabilities before either consumer applies rows',
+    async (path) => {
+      const fake = fakeEngine();
+      const original = consumerFrame({ orders: [restingOrder] });
+      const bytes = new Uint8Array(original.byteLength + 16);
+      bytes.set(new Uint8Array(original));
+      const view = new DataView(bytes.buffer);
+      view.setUint16(6, view.getUint16(6, true) + 1, true);
+      view.setUint16(original.byteLength, 19, true);
+      view.setUint32(original.byteLength + 4, 8, true);
+      view.setUint32(original.byteLength + 12, 0xffffffff, true);
+      exchange = mirrorWith(fake, undefined, { fetchEngineSnapshot: { frame: bytes.buffer } }).exchange;
+      await exchange.frameFedReady;
+      const needsSnapshot = vi.fn();
+      exchange.on('frameFed:needsSnapshot', needsSnapshot);
+      if (path === 'recovery') {
+        expect(exchange.ingestSourceFrame(consumerFrame({ orders: [] }), true)).toBe(true);
+        expect(exchange.ingestSourceFrame(new ArrayBuffer(0), false)).toBe(false);
+        await vi.waitFor(() => expect(needsSnapshot).toHaveBeenCalledTimes(2));
+        expect(fake.applied).toHaveLength(1);
+      } else {
+        expect(exchange.ingestSourceFrame(bytes.buffer, true)).toBe(false);
+        expect(fake.applied).toHaveLength(0);
+      }
+      expect(exchange.store.orders).toEqual([]);
+    },
+  );
 
   // TEAL-290: a cancel waits, bounded, for the page engine's orders rather than being
   // refused for a row its UI already shows.
