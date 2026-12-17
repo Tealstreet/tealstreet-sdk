@@ -262,6 +262,10 @@ impl Running {
         *self.commands_fenced.lock().unwrap() = true;
     }
 
+    fn algo_commands_fenced(&self) -> bool {
+        *self.commands_fenced.lock().unwrap()
+    }
+
     fn send_algo_command(&self, send: impl FnOnce() -> bool) -> bool {
         let fenced = self.commands_fenced.lock().unwrap();
         !*fenced && send()
@@ -1625,6 +1629,18 @@ pub async fn run(
     .await;
 }
 
+fn take_queued_fee_disposal(
+    inbox: &mut mpsc::UnboundedReceiver<AlgoInput>,
+) -> Option<(String, Option<StopNotice>)> {
+    inbox.close();
+    while let Ok(message) = inbox.try_recv() {
+        if let AlgoInput::DisposeKeepingOrders { reason, stopped } = message {
+            return Some((reason, stopped));
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_with_identity(
     handle: AccountHandle,
@@ -1652,6 +1668,12 @@ pub(crate) async fn run_with_identity(
             "{}: algo host could not join its account; algos are unavailable",
             who.account
         ));
+        if take_queued_fee_disposal(&mut inbox).is_some() || running.algo_commands_fenced() {
+            handle.dispose();
+            if let Some(signer) = &link_signer {
+                signer.mark_unavailable();
+            }
+        }
         return;
     };
     let name = who.account.clone();
@@ -2227,7 +2249,13 @@ pub(crate) async fn run_with_identity(
         Some((reason, stopped, server_stopped, leave_resting_orders)) => {
             (true, reason, stopped, server_stopped, leave_resting_orders)
         }
-        None => (false, "algo feed ended".to_owned(), None, None, false),
+        None => match take_queued_fee_disposal(&mut inbox) {
+            Some((reason, stopped)) => (true, reason, stopped, None, true),
+            None => {
+                let fenced = running.algo_commands_fenced();
+                (fenced, "algo feed ended".to_owned(), None, None, fenced)
+            }
+        },
     };
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
@@ -2626,6 +2654,27 @@ mod tests {
         assert!(old.release_handover.lock().unwrap().sender.is_none());
         assert!(successor.twap_restore_ready().await);
         assert!(successor.released_twap("stopped-before-release"));
+    }
+
+    #[test]
+    fn builder_fee_disposal_survives_feed_exit_before_inbox_dispatch() {
+        let (sender, mut inbox) = mpsc::unbounded_channel();
+        let delivered = Arc::new(AtomicBool::new(false));
+        let observed = delivered.clone();
+        assert!(
+            sender
+                .send(AlgoInput::DisposeKeepingOrders {
+                    reason: "fee policy changed".into(),
+                    stopped: Some(Box::new(move |_| observed.store(true, Ordering::Release))),
+                })
+                .is_ok()
+        );
+
+        let (reason, stopped) = take_queued_fee_disposal(&mut inbox).unwrap();
+        assert_eq!(reason, "fee policy changed");
+        stopped.unwrap()(Kept::from("chaser stopped"));
+        assert!(delivered.load(Ordering::Acquire));
+        assert!(sender.is_closed());
     }
 
     #[test]
