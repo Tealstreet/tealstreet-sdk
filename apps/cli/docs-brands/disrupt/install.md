@@ -115,10 +115,6 @@ or add the account from inside the REPL with proxy routing:
 > accounts add -n mybybit -e bybit -k <KEY> -s <SECRET> --proxy --proxy-region SG
 ```
 
-This only changes how the CLI reaches the exchange. TradingView webhooks
-are set up separately — see
-[Webhook from TradingView](./recipes/webhook-from-tradingview.md).
-
 ---
 
 ## Logging in

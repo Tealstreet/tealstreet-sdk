@@ -2564,6 +2564,25 @@ impl CommandWrites {
             // existing partial contract; do not invent execution uncertainty.
             None
         };
+        // An earlier refusal can own the message while a later released attempt owns the cause.
+        if error.outcome == Some(Outcome::Unknown) {
+            error.cause_code = self
+                .attempts
+                .iter()
+                .rev()
+                .find_map(|attempt| {
+                    if !attempt.released {
+                        return None;
+                    }
+                    match &attempt.result {
+                        Some(
+                            WriteResult::Failed(failure) | WriteResult::PartialUnknown(failure),
+                        ) if failure.outcome == Some(Outcome::Unknown) => failure.cause_code,
+                        _ => None,
+                    }
+                })
+                .or(error.cause_code);
+        }
         // Diagnostics only: the venue's amend facts outlive the selected attempt's error.
         if error.amend_target.is_none() {
             error.amend_target = fallback_target;
