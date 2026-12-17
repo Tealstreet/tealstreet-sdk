@@ -2861,10 +2861,12 @@ native code.
 Hyperliquid `/info` admission shares a token bucket across account workers through
 IndexedDB. Prepare may wait but reserves no weight. Admission durably reserves
 weight before the final shared Retry-After/generation gate and physical handoff.
-Cancellation or Claim without dispatch refunds only that token generation; a
-request handed to fetch is never refunded. Once IDB has worked in a realm,
-storage failure waits within the original read deadline rather than sending from
-an unshared memory budget. Never-opened IDB keeps the memory-only behavior.
+Cancellation or Claim without dispatch records a refund receipt in the same
+ledger update that returns the reservation’s weight. Recovery preserves receipts
+within the same generation so replayed cleanup cannot refund twice.
+Once IDB has worked in a realm, storage failure waits within the original read
+deadline rather than sending from an unshared memory budget. Never-opened IDB
+keeps the memory-only behavior.
 A proven pre-send `/info` admission deadline keeps `HTTP_PREPARATION_TIMED_OUT`
 and carries only closed cause `info_admission` / `HTTP admission deadline expired`.
 The refusal also carries closed `admission` facts (weight, read class, stage,
