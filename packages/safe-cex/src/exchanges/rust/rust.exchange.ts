@@ -560,11 +560,20 @@ const TRANSIENT_READ_OPS: ReadonlySet<string> = new Set([
 /**
  * A listed read whose tunnel socket closed before any answer (TEAL-820, EVS): one close fails
  * every read in flight on it, so the read is sent once more on the reconnected tunnel.
+ * Only the host's untyped transport text, classified network with no venue evidence, qualifies.
  */
-const isReadLostToDisconnect = (op: string, error: unknown): boolean =>
-  TRANSIENT_READ_OPS.has(op) &&
-  isTransportFailure(classifiedError(error)) &&
-  (error as { message?: unknown }).message === 'HTTP transport request failed (cause: disconnect)';
+const isReadLostToDisconnect = (op: string, error: unknown): boolean => {
+  const classified = classifiedError(error);
+  return (
+    TRANSIENT_READ_OPS.has(op) &&
+    classified?.kind === 'network' &&
+    classified.venueCode === undefined &&
+    isTransportFailure(classified) &&
+    (error as { message?: unknown }).message === 'HTTP transport request failed (cause: disconnect)'
+  );
+};
+/** A resend with less of its caller's wait left than this cannot outlast a tunnel reconnect. */
+const DISCONNECT_RESEND_MIN_MS = 1_000;
 /** How long a write may queue for startup; it must not outlive its caller's wait. */
 // Same text as the native V1_ROUTE_RETIRED refusal: Aster serves no V1 order routes.
 const ASTER_V1_RETIRED =
@@ -3497,7 +3506,8 @@ export class RustEngineExchange extends BaseExchange {
     // Unreported: the account has nothing to read, which is not an error the user caused.
     if (this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(command.op))
       return Promise.reject(notReadOnPublicData(command.op));
-    const send = async (): Promise<T> => {
+    const startedAt = Date.now();
+    const send = async (wire: { op: string; [field: string]: unknown }, waitMs = timeoutMs): Promise<T> => {
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(command.op);
       if (this.engineFailure) throw this.engineFailure;
       if (this.isDisposed) throw new Error(`${this.name} was closed`);
@@ -3510,12 +3520,12 @@ export class RustEngineExchange extends BaseExchange {
           typeof value === 'number'
             ? !Number.isFinite(value)
             : Boolean(value && typeof value === 'object' && Object.values(value).some(invalid));
-        if (invalid(command)) throw new Error('Coinbase command numbers must be finite');
+        if (invalid(wire)) throw new Error('Coinbase command numbers must be finite');
       }
       const options = {
         ...(assertCurrent ? { assertCurrent } : {}),
         ...(timing ? { onStage: timing.mark } : {}),
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(waitMs !== undefined ? { timeoutMs: waitMs } : {}),
       };
       // A call admitted before readiness must still belong to this engine at handoff.
       if (!this.algoOwnerCurrent(this.twapOwnerBinding)) {
@@ -3526,16 +3536,24 @@ export class RustEngineExchange extends BaseExchange {
         this.receiveEngineFailure(error);
         throw error;
       }
-      return (await (Object.keys(options).length
-        ? this.host.command(command, options)
-        : this.host.command(command))) as T;
+      return (await (Object.keys(options).length ? this.host.command(wire, options) : this.host.command(wire))) as T;
     };
     try {
       try {
-        return await send();
+        return await send(command);
       } catch (error) {
         if (!isReadLostToDisconnect(command.op, error) || this.isDisposed) throw error;
-        return await send();
+        // One caller deadline covers both sends, and the resend's wire op is pinned to the read.
+        const remainingMs = (timeoutMs ?? this.commandTimeoutMs) - (Date.now() - startedAt);
+        if (remainingMs < DISCONNECT_RESEND_MIN_MS) throw error;
+        let wire: { op: string; [field: string]: unknown };
+        try {
+          wire = JSON.parse(JSON.stringify(command));
+        } catch {
+          throw error;
+        }
+        if (wire?.op !== command.op) throw error;
+        return await send(wire, remainingMs);
       }
     } catch (error) {
       // The web's placement failure names the order; a second raw report would only repeat it.

@@ -26,15 +26,26 @@ afterEach(() => {
 });
 
 /** A page engine whose `failures` first sends of each op fail with `message`, then answer. */
-const pageEngine = (failures: number, message = DISCONNECT) => {
+const pageEngine = (
+  failures: number,
+  message = DISCONNECT,
+  { detail = {}, elapseMs = 0 }: { detail?: Record<string, unknown>; elapseMs?: number } = {},
+) => {
   const sends: string[] = [];
+  const waits: number[] = [];
+  let now = 1_000_000;
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
   const engine = {
     command: (json: string) => {
-      const { command, op } = JSON.parse(json);
+      const { command, op, timeoutMs } = JSON.parse(json);
       sends.push(op);
+      waits.push(timeoutMs);
+      now += elapseMs;
       const failed = sends.filter((sent) => sent === op).length <= failures;
       return JSON.stringify([
-        failed ? { op: 'done', command, error: message, detail: { message } } : { op: 'done', command, result: '[]' },
+        failed
+          ? { op: 'done', command, error: message, detail: { message, ...detail } }
+          : { op: 'done', command, result: '[]' },
       ]);
     },
   };
@@ -42,16 +53,28 @@ const pageEngine = (failures: number, message = DISCONNECT) => {
     engine as never,
     { now: () => 0, setTimeout: () => 0, clearTimeout: () => {} } as never,
     {},
-    { commandTimeoutMs: 1_000 },
+    { commandTimeoutMs: 5_000 },
   );
   setWasmEngineLoader(() => new Promise(() => {}));
-  const value = new RustEngineExchange('binance', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+  const value = new RustEngineExchange(
+    'binance',
+    { key: '', secret: '', publicDataOnly: true, extra: { rustCommandTimeoutMs: 5_000 } },
+    new FrameStore(),
+  );
   exchanges.push(value);
   Object.assign(value as unknown as Record<string, unknown>, {
     capabilityRecord: JSON.parse(engineCapabilities('binance')),
-    host: { command: (command: unknown) => host.command(command as never), dispose: () => {}, flush: () => {} },
+    host: {
+      command: (command: unknown, options?: unknown) => host.command(command as never, options as never),
+      dispose: () => {},
+      flush: () => {},
+    },
   });
-  return { exchange: value as unknown as { command: (command: { op: string }) => Promise<unknown> }, sends };
+  return {
+    exchange: value as unknown as { command: (command: Record<string, unknown>) => Promise<unknown> },
+    sends,
+    waits,
+  };
 };
 
 describe('a read lost to a tunnel disconnect', () => {
@@ -95,6 +118,43 @@ describe('a read lost to a tunnel disconnect', () => {
     const read = exchange.command({ op: 'fetchCandles' });
     exchanges[0].dispose();
     await expect(read).rejects.toBeDefined();
+    expect(sends).toEqual(['fetchCandles']);
+  });
+
+  it("gives the resend only what is left of the caller's wait", async () => {
+    const { exchange, waits } = pageEngine(1, DISCONNECT, { elapseMs: 2_000 });
+    await expect(exchange.command({ op: 'fetchCandles' })).resolves.toEqual([]);
+    expect(waits).toEqual([5_000, 3_000]);
+  });
+
+  it('does not resend a read lost too close to its deadline', async () => {
+    const { exchange, sends } = pageEngine(1, DISCONNECT, { elapseMs: 4_500 });
+    await expect(exchange.command({ op: 'fetchCandles' })).rejects.toMatchObject({ message: DISCONNECT });
+    expect(sends).toEqual(['fetchCandles']);
+    expect(captureException).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['a typed timeout', { kind: 'timeout', outcome: 'notSent' }],
+    ['a venue answer', { kind: 'network', venueCode: '-1001' }],
+  ])('never resends %s carrying the disconnect text', async (_name, detail) => {
+    const { exchange, sends } = pageEngine(1, DISCONNECT, { detail });
+    await expect(exchange.command({ op: 'fetchCandles' })).rejects.toMatchObject({ message: DISCONNECT });
+    expect(sends).toEqual(['fetchCandles']);
+  });
+
+  it('does not resend a read that would serialize as another op', async () => {
+    const { exchange, sends } = pageEngine(1);
+    let serialized = 0;
+    const command = {
+      op: 'fetchCandles',
+      toJSON(this: Record<string, unknown>) {
+        const { toJSON: _toJSON, ...fields } = this;
+        serialized += 1;
+        return { ...fields, op: serialized === 1 ? 'fetchCandles' : 'placeOrders' };
+      },
+    };
+    await expect(exchange.command(command)).rejects.toMatchObject({ message: DISCONNECT });
     expect(sends).toEqual(['fetchCandles']);
   });
 });
