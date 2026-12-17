@@ -719,7 +719,24 @@ fn deserialize_rebalance_attempt<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let attempt = crate::user_drain::RebalanceAttempt::deserialize(deserializer)?;
+    use crate::user_drain::RebalanceAttempt;
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+
+    struct AttemptObject;
+
+    impl<'de> Visitor<'de> for AttemptObject {
+        type Value = RebalanceAttempt;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a rebalance attempt object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            RebalanceAttempt::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    let attempt = deserializer.deserialize_map(AttemptObject)?;
     if [&attempt.boot_id, &attempt.start_token, &attempt.attempt_id]
         .iter()
         .any(|id| {
@@ -2514,6 +2531,7 @@ mod resident_movement_request_tests {
         );
         for invalid in [
             serde_json::Value::Null,
+            json!([crate::state::boot_id(), "abcd", "abcd"]),
             json!({}),
             json!({"bootId":"bad boot","startToken":"abcd","attemptId":"abcd"}),
             json!({"bootId":"abcd","startToken":"","attemptId":"abcd"}),
