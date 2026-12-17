@@ -252,6 +252,7 @@ impl Client {
                 resume_from: None,
                 resumable: false,
                 builder_fee_exempt: false,
+                blofin_broker_id: None,
             },
             out,
         );

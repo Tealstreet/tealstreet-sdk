@@ -144,7 +144,11 @@ export interface BoundHttp {
   cancel?(): void;
 }
 
+/** Remaining lease lifetime on its monotonic clock, sampled immediately before native issuance. */
+export interface BackgroundReadSlot { remainingMs(): number; release(): Promise<void>; }
 export interface Transport {
+  /** Queue an unissued venue read; this grants no HTTP or mutation authority. */
+  backgroundReadAdmission?(url: string, weight: number, core: boolean, signal: AbortSignal): Promise<BackgroundReadSlot>;
   /** Default account HTTP adapter, resolved by the routing host. */
   httpMode?: 'direct' | 'how';
   /** Host-derived protocol options; apply after caller options when constructing the engine. */
@@ -598,6 +602,7 @@ export interface WasmEngineLike {
   /** JSON of the venue's capability record. */
   capabilities(): string;
   syncHostTime?(now: number, utc: number): boolean;
+  backgroundReadAdmission?(token: number, expiresAt: number, now: number): string;
   start(now: number): string;
   command(json: string, now: number): string;
   /** `algos` builds: `now` is the engine clock, `wall` epoch ms. */

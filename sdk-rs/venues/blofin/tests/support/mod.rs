@@ -29,6 +29,20 @@ impl Harness {
     pub fn with_broker_attribution(broker_attribution: bool) -> Self {
         Self::with_instruments_and_broker_at(INSTRUMENT, broker_attribution, 0.0)
     }
+    /// With the account's own BrokerID (TEAL-634).
+    #[allow(dead_code)]
+    pub fn with_broker_id(broker_attribution: bool, broker_id: &str) -> Self {
+        Self::setup(
+            INSTRUMENT,
+            broker_attribution,
+            0.0,
+            None,
+            false,
+            |_| {},
+            false,
+            Some(broker_id.into()),
+        )
+    }
     #[allow(dead_code)]
     pub fn with_instruments(instruments: &str) -> Self {
         Self::with_instruments_and_broker_at(instruments, false, 0.0)
@@ -66,7 +80,7 @@ impl Harness {
     /// request, the public instrument read.
     #[allow(dead_code)]
     pub fn frame_fed() -> Self {
-        Self::setup(INSTRUMENT, false, 0.0, None, false, |_| {}, true)
+        Self::setup(INSTRUMENT, false, 0.0, None, false, |_| {}, true, None)
     }
     fn build(
         instruments: &str,
@@ -84,6 +98,7 @@ impl Harness {
             secondary,
             adjust,
             false,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -95,6 +110,7 @@ impl Harness {
         secondary: bool,
         adjust: impl FnOnce(&mut safe_cex_engine::signing::Identities),
         frame_fed: bool,
+        broker_id: Option<String>,
     ) -> Self {
         // Trusted setup registers the same opaque refs the venue holds.
         let setup = if secondary {
@@ -107,6 +123,7 @@ impl Harness {
         adjust(&mut identities);
         let mut e = safe_cex_engine::test_support::seeded_engine(Blofin::new(Options {
             broker_attribution,
+            broker_id,
             identities: identities.clone(),
             ..Options::default()
         }));
