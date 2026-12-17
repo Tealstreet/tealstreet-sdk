@@ -4125,7 +4125,7 @@ impl Blofin {
             .front()
             .is_some_and(|step| step.restore_ready);
         if owes_restores
-            && matches!(request.step.effect, Effect::Cancel(_))
+            && request.step.intent() == Intent::Cancel
             && let Err(reason) = cx.plan_independent_cancel_restores(&request.context, 120, 120_000)
         {
             return self.end(cx, active, current, reason.venue_error());
@@ -4133,7 +4133,7 @@ impl Blofin {
         let answer = match answer {
             Err(error)
                 if request.step.restore_target.is_some()
-                    || (owes_restores && matches!(request.step.effect, Effect::Cancel(_))) =>
+                    || (owes_restores && request.step.intent() == Intent::Cancel) =>
             {
                 active.job.keep_owed_restores(error);
                 Ok(())
