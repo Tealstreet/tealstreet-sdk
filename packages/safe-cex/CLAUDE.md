@@ -115,6 +115,55 @@ inherit unscoped legacy debt/429 pauses once per stored bucket; memory inheritan
 is provisional until a shared legacy read and target commit succeed. Recovery
 retries unfinished inheritance without importing later direct debt after completion.
 Account data never enters a key.
+Admission refusals include the top three closed owner/read-class spenders with
+counts, weight, charged milliseconds and distinct engine counts. The exact window
+is `now - 60000 < handoffAt <= now`. At most 128 immutable handoffs are retained;
+evictions set `info_spend_truncated` through the evicted handoff's original expiry.
+There is no second-bucket rounding or retained per-egress counter map. Identical
+handoff IDs merge idempotently, preserving the original timestamp across retries.
+Each identity represents exactly one send; duplicates cannot revise its contents.
+
+Attribution uses a separate IndexedDB database with atomic read/validate/merge/write
+transactions. Each egress retains one in-flight write and one merged pending
+snapshot; empty drains retire synchronously. Cache, prefetch and durable storage
+are capped at 64 diagnostic keys; expired entries are pruned on access/write.
+Diagnostic I/O never locks or degrades enforcement. Background prefetch refreshes
+available evidence; future refresh timestamps expire on rollback and negative
+elapsed time cannot suppress a read. Refusals merge cached evidence in both
+shared and fallback mode. Future/expired rows cannot contribute or evict live rows.
+Sparse persisted data is normalized into selected fields outside clock reads.
+
+The existing charge/refund signal remains separate from actual handoff evidence:
+fetch emits `onHttpHandoff` after invocation, HOW reports socket acceptance.
+Owner roles are closed before startup facts retain them; mutable grant classes
+are closed before leases or diagnostics retain them. Handoff timestamps come
+from the fetch/socket adapter, after preparation and native claim.
+Requests Log forwards admission before claim; composed dispatch refusals preserve
+`info_admission` and spender fields without sending. Observer throws and rejected
+promises are isolated without awaiting. Open callers use removable timeout waiters
+around one underlying request until actual success/error. Proven refusals schedule
+mandatory queue/refund cleanup without waiting for storage before delivery.
+A proved clock-decision refusal also delivers before its completion callback;
+refusal delivery and transaction settlement have separate promises. The
+normalization write keeps its existing timeout/abort protection; later failures
+still retire the connection, start cooldown and report fallback. Transactions
+started before that failure cannot clear its cooldown. Unexpected
+diagnostic database closure clears the handle; future/invalid durable rows cannot
+displace current evidence during key eviction. Null/malformed ledgers normalize
+to empty diagnostics. Eviction markers retain their original expiry through
+backward clock steps up to the existing five-minute clock bound; markers beyond
+that bound plus the spend window are rejected rather than clamped forward.
+The same expiry check runs on cached merge, pruning and refusal formatting.
+Durable sweeps retain and rank entries by their newest validated in-window
+handoff, independently of touchedAt or marker expiry. A valid marker governs
+marker-only entries. Future handoffs are removed during the sweep.
+
+Recent spend is not an allocation of remaining debt: 429 resets and legacy debt
+have no spender. Cross-egress legacy inheritance copies enforcement clocks only.
+Recovery unions live handoff identities independently of debt; diagnostics contain
+no account IDs, keys, bodies or engine identifiers. Existing privacy-safe engine
+identity is reduced to a distinct-engine count per role/class in the summary.
+
 Same-egress peers still share admission, and a prepared request keeps its route.
 
 Hyperliquid `/info` admission falls back after bounded IndexedDB failures to
