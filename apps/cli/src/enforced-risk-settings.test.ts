@@ -19,6 +19,9 @@ import {
   readEnforcedRiskSnapshot,
   refreshEnforcedRiskSettings,
   refreshEnforcedRiskSettingsIfStale,
+  refreshEnforcedRiskSettingsSince,
+  enforcedRiskSettingsReadSentAt,
+  writeAutoStopFrozen,
   disableAutoStopLoss,
 } from './enforced-risk-settings';
 import { getStoragePath, runInStorageSession, selectStorageOwner } from './storage-context';
@@ -36,6 +39,7 @@ const enabledBody = {
   enforcedRiskPlannedStops: { main: { BTCUSDT: { long: 59_000 } } },
   enforcedRiskAutoStopExcluded: {},
   enforcedRiskAutoStopOwned: { fresh: true },
+  enforcedRiskAutoStopFrozen: {},
 };
 
 /** Stands in for the crate's `withEnforcedRiskDefaults` (the defaults themselves are the crate's, tested there). */
@@ -120,6 +124,39 @@ describe('enforced risk setting', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('is not current for Auto SL when the server does not send the frozen max loss record', async () => {
+    const { enforcedRiskAutoStopFrozen: _omitted, ...withoutFrozen } = enabledBody;
+    fetchMock.mockResolvedValueOnce(Response.json(withoutFrozen));
+    await refreshEnforcedRiskSettings();
+    expect(enforcedRiskSettingsCurrent()).toBe(false);
+  });
+
+  it('answers a read sent after a grant even while an older read is still out', async () => {
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answer = resolve)));
+    const older = refreshEnforcedRiskSettings();
+    const grantedAt = Date.now() + 1;
+    fetchMock.mockResolvedValueOnce(Response.json(enabledBody));
+    const since = refreshEnforcedRiskSettingsSince(grantedAt);
+    answer(Response.json(enabledBody));
+    await older;
+    await since;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(enforcedRiskSettingsReadSentAt()).toBeGreaterThanOrEqual(grantedAt - 1);
+  });
+
+  it('PATCHes only the frozen change and keeps the answer', async () => {
+    const frozen = { main: { BTCUSDT: { long: { maxLoss: 50, frozenAt: 1 } } } };
+    fetchMock.mockResolvedValueOnce(Response.json({ ...enabledBody, enforcedRiskAutoStopFrozen: frozen }));
+    await writeAutoStopFrozen(frozen);
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(init.method).toBe('PATCH');
+    expect(JSON.parse(init.body as string)).toEqual({ enforcedRiskAutoStopFrozen: frozen });
+    expect(readEnforcedRiskSnapshot()?.frozen).toEqual(frozen);
+    fetchMock.mockResolvedValueOnce(new Response('conflict', { status: 409 }));
+    await expect(writeAutoStopFrozen(frozen)).rejects.toThrow('409');
   });
 
   it('blocks maintenance when the server does not send ownership evidence', async () => {

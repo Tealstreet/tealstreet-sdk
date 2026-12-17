@@ -488,6 +488,12 @@ impl Maintainer {
         })
     }
 
+    /// The frozen max loss record as this maintainer holds it (`trade.enforcedRiskAutoStopFrozen`), so the
+    /// host can send what its rounds froze to the server, as web's `frozenWriter` does (TEAL-726).
+    pub fn frozen(&self) -> String {
+        self.state.frozen().to_string()
+    }
+
     /// The events since the last drain, as a JSON array.
     pub fn take_events(&mut self) -> String {
         Wire::Arr(

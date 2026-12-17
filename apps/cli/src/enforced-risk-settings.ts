@@ -41,6 +41,11 @@ export interface EnforcedRiskPayload {
   readonly excluded: unknown;
   /** Ownership evidence from the same read as the mode. Undefined means the server did not send it. */
   readonly owned: Record<string, unknown> | null | undefined;
+  /**
+   * The stored frozen max loss record (`trade.enforcedRiskAutoStopFrozen`), null when none was ever saved. Undefined
+   * means the server predates it: Auto SL then writes nothing, since it would price stops off the live balance.
+   */
+  readonly frozen: Record<string, unknown> | null | undefined;
   /** The settings' critical revision, when the server publishes it. */
   readonly revision?: number;
 }
@@ -57,6 +62,9 @@ let parsed: { stored: Stored; settings: EnforcedRiskModeSettings } | null = null
 /** When the last read finished, either way: a command never waits on a read while one finished this recently. */
 let lastSettledAt = 0;
 let inFlight: Promise<void> | null = null;
+let inFlightStartedAt = 0;
+/** When the newest landed read was sent: Auto SL's lease holder prices only from a read sent after its grant. */
+let landedStartedAt = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 /** A revision the gateway pushed (or a resync, `Infinity`) that no landed read has caught up with yet. */
 let pushed: { revision: number; at: number } | null = null;
@@ -66,6 +74,7 @@ onStorageOwnerChange(() => {
   cached = null;
   parsed = null;
   lastSettledAt = 0;
+  landedStartedAt = 0;
   pushed = null;
   // the previous user's read is discarded when it lands; the next command must start its own
   inFlight = null;
@@ -88,6 +97,10 @@ export const parseEnforcedRiskPayload = (raw: unknown): EnforcedRiskPayload | nu
     owned:
       raw.enforcedRiskAutoStopOwned === null || isRecord(raw.enforcedRiskAutoStopOwned)
         ? raw.enforcedRiskAutoStopOwned
+        : undefined,
+    frozen:
+      raw.enforcedRiskAutoStopFrozen === null || isRecord(raw.enforcedRiskAutoStopFrozen)
+        ? raw.enforcedRiskAutoStopFrozen
         : undefined,
     ...(typeof raw.revision === 'number' && Number.isFinite(raw.revision) ? { revision: raw.revision } : {}),
   };
@@ -121,6 +134,7 @@ const save = (stored: Stored): void => {
         enforcedRiskPlannedStops: stored.plannedStops,
         enforcedRiskAutoStopExcluded: stored.excluded,
         enforcedRiskAutoStopOwned: stored.owned,
+        ...(stored.frozen !== undefined ? { enforcedRiskAutoStopFrozen: stored.frozen } : {}),
         ...(stored.revision !== undefined ? { revision: stored.revision } : {}),
         readAt: stored.readAt,
       },
@@ -194,6 +208,7 @@ export const enforcedRiskSettingsCurrent = (now = Date.now()): boolean => {
   if (
     !stored ||
     stored.owned === undefined ||
+    stored.frozen === undefined ||
     !isRecord(stored.excluded) ||
     now - stored.readAt > ENFORCED_RISK_CURRENT_MS
   )
@@ -210,6 +225,7 @@ export const __resetEnforcedRiskSettingsForTest = (): void => {
   cached = null;
   parsed = null;
   lastSettledAt = 0;
+  landedStartedAt = 0;
   inFlight = null;
   warnedEpoch = null;
   pushed = null;
@@ -238,7 +254,16 @@ const landed = (payload: EnforcedRiskPayload, startedAt: number): void => {
     if (caughtUp) pushed = null;
   }
   save({ ...payload, readAt: Date.now() });
+  landedStartedAt = Math.max(landedStartedAt, startedAt);
 };
+
+export const enforcedRiskSettingsReadSentAt = (): number => landedStartedAt;
+
+/** A read sent at or after `at`: one already out that was sent earlier is waited for, then another is sent. */
+export async function refreshEnforcedRiskSettingsSince(at: number): Promise<void> {
+  if (inFlight && inFlightStartedAt < at) await inFlight;
+  await refreshEnforcedRiskSettings();
+}
 
 /** One read from the server. A failure keeps the last good read; it never clears it. */
 export function refreshEnforcedRiskSettings(): Promise<void> {
@@ -252,6 +277,7 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
     return Promise.resolve();
   }
   const startedAt = Date.now();
+  inFlightStartedAt = startedAt;
   const pending = (async () => {
     try {
       const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
@@ -365,6 +391,29 @@ export async function disableAutoStopLoss(): Promise<DisableAutoStopLossResult> 
   }
   landed(payload, startedAt);
   return { ok: true };
+}
+
+/**
+ * Sends the frozen max loss sides this process's Auto SL rounds changed (TEAL-726, as web's `frozenWriter`), so a
+ * device taking the lease next adopts them instead of freezing again at its own balance. `change` is
+ * `{account: {symbol: {long?|short?: record | null}}}`; null removes a side. Throws when it was not stored.
+ */
+export async function writeAutoStopFrozen(change: Record<string, unknown>): Promise<void> {
+  const session = captureStorageSession();
+  const token = getProxyTokenFromConfig();
+  if (getAuthState().state !== 'signed_in' || !token) throw new Error('not signed in');
+  const startedAt = Date.now();
+  const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ enforcedRiskAutoStopFrozen: change }),
+    signal: AbortSignal.timeout(TIMEOUT_MS * 2),
+  });
+  if (!session.isCurrent()) throw new Error('your login changed');
+  if (!response.ok) throw new Error(`the server answered ${response.status}`);
+  const payload = parseEnforcedRiskPayload(await response.json().catch(() => null));
+  if (!session.isCurrent()) throw new Error('your login changed');
+  if (payload) landed(payload, startedAt);
 }
 
 /** REPL only: keep the setting fresh in the background. Unref'd, so it never holds the process open. */

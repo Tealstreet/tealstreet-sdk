@@ -11,7 +11,7 @@ import {
   LEASE_HEARTBEAT_MS,
   type AutoStopLeases,
 } from './lease';
-import { createAutoStopDriver, type AutoStopDriver, type CliAdmitInput } from './maintainer';
+import { createAutoStopDriver, frozenChange, type AutoStopDriver, type CliAdmitInput } from './maintainer';
 import { setEnforcedRiskPolicy, type CliAdmitOutcome } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 
 /**
@@ -186,6 +186,7 @@ const fakeCore = () => {
     active: vi.fn(() => true),
     admitOrder: vi.fn(() => admitted),
     takeEvents: vi.fn(() => []),
+    frozen: vi.fn(() => frozenHeld),
     free: vi.fn(),
   };
   return { core, results };
@@ -199,6 +200,13 @@ let crate: ReturnType<typeof fakeCore>;
 let settingsCurrent: boolean;
 let autoStopLossOn: boolean;
 let accounts: () => { name: string; exchange: ExchangeLike; accountConfig: ExchangeAccountConfig }[];
+/** The core's frozen max loss record, the stored one, when settings were last read, and what was persisted. */
+let frozenHeld: unknown;
+let storedFrozen: unknown;
+let settingsReadAt: number | undefined;
+let refreshes: number;
+let persisted: Record<string, unknown>[];
+let persistFrozen: (change: Record<string, unknown>) => Promise<void>;
 
 /** Advance in small steps, delivering a store frame each 500 ms, as a live private stream would. */
 const run = async (ms: number) => {
@@ -227,6 +235,14 @@ beforeEach(() => {
   settingsCurrent = true;
   autoStopLossOn = true;
   accounts = () => [{ name: 'main', exchange: venue.exchange, accountConfig }];
+  frozenHeld = {};
+  storedFrozen = {};
+  settingsReadAt = 0;
+  refreshes = 0;
+  persisted = [];
+  persistFrozen = async (change) => {
+    persisted.push(change);
+  };
   leases = createAutoStopLeases({ gateway: gateway.socket, deviceId: () => CLI });
   driver = createAutoStopDriver({
     leases,
@@ -236,8 +252,16 @@ beforeEach(() => {
       settings: autoStopLossOn ? { enabled: true, autoStopLoss: true } : { enabled: true },
       excluded: {},
       owned: { fresh: true },
+      frozen: storedFrozen,
       plannedStops: {},
     }),
+    settingsReadAt: () => settingsReadAt,
+    // a read lands at once unless a test holds it
+    refreshSettings: () => {
+      refreshes++;
+      if (settingsReadAt !== undefined) settingsReadAt = Date.now();
+    },
+    persistFrozen: (change) => persistFrozen(change),
     settingsCurrent: () => settingsCurrent,
     owner: () => 'user-1',
     lifetime: () => 1,
@@ -711,5 +735,102 @@ describe('Auto SL lease answers (review of #4355)', () => {
     expect(gw.socket.restart).toHaveBeenCalledTimes(1);
     expect(lease.standing('main')).toBe('pending');
     lease.dispose();
+  });
+});
+
+describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', () => {
+  const record = (maxLoss: number) => ({ maxLoss, frozenAt: 1 });
+  const lastFrozenSet = () =>
+    vi
+      .mocked(crate.core.setSettings)
+      .mock.calls.map(([settings]) => settings)
+      .filter((settings) => 'frozen' in settings)
+      .at(-1)?.frozen;
+
+  it('a new holder writes nothing until a settings read sent after its grant has landed', async () => {
+    settingsReadAt = undefined;
+    driver.start();
+    await run(3_000);
+    expect(leases.standing('main')).toBe('holder');
+    expect(refreshes).toBeGreaterThanOrEqual(1);
+    expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+    settingsReadAt = Date.now();
+    await run(2_000);
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('a device taking the lease prices from the frozen record the previous holder stored', async () => {
+    gateway.claim(BROWSER, true, leaseKey, false);
+    driver.start();
+    await run(3_000);
+    expect(leases.standing('main')).toBe('standby');
+    // the browser froze a side while it held the lease; this core still holds none
+    storedFrozen = { main: { BTCUSDT: { long: record(400) } } };
+    gateway.release(BROWSER, leaseKey);
+    await run(3_000);
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+    expect(lastFrozenSet()).toEqual({ main: { BTCUSDT: { long: record(400) } } });
+    const setBeforeWrite = vi.mocked(crate.core.setSettings).mock.invocationCallOrder.at(-1)!;
+    expect(setBeforeWrite).toBeLessThan(vi.mocked(crate.core.beginRound).mock.invocationCallOrder.at(-1)!);
+  });
+
+  it("keeps the holder's own freeze over an older stored copy, and stores it", async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(2_000);
+    await driver.idle();
+    // this holder's round froze a side; the server still has none
+    frozenHeld = { main: { BTCUSDT: { long: record(300) } } };
+    vi.mocked(crate.core.setSettings).mockClear();
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(300) } } }]);
+    // a settings read still carrying the older copy never replaced the holder's own record
+    expect(vi.mocked(crate.core.setSettings).mock.calls.some(([settings]) => 'frozen' in settings)).toBe(false);
+  });
+
+  it("never sends a change for an account this process does not hold, so another device's freeze stays", async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(2_000);
+    await driver.idle();
+    storedFrozen = { other: { ETHUSDT: { short: record(200) } } };
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(persisted.every((change) => !('other' in change))).toBe(true);
+  });
+
+  it('tries a failed write again on the next run', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(2_000);
+    await driver.idle();
+    frozenHeld = { main: { BTCUSDT: { long: record(300) } } };
+    let attempts = 0;
+    persistFrozen = async () => {
+      attempts++;
+      throw new Error('the server answered 503');
+    };
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(attempts).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('frozenChange', () => {
+  it('names each side that differs, null for one removed', () => {
+    expect(
+      frozenChange(
+        { a: { X: { long: { maxLoss: 1 } }, Y: { short: { maxLoss: 2 } } } },
+        { a: { X: { long: { maxLoss: 1 }, short: { maxLoss: 3 } } } },
+      ),
+    ).toEqual({ a: { X: { short: { maxLoss: 3 } }, Y: { short: null } } });
+    expect(frozenChange({ a: {} }, { a: {} })).toBeUndefined();
   });
 });

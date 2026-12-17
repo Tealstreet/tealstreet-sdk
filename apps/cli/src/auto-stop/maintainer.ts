@@ -48,6 +48,36 @@ const TIGHTEN_WAIT_MS = 5_000;
 const MAX_ABORT_ANSWERS = 8;
 /** No run takes more steps than this; past it the host stops answering and says so. */
 const MAX_RUN_STEPS = 500;
+/** A round under a new grant checks again this often until a settings read after the grant has landed. */
+const GRANT_READ_WAIT_MS = 1_000;
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/**
+ * The frozen max loss sides that differ between the stored record and the one the maintainer holds, as the routes'
+ * side-by-side change (`{account: {symbol: {long|short: record | null}}}`); undefined when none does.
+ */
+export const frozenChange = (stored: unknown, held: unknown): Record<string, unknown> | undefined => {
+  const keys = (value: unknown) => (isPlainRecord(value) ? Object.keys(value) : []);
+  const row = (value: unknown, key: string) =>
+    isPlainRecord(value) && Object.hasOwn(value, key) ? value[key] : undefined;
+  let change: Record<string, Record<string, Record<string, unknown>>> | undefined;
+  for (const account of new Set([...keys(stored), ...keys(held)])) {
+    for (const symbol of new Set([...keys(row(stored, account)), ...keys(row(held, account))])) {
+      for (const side of ['long', 'short'] as const) {
+        const was = row(row(row(stored, account), symbol), side);
+        const now = row(row(row(held, account), symbol), side);
+        if (JSON.stringify(was ?? null) === JSON.stringify(now ?? null)) continue;
+        change ??= {};
+        change[account] ??= {};
+        change[account][symbol] ??= {};
+        change[account][symbol][side] = isPlainRecord(now) ? now : null;
+      }
+    }
+  }
+  return change;
+};
 
 export interface MaintainedAccount {
   readonly name: string;
@@ -60,6 +90,8 @@ export interface AutoStopSettingsRead {
   readonly settings: EnforcedRiskModeSettings;
   readonly excluded: unknown;
   readonly owned: unknown;
+  /** The stored frozen max loss record (`trade.enforcedRiskAutoStopFrozen`). */
+  readonly frozen: unknown;
   readonly plannedStops: EnforcedRiskPlannedStops;
 }
 
@@ -81,6 +113,12 @@ export interface AutoStopDriverEnv {
   readonly warn: (text: string) => void;
   readonly info?: (text: string) => void;
   readonly now?: () => number;
+  /** When the stored settings read landed: a round under a new grant waits for one read after it. */
+  readonly settingsReadAt: () => number | undefined;
+  /** Start a settings read now (a grant asks for the server's frozen records before it prices a stop). */
+  readonly refreshSettings: () => void;
+  /** Store the frozen max loss sides this process's rounds changed (TEAL-726). */
+  readonly persistFrozen: (change: Record<string, unknown>) => Promise<void>;
 }
 
 interface Tracked {
@@ -93,6 +131,8 @@ interface Tracked {
   lastAction?: { text: string; at: number };
   /** Bumped on every grant and every loss: a round writes only under the grant it started with. */
   grants: number;
+  /** When the latest grant began: no round prices a stop until a settings read landed after it. */
+  grantedAt?: number;
 }
 
 /** Where a run's writes go, and the rule each send must pass first. */
@@ -235,19 +275,34 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     return read && read.settings.enabled === true && read.settings.autoStopLoss === true ? read : null;
   };
 
+  /**
+   * The frozen max loss record a core should hold (TEAL-726): the server's for every account, except one whose lease
+   * this process holds and has adopted since its grant. There its own record is the truth, persisted after each run,
+   * so a settings read still carrying the previous copy never undoes a freeze.
+   */
+  const frozenFor = (stored: unknown): unknown => {
+    if (!core) return stored ?? null;
+    const own = core.frozen();
+    const merged: Record<string, unknown> = isPlainRecord(stored) ? { ...stored } : {};
+    for (const [name, entry] of tracked) {
+      if (!writable(entry) || entry.grantedAt !== undefined) continue;
+      if (isPlainRecord(own) && own[name] !== undefined) merged[name] = own[name];
+      else delete merged[name];
+    }
+    return merged;
+  };
+
   const ensureCore = (read: AutoStopSettingsRead): AutoStopCore | undefined => {
-    const settings: AutoStopCoreSettings = {
-      mode: read.settings,
-      owned: read.owned,
-      frozen: null,
-      excluded: read.excluded,
-    };
-    const key = JSON.stringify(settings);
+    const shared = { mode: read.settings, owned: read.owned, excluded: read.excluded };
+    const key = JSON.stringify(shared);
     if (core) {
-      if (key !== coreSettingsKey) core.setSettings(settings);
+      const frozen = frozenFor(read.frozen);
+      if (key !== coreSettingsKey || JSON.stringify(frozen) !== JSON.stringify(core.frozen()))
+        core.setSettings({ ...shared, frozen });
       coreSettingsKey = key;
       return core;
     }
+    const settings: AutoStopCoreSettings = { ...shared, frozen: read.frozen ?? null };
     let created: AutoStopCore | 'loading' | undefined;
     try {
       created = env.createCore(settings);
@@ -264,6 +319,38 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       env.warn('Auto stop loss is on, but this CLI version cannot maintain it. Your other devices still do.');
     }
     return core;
+  };
+
+  /** One frozen record write at a time; the next run sends what is still different. */
+  let persisting: Promise<void> | undefined;
+  let persistWarned = false;
+  /** Only `accounts`' sides are sent: another device's freeze this core has not read yet is never cleared. */
+  const persistFrozen = (accounts: readonly string[]): void => {
+    if (!core || persisting || accounts.length === 0) return;
+    let change: Record<string, unknown> | undefined;
+    try {
+      const pick = (record: unknown) =>
+        Object.fromEntries(accounts.map((name) => [name, isPlainRecord(record) ? record[name] : undefined]));
+      change = frozenChange(pick(autoStopOn()?.frozen), pick(core.frozen()));
+    } catch {
+      return;
+    }
+    if (!change) return;
+    persisting = env
+      .persistFrozen(change)
+      .then(
+        () => {
+          persistWarned = false;
+        },
+        (error: unknown) => {
+          if (persistWarned) return;
+          persistWarned = true;
+          env.warn(`Auto stop loss could not save its frozen max loss: ${errorMessage(error)}`);
+        },
+      )
+      .finally(() => {
+        persisting = undefined;
+      });
   };
 
   const retireCore = (): void => {
@@ -462,6 +549,15 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   const runRound = async (name: string): Promise<void> => {
     const entry = tracked.get(name);
     if (!entry || !core || !writable(entry)) return;
+    // a device taking the lease prices from the server's frozen records, not its own (TEAL-726)
+    if (entry.grantedAt !== undefined && (env.settingsReadAt() ?? 0) < entry.grantedAt) {
+      scheduleRound(name, GRANT_READ_WAIT_MS);
+      return;
+    }
+    const read = autoStopOn();
+    // the read after the grant is adopted whole for this account, then this process's own record leads
+    if (!read || !ensureCore(read)) return;
+    entry.grantedAt = undefined;
     let first: AutoStopStep;
     try {
       first = core.beginRound({
@@ -481,6 +577,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     } catch (error) {
       env.warn(`Auto stop loss could not check ${name}: ${errorMessage(error)}`);
     }
+    if (writable(entry)) persistFrozen([name]);
   };
 
   function scheduleRound(name: string, delay = DEBOUNCE_MS): void {
@@ -546,6 +643,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     env.leases.contend(account.name, leaseKey, {
       onGranted: () => {
         tracking.grants++;
+        tracking.grantedAt = now();
+        env.refreshSettings();
         scheduleRound(account.name, 0);
       },
       onLost: () => {
@@ -672,6 +771,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
             message: 'Your enforced risk settings are updating. Try again in a moment.',
           }),
         };
+      persistFrozen([account]);
       // read after the tighten and admitted in the same synchronous step as its reservation
       const input = inputOf();
       return { applied: apply(core!.admitOrder({ ...input, at: now() })) };

@@ -65,6 +65,10 @@ impl AutoStopMaintainer {
             .map_err(|error| JsError::new(&error))
     }
 
+    pub fn frozen(&self) -> String {
+        self.inner.frozen()
+    }
+
     #[wasm_bindgen(js_name = takeEvents)]
     pub fn take_events(&mut self) -> String {
         self.inner.take_events()

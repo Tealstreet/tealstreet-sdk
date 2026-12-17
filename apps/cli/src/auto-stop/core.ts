@@ -88,7 +88,8 @@ export type AutoStopEvent =
 export interface AutoStopCoreSettings {
   readonly mode: unknown;
   readonly owned: unknown;
-  readonly frozen: unknown;
+  /** Left out, a core keeps the frozen record it holds. */
+  readonly frozen?: unknown;
   readonly excluded: unknown;
 }
 
@@ -130,6 +131,8 @@ export interface AutoStopCore {
   /** How the last step ended, and the store as it is now: the next step. */
   resolve(input: RunContext & { readonly result: AutoStopSendResult }): AutoStopStep;
   takeEvents(): AutoStopEvent[];
+  /** The frozen max loss record as held now: what this process's rounds froze, to send to the server. */
+  frozen(): unknown;
   free(): void;
 }
 
@@ -142,6 +145,7 @@ export interface WasmAutoStopMaintainer {
   beginTighten(json: string): string;
   resolve(json: string): string;
   takeEvents(): string;
+  frozen(): string;
   free(): void;
 }
 
@@ -160,6 +164,7 @@ export const wrapWasmMaintainer = (
     beginTighten: (input) => decodeWire(inner.beginTighten(encodeWire(input))),
     resolve: (input) => decodeWire(inner.resolve(encodeWire(input))),
     takeEvents: () => decodeWire(inner.takeEvents()),
+    frozen: () => JSON.parse(inner.frozen()) as unknown,
     free: () => inner.free(),
   };
 };

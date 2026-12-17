@@ -318,6 +318,14 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   (`active` reads the settings, not the 5 s sync), and an opening queued under it is refused, never admitted
   without its stop. It still writes only on current settings, waits up to 5 s for a running round
   (serialized with rounds; one that waited longer is refused and never runs later).
+- **The frozen max loss record follows the lease** (TEAL-726, as web's `frozenWriter`). The settings read carries
+  `enforcedRiskAutoStopFrozen`, and a route without it reads as not current, so nothing writes. A new grant
+  writes nothing until a settings read SENT after the grant has landed (`refreshEnforcedRiskSettingsSince`), and
+  that read's record is adopted for the account. From then on this process's own record leads for every account
+  it holds: a later read still carrying the old copy never overwrites it (`frozenFor`). After each round, and
+  after a pre-entry tighten, the CLI PATCHes the sides that differ (`writeAutoStopFrozen`), for the accounts it
+  holds or tightened only, so another device's freeze it has not read yet is never cleared. A failed write is
+  retried on the next run. Without this a device taking over froze again at its own balance and widened risk.
 - **Renews only on private-stream frames** (`privateStreamLive`); 10 s without one releases once and stops
   claiming until frames resume.
 - **REPL only.** `startAutoStop` is called from `startRepl` alone and `stopAutoStop` on both exits (it releases
