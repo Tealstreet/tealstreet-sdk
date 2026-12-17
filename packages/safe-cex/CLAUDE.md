@@ -115,44 +115,36 @@ inherit unscoped legacy debt/429 pauses once per stored bucket; memory inheritan
 is provisional until a shared legacy read and target commit succeed. Recovery
 retries unfinished inheritance without importing later direct debt after completion.
 Account data never enters a key.
-Admission refusals include the top three role/read-class spenders in the preceding
-60 seconds, with request count, weight, charged milliseconds and distinct engine
-count. Closed roles distinguish page candle sources, frame-fed writers, account
-workers and public-only engines; engine identities never leave the ledger.
-The shared ledger coalesces writer/class/second cumulative snapshots and retains
-at most 128. Each writer retains four class counters per resolved budget key; immutable snapshots make
-uncertain-commit replay idempotent and preserve the original handoff timestamp.
-Attribution uses a separate IndexedDB database with best-effort writes and an
-atomic read/validate/merge/write transaction, so concurrent writers retain both
-snapshots. Each egress retains one in-flight write and at most one merged pending
-snapshot, so diagnostic stalls cannot queue one write per handoff. Empty drains
-retire synchronously before their promise settles, so late microtasks start a
-new drain rather than append to one that already finished. Diagnostic
-reads and writes cannot lock or degrade enforcement storage;
-older clock writers cannot erase spend. Background prefetch refreshes cached evidence; refusals use available snapshots
-synchronously and never wait for diagnostic I/O. Same-key cached evidence also
-survives enforcement fallback. Only timestamps inside the current window are
-eligible: future rows cannot contribute or evict live counters. Sparse persisted rows become dense, validated diagnostic data;
-summary failures cannot replace an admission refusal. The existing charge/refund
-signal is unchanged; attribution separately checks the actual transport handoff.
-Direct fetch emits the diagnostic-only `onHttpHandoff` callback after invoking
-fetch, so async pre-fetch Request validation failures cannot count as sends.
-Unchecked JavaScript owner inputs become a closed role at budget construction,
-before any counter, persistence, refusal field or breadcrumb can retain them.
-The production Requests Log wrapper forwards bound admission before claim, so
-pre-send dispatch refusals preserve `info_admission` and contributor fields.
-Handoff observers isolate both throws and rejected promises without awaiting them.
-Diagnostic caller timeouts retain the single underlying database open until its
-actual success/error, including while a database deletion blocks it.
+Admission refusals include the top three closed owner/read-class spenders with
+counts, weight, charged milliseconds and distinct engine counts. The exact window
+is `now - 60000 < handoffAt <= now`. At most 128 immutable handoffs are retained;
+evictions set `info_spend_truncated` through the evicted handoff's original expiry.
+There is no second-bucket rounding or retained per-egress counter map. Identical
+handoff IDs merge idempotently, preserving the original timestamp across retries.
 
-`info_spend_truncated` marks an evicted counter until its window expires. Second
-buckets can age out up to one second early. These are recent physical sends, not
-an allocation of remaining debt: 429 resets and inherited legacy debt have no
-spender. Recovery unions live snapshots by counter identity and maximum cumulative count,
-independently of enforcement debt clocks. Cross-egress legacy inheritance
-copies enforcement clocks only. A failed post-handoff persistence replays only the
-spend update, preserving the physical send without sending again. Eviction markers
-retain their expiry through backward clock steps.
+Attribution uses a separate IndexedDB database with atomic read/validate/merge/write
+transactions. Each egress retains one in-flight write and one merged pending
+snapshot; empty drains retire synchronously. Cache, prefetch and durable storage
+are capped at 64 diagnostic keys; expired entries are pruned on access/write.
+Diagnostic I/O never locks or degrades enforcement. Background prefetch refreshes
+available evidence; refusals synchronously merge same-key cached evidence in both
+shared and fallback mode. Future/expired rows cannot contribute or evict live rows.
+Sparse persisted data is normalized into selected fields outside clock reads.
+
+The existing charge/refund signal remains separate from actual handoff evidence:
+fetch emits `onHttpHandoff` after invocation, HOW reports socket acceptance.
+Unchecked owner and mutable grant read-class inputs are closed before diagnostics.
+Requests Log forwards admission before claim; composed dispatch refusals preserve
+`info_admission` and spender fields without sending. Observer throws and rejected
+promises are isolated without awaiting. Open callers use removable timeout waiters
+around one underlying request until actual success/error. Proven refusals schedule
+mandatory queue/refund cleanup without waiting for storage before delivery.
+
+Recent spend is not an allocation of remaining debt: 429 resets and legacy debt
+have no spender. Cross-egress legacy inheritance copies enforcement clocks only.
+Recovery unions live handoff identities independently of debt; diagnostics contain
+no account IDs, keys, bodies or engine identifiers. Existing privacy-safe engine
+identity is reduced to a distinct-engine count per role/class in the summary.
 
 Same-egress peers still share admission, and a prepared request keeps its route.
 

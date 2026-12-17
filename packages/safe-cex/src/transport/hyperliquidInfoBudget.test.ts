@@ -2785,7 +2785,7 @@ describe('storage recovery and refusal diagnostics', () => {
     await vi.advanceTimersByTimeAsync(1500);
     await flushDatabase();
     expect(writes).toBe(2);
-    expect((await backend.readSpend(ORIGIN)).spend?.[0]).toMatchObject({ count: 12, weight: 24, ms: 1440 });
+    expect((await backend.readSpend(ORIGIN)).spend?.reduce((sum, row) => sum + row.count, 0)).toBe(12);
   });
   it('persists a write queued after the drain sees no work but before its promise settles', async () => {
     const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
@@ -2875,4 +2875,162 @@ describe('storage recovery and refusal diagnostics', () => {
     }
     expect((await backend.readSpend(ORIGIN)).spend?.reduce((sum, row) => sum + row.count, 0)).toBe(4);
   });
+  it('keeps each handoff for exactly 60000 ms without second-bucket rounding', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    vi.setSystemTime(1_000_999);
+    const budget = client();
+    const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', Date.now() + 20_000, signal());
+    await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    await flushDatabase();
+    vi.setSystemTime(1_060_998);
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    const refused = () => budget.wait(ORIGIN, '{}', Date.now() + 90, signal()).catch((error: unknown) => error);
+    expect(await refused()).toMatchObject({ admission: { info_spend_1_count: 1 } });
+    vi.setSystemTime(1_060_999);
+    expect(((await refused()) as { admission: object }).admission).not.toHaveProperty('info_spend_1_owner');
+  });
+
+  it('normalizes a mutable JavaScript grant class before retaining diagnostic data', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', Date.now() + 20_000, signal());
+    grant.readClass = 'private-class-do-not-retain' as never;
+    await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    await flushDatabase();
+    expect((await backend.readSpend(ORIGIN)).spend?.[0]?.readClass).toBe('normal');
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    await expect(budget.admitDispatch(ORIGIN, grant, Date.now() + 90, signal(), vi.fn())).rejects.toMatchObject({
+      admission: { info_read_class: 'normal' },
+    });
+    expect(JSON.stringify(info.mock.calls)).not.toContain('private-class-do-not-retain');
+  });
+
+  it('delivers a proven refusal before cleanup finishes and still performs the cleanup', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const source = new budgetModule.IndexedInfoBudgetStorage(factory);
+    let hold = false;
+    let release!: () => void;
+    let cleaned = false;
+    const budget = new budgetModule.HyperliquidInfoBudget({
+      async update(key, change) {
+        if (hold) {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          cleaned = true;
+        }
+        try {
+          return await source.update(key, change);
+        } catch (error) {
+          hold = true;
+          throw error;
+        }
+      },
+    });
+    const grant = await budget.wait(ORIGIN, '{}', Date.now() + 20_000, signal());
+    await source.update(ORIGIN, (state) => {
+      state.nextAt = Date.now() + 60_000;
+    });
+    let refused = false;
+    const outcome = budget.admitDispatch(ORIGIN, grant, Date.now() + 90, signal(), vi.fn()).catch((error: unknown) => {
+      refused = true;
+      return error;
+    });
+    await flushDatabase();
+    expect(refused).toBe(true);
+    expect(await outcome).toMatchObject({ cause: 'info_admission' });
+    expect(cleaned).toBe(false);
+    release();
+    await flushDatabase();
+    expect(cleaned).toBe(true);
+  });
+
+  it('removes timed-out open waiters while retaining one blocked native open', async () => {
+    const blocker = await new Promise<IDBDatabase>((resolve) => {
+      const request = factory.open('safe-cex-hyperliquid-info-spend', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('spend');
+      request.onsuccess = () => resolve(request.result);
+    });
+    const deletion = factory.deleteDatabase('safe-cex-hyperliquid-info-spend');
+    await flushDatabase();
+    const opened = vi.spyOn(factory, 'open');
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const diag = (backend as unknown as { diagnostics: { open(): Promise<IDBDatabase>; openWaiters: Set<unknown> } })
+      .diagnostics;
+    try {
+      for (let i = 0; i < 4; i++) {
+        const waiting = diag.open().catch(() => undefined);
+        await flushDatabase();
+        await vi.advanceTimersByTimeAsync(1500);
+        await waiting;
+        expect(diag.openWaiters.size).toBe(0);
+      }
+      expect(opened.mock.calls.filter(([name]) => name === 'safe-cex-hyperliquid-info-spend')).toHaveLength(1);
+    } finally {
+      blocker.close();
+      await new Promise<void>((resolve) => {
+        deletion.onsuccess = () => resolve();
+      });
+      await flushDatabase();
+    }
+  });
+
+  it('bounds inactive diagnostic keys in caches, prefetch state and durable storage', async () => {
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    for (let i = 0; i < 70; i++) {
+      const key = `https://venue-${i}.example`;
+      const grant = await budget.wait(key, '{}', Date.now() + 20_000, signal());
+      await budget.admitDispatch(key, grant, Date.now() + 20_000, signal(), () => 0);
+      await backend.readSpend(key);
+    }
+    const diag = (
+      backend as unknown as { diagnostics: { cache: Map<string, unknown>; refreshedAt: Map<string, number> } }
+    ).diagnostics;
+    expect(diag.cache.size).toBeLessThanOrEqual(64);
+    expect(diag.refreshedAt.size).toBeLessThanOrEqual(64);
+    const clocks = (backend as unknown as { snapshots: Map<string, { spend?: unknown }> }).snapshots;
+    expect([...clocks.values()].every((state) => state.spend === undefined)).toBe(true);
+    const db = await new Promise<IDBDatabase>((resolve) => {
+      const open = factory.open('safe-cex-hyperliquid-info-spend', 1);
+      open.onsuccess = () => resolve(open.result);
+    });
+    const count = () =>
+      new Promise<number>((resolve) => {
+        const read = db.transaction('spend').objectStore('spend').count();
+        read.onsuccess = () => resolve(read.result);
+      });
+    expect(await count()).toBeLessThanOrEqual(64);
+    vi.setSystemTime(Date.now() + 60_001);
+    const grant = await budget.wait('https://fresh.example', '{}', Date.now() + 20_000, signal());
+    await budget.admitDispatch('https://fresh.example', grant, Date.now() + 20_000, signal(), () => 0);
+    await backend.readSpend('https://fresh.example');
+    expect(diag.cache.size).toBe(1);
+    expect(await count()).toBe(1);
+    db.close();
+  });
+  it('bounds fallback diagnostic keys while retaining their enforcement pauses', async () => {
+    await client().response(ORIGIN, 200, '');
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const backend = new budgetModule.IndexedInfoBudgetStorage({
+      open() {
+        throw new DOMException('storage disabled', 'SecurityError');
+      },
+    } as unknown as IDBFactory);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    for (let i = 0; i < 70; i++) {
+      const key = `https://fallback-${i}.example`;
+      const grant = await budget.wait(key, '{}', Date.now() + 20_000, signal());
+      await budget.admitDispatch(key, grant, Date.now() + 20_000, signal(), () => 0);
+      if (i === 0) await budget.response(key, 429, 'Retry-After: 30');
+    }
+    expect(await backend.update('https://fallback-0.example', (state) => state.spend)).toBeUndefined();
+    await expect(budget.wait('https://fallback-0.example', '{}', Date.now() + 90, signal())).rejects.toMatchObject({
+      cause: 'info_admission',
+      admission: { info_storage: 'fallback', info_pause_ms: 30_000 },
+    });
+  });
+
 });
