@@ -2738,6 +2738,12 @@ fn native_tp_removal_waits_for_explicit_absence_before_canceling_the_projection(
             "null",
             false,
         ),
+        (
+            r#","tpTriggerPrice":null,"clientOrderId":"foreign""#,
+            "live",
+            "null",
+            false,
+        ),
         (r#","tpTriggerPrice":"0""#, "live", "null", true),
         (r#","tpTriggerPrice":null"#, "live", "null", true),
         (r#","tpTriggerPrice":null"#, "effective", "null", false),
@@ -3135,7 +3141,14 @@ fn private_cancel_before_exact_ack_retains_owed_stop() {
 
 #[test]
 fn restore_ack_with_cross_market_id_needs_market_or_caller_evidence() {
-    for (identified, listed) in [(false, true), (true, true), (false, false), (true, false)] {
+    for (identified, listed, retained) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
         let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
         let mut eth = instruments["data"][0].clone();
         eth["instId"] = "ETH-USDT".into();
@@ -3146,6 +3159,10 @@ fn restore_ack_with_cross_market_id_needs_market_or_caller_evidence() {
         h.seed();
         if listed {
             h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"ETH-USDT","tpslId":"191","side":"sell","size":"4","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+            if retained {
+                h.e.store_mut().set_orders(vec![]);
+                assert!(h.e.store().lost_order("191__stop_loss").is_some());
+            }
         } else {
             place(
                 &mut h,
@@ -3200,10 +3217,13 @@ fn restore_ack_with_cross_market_id_needs_market_or_caller_evidence() {
             assert!(h.failures.last().unwrap().message.contains("ambiguous"));
         }
         if listed {
-            assert_eq!(
-                h.e.store().order("191__stop_loss").unwrap().symbol,
-                "ETHUSDT"
-            );
+            let store = h.e.store();
+            let order = if retained {
+                store.lost_order("191__stop_loss")
+            } else {
+                store.order("191__stop_loss")
+            };
+            assert_eq!(order.unwrap().symbol, "ETHUSDT");
         } else {
             let instruments: &[&str] = if identified {
                 &["ETH", "BTC"]
@@ -3601,6 +3621,14 @@ fn conflicting_cancel_caller_or_replaced_survivor_cannot_release_restore() {
             h.e.store().order("91__stop_loss").unwrap().status,
             safe_cex_engine::model::OrderStatus::Open
         );
+        if changed_survivor {
+            let failure = h.failures.last().unwrap();
+            assert_eq!(
+                failure.protection,
+                Some(safe_cex_engine::error::Protection::Unprotected)
+            );
+            assert!(failure.message.contains("BTC-USDT 91 (not sent)"));
+        }
     }
 }
 
@@ -3651,6 +3679,37 @@ fn listed_cancel_preserves_new_caller_from_an_untagged_old_terminal_frame() {
     let order = h.e.store().order("191").unwrap();
     assert_eq!(order.client_order_id.as_deref(), Some("callerB"));
     assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Open);
+}
+
+#[test]
+fn ordinary_cancel_rechecks_caller_at_http_release() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    seed_order(&mut h, "191", r#","clientOrderId":"callerA""#);
+    h.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["191".into()],
+        }),
+    );
+    h.e.store_mut().update_order("191", |order| {
+        order.client_order_id = Some("callerB".into())
+    });
+    h.collect();
+    assert!(
+        h.pending
+            .iter()
+            .all(|request| !request.url.ends_with("/cancel-batch-orders"))
+    );
+    assert!(
+        h.failures
+            .last()
+            .unwrap()
+            .message
+            .contains("cancel target changed before release")
+    );
 }
 
 #[test]
@@ -4600,4 +4659,47 @@ fn guarded_cancel_reserves_capacity_for_the_whole_plan_before_dispatch() {
             );
         }
     }
+}
+
+#[test]
+fn cleanup_deadline_names_failed_in_flight_and_queued_restores() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    seed_distinct_bracket(&mut h, 91, 55000, 4);
+    seed_distinct_bracket(&mut h, 92, 54000, 5);
+    cancel_distinct_take_profits(&mut h, &[91, 92]);
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"91","code":"0"},{"tpslId":"92","code":"0"}]}"#,
+    );
+    let deadline = h.now + 120_000.0;
+    let timer = h
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if *at_ms == deadline => Some(*timer),
+            _ => None,
+        })
+        .unwrap();
+    resume_after(&mut h, 1000.0);
+    let _first = h.take("order-tpsl");
+    h.handle(deadline, Event::TimerFired { timer });
+    h.collect();
+    let error = h.failures.last().unwrap();
+    assert!(
+        error.message.contains("BTC-USDT 91 (unconfirmed)"),
+        "{error:?}"
+    );
+    assert!(
+        error.message.contains("BTC-USDT 92 (not sent)"),
+        "{error:?}"
+    );
+    assert_eq!(
+        h.requests
+            .iter()
+            .filter(|(_, path)| path.ends_with("/order-tpsl"))
+            .count(),
+        1
+    );
 }

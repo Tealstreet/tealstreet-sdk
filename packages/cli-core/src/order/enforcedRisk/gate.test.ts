@@ -163,15 +163,37 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
     expect(sent.slTriggerType).toBe(expected);
   });
 
-  it('uses one mark trigger for both legs of a governed KuCoin bracket', () => {
-    const exchange = { ...exchangeWith(), name: 'kucoin' };
-    const sent = prepareCliOrder(exchange, marketBuy(0.01, { takeProfit: 62_000 }));
-    expect(sent).toMatchObject({
-      stopLoss: 59_000,
-      takeProfit: 62_000,
-      slTriggerType: OrderStopTriggerType.MarkPrice,
-      tpTriggerType: OrderStopTriggerType.MarkPrice,
-    });
+  it.each([undefined, OrderStopTriggerType.MarkPrice])(
+    'uses Mark for a governed KuCoin bracket with TP source %s',
+    (tpTriggerType) => {
+      const exchange = { ...exchangeWith(), name: 'kucoin' };
+      const sent = prepareCliOrder(exchange, marketBuy(0.01, { takeProfit: 62_000, tpTriggerType }));
+      expect(sent).toMatchObject({
+        stopLoss: 59_000,
+        takeProfit: 62_000,
+        slTriggerType: OrderStopTriggerType.MarkPrice,
+        tpTriggerType: OrderStopTriggerType.MarkPrice,
+      });
+    },
+  );
+
+  it.each([
+    ['kucoin', { takeProfit: 62_000, tpTriggerType: OrderStopTriggerType.LastPrice }, /same trigger source/],
+    ['bitget', { slTriggerType: OrderStopTriggerType.IndexPrice }, /cannot trigger from Index price/],
+  ] as const)('refuses conflicting %s trigger preferences before sending or reserving', (name, extra, message) => {
+    const exchange = {
+      ...exchangeWith(),
+      name,
+      ...(name === 'bitget'
+        ? { bitgetAccountMode: 'uta' as const, readPositions: vi.fn(), capabilities: { freshPositions: true } }
+        : {}),
+    };
+    const order = marketBuy(0.01, extra);
+
+    expect(() => exchange.placeOrder(prepareCliOrder(exchange, order))).toThrow(message);
+    expect(exchange.placeOrder).not.toHaveBeenCalled();
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+    expect(prepareCliOrder(exchange, marketBuy(0.01)).slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
   });
 
   it('overrides an explicit Last stop for a governed opening and preserves it outside enforced risk', () => {

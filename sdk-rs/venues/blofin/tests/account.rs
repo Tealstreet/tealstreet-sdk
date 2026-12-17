@@ -1228,68 +1228,96 @@ fn pre_session_order_replay_seeds_execution_baseline_without_emitting_history() 
 #[test]
 fn startup_rest_partial_seeds_history_but_later_rest_cannot_consume_stream_fills() {
     const START: f64 = 1_700_000_000_000.0;
-    let mut h = Harness::new_at(START);
-    h.open_private();
-    h.modes();
-    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
-    h.reply(
+    for attribution in ["fill", "live", "rest"] {
+        let mut h = Harness::new_at(START);
+        h.open_private();
+        h.modes();
+        h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+        h.reply(
         "balances",
         r#"{"code":"0","data":[{"currency":"USDT","balance":"1000","available":"1000","frozen":"0"}]}"#,
     );
-    let snapshot = |qty, average| {
-        format!(
-            r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"100","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
-        )
-    };
-    h.reply("orders-pending", &snapshot(4, 100));
-    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
-    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
-    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
-    assert!(executions(h.e.take_frame(START).unwrap()).is_empty());
-    let event = |qty, average, updated| {
-        format!(
-            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"100","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled","updateTime":"{updated}"}}]}}"#
-        )
-    };
-    let first = event(6, 120, START + 1.0).replace(
-        r#""orderId":"123""#,
-        r#""orderId":"123","clientOrderId":"first-attribution""#,
-    );
-    h.handle(
-        START + 2.0,
-        Event::WsMessage {
-            socket: h.private,
-            text: &first,
-        },
-    );
-    h.collect();
-    assert_eq!(
-        executions(h.e.take_frame(START + 2.0).unwrap()),
-        [(160.0, 0.002)]
-    );
-
-    h.handle(START + 10_000.0, Event::TimerFired { timer: h.tick });
-    h.collect();
-    h.reply("orders-pending", &snapshot(8, 130));
-    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
-    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
-    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
-    assert_eq!(h.e.store().order("123").unwrap().filled, 0.008);
-    let late = event(8, 130, START + 11_000.0);
-    for _ in 0..2 {
+        let snapshot = |qty, average| {
+            format!(
+                r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"100","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
+            )
+        };
+        h.reply("orders-pending", &snapshot(4, 100));
+        h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+        h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+        h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+        assert!(executions(h.e.take_frame(START).unwrap()).is_empty());
+        let event = |qty, average, updated| {
+            format!(
+                r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"100","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled","updateTime":"{updated}"}}]}}"#
+            )
+        };
+        let attributed = |row: String| {
+            row.replace(
+                r#""orderId":"123""#,
+                r#""orderId":"123","clientOrderId":"first-attribution""#,
+            )
+        };
+        if attribution == "live" {
+            h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"123","state":"live","clientOrderId":"first-attribution"}]}"#);
+        } else if attribution == "rest" {
+            h.handle(START + 10_000.0, Event::TimerFired { timer: h.tick });
+            h.collect();
+            for path in ["account/positions", "balances"] {
+                if h.pending.iter().any(|request| request.url.contains(path)) {
+                    h.reply(path, r#"{"code":"0","data":[]}"#);
+                }
+            }
+            h.reply("orders-pending", &attributed(snapshot(4, 100)));
+            h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+            h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+            h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+        }
+        let start = if attribution == "rest" {
+            START + 10_000.0
+        } else {
+            START
+        };
+        let first = attributed(event(6, 120, start + 1.0));
         h.handle(
-            START + 12_000.0,
+            start + 2.0,
             Event::WsMessage {
                 socket: h.private,
-                text: &late,
+                text: &first,
             },
         );
         h.collect();
+        assert_eq!(
+            executions(h.e.take_frame(start + 2.0).unwrap()),
+            [(160.0, 0.002)]
+        );
+
+        if attribution == "rest" {
+            continue;
+        }
+        h.handle(start + 10_000.0, Event::TimerFired { timer: h.tick });
+        h.collect();
+        h.reply("orders-pending", &snapshot(8, 130));
+        h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+        h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+        h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+        assert_eq!(h.e.store().order("123").unwrap().filled, 0.008);
+        let late = event(8, 130, start + 11_000.0);
+        for _ in 0..2 {
+            h.handle(
+                start + 12_000.0,
+                Event::WsMessage {
+                    socket: h.private,
+                    text: &late,
+                },
+            );
+            h.collect();
+        }
+        assert_eq!(
+            executions(h.e.take_frame(start + 12_000.0).unwrap()),
+            [(160.0, 0.002)]
+        );
     }
-    assert_eq!(
-        executions(h.e.take_frame(START + 12_000.0).unwrap()),
-        [(160.0, 0.002)]
-    );
 }
 
 // Startup reporting waits for a complete REST execution baseline. Order-state

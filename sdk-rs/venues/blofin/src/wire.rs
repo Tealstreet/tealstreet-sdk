@@ -284,7 +284,7 @@ pub struct OrderRow<'a> {
     #[serde(default)]
     pub price: Number,
     // A full-position TP/SL (sent with size -1) reads back with a null size: amount 0.
-    #[serde(default, deserialize_with = "present_nullable_number")]
+    #[serde(default, deserialize_with = "present_order_size")]
     pub size: Option<Number>,
     #[serde(default)]
     pub filled_size: Number,
@@ -303,7 +303,7 @@ pub struct OrderRow<'a> {
     #[serde(default, deserialize_with = "present_nullable_number")]
     pub sl_order_price: Option<Number>,
     #[serde(default)]
-    pub reduce_only: Boolean,
+    pub reduce_only: Option<Boolean>,
 }
 
 #[derive(Deserialize, Default)]
@@ -454,6 +454,11 @@ impl<'de, const SIGNED: bool> serde::de::Visitor<'de> for SparseNumber<SIGNED> {
         {}
         Ok(None)
     }
+}
+
+fn present_order_size<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Number>, D::Error> {
+    // Keep malformed input distinct from an absent property until the row family is known.
+    present_nullable_number(d).map(|size| Some(size.unwrap_or(Number(f64::NAN))))
 }
 
 pub fn present_nullable_number<'de, D: Deserializer<'de>>(

@@ -1087,11 +1087,11 @@ impl Venue for Blofin {
 
     fn independent_write_expired(
         &mut self,
-        _cx: &Cx<'_, Pending>,
+        cx: &Cx<'_, Pending>,
         owner: safe_cex_engine::request_context::Owner,
         error: VenueError,
     ) -> VenueError {
-        self.report_expired_restores(owner, error)
+        self.report_expired_restores(cx, owner, error)
     }
 
     fn on_http_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {

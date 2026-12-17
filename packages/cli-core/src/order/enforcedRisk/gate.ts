@@ -12,7 +12,7 @@ import type { EnforcedRiskAccountPolicy } from '@tealstreet/script-api-core/src/
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
 import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
 
-import { OrderSide, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStopTriggerType, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
 import { getExchangeMetadata, resolveEnforcedRiskStopTrigger } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
@@ -344,23 +344,35 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
   assertAboveMinimum(sizing, market, exchange.name);
 
+  if (
+    exchange.name === 'bitget' &&
+    exchange.bitgetAccountMode === 'uta' &&
+    stopLoss !== undefined &&
+    order.slTriggerType === OrderStopTriggerType.IndexPrice
+  ) {
+    refuse('Bitget TP/SL cannot trigger from Index price. Choose Last or Mark price.');
+  }
+
   const slTriggerType =
     stopLoss === undefined
       ? undefined
-      : resolveEnforcedRiskStopTrigger(
+      : (resolveEnforcedRiskStopTrigger(
           getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode: exchange.bitgetAccountMode }),
           order.slTriggerType,
-        ) ?? order.slTriggerType;
+        ) ?? order.slTriggerType);
+
+  // KuCoin uses a single source for both attached legs.
+  const kucoinBracket = exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit !== undefined;
+  if (kucoinBracket && order.tpTriggerType !== undefined && order.tpTriggerType !== slTriggerType) {
+    refuse('KuCoin attached TP/SL must use the same trigger source');
+  }
 
   const sent: PlaceOrderOpts = {
     ...order,
     amount: part.nativeSize,
     ...(part.reduceOnly ? { reduceOnly: true } : {}),
     ...(stopLoss !== undefined ? { stopLoss, slTriggerType } : {}),
-    // KuCoin sends both attached legs with a single trigger source.
-    ...(exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit !== undefined
-      ? { tpTriggerType: slTriggerType }
-      : {}),
+    ...(kucoinBracket && order.tpTriggerType === undefined ? { tpTriggerType: slTriggerType } : {}),
   };
   const sendIds: string[] = [];
   if (part.reserve) {

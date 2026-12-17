@@ -263,7 +263,30 @@ impl<P> Cx<'_, P> {
             .plan_independent_writes(context, calls, timeout_ms, false)
     }
 
-    /// Reserve bounded restoration calls for a cancel whose ACK proves effects.
+    /// Whether this command's independent writes have reached their deadline.
+    pub fn independent_write_expired(&self, owner: Owner) -> bool {
+        self.io
+            .core
+            .request_contexts
+            .independent_deadline(owner)
+            .is_some_and(|deadline| self.now >= deadline)
+    }
+
+    /// Whether this command's journal records release of a specific write.
+    pub fn independent_write_was_released(&self, owner: Owner, request: RequestId) -> bool {
+        self.io
+            .core
+            .request_contexts
+            .owner_entry(owner)
+            .is_some_and(|entry| {
+                entry.independent.is_some()
+                    && entry
+                        .writes
+                        .as_ref()
+                        .is_some_and(|journal| journal.write_was_released(request))
+            })
+    }
+
     /// Reserve journal space for the cancel attempt and its possible restores.
     /// This neither activates independent work nor grants release authority.
     pub fn reserve_cancel_restore_evidence(

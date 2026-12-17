@@ -2238,6 +2238,12 @@ impl CommandWrites {
         self.validate_recorded_attempt(id).map(|_| ())
     }
 
+    pub(super) fn write_was_released(&self, id: RequestId) -> bool {
+        self.attempts
+            .iter()
+            .any(|attempt| attempt.id == id && attempt.released)
+    }
+
     pub(super) fn recorded_placement_ids(&self, id: RequestId) -> &[String] {
         self.attempts
             .iter()

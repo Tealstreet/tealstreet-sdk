@@ -75,6 +75,7 @@ pub struct Source {
     pub margin_mode: String,
     pub position_side: String,
     pub order_id: String,
+    linked_parent_caller: Option<Option<String>>,
     pub tpsl_id: String,
     pub algo_id: String,
     pub trigger_price_type: String,
@@ -371,6 +372,27 @@ impl Account {
             );
         }
     }
+    fn adopt_execution_caller(&mut self, previous: &Order, observed: &Order) {
+        if previous.id != observed.id
+            || previous.symbol != observed.symbol
+            || terminal_family(previous) != terminal_family(observed)
+            || previous.client_order_id.is_some()
+            || observed.client_order_id.is_none()
+            || matches!(previous.status, OrderStatus::Closed | OrderStatus::Canceled)
+        {
+            return;
+        }
+        let key = order_execution_key(observed);
+        if self.fills.contains_key(&key) {
+            return;
+        }
+        let untagged = order_execution_key(previous);
+        if let Some(prefix) = self.fills.remove(&untagged) {
+            self.fill_order.retain(|stored| *stored != untagged);
+            self.store_execution_record(&key, prefix);
+        }
+    }
+
     fn execution_order_is_new(&self, cx: &Cx<'_, Pending>, created: f64, updated: f64) -> bool {
         let (session_started, _) = self.execution_marks(cx.now, cx.protocol_now());
         created > 0.0
@@ -1224,7 +1246,7 @@ impl Blofin {
             amount,
             filled,
             remaining: clean(amount - filled),
-            reduce_only: o.reduce_only.0,
+            reduce_only: o.reduce_only.is_some_and(|value| value.0),
             close: None,
             client_order_id: (!o.client_order_id.is_empty()).then(|| o.client_order_id.to_string()),
             time_in_force: Some(if o.order_type == "post_only" {
@@ -1337,6 +1359,12 @@ impl Blofin {
         row: &mut OrderRow<'_>,
         family: u8,
     ) -> (Source, Vec<Order>, [bool; 2], bool) {
+        if row.size.is_some_and(|size| !size.0.is_finite()) {
+            if family != 1 {
+                return (Self::source(row), Vec::new(), [false; 2], true);
+            }
+            row.size = None;
+        }
         let mut source = Self::source(row);
         let prior = match family {
             0 => self.account.sources.get_key_value(row.order_id.as_ref()),
@@ -1423,7 +1451,13 @@ impl Blofin {
                 row.order_id = prior.order_id.clone().into();
                 source.order_id.clone_from(&prior.order_id);
             }
+            source
+                .linked_parent_caller
+                .clone_from(&prior.linked_parent_caller);
             if let Some(order) = cx.store.order(id) {
+                if row.reduce_only.is_none() {
+                    row.reduce_only = Some(crate::wire::Boolean(order.reduce_only));
+                }
                 Self::inherit_order_size_and_side(row, order, family == 1);
             }
             if family == 1 {
@@ -1438,6 +1472,17 @@ impl Blofin {
         if family == 1 {
             row.tp_trigger_price = Some(Number(source.tp));
             row.sl_trigger_price = Some(Number(source.sl));
+        }
+        if family == 1 && source.linked_parent_caller.is_none() {
+            source.linked_parent_caller = cx
+                .store
+                .order(&source.order_id)
+                .filter(|parent| {
+                    cx.store
+                        .market(&parent.symbol)
+                        .is_some_and(|market| market.id == source.inst_id)
+                })
+                .map(|parent| parent.client_order_id.clone());
         }
         (source, self.map_orders(cx, row), cleared, false)
     }
@@ -1480,6 +1525,7 @@ impl Blofin {
                 )
             });
         Source {
+            linked_parent_caller: None,
             execution_baseline: (
                 o.filled_size.0,
                 (o.average_price.0 > 0.0 || o.filled_size.0 == 0.0)
@@ -2252,6 +2298,13 @@ impl Blofin {
                             );
                         }
                     }
+                    for order in &rows {
+                        if let Some(previous) =
+                            current.iter().find(|previous| previous.id == order.id)
+                        {
+                            self.account.adopt_execution_caller(previous, order);
+                        }
+                    }
                     rows.retain(|order| {
                         !self.order_terminal(cx.store, order)
                             && (order
@@ -2285,6 +2338,7 @@ impl Blofin {
                             (
                                 source.order_id.clone(),
                                 source.inst_id.clone(),
+                                source.linked_parent_caller.clone(),
                                 id.ends_with("__stop_loss"),
                             )
                         })
@@ -2307,7 +2361,29 @@ impl Blofin {
                             }
                         }
                     }
-                    for (parent, instrument, stop) in cleared {
+                    for source in sources.values_mut().filter(|source| {
+                        !source.tpsl_id.is_empty() && source.linked_parent_caller.is_none()
+                    }) {
+                        source.linked_parent_caller = rows
+                            .iter()
+                            .find(|parent| {
+                                parent.id == source.order_id
+                                    && cx
+                                        .store
+                                        .market(&parent.symbol)
+                                        .is_some_and(|market| market.id == source.inst_id)
+                            })
+                            .map(|parent| parent.client_order_id.clone());
+                    }
+                    for (parent, instrument, linked_caller, stop) in cleared {
+                        if linked_caller.is_some_and(|caller| {
+                            rows.iter()
+                                .find(|row| row.id == parent)
+                                .or_else(|| cx.store.order(&parent))
+                                .is_some_and(|row| row.client_order_id != caller)
+                        }) {
+                            continue;
+                        }
                         if let Some(source) = sources.get_mut(&parent).filter(|source| {
                             source.inst_id == instrument
                                 && source.tpsl_id.is_empty()
@@ -2640,7 +2716,7 @@ impl Blofin {
                             row.filled_size = qty;
                         }
                         let omitted_reduce_only = reduce_only.is_none();
-                        row.reduce_only = reduce_only.unwrap_or_default();
+                        row.reduce_only = reduce_only;
                         let attachment = row.attach_algo_orders.first();
                         let tp_price = row
                             .tp_trigger_price
@@ -2660,6 +2736,12 @@ impl Blofin {
                         source.tp_order_price = tp_execution.unwrap_or_default().0;
                         source.sl_order_price = sl_execution.unwrap_or_default().0;
                         let native = !row.tpsl_id.is_empty();
+                        if row.size.is_some_and(|size| !size.0.is_finite()) {
+                            if !native && !row.algo_id.is_empty() {
+                                continue;
+                            }
+                            row.size = None;
+                        }
                         let terminal = matches!(
                             row.state.as_ref(),
                             "filled"
@@ -2740,6 +2822,16 @@ impl Blofin {
                                             .is_some_and(|caller| caller != row.client_order_id)
                                 });
                         if new_caller && (terminal || row.state == "partially_filled") {
+                            if filled.is_some()
+                                && matches!(row.state.as_ref(), "filled" | "partially_filled")
+                                && let Some(order) = self.map_orders(cx, &row).into_iter().next()
+                                && self
+                                    .account
+                                    .execution_baseline(&order_execution_key(&order))
+                                    .is_some()
+                            {
+                                self.execution(cx, &row, &order, updated.0, created.0);
+                            }
                             continue;
                         }
                         let prior = prior.filter(|_| !new_caller);
@@ -2812,7 +2904,7 @@ impl Blofin {
                                     row.price = Number(order.price);
                                 }
                                 if omitted_reduce_only {
-                                    row.reduce_only = crate::wire::Boolean(order.reduce_only);
+                                    row.reduce_only = Some(crate::wire::Boolean(order.reduce_only));
                                 }
                                 if !native {
                                     if row.order_category.is_empty() {
@@ -2838,6 +2930,20 @@ impl Blofin {
                             if source.position_side.is_empty() {
                                 source.position_side.clone_from(&prior.position_side);
                             }
+                        }
+                        if native {
+                            source.linked_parent_caller = prior
+                                .and_then(|(_, previous)| previous.linked_parent_caller.clone())
+                                .or_else(|| {
+                                    cx.store
+                                        .order(&source.order_id)
+                                        .filter(|parent| {
+                                            cx.store
+                                                .market(&parent.symbol)
+                                                .is_some_and(|market| market.id == source.inst_id)
+                                        })
+                                        .map(|parent| parent.client_order_id.clone())
+                                });
                         }
                         if ordinary && row.size.is_none() && !terminal {
                             continue;
@@ -2866,6 +2972,11 @@ impl Blofin {
                                             ))
                                 })
                             });
+                        }
+                        for order in &orders {
+                            if let Some(previous) = cx.store.order(&order.id) {
+                                self.account.adopt_execution_caller(previous, order);
+                            }
                         }
                         if filled.is_some_and(|qty| qty.0 == 0.0)
                             && let Some(order) = orders.first()
@@ -3188,6 +3299,13 @@ impl Blofin {
         suffix: &str,
     ) {
         let parent_id = &native.order_id;
+        if native.linked_parent_caller.as_ref().is_some_and(|caller| {
+            cx.store
+                .order(parent_id)
+                .is_some_and(|parent| parent.client_order_id != *caller)
+        }) {
+            return;
+        }
         let Some(parent) = self.account.sources.get_mut(parent_id).filter(|parent| {
             parent.inst_id == native.inst_id
                 && parent.tpsl_id.is_empty()
@@ -3293,21 +3411,6 @@ impl Blofin {
             id,
             order.client_order_id.as_deref(),
         );
-        if order.client_order_id.is_some()
-            && !self.account.fills.contains_key(&key)
-            && cx.store.order(&order.id).is_some_and(|previous| {
-                previous.symbol == order.symbol
-                    && terminal_family(previous) == terminal_family(order)
-                    && previous.client_order_id.is_none()
-                    && !matches!(previous.status, OrderStatus::Closed | OrderStatus::Canceled)
-            })
-        {
-            let untagged = execution_key(&order.symbol, terminal_family(order), id, None);
-            if let Some(prefix) = self.account.fills.remove(&untagged) {
-                self.account.fill_order.retain(|stored| *stored != untagged);
-                self.account.store_execution_record(&key, prefix);
-            }
-        }
         let proven_live = self.account.execution_is_live(&key);
         let qty = row.filled_size.0;
         let value = qty * row.average_price.0;

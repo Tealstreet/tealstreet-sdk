@@ -230,6 +230,8 @@ struct Job {
     amend_verify: Option<Step>,
     amend_fallback: VecDeque<Step>,
     kept_protection: Vec<KeptProtection>,
+    unrestored: HashMap<(String, String), Outcome>,
+    active_restore: Option<(String, String)>,
     restored_identities: HashSet<(String, String)>,
     put_back_targets: Vec<Target>,
     alias_targets: Vec<Target>,
@@ -349,6 +351,7 @@ enum Effect {
         tpsl_id: String,
         kept: OrderType,
         survivor: Box<crate::account::Source>,
+        caller: Option<String>,
         size: f64,
     },
     Verify(Target),
@@ -370,6 +373,7 @@ struct AmendCheck {
     key: (&'static str, String),
     inst_id: String,
     algo_alias: String,
+    caller: Option<String>,
     /// Native fields and the values they must now read.
     fields: Vec<(&'static str, f64)>,
     /// Native text fields and the values they must now read, such as a leg's trigger type.
@@ -911,13 +915,19 @@ impl Job {
     }
 
     fn report_unrestored_protection(&self, mut error: VenueError) -> VenueError {
-        let targets: Vec<_> = self
-            .steps
+        let mut targets: Vec<_> = self
+            .unrestored
             .iter()
-            .filter(|step| step.restore_ready)
-            .filter_map(|step| step.restore_target.as_deref())
-            .map(|target| format!("{} {}", target.inst_id, target.id))
+            .map(|((instrument, id), outcome)| {
+                let state = if *outcome == Outcome::Unknown {
+                    "unconfirmed"
+                } else {
+                    "not sent"
+                };
+                format!("{instrument} {id} ({state})")
+            })
             .collect();
+        targets.sort_unstable();
         if targets.is_empty() {
             return error;
         }
@@ -927,6 +937,13 @@ impl Job {
             targets.join(", ")
         );
         error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
+        if self
+            .unrestored
+            .values()
+            .any(|outcome| *outcome == Outcome::Unknown)
+        {
+            error.outcome = Some(Outcome::Unknown);
+        }
         self.writes
             .as_ref()
             .map_or(error.clone(), |writes| writes.attach(error))
@@ -982,6 +999,7 @@ impl Job {
             .writes
             .as_ref()
             .map_or(error.clone(), |writes| writes.attach(error));
+        error = self.report_unrestored_protection(error);
         let uncertain = error.outcome == Some(Outcome::Unknown)
             || error.elements.as_ref().is_some_and(|rows| {
                 rows.iter()
@@ -1015,6 +1033,8 @@ impl Job {
             amend_verify: None,
             amend_fallback: VecDeque::new(),
             kept_protection: Vec::new(),
+            unrestored: HashMap::new(),
+            active_restore: None,
             restored_identities: HashSet::new(),
             put_back_targets: Vec::new(),
             alias_targets: Vec::new(),
@@ -1771,6 +1791,13 @@ impl Blofin {
                     .store
                     .market(&order.symbol)
                     .ok_or("Unknown cancel market")?;
+                if instrument.is_some_and(|inst| inst != m.id)
+                    || family_scope.is_some_and(|expected| expected != family)
+                {
+                    return Err(
+                        "BloFin retained cancel target belongs to a different native scope".into(),
+                    );
+                }
                 let real = id.split("__").next().unwrap_or(id);
                 if seen.insert((family, m.id.clone(), real.to_string())) {
                     // Rows and copies sharing the native id end with its answer, never reopened.
@@ -1911,14 +1938,30 @@ impl Blofin {
         Ok(())
     }
     pub(crate) fn report_expired_restores(
-        &self,
+        &mut self,
+        cx: &Cx<'_, Pending>,
         owner: safe_cex_engine::request_context::Owner,
-        error: VenueError,
+        mut error: VenueError,
     ) -> VenueError {
         if let safe_cex_engine::request_context::Owner::Command { id, .. } = owner
-            && let Some(active) = self.trading.active.as_ref()
+            && let Some(active) = self.trading.active.as_mut()
             && active.job.command == id
         {
+            if let Some(target) = active.job.active_restore.take() {
+                let released = active
+                    .job
+                    .report
+                    .issued
+                    .is_some_and(|request| cx.independent_write_was_released(owner, request));
+                let outcome = if released {
+                    Outcome::Unknown
+                } else {
+                    Outcome::NotSent
+                };
+                error.outcome = Some(outcome);
+                active.job.unrestored.insert(target, outcome);
+                active.job.settle_pending_failure(&error);
+            }
             return active.job.report_unrestored_protection(error);
         }
         error
@@ -1969,6 +2012,20 @@ impl Blofin {
         else {
             return Ok(());
         };
+        for target in targets.iter().filter(|target| target.family == 0) {
+            if self
+                .listed_cancel_scopes(store, &target.id)
+                .any(|(family, market, order)| {
+                    family == target.family
+                        && market == target.inst_id
+                        && order.client_order_id != target.caller
+                })
+            {
+                return Err(VenueError::new(
+                    "BloFin cancel target changed before release",
+                ));
+            }
+        }
         for expected in &active.job.alias_targets {
             if !targets.iter().any(|target| {
                 target.family == expected.family
@@ -2521,6 +2578,7 @@ impl Blofin {
                 key,
                 inst_id: source.inst_id.clone(),
                 algo_alias: source.algo_id.clone(),
+                caller: order.client_order_id.clone(),
                 fields,
                 texts,
                 rows,
@@ -2926,6 +2984,7 @@ impl Blofin {
                 inst_id: target.inst_id.clone(),
                 tpsl_id: target.id.clone(),
                 survivor: Box::new(survivor.clone()),
+                caller: target.caller.clone(),
                 size,
                 kept: if removing_tp {
                     OrderType::StopLoss
@@ -4000,6 +4059,11 @@ impl Blofin {
                 .collect(),
             _ => HashMap::new(),
         };
+        active.job.active_restore = step
+            .restore_target
+            .as_deref()
+            .map(|target| (target.inst_id.clone(), target.id.clone()));
+        active.job.report.issued = None;
         let request = Request {
             command: active.job.command,
             slot,
@@ -4390,7 +4454,14 @@ impl Blofin {
                     cx.store.invalidate_order_snapshots();
                 }
             }
-            if request.step.restore_target.is_some() {
+            if let Some(target) = request.step.restore_target.as_deref() {
+                active.job.active_restore = None;
+                if released {
+                    active.job.unrestored.insert(
+                        (target.inst_id.clone(), target.id.clone()),
+                        Outcome::Unknown,
+                    );
+                }
                 if let Some((index, count)) = active.job.pending_write {
                     let result = if released {
                         ElementResult::Unknown {
@@ -4403,7 +4474,9 @@ impl Blofin {
                     };
                     active.job.settle_write(Some(index), vec![result; count]);
                 }
-                if active.job.keep_owed_restores(error.clone()) {
+                if !cx.independent_write_expired(request.context.owner())
+                    && active.job.keep_owed_restores(error.clone())
+                {
                     return self.drive(cx, active, At::Data(&request.slot, &request.context));
                 }
                 if let Some(prior) = active.job.restore_error.take() {
@@ -4492,7 +4565,28 @@ impl Blofin {
             } else {
                 check.algo_alias.as_str()
             };
-            let readback = verify_amend(&response, check, ended_on_stream, algo_alias);
+            let caller_changed =
+                check
+                    .rows
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .chain(std::iter::once(check.order_id.as_str()))
+                    .chain(self.account.sources.iter().filter_map(|(id, source)| {
+                        check.names_source(source).then_some(id.as_str())
+                    }))
+                    .any(|id| {
+                        cx.store
+                            .order(id)
+                            .or_else(|| cx.store.lost_order(id))
+                            .is_some_and(|order| order.client_order_id != check.caller)
+                    });
+            let readback = if caller_changed {
+                Err(ReadBackFault::Differs(
+                    "the order caller changed after dispatch".into(),
+                ))
+            } else {
+                verify_amend(&response, check, ended_on_stream, algo_alias)
+            };
             // BloFin reports an amend's result on its orders channel (`amendResult`), so a
             // read straight after the ack can predate the edit (Sentry ETG): read it again.
             let again = !matches!(
@@ -4593,6 +4687,7 @@ impl Blofin {
             tpsl_id,
             kept,
             survivor,
+            caller,
             size,
         } = &request.step.effect
         {
@@ -4605,7 +4700,15 @@ impl Blofin {
             let kept_id = format!("{tpsl_id}__{kept_suffix}");
             let removed = format!("{tpsl_id}__{removed_suffix}");
             let survivor_is_live = live_tpsl_size(cx.store, &kept_id, *size, false);
+            let same_caller = |id| {
+                cx.store
+                    .order(id)
+                    .or_else(|| cx.store.lost_order(id))
+                    .is_none_or(|order| order.client_order_id == *caller)
+            };
             let confirmed = survivor_is_live
+                && same_caller(&kept_id)
+                && same_caller(&removed)
                 && self
                     .account
                     .sources
@@ -4613,7 +4716,13 @@ impl Blofin {
                     .is_some_and(|source| {
                         if !source.same_native_order(survivor)
                             || (!survivor.algo_id.is_empty() && source.algo_id != survivor.algo_id)
-                            || !tpsl_confirms_removal(&response, source, *kept, *size)
+                            || !tpsl_confirms_removal(
+                                &response,
+                                source,
+                                *kept,
+                                *size,
+                                caller.as_deref(),
+                            )
                         {
                             return false;
                         }
@@ -4662,6 +4771,19 @@ impl Blofin {
         }
         let mut reconcile = false;
         let answer = self.write_answer(cx, &mut active.job, &request, &response, &mut reconcile);
+        if let Some(target) = request.step.restore_target.as_deref() {
+            active.job.active_restore = None;
+            let key = (target.inst_id.clone(), target.id.clone());
+            match &answer {
+                Ok(()) => {
+                    active.job.unrestored.remove(&key);
+                }
+                Err(error) if error.outcome == Some(Outcome::Unknown) => {
+                    active.job.unrestored.insert(key, Outcome::Unknown);
+                }
+                _ => {}
+            }
+        }
         let owes_restores = active
             .job
             .steps
@@ -4672,10 +4794,7 @@ impl Blofin {
             && let Err(reason) =
                 cx.plan_independent_cancel_restores(&request.context, RESTORE_CALL_LIMIT, 120_000)
         {
-            let error = active
-                .job
-                .report_unrestored_protection(reason.venue_error());
-            return self.end(cx, active, current, error);
+            return self.end(cx, active, current, reason.venue_error());
         }
         let answer = match answer {
             Err(error)
@@ -4887,20 +5006,17 @@ impl Blofin {
 
                     let receipts = &request.step.receipts;
                     let collides = restoring_protection
-                        && ["stop_loss", "take_profit"].iter().any(|suffix| {
-                            let projected = format!("{id}__{suffix}");
-                            self.account.sources.get(&projected).is_some_and(|known| {
-                                known.tpsl_id == *id
-                                    && (known.inst_id == *inst_id
+                        && self.listed_cancel_scopes(cx.store, id).any(
+                            |(listed_family, market, order)| {
+                                listed_family == 1
+                                    && (market == inst_id
                                         || (row.inst_id.is_empty()
                                             && row.client_order_id.is_empty()))
-                            }) && cx.store.order(&projected).is_some_and(|order| {
-                                !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
                                     && !receipts.iter().any(|receipt| {
                                         order.client_order_id.as_deref() == Some(&receipt.identity)
                                     })
-                            })
-                        });
+                            },
+                        );
                     let put_back_collision = job.restoring
                         && !restoring_protection
                         && (self.listed_cancel_scopes(cx.store, id).any(
@@ -5246,6 +5362,10 @@ impl Blofin {
                                 && guard.source.inst_id == target.inst_id
                         })
                     {
+                        job.unrestored.insert(
+                            (target.inst_id.clone(), target.id.clone()),
+                            Outcome::NotSent,
+                        );
                         let mut valid = true;
                         for step in job.steps.iter_mut().filter(|step| {
                             step.restore_target.as_deref().is_some_and(|planned| {
@@ -5608,10 +5728,13 @@ fn tpsl_confirms_removal(
     source: &crate::account::Source,
     kept: OrderType,
     expected_size: f64,
+    caller: Option<&str>,
 ) -> bool {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Leg<'a> {
+        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+        client_order_id: crate::wire::Str<'a>,
         #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
         inst_id: crate::wire::Str<'a>,
         #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
@@ -5681,6 +5804,7 @@ fn tpsl_confirms_removal(
             )
         };
         row.state == "live"
+            && (row.client_order_id.is_empty() || Some(row.client_order_id.as_ref()) == caller)
             && row.size.is_some_and(|size| {
                 whole_position_size(size.0) == whole_position_size(expected_size)
             })
@@ -5718,6 +5842,8 @@ const TPSL_HISTORY: &str = "/api/v1/trade/orders-tpsl-history";
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadBackRow<'a> {
+    #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+    client_order_id: crate::wire::Str<'a>,
     #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
     inst_id: crate::wire::Str<'a>,
     #[serde(borrow, default)]
@@ -5824,6 +5950,8 @@ fn verify_amend(
     let (key, id) = (&expected.key.0, &expected.key.1);
     let matches = |row: &&ReadBackRow<'_>| {
         row.id(key) == id.as_str()
+            && (row.client_order_id.is_empty()
+                || Some(row.client_order_id.as_ref()) == expected.caller.as_deref())
             && (row.inst_id.is_empty() || row.inst_id == expected.inst_id.as_str())
             && (*key != "orderId" || (row.tpsl_id.is_empty() && row.algo_id.is_empty()))
             && (*key != "algoId" || row.tpsl_id.is_empty())
