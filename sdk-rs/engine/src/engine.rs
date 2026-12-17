@@ -1910,7 +1910,7 @@ struct RefreshRead {
     /// The account scope keys committed (Bybit's categories): an account
     /// read lands only once every key has.
     keys: Vec<String>,
-    account_mutation: Option<u64>,
+    mutation_at_first_commit: Option<u64>,
     symbols: Vec<String>,
     /// Symbols a commit refused (the stream changed them after the release);
     /// `refused_all` when a whole scope was refused.
@@ -1972,7 +1972,7 @@ impl OrdersRefresh {
             scope: scope.clone(),
             deadline: now + ORDERS_REFRESH_DEADLINE_MS,
             keys: Vec::new(),
-            account_mutation: None,
+            mutation_at_first_commit: None,
             symbols: Vec::new(),
             refused: Vec::new(),
             refused_all: false,
@@ -2011,6 +2011,8 @@ impl OrdersRefresh {
                 }
             }
         }
+        let first_mutation = *read.mutation_at_first_commit.get_or_insert(last_mutation);
+        read.refused_all |= first_mutation != last_mutation;
         read.unproven |= !unproven.is_empty();
         match refused {
             None => read.refused_all = true,
@@ -2025,8 +2027,6 @@ impl OrdersRefresh {
         read.sent = read.sent.min(sent);
         read.released = read.released.min(epoch);
         if let OrderReadScope::Account { key, account: keys } = scope {
-            let first_mutation = *read.account_mutation.get_or_insert(last_mutation);
-            read.refused_all |= first_mutation != last_mutation;
             if !read.keys.iter().any(|landed| landed == key) {
                 read.keys.push(key.to_owned());
             }
@@ -7215,6 +7215,15 @@ impl<V: Venue> Engine<V> {
             }
             Event::Command(Command::Venue {
                 command,
+                action:
+                    VenueAction::RefreshOrders {
+                        symbols: Some(ref symbols),
+                    },
+            }) if symbols.iter().all(String::is_empty) => {
+                cx.done(command, "null".into());
+            }
+            Event::Command(Command::Venue {
+                command,
                 action: VenueAction::RefreshOrders { symbols: None },
             }) if self.venue.refreshes_orders() && !self.venue.refreshes_account_orders() => {
                 if !cx.io.core.frame_fed {
@@ -7250,7 +7259,10 @@ impl<V: Venue> Engine<V> {
                             }
                             symbols
                         }
-                        VenueAction::RefreshOrders { symbols } => symbols,
+                        VenueAction::RefreshOrders { symbols } => symbols.map(|mut symbols| {
+                            symbols.retain(|symbol| !symbol.is_empty());
+                            symbols
+                        }),
                         _ => unreachable!(),
                     };
                     let refresh = &mut cx.io.core.orders_refresh;

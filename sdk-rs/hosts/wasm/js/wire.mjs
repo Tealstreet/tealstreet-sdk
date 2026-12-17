@@ -731,8 +731,12 @@ export class Frame {
   }
 
   ordersReadTokens() {
+    const orders = this.of(SECTION.ORDERS);
+    const first = orders.next().value;
+    if (!first || !orders.next().done) return [];
     const covers = [];
     for (const section of this.of(SECTION.ORDERS_READ_TOKEN)) {
+      if (section.offset <= first.offset) return [];
       const cover = this.readOrdersReadToken(section);
       if (!cover) return [];
       covers.push(cover);

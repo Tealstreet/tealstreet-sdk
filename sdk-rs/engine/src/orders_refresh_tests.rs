@@ -544,3 +544,19 @@ fn an_interleaved_mutation_keeps_the_account_census_owed() {
     );
     assert!(refresh.pending.is_some());
 }
+
+#[test]
+fn a_mutation_between_symbol_reads_leaves_the_batch_owed() {
+    let mut refresh = super::OrdersRefresh::default();
+    let asked = vec!["BTC".into(), "ETH".into()];
+    refresh.ask(1, Some(asked.clone()));
+    assert_eq!(refresh.start(0.), Some(Some(asked.clone())));
+    assert_eq!(
+        refresh.landed(1, 1., OrderReadScope::Symbols(&["BTC"]), Some(&[]), &[], 0),
+        None
+    );
+    assert_eq!(
+        refresh.landed(1, 2., OrderReadScope::Symbols(&["ETH"]), Some(&[]), &[], 1),
+        Some((Some(asked), 1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
+    );
+}

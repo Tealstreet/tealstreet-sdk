@@ -526,6 +526,10 @@ describe('orders read covers', () => {
     store.ingest(frame, { snapshot: true });
     expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(true);
     expect(store.hasOrdersReadCover('BTCUSDT', second)).toBe(true);
+
+    const duplicate = scxf(3_001, [noOrders, noOrders, strings([first, second, 'BTCUSDT']), tokenCover(0)]);
+    store.ingest(duplicate);
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
   });
 
   it('converts source send times to this realm and takes a symbol’s newer cover', () => {

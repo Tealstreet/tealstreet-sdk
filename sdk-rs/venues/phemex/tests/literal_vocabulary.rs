@@ -326,6 +326,28 @@ fn tokenized_orders_refresh_requires_an_explicit_symbol_scope() {
         Action::Notice(Notice::CommandDone { command: 3, .. })
     )));
     assert!(requests(&legacy).is_empty());
+    for symbols in [vec![], vec![String::new()]] {
+        let legacy = command(
+            &mut e,
+            Command::Venue {
+                command: 4,
+                action: VenueAction::RefreshOrders {
+                    symbols: Some(symbols.clone()),
+                },
+            },
+        );
+        assert!(requests(&legacy).is_empty());
+        assert!(legacy.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandDone { command: 4, .. })
+        )));
+        let tokenized = command(&mut e, refresh(5, Some(symbols)));
+        assert!(requests(&tokenized).is_empty());
+        assert!(tokenized.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandFailed { command: 5, .. })
+        )));
+    }
     let symbol = command(&mut e, refresh(2, Some(vec!["BTCUSDT".into()])));
     let read = requests(&symbol)
         .into_iter()
