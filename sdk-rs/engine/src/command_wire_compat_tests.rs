@@ -1180,3 +1180,17 @@ fn visible_cancel_decodes_the_ui_frame_store_row() {
     assert_eq!(order.symbol, "BTCUSDT");
     assert_eq!(order.kind, crate::model::OrderType::Limit);
 }
+
+#[test]
+fn refresh_orders_keeps_positional_symbols_and_accepts_a_named_read_token() {
+    assert!(matches!(
+        decode_command(r#" ["refreshOrders",12,["BTCUSDT"]]"#).unwrap(),
+        Command::Venue { command: 12, action: crate::VenueAction::RefreshOrders { symbols: Some(symbols) } }
+            if symbols == ["BTCUSDT"]
+    ));
+    assert!(matches!(
+        decode_command(r#"{"op":"refreshOrders","command":12,"symbols":["BTCUSDT"],"readToken":"page-token"}"#).unwrap(),
+        Command::Venue { command: 12, action: crate::VenueAction::RefreshOrdersWithToken { symbols: Some(symbols), token } }
+            if symbols == ["BTCUSDT"] && token == "page-token"
+    ));
+}

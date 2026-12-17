@@ -617,21 +617,59 @@ pub(crate) fn success_with_null_list(body: &str) -> bool {
         .is_ok_and(|envelope| envelope.ret_code == 0 && envelope.result.list.get() == "null")
 }
 
-pub(crate) fn valid_snapshot_list(body: &str, cursor: &str) -> bool {
+#[derive(serde::Deserialize)]
+struct DeclaredCategory<'a> {
+    #[serde(borrow, default, deserialize_with = "present_category")]
+    category: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    symbol: Option<&'a serde_json::value::RawValue>,
+}
+
+fn present_category<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'de serde_json::value::RawValue>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+fn decode_identity_text(raw: &serde_json::value::RawValue) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    serde_json::from_str::<&str>(raw.get())
+        .map(Cow::Borrowed)
+        .or_else(|_| serde_json::from_str::<String>(raw.get()).map(Cow::Owned))
+        .ok()
+}
+
+impl DeclaredCategory<'_> {
+    fn matches(&self, expected: Category) -> bool {
+        self.category.is_none_or(|category| {
+            decode_identity_text(category).is_some_and(|value| value == expected.as_str())
+        })
+    }
+}
+
+pub(crate) fn valid_snapshot_list(body: &str, cursor: &str, category: Option<Category>) -> bool {
     #[derive(serde::Deserialize)]
-    struct Envelope {
-        result: List,
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        result: List<'a>,
     }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct List {
+    struct List<'a> {
         list: Option<Vec<serde::de::IgnoredAny>>,
-        #[serde(default)]
+        #[serde(borrow, default, deserialize_with = "present_category")]
+        category: Option<&'a serde_json::value::RawValue>,
         next_page_cursor: Option<String>,
     }
-    serde_json::from_str::<Envelope>(body).is_ok_and(|envelope| {
+    serde_json::from_str::<Envelope<'_>>(body).is_ok_and(|envelope| {
         let _ = envelope.result.list;
-        envelope
+        category.is_none_or(|expected| {
+            DeclaredCategory {
+                category: envelope.result.category,
+                symbol: None,
+            }
+            .matches(expected)
+        }) && envelope
             .result
             .next_page_cursor
             .is_none_or(|next| next.is_empty() || next != cursor)
@@ -1517,6 +1555,17 @@ impl BybitLinear {
             return is_inverse_symbol(symbol);
         }
         is_linear(category, symbol) && (!self.variant.is_hyro() || symbol.ends_with("USDT"))
+    }
+
+    fn unlisted_spot_order(&self, category: Option<&str>, symbol: &str) -> bool {
+        self.variant.is_spot()
+            && category == Some(Category::Spot.as_str())
+            && !symbol.is_empty()
+            && symbol
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            && Category::for_symbol(symbol) == Category::Linear
+            && !self.owns_orders_symbol(symbol)
     }
 
     /// A REST row answers the category requested: spot rows carry it only at the top level.
@@ -3213,6 +3262,23 @@ impl BybitLinear {
                 rejected,
                 ..
             } => {
+                if serde_json::from_str::<DeclaredCategory<'_>>(item).is_ok_and(|declared| {
+                    !declared.matches(self.category)
+                        || declared
+                            .symbol
+                            .and_then(decode_identity_text)
+                            .is_some_and(|symbol| {
+                                !symbol.is_empty()
+                                    && !self.owns_orders_symbol(&symbol)
+                                    && !self.unlisted_spot_order(
+                                        declared.category.and_then(decode_identity_text).as_deref(),
+                                        &symbol,
+                                    )
+                            })
+                }) {
+                    *invalid = true;
+                    return;
+                }
                 let Ok(row) = serde_json::from_str::<OrderRow>(item) else {
                     if self.variant.is_hyro() {
                         *invalid = true;
@@ -3229,7 +3295,14 @@ impl BybitLinear {
                     }
                     return;
                 }
-                if !self.read_row_trades(&row.category, &row.symbol) {
+                if self.unlisted_spot_order(row.category.as_deref(), &row.symbol) {
+                    rejected.reject_in(Some(row.order_id.to_string()), &row.symbol);
+                    return;
+                }
+                if !self.owns_orders_symbol(&row.symbol)
+                    || !self.read_row_trades(&row.category, &row.symbol)
+                {
+                    *invalid = true;
                     return;
                 }
                 let mapped = map_order(&row, cx.store, cx.now, self.variant.is_hyro());
@@ -3486,7 +3559,7 @@ impl BybitLinear {
                 let malformed = invalid
                     || outcome
                         .as_ref()
-                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor));
+                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor, Some(self.category)));
                 let outcome = if malformed {
                     Err("Malformed Bybit private snapshot".to_owned())
                 } else {
@@ -3548,7 +3621,7 @@ impl BybitLinear {
                 let malformed = invalid
                     || outcome
                         .as_ref()
-                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor));
+                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor, None));
                 let outcome = if malformed {
                     Err("Malformed Bybit private snapshot".to_owned())
                 } else {
@@ -3818,8 +3891,10 @@ impl BybitLinear {
         // This category's rows and the cover its read proves, together: a symbol
         // whose rows changed after the read went out keeps them, and a newer
         // committed read of this category refuses this one whole.
+        // Public startup can degrade options, but an account order cover
+        // must still wait for every enabled product's order census.
         let account: Vec<&str> = self
-            .required_categories()
+            .categories()
             .into_iter()
             .map(Category::as_str)
             .collect();
@@ -4507,7 +4582,7 @@ mod row_class_tests {
     fn a_null_list_counts_only_on_success() {
         let null = r#"{"retCode":0,"result":{"list":null}}"#;
         assert!(success_with_null_list(null));
-        assert!(valid_snapshot_list(null, ""));
+        assert!(valid_snapshot_list(null, "", None));
         assert!(!success_with_null_list(
             r#"{"retCode":10001,"result":{"list":null}}"#
         ));
