@@ -4448,53 +4448,93 @@ fn tpsl_confirms_removal(
     source: &crate::account::Source,
     kept: OrderType,
 ) -> bool {
-    use serde_json::Value;
-    let Ok(reply) = serde_json::from_str::<Data<OneOrMany<Value>>>(response.body) else {
+    fn trigger<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Price {
+            Number(f64),
+            Text(String),
+        }
+        let value = match Option::<Price>::deserialize(d)? {
+            None => 0.0,
+            Some(Price::Number(value)) => value,
+            Some(Price::Text(value)) => value.parse().map_err(serde::de::Error::custom)?,
+        };
+        Ok(value.is_finite().then_some(value))
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Leg<'a> {
+        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+        inst_id: crate::wire::Str<'a>,
+        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+        tpsl_id: crate::wire::Str<'a>,
+        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+        algo_id: crate::wire::Str<'a>,
+        #[serde(default, deserialize_with = "trigger")]
+        tp_trigger_price: Option<f64>,
+        #[serde(default, deserialize_with = "trigger")]
+        sl_trigger_price: Option<f64>,
+        #[serde(default, deserialize_with = "trigger")]
+        tp_order_price: Option<f64>,
+        #[serde(default, deserialize_with = "trigger")]
+        sl_order_price: Option<f64>,
+        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+        tp_trigger_price_type: crate::wire::Str<'a>,
+        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+        sl_trigger_price_type: crate::wire::Str<'a>,
+    }
+    let Ok(reply) = serde_json::from_str::<Data<OneOrMany<Leg<'_>>>>(response.body) else {
         return false;
     };
     let rows = match &reply.data {
         OneOrMany::One(row) => std::slice::from_ref(row),
         OneOrMany::Many(rows) => rows,
     };
-    let (prefix, removed, trigger, execution, reference) = if kept == OrderType::StopLoss {
-        (
-            "sl",
-            "tpTriggerPrice",
-            source.sl,
-            source.sl_order_price,
-            &source.sl_type,
-        )
-    } else {
-        (
-            "tp",
-            "slTriggerPrice",
-            source.tp,
-            source.tp_order_price,
-            &source.tp_type,
-        )
-    };
-    let number = |value: &Value| {
-        value
-            .as_f64()
-            .or_else(|| value.as_str()?.parse::<f64>().ok())
-    };
     (200..300).contains(&response.status)
         && check(response).is_ok()
         && rows.iter().any(|row| {
-            row["tpslId"].as_str() == Some(&source.tpsl_id)
-                && row["instId"].as_str().is_none_or(|id| id == source.inst_id)
-                && row["algoId"]
-                    .as_str()
-                    .is_none_or(|id| source.algo_id.is_empty() || id == source.algo_id)
-                && number(&row[format!("{prefix}TriggerPrice")]) == Some(trigger)
-                && trigger > 0.0
-                && (execution == 0.0
-                    || number(&row[format!("{prefix}OrderPrice")]) == Some(execution))
-                && (reference.is_empty()
-                    || row[format!("{prefix}TriggerPriceType")].as_str() == Some(reference))
-                && row
-                    .get(removed)
-                    .is_some_and(|value| value.is_null() || number(value) == Some(0.0))
+            let (
+                price,
+                execution,
+                reference,
+                removed,
+                expected_price,
+                expected_execution,
+                expected_reference,
+            ) = if kept == OrderType::StopLoss {
+                (
+                    row.sl_trigger_price,
+                    row.sl_order_price,
+                    &row.sl_trigger_price_type,
+                    row.tp_trigger_price,
+                    source.sl,
+                    source.sl_order_price,
+                    &source.sl_type,
+                )
+            } else {
+                (
+                    row.tp_trigger_price,
+                    row.tp_order_price,
+                    &row.tp_trigger_price_type,
+                    row.sl_trigger_price,
+                    source.tp,
+                    source.tp_order_price,
+                    &source.tp_type,
+                )
+            };
+            row.tpsl_id == source.tpsl_id
+                && (row.inst_id.is_empty() || row.inst_id == source.inst_id)
+                && (row.algo_id.is_empty()
+                    || source.algo_id.is_empty()
+                    || row.algo_id == source.algo_id)
+                && expected_price > 0.0
+                && price == Some(expected_price)
+                && (expected_execution == 0.0 || execution == Some(expected_execution))
+                && (expected_reference.is_empty()
+                    || reference.as_ref() == expected_reference.as_str())
+                && removed == Some(0.0)
         })
 }
 
