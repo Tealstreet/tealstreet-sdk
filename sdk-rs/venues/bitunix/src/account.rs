@@ -2077,7 +2077,13 @@ impl BitunixFutures {
                             .store
                             .orders()
                             .iter()
-                            .filter(|row| self.account.native_order_id(&row.id, tpsl) == raw)
+                            .filter(|row| {
+                                if tpsl {
+                                    self.account.native_order_id(&row.id, true) == raw
+                                } else {
+                                    row.id == raw
+                                }
+                            })
                             .map(|r| r.id.clone())
                             .collect();
                         for id in ids {

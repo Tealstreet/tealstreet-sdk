@@ -935,3 +935,54 @@ fn confirmed_cancel_blocks_stale_readback_after_live_row_is_removed() {
     assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 116, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
     assert!(e.store().order("pos-tpsl").is_none());
 }
+
+#[test]
+fn protection_cancel_ack_affects_only_the_native_order_sent() {
+    const RAW: &str = "pos-tpsl__position-1__sl";
+    let (mut e, socket) = startup();
+    let initial = prepared_now(&mut e);
+    drive(&mut e, initial, NO_TPSL);
+    let existing = WS_BOTH.replace("UPDATE", "CREATE");
+    event(&mut e, socket, &existing);
+    let target = existing
+        .replace("position-1", "position-2")
+        .replace("pos-tpsl", RAW);
+    event(&mut e, socket, &target);
+    let ids = [
+        format!("{RAW}__position-2__tp"),
+        format!("{RAW}__position-2__sl"),
+    ];
+    e.handle(
+        101.0,
+        Event::Command(Command::CancelOrders {
+            command: 117,
+            ids: ids.to_vec(),
+        }),
+    );
+    let mut pending: serde_json::Value = serde_json::from_str(BOTH).unwrap();
+    let target_pending: serde_json::Value = serde_json::from_str(
+        &BOTH
+            .replace("position-1", "position-2")
+            .replace("pos-tpsl", RAW),
+    )
+    .unwrap();
+    pending["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(target_pending["data"][0].clone());
+    let actions = prepared_now(&mut e);
+    let cancel = drive(&mut e, actions, &pending.to_string())
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/cancel_order"))
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_str(cancel.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["orderId"], RAW);
+    reply(&mut e, cancel.id, r#"{"code":0,"data":{}}"#);
+    prepared_now(&mut e);
+    for id in &ids {
+        assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+    }
+    assert_eq!(e.store().order(RAW).unwrap().status, OrderStatus::Open);
+    event(&mut e, socket, &WS_BOTH.replace("100000", "102000"));
+    assert_eq!(e.store().order(RAW).unwrap().price, 102000.0);
+}

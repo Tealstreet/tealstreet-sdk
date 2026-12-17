@@ -142,6 +142,7 @@ enum Call {
         batch: bool,
     },
     Cancel {
+        protection_order_id: Option<String>,
         protection_position: Option<String>,
         ids: Vec<String>,
         /// Kept attached legs the native cancel of their entry also ends. They are never
@@ -1250,14 +1251,7 @@ impl BitunixFutures {
                 .store
                 .orders()
                 .iter()
-                .filter(|r| {
-                    r.id == n.raw_id
-                        || self
-                            .account
-                            .native
-                            .get(&r.id)
-                            .is_some_and(|m| m.raw_id == n.raw_id)
-                })
+                .filter(|row| self.account.native_order_id(&row.id, standalone) == n.raw_id)
                 .map(|r| r.id.clone())
                 .collect();
             if standalone {
@@ -1271,6 +1265,7 @@ impl BitunixFutures {
                     path: CANCEL_TPSL,
                     body: text(&p),
                     call: Call::Cancel {
+                        protection_order_id: Some(n.raw_id.clone()),
                         protection_position: (n.full_position && !n.position_id.is_empty())
                             .then(|| n.position_id.clone()),
                         ids: affected.clone(),
@@ -1310,7 +1305,7 @@ impl BitunixFutures {
                     regular.push((o.symbol.clone(), vec![n.raw_id.clone()]));
                 }
             }
-            for id in affected_ids(cx, n) {
+            for id in affected {
                 if let Some(row) = cx.store.order(&id) {
                     job.optimistic.push(id);
                     job.restore.push(row.status);
@@ -1349,6 +1344,7 @@ impl BitunixFutures {
                     order_list: ids.iter().map(|id| Identity { order_id: id }).collect(),
                 }),
                 call: Call::Cancel {
+                    protection_order_id: None,
                     protection_position: None,
                     ids: affected,
                     covered,
@@ -2245,6 +2241,7 @@ impl BitunixFutures {
                     order_list: vec![Identity { order_id: parent }],
                 }),
                 call: Call::Cancel {
+                    protection_order_id: None,
                     protection_position: None,
                     ids,
                     covered: Vec::new(),
@@ -2990,9 +2987,13 @@ impl BitunixFutures {
         ids: &[String],
         covered: &[String],
     ) -> Result<(), Option<VenueError>> {
-        let (require_ack, sweep) = match &request.step.call {
-            Call::Cancel { require_ack, .. } => (*require_ack, false),
-            Call::CancelSymbol { .. } => (false, true),
+        let (require_ack, sweep, protection_id) = match &request.step.call {
+            Call::Cancel {
+                require_ack,
+                protection_order_id,
+                ..
+            } => (*require_ack, false, protection_order_id.as_deref()),
+            Call::CancelSymbol { .. } => (false, true, None),
             _ => unreachable!("cancellation response"),
         };
         #[derive(Deserialize, Default)]
@@ -3032,9 +3033,7 @@ impl BitunixFutures {
             .iter()
             .map(|id| {
                 self.account
-                    .native
-                    .get(id)
-                    .map_or(id.as_str(), |n| n.raw_id.as_str())
+                    .native_order_id(id, protection_id.is_some())
                     .to_owned()
             })
             .collect();
@@ -3091,15 +3090,22 @@ impl BitunixFutures {
         // Absent at Bitunix: the target's sole answer is `20007`.
         let not_found =
             |raw: &str| matches!(sole_answer(raw), Some(Err(Some(code))) if code.0 == 20007);
+        if let Some(raw) = protection_id.filter(|raw| accepted(raw)) {
+            self.account.terminal.insert(raw.to_owned(), cx.now);
+            self.account.full_position_ids.remove(raw);
+        }
         let mut canceled = Vec::new();
         for (id, raw) in ids.iter().zip(&raw_ids) {
-            if accepted(raw)
-                && (request.step.path == CANCEL_TPSL
-                    || self
-                        .account
-                        .native
-                        .get(id)
-                        .is_some_and(|meta| meta.full_position))
+            if protection_id.is_some_and(|requested| requested != raw) {
+                continue;
+            }
+            if sweep
+                && accepted(raw)
+                && self
+                    .account
+                    .native
+                    .get(id)
+                    .is_some_and(|meta| meta.full_position)
             {
                 self.account.terminal.insert(raw.clone(), cx.now);
                 self.account.full_position_ids.remove(raw);
@@ -3136,7 +3142,10 @@ impl BitunixFutures {
         // Cancelled or absent at Bitunix: a dropped row's kept copy ends; a census relists it if live.
         let ended: Vec<&str> = reported
             .iter()
-            .filter(|(_, raw)| accepted(raw) || not_found(raw))
+            .filter(|(_, raw)| {
+                protection_id.is_none_or(|requested| requested == *raw)
+                    && (accepted(raw) || not_found(raw))
+            })
             .map(|(id, _)| id.as_str())
             .collect();
         cx.store.forget_lost_orders(&ended);
@@ -3874,14 +3883,6 @@ fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
             "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
         )
     }
-}
-fn affected_ids(cx: &Cx<'_, Pending>, n: &NativeOrder) -> Vec<String> {
-    cx.store
-        .orders()
-        .iter()
-        .filter(|o| o.id == n.raw_id || o.id.starts_with(&format!("{}__", n.raw_id)))
-        .map(|o| o.id.clone())
-        .collect()
 }
 const FILLED_BEFORE_EDIT: &str = "order filled before its";
 /// An ordinary cancellation rebuild whose parent filled before replacement.
