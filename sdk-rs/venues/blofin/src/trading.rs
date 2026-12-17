@@ -2267,7 +2267,7 @@ impl Blofin {
             .collect();
         for row in &check.rows {
             if terminal_rows.contains(&row.id)
-                && self.account.sources.get(&row.id).is_none()
+                && !self.account.sources.contains_key(&row.id)
                 && cx.store.order(&row.id).is_some_and(|order| {
                     order.status == OrderStatus::Closed
                         && cx
