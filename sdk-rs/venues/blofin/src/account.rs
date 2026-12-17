@@ -1263,11 +1263,9 @@ impl Blofin {
             {
                 source.sl_order_price = prior.sl_order_price;
             }
-            if family == 1 {
-                if row.order_id.is_empty() {
-                    row.order_id = prior.order_id.clone().into();
-                    source.order_id.clone_from(&prior.order_id);
-                }
+            if family == 1 && row.order_id.is_empty() {
+                row.order_id = prior.order_id.clone().into();
+                source.order_id.clone_from(&prior.order_id);
             }
             if let Some(order) = cx.store.order(id) {
                 Self::inherit_order_size_and_side(row, order, family == 1);
