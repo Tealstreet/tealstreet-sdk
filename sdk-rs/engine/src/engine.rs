@@ -4459,6 +4459,11 @@ impl crate::engine::CoreCx<'_> {
             Err(error) => {
                 let mut error = error.with_ip_whitelist_hint();
                 error.clear_unsafe_protective_refusal();
+                if error.outcome == Some(crate::Outcome::Unknown) {
+                    error.cause_code = engine_unknown
+                        .and_then(|source| source.cause)
+                        .or(error.cause_code);
+                }
                 if error
                     .cause_code
                     .is_some_and(crate::ErrorCause::expected_refusal)
@@ -6837,18 +6842,20 @@ impl<V: Venue> Engine<V> {
             && let Some(delivery) = delivery.as_ref()
             && delivery.context.operation() == crate::request_context::Operation::Mutation
         {
+            let kind = self.io.core.http_failure_kind;
+            let failure = VenueError::http_failure(error, kind);
+            let cause = failure
+                .cause_code
+                .unwrap_or_else(|| crate::ErrorCause::interrupted_write(kind));
             let recorded = self.io.core.request_contexts.result(
                 delivery,
-                crate::request_context::WriteResult::Failed(VenueError::http_failure(
-                    error,
-                    self.io.core.http_failure_kind,
-                )),
+                crate::request_context::WriteResult::Failed(failure),
             );
             if recorded.is_ok() && released_unknown {
                 self.io
                     .core
                     .request_contexts
-                    .remember_engine_unknown(delivery, None);
+                    .remember_engine_unknown(delivery, None, Some(cause));
             }
         }
         if let Some(delivery) = delivery.as_ref() {

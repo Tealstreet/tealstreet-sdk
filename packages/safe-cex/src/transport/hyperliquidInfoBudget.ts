@@ -14,6 +14,9 @@ const MAX_DISPATCH_WAITERS = 128;
 const CHART_AGE_MS = 5000;
 const dispatchRealm = Math.random().toString(36).slice(2);
 let dispatchSequence = 0;
+const availableRefundSlots: number[] = [];
+let refundSlotCount = 0;
+let refundSequence = 0;
 export type InfoReadClass = 'critical' | 'reconciliation' | 'normal' | 'bulk';
 const rank = (readClass: InfoReadClass = 'normal') =>
   readClass === 'critical' ? 0 : readClass === 'reconciliation' ? 1 : readClass === 'normal' ? 2 : 3;
@@ -34,8 +37,18 @@ type BudgetState = {
   generation: number;
   failures: number;
   dispatchQueue?: DispatchWaiter[];
+  refundReceipts?: ReadonlyMap<string, number>;
 };
 const emptyState = (): BudgetState => ({ nextAt: 0, pausedUntil: 0, generation: 0, failures: 0 });
+function mergeRefundReceipts(a: BudgetState, b: BudgetState): BudgetState['refundReceipts'] {
+  if (a.generation !== b.generation) return a.generation > b.generation ? a.refundReceipts : b.refundReceipts;
+  if (!a.refundReceipts || !b.refundReceipts) return a.refundReceipts ?? b.refundReceipts;
+  const receipts = new Map(a.refundReceipts);
+  for (const [slot, sequence] of b.refundReceipts) {
+    receipts.set(slot, Math.max(sequence, receipts.get(slot) ?? 0));
+  }
+  return receipts;
+}
 const mergeState = (a: BudgetState, b: BudgetState): BudgetState => ({
   legacyInherited: a.legacyInherited || b.legacyInherited,
   nextAt: Math.max(a.nextAt, b.nextAt),
@@ -43,6 +56,7 @@ const mergeState = (a: BudgetState, b: BudgetState): BudgetState => ({
   generation: Math.max(a.generation, b.generation),
   failures: Math.max(a.failures, b.failures),
   dispatchQueue: a.dispatchQueue,
+  refundReceipts: mergeRefundReceipts(a, b),
 });
 class StorageTimeoutError extends Error {}
 let warned = false;
@@ -90,6 +104,7 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
               : {}),
           }))
       : [],
+    refundReceipts: raw.refundReceipts instanceof Map ? raw.refundReceipts : undefined,
     nextAt: timestamp(raw.nextAt, MAX_PAUSE_MS + BUCKET_WINDOW_MS),
     pausedUntil: timestamp(raw.pausedUntil, MAX_PAUSE_MS),
     generation: Number.isSafeInteger(raw.generation) && raw.generation! >= 0 ? raw.generation! : 0,
@@ -220,7 +235,10 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
                 const local429 = this.unseen429.get(key);
                 const generation = Math.max(state.generation, local.generation);
                 state = mergeState(state, local);
-                if (local429 !== undefined) state.generation = generation + 1;
+                if (local429 !== undefined) {
+                  state.generation = generation + 1;
+                  state.refundReceipts = undefined;
+                }
                 recovered = { local429 };
               }
               const changed = { ...state };
@@ -520,7 +538,10 @@ export class HyperliquidInfoBudget {
         // Memory inheritance is provisional: only a shared legacy read followed
         // by a committed shared target write may retire migration (e0166af6c).
         inherited = this.backend
-          .update(legacyKey, (state, shared) => ({ state: { ...state, dispatchQueue: [] }, shared }))
+          .update(legacyKey, (state, shared) => ({
+            state: { ...state, dispatchQueue: [], refundReceipts: undefined },
+            shared,
+          }))
           .then((legacy) =>
             this.backend.update(key, (state, shared) => {
               if (state.legacyInherited) return true;
@@ -758,12 +779,26 @@ export class HyperliquidInfoBudget {
     } finally {
       grant.cancelWait?.();
       if (!dispatched) {
+        // Reuse a slot only after its update settles so concurrent refunds retain separate receipts.
+        const slot = availableRefundSlots.pop() ?? refundSlotCount++;
+        const receiptKey = `${dispatchRealm}:${slot}`;
+        const sequence = ++refundSequence;
         await this.update(origin, (state) => {
           state.dispatchQueue = state.dispatchQueue?.filter((row) => row.id !== waiterId);
           // A 429 replaced the old token generation; refunds cannot weaken that floor.
-          if (charged && state.generation === grant.generation)
+          if (
+            charged &&
+            state.generation === grant.generation &&
+            (state.refundReceipts?.get(receiptKey) ?? 0) < sequence
+          ) {
             state.nextAt = Math.max(Date.now(), state.nextAt - cost);
-        }).catch(() => warnHyperliquidInfoBudgetUnavailable());
+            state.refundReceipts = new Map(state.refundReceipts).set(receiptKey, sequence);
+          }
+        })
+          .catch(() => warnHyperliquidInfoBudgetUnavailable())
+          .finally(() => {
+            availableRefundSlots.push(slot);
+          });
       }
     }
   }
@@ -793,6 +828,7 @@ export class HyperliquidInfoBudget {
       // A rate limit empties the bucket; queued reads refill only after the pause.
       state.nextAt = state.pausedUntil + BUCKET_WINDOW_MS;
       state.generation += 1;
+      state.refundReceipts = undefined;
     });
   }
 }

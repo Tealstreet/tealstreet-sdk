@@ -27,11 +27,9 @@ subset — every standalone command except watch modes, hooks, recording,
 and a few host-process commands also works in the web CLI. See
 [Web CLI vs standalone](./reference/web-cli.md).
 
-:::tip TradingView webhooks
+:::note TradingView webhooks
 
-A TradingView alert can run CLI commands in this REPL: paste your webhook
-URL from Settings → Webhooks into the alert and write the commands in its
-message. See [Webhook from TradingView](./recipes/webhook-from-tradingview.md).
+TradingView webhooks are currently unavailable in Tealstreet. A hosted replacement is coming.
 
 :::
 
@@ -53,8 +51,7 @@ message. See [Webhook from TradingView](./recipes/webhook-from-tradingview.md).
 4. **Aliases for whole chains**. `alias z "cancel; close"` lets you bind a
    common cleanup to one keystroke.
 5. **Listener mode** lets the web terminal drive a trusted standalone CLI
-   running on the same machine. Hosted TradingView webhook routing is not
-   live yet.
+   running on the same machine.
 
 ---
 

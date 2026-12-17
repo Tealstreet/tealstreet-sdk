@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-17 — #4387 raises the combined cap
+
+The closed trigger codes for Unknown writes (TEAL-808) link into the combined WASM module.
+At head `dae6482feac86ff89999efce741a2e29ab74704d`, the replay combined consumers job
+([run 49947336606, job 153951398031](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49947336606/job/153951398031))
+measured 19783936 B, 2304 B above the previous ceiling. Rule 17 adds 10240 B of
+reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19783936 | 19781632 | 19794944 |
+
 ## 2026-12-16 — #4356 raises the binance and combined caps
 
 The Binance Spot subscribe refusal and its server-time failure text are scrubbed on every

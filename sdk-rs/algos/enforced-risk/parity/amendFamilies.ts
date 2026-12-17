@@ -56,6 +56,12 @@ const openingInput = (rng: Rng) => {
 };
 
 export const AMEND_FAMILIES: Record<string, Family> = {
+  decideStopCloser: {
+    cases: 1200,
+    input: (rng) => stopCloserInput(rng),
+    run: ({ book, side, edit, mode }: { book: BookSpec; side: PositionSide; edit: never; mode: never }) =>
+      decideStopEdit(buildBook(book), side, edit, mode),
+  },
   decideStopEdit: {
     cases: 2000,
     input: stopInput,
@@ -68,6 +74,61 @@ export const AMEND_FAMILIES: Record<string, Family> = {
     run: ({ book, amend, mode }: { book: BookSpec; amend: never; mode: never }) =>
       decideOpeningAmend(buildBook(book), amend, mode),
   },
+};
+
+const stopCloserInput = (rng: Rng) => {
+  const drawn = amendBook(rng);
+  const side = drawn.positions[0].side;
+  const isLong = side === PositionSide.Long;
+  const at = (price: number) => (isLong ? price : 200 - price);
+  const entrySide = isLong ? OrderSide.Buy : OrderSide.Sell;
+  const immediate = rng.chance(0.5);
+  const from = immediate ? 90 : 70;
+  const row = drawn.orders.find((row) => row.id === 'edit-stop')!;
+  const entry = drawn.orders.find((row) => row.id === 'edit-entry')!;
+  const pending = {
+    side: entrySide,
+    price: 100,
+    nativeSize: rng.pick([0.25, 0.25, 0.5]),
+    marketFilled: true,
+    stop: rng.chance(0.5) ? null : at(80),
+    ...(rng.chance(0.2) ? { filled: true as const } : {}),
+  };
+  const resting = {
+    id: 'reserved',
+    side: entrySide,
+    price: at(85),
+    nativeSize: rng.pick([0.25, 0.5]),
+    marketFilled: false,
+    stop: rng.chance(0.2) ? null : at(60),
+    ...(rng.chance(0.1) ? { latestRest: at(80) } : {}),
+    ...(rng.chance(0.1) ? { alternateTerms: true as const } : {}),
+    ...(rng.chance(0.1) ? { bracketUnread: true as const } : {}),
+  };
+  return {
+    side,
+    mode: rng.pick(['snap', 'refuse']),
+    edit: { orderId: 'edit-stop', fromPrice: at(from), toPrice: at(rng.pick([85, 95, 96, 97])), reduceOnly: true },
+    book: {
+      ...drawn,
+      policy: {
+        kind: 'enforced',
+        maxLoss: { kind: 'amount', value: rng.pick([5, 10, 20, 50]) },
+        bufferBps: rng.pick([0, 10]),
+      },
+      orders: [
+        { ...row, price: at(from), amount: immediate ? 0 : 2, remaining: immediate ? 0 : 2, extra: undefined },
+        ...(immediate
+          ? [
+              { ...row, id: 'immediate', price: at(101), amount: 0, remaining: 0, extra: undefined },
+              { ...entry, price: at(95), amount: 0.25, remaining: 0.25, stopLoss: at(80) },
+            ]
+          : []),
+      ],
+      extraEntries: immediate ? [pending, ...(rng.chance(0.3) ? [{ ...pending, stop: at(70) }] : [])] : [resting],
+      hooks: { nativeRemaining: {} },
+    },
+  };
 };
 
 /** Small books deliberately reaching the exact listing, ties, partial coverage and amend searches. */
