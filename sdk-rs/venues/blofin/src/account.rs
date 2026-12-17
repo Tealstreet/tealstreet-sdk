@@ -2552,6 +2552,7 @@ impl Blofin {
                                     if self.account.sources.get(&id).is_some_and(|known| {
                                         known.same_native_order(&source)
                                             && (source.algo_id.is_empty()
+                                                || known.algo_id.is_empty()
                                                 || known.algo_id == source.algo_id)
                                     }) {
                                         self.account.amend_fences.remove(&id);

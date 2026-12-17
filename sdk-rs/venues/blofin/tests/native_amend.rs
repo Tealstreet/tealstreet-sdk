@@ -2338,6 +2338,26 @@ fn native_tpsl_sparse_alias_and_explicit_null_have_distinct_meanings() {
 }
 
 #[test]
+fn native_tpsl_first_alias_can_explicitly_remove_a_leg() {
+    for prior_alias in ["", "different"] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(&BRACKET_FRAME.replace(
+            r#""tpslId":"500""#,
+            &format!(r#""tpslId":"500","algoId":"{prior_alias}""#),
+        ));
+        assert!(h.e.store().order("500__take_profit").is_some());
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","algoId":"A1","tpTriggerPrice":null}]}"#);
+        assert_eq!(
+            h.e.store().order("500__take_profit").is_none(),
+            prior_alias.is_empty()
+        );
+        assert!(h.e.store().order("500__stop_loss").is_some());
+    }
+}
+
+#[test]
 fn sparse_trigger_and_execution_prices_are_merged_independently() {
     let mut h = Harness::new();
     attached(&mut h, "0", "live");
