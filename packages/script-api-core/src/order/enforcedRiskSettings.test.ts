@@ -15,6 +15,25 @@ describe('enforced risk settings', () => {
     expect(withEnforcedRiskDefaults({ minStopDistancePct: value }).minStopDistancePct).toBe(0.5);
   });
 
+  it('resolves valid account floors and inherits the global floor for other governed accounts', () => {
+    const maxLoss = { kind: 'amount', value: 100 };
+    const settings = withEnforcedRiskDefaults({
+      enabled: true,
+      minStopDistancePct: 0.75,
+      accountOverrides: {
+        custom: { maxLoss, minStopDistancePct: 2 },
+        invalid: { maxLoss, minStopDistancePct: 100 },
+        exempt: { exempt: true, minStopDistancePct: 3 },
+      },
+    });
+    expect(settings.accountOverrides.custom).toEqual({ maxLoss, minStopDistancePct: 2 });
+    expect(settings.accountOverrides.invalid).toEqual({ maxLoss });
+    expect(resolveEnforcedRiskAccount(settings, 'custom')).toMatchObject({ minStopDistancePct: 2 });
+    expect(resolveEnforcedRiskAccount(settings, 'invalid')).toMatchObject({ minStopDistancePct: 0.75 });
+    expect(resolveEnforcedRiskAccount(settings, 'other')).toMatchObject({ minStopDistancePct: 0.75 });
+    expect(resolveEnforcedRiskAccount(settings, 'exempt')).toEqual({ kind: 'exempt' });
+  });
+
   it('preserves a configured stop distance through the settings wire shape', () => {
     const settings = withEnforcedRiskDefaults({ autoStopLoss: true, minStopDistancePct: 1.25 });
     expect(JSON.parse(JSON.stringify(settings)).minStopDistancePct).toBe(1.25);

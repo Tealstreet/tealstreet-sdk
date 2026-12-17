@@ -19,7 +19,11 @@ export type EnforcedRiskMaxLossKind = EnforcedRiskMaxLoss['kind'];
 export type EnforcedRiskMaxLossByKind = Readonly<Partial<Record<EnforcedRiskMaxLossKind, number>>>;
 
 export type EnforcedRiskAccountOverride =
-  | { readonly maxLoss: EnforcedRiskMaxLoss; readonly maxLossByKind?: EnforcedRiskMaxLossByKind }
+  | {
+      readonly maxLoss: EnforcedRiskMaxLoss;
+      readonly maxLossByKind?: EnforcedRiskMaxLossByKind;
+      readonly minStopDistancePct?: number;
+    }
   /** An exempt account keeps its remembered values, so making it governed again restores them. */
   | { readonly exempt: true; readonly maxLossByKind?: EnforcedRiskMaxLossByKind };
 
@@ -156,7 +160,11 @@ const parseOverride = (raw: unknown): EnforcedRiskAccountOverride | undefined =>
   if (!maxLoss) return undefined;
   // Only when it remembers the other kind too, so an override that never switched keeps its old shape
   const maxLossByKind = withEnforcedRiskMaxLossByKind(maxLoss, raw.maxLossByKind);
-  return Object.keys(maxLossByKind).length > 1 ? { maxLoss, maxLossByKind } : { maxLoss };
+  return {
+    maxLoss,
+    ...(Object.keys(maxLossByKind).length > 1 && { maxLossByKind }),
+    ...(isValidMinStopDistancePct(raw.minStopDistancePct) && { minStopDistancePct: raw.minStopDistancePct }),
+  };
 };
 
 /** Stored settings with defaults applied field by field; an invalid field falls back alone. */
@@ -220,7 +228,11 @@ export const resolveEnforcedRiskAccount = (
     kind: 'enforced',
     maxLoss: override?.maxLoss ?? settings.maxLoss,
     bufferBps: settings.bufferBps,
-    minStopDistancePct: settings.minStopDistancePct ?? DEFAULT_MIN_STOP_DISTANCE_PCT,
+    minStopDistancePct: isValidMinStopDistancePct(override?.minStopDistancePct)
+      ? override.minStopDistancePct
+      : isValidMinStopDistancePct(settings.minStopDistancePct)
+        ? settings.minStopDistancePct
+        : DEFAULT_MIN_STOP_DISTANCE_PCT,
   };
 };
 
