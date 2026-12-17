@@ -75,9 +75,11 @@ fn state_of(input: &Wire) -> AutoStopState {
     let mode = input
         .opt("mode")
         .map_or(serde_json::Value::Null, Wire::to_json);
+    let mut settings = with_enforced_risk_defaults(&mode);
+    settings.min_stop_distance_percent = Some(book::LEGACY_STOP_DISTANCE_PERCENT);
     let owned = input.opt("record").or(input.opt("owned"));
     AutoStopState::new(
-        with_enforced_risk_defaults(&mode),
+        settings,
         &owned.map_or(serde_json::Value::Null, Wire::to_json),
         &serde_json::json!({}),
         &serde_json::json!({}),
@@ -272,7 +274,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             let positions = positions_of(input.get("book").get("positions"));
             match decide_enforced_risk_opening(
                 &state,
-                &book::build(input.get("book")),
+                &book::build_for_legacy_auto_stop(input.get("book")),
                 &candidate,
                 mode,
                 input.get("autoStopLoss").is_true(),

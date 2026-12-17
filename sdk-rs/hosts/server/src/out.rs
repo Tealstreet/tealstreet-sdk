@@ -308,6 +308,13 @@ impl Out {
         };
         let mut text = crate::envelope::order_frame(kind, name, data.clone());
         let mut size = size_of(&text);
+        if size > crate::order_contract::OUTCOME_MAX
+            && let Some(error) = data["error"].as_object_mut()
+            && error.remove("causeCode").is_some()
+        {
+            text = crate::envelope::order_frame(kind, name, data.clone());
+            size = size_of(&text);
+        }
         // A placement's leg list is display data (AGT-185): shed its roles (AGT-214),
         // then the list, never the outcome.
         if kind == "order.outcome"

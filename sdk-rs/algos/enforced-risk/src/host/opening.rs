@@ -7,6 +7,7 @@ use safe_cex_num::js_number_string;
 
 use super::messages::{self, RuntimeMessage};
 use super::state::{AutoStopState, HostPosition};
+use crate::core::auto_stop::add_stop_floor;
 use crate::types::{
     AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions,
     AutoStopOptions, AutoStopOrRefused, Book, Candidate, CandidateHead, Decision, GateMode,
@@ -166,8 +167,7 @@ pub enum OpeningDecision {
     },
     Decision {
         outcome: Outcome,
-        /// The runtime message `outcome`'s text is, where autoStopWorded reworded it (its
-        /// `message_info` is then `None`).
+        /// Wording for a refusal or an Auto SL distance cap.
         worded: Option<RuntimeMessage>,
         candidate: Candidate,
         auto_stop: Option<AutoStopOpeningAt>,
@@ -250,9 +250,21 @@ pub fn decide_enforced_risk_opening(
         admitted.attached_stop = stop_at;
     }
     let decided = enforce_opening_risk(&decision_book, &admitted, mode);
-    let worded = auto_stop_loss
-        .then(|| auto_stop_wording(&decided))
-        .flatten();
+    let worded = match &decided {
+        Outcome::Sent(sent) => auto_stop
+            .as_ref()
+            .and_then(|at| at.min_stop_distance_percent)
+            .or_else(|| {
+                let (floor, percent) = add_stop_floor(book, side)?;
+                (refused_at == Some(floor)
+                    && sent.capped
+                    && sent.sends.iter().any(|send| !send.reduce_only))
+                .then_some(percent)
+            })
+            .map(messages::auto_stop_distance_cap),
+        Outcome::NotSent(_) if auto_stop_loss => auto_stop_wording(&decided),
+        Outcome::NotSent(_) => None,
+    };
     let outcome = match &worded {
         Some(message) => worded_with(decided, message),
         None => decided,

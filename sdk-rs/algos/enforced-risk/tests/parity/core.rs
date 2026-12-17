@@ -89,7 +89,7 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         "readEnforcedRiskBudget" => {
             let side: PositionSide = input.get("side").read();
             let assumed: Option<AssumedFill> = input.maybe("assumedFill");
-            let built = book::build(input.get("book"));
+            let built = book::build_for_legacy_auto_stop(input.get("book"));
             let auto_stop = input.opt("autoStop").filter(|w| !w.is_null()).map(|w| {
                 let mut options: AutoStopOpeningOptions = w.read();
                 (options.owns_stop, options.owns_entry_bracket) = ownership(&built, w);
@@ -130,7 +130,7 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         }
         "autoStopPrice" => {
             let side: PositionSide = input.get("side").read();
-            let built = book::build(input.get("book"));
+            let built = book::build_for_legacy_auto_stop(input.get("book"));
             let mut options: AutoStopOptions = input.get("options").read();
             (options.owns_stop, options.owns_entry_bracket) =
                 ownership(&built, input.get("options"));
@@ -147,7 +147,7 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         "autoStopOpening" => {
             let side: PositionSide = input.get("side").read();
             let legs: Vec<Leg> = input.get("legs").read();
-            let built = book::build(input.get("book"));
+            let built = book::build_for_legacy_auto_stop(input.get("book"));
             let mut options: AutoStopOpeningOptions = input.get("options").read();
             (options.owns_stop, options.owns_entry_bracket) =
                 ownership(&built, input.get("options"));
