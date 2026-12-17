@@ -223,7 +223,7 @@ struct Job {
     verify_reads: u8,
     /// Re-reads of an accepted native edit that did not yet read as edited.
     amend_reads: u8,
-    terminal_amend_source: Option<crate::account::Source>,
+    terminal_amend_source: Option<Box<crate::account::Source>>,
     terminal_amend_rows: Vec<String>,
     report: crate::unknown_telemetry::Report,
 }
@@ -2820,7 +2820,8 @@ impl Blofin {
                         return Err("BloFin attached stop size follows its entry".into());
                     }
                     if let Some(steps) = self.native_amend(cx, order, price, amount)? {
-                        job.terminal_amend_source = self.account.sources.get(&id).cloned();
+                        job.terminal_amend_source =
+                            self.account.sources.get(&id).cloned().map(Box::new);
                         job.steps.extend(steps);
                         return Ok(job);
                     }
@@ -3643,7 +3644,7 @@ impl Blofin {
                     .sources
                     .values()
                     .find(|source| check.names_source(source) && !source.algo_id.is_empty())
-                    .or(active.job.terminal_amend_source.as_ref())
+                    .or(active.job.terminal_amend_source.as_deref())
                     .map_or("", |source| &source.algo_id)
             } else {
                 check.algo_alias.as_str()
@@ -3687,7 +3688,7 @@ impl Blofin {
                 if self.newer_amend_reference_conflict(
                     check,
                     references,
-                    active.job.terminal_amend_source.as_ref(),
+                    active.job.terminal_amend_source.as_deref(),
                 ) {
                     return Err(ReadBackFault::Differs(
                         "a newer order update reports a different protection trigger source".into(),
