@@ -2071,21 +2071,32 @@ impl Blofin {
                 *if sl { &mut source.sl } else { &mut source.tp } = trigger;
             }
         }
+        let mut refresh_references = false;
         if tp.is_some() || sl.is_some() {
             let (key, id) = (check.key.0, check.key.1.as_str());
-            for (store_id, source) in &mut self.account.sources {
-                let named = match key {
-                    "tpslId" => source.tpsl_id == id,
-                    "algoId" => source.algo_id == id,
-                    _ => source.order_id == id,
-                };
-                if !named
-                    || self
+            let named = |source: &crate::account::Source| match key {
+                "tpslId" => source.tpsl_id == id,
+                "algoId" => source.algo_id == id,
+                _ => source.order_id == id,
+            };
+            // A parent frame can advance the reference without a separate frame for its legs.
+            refresh_references = self.account.sources.iter().any(|(store_id, source)| {
+                named(source)
+                    && self
                         .account
                         .source_written
                         .get(store_id)
                         .is_some_and(|&seq| seq > check.planned)
-                {
+                    && [(tp, &source.tp_type), (sl, &source.sl_type)]
+                        .into_iter()
+                        .any(|(reported, newer)| {
+                            reported.is_some_and(|kind| {
+                                !newer.is_empty() && newer != trigger(Some(kind))
+                            })
+                        })
+            });
+            for (store_id, source) in &mut self.account.sources {
+                if refresh_references || !named(source) {
                     continue;
                 }
                 for (kind, cached) in [(tp, &mut source.tp_type), (sl, &mut source.sl_type)] {
@@ -2105,6 +2116,9 @@ impl Blofin {
             }
         }
         cx.store.invalidate_order_snapshots();
+        if refresh_references {
+            self.reconcile_orders(cx);
+        }
     }
     /// An amend-tpsl that removes one leg of a two-leg tpsl order, when that is the whole cancel.
     fn single_leg_amend(

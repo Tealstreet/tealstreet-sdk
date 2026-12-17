@@ -1989,6 +1989,16 @@ impl Blofin {
                                         .extra
                                         .as_ref()
                                         .and_then(|e| e.remaining_native),
+                                    tp_trigger_type: if kind == OrderType::TakeProfit {
+                                        Self::reported_trigger(&source.tp_type)
+                                    } else {
+                                        None
+                                    },
+                                    sl_trigger_type: if kind == OrderType::StopLoss {
+                                        Self::reported_trigger(&source.sl_type)
+                                    } else {
+                                        None
+                                    },
                                     ..OrderExtra::default()
                                 }),
                                 ..order.clone()
@@ -2275,7 +2285,7 @@ impl Blofin {
                             }
                             continue;
                         }
-                        for order in orders {
+                        for mut order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
                                 self.account.amend_fences.remove(&order.id);
                                 let first_terminal = !self.account.terminal.contains(&order.id);
@@ -2356,14 +2366,30 @@ impl Blofin {
                                 }
                                 self.account.observe_live_order(&order.id);
                             }
+                            let mut source = source.clone();
+                            if let Some(previous) = self.account.sources.get(&order.id) {
+                                let extra = order.extra.get_or_insert_with(OrderExtra::default);
+                                if source.tp > 0.0 && source.tp_type.is_empty() {
+                                    source.tp_type.clone_from(&previous.tp_type);
+                                    if order.kind != OrderType::StopLoss {
+                                        extra.tp_trigger_type =
+                                            Self::reported_trigger(&source.tp_type);
+                                    }
+                                }
+                                if source.sl > 0.0 && source.sl_type.is_empty() {
+                                    source.sl_type.clone_from(&previous.sl_type);
+                                    if order.kind != OrderType::TakeProfit {
+                                        extra.sl_trigger_type =
+                                            Self::reported_trigger(&source.sl_type);
+                                    }
+                                }
+                            }
                             self.account.amend_fences.remove(&order.id);
                             self.account.source_writes += 1;
                             self.account
                                 .source_written
                                 .insert(order.id.clone(), self.account.source_writes);
-                            self.account
-                                .sources
-                                .insert(order.id.clone(), source.clone());
+                            self.account.sources.insert(order.id.clone(), source);
                             cx.store.upsert_order(order);
                         }
                     }
