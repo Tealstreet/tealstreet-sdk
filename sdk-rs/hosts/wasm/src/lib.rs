@@ -55,6 +55,7 @@ mod store_frames;
 use managed_http::{HttpPacket, HttpPhaseOut};
 
 trait AnyEngine {
+    fn background_read_admission(&mut self, _now: f64, _token: u32, _expires_at: f64) {}
     #[cfg(feature = "address-nonce")]
     fn has_started(&self) -> bool {
         false
@@ -369,6 +370,13 @@ impl<V: Venue> AnyEngine for Engine<V> {
     ) -> Result<(), &'static str> {
         Engine::apply_public_feed(self, now, update)
     }
+    fn background_read_admission(&mut self, now: f64, token: u32, expires_at: f64) {
+        Engine::handle(
+            self,
+            now,
+            Event::BackgroundReadAdmission { token, expires_at },
+        );
+    }
     fn start(&mut self, now: f64) {
         Engine::start(self, now);
     }
@@ -456,6 +464,13 @@ impl safe_cex_venues::Visit for Boxed {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ActionOut<'a> {
+    #[cfg(target_arch = "wasm32")]
+    BackgroundRead {
+        token: u32,
+        weight: u32,
+        url: &'a Option<String>,
+        core: bool,
+    },
     #[cfg(feature = "address-nonce")]
     RetireAddressSetup {
         task: u64,
@@ -662,6 +677,18 @@ fn encode(actions: &[Action]) -> String {
                 credential: *credential,
                 scope: *scope,
                 outcome: *outcome,
+            },
+            #[cfg(target_arch = "wasm32")]
+            Action::Notice(Notice::BackgroundRead {
+                token,
+                weight,
+                url,
+                core,
+            }) => ActionOut::BackgroundRead {
+                token: *token,
+                weight: *weight,
+                url,
+                core: *core,
             },
             Action::Notice(Notice::Deactivate) => ActionOut::Deactivate,
             Action::Notice(Notice::CommandError { command, message }) => ActionOut::CommandError {
@@ -1547,6 +1574,13 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = syncHostTime)]
     pub fn sync_host_time(&mut self, now: f64, utc: f64) -> bool {
         self.inner.sync_host_time(now, utc)
+    }
+
+    /// Issuance scheduling grants no network or mutation authority.
+    #[wasm_bindgen(js_name = backgroundReadAdmission)]
+    pub fn background_read_admission(&mut self, token: u32, expires_at: f64, now: f64) -> String {
+        self.inner.background_read_admission(now, token, expires_at);
+        self.flush()
     }
 
     pub fn start(&mut self, now: f64) -> String {

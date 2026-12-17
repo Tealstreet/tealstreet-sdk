@@ -12,6 +12,7 @@ import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import { prepareRecordedHttp } from '../__tests__/support/managedHttp';
 import { loadNodeEngine } from '../exchanges/rust/loadNodeEngine';
 import { FrameStore } from '../store/frameStore';
+import { withRequestsLog } from './requestsLog';
 
 const DEXES = ['xyz', 'flx', 'vntl', 'hyna', 'km', 'abcd', 'cash', 'para', 'mkts', 'io'];
 const hosts: EngineHost[] = [];
@@ -22,7 +23,7 @@ afterEach(async () => {
   await flushDatabase();
   vi.useRealTimers();
   vi.unstubAllGlobals();
-});
+}, 30_000);
 let pendingDatabaseTasks = 0;
 const flushDatabase = async () => {
   // Settle fake IDB's real tasks before advancing virtual deadlines; a fixed
@@ -54,9 +55,17 @@ const state = (account = 0, dex = '') => ({
   time: Date.now(),
 });
 
-it.each([0, 8000])(
-  'four cold engines yield to an explicit user amend and complete every private scope (%i ms role response)',
-  async (roleLatencyMs) => {
+it.each<[number, number, boolean, boolean]>([
+  [4, 0, false, true],
+  [4, 8000, false, true],
+  [8, 0, false, false],
+  [8, 0, true, false],
+  [8, 0, true, true],
+  [12, 0, false, false],
+  [12, 0, true, false],
+])(
+  '%i cold engines complete every private scope (%i ms role response; candle=%s; amend=%s)',
+  async (engineCount, roleLatencyMs, withCandle, withAmend) => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     vi.setSystemTime(1_000_000);
     vi.stubGlobal('indexedDB', new IDBFactory());
@@ -75,8 +84,8 @@ it.each([0, 8000])(
     const startedAt = Date.now();
     const stores: FrameStore[] = [];
     const events: EngineEvent[] = [];
-    const loadedAt = [0, 0, 0, 0];
-    const connectCounts = [0, 0, 0, 0];
+    const loadedAt = Array<number>(engineCount).fill(0);
+    const connectCounts = Array<number>(engineCount).fill(0);
     const sends: Array<{
       account: number;
       type: string;
@@ -90,11 +99,14 @@ it.each([0, 8000])(
     let amendIndex = 0;
     let amendResult: unknown;
     let amendError: unknown;
-    for (let account = 0; account < 4; account++) {
+    let candleError: unknown;
+    let candleDone = false;
+    for (let account = 0; account < engineCount; account++) {
       // Separate module state models account worker realms sharing only IndexedDB.
       vi.resetModules();
       const { createEngineTransport } = await import('./engine');
-      const key = account === 0 ? '0x7e5f4552091a69125d5dfcb7b8c2659029395bdf' : `0x${String(account + 1).repeat(40)}`;
+      const key =
+        account === 0 ? '0x7e5f4552091a69125d5dfcb7b8c2659029395bdf' : `0x${(account + 1).toString(16).repeat(40)}`;
       const store = new FrameStore();
       stores.push(store);
       const applier = store;
@@ -254,7 +266,11 @@ it.each([0, 8000])(
           };
         },
       };
-      const transport = createEngineTransport('hyperliquid', { key, secret: '' }, raw);
+      const transport = withRequestsLog(
+        createEngineTransport('hyperliquid', { key, secret: '' }, raw),
+        'hyperliquid',
+        () => undefined,
+      );
       transports.push(transport);
       const host = new EngineHost(
         new WasmEngine(
@@ -271,10 +287,54 @@ it.each([0, 8000])(
       hosts.push(host);
       host.start();
     }
-    for (let elapsed = 0; elapsed < 110_000; elapsed += 100) {
+    const { createEngineTransport } = await import('./engine');
+    const publicTransport = withCandle
+      ? createEngineTransport(
+          'hyperliquid',
+          { key: '', secret: '', publicDataOnly: true },
+          {
+            connect() {
+              throw new Error('Unexpected candle transport socket');
+            },
+            now: () => Date.now(),
+            setTimeout: (callback, ms) => setTimeout(callback, ms),
+            clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+            prepareHttp: prepareRecordedHttp,
+            async request() {
+              return { status: 200, headers: '', body: new TextEncoder().encode('[]') };
+            },
+          },
+        )
+      : undefined;
+    if (publicTransport) transports.push(publicTransport);
+    for (let elapsed = 0; elapsed < engineCount * 30_000; elapsed += 100) {
       await flushDatabase();
-      if (elapsed === 20_000) {
-        expect(completed.filter((row) => row.type === 'frontendOpenOrders').length).toBeLessThan(44);
+      if (withCandle && elapsed === 30_000) {
+        void publicTransport!
+          .request({
+            request: 9999,
+            method: 'POST',
+            url: 'https://api.hyperliquid.xyz/info',
+            headers: {},
+            body: JSON.stringify({
+              type: 'candleSnapshot',
+              req: { coin: 'BTC', interval: '1m', startTime: 0, endTime: 60_000 },
+            }),
+            timeoutMs: 2000,
+            readClass: 'bulk',
+            requestClass: 'read',
+          })
+          .then(
+            () => {
+              candleDone = true;
+            },
+            (error) => {
+              candleError = error;
+            },
+          );
+      }
+      if (withAmend && elapsed === 20_000) {
+        expect(completed.filter((row) => row.type === 'frontendOpenOrders').length).toBeLessThan(engineCount * 11);
         deliveries[0]({
           channel: 'orderUpdates',
           data: [
@@ -318,22 +378,28 @@ it.each([0, 8000])(
         ),
       );
       const ancillaryComplete = ['userFees', 'maxBuilderFee'].every(
-        (type) => completed.filter((row) => row.type === type).length === 4,
+        (type) => completed.filter((row) => row.type === type).length === engineCount,
       );
       if (allScopesRead && ancillaryComplete && stores.every((store) => Object.values(store.loaded).every(Boolean)))
         break;
     }
-    expect(connectCounts).toEqual([1, 1, 1, 1]);
-    const nextRead = sends[amendIndex];
-    expect(nextRead?.type).toBe('orderStatus');
-    expect(nextRead?.readClass).toBe('critical');
-    expect(nextRead!.at - amendAt!).toBeLessThan(1500);
-    expect(amendError).toBeUndefined();
-    expect(amendResult).toBeDefined();
+    if (withCandle) {
+      expect(candleError).toBeUndefined();
+      expect(candleDone).toBe(true);
+    }
+    expect(connectCounts).toEqual(Array(engineCount).fill(1));
+    if (withAmend) {
+      const nextRead = sends[amendIndex];
+      expect(nextRead?.type).toBe('orderStatus');
+      expect(nextRead?.readClass).toBe('critical');
+      expect(nextRead!.at - amendAt!).toBeLessThan(1500);
+      expect(amendError).toBeUndefined();
+      expect(amendResult).toBeDefined();
+    }
     expect(sends.length).toBeGreaterThan(0);
     expect(stores.map((store) => store.loaded)).toEqual(
       // Every private scope's census completed cleanly, so each account proves its positions.
-      Array.from({ length: 4 }, () => ({
+      Array.from({ length: engineCount }, () => ({
         markets: true,
         tickers: true,
         balance: true,
@@ -343,13 +409,13 @@ it.each([0, 8000])(
       })),
     );
     // The initial financial census may spend the critical reserve; fees and builder may not.
-    for (let account = 0; account < 4; account++) {
+    for (let account = 0; account < engineCount; account++) {
       for (const type of ['clearinghouseState', 'frontendOpenOrders']) {
         for (const dex of ['', ...DEXES]) {
           const first = sends.find((row) => row.account === account && row.type === type && row.dex === dex)!;
           expect(first.readClass, `${account}/${type}/${dex}`).toBe('reconciliation');
           const reply = completed.find((row) => row.account === account && row.type === type && row.dex === dex)!;
-          expect(reply.at, `${account}/${type}/${dex}`).toBeLessThan(60_000);
+          expect(reply.at, `${account}/${type}/${dex}`).toBeLessThan(engineCount * 30_000);
           const symbol = dex ? `${dex.toUpperCase()}|BTC-PERP` : 'BTC-PERP';
           if (type === 'clearinghouseState')
             expect(stores[account].positions.some((row) => row.symbol === symbol && row.contracts === 2)).toBe(true);
@@ -376,12 +442,12 @@ it.each([0, 8000])(
         ].includes(row.type),
     ))
       expect(row.readClass).toBe('normal');
-    expect(Math.max(...loadedAt)).toBeLessThan(roleLatencyMs + 10_000);
-    expect(Date.now() - startedAt).toBeLessThan(60_000);
-    expect(Math.max(...loadedAt)).toBeLessThan(60_000);
-    expect(stores.map((store) => store.balance.total)).toEqual([1000, 1001, 1002, 1003]);
+    if (engineCount === 4) expect(Math.max(...loadedAt)).toBeLessThan(roleLatencyMs + 10_000);
+    expect(Date.now() - startedAt).toBeLessThan(engineCount * 30_000);
+    expect(Math.max(...loadedAt)).toBeLessThan(engineCount * 30_000);
+    expect(stores.map((store) => store.balance.total)).toEqual(Array.from({ length: engineCount }, (_, i) => 1000 + i));
     expect(sends.filter((row) => row.type === 'metaAndAssetCtxs' || row.type === 'perpDexs')).toHaveLength(12);
-    for (let account = 0; account < 4; account++) {
+    for (let account = 0; account < engineCount; account++) {
       const sent = sends.filter((row) => row.account === account);
       expect(sent.filter((row) => row.type === 'userRole')).toHaveLength(1);
       expect(sent.filter((row) => row.type === 'userAbstraction')).toHaveLength(1);
@@ -392,6 +458,11 @@ it.each([0, 8000])(
           new Set(completed.filter((row) => row.account === account && row.type === type).map((row) => row.dex)),
         ).toEqual(new Set(['', ...DEXES]));
     }
-    expect(events.filter((event) => event.code === 'request.failed' || event.level === 'error')).toEqual([]);
+    expect(
+      events.filter(
+        (event) => event.code === 'http.request_failed' || event.code === 'request.failed' || event.level === 'error',
+      ),
+    ).toEqual([]);
   },
+  30_000,
 );

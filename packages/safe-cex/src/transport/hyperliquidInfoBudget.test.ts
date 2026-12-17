@@ -57,6 +57,100 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('background issuance before HTTP context creation', () => {
+  it('isolates staging quota failure from the physical admission storage', async () => {
+    vi.stubGlobal('indexedDB', factory);
+    const storage = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const owner = new budgetModule.HyperliquidInfoBudget(storage);
+    const controller = new AbortController();
+    const original = IDBObjectStore.prototype.put;
+    const put = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+      this: IDBObjectStore,
+      value,
+      key,
+    ) {
+      if (key === ORIGIN) expect(Object.hasOwn(value, 'issuance')).toBe(false);
+      if (typeof key === 'string' && key.startsWith('background-issuance:'))
+        throw new DOMException('fixture quota', 'QuotaExceededError');
+      return original.call(this, value, key!);
+    });
+    const pending = owner.backgroundIssuance(ORIGIN, 20, false, controller.signal).catch((error) => error);
+    try {
+      await flushDatabase();
+      const admission = await storage.update(ORIGIN, (_state, shared) => shared);
+      expect(admission).toBe(true);
+      await expect(admit(owner, ORIGIN, ORDERS, Date.now() + 1000, signal())).resolves.toBe(0);
+    } finally {
+      controller.abort();
+      await pending;
+      put.mockRestore();
+      await flushDatabase();
+    }
+  });
+
+  it('bounds shared slots, releases capacity, and leaves critical dispatch independent', async () => {
+    vi.stubGlobal('indexedDB', factory);
+    const controller = new AbortController();
+    const clients = Array.from({ length: 13 }, client);
+    const slots: Array<Awaited<ReturnType<HyperliquidInfoBudget['backgroundIssuance']>>> = [];
+    let waiting: Promise<void>[] = [];
+    let acquired = 0;
+    try {
+      waiting = clients.map((peer) =>
+        peer
+          .backgroundIssuance(ORIGIN, 2, false, controller.signal)
+          .then((slot) => {
+            slots.push(slot);
+            acquired++;
+          })
+          .catch((error) => {
+            if (!controller.signal.aborted) throw error;
+          }),
+      );
+      for (let i = 0; i < 30 && acquired < 12; i++) await flushDatabase();
+      expect(acquired).toBe(12);
+      await clients[0].response(ORIGIN, 200, '');
+      vi.setSystemTime(Date.now() + 86_400_000);
+      await vi.advanceTimersByTimeAsync(100);
+      await flushDatabase();
+      expect(acquired).toBe(12);
+      await expect(admit(clients[12], ORIGIN, ORDERS, Date.now() + 1000, signal())).resolves.toBe(0);
+      await slots.shift()!.release();
+      await vi.advanceTimersByTimeAsync(100);
+      await flushDatabase();
+      await Promise.all(waiting);
+      expect(acquired).toBe(13);
+    } finally {
+      controller.abort();
+      await Promise.all(waiting);
+      await Promise.all(slots.map((slot) => slot.release()));
+    }
+  });
+
+  it('waits for shared headroom without spending admission debt or another egress slot', async () => {
+    vi.stubGlobal('indexedDB', factory);
+    const owner = client();
+    await spend(owner, 780);
+    const controller = new AbortController();
+    let acquired = false;
+    const pending = client()
+      .backgroundIssuance(ORIGIN, 2, false, controller.signal)
+      .then((slot) => {
+        acquired = true;
+        return slot;
+      });
+    await flushDatabase();
+    expect(acquired).toBe(false);
+    const other = await client().backgroundIssuance('https://other.example', 2, false, signal());
+    await other.release();
+    await vi.advanceTimersByTimeAsync(1000);
+    await flushDatabase();
+    const slot = await pending;
+    expect(acquired).toBe(true);
+    await slot.release();
+  });
+});
+
 describe('unavailable shared storage', () => {
   // Supersedes d732927cb30's established-store refusal: the maintainer now prioritizes
   // chart availability with half-rate local admission after shared storage fails.

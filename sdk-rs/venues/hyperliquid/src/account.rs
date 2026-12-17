@@ -18,8 +18,8 @@ const UNREADABLE_ORDER: &str = "Hyperliquid returned an open order this account 
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 const ALL_DEXS: &str = "ALL_DEXS";
 const TRAILING_STOP_MARKET: &str = "Trailing Stop Market";
-// Four engines expose at most twelve ordinary 20-weight reads: 14.4 s of
-// refill, leaving margin inside an issued read's unchanged 20 s deadline.
+// Per-engine occupancy stays bounded; the browser host also coordinates
+// shared-egress slots and headroom before issuing a managed context.
 const MAX_BACKGROUND_READS: u8 = 3;
 
 /// What a state read did to the store, for the `readPositions` waiting on it.
@@ -188,6 +188,14 @@ impl QueuedRead {
                     ReadContinuation::Account(Request::Orders { .. })
                 ))
     }
+    fn needs_shared_issuance(&self) -> bool {
+        self.occupies_account_slot()
+            && self.priority != ReadPriority::Foreground
+            && !matches!(
+                &self.continuation,
+                ReadContinuation::Account(Request::Builder { startup: false })
+            )
+    }
     fn deadline(&self) -> Option<f64> {
         match &self.continuation {
             ReadContinuation::History(read) => Some(read.root().deadline()),
@@ -255,6 +263,10 @@ pub struct Account {
     read_weight: u32,
     reads: VecDeque<QueuedRead>,
     background_reads: u8,
+    coordinated_reads: bool,
+    admission_sequence: u32,
+    admission_waiting: Option<(u32, u32)>,
+    admission_ready: Option<(u32, f64, u32)>,
     pub refresh_timer: Option<TimerId>,
     spot_at: f64,
     spot_forced_at: Option<f64>,
@@ -542,6 +554,31 @@ impl Hyperliquid {
         self.account.read_weight = self.account.read_weight.saturating_add(rows.div_ceil(20));
         self.pump_reads(cx);
     }
+    pub(crate) fn background_read_admission(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        token: u32,
+        expires_at: f64,
+    ) {
+        if token == 0 {
+            self.account.coordinated_reads = cfg!(target_arch = "wasm32");
+        } else if self
+            .account
+            .admission_waiting
+            .is_some_and(|(waiting, _)| waiting == token)
+            && expires_at.is_finite()
+        {
+            let (_, weight) = self
+                .account
+                .admission_waiting
+                .take()
+                .expect("matched waiting issuance");
+            self.account.admission_ready = Some((token, expires_at, weight));
+            self.pump_reads(cx);
+        } else {
+            cx.background_read(token, 0, None, false);
+        }
+    }
     fn pump_reads(&mut self, cx: &mut Cx<'_, Pending>) {
         self.refill_read_weight(cx.now);
         while let Some(index) = self
@@ -585,6 +622,38 @@ impl Hyperliquid {
             let read = &self.account.reads[index];
             if self.account.read_weight.saturating_add(read.weight) > read.capacity() {
                 break;
+            }
+            let mut issuance = None;
+            if self.account.coordinated_reads && read.needs_shared_issuance() {
+                if let Some((token, until, weight)) = self.account.admission_ready
+                    && (until <= cx.now || weight != read.weight)
+                {
+                    self.account.admission_ready = None;
+                    cx.background_read(token, 0, None, false);
+                }
+                if self.account.admission_ready.is_none() {
+                    if self.account.admission_waiting.is_none() {
+                        self.account.admission_sequence = self
+                            .account
+                            .admission_sequence
+                            .checked_add(1)
+                            .expect("background issuance identity exhausted");
+                        let token = self.account.admission_sequence;
+                        self.account.admission_waiting = Some((token, read.weight));
+                        cx.background_read(
+                            token,
+                            read.weight,
+                            Some(format!("{}/info", self.rest())),
+                            read.priority == ReadPriority::Core,
+                        );
+                    }
+                    break;
+                }
+                issuance = self
+                    .account
+                    .admission_ready
+                    .take()
+                    .map(|(token, _, _)| token);
             }
             let read = self.account.reads.remove(index).unwrap();
             let read = match read {
@@ -687,9 +756,24 @@ impl Hyperliquid {
                 body,
                 continuation.pending(),
                 streamed.then_some(ArrayAt::Root),
-                background,
+                crate::BackgroundRead {
+                    account_slot: background,
+                    issuance,
+                },
                 read_class,
             );
+        }
+        if let Some((token, _, _)) = self.account.admission_ready.take() {
+            cx.background_read(token, 0, None, false);
+        }
+        if !self
+            .account
+            .reads
+            .iter()
+            .any(QueuedRead::needs_shared_issuance)
+            && let Some((token, _)) = self.account.admission_waiting.take()
+        {
+            cx.background_read(token, 0, None, false);
         }
         if !self.account.reads.is_empty() {
             let refill_at = self
@@ -725,7 +809,15 @@ impl Hyperliquid {
             }
         }
     }
-    pub(crate) fn finish_background_read(&mut self, cx: &mut Cx<'_, Pending>, background: bool) {
+    pub(crate) fn finish_background_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        background: bool,
+        issuance: Option<u32>,
+    ) {
+        if let Some(token) = issuance {
+            cx.background_read(token, 0, None, false);
+        }
         if background {
             debug_assert!(self.account.background_reads > 0);
             self.account.background_reads -= 1;
