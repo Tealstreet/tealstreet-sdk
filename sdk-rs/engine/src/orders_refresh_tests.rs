@@ -640,3 +640,23 @@ fn an_older_refusal_keeps_a_newer_asks_retry_available() {
     assert_eq!(refresh.landed(4, retry, eth_scope, None, &[], 0), None);
     assert!(refresh.start(retry + 10_000.).is_none());
 }
+
+#[test]
+fn due_symbol_retry_runs_before_disjoint_fresh_work() {
+    let mut refresh = super::OrdersRefresh::default();
+    let btc = Some(vec!["BTC".into()]);
+    let eth = Some(vec!["ETH".into()]);
+    refresh.demand(1, btc.clone(), 100.);
+    refresh.ask(2, eth.clone());
+    assert_eq!(refresh.start(100.), Some(btc));
+    assert_eq!(
+        refresh.landed(2, 100., OrderReadScope::Symbols(&["BTC"]), None, &[], 0),
+        None
+    );
+    assert_eq!(refresh.start(101.), Some(eth));
+    assert!(
+        refresh
+            .landed(2, 101., OrderReadScope::Symbols(&["ETH"]), None, &[], 0)
+            .is_some()
+    );
+}

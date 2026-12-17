@@ -645,6 +645,35 @@ describe('Rust frame recovery callers', () => {
     exchange.dispose();
   });
 
+  it.each(['rejected', 'refused'] as const)(
+    'retries a %s recovery snapshot after the book has repaired',
+    async (failure) => {
+      vi.useFakeTimers();
+      const store = new FrameStore();
+      const exchange = new BaseExchange('binance', { key: '', secret: '' }, store);
+      const request = vi.spyOn(exchange, 'callMethodInWorker');
+      if (failure === 'rejected') request.mockRejectedValueOnce(new Error('snapshot unavailable'));
+      else request.mockResolvedValueOnce(bundle(new ArrayBuffer(0)) as never);
+      request.mockResolvedValue(bundle(fixture({ total: 100, fills: 0 })) as never);
+      try {
+        expect(exchange.applyWorkerFrame(fixture({ bookDelta: true }))).toBe(false);
+        expect(exchange.applyWorkerFrame(fixture())).toBe(true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(request).toHaveBeenCalledOnce();
+        expect(store.needsOrdersProofSnapshot).toBe(true);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(store.balance.total).toBe(100);
+        expect(store.needsOrdersProofSnapshot).toBe(false);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(request).toHaveBeenCalledTimes(2);
+      } finally {
+        exchange.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('isolates main-thread listener errors from recovery and still emits later fills and sections', async () => {
     const exchange = new BaseExchange('binance', { key: '', secret: '' }, new FrameStore());
     const rpc = vi.spyOn(exchange, 'callMethodInWorker');
@@ -905,20 +934,24 @@ describe('Rust frame recovery callers', () => {
     receive(worker, new ArrayBuffer(0));
     receive(worker, new ArrayBuffer(0));
     expect(snapshot).toHaveBeenCalledTimes(2);
-    const recoveryClock = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    vi.useFakeTimers();
     const main = new BaseExchange('binance', { key: '', secret: '' }, new FrameStore());
     const rpc = vi
       .spyOn(main, 'callMethodInWorker')
       .mockRejectedValueOnce(new Error('worker unavailable'))
       .mockResolvedValue(bundle(fixture({ fills: 0 })) as never);
-    main.applyWorkerFrame(new ArrayBuffer(0));
-    await settle();
-    recoveryClock.mockReturnValue(1500);
-    main.applyWorkerFrame(new ArrayBuffer(0));
-    await settle();
-    expect(rpc).toHaveBeenCalledTimes(2);
-    worker.dispose();
-    main.dispose();
+    try {
+      main.applyWorkerFrame(new ArrayBuffer(0));
+      await vi.advanceTimersByTimeAsync(0);
+      main.applyWorkerFrame(new ArrayBuffer(0));
+      expect(rpc).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(rpc).toHaveBeenCalledTimes(2);
+    } finally {
+      worker.dispose();
+      main.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it('retains query-only leverage during worker-local book recovery without replaying original executions', () => {

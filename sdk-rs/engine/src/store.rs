@@ -1878,15 +1878,13 @@ impl Store {
             }
             for (token, account, symbols) in self.read_covers.causal_covers(self.clock) {
                 w.begin(section::ORDERS_READ_TOKEN);
-                let token = w.string(token);
-                w.u32(token);
+                w.proof_string(token);
                 w.u32(u32::from(account));
                 let mut symbols: Vec<_> = symbols.collect();
                 symbols.sort_unstable();
                 w.u32(symbols.len() as u32);
                 for symbol in symbols {
-                    let symbol = w.string(symbol);
-                    w.u32(symbol);
+                    w.proof_string(symbol);
                 }
                 w.end();
             }

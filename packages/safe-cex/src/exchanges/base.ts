@@ -2014,7 +2014,10 @@ export class BaseExchange implements Exchange {
       })
       .finally(() => {
         this.workerFrameRecoveryPending = false;
-        if (this.workerFrameRecoveryQueued) {
+        if (
+          this.workerFrameRecoveryQueued ||
+          (revision === this.workerFrameRecoveryRevision && applier.needsOrdersProofSnapshot)
+        ) {
           this.workerFrameRecoveryQueued = false;
           this.requestWorkerFrameRecovery();
         }

@@ -1968,16 +1968,18 @@ impl OrdersRefresh {
                 })
             })
         });
-        let (epoch, scope, retried) = if !retry_covers_pending && self.pending.is_some() {
-            let (epoch, scope) = self.pending.take().expect("checked above");
-            (epoch, scope, false)
-        } else {
-            if self.retry.as_ref().is_some_and(|(.., at)| *at > now) {
-                return None;
-            }
-            let (epoch, scope, _) = self.retry.take()?;
-            (epoch, scope, true)
-        };
+        let retry_due = self.retry.as_ref().is_some_and(|(.., at)| *at <= now);
+        let (epoch, scope, retried) =
+            if !retry_due && !retry_covers_pending && self.pending.is_some() {
+                let (epoch, scope) = self.pending.take().expect("checked above");
+                (epoch, scope, false)
+            } else {
+                if self.retry.as_ref().is_some_and(|(.., at)| *at > now) {
+                    return None;
+                }
+                let (epoch, scope, _) = self.retry.take()?;
+                (epoch, scope, true)
+            };
         self.in_flight = Some(RefreshRead {
             epoch,
             scope: scope.clone(),

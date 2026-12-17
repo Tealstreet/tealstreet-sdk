@@ -1094,7 +1094,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             .turn(|host| host.engine.snapshot_frame((host.clock)()).to_vec());
                         if let Some(frame) = frame {
                             let frame = self.decorate_store_frame(frame, true);
-                            let _ = reply.send(frame);
+                            let _ = reply.send(self.fit_snapshot(frame));
                         }
                     }
                     Some(Control::Books(symbols, reply)) => {
@@ -1145,8 +1145,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
         let snapshot = self
             .host
             .turn(|host| host.engine.snapshot_frame((host.clock)()).to_vec());
-        let snapshot =
-            snapshot.map(|frame| Arc::<[u8]>::from(self.decorate_store_frame(frame, true)));
+        let snapshot = snapshot.map(|frame| {
+            let frame = self.decorate_store_frame(frame, true);
+            Arc::<[u8]>::from(self.fit_snapshot(frame))
+        });
         self.execute();
         if let Some(snapshot) = snapshot
             && self.host.terminal.is_none()
@@ -1689,6 +1691,15 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
     }
 
+    fn fit_snapshot(&self, frame: Vec<u8>) -> Vec<u8> {
+        if frame.len() > self.config.max_frame_bytes
+            && let Some(trimmed) = safe_cex_engine::wire::without_orders_read_tokens(&frame)
+        {
+            return trimmed;
+        }
+        frame
+    }
+
     fn decorate_store_frame(&mut self, frame: Vec<u8>, snapshot: bool) -> Vec<u8> {
         let mut input = self.store_inputs.lock().unwrap();
         if input.account.is_empty() {
@@ -1800,7 +1811,16 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 }
             }
             Outgoing::Frame(frame) if frame.len() > self.config.max_frame_bytes => {
-                match segment_frame(&frame, self.config.max_frame_bytes) {
+                let limit = self.config.max_frame_bytes;
+                let segments = segment_frame(&frame, limit).or_else(|| {
+                    let trimmed = safe_cex_engine::wire::without_orders_read_tokens(&frame)?;
+                    if trimmed.len() <= limit {
+                        Some(vec![Arc::from(trimmed)])
+                    } else {
+                        segment_frame(&trimmed, limit)
+                    }
+                });
+                match segments {
                     Some(segments) => {
                         eprintln!(
                             "safe-cex native server: {}-byte frame exceeded the {}-byte limit; sent as {} frames",
@@ -3988,6 +4008,44 @@ mod tests {
         actor.broadcast(Outgoing::Frame(unsplittable.into()));
         assert!(actor.peers.is_empty());
         assert!(peers.iter().all(|(_, canceled)| *canceled.borrow()));
+    }
+
+    #[test]
+    fn oversized_proof_leaves_orders_deliverable() {
+        use safe_cex_engine::wire::{FrameWriter, section, sections};
+
+        let mut writer = FrameWriter::new(Vec::new(), 0.);
+        writer.begin(section::ORDERS);
+        let order = writer.string("order");
+        writer.u32(order);
+        writer.end();
+        writer.begin(section::ORDERS_READ);
+        writer.u32(0);
+        writer.end();
+        writer.begin(section::ORDERS_READ_TOKEN);
+        let token = writer.string("01234567-89ab-4def-8123-456789abcdef-000000000001");
+        writer.u32s([token, 1, 0]);
+        writer.end();
+        let frame = writer.finish();
+        let max = frame.len() - 8;
+        assert!(segment_frame(&frame, max).is_none());
+        let mut actor = stub_account(max);
+        let snapshot = actor.fit_snapshot(frame.clone());
+        assert!(snapshot.len() <= max);
+        let expected = vec![section::ORDERS, section::ORDERS_READ, section::STRINGS];
+        assert_eq!(
+            sections(&snapshot)
+                .map(|(kind, _)| kind)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let (mut frames, canceled) = peer(&mut actor, 1);
+        actor.broadcast(Outgoing::Frame(Arc::from(frame)));
+        let Ok(Outgoing::Frame(delta)) = frames.try_recv() else {
+            panic!("peer missed the orders delta");
+        };
+        assert_eq!(&*delta, snapshot);
+        assert!(!*canceled.borrow());
     }
 
     #[test]
