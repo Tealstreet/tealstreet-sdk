@@ -1572,6 +1572,15 @@ Sessions and resume (same semantics as today):
     accounts also support the staged `msg applySettings` action described above.
 - **Resume alias:** a used `resumeId` stays valid as an alias for 120s, which is `RESUME_ALIAS_MS`.
 - **Grace expiry:** parked accounts are disposed with the reason `no browser for 60s`, recorded in the order audit log. No browser is attached to tell, so when chases or TWAPs were running the registry keeps one notice per (user, account) and sends it as an `error` on that account's next init; it is dropped once delivered or after 24 hours.
+- **Builder-fee stops owe each parked session separately.** A fee retirement claims
+  its stop for every session parked on the retired account while the accounts lock
+  still publishes the successor, so a park that expires or a session that returns
+  before the retired host reports keeps its claim. Each resume ID holds its own
+  stops, one per retirement; a retirement never overwrites another's claim, and
+  one device hearing a stop costs no other device it. A stop is consumed only once
+  the recipient's output accepted every frame. A returning session carries what it
+  could not receive under its own resume ID, and a claim still awaiting the report
+  goes to that session's live output when the report arrives.
 - **Stop notices name their algo.** Every "Chase on X stopped: …" or "TWAP on X stopped: …" (live, break-glass, SIGTERM, grace expiry, failed signer) is its own `error`, `data: [message, {forceToast: true, algo: {kind: "chase"|"twap", id}}]`, where `id` is the algo's `activeChasers`/`activeTWAPs` row id, so the page dedupes exactly. Errors the page missed still arrive joined in one notice without `algo`.
 
 ## Remote signer (claude-4yjlw0)

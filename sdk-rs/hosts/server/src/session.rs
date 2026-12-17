@@ -681,16 +681,13 @@ impl Session {
                             // The verified init's own choice, not a later init's.
                             probe.init.server_notices_per_device == Some(true),
                         );
-                        if let Some(kept) = self.registry.take_notice(
-                            self.user(),
-                            self.joined[&completed.account_name].account.registry_name(),
-                            &self.joined[&completed.account_name].account.fingerprint,
+                        self.registry.deliver_notices(
+                            &self.joined[&completed.account_name].account,
                             self.identity.resume_from.as_deref(),
-                        ) {
-                            for frame in kept.frames(&completed.account_name) {
-                                out.send(frame);
-                            }
-                        }
+                            &self.resume_id,
+                            &out,
+                            &completed.account_name,
+                        );
                     } else {
                         stop_out.bind(&out.account(&completed.account_name));
                     }
@@ -1313,16 +1310,13 @@ impl Session {
             &out,
             init.server_notices_per_device == Some(true),
         );
-        if let Some(kept) = self.registry.take_notice(
-            self.user(),
-            account.registry_name(),
-            &account.fingerprint,
+        self.registry.deliver_notices(
+            &account,
             self.identity.resume_from.as_deref(),
-        ) {
-            for frame in kept.frames(&name) {
-                out.send(frame);
-            }
-        }
+            &self.resume_id,
+            &out,
+            &name,
+        );
     }
 
     pub async fn handle(&mut self, text: &str) -> Result<(), Close> {
@@ -1942,23 +1936,21 @@ impl Session {
                 }
                 // Algos stopped while no browser was attached: say why.
                 // Chases that ended while it was gone are told as their replayed ends.
-                if self.joined.contains_key(&init.account_name)
-                    && let Some(kept) = self.registry.take_notice(
-                        self.user(),
-                        self.joined[&init.account_name].account.registry_name(),
-                        &self.joined[&init.account_name].account.fingerprint,
+                if let Some(joined) = self.joined.get(&init.account_name) {
+                    for kept in self.registry.deliver_notices(
+                        &joined.account,
                         self.identity.resume_from.as_deref(),
-                    )
-                {
-                    Log::info(&format!(
-                        "algo stop notice {} to socket {}: {} ({} chase ends)",
-                        init.account_name,
-                        self.socket,
-                        kept.summary(),
-                        kept.ends.len()
-                    ));
-                    for frame in kept.frames(&init.account_name) {
-                        out.send(frame);
+                        &self.resume_id,
+                        &out,
+                        &init.account_name,
+                    ) {
+                        Log::info(&format!(
+                            "algo stop notice {} to socket {}: {} ({} chase ends)",
+                            init.account_name,
+                            self.socket,
+                            kept.summary(),
+                            kept.ends.len()
+                        ));
                     }
                 }
             }
