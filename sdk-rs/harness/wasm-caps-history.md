@@ -5173,3 +5173,23 @@ reserve and rounding up to a KiB sets the cap to 2,374,656 B.
 | module | measured B | previous cap B | new cap B | reserve B |
 | --- | ---: | ---: | ---: | ---: |
 | BloFin | 2364324 | 2361344 | 2374656 | 10332 |
+
+## 2026-12-17 — TEAL-755 combined WASM reserve (#4397)
+
+CI run 50009563303 built PR head
+`282932102322d8ed875b666da008de776a437c95` at merge ref
+`151cfcb02aed3ab7b0771b1db0f82667c1ed14bc`. Both jobs measured the
+optimized web and Node modules at 19,800,545 B with SHA-256
+`db692bbd65ba6f9f2ee7b0edcf705b8bbfb289c666bb5e9295d2ad36e2278240`.
+
+- [Combined consumers job 154156670129](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50009563303/job/154156670129) measured 19,800,545 B.
+- [Replay combined consumers job 154156670038](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50009563303/job/154156670038) measured 19,800,545 B.
+
+The maintainer approved the combined Rule 17 increase for the same BloFin
+protection changes. Adding the 10,240 B reserve and rounding up to a KiB sets
+the combined cap to 19,811,328 B. The previously approved BloFin family cap
+remains 2,374,656 B.
+
+| module | measured B | previous cap B | new cap B | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| Combined | 19800545 | 19794944 | 19811328 | 10783 |
