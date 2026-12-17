@@ -17,7 +17,7 @@ import {
   resolveEnforcedRiskAccount,
   withEnforcedRiskDefaults,
 } from '../../../../../packages/script-api-core/src/order/enforcedRiskSettings';
-import { bookOut, buildBook } from '../book';
+import { bookOut, buildBook, buildLegacyAutoStopBook } from '../book';
 import { genBook, genCandidate, genScene, rngOf } from '../generate';
 import { world } from './stubs/world';
 
@@ -347,7 +347,7 @@ const FAMILIES: Record<string, Family> = {
       });
       noteLegsOf(input, settle(input.mode, input.record, input.now));
       const decided = (opening.decideEnforcedRiskOpening as (...a: unknown[]) => Record<string, unknown>)(
-        buildBook(input.book as BookSpec),
+        buildLegacyAutoStopBook(input.book as BookSpec),
         input.candidate,
         input.gateMode,
         input.autoStopLoss,
