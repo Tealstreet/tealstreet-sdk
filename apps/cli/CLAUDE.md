@@ -302,6 +302,7 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   sharing a persisted id were both holder. Two labels of one venue account contend once (the first label).
 - **The gateway's answers name no claim, so they are credited strictly in order** (`answeredClaimAt`): an answer
   is never moved to a newer claim than the one it answered, and never falls back to the last claim. A
+  departed contender's claims stay queued, so a late answer to one is never credited to its replacement. A
   `lease.error` (it answers a claim without naming it), an answer with no claim, or a full claim queue make the
   order uncertain: every contender goes `pending` and the socket restarts, since no answer to an old socket's
   claim reaches a new one. A grant credited too late would outlive the gateway's.
@@ -319,13 +320,17 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   without its stop. It still writes only on current settings, waits up to 5 s for a running round
   (serialized with rounds; one that waited longer is refused and never runs later).
 - **The frozen max loss record follows the lease** (TEAL-726, as web's `frozenWriter`). The settings read carries
-  `enforcedRiskAutoStopFrozen`, and a route without it reads as not current, so nothing writes. A new grant
-  writes nothing until a settings read SENT after the grant has landed (`refreshEnforcedRiskSettingsSince`), and
-  that read's record is adopted for the account. From then on this process's own record leads for every account
-  it holds: a later read still carrying the old copy never overwrites it (`frozenFor`). After each round, and
-  after a pre-entry tighten, the CLI PATCHes the sides that differ (`writeAutoStopFrozen`), for the accounts it
-  holds or tightened only, so another device's freeze it has not read yet is never cleared. A failed write is
-  retried on the next run. Without this a device taking over froze again at its own balance and widened risk.
+  `enforcedRiskAutoStopFrozen`, and a route without it reads as not current, so nothing writes. **Settings requests
+  are numbered when sent, and answers are ordered by that number, never by clock**: an older answer never replaces
+  a newer one (frozen writes do not move the critical revision), a pushed revision and a `settings.resync` are
+  tracked apart, and a new grant writes nothing, and admits no opening, until an answer to a request sent after the
+  grant is installed (`requestEnforcedRiskReadAfterNow`, `enforcedRiskSettingsReadSeq`). **Changes are side by
+  side**: each round or tighten diffs the core's record before and after and queues the sides it changed, tagged
+  with the grant it ran under (`send` for a pre-entry tighten). A side whose grant ended is dropped, never sent, so
+  the next holder's freeze is never overwritten. One PATCH (`writeAutoStopFrozen`) is out at a time; sides changed
+  meanwhile go after it settles. The core's record is the stored one with the unconfirmed sides over it, so another
+  device's side on the same account stays; an acknowledged side is kept over it until a read sent after the write
+  is installed. No read resets the record while a round or tighten is running.
 - **Renews only on private-stream frames** (`privateStreamLive`); 10 s without one releases once and stops
   claiming until frames resume.
 - **REPL only.** `startAutoStop` is called from `startRepl` alone and `stopAutoStop` on both exits (it releases

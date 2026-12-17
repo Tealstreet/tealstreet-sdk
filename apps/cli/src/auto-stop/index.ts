@@ -12,9 +12,9 @@ import {
   noteEnforcedRiskRevisionPushed,
   noteEnforcedRiskSettingsResync,
   onEnforcedRiskSettingsChanged,
-  enforcedRiskSettingsReadSentAt,
+  enforcedRiskSettingsReadSeq,
   readEnforcedRiskSnapshot,
-  refreshEnforcedRiskSettingsSince,
+  requestEnforcedRiskReadAfterNow,
   writeAutoStopFrozen,
 } from '../enforced-risk-settings';
 import { loadBundledRustEngine, autoStopMaintainerClass } from '../rust-engine';
@@ -67,8 +67,8 @@ const build = (opts: AutoStopSessionOptions): Session => {
     readSettings: readEnforcedRiskSnapshot,
     settingsCurrent: () => enforcedRiskSettingsCurrent(),
     settingsBehindPush: enforcedRiskSettingsBehindPush,
-    settingsReadAt: enforcedRiskSettingsReadSentAt,
-    refreshSettings: () => void refreshEnforcedRiskSettingsSince(Date.now()),
+    settingsReadSeq: enforcedRiskSettingsReadSeq,
+    requestSettingsRead: requestEnforcedRiskReadAfterNow,
     persistFrozen: writeAutoStopFrozen,
     owner: () => getStorageOwner() ?? '',
     lifetime: () => epoch,

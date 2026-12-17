@@ -300,7 +300,7 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
     // even when this process lost track of it: the gateway releases only the device that holds it
     if (sendRelease) release(contender);
     if (contender.reported === 'holder') contender.events.onLost();
-    if (contenders.size === 0) pendingClaims.clear();
+    // its claims stay queued: their answers still arrive on this socket, and must not be credited to a later claim
   };
 
   return {

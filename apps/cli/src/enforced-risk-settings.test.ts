@@ -15,12 +15,13 @@ import {
   CRITICAL_BASE_HEADER,
   enforcedRiskSettingsCurrent,
   noteEnforcedRiskRevisionPushed,
+  noteEnforcedRiskSettingsResync,
   readEnforcedRiskSettings,
   readEnforcedRiskSnapshot,
   refreshEnforcedRiskSettings,
   refreshEnforcedRiskSettingsIfStale,
-  refreshEnforcedRiskSettingsSince,
-  enforcedRiskSettingsReadSentAt,
+  requestEnforcedRiskReadAfterNow,
+  enforcedRiskSettingsReadSeq,
   writeAutoStopFrozen,
   disableAutoStopLoss,
 } from './enforced-risk-settings';
@@ -137,14 +138,46 @@ describe('enforced risk setting', () => {
     let answer: (response: Response) => void = () => {};
     fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answer = resolve)));
     const older = refreshEnforcedRiskSettings();
-    const grantedAt = Date.now() + 1;
+    const target = requestEnforcedRiskReadAfterNow();
     fetchMock.mockResolvedValueOnce(Response.json(enabledBody));
-    const since = refreshEnforcedRiskSettingsSince(grantedAt);
     answer(Response.json(enabledBody));
     await older;
-    await since;
+    expect(enforcedRiskSettingsReadSeq()).toBeLessThan(target);
+    await vi.waitFor(() => expect(enforcedRiskSettingsReadSeq()).toBeGreaterThanOrEqual(target));
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(enforcedRiskSettingsReadSentAt()).toBeGreaterThanOrEqual(grantedAt - 1);
+  });
+
+  it('never replaces a newer read with an older answer under the same revision', async () => {
+    const frozen = { main: { BTCUSDT: { long: { value: 250, from: { kind: 'amount', value: 250 } } } } };
+    let answerPatch: (response: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answerPatch = resolve)));
+    const write = writeAutoStopFrozen({ main: { BTCUSDT: { long: null } } });
+    fetchMock.mockResolvedValueOnce(Response.json({ ...enabledBody, revision: 3, enforcedRiskAutoStopFrozen: frozen }));
+    await refreshEnforcedRiskSettings();
+    const installed = enforcedRiskSettingsReadSeq();
+    answerPatch(Response.json({ ...enabledBody, revision: 3, enforcedRiskAutoStopFrozen: {} }));
+    await write;
+    expect(readEnforcedRiskSnapshot()?.frozen).toEqual(frozen);
+    expect(enforcedRiskSettingsReadSeq()).toBe(installed);
+  });
+
+  it('stays behind a revision pushed while a resync read is out, until a read reaches it', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ ...enabledBody, revision: 6 }));
+    await refreshEnforcedRiskSettings();
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answer = resolve)));
+    noteEnforcedRiskSettingsResync();
+    noteEnforcedRiskRevisionPushed(8);
+    let answerNext: (response: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answerNext = resolve)));
+    answer(Response.json({ ...enabledBody, revision: 7 }));
+    await vi.waitFor(() => expect(readEnforcedRiskSnapshot()?.revision).toBe(7));
+    // the resync is answered, but revision 8 is not: no write may go out on 7
+    expect(enforcedRiskSettingsCurrent()).toBe(false);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    answerNext(Response.json({ ...enabledBody, revision: 8 }));
+    await vi.waitFor(() => expect(enforcedRiskSettingsCurrent()).toBe(true));
+    expect(readEnforcedRiskSnapshot()?.revision).toBe(8);
   });
 
   it('PATCHes only the frozen change and keeps the answer', async () => {

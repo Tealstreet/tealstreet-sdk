@@ -62,20 +62,27 @@ let parsed: { stored: Stored; settings: EnforcedRiskModeSettings } | null = null
 /** When the last read finished, either way: a command never waits on a read while one finished this recently. */
 let lastSettledAt = 0;
 let inFlight: Promise<void> | null = null;
-let inFlightStartedAt = 0;
-/** When the newest landed read was sent: Auto SL's lease holder prices only from a read sent after its grant. */
-let landedStartedAt = 0;
+/** Every request this module sends is numbered when it is sent; answers are ordered by it, never by clock. */
+let requestSeq = 0;
+/** The number of the request whose answer is installed: Auto SL's new lease holder prices only from one sent after
+ * its grant. */
+let installedSeq = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
-/** A revision the gateway pushed (or a resync, `Infinity`) that no landed read has caught up with yet. */
-let pushed: { revision: number; at: number } | null = null;
+/** The newest revision the gateway pushed that no landed read has caught up with yet, and the last request sent
+ * before the push. */
+let required: { revision: number; afterSeq: number } | null = null;
+/** A `settings.resync` (a revision may have been missed): the last request sent before it, which cannot answer it.
+ * Independent of `required`: a push arriving while a resync's read is out must still be caught up with. */
+let resyncAfterSeq: number | null = null;
 const changeListeners = new Set<() => void>();
 
 onStorageOwnerChange(() => {
   cached = null;
   parsed = null;
   lastSettledAt = 0;
-  landedStartedAt = 0;
-  pushed = null;
+  installedSeq = 0;
+  required = null;
+  resyncAfterSeq = null;
   // the previous user's read is discarded when it lands; the next command must start its own
   inFlight = null;
 });
@@ -188,14 +195,14 @@ export const onEnforcedRiskSettingsChanged = (listener: () => void): (() => void
 export const noteEnforcedRiskRevisionPushed = (revision: number): void => {
   const stored = load();
   if (stored?.revision !== undefined && stored.revision >= revision) return;
-  if (pushed && pushed.revision >= revision) return;
-  pushed = { revision, at: Date.now() };
+  if (required && required.revision >= revision) return;
+  required = { revision, afterSeq: requestSeq };
   void refreshEnforcedRiskSettings();
 };
 
 /** `settings.resync`: a revision may have been missed, so the next landed read is the first current one. */
 export const noteEnforcedRiskSettingsResync = (): void => {
-  pushed = { revision: Number.POSITIVE_INFINITY, at: Date.now() };
+  resyncAfterSeq = requestSeq;
   void refreshEnforcedRiskSettings();
 };
 
@@ -213,11 +220,11 @@ export const enforcedRiskSettingsCurrent = (now = Date.now()): boolean => {
     now - stored.readAt > ENFORCED_RISK_CURRENT_MS
   )
     return false;
-  return pushed === null;
+  return required === null && resyncAfterSeq === null;
 };
 
 /** A pushed revision (or a resync) no landed read has caught up with yet. */
-export const enforcedRiskSettingsBehindPush = (): boolean => pushed !== null;
+export const enforcedRiskSettingsBehindPush = (): boolean => required !== null || resyncAfterSeq !== null;
 
 let warnedEpoch: number | null = null;
 
@@ -225,10 +232,11 @@ export const __resetEnforcedRiskSettingsForTest = (): void => {
   cached = null;
   parsed = null;
   lastSettledAt = 0;
-  landedStartedAt = 0;
+  installedSeq = 0;
   inFlight = null;
   warnedEpoch = null;
-  pushed = null;
+  required = null;
+  resyncAfterSeq = null;
 };
 
 /**
@@ -242,27 +250,37 @@ const readFailed = (reason: string, epoch: number): void => {
   console.warn(`Enforced risk mode setting could not be read (${reason}); it is not enforced until a read succeeds.`);
 };
 
-/** A read that landed: it clears a pushed revision it caught up with, or any push older than the read itself. */
-const landed = (payload: EnforcedRiskPayload, startedAt: number): void => {
+/**
+ * A read that landed: it clears a pushed revision it caught up with, and a resync it was sent after. An answer sent
+ * before the one already installed never replaces it unless its revision is newer: frozen max loss writes do not
+ * move the revision, so a delayed older answer would otherwise undo a newer record under the same revision.
+ */
+const landed = (payload: EnforcedRiskPayload, seq: number): void => {
   const currentRevision = load()?.revision;
   if (currentRevision !== undefined && payload.revision !== undefined && payload.revision < currentRevision) return;
-  if (pushed) {
-    const caughtUp =
-      payload.revision !== undefined && Number.isFinite(pushed.revision)
-        ? payload.revision >= pushed.revision
-        : startedAt >= pushed.at;
-    if (caughtUp) pushed = null;
-  }
+  const newerRevision =
+    payload.revision !== undefined && (currentRevision === undefined || payload.revision > currentRevision);
+  if (seq < installedSeq && !newerRevision) return;
+  if (required && (payload.revision !== undefined ? payload.revision >= required.revision : seq > required.afterSeq))
+    required = null;
+  if (resyncAfterSeq !== null && seq > resyncAfterSeq) resyncAfterSeq = null;
+  // the installed answer's own number, so a takeover's freshness check reads the record actually in use
+  installedSeq = seq;
   save({ ...payload, readAt: Date.now() });
-  landedStartedAt = Math.max(landedStartedAt, startedAt);
 };
 
-export const enforcedRiskSettingsReadSentAt = (): number => landedStartedAt;
+/** The number of the request whose answer is installed (0 before any). */
+export const enforcedRiskSettingsReadSeq = (): number => installedSeq;
 
-/** A read sent at or after `at`: one already out that was sent earlier is waited for, then another is sent. */
-export async function refreshEnforcedRiskSettingsSince(at: number): Promise<void> {
-  if (inFlight && inFlightStartedAt < at) await inFlight;
-  await refreshEnforcedRiskSettings();
+/**
+ * Sends a read after every request already sent (after the one in flight, if any) and returns the lowest request
+ * number that answers it: an installed answer at or above it was sent after this call.
+ */
+export function requestEnforcedRiskReadAfterNow(): number {
+  const target = requestSeq + 1;
+  if (inFlight) void inFlight.finally(() => void refreshEnforcedRiskSettings());
+  else void refreshEnforcedRiskSettings();
+  return target;
 }
 
 /** One read from the server. A failure keeps the last good read; it never clears it. */
@@ -276,8 +294,7 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
     readFailed('your login has expired; run login', epoch);
     return Promise.resolve();
   }
-  const startedAt = Date.now();
-  inFlightStartedAt = startedAt;
+  const seq = ++requestSeq;
   const pending = (async () => {
     try {
       const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
@@ -291,7 +308,7 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
       if (!payload) return readFailed('the server answer was unreadable', epoch);
       // a login change while the read was out belongs to the previous user
       if (!isStorageSessionCurrent(epoch)) return;
-      landed(payload, startedAt);
+      landed(payload, seq);
     } catch (error) {
       readFailed(error instanceof Error ? error.message : String(error), epoch);
     }
@@ -300,7 +317,8 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
     if (!isStorageSessionCurrent(epoch)) return;
     lastSettledAt = Date.now();
     // a push that arrived while this read was out is answered by the next read, not the 20 s refresh
-    if (pushed && startedAt < pushed.at) void refreshEnforcedRiskSettings();
+    if ((required && seq <= required.afterSeq) || (resyncAfterSeq !== null && seq <= resyncAfterSeq))
+      void refreshEnforcedRiskSettings();
   });
   inFlight = pending;
   return pending;
@@ -335,7 +353,7 @@ export async function disableAutoStopLoss(): Promise<DisableAutoStopLossResult> 
       ok: false,
       message: 'Could not read the synced settings revision. Turn Auto SL off in the web or mobile app.',
     };
-  const startedAt = Date.now();
+  const seq = ++requestSeq;
   let response: Response;
   try {
     response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
@@ -389,7 +407,7 @@ export async function disableAutoStopLoss(): Promise<DisableAutoStopLossResult> 
       message: 'The server did not confirm Auto SL is off. Check "autosl status" or the app settings.',
     };
   }
-  landed(payload, startedAt);
+  landed(payload, seq);
   return { ok: true };
 }
 
@@ -402,7 +420,7 @@ export async function writeAutoStopFrozen(change: Record<string, unknown>): Prom
   const session = captureStorageSession();
   const token = getProxyTokenFromConfig();
   if (getAuthState().state !== 'signed_in' || !token) throw new Error('not signed in');
-  const startedAt = Date.now();
+  const seq = ++requestSeq;
   const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
     method: 'PATCH',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
@@ -413,7 +431,7 @@ export async function writeAutoStopFrozen(change: Record<string, unknown>): Prom
   if (!response.ok) throw new Error(`the server answered ${response.status}`);
   const payload = parseEnforcedRiskPayload(await response.json().catch(() => null));
   if (!session.isCurrent()) throw new Error('your login changed');
-  if (payload) landed(payload, startedAt);
+  if (payload) landed(payload, seq);
 }
 
 /** REPL only: keep the setting fresh in the background. Unref'd, so it never holds the process open. */

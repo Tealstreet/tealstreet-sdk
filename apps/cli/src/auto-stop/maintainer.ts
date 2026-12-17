@@ -54,6 +54,39 @@ const GRANT_READ_WAIT_MS = 1_000;
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+interface FrozenSideChange {
+  readonly account: string;
+  readonly symbol: string;
+  readonly side: string;
+  /** The side's new record; null removes it. */
+  readonly record: unknown;
+  readonly grant: number | 'send';
+  sent?: boolean;
+  /** Acknowledged: kept until the installed settings read is at least this request number (sent after the ack). */
+  ackedUntilSeq?: number;
+}
+
+const frozenKey = (account: string, symbol: string, side: string) => JSON.stringify([account, symbol, side]);
+
+/** Sets one side in a `{account: {symbol: {side: record}}}` record; null removes it, or is kept as null for a change. */
+const setFrozenSide = (
+  target: Record<string, unknown>,
+  account: string,
+  symbol: string,
+  side: string,
+  record: unknown,
+  keepNull = false,
+) => {
+  const accountRow = isPlainRecord(target[account]) ? { ...target[account] } : {};
+  const symbolRow = isPlainRecord(accountRow[symbol]) ? { ...accountRow[symbol] } : {};
+  if (record === null && !keepNull) delete symbolRow[side];
+  else symbolRow[side] = record;
+  if (Object.keys(symbolRow).length > 0) accountRow[symbol] = symbolRow;
+  else delete accountRow[symbol];
+  if (Object.keys(accountRow).length > 0) target[account] = accountRow;
+  else delete target[account];
+};
+
 /**
  * The frozen max loss sides that differ between the stored record and the one the maintainer holds, as the routes'
  * side-by-side change (`{account: {symbol: {long|short: record | null}}}`); undefined when none does.
@@ -113,10 +146,10 @@ export interface AutoStopDriverEnv {
   readonly warn: (text: string) => void;
   readonly info?: (text: string) => void;
   readonly now?: () => number;
-  /** When the stored settings read landed: a round under a new grant waits for one read after it. */
-  readonly settingsReadAt: () => number | undefined;
-  /** Start a settings read now (a grant asks for the server's frozen records before it prices a stop). */
-  readonly refreshSettings: () => void;
+  /** The number of the request whose settings answer is installed (`enforcedRiskSettingsReadSeq`). */
+  readonly settingsReadSeq: () => number;
+  /** Sends a settings read after every request already sent; returns the lowest request number that answers it. */
+  readonly requestSettingsRead: () => number;
   /** Store the frozen max loss sides this process's rounds changed (TEAL-726). */
   readonly persistFrozen: (change: Record<string, unknown>) => Promise<void>;
 }
@@ -131,8 +164,9 @@ interface Tracked {
   lastAction?: { text: string; at: number };
   /** Bumped on every grant and every loss: a round writes only under the grant it started with. */
   grants: number;
-  /** When the latest grant began: no round prices a stop until a settings read landed after it. */
-  grantedAt?: number;
+  /** Set by a grant: no round prices a stop, and no opening is admitted, until a settings answer at least this
+   * request number (a read sent after the grant) is installed. */
+  grantReadSeq?: number;
 }
 
 /** Where a run's writes go, and the rule each send must pass first. */
@@ -258,6 +292,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   let generation = 0;
   let unavailableWarned = false;
   let chain: Promise<void> = Promise.resolve();
+  /** Rounds and tightens in progress: their freezes are not captured yet, so no read may reset the core's record. */
+  let runningWork = 0;
   let syncTimer: ReturnType<typeof setInterval> | undefined;
   let roundTimer: ReturnType<typeof setInterval> | undefined;
   let running = false;
@@ -276,29 +312,113 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   };
 
   /**
-   * The frozen max loss record a core should hold (TEAL-726): the server's for every account, except one whose lease
-   * this process holds and has adopted since its grant. There its own record is the truth, persisted after each run,
-   * so a settings read still carrying the previous copy never undoes a freeze.
+   * The frozen max loss sides this process changed and the server has not confirmed (TEAL-726), one per
+   * account/symbol/side, latest wins. A round's change carries the grant it ran under and is dropped, never sent, once
+   * that grant ended; a pre-entry tighten's carries `send` (the sending device writes whatever its standing). An
+   * acknowledged change is kept until a settings read sent after the acknowledgement has landed.
    */
+  const frozenChanges = new Map<string, FrozenSideChange>();
+  let frozenSending: Promise<void> | undefined;
+  let frozenWarned = false;
+
+  /** The server's record with this process's unconfirmed sides over it, side by side: nothing else is overwritten. */
   const frozenFor = (stored: unknown): unknown => {
-    if (!core) return stored ?? null;
-    const own = core.frozen();
-    const merged: Record<string, unknown> = isPlainRecord(stored) ? { ...stored } : {};
-    for (const [name, entry] of tracked) {
-      if (!writable(entry) || entry.grantedAt !== undefined) continue;
-      if (isPlainRecord(own) && own[name] !== undefined) merged[name] = own[name];
-      else delete merged[name];
+    const readSeq = env.settingsReadSeq();
+    const merged = isPlainRecord(stored) ? structuredClone(stored) : {};
+    for (const [key, change] of frozenChanges) {
+      if (change.ackedUntilSeq !== undefined && readSeq >= change.ackedUntilSeq) {
+        frozenChanges.delete(key);
+        continue;
+      }
+      setFrozenSide(merged, change.account, change.symbol, change.side, change.record);
     }
     return merged;
   };
 
-  const ensureCore = (read: AutoStopSettingsRead): AutoStopCore | undefined => {
+  /** Records the sides a run changed, comparing the core's record before and after it. */
+  const captureFrozen = (before: unknown, after: unknown, grant: number | 'send') => {
+    const changed = frozenChange(before, after);
+    if (!changed) return;
+    for (const [account, symbols] of Object.entries(changed)) {
+      for (const [symbol, sides] of Object.entries(symbols as Record<string, Record<string, unknown>>)) {
+        for (const [side, record] of Object.entries(sides)) {
+          frozenChanges.set(frozenKey(account, symbol, side), { account, symbol, side, record, grant });
+        }
+      }
+    }
+  };
+
+  /** A round's change may be sent only while the grant it ran under is still this process's, adopted. */
+  const frozenSendable = (change: FrozenSideChange): boolean => {
+    if (change.grant === 'send') return true;
+    const entry = tracked.get(change.account);
+    return entry !== undefined && entry.grants === change.grant && entry.grantReadSeq === undefined && writable(entry);
+  };
+
+  /** One write at a time; changes made while it is out are sent after it settles, never dropped. */
+  const flushFrozen = (): void => {
+    if (frozenSending || !env.sessionCurrent()) return;
+    const batch: [string, FrozenSideChange][] = [];
+    for (const [key, change] of frozenChanges) {
+      if (change.sent || change.ackedUntilSeq !== undefined) continue;
+      if (!frozenSendable(change)) {
+        frozenChanges.delete(key);
+        continue;
+      }
+      batch.push([key, change]);
+    }
+    if (batch.length === 0) return;
+    const body: Record<string, unknown> = {};
+    for (const [, change] of batch) {
+      change.sent = true;
+      setFrozenSide(body, change.account, change.symbol, change.side, change.record, true);
+    }
+    const settled = (ok: boolean) => {
+      for (const [key, change] of batch) {
+        // a newer change to the side replaced this one while it was out: that one is sent next
+        if (frozenChanges.get(key) !== change) continue;
+        // a read sent after the write saw it: until one is installed, this change stays over the stored record
+        if (ok) change.ackedUntilSeq = env.requestSettingsRead();
+        else change.sent = false;
+      }
+    };
+    frozenSending = env
+      .persistFrozen(body)
+      .then(
+        () => {
+          frozenWarned = false;
+          settled(true);
+        },
+        (error: unknown) => {
+          settled(false);
+          if (frozenWarned) return;
+          frozenWarned = true;
+          env.warn(`Auto stop loss could not save its frozen max loss: ${errorMessage(error)}`);
+        },
+      )
+      .finally(() => {
+        frozenSending = undefined;
+        // a failed write waits for the next run; changes queued behind a good one go now
+        if (!frozenWarned) flushFrozen();
+      });
+  };
+
+  /** A grant began or ended: a round's unsent change under any earlier grant is never sent. */
+  const dropStaleFrozen = (account: string) => {
+    for (const [key, change] of frozenChanges)
+      if (change.account === account && change.grant !== 'send' && !change.sent && change.ackedUntilSeq === undefined)
+        frozenChanges.delete(key);
+  };
+
+  const ensureCore = (read: AutoStopSettingsRead, entering = false): AutoStopCore | undefined => {
     const shared = { mode: read.settings, owned: read.owned, excluded: read.excluded };
     const key = JSON.stringify(shared);
     if (core) {
-      const frozen = frozenFor(read.frozen);
-      if (key !== coreSettingsKey || JSON.stringify(frozen) !== JSON.stringify(core.frozen()))
+      // a run in progress applies the record at its start; one between runs follows the latest read
+      const frozen = runningWork === 0 || entering ? frozenFor(read.frozen) : undefined;
+      if (frozen !== undefined && JSON.stringify(frozen) !== JSON.stringify(core.frozen()))
         core.setSettings({ ...shared, frozen });
+      else if (key !== coreSettingsKey) core.setSettings(shared);
       coreSettingsKey = key;
       return core;
     }
@@ -321,38 +441,6 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     return core;
   };
 
-  /** One frozen record write at a time; the next run sends what is still different. */
-  let persisting: Promise<void> | undefined;
-  let persistWarned = false;
-  /** Only `accounts`' sides are sent: another device's freeze this core has not read yet is never cleared. */
-  const persistFrozen = (accounts: readonly string[]): void => {
-    if (!core || persisting || accounts.length === 0) return;
-    let change: Record<string, unknown> | undefined;
-    try {
-      const pick = (record: unknown) =>
-        Object.fromEntries(accounts.map((name) => [name, isPlainRecord(record) ? record[name] : undefined]));
-      change = frozenChange(pick(autoStopOn()?.frozen), pick(core.frozen()));
-    } catch {
-      return;
-    }
-    if (!change) return;
-    persisting = env
-      .persistFrozen(change)
-      .then(
-        () => {
-          persistWarned = false;
-        },
-        (error: unknown) => {
-          if (persistWarned) return;
-          persistWarned = true;
-          env.warn(`Auto stop loss could not save its frozen max loss: ${errorMessage(error)}`);
-        },
-      )
-      .finally(() => {
-        persisting = undefined;
-      });
-  };
-
   const retireCore = (): void => {
     generation++;
     try {
@@ -362,10 +450,19 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
     core = undefined;
     coreSettingsKey = '';
+    // a new core starts from the server's record; a change of the retired one may belong to another login
+    frozenChanges.clear();
   };
 
   const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
-    const run = chain.then(work);
+    const run = chain.then(async () => {
+      runningWork++;
+      try {
+        return await work();
+      } finally {
+        runningWork--;
+      }
+    });
     chain = run.then(
       () => undefined,
       () => undefined,
@@ -550,14 +647,16 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     const entry = tracked.get(name);
     if (!entry || !core || !writable(entry)) return;
     // a device taking the lease prices from the server's frozen records, not its own (TEAL-726)
-    if (entry.grantedAt !== undefined && (env.settingsReadAt() ?? 0) < entry.grantedAt) {
+    if (entry.grantReadSeq !== undefined && env.settingsReadSeq() < entry.grantReadSeq) {
       scheduleRound(name, GRANT_READ_WAIT_MS);
       return;
     }
     const read = autoStopOn();
-    // the read after the grant is adopted whole for this account, then this process's own record leads
-    if (!read || !ensureCore(read)) return;
-    entry.grantedAt = undefined;
+    // the read after the grant is the record this grant starts from
+    if (!read || !ensureCore(read, true)) return;
+    entry.grantReadSeq = undefined;
+    const grant = entry.grants;
+    const frozenBefore = core.frozen();
     let first: AutoStopStep;
     try {
       first = core.beginRound({
@@ -577,7 +676,9 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     } catch (error) {
       env.warn(`Auto stop loss could not check ${name}: ${errorMessage(error)}`);
     }
-    if (writable(entry)) persistFrozen([name]);
+    // under the grant this round started with only: a later holder's freeze is never overwritten by this one's
+    if (core) captureFrozen(frozenBefore, core.frozen(), grant);
+    flushFrozen();
   };
 
   function scheduleRound(name: string, delay = DEBOUNCE_MS): void {
@@ -643,12 +744,13 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     env.leases.contend(account.name, leaseKey, {
       onGranted: () => {
         tracking.grants++;
-        tracking.grantedAt = now();
-        env.refreshSettings();
+        dropStaleFrozen(account.name);
+        tracking.grantReadSeq = env.requestSettingsRead();
         scheduleRound(account.name, 0);
       },
       onLost: () => {
         tracking.grants++;
+        dropStaleFrozen(account.name);
       },
     });
   };
@@ -737,11 +839,21 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       kind: 'refused',
       message: 'Auto stop loss was turned off while this order waited. Send it again.',
     };
+    const takingOver = () => tracked.get(account)?.grantReadSeq !== undefined;
+    const takeover: CliAdmitOutcome = {
+      kind: 'refused',
+      message: 'Auto stop loss is taking over this account. Try again in a moment.',
+    };
     const work = enqueue(async (): Promise<{ applied: R } | undefined> => {
       if (state === 'gaveUp') return undefined;
       state = 'started';
       clearTimeout(timer);
       if (!stillOn()) return { applied: apply(turnedOff) };
+      // a takeover that has not read the previous holder's freeze would price and admit from an older one
+      if (takingOver()) return { applied: apply(takeover) };
+      const read = autoStopOn();
+      if (!read || !ensureCore(read, true)) return { applied: apply(turnedOff) };
+      const frozenBefore = core!.frozen();
       const begin = inputOf();
       const firstStep = core!.beginTighten({
         account,
@@ -755,6 +867,9 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         settingsBehindPush: env.settingsBehindPush?.() === true,
       });
       const last = await drive(target, firstStep, [symbol]);
+      // whatever the tighten ends in, a side it froze is the sending device's to record
+      if (core) captureFrozen(frozenBefore, core.frozen(), 'send');
+      flushFrozen();
       if (last.refused) return { applied: apply({ kind: 'refused', message: last.refused.text }) };
       // a tighten cut short never admits: the stop may not hold with the order
       if (last.truncated)
@@ -771,7 +886,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
             message: 'Your enforced risk settings are updating. Try again in a moment.',
           }),
         };
-      persistFrozen([account]);
+      if (takingOver()) return { applied: apply(takeover) };
       // read after the tighten and admitted in the same synchronous step as its reservation
       const input = inputOf();
       return { applied: apply(core!.admitOrder({ ...input, at: now() })) };

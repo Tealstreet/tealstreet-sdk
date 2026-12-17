@@ -171,13 +171,29 @@ const fakeCore = () => {
     side: 'long',
   });
   const core: AutoStopCore = {
-    setSettings: vi.fn(),
-    beginRound: vi.fn((): AutoStopStep => ({
-      send: { kind: 'placeStop', symbol: 'BTCUSDT', side: OrderSide.Sell, price: 59_000, amount: 0, reduceOnly: true },
-      symbol: 'BTCUSDT',
-      side: 'long',
-    })),
-    beginTighten: vi.fn(() => amend(59_500)),
+    // as the crate: a `frozen` given replaces the record, one left out keeps it
+    setSettings: vi.fn((settings) => {
+      if ('frozen' in settings) frozenHeld = structuredClone(settings.frozen);
+    }),
+    beginRound: vi.fn((): AutoStopStep => {
+      freezeInRun?.();
+      return {
+        send: {
+          kind: 'placeStop',
+          symbol: 'BTCUSDT',
+          side: OrderSide.Sell,
+          price: 59_000,
+          amount: 0,
+          reduceOnly: true,
+        },
+        symbol: 'BTCUSDT',
+        side: 'long',
+      };
+    }),
+    beginTighten: vi.fn(() => {
+      freezeInRun?.();
+      return amend(59_500);
+    }),
     resolve: vi.fn(({ result }): AutoStopStep => {
       results.push(result);
       if (result.kind !== 'done') return { finished: true };
@@ -186,7 +202,8 @@ const fakeCore = () => {
     active: vi.fn(() => true),
     admitOrder: vi.fn(() => admitted),
     takeEvents: vi.fn(() => []),
-    frozen: vi.fn(() => frozenHeld),
+    // a fresh copy each call, as the crate returns a parse of its record
+    frozen: vi.fn(() => structuredClone(frozenHeld)),
     free: vi.fn(),
   };
   return { core, results };
@@ -202,8 +219,13 @@ let autoStopLossOn: boolean;
 let accounts: () => { name: string; exchange: ExchangeLike; accountConfig: ExchangeAccountConfig }[];
 /** The core's frozen max loss record, the stored one, when settings were last read, and what was persisted. */
 let frozenHeld: unknown;
+/** What the crate freezes when a round or tighten begins. */
+let freezeInRun: (() => void) | undefined;
 let storedFrozen: unknown;
-let settingsReadAt: number | undefined;
+/** Settings requests sent and the number whose answer is installed; `holdReads` keeps new reads from landing. */
+let sentSeq: number;
+let readSeq: number;
+let holdReads: boolean;
 let refreshes: number;
 let persisted: Record<string, unknown>[];
 let persistFrozen: (change: Record<string, unknown>) => Promise<void>;
@@ -236,12 +258,26 @@ beforeEach(() => {
   autoStopLossOn = true;
   accounts = () => [{ name: 'main', exchange: venue.exchange, accountConfig }];
   frozenHeld = {};
+  freezeInRun = undefined;
   storedFrozen = {};
-  settingsReadAt = 0;
+  sentSeq = 0;
+  readSeq = 0;
+  holdReads = false;
   refreshes = 0;
   persisted = [];
+  // the server stores the change side by side, as the route does
   persistFrozen = async (change) => {
     persisted.push(change);
+    const next = structuredClone(storedFrozen ?? {}) as Record<string, Record<string, Record<string, unknown>>>;
+    for (const [account, symbols] of Object.entries(change as Record<string, Record<string, Record<string, unknown>>>))
+      for (const [symbol, sides] of Object.entries(symbols))
+        for (const [side, value] of Object.entries(sides)) {
+          next[account] ??= {};
+          next[account][symbol] ??= {};
+          if (value === null) delete next[account][symbol][side];
+          else next[account][symbol][side] = value;
+        }
+    storedFrozen = next;
   };
   leases = createAutoStopLeases({ gateway: gateway.socket, deviceId: () => CLI });
   driver = createAutoStopDriver({
@@ -255,11 +291,13 @@ beforeEach(() => {
       frozen: storedFrozen,
       plannedStops: {},
     }),
-    settingsReadAt: () => settingsReadAt,
+    settingsReadSeq: () => readSeq,
     // a read lands at once unless a test holds it
-    refreshSettings: () => {
+    requestSettingsRead: () => {
       refreshes++;
-      if (settingsReadAt !== undefined) settingsReadAt = Date.now();
+      const target = ++sentSeq;
+      if (!holdReads) readSeq = target;
+      return target;
     },
     persistFrozen: (change) => persistFrozen(change),
     settingsCurrent: () => settingsCurrent,
@@ -726,6 +764,22 @@ describe('Auto SL lease answers (review of #4355)', () => {
     lease.dispose();
   });
 
+  it("credits a departed contender's answer to its own claim, never to its replacement", async () => {
+    const gw = manualGateway();
+    const lease = createAutoStopLeases({ gateway: gw.socket, deviceId: () => CLI });
+    lease.contend('main', leaseKey, { onGranted: vi.fn(), onLost: vi.fn() });
+    await live(lease, 1_500);
+    // the account leaves and returns on the same socket while its first claims are unanswered
+    await vi.advanceTimersByTimeAsync(6_400);
+    lease.leave('main', false);
+    lease.contend('main', leaseKey, { onGranted: vi.fn(), onLost: vi.fn() });
+    await vi.advanceTimersByTimeAsync(200);
+    // the answer to the very first claim arrives: its 8 s grant is already over
+    gw.deliver({ type: 'lease.state', account: leaseKey, holder: CLI, expiresInMs: 8_000 });
+    expect(lease.standing('main')).not.toBe('holder');
+    lease.dispose();
+  });
+
   it('restarts the socket when an answer cannot be matched to its claim', async () => {
     const gw = manualGateway();
     const lease = createAutoStopLeases({ gateway: gw.socket, deviceId: () => CLI });
@@ -748,13 +802,14 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
       .at(-1)?.frozen;
 
   it('a new holder writes nothing until a settings read sent after its grant has landed', async () => {
-    settingsReadAt = undefined;
+    holdReads = true;
     driver.start();
     await run(3_000);
     expect(leases.standing('main')).toBe('holder');
     expect(refreshes).toBeGreaterThanOrEqual(1);
     expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
-    settingsReadAt = Date.now();
+    holdReads = false;
+    readSeq = ++sentSeq;
     await run(2_000);
     expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
   });
@@ -774,52 +829,139 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     expect(setBeforeWrite).toBeLessThan(vi.mocked(crate.core.beginRound).mock.invocationCallOrder.at(-1)!);
   });
 
-  it("keeps the holder's own freeze over an older stored copy, and stores it", async () => {
+  const freeze = (account: string, symbol: string, side: 'long' | 'short', value: unknown) => () => {
+    const all = (frozenHeld ?? {}) as Record<string, Record<string, Record<string, unknown>>>;
+    all[account] ??= {};
+    all[account][symbol] ??= {};
+    if (value === null) delete all[account][symbol][side];
+    else all[account][symbol][side] = value;
+    frozenHeld = all;
+  };
+
+  it('stores the side a round froze, and keeps it over a read that predates the write', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     driver.start();
     await run(2_000);
     await driver.idle();
-    // this holder's round froze a side; the server still has none
-    frozenHeld = { main: { BTCUSDT: { long: record(300) } } };
-    vi.mocked(crate.core.setSettings).mockClear();
+    // the read after the write is held: the installed one predates it
+    holdReads = true;
+    const stale = storedFrozen;
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
     venue.change();
     await run(2_000);
     await driver.idle();
     expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(300) } } }]);
-    // a settings read still carrying the older copy never replaced the holder's own record
-    expect(vi.mocked(crate.core.setSettings).mock.calls.some(([settings]) => 'frozen' in settings)).toBe(false);
+    // the installed read still has none; the next run keeps the change rather than reverting to it
+    const fresh = storedFrozen;
+    storedFrozen = stale;
+    freezeInRun = undefined;
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(300) } } });
+    // the read sent after the write lands with it, and the change is the stored record from then on
+    storedFrozen = fresh;
+    holdReads = false;
+    readSeq = sentSeq;
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(300) } } });
+    expect(persisted).toHaveLength(1);
   });
 
-  it("never sends a change for an account this process does not hold, so another device's freeze stays", async () => {
+  it("sends only the sides this process changed, so another device's side on the same account stays", async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     driver.start();
     await run(2_000);
     await driver.idle();
-    storedFrozen = { other: { ETHUSDT: { short: record(200) } } };
+    // another device recorded an ETH short on the same account, then this holder freezes BTC
+    storedFrozen = { main: { ETHUSDT: { short: record(200) } } };
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
     venue.change();
     await run(2_000);
     await driver.idle();
-    expect(persisted.every((change) => !('other' in change))).toBe(true);
+    expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(300) } } }]);
+    expect(frozenHeld).toEqual({ main: { ETHUSDT: { short: record(200) }, BTCUSDT: { long: record(300) } } });
+  });
+
+  it('coalesces changes made while a write is out and sends them after it settles', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes: Deferred<void>[] = [];
+    persistFrozen = (change) => {
+      persisted.push(change);
+      const next = deferred<void>();
+      writes.push(next);
+      return next.promise;
+    };
+    driver.start();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(persisted).toHaveLength(1);
+    // the side flattens while the first write is out
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', null);
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(persisted).toHaveLength(1);
+    writes[0].resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(300) } } }, { main: { BTCUSDT: { long: null } } }]);
+  });
+
+  it("drops a round's change once its grant ended, so the next holder's freeze is never overwritten", async () => {
+    // the first round freezes locally and its placement hangs; a browser takes the lease meanwhile
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
+    driver.start();
+    await run(2_000);
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+    gateway.claim(BROWSER, true, leaseKey, false);
+    await vi.advanceTimersByTimeAsync(LATENCY_MS + 1);
+    expect(leases.standing('main')).toBe('standby');
+    venue.placed[0].resolve(['stop-1']);
+    await runWhileBrowserRenews(4_000);
+    expect(persisted).toEqual([]);
+  });
+
+  it('refuses a pre-entry tighten while a takeover has not read the previous freeze', async () => {
+    holdReads = true;
+    driver.start();
+    await run(3_000);
+    expect(leases.standing('main')).toBe('holder');
+    const refused = await driver.tightenThenAdmit({
+      exchange: venue.exchange,
+      account: 'main',
+      inputOf: () => ({ order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {}, held: 0 }) as never,
+      apply: (outcome) => outcome,
+    });
+    expect(refused).toEqual({ kind: 'refused', message: expect.stringMatching(/taking over/) });
+    expect(crate.core.beginTighten).not.toHaveBeenCalled();
+    expect(crate.core.admitOrder).not.toHaveBeenCalled();
   });
 
   it('tries a failed write again on the next run', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
-    driver.start();
-    await run(2_000);
-    await driver.idle();
-    frozenHeld = { main: { BTCUSDT: { long: record(300) } } };
     let attempts = 0;
     persistFrozen = async () => {
       attempts++;
       throw new Error('the server answered 503');
     };
+    driver.start();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
     venue.change();
     await run(2_000);
     await driver.idle();
+    freezeInRun = undefined;
     venue.change();
     await run(2_000);
     await driver.idle();
-    expect(attempts).toBeGreaterThanOrEqual(2);
+    expect(attempts).toBe(2);
   });
 });
 
