@@ -298,10 +298,10 @@ pub struct OrderRow<'a> {
     pub tp_trigger_price: Option<Number>,
     #[serde(default, deserialize_with = "present_trigger_price")]
     pub sl_trigger_price: Option<Number>,
-    #[serde(default, deserialize_with = "nullable_number")]
-    pub tp_order_price: Number,
-    #[serde(default, deserialize_with = "nullable_number")]
-    pub sl_order_price: Number,
+    #[serde(default, deserialize_with = "present_nullable_number")]
+    pub tp_order_price: Option<Number>,
+    #[serde(default, deserialize_with = "present_nullable_number")]
+    pub sl_order_price: Option<Number>,
     #[serde(default)]
     pub reduce_only: Boolean,
 }

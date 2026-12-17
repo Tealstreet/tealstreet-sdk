@@ -1933,6 +1933,53 @@ fn protective_edit_publishes_and_caches_a_source_missing_from_the_original_order
     assert_eq!(stop_reference(&h), Some(StopTriggerType::MarkPrice));
 }
 
+fn refresh_native_stop(h: &mut Harness, fields: &str) {
+    fire_census(h);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","state":"live"{fields}}}]}}"#));
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+}
+
+#[test]
+fn native_census_can_clear_the_final_leg() {
+    for clear in ["null", "0"] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(&BRACKET_FRAME.replace(r#""tpTriggerPrice":"65000""#, r#""tpTriggerPrice":null"#));
+        assert!(h.e.store().order("500__stop_loss").is_some());
+        refresh_native_stop(&mut h, &format!(r#","slTriggerPrice":{clear}"#));
+        assert!(h.e.store().order("500__stop_loss").is_none());
+    }
+}
+
+#[test]
+fn native_census_retains_alias_and_rejects_conflicting_identity() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(&BRACKET_FRAME.replace(r#""tpslId":"500""#, r#""tpslId":"500","algoId":"A1""#));
+    refresh_native_stop(&mut h, r#","tpTriggerPrice":null,"slTriggerPrice":"55200""#);
+    assert_eq!(stored(&h, "500__stop_loss").price, 55200.0);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500"}]}"#);
+    refresh_native_stop(
+        &mut h,
+        r#","algoId":"wrong","tpTriggerPrice":null,"slTriggerPrice":"55400""#,
+    );
+    assert_eq!(stored(&h, "500__stop_loss").price, 55200.0);
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply("amend-tpsl", LIVE_RACE_ACK);
+    let detail = r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","algoId":"wrong","slTriggerPrice":"56000","slOrderPrice":"-1","slTriggerPriceType":"last","size":"4","state":"live"}]}"#;
+    for _ in 0..3 {
+        h.reply("orders-tpsl-pending", detail);
+        fire_next_timer(&mut h);
+    }
+    h.reply("orders-tpsl-history", detail);
+    assert!(!done(&h));
+    assert!(failure(&h).is_some());
+}
+
 #[test]
 fn attached_stop_census_preserves_unknown_prices_and_accepts_explicit_clear() {
     for (field, expected) in [
@@ -1955,6 +2002,18 @@ fn attached_stop_census_preserves_unknown_prices_and_accepts_explicit_clear() {
             expected,
             "{field}"
         );
+        if expected == Some(56000.0) {
+            amend(&mut h, OrderType::Limit, Some(61000.0), None);
+            h.reply("amend-order", LIVE_RACE_ACK);
+            every_read(
+                &mut h,
+                "order-detail",
+                200,
+                r#"{"code":"0","data":{"orderId":"12","price":"61000","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"56000","slOrderPrice":"55500","state":"live"}}"#,
+            );
+            assert!(!done(&h));
+            assert!(failure(&h).unwrap().message.contains("slOrderPrice"));
+        }
     }
 }
 

@@ -1214,7 +1214,7 @@ impl Blofin {
         cx: &Cx<'_, Pending>,
         row: &mut OrderRow<'_>,
         family: u8,
-    ) -> (Source, Vec<Order>) {
+    ) -> (Source, Vec<Order>, bool) {
         let mut source = Self::source(row);
         let prior = match family {
             0 => self.account.sources.get(row.order_id.as_ref()),
@@ -1225,35 +1225,44 @@ impl Blofin {
             }),
             _ => self.account.sources.get(row.algo_id.as_ref()),
         };
-        if let Some(prior) = prior.filter(|prior| {
-            source.same_native_order(prior)
-                && (source.algo_id.is_empty()
-                    || prior.algo_id.is_empty()
-                    || source.algo_id == prior.algo_id)
-        }) {
+        let mut cleared = false;
+        if let Some(prior) = prior.filter(|prior| source.same_native_order(prior)) {
+            if source.algo_id.is_empty() {
+                source.algo_id.clone_from(&prior.algo_id);
+            } else if !prior.algo_id.is_empty() && source.algo_id != prior.algo_id {
+                return (source, Vec::new(), false);
+            }
             let attachment = row.attach_algo_orders.first();
             if row.tp_trigger_price.is_none()
                 && attachment.and_then(|leg| leg.tp_trigger_price).is_none()
             {
                 source.tp = prior.tp;
-                if source.tp_order_price == 0.0 {
-                    source.tp_order_price = prior.tp_order_price;
-                }
             }
             if row.sl_trigger_price.is_none()
                 && attachment.and_then(|leg| leg.sl_trigger_price).is_none()
             {
                 source.sl = prior.sl;
-                if source.sl_order_price == 0.0 {
-                    source.sl_order_price = prior.sl_order_price;
-                }
             }
+            if row.tp_order_price.is_none()
+                && attachment.and_then(|leg| leg.tp_order_price).is_none()
+            {
+                source.tp_order_price = prior.tp_order_price;
+            }
+            if row.sl_order_price.is_none()
+                && attachment.and_then(|leg| leg.sl_order_price).is_none()
+            {
+                source.sl_order_price = prior.sl_order_price;
+            }
+            cleared = family == 1
+                && (prior.tp > 0.0 || prior.sl > 0.0)
+                && source.tp == 0.0
+                && source.sl == 0.0;
         }
         if family == 1 {
             row.tp_trigger_price = Some(Number(source.tp));
             row.sl_trigger_price = Some(Number(source.sl));
         }
-        (source, self.map_orders(cx, row))
+        (source, self.map_orders(cx, row), cleared)
     }
 
     #[inline(never)]
@@ -1298,16 +1307,8 @@ impl Blofin {
             },
             tp_reference_seq: 0,
             sl_reference_seq: 0,
-            tp_order_price: if o.tp_order_price.0 != 0.0 {
-                o.tp_order_price.0
-            } else {
-                tp_order_price
-            },
-            sl_order_price: if o.sl_order_price.0 != 0.0 {
-                o.sl_order_price.0
-            } else {
-                sl_order_price
-            },
+            tp_order_price: o.tp_order_price.map_or(tp_order_price, |price| price.0),
+            sl_order_price: o.sl_order_price.map_or(sl_order_price, |price| price.0),
         }
     }
     fn map_position(&self, cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> Option<Position> {
@@ -1554,7 +1555,7 @@ impl Blofin {
                     if last_cursor.is_empty() {
                         *failed = true;
                     }
-                    let (source, mapped) = self.census_order(cx, &mut o, *family);
+                    let (source, mapped, cleared) = self.census_order(cx, &mut o, *family);
                     let working = !matches!(
                         o.state.as_ref(),
                         "filled" | "effective" | "canceled" | "partially_canceled" | "order_failed"
@@ -1567,6 +1568,7 @@ impl Blofin {
                     // unsupported category or type) is still there: its stored copies
                     // stay, and the census proves nothing for its market.
                     if mapped.is_empty()
+                        && !cleared
                         && working
                         && let Some(symbol) = market
                     {
@@ -2321,18 +2323,6 @@ impl Blofin {
                     updated: Number,
                     #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
                     size: Option<Number>,
-                    #[serde(
-                        rename = "tpOrderPrice",
-                        default,
-                        deserialize_with = "crate::wire::present_nullable_number"
-                    )]
-                    tp_execution: Option<Number>,
-                    #[serde(
-                        rename = "slOrderPrice",
-                        default,
-                        deserialize_with = "crate::wire::present_nullable_number"
-                    )]
-                    sl_execution: Option<Number>,
                     #[serde(rename = "reduceOnly", default)]
                     reduce_only: Option<crate::wire::Boolean>,
                     #[serde(rename = "createTime", default)]
@@ -2356,8 +2346,6 @@ impl Blofin {
                             filled,
                             size,
                             reduce_only,
-                            tp_execution,
-                            sl_execution,
                         }) = serde_json::from_str::<StreamOrder<'_>>(raw.get())
                         else {
                             cx.notice(
@@ -2380,10 +2368,12 @@ impl Blofin {
                         let sl_price = row
                             .sl_trigger_price
                             .or_else(|| attachment.and_then(|leg| leg.sl_trigger_price));
-                        let tp_execution =
-                            tp_execution.or_else(|| attachment.and_then(|leg| leg.tp_order_price));
-                        let sl_execution =
-                            sl_execution.or_else(|| attachment.and_then(|leg| leg.sl_order_price));
+                        let tp_execution = row
+                            .tp_order_price
+                            .or_else(|| attachment.and_then(|leg| leg.tp_order_price));
+                        let sl_execution = row
+                            .sl_order_price
+                            .or_else(|| attachment.and_then(|leg| leg.sl_order_price));
                         let mut source = Self::source(&row);
                         source.tp = tp_price.unwrap_or_default().0;
                         source.sl = sl_price.unwrap_or_default().0;
