@@ -2041,13 +2041,17 @@ impl Registry {
             return;
         }
         let accounts = self.accounts.lock().unwrap();
+        let key = (account.user.clone(), account.registry_name().to_owned());
         if accounts
-            .get(&(account.user.clone(), account.registry_name().to_owned()))
+            .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, account))
         {
             let mut policy = account.builder_fee_policy.lock().unwrap();
             if policy.exempt == incoming.exempt {
                 *policy = policy.newest(incoming);
+                if let Some(bar) = self.delegated_bars.lock().unwrap().get_mut(&key) {
+                    bar.builder_fee_policy = bar.builder_fee_policy.newest(incoming);
+                }
             }
         }
     }
@@ -3735,7 +3739,9 @@ impl Registry {
         label: &str,
     ) -> Result<bool, String> {
         let key = (account.user.clone(), account.registry_name().to_owned());
+        let incoming = self.builder_fee_policy(holder);
         let told = {
+            let pending = self.pending_inits.lock().unwrap();
             let accounts = self.accounts.lock().unwrap();
             if !accounts
                 .get(&key)
@@ -3746,6 +3752,20 @@ impl Registry {
             if account.delegated().is_none() {
                 return Ok(false);
             }
+            let current = *account.builder_fee_policy.lock().unwrap();
+            let incoming = if incoming.confirmed() {
+                incoming
+            } else {
+                current
+            };
+            let observed = pending
+                .get(&key)
+                .filter(|entry| !entry.public_only)
+                .map_or(current, |entry| current.newest(entry.builder_fee_policy));
+            if current.exempt != incoming.exempt || !observed.accepts(incoming) {
+                return Err(STALE_BUILDER_FEE_POLICY.into());
+            }
+            let observed = observed.newest(incoming);
             let mut holders = account.holders.lock().unwrap();
             if holders.disposed
                 || account.handle.disposal_cause().is_some()
@@ -3761,7 +3781,7 @@ impl Registry {
                 key,
                 DelegatedBar {
                     until: tokio::time::Instant::now() + retention::DELEGATED_RETENTION,
-                    builder_fee_policy: *account.builder_fee_policy.lock().unwrap(),
+                    builder_fee_policy: observed,
                 },
             );
             holders.cancel_retention();

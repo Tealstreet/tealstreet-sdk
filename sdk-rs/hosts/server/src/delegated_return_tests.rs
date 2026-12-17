@@ -589,6 +589,45 @@ async fn delegated_release_keeps_the_builder_fee_watermark_until_successor_publi
         .await;
 }
 
+#[tokio::test]
+async fn in_place_cosigned_return_keeps_the_builder_fee_watermark_after_disposal() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let fixture = upgraded(&registry);
+            let account = &fixture.account;
+            let key = account.registry_name();
+            *account.builder_fee_policy.lock().unwrap() = BuilderFeePolicy::new(false, 30);
+            let _returning =
+                BuilderFeeExemptSocket::mark(&registry, 9, BuilderFeePolicy::new(false, 40));
+            let pending = registry
+                .begin_init_with_policy(
+                    "A",
+                    key,
+                    false,
+                    &account.fingerprint,
+                    None,
+                    BuilderFeePolicy::new(false, 45),
+                )
+                .unwrap();
+            let (returned, _) = cosigned_join(&registry, &init(true), 9).await;
+            assert!(Arc::ptr_eq(&returned.unwrap(), account));
+            drop(pending);
+            registry.dispose(account, Disposal::PageDisposed);
+            assert_eq!(registry.account_count(), 0);
+            let stale = registry.begin_init_with_policy(
+                "A",
+                key,
+                false,
+                &account.fingerprint,
+                None,
+                BuilderFeePolicy::new(true, 44),
+            );
+            assert_eq!(stale.err().as_deref(), Some(STALE_BUILDER_FEE_POLICY));
+        })
+        .await;
+}
+
 async fn assert_rebuild_on_release(exempt: bool) {
     tokio::task::LocalSet::new()
         .run_until(async {
