@@ -925,20 +925,22 @@ async fn cosigned_builder_fee_rebuild_leaves_resting_chaser_order_on_the_venue()
     let successor = joining.joined["acct"].account.clone();
     assert!(!Arc::ptr_eq(&successor, &old.account));
     assert!(successor.delegated().is_none());
-    tokio::time::timeout(ADMITTED_ACCOUNT_LOAD_TIMEOUT, async {
+    let mut stopped = false;
+    let mut open = false;
+    let loaded = tokio::time::timeout(ADMITTED_ACCOUNT_LOAD_TIMEOUT, async {
         loop {
-            if old.account.handle.read(|_| ()).await.is_none()
-                && successor
-                    .handle
-                    .read(|store| {
-                        store.orders().iter().any(|order| {
-                            order.id == "loopback-order"
-                                && order.status == safe_cex_engine::model::OrderStatus::Open
-                        })
+            stopped = old.account.handle.read(|_| ()).await.is_none();
+            open = successor
+                .handle
+                .read(|store| {
+                    store.orders().iter().any(|order| {
+                        order.id == "loopback-order"
+                            && order.status == safe_cex_engine::model::OrderStatus::Open
                     })
-                    .await
-                    == Some(true)
-            {
+                })
+                .await
+                == Some(true);
+            if stopped && open {
                 break;
             }
             tokio::select! {
@@ -958,8 +960,12 @@ async fn cosigned_builder_fee_rebuild_leaves_resting_chaser_order_on_the_venue()
             }
         }
     })
-    .await
-    .expect("retired actor stopped and successor loaded the resting order");
+    .await;
+    assert!(
+        loaded.is_ok(),
+        "retired actor stopped: {stopped}; successor sees open child: {open}; writes: {}",
+        f.private_writes.load(Ordering::SeqCst)
+    );
     assert_eq!(
         f.private_writes.load(Ordering::SeqCst),
         1,

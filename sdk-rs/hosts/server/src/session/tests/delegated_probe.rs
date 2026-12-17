@@ -117,12 +117,16 @@ async fn fixture_with_resting_orders(authenticate: bool, keep_orders: bool) -> F
             } else if uri.path().contains("account/info") {
                 json!({"unifiedMarginStatus":4,"marginMode":"REGULAR_MARGIN"})
             } else if keep_orders && uri.path() == "/v5/order/realtime" {
-                let order = orders.lock().unwrap().last().cloned();
+                let linear_usdt = uri.query().is_some_and(|query| {
+                    query.split('&').any(|part| part == "category=linear")
+                        && !query.split('&').any(|part| part.starts_with("settleCoin=") && part != "settleCoin=USDT")
+                });
+                let order = linear_usdt.then(|| orders.lock().unwrap().last().cloned()).flatten();
                 let rows: Vec<_> = order.into_iter().map(|order| json!({
                     "orderId":"loopback-order","orderLinkId":order["orderLinkId"],
                     "symbol":"BTCUSDT","orderType":"Limit","side":order["side"],
-                    "qty":order["qty"],"price":order["price"],"orderStatus":"New",
-                    "cumExecQty":"0","leavesQty":order["qty"],"createdTime":"1760342400000"
+                    "qty":"0.001","price":"59999","orderStatus":"New",
+                    "cumExecQty":"0","leavesQty":"0.001","createdTime":"1760342400000"
                 })).collect();
                 json!({"category":"linear","list":rows,"nextPageCursor":""})
             } else if uri.path().contains("position/list") {
