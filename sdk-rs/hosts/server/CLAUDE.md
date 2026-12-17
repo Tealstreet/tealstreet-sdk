@@ -779,6 +779,24 @@ field, and never log the token. Contract, env vars and delivery semantics:
 `DELEGATED_RETENTION.md` "Host notification lane".
 
 
+## Realtime events link (TEAL-653)
+
+`src/event_link.rs` is the box's end of REALTIME_EVENTS_v1 §7/§8: one WebSocket to
+the hub at the host-notify host's `/internal/events` (`TEALSTREET_EVENT_LINK_URL`
+overrides it, `off` turns it off; no host notify, no link), with the host-notify
+bearer and `X-Tealstreet-Box`. It sends `hello`, keeps `interest` leases (they
+outlive a reconnect and expire on their own), and for each watched owner reads every
+private account it holds, either mode, once a second (`TICK`); it sends a `positions`
+state frame at the lease's cadence, never faster than `slow`, and at once on a new
+epoch, a change of side, size or `loaded`, or T1 turning on. T1 goes only under a
+lease with `t1`. An owner with no router lease, a fenced one or one without an
+epoch yet sends nothing: per-account frames carry the lease's `ownerEpoch`. `loaded` is `positions_complete()`
+and is cleared by any leg that cannot prove flat, as `live_position` rules. Epochs are
+`box:boot:n`, `n` raised per account object and signing mode (`Epochs`). Gaps
+(`EventLink::report_gap`, for Phase 3's outbox) are kept one per epoch, widened
+in place and resent each link until acked. Frames are only the events crate's
+types; never add a field there that is not in it.
+
 ## DELEGATED reconnect resume
 
 AGT-54: a reconnect inside the 60-second resume grace re-attaches a parked

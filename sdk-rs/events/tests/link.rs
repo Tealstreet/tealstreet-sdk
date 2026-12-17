@@ -1,0 +1,490 @@
+//! The event link's frames (§7, §8): the box and the hub both compile these
+//! types, so each spelling is pinned here as JSON.
+use serde_json::json;
+use tealstreet_events::v1::{
+    AccountBody, AccountEventV1, AccountKind, AccountRef, BoxFrame, EventClass, EventMeta,
+    HubFrame, Interest, InterestTarget, Invalid, LinkGap, LinkRefusal, PositionRowT0,
+    PositionRowT1, PositionSide, PositionsT0, PositionsT1, Source, Stream, T1, Totals, V1,
+    event_id,
+};
+
+const OWNER: &str = "disrupt:auth0|user";
+
+fn digest() -> String {
+    "b".repeat(64)
+}
+
+fn account() -> AccountRef {
+    AccountRef {
+        digest: digest(),
+        venue: "bybit".into(),
+    }
+}
+
+fn positions(t1: T1<PositionsT1>) -> AccountEventV1 {
+    AccountEventV1 {
+        owner: OWNER.into(),
+        meta: EventMeta {
+            v: V1,
+            id: event_id(OWNER, &digest(), AccountKind::Positions, "k"),
+            class: EventClass::State,
+            account: Some(account()),
+            stream: Some(Stream {
+                epoch: Some("exchange-01.tokyo:3f0c:1".into()),
+                owner_epoch: Some(7),
+                seq: None,
+                as_of_seq: None,
+            }),
+            occurred_at: None,
+            observed_at: 1_765_800_000_000,
+            source: Source::Venue,
+            correlation: None,
+            causation: None,
+            replayed: false,
+            client_present: None,
+            collapse_key: None,
+        },
+        body: AccountBody::Positions {
+            t0: PositionsT0 {
+                loaded: true,
+                rows: vec![PositionRowT0 {
+                    symbol: "BTCUSDT".into(),
+                    side: PositionSide::Long,
+                    upnl_currency: Some("USDT".into()),
+                    size_currency: Some("BTC".into()),
+                }],
+                row_count: 1,
+            },
+            t1,
+        },
+        push: None,
+    }
+}
+
+fn amounts() -> PositionsT1 {
+    PositionsT1 {
+        rows: vec![PositionRowT1 {
+            size: Some(0.25),
+            entry_price: Some(100_000.0),
+            mark_price: Some(101_000.0),
+            upnl: Some(250.0),
+            liquidation_price: None,
+        }],
+        totals: Some(Totals {
+            upnl: Some(250.0),
+            currency: Some("USDT".into()),
+        }),
+    }
+}
+
+#[test]
+fn hello_names_box_boot_and_protocol() {
+    let hello = BoxFrame::Hello {
+        box_id: "exchange-01".into(),
+        boot: "3f0c9a1e-0000-4000-8000-000000000001".into(),
+        protocol: 1,
+    };
+    let wire = serde_json::to_value(&hello).unwrap();
+    assert_eq!(
+        wire,
+        json!({"type":"hello","box":"exchange-01","boot":"3f0c9a1e-0000-4000-8000-000000000001","protocol":1})
+    );
+    assert!(serde_json::from_value::<BoxFrame>(wire).unwrap() == hello);
+    hello.validate().unwrap();
+    let future = BoxFrame::Hello {
+        box_id: "exchange-01".into(),
+        boot: "b".into(),
+        protocol: 2,
+    };
+    assert_eq!(future.validate(), Err(Invalid::Bounds));
+}
+
+#[test]
+fn a_state_frame_carries_one_envelope_and_round_trips() {
+    for t1 in [T1::Absent, T1::Present(amounts())] {
+        let frame = BoxFrame::State {
+            envelope: Box::new(positions(t1)),
+        };
+        let wire = serde_json::to_value(&frame).unwrap();
+        assert_eq!(wire["type"], "state");
+        assert_eq!(
+            wire.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["envelope", "type"],
+            "§7: state {{envelope}}"
+        );
+        assert_eq!(wire["envelope"]["kind"], "positions");
+        assert_eq!(wire["envelope"]["stream"]["ownerEpoch"], 7);
+        assert_eq!(
+            wire["envelope"]["stream"]["epoch"],
+            "exchange-01.tokyo:3f0c:1"
+        );
+        assert!(serde_json::from_value::<BoxFrame>(wire).unwrap() == frame);
+        frame.validate().unwrap();
+    }
+    let wire = serde_json::to_value(BoxFrame::State {
+        envelope: Box::new(positions(T1::Absent)),
+    })
+    .unwrap();
+    assert!(
+        wire["envelope"].get("t1").is_none(),
+        "without T1 interest the amounts are absent"
+    );
+}
+
+fn state(event: AccountEventV1) -> BoxFrame {
+    BoxFrame::State {
+        envelope: Box::new(event),
+    }
+}
+
+#[test]
+fn a_state_frame_needs_its_stream_identity() {
+    let mut event = positions(T1::Absent);
+    event.meta.stream = None;
+    assert_eq!(
+        state(event).validate(),
+        Err(Invalid::Stream),
+        "every link frame says which epoch it is from"
+    );
+    let mut event = positions(T1::Absent);
+    event.meta.stream.as_mut().unwrap().epoch = None;
+    assert_eq!(state(event).validate(), Err(Invalid::Stream));
+    let mut event = positions(T1::Absent);
+    event.meta.stream.as_mut().unwrap().owner_epoch = None;
+    assert_eq!(
+        state(event).validate(),
+        Err(Invalid::Stream),
+        "a leased per-account stream names the lease's ownerEpoch"
+    );
+    for malformed in [
+        "box with space:3f0c:1",
+        "exchange-01:1",
+        "exchange-01:3f0c:1:2",
+        "exchange-01:3f0c:0",
+        "exchange-01:3f0c:x",
+        ":3f0c:1",
+        "exchange-01::1",
+    ] {
+        let mut event = positions(T1::Absent);
+        event.meta.stream.as_mut().unwrap().epoch = Some(malformed.into());
+        assert_eq!(state(event).validate(), Err(Invalid::Stream), "{malformed}");
+    }
+}
+
+#[test]
+fn the_structured_epoch_binds_the_link_not_every_v1_producer() {
+    // NX's delivery fixtures and other producers keep any v1 id as an epoch.
+    let mut event = positions(T1::Absent);
+    event.meta.stream.as_mut().unwrap().epoch = Some("box01-boot1-1".into());
+    event.validate().unwrap();
+    assert_eq!(state(event.clone()).validate(), Err(Invalid::Stream));
+    event.meta.class = EventClass::Transition;
+    let stream = event.meta.stream.as_mut().unwrap();
+    stream.seq = Some(1);
+    event.body = AccountBody::OrderCancelled {
+        t0: tealstreet_events::v1::OrderCancelledT0 {
+            symbol: "BTCUSDT".into(),
+            side: tealstreet_events::v1::OrderSide::Buy,
+            cause: tealstreet_events::v1::CancelCause::User,
+        },
+    };
+    event.validate().unwrap();
+    let batch = |event: AccountEventV1| BoxFrame::Events {
+        events: vec![event],
+    };
+    assert_eq!(batch(event.clone()).validate(), Err(Invalid::Stream));
+    event.meta.stream.as_mut().unwrap().epoch = Some("exchange-01:3f0c:1".into());
+    batch(event).validate().unwrap();
+}
+
+#[test]
+fn owner_epoch_is_an_explicit_key_even_when_null() {
+    let mut wire = serde_json::to_value(state(positions(T1::Absent))).unwrap();
+    wire["envelope"]["stream"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ownerEpoch");
+    assert!(serde_json::from_value::<BoxFrame>(wire.clone()).is_err());
+    wire["envelope"]["stream"]["ownerEpoch"] = json!(null);
+    let frame: BoxFrame = serde_json::from_value(wire).unwrap();
+    assert_eq!(frame.validate(), Err(Invalid::Stream));
+}
+
+#[test]
+fn an_owner_level_state_frame_may_send_a_null_owner_epoch() {
+    let algos = json!({"type":"state","envelope":{"owner":OWNER,"v":1,"id":"a".repeat(64),
+        "class":"state","account":null,"stream":{"ownerEpoch":null},"observedAt":1,
+        "source":"system","kind":"algos","t0":{"loaded":true,"ownerEpoch":null,"accounts":[]}}});
+    let frame: BoxFrame = serde_json::from_value(algos).unwrap();
+    frame.validate().unwrap();
+}
+
+#[test]
+fn an_unknown_kind_in_a_batch_does_not_refuse_its_siblings() {
+    let mut known = positions(T1::Absent);
+    known.meta.class = EventClass::Transition;
+    known.meta.stream = Some(Stream {
+        epoch: Some("exchange-01:3f0c:1".into()),
+        owner_epoch: Some(7),
+        seq: Some(1),
+        as_of_seq: None,
+    });
+    known.body = AccountBody::OrderCancelled {
+        t0: tealstreet_events::v1::OrderCancelledT0 {
+            symbol: "BTCUSDT".into(),
+            side: tealstreet_events::v1::OrderSide::Buy,
+            cause: tealstreet_events::v1::CancelCause::User,
+        },
+    };
+    let mut wire = serde_json::to_value(BoxFrame::Events {
+        events: vec![known.clone(), known],
+    })
+    .unwrap();
+    wire["events"][1]["kind"] = json!("order.future");
+    wire["events"][1]["t0"] = json!({"anything": true});
+    let frame: BoxFrame = serde_json::from_value(wire).unwrap();
+    frame.validate().unwrap();
+    let BoxFrame::Events { events } = frame else {
+        panic!("not events")
+    };
+    assert!(events[1].body == AccountBody::Unknown);
+}
+
+#[test]
+fn a_gap_names_its_span_and_is_keyed_by_its_revision() {
+    let gap = LinkGap::new(
+        OWNER,
+        account(),
+        "exchange-01:3f0c:1",
+        3,
+        5,
+        "outboxEvicted",
+        0,
+    );
+    let wire = serde_json::to_value(BoxFrame::Gap(gap.clone())).unwrap();
+    assert_eq!(
+        wire,
+        json!({"type":"gap","id":gap.id,"owner":OWNER,"account":{"digest":digest(),"venue":"bybit"},
+            "epoch":"exchange-01:3f0c:1","fromSeq":3,"toSeq":5,"reason":"outboxEvicted"})
+    );
+    assert!(serde_json::from_value::<BoxFrame>(wire).unwrap() == BoxFrame::Gap(gap.clone()));
+    BoxFrame::Gap(gap.clone()).validate().unwrap();
+    let widened = LinkGap::new(
+        OWNER,
+        account(),
+        "exchange-01:3f0c:1",
+        3,
+        9,
+        "outboxEvicted",
+        1,
+    );
+    assert_ne!(widened.id, gap.id, "a widened gap is a new revision to ack");
+    let mut backwards = gap.clone();
+    backwards.from_seq = 6;
+    assert_eq!(BoxFrame::Gap(backwards).validate(), Err(Invalid::Stream));
+    let mut free_text = gap;
+    free_text.reason = "the outbox was full".into();
+    assert_eq!(BoxFrame::Gap(free_text).validate(), Err(Invalid::Reason));
+}
+
+#[test]
+fn interest_names_owner_account_stream_cadence_t1_and_lease() {
+    let wire = json!({"type":"interest","owner":OWNER,"account":"*","stream":"positions",
+        "cadenceMs":60_000,"t1":true,"leaseMs":120_000});
+    let frame: HubFrame = serde_json::from_value(wire.clone()).unwrap();
+    let HubFrame::Interest(interest) = &frame else {
+        panic!("not interest")
+    };
+    assert_eq!(interest.owner, OWNER);
+    assert_eq!(interest.account, None, "`*`: every account the box holds");
+    assert_eq!(
+        interest.target,
+        InterestTarget::Stream(AccountKind::Positions)
+    );
+    assert_eq!(
+        (interest.cadence_ms, interest.t1, interest.lease_ms),
+        (60_000, true, 120_000)
+    );
+    frame.validate().unwrap();
+    assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+
+    let one = json!({"type":"interest","owner":OWNER,"account":digest(),"stream":"positions",
+        "cadenceMs":60_000,"t1":false,"leaseMs":0});
+    let frame: HubFrame = serde_json::from_value(one.clone()).unwrap();
+    let HubFrame::Interest(interest) = &frame else {
+        panic!("not interest")
+    };
+    assert_eq!(interest.account.as_deref(), Some(digest().as_str()));
+    frame.validate().unwrap();
+    assert_eq!(serde_json::to_value(&frame).unwrap(), one);
+}
+
+#[test]
+fn interest_may_name_transition_kinds_instead_of_a_stream() {
+    let wire = json!({"type":"interest","owner":OWNER,"account":"*","kinds":["fill","order.rejected"],
+        "cadenceMs":60_000,"t1":true,"leaseMs":120_000});
+    let frame: HubFrame = serde_json::from_value(wire.clone()).unwrap();
+    let HubFrame::Interest(interest) = &frame else {
+        panic!("not interest")
+    };
+    assert_eq!(
+        interest.target,
+        InterestTarget::Kinds(vec![AccountKind::Fill, AccountKind::OrderRejected])
+    );
+    frame.validate().unwrap();
+    assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    let neither = json!({"type":"interest","owner":OWNER,"account":"*",
+        "cadenceMs":60_000,"t1":true,"leaseMs":120_000});
+    assert!(serde_json::from_value::<HubFrame>(neither).is_err());
+    let both = json!({"type":"interest","owner":OWNER,"account":"*","stream":"positions",
+        "kinds":["fill"],"cadenceMs":60_000,"t1":true,"leaseMs":120_000});
+    assert!(
+        serde_json::from_value::<HubFrame>(both).is_err(),
+        "exactly one selector, never one silently winning"
+    );
+    for nulled in [
+        json!({"stream":"positions","kinds":null}),
+        json!({"kinds":["fill"],"stream":null}),
+        json!({"stream":null}),
+        json!({"kinds":null}),
+    ] {
+        let mut frame = json!({"type":"interest","owner":OWNER,"account":"*",
+            "cadenceMs":60_000,"t1":true,"leaseMs":120_000});
+        for (key, value) in nulled.as_object().unwrap() {
+            frame[key] = value.clone();
+        }
+        assert!(
+            serde_json::from_value::<HubFrame>(frame).is_err(),
+            "a null selector key is refused: {nulled}"
+        );
+    }
+    let additive = json!({"type":"interest","owner":OWNER,"account":"*","stream":"positions",
+        "cadenceMs":60_000,"t1":true,"leaseMs":120_000,"later":{"field":1}});
+    serde_json::from_value::<HubFrame>(additive)
+        .unwrap()
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn interest_outside_its_bounds_is_invalid() {
+    let base = Interest {
+        owner: OWNER.into(),
+        account: None,
+        target: InterestTarget::Stream(AccountKind::Positions),
+        cadence_ms: 60_000,
+        t1: false,
+        lease_ms: 120_000,
+    };
+    let check = |change: fn(&mut Interest), why| {
+        let mut interest = base.clone();
+        change(&mut interest);
+        assert_eq!(HubFrame::Interest(interest).validate(), Err(why));
+    };
+    check(
+        |i| i.target = InterestTarget::Stream(AccountKind::Fill),
+        Invalid::Class,
+    );
+    check(|i| i.target = InterestTarget::Kinds(vec![]), Invalid::Class);
+    check(
+        |i| i.target = InterestTarget::Kinds(vec![AccountKind::Positions]),
+        Invalid::Class,
+    );
+    check(|i| i.cadence_ms = 999, Invalid::Bounds);
+    check(|i| i.cadence_ms = 3_600_001, Invalid::Bounds);
+    check(|i| i.lease_ms = 120_001, Invalid::Bounds);
+    check(
+        |i| i.account = Some("not-a-digest".into()),
+        Invalid::Account,
+    );
+    check(|i| i.owner = String::new(), Invalid::Owner);
+    let wire = json!({"type":"interest","owner":OWNER,"account":"","stream":"positions",
+        "cadenceMs":60_000,"t1":false,"leaseMs":0});
+    let frame: HubFrame = serde_json::from_value(wire).unwrap();
+    assert_eq!(frame.validate(), Err(Invalid::Account));
+}
+
+#[test]
+fn ack_slow_and_unknown_hub_frames() {
+    let ack: HubFrame = serde_json::from_value(json!({"type":"ack","ids":["a".repeat(64)],
+        "refused":[{"id":"c".repeat(64),"reason":"notOwner"}]}))
+    .unwrap();
+    assert!(
+        ack == HubFrame::Ack {
+            ids: vec!["a".repeat(64)],
+            refused: vec![LinkRefusal {
+                id: "c".repeat(64),
+                reason: "notOwner".into(),
+            }],
+        }
+    );
+    ack.validate().unwrap();
+    let bare: HubFrame = serde_json::from_value(json!({"type":"ack","ids":[]})).unwrap();
+    assert!(
+        bare == HubFrame::Ack {
+            ids: vec![],
+            refused: vec![]
+        }
+    );
+    let slow: HubFrame =
+        serde_json::from_value(json!({"type":"slow","stateFloorMs":5_000})).unwrap();
+    assert!(
+        slow == HubFrame::Slow {
+            state_floor_ms: 5_000
+        }
+    );
+    slow.validate().unwrap();
+    assert_eq!(
+        HubFrame::Slow {
+            state_floor_ms: 3_600_001
+        }
+        .validate(),
+        Err(Invalid::Bounds)
+    );
+    let later: HubFrame =
+        serde_json::from_value(json!({"type":"replay","owner":OWNER,"fromMs":1,"toMs":2})).unwrap();
+    assert!(
+        later == HubFrame::Unknown,
+        "a frame this build does not know is ignored"
+    );
+}
+
+#[test]
+fn debug_never_prints_the_owner_or_an_amount() {
+    let frames = [
+        format!(
+            "{:?}",
+            BoxFrame::State {
+                envelope: Box::new(positions(T1::Present(amounts())))
+            }
+        ),
+        format!(
+            "{:?}",
+            BoxFrame::Gap(LinkGap::new(
+                OWNER,
+                account(),
+                "e:1",
+                1,
+                1,
+                "outboxEvicted",
+                0
+            ))
+        ),
+        format!(
+            "{:?}",
+            HubFrame::Interest(Interest {
+                owner: OWNER.into(),
+                account: Some(digest()),
+                target: InterestTarget::Stream(AccountKind::Positions),
+                cadence_ms: 60_000,
+                t1: true,
+                lease_ms: 120_000,
+            })
+        ),
+    ];
+    for text in frames {
+        assert!(!text.contains("auth0"), "{text}");
+        assert!(!text.contains("250"), "{text}");
+        assert!(!text.contains(&digest()), "{text}");
+    }
+}
