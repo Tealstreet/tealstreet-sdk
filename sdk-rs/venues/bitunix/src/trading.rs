@@ -1898,6 +1898,7 @@ impl BitunixFutures {
                 .active_position = Some(PositionWrite {
                 position_id: target.position_id.clone(),
                 overlap: overlapping,
+                awaiting_readback: false,
                 witness: None,
             });
             target.already_matched = self.account.native.values().any(|row| {
