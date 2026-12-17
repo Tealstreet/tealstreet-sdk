@@ -67,8 +67,8 @@ implementations, so nothing restates these types by hand.
   withdraws); naming both selectors, neither, or a selector as null does not
   parse. A link
   `state {envelope}` must carry `stream`, and a per-account one its `epoch`
-  (`box:boot:n`, `valid_epoch`) and a non-null `ownerEpoch`; `ownerEpoch` is
-  always a present key. The structured epoch binds only box-made link frames
+  (`box:boot:n`, `valid_epoch`) and a non-null `ownerEpoch` (missing reads
+  null). The structured epoch binds only box-made link frames
   (`state`, `gap`, an `events` batch); a v1 envelope elsewhere keeps any id
   as its epoch, as NX's fixtures send. An `events` batch skips kinds this build does not
   know rather than refusing their siblings (§6.6). A gap's
