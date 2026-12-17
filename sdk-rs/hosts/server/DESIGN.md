@@ -1535,7 +1535,11 @@ Account construction, from `init`:
      without refusing the init, and the engine sends the main code. COSIGNED and DELEGATED
      share this path; the box never looks the code up itself. The code is part of the
      account fingerprint (`extra`), so a device joining with a different code needs
-     apply-settings, as for `hyperliquidBuilder`.
+     apply-settings, as for `hyperliquidBuilder`;
+   - on `blofin`, a private init's optional `blofinBrokerId` (a referring affiliate's
+     BrokerID, TEAL-634) becomes `extra.blofinBrokerId` the same way when it is 1-32
+     ASCII alphanumerics; the engine sends it as the payload `brokerId` and keeps our
+     `clientOrderId` prefix. Fingerprinted the same way.
 3. Get the routing plan from m26ps4's `resolve_routing_plan`. Build `NetworkTransport::with_routing(plan, token_provider)`. `token_provider` returns the socket's current `proxyToken`; after a resume it returns the new socket's token.
 4. Register the account on an account thread, join this socket, and send a snapshot frame.
 

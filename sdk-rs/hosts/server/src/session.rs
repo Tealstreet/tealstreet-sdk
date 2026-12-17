@@ -4051,6 +4051,7 @@ pub fn unauthenticated_init_refusal(init: &InitPayload) -> Option<&'static str> 
         init.enable_inverse_markets.is_some(),
         init.enable_option_markets.is_some(),
         init.okx_broker_id.is_some(),
+        init.blofin_broker_id.is_some(),
     ];
     present
         .contains(&true)

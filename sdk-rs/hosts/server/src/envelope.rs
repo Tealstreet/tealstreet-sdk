@@ -110,6 +110,14 @@ pub struct InitPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub okx_broker_id: Option<String>,
+    /// The client's BloFin BrokerID (a referring affiliate's, TEAL-634), untrusted the
+    /// same way: `engine_options` sends only a valid one, on BloFin.
+    #[serde(
+        default,
+        deserialize_with = "lenient_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub blofin_broker_id: Option<String>,
     /// Diagnostics only; excluded from the init fingerprint.
     #[serde(skip_serializing)]
     pub verbose: Option<bool>,

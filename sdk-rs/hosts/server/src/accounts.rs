@@ -1408,6 +1408,7 @@ const BYBIT_SITE_VENUES: [&str; 3] = ["bybit", "bybitinverse", "bybitspot"];
 /// builder with every account's init, whatever its venue.
 const HYPERLIQUID_VENUES: [&str; 2] = ["hyperliquid", "hyperliquidspot"];
 const OKX_VENUES: [&str; 4] = ["okx", "okxeu", "okxdemo", "okxeudemo"];
+const BLOFIN_VENUES: [&str; 1] = ["blofin"];
 
 /// A Bybit site on another venue would change nothing the browser engine does,
 /// so the init is refused rather than trusted to route.
@@ -1574,6 +1575,17 @@ pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
         && OKX_VENUES.contains(&init.exchange_name.as_str())
     {
         options.insert("extra".into(), json!({ "okxBrokerId": code }));
+    }
+    // A referring affiliate's BloFin BrokerID (TEAL-634), as the page's
+    // `extra.blofinBrokerId`; anything invalid stays off and the engine sends ours.
+    if let Some(id) = init
+        .blofin_broker_id
+        .as_ref()
+        .filter(|id| valid_blofin_broker_id(id))
+        && !public_only
+        && BLOFIN_VENUES.contains(&init.exchange_name.as_str())
+    {
+        options.insert("extra".into(), json!({ "blofinBrokerId": id }));
     }
     // Lighter promotes a failing direct socket to read-only, never a routed one.
     if init.exchange_name.starts_with("lighter") && init.tealstreet_ws_route == Some(true) {
@@ -1760,6 +1772,11 @@ pub fn prepare(
 /// OKX takes `tag` as 1-16 ASCII alphanumerics; the venue crate checks the same again.
 fn valid_okx_broker_code(code: &str) -> bool {
     (1..=16).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// A BloFin BrokerID: 1-32 ASCII alphanumerics; the venue crate checks the same again.
+fn valid_blofin_broker_id(id: &str) -> bool {
+    (1..=32).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 fn usable_builder(builder: &crate::envelope::HyperliquidBuilder) -> bool {
@@ -7131,6 +7148,87 @@ pub(crate) mod tests {
                 "{venue}"
             );
         }
+    }
+
+    const BLOFIN_BROKER: &str = "AffiliateBroker02";
+
+    fn blofin_init(venue: &str, broker: &str) -> InitPayload {
+        let frame = format!(
+            r#"{{"t":"init","d":{{"accountName":"a","exchangeName":"{venue}","key":"blofin-key","passphrase":"blofin-pass"{broker}}}}}"#
+        );
+        match serde_json::from_str::<crate::envelope::Inbound>(&frame).unwrap() {
+            crate::envelope::Inbound::Init(init) => *init,
+            _ => panic!("not an init"),
+        }
+    }
+
+    // TEAL-634: a referred user's BloFin BrokerID reaches the hosted engine.
+    #[test]
+    fn a_valid_blofin_broker_id_reaches_the_blofin_engine_options() {
+        let init = blofin_init("blofin", &format!(r#","blofinBrokerId":"{BLOFIN_BROKER}""#));
+        let native: safe_cex_venues::EngineOptions =
+            serde_json::from_value(engine_options(&init, false)).unwrap();
+        assert_eq!(
+            native
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.blofin_broker_id.as_deref()),
+            Some(BLOFIN_BROKER)
+        );
+        let cosigned = prepare(&init, false, Some(SignerLink::new(8, Arc::new(|_| true))))
+            .unwrap()
+            .options;
+        let cosigned: Value = serde_json::from_str(&cosigned).unwrap();
+        assert_eq!(cosigned["extra"], json!({"blofinBrokerId": BLOFIN_BROKER}));
+        assert_eq!(cosigned["brokerAttribution"], true);
+    }
+
+    #[test]
+    fn an_invalid_absent_or_off_venue_blofin_broker_id_is_never_sent() {
+        let absent = blofin_init("blofin", "");
+        let too_long = format!(r#","blofinBrokerId":"{}""#, "A".repeat(33));
+        for broker in [
+            "",
+            r#","blofinBrokerId":null"#,
+            r#","blofinBrokerId":"""#,
+            r#","blofinBrokerId":"has space""#,
+            r#","blofinBrokerId":"a-b""#,
+            r#","blofinBrokerId":42"#,
+            too_long.as_str(),
+        ] {
+            let init = blofin_init("blofin", broker);
+            assert!(
+                engine_options(&init, false).get("extra").is_none(),
+                "{broker}"
+            );
+            assert_eq!(init.fingerprint(), absent.fingerprint(), "{broker}");
+        }
+        let id = format!(r#","blofinBrokerId":"{BLOFIN_BROKER}""#);
+        assert!(
+            engine_options(&blofin_init("blofin", &id), true)
+                .get("extra")
+                .is_none()
+        );
+        for venue in ["okx", "bybit", "binance"] {
+            assert!(
+                engine_options(&blofin_init(venue, &id), false)
+                    .get("extra")
+                    .is_none(),
+                "{venue}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_blofin_broker_id_is_a_settings_change() {
+        let assigned = blofin_init("blofin", &format!(r#","blofinBrokerId":"{BLOFIN_BROKER}""#));
+        assert_eq!(
+            differing_fields(
+                &blofin_init("blofin", "").fingerprint(),
+                &assigned.fingerprint()
+            ),
+            ["extra"]
+        );
     }
 
     #[test]
