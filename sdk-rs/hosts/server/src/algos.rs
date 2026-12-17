@@ -217,6 +217,8 @@ enum AlgoHostLifetime {
 struct AlgoHostExit {
     running: Arc<Running>,
     handle: Option<AccountHandle>,
+    link: Option<Arc<safe_cex_remote_signer::SignerLink>>,
+    final_chases: Option<Box<dyn Fn() -> Vec<ActiveChaser>>>,
     final_twaps: Option<Box<dyn Fn() -> Vec<Value>>>,
     name: String,
 }
@@ -230,8 +232,13 @@ impl Drop for AlgoHostExit {
             .map(|snapshot| snapshot())
             .unwrap_or_default();
         self.running.finish_release_handover(&twaps);
+        let chases = self
+            .final_chases
+            .as_ref()
+            .map(|snapshot| snapshot())
+            .unwrap_or_default();
         self.running.publish_fee_stop(fee_stop_output(
-            &[],
+            &chases,
             &twaps,
             &AlgoStore::default(),
             &self.name,
@@ -239,7 +246,8 @@ impl Drop for AlgoHostExit {
         if self.running.algo_commands_fenced()
             && let Some(handle) = &self.handle
         {
-            self.running.dispose_fee_engine(handle);
+            self.running
+                .dispose_fee_engine(handle, self.link.as_deref());
         }
     }
 }
@@ -398,10 +406,17 @@ impl Running {
         }
     }
 
-    pub(crate) fn dispose_fee_engine(&self, handle: &AccountHandle) {
+    pub(crate) fn dispose_fee_engine(
+        &self,
+        handle: &AccountHandle,
+        link: Option<&safe_cex_remote_signer::SignerLink>,
+    ) {
         let mut handover = self.release_handover.lock().unwrap();
         if !handover.engine_disposed {
             handover.engine_disposed = true;
+            if let Some(link) = link {
+                link.mark_unavailable();
+            }
             handle.dispose();
         }
     }
@@ -1779,6 +1794,8 @@ pub(crate) fn run_with_identity(
     let exit = AlgoHostExit {
         running: running.clone(),
         handle: Some(handle.clone()),
+        link: link_signer.clone(),
+        final_chases: None,
         final_twaps: None,
         name: who.account.clone(),
     };
@@ -1828,10 +1845,7 @@ async fn run_algo_host(
             who.account
         ));
         if take_queued_fee_disposal(&mut inbox).is_some() || running.algo_commands_fenced() {
-            running.dispose_fee_engine(&handle);
-            if let Some(signer) = &link_signer {
-                signer.mark_unavailable();
-            }
+            running.dispose_fee_engine(&handle, link_signer.as_deref());
         }
         return;
     };
@@ -1876,6 +1890,10 @@ async fn run_algo_host(
     };
     let chasers = safe_cex_chaser::ChaserFactory::new(tapped(crate::host_notify::Algo::Chase));
     let book = chasers.book();
+    exit.final_chases = Some(Box::new({
+        let book = book.clone();
+        move || book.active_chasers()
+    }));
     if let Some(tap) = &tap {
         let book = Rc::downgrade(&book);
         tap.set_chases(Box::new(move || {
@@ -2579,12 +2597,12 @@ async fn run_algo_host(
         return;
     }
     if leave_resting_orders {
-        running.dispose_fee_engine(&handle);
+        running.dispose_fee_engine(&handle, link_signer.as_deref());
     } else {
         handle.dispose();
-    }
-    if let Some(signer) = &link_signer {
-        signer.mark_unavailable();
+        if let Some(signer) = &link_signer {
+            signer.mark_unavailable();
+        }
     }
 }
 
@@ -2800,6 +2818,8 @@ mod tests {
         drop(AlgoHostExit {
             running: old.clone(),
             handle: None,
+            link: None,
+            final_chases: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "started-late"})])),
         });
@@ -2822,6 +2842,8 @@ mod tests {
         drop(AlgoHostExit {
             running: old.clone(),
             handle: None,
+            link: None,
+            final_chases: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| {
                 vec![serde_json::json!({"id": "stopped-before-release"})]
@@ -2864,6 +2886,8 @@ mod tests {
         drop(AlgoHostExit {
             running: old.clone(),
             handle: None,
+            link: None,
+            final_chases: None,
             name: "acct".into(),
             final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "late-twap"})])),
         });
@@ -2903,6 +2927,8 @@ mod tests {
                         AlgoHostExit {
                             running: old.clone(),
                             handle: None,
+                            link: None,
+                            final_chases: None,
                             name: "acct".into(),
                             final_twaps: Some(Box::new(|| {
                                 vec![serde_json::json!({"id": "retiring"})]
@@ -2940,6 +2966,8 @@ mod tests {
                         exit = Some(AlgoHostExit {
                             running: old.clone(),
                             handle: None,
+                            link: None,
+                            final_chases: None,
                             name: "acct".into(),
                             final_twaps: None,
                         });
@@ -2975,6 +3003,68 @@ mod tests {
         stopped.unwrap()(Kept::from("chaser stopped"));
         assert!(delivered.load(Ordering::Acquire));
         assert!(sender.is_closed());
+    }
+
+    #[tokio::test]
+    async fn builder_fee_cancelled_host_disposes_and_retires_signer_with_chaser_output() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
+                let (account, _inbox) =
+                    crate::accounts::tests::held_account_with(Some(link.clone()), String::new());
+                assert!(account.running.start_algo_host());
+                let notices = Arc::new(Mutex::new(Vec::new()));
+                let output = notices.clone();
+                account.running.register_fee_stop(Box::new(move |kept| {
+                    output.lock().unwrap().extend(kept.notices)
+                }));
+                account
+                    .handle
+                    .begin_disposal(safe_cex_native::DisposalCause::Replaced);
+                account.running.fence_algo_commands();
+                let chaser = ActiveChaser {
+                    id: "retiring-chase".into(),
+                    symbol: "BTCUSDT".into(),
+                    size: 1.0,
+                    side: safe_cex_engine::model::OrderSide::Buy,
+                    max_attempts: 10.0,
+                    reduce_only: false,
+                    attempts: 1,
+                    is_stopped: false,
+                    stop_reason: String::new(),
+                    current_order_ids: vec!["resting-child".into()],
+                    origin: None,
+                    twap_id: None,
+                };
+                let exit = AlgoHostExit {
+                    running: account.running.clone(),
+                    handle: Some(account.handle.clone()),
+                    link: Some(link.clone()),
+                    name: account.name.clone(),
+                    final_twaps: None,
+                    final_chases: Some(Box::new(move || vec![chaser.clone()])),
+                };
+                assert!(link.is_available());
+                drop(exit);
+
+                assert!(!link.is_available());
+                assert_eq!(
+                    account.handle.disposal_cause(),
+                    Some(safe_cex_native::DisposalCause::Replaced)
+                );
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while account.handle.read(|_| ()).await.is_some() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let notices = notices.lock().unwrap();
+                assert_eq!(notices.len(), 1);
+                assert_eq!(notices[0].algo.as_ref().unwrap().id, "retiring-chase");
+                assert!(notices[0].text.contains("may still be open"));
+            })
+            .await;
     }
 
     #[test]

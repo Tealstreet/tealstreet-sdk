@@ -1293,11 +1293,11 @@ impl InitAttempt<'_> {
             && current.builder_fee_policy.lock().unwrap().exempt
                 != account.builder_fee_policy.lock().unwrap().exempt
         {
+            current.handle.begin_disposal(DisposalCause::Replaced);
             current.running.fence_algo_commands();
             current
                 .running
                 .fence_stopped_twaps(tokio::time::Instant::now() + retention::DELEGATED_RETENTION);
-            current.handle.begin_disposal(DisposalCause::Replaced);
         }
         let replaced = accounts.insert(self.key.clone(), account.clone());
         self.forget(&mut pending);
@@ -3561,10 +3561,9 @@ impl Registry {
             });
             if !sent {
                 account.running.finish_release_without_algo_host();
-                account.running.dispose_fee_engine(&account.handle);
-                if let Some(link) = &account.link {
-                    link.mark_unavailable();
-                }
+                account
+                    .running
+                    .dispose_fee_engine(&account.handle, account.link.as_deref());
             }
             return;
         }
@@ -3732,14 +3731,12 @@ impl Registry {
                     builder_fee_policy: observed_policy.newest(builder_fee_policy),
                 },
             );
-            if leave_resting_orders {
-                account.running.fence_algo_commands();
-            }
-            account.running.fence_stopped_twaps(until);
             // In the same step: no join can attach to the released account and miss the notice.
             if leave_resting_orders {
                 account.handle.begin_disposal(DisposalCause::Removed);
+                account.running.fence_algo_commands();
             }
+            account.running.fence_stopped_twaps(until);
             accounts.remove(&key);
             leave_resting_orders
         };

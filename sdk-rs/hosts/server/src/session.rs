@@ -589,6 +589,7 @@ impl Session {
                         &completed.account_name,
                         requested_mode,
                     ) {
+                        stop_out.bind(&out.account(&completed.account_name));
                         return Ok(());
                     }
                     if let Some(joined) = self.joined.get_mut(&completed.account_name)
@@ -634,6 +635,7 @@ impl Session {
                         if !confirmed && requested_mode == envelope::AccountSigningMode::Delegated {
                             let account = self.joined[&completed.account_name].account.clone();
                             self.drop_unconfirmed_join(&completed.account_name, &account);
+                            stop_out.bind(&out.account(&completed.account_name));
                             return Ok(());
                         }
                         if self.joined[&completed.account_name]
@@ -666,6 +668,8 @@ impl Session {
                                 out.send(frame);
                             }
                         }
+                    } else {
+                        stop_out.bind(&out.account(&completed.account_name));
                     }
                 }
                 Err(refusal) => {
