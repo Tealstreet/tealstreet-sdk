@@ -7,6 +7,21 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-17 — #4391 raises the Bitunix family cap
+
+The position TP/SL null-ID acknowledgement reconciliation (TEAL-808) links a
+bounded serial read and position-protection matching into the Bitunix family.
+At `58a628d3377aa33a90c324a19cc8962ba92667e5`, Rust SDK run 49957072649
+[measured 2275676 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49957072649/job/153983676307).
+The [replay measurement job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49957072649/job/153983676616)
+reported the same size for web and Node. The local build of the review fixes at `b51e9f33d11871f03117576b5d40c7f126b90653`
+measured 2290500 B for both targets using the pinned build, wasm-bindgen 0.2.129 and
+Binaryen 132. Rule 17 adds 10240 B of reserve and rounds up to KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | 2290500 (local review fixes) | 2271232 | 2300928 |
+
 ## 2026-12-16 — #4356 raises the binance and combined caps
 
 The Binance Spot subscribe refusal and its server-time failure text are scrubbed on every
