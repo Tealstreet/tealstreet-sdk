@@ -456,6 +456,9 @@ function requestPacket(config: InternalAxiosRequestConfig, exact = false) {
 }
 
 export interface BoundTunnelRequest {
+  /** Diagnostic evidence that the socket accepted this request frame. */
+  wasHandedOff?(): boolean;
+  handedOffAt?(): number | undefined;
   ready(): boolean;
   /** Calls raw WebSocket.send synchronously, without route/authentication waits. */
   dispatch(): Promise<AxiosResponse>;
@@ -918,7 +921,10 @@ const createAxiosHttpOverWebsocketAdapter = (
             // and serialize before claim, then use the same raw send executor.
             const frame = legacy ? undefined : JSON.stringify(framePacket);
             let sent = false;
+            let handedOffAt: number | undefined;
             return {
+              wasHandedOff: () => handedOffAt !== undefined,
+              handedOffAt: () => handedOffAt,
               ready: () => {
                 const remaining = remainingTime();
                 if (!usable()) throw new TradeTunnelPreparationError('HTTP_PREPARATION_STALE');
@@ -1010,8 +1016,9 @@ const createAxiosHttpOverWebsocketAdapter = (
 
                   try {
                     if (remainingTime() <= 0) throw createTimeoutError(routeContext);
-                    if (frame === undefined) howWebSocket.send(framePacket);
-                    else howWebSocket.sendPrepared(frame, websocketRequest.url);
+                    if (frame === undefined) {
+                      handedOffAt = howWebSocket.send(framePacket);
+                    } else handedOffAt = howWebSocket.sendPrepared(frame, websocketRequest.url);
                     // Diagnostics follow the physical API handoff; never sit between claim and send.
                     logTradeTunnelRequest(
                       {

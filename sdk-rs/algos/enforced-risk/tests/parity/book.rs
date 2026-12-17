@@ -24,6 +24,18 @@ fn table<T: serde::de::DeserializeOwned>(hooks: &Wire, key: &str) -> Option<Tabl
     })
 }
 
+/// Compare to the legacy TS pricing with a positive distance that rounds away
+/// at the reference price. Rust's default and configured floor have their own controls.
+pub fn build_for_legacy_auto_stop(spec: &Wire) -> Book {
+    let mut book = build(spec);
+    if let AccountPolicy::Enforced(policy) = &mut book.policy {
+        policy.min_stop_distance_percent = Some(LEGACY_STOP_DISTANCE_PERCENT);
+    }
+    book
+}
+
+pub const LEGACY_STOP_DISTANCE_PERCENT: f64 = f64::MIN_POSITIVE;
+
 pub fn build(spec: &Wire) -> Book {
     let hooks = spec.get("hooks");
     let native: BTreeMap<String, f64> = hooks.get("nativeRemaining").read();

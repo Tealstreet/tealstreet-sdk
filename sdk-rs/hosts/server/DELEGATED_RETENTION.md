@@ -235,3 +235,15 @@ shuts down or is fenced.
 
 The lane adds no timing, admission, custody, signing or key lifecycle behavior
 beyond the warning timer, and never cancels resting orders.
+
+## Protecting retained residents during movement
+
+The TEAL-659 prerequisite guards optional movement before any latch is installed:
+`/proof/user-idle-release` with `purpose:"return-home"`, and
+`/admin/user-drain/start` with `protectResidents:true`, refuse
+`delegated-resident` while the user holds an unexpired retained provider.
+The check serializes with dispatch and socket admission under `User::state`.
+A refusal changes neither retention nor signing authority. Expired providers and
+another user's residents do not block it. Missing purpose or `purpose:"recovery"`
+keeps custody recovery available; an operator start without `protectResidents`
+keeps its current behavior. No box-to-box key transfer is implemented here.
