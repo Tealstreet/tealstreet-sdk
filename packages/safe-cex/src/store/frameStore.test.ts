@@ -501,7 +501,9 @@ describe('orders read covers', () => {
     expect(store.hasOrdersReadCover('ETHUSDT', requested)).toBe(false);
     expect(store.hasOrdersReadCover('BTCUSDT', requested.replace(/^0/, '1'))).toBe(false);
 
-    store.ingest(scxf(3_102, [noOrders]));
+    // A later stream publication keeps the time cover while withdrawing causal evidence.
+    store.ingest(scxf(3_102, [noOrders, ...ordersRead(3_100)]));
+    expect(store.ordersReadCover('BTCUSDT')).toBeDefined();
     expect(store.hasOrdersReadCover('BTCUSDT', requested)).toBe(false);
   });
 

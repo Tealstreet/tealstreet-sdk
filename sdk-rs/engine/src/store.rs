@@ -2773,6 +2773,46 @@ mod tests {
             assert_eq!(symbols.collect::<Vec<_>>(), ["BTC"]);
         }
 
+        #[cfg(feature = "order-locks")]
+        #[test]
+        fn stream_removal_publishes_orders_without_the_read_token() {
+            let mut store = Store::default();
+            store.set_orders_read_token(
+                1,
+                "01234567-89ab-4def-8123-456789abcdef-000000000002".into(),
+            );
+            let read = OrderReadMark {
+                epoch: 1,
+                ..release(&store, 1.)
+            };
+            store.commit_orders_read(read, ACCOUNT, |_| true, vec![row("stop", "BTC")], &[]);
+
+            let drained_sections = |store: &mut Store| {
+                let pending = store.take_pending();
+                let mut writer = FrameWriter::new(Vec::new(), 2.);
+                store.write(&pending, &mut writer);
+                crate::wire::sections(&writer.finish())
+                    .map(|(kind, _)| kind)
+                    .filter(|kind| *kind != section::STRINGS)
+                    .collect::<Vec<_>>()
+            };
+            assert!(drained_sections(&mut store).contains(&section::ORDERS_READ_TOKEN));
+            store.remove_orders(&["stop"]);
+            let delta = drained_sections(&mut store);
+            assert!(store.orders().is_empty());
+            assert!(delta.contains(&section::ORDERS));
+            assert!(delta.contains(&section::ORDERS_READ));
+            assert!(!delta.contains(&section::ORDERS_READ_TOKEN));
+
+            store.reset_account();
+            let read = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 3.)
+            };
+            store.commit_orders_read(read, ACCOUNT, |_| true, vec![], &[]);
+            assert!(!drained_sections(&mut store).contains(&section::ORDERS_READ_TOKEN));
+        }
+
         fn ids(store: &Store) -> Vec<&str> {
             store
                 .orders()

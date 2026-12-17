@@ -123,6 +123,7 @@ impl Covers {
     /// Every row is gone and nothing proves anything: covers start over, while
     /// the sequence and provenance keep refusing reads released before this.
     pub(crate) fn reset(&mut self) {
+        self.causal = None;
         self.mutated_all();
         self.scopes.clear();
         self.account = None;
@@ -140,6 +141,12 @@ impl Covers {
     pub(crate) fn mutated(&mut self, symbol: &str) {
         self.clock += 1;
         self.stamp(symbol, self.clock);
+        if let Some(cover) = &mut self.causal {
+            cover.symbols.remove(symbol);
+            // Membership may depend on the venue's account partitions.
+            cover.scopes.clear();
+            cover.account = false;
+        }
     }
 
     fn stamp(&mut self, symbol: &str, seq: u64) {
