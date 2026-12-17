@@ -414,9 +414,11 @@ export async function disableAutoStopLoss(): Promise<DisableAutoStopLossResult> 
 /**
  * Sends the frozen max loss sides this process's Auto SL rounds changed (TEAL-726, as web's `frozenWriter`), so a
  * device taking the lease next adopts them instead of freezing again at its own balance. `change` is
- * `{account: {symbol: {long?|short?: record | null}}}`; null removes a side. Throws when it was not stored.
+ * `{account: {symbol: {long?|short?: record | null}}}`; null removes a side. `conflict` when another device changed
+ * one of those sides since the server's read (409): the change is not stored and must not be sent again. Throws
+ * when it was not stored for any other reason.
  */
-export async function writeAutoStopFrozen(change: Record<string, unknown>): Promise<void> {
+export async function writeAutoStopFrozen(change: Record<string, unknown>): Promise<'stored' | 'conflict'> {
   const session = captureStorageSession();
   const token = getProxyTokenFromConfig();
   if (getAuthState().state !== 'signed_in' || !token) throw new Error('not signed in');
@@ -428,10 +430,12 @@ export async function writeAutoStopFrozen(change: Record<string, unknown>): Prom
     signal: AbortSignal.timeout(TIMEOUT_MS * 2),
   });
   if (!session.isCurrent()) throw new Error('your login changed');
+  if (response.status === 409) return 'conflict';
   if (!response.ok) throw new Error(`the server answered ${response.status}`);
   const payload = parseEnforcedRiskPayload(await response.json().catch(() => null));
   if (!session.isCurrent()) throw new Error('your login changed');
   if (payload) landed(payload, seq);
+  return 'stored';
 }
 
 /** REPL only: keep the setting fresh in the background. Unref'd, so it never holds the process open. */

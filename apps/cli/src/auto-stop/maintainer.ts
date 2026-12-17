@@ -151,7 +151,7 @@ export interface AutoStopDriverEnv {
   /** Sends a settings read after every request already sent; returns the lowest request number that answers it. */
   readonly requestSettingsRead: () => number;
   /** Store the frozen max loss sides this process's rounds changed (TEAL-726). */
-  readonly persistFrozen: (change: Record<string, unknown>) => Promise<void>;
+  readonly persistFrozen: (change: Record<string, unknown>) => Promise<'stored' | 'conflict'>;
 }
 
 interface Tracked {
@@ -373,24 +373,27 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       change.sent = true;
       setFrozenSide(body, change.account, change.symbol, change.side, change.record, true);
     }
-    const settled = (ok: boolean) => {
+    const settled = (outcome: 'stored' | 'conflict' | 'failed') => {
+      // a read sent after the write saw it: until one is installed, a stored change stays over the stored record
+      const readAfter = outcome === 'failed' ? undefined : env.requestSettingsRead();
       for (const [key, change] of batch) {
         // a newer change to the side replaced this one while it was out: that one is sent next
         if (frozenChanges.get(key) !== change) continue;
-        // a read sent after the write saw it: until one is installed, this change stays over the stored record
-        if (ok) change.ackedUntilSeq = env.requestSettingsRead();
+        if (outcome === 'stored') change.ackedUntilSeq = readAfter;
+        // another device changed the side since: the read decides, and the next run works from it
+        else if (outcome === 'conflict') frozenChanges.delete(key);
         else change.sent = false;
       }
     };
     frozenSending = env
       .persistFrozen(body)
       .then(
-        () => {
+        (outcome) => {
           frozenWarned = false;
-          settled(true);
+          settled(outcome);
         },
         (error: unknown) => {
-          settled(false);
+          settled('failed');
           if (frozenWarned) return;
           frozenWarned = true;
           env.warn(`Auto stop loss could not save its frozen max loss: ${errorMessage(error)}`);

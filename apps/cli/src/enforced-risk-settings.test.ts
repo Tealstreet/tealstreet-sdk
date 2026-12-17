@@ -189,7 +189,9 @@ describe('enforced risk setting', () => {
     expect(JSON.parse(init.body as string)).toEqual({ enforcedRiskAutoStopFrozen: frozen });
     expect(readEnforcedRiskSnapshot()?.frozen).toEqual(frozen);
     fetchMock.mockResolvedValueOnce(new Response('conflict', { status: 409 }));
-    await expect(writeAutoStopFrozen(frozen)).rejects.toThrow('409');
+    await expect(writeAutoStopFrozen(frozen)).resolves.toBe('conflict');
+    fetchMock.mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
+    await expect(writeAutoStopFrozen(frozen)).rejects.toThrow('503');
   });
 
   it('blocks maintenance when the server does not send ownership evidence', async () => {

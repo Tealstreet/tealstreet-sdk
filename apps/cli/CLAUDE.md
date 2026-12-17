@@ -328,7 +328,8 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   side**: each round or tighten diffs the core's record before and after and queues the sides it changed, tagged
   with the grant it ran under (`send` for a pre-entry tighten). A side whose grant ended is dropped, never sent, so
   the next holder's freeze is never overwritten. One PATCH (`writeAutoStopFrozen`) is out at a time; sides changed
-  meanwhile go after it settles. The core's record is the stored one with the unconfirmed sides over it, so another
+  meanwhile go after it settles. A 409 means another device changed one of those sides since the server's read
+  (NX #11883): those sides are dropped, never resent, and a read decides. The core's record is the stored one with the unconfirmed sides over it, so another
   device's side on the same account stays; an acknowledged side is kept over it until a read sent after the write
   is installed. No read resets the record while a round or tighten is running.
 - **Renews only on private-stream frames** (`privateStreamLive`); 10 s without one releases once and stops

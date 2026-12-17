@@ -228,7 +228,7 @@ let readSeq: number;
 let holdReads: boolean;
 let refreshes: number;
 let persisted: Record<string, unknown>[];
-let persistFrozen: (change: Record<string, unknown>) => Promise<void>;
+let persistFrozen: (change: Record<string, unknown>) => Promise<'stored' | 'conflict'>;
 
 /** Advance in small steps, delivering a store frame each 500 ms, as a live private stream would. */
 const run = async (ms: number) => {
@@ -278,6 +278,7 @@ beforeEach(() => {
           else next[account][symbol][side] = value;
         }
     storedFrozen = next;
+    return 'stored';
   };
   leases = createAutoStopLeases({ gateway: gateway.socket, deviceId: () => CLI });
   driver = createAutoStopDriver({
@@ -887,10 +888,10 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
 
   it('coalesces changes made while a write is out and sends them after it settles', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
-    const writes: Deferred<void>[] = [];
+    const writes: Deferred<'stored' | 'conflict'>[] = [];
     persistFrozen = (change) => {
       persisted.push(change);
-      const next = deferred<void>();
+      const next = deferred<'stored' | 'conflict'>();
       writes.push(next);
       return next.promise;
     };
@@ -908,7 +909,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     await run(2_000);
     await driver.idle();
     expect(persisted).toHaveLength(1);
-    writes[0].resolve();
+    writes[0].resolve('stored');
     await vi.advanceTimersByTimeAsync(0);
     expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(300) } } }, { main: { BTCUSDT: { long: null } } }]);
   });
@@ -941,6 +942,28 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     expect(refused).toEqual({ kind: 'refused', message: expect.stringMatching(/taking over/) });
     expect(crate.core.beginTighten).not.toHaveBeenCalled();
     expect(crate.core.admitOrder).not.toHaveBeenCalled();
+  });
+
+  it('drops a change the server refused as conflicting, and never sends it again', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    persistFrozen = async (change) => {
+      persisted.push(change);
+      return 'conflict';
+    };
+    driver.start();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = undefined;
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(300) } } }]);
+    // the next run works from the stored record, not the refused change
+    expect(frozenHeld).toEqual({});
   });
 
   it('tries a failed write again on the next run', async () => {
