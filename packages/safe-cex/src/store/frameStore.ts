@@ -236,6 +236,10 @@ export class FrameStore {
     }
   }
 
+  get needsOrdersProofSnapshot(): boolean {
+    return this.ordersProofNeedsSnapshot;
+  }
+
   /** Withdraw causal proof when the source stream loses its baseline. */
   invalidateOrdersReadProof(): void {
     this.causalOrdersRead = undefined;

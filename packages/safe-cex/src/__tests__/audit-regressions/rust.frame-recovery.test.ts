@@ -610,6 +610,41 @@ describe('Rust frame recovery callers', () => {
     },
   );
 
+  it('delivers original fills once when source metadata is rejected', async () => {
+    const store = new FrameStore();
+    const exchange = new BaseExchange('binance', { key: '', secret: '' }, store);
+    vi.spyOn(exchange, 'callMethodInWorker').mockResolvedValue(bundle(fixture({ fills: 0 })) as never);
+    const fill = vi.fn();
+    exchange.on('fill', fill);
+    const valid = fixture();
+    const bad = new Uint8Array(valid.byteLength + 8);
+    bad.set(new Uint8Array(valid));
+    const view = new DataView(bad.buffer);
+    view.setUint16(6, view.getUint16(6, true) + 1, true);
+    view.setUint16(valid.byteLength, SECTION.STATUS, true);
+    expect(exchange.applyWorkerFrame(bad.buffer)).toBe(false);
+    expect(fill).toHaveBeenCalledTimes(2);
+    await settle();
+    expect(fill).toHaveBeenCalledTimes(2);
+    exchange.dispose();
+  });
+
+  it('keeps the proof recovery snapshot after a full book repairs the stream', async () => {
+    const store = new FrameStore();
+    const exchange = new BaseExchange('binance', { key: '', secret: '' }, store);
+    const request = vi.spyOn(exchange, 'callMethodInWorker').mockResolvedValue(
+      bundle(fixture({ total: 100, fills: 0 })) as never,
+    );
+    expect(exchange.applyWorkerFrame(fixture({ bookDelta: true }))).toBe(false);
+    expect(exchange.applyWorkerFrame(fixture())).toBe(true);
+    expect(store.needsOrdersProofSnapshot).toBe(true);
+    await settle();
+    expect(request).toHaveBeenCalledOnce();
+    expect(store.balance.total).toBe(100);
+    expect(store.needsOrdersProofSnapshot).toBe(false);
+    exchange.dispose();
+  });
+
   it('isolates main-thread listener errors from recovery and still emits later fills and sections', async () => {
     const exchange = new BaseExchange('binance', { key: '', secret: '' }, new FrameStore());
     const rpc = vi.spyOn(exchange, 'callMethodInWorker');

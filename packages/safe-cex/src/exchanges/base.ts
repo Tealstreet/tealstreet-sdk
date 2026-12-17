@@ -1853,8 +1853,9 @@ export class BaseExchange implements Exchange {
   ): { frame?: Frame; displayAccepted: boolean } {
     const applier = this.store;
     let frame: Frame | undefined;
+    let sourceAccepted = false;
     let needsSnapshot = false;
-    const recovering = this.workerFrameRejectedSections.size > 0;
+    const recovering = this.workerFrameRejectedSections.size > 0 || applier.needsOrdersProofSnapshot;
     const notified = new Set<string>();
     const rejected = (section: 'frame' | 'books' | 'candles' | 'fills', error: unknown) => {
       needsSnapshot = true;
@@ -1873,7 +1874,7 @@ export class BaseExchange implements Exchange {
         this.dispatchFrameEvent(() => this.emitter.emit('workerCandleFrameRejected', signal));
     };
     try {
-      const decoded = new Frame(buffer);
+      const decoded = (frame = new Frame(buffer));
       if (!Number.isFinite(decoded.time)) throw new Error('Invalid source frame time');
       this.noteWorkerFrameTime(decoded.time);
       for (const kind of [SECTION.STATUS, SECTION.CAPABILITIES]) {
@@ -1885,13 +1886,30 @@ export class BaseExchange implements Exchange {
       decoded.status();
       decoded.accountRead();
       if (display && capabilities) this.adoptEngineCapabilities(capabilities);
-      frame = decoded;
+      sourceAccepted = true;
     } catch (error) {
       this.invalidateFrameMarketIdentity();
       rejected('frame', error);
       diagnosticConsole.error('Invalid engine frame', error);
     }
-    if (frame && display) {
+    const deliver = <T>(
+      read: () => T[],
+      event: string,
+      section: 'books' | 'candles' | 'fills',
+      accept: (rows: T[]) => void,
+    ) => {
+      let rows: T[];
+      try {
+        rows = read();
+        if (applier.hasMarketIdentity) accept(rows);
+      } catch (error) {
+        rejected(section, error);
+        diagnosticConsole.error('Engine frame section failed', error);
+        return;
+      }
+      for (const row of rows) this.dispatchFrameEvent(() => this.emitter.emit(event, row));
+    };
+    if (frame && display && sourceAccepted) {
       const decoded = frame;
       try {
         applier.ingest(decoded, { snapshot });
@@ -1905,23 +1923,6 @@ export class BaseExchange implements Exchange {
       }
       if (!needsSnapshot && applier.hasMarketIdentity && decoded.markets())
         this.workerFrameRejectedSections.acceptMarketSnapshot();
-      const deliver = <T>(
-        read: () => T[],
-        event: string,
-        section: 'books' | 'candles' | 'fills',
-        accept: (rows: T[]) => void,
-      ) => {
-        let rows: T[];
-        try {
-          rows = read();
-          if (applier.hasMarketIdentity) accept(rows);
-        } catch (error) {
-          rejected(section, error);
-          diagnosticConsole.error('Engine frame section failed', error);
-          return;
-        }
-        for (const row of rows) this.dispatchFrameEvent(() => this.emitter.emit(event, row));
-      };
       deliver(
         () => applier.books(decoded),
         'listenOrderBook',
@@ -1934,13 +1935,16 @@ export class BaseExchange implements Exchange {
         'candles',
         (rows) => this.workerFrameRejectedSections.acceptCandles(rows),
       );
+    }
+    if (frame && display) {
+      const decoded = frame;
       deliver(
         () => applier.fills(decoded),
         'fill',
         'fills',
         (rows) => this.workerFrameRejectedSections.acceptFills(rows.length > 0),
       );
-      if (recovering && !needsSnapshot && this.workerFrameRejectedSections.size === 0) {
+      if (recovering && !needsSnapshot && !applier.needsOrdersProofSnapshot && this.workerFrameRejectedSections.size === 0) {
         clearTimeout(this.workerFrameRecoveryTimer);
         this.workerFrameRecoveryTimer = undefined;
         this.workerFrameRecoveryQueued = false;
@@ -1953,7 +1957,7 @@ export class BaseExchange implements Exchange {
       applier.invalidateOrdersReadProof();
       if (recover) this.requestWorkerFrameRecovery();
     }
-    return { frame, displayAccepted: display && !needsSnapshot };
+    return { frame: sourceAccepted ? frame : undefined, displayAccepted: display && !needsSnapshot };
   }
 
   protected invalidateFrameMarketIdentity(): void {
@@ -1965,7 +1969,7 @@ export class BaseExchange implements Exchange {
   }
 
   private requestWorkerFrameRecovery() {
-    if (this.isDisposed || this.workerFrameRejectedSections.size === 0) return;
+    if (this.isDisposed || (this.workerFrameRejectedSections.size === 0 && !this.store.needsOrdersProofSnapshot)) return;
     if (this.workerFrameRecoveryPending) {
       this.workerFrameRecoveryQueued = true;
       return;
