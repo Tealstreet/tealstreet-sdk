@@ -1029,6 +1029,11 @@ fn retired_private_socket_cannot_prove_typeless_readback() {
 #[test]
 fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
     for (status, body) in [
+        (200, r#"{"code":0,"data":{"orderId":"foreign"}}"#),
+        (
+            200,
+            r#"{"code":0,"data":{"successList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
+        ),
         (
             200,
             r#"{"code":0,"data":{"successList":[{"orderId":"foreign"}]}}"#,

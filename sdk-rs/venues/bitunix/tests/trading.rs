@@ -1403,7 +1403,11 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
         assert_eq!(regular_accepted, earlier_cancel);
         let error = failure.expect("refused final sweep");
         assert_eq!(error.venue_code.as_deref(), Some("20003"));
-        assert!(error.message.contains("Sweep refused"), "{}", error.message);
+        assert_eq!(
+            error.venue_message.as_ref().map(AsRef::as_ref),
+            Some("Sweep refused")
+        );
+        assert_eq!(error.message, "Sweep refused");
         if earlier_cancel {
             assert_eq!(error.outcome, None, "{error:?}");
             assert_eq!(
@@ -1419,49 +1423,65 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
 
 #[test]
 fn unattributed_ordinary_cancel_echo_does_not_advance_symbol_sweep() {
-    let (mut e, _) = startup();
-    e.handle(
-        1.0,
-        Event::Command(Command::CancelSymbolOrders {
-            command: 82,
-            symbol: "BTCUSDT".into(),
-        }),
-    );
-    let mut sent = requests(&mut e);
-    while let Some(request) = sent.pop() {
-        if request.url.ends_with("/tpsl/cancel_order") {
-            reply(
-                &mut e,
-                request.id,
-                r#"{"code":20007,"msg":"Order not found"}"#,
-            );
-            sent.extend(requests(&mut e));
-            continue;
-        }
-        assert!(request.url.ends_with("/trade/cancel_orders"));
-        reply(
+    for body in [
+        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"errorCode":20003}]}}"#,
+        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"orderId":"one","errorCode":20003}]}}"#,
+    ] {
+        let (mut e, socket) = startup();
+        event(
             &mut e,
-            request.id,
-            r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"errorCode":20003}]}}"#,
+            socket,
+            r#"{"ch":"order","data":{"event":"CREATE","symbol":"BTCUSDT","orderId":"unanswered","side":"Buy","orderType":"LIMIT","qty":"1","price":"100","status":"NEW"}}"#,
         );
-        let actions = safe_cex_engine::test_support::prepared_now(&mut e);
-        assert!(actions.iter().any(|action| matches!(
-            action,
-            Action::Notice(Notice::CommandFailed { command: 82, error })
-                if error.outcome == Some(safe_cex_engine::Outcome::Unknown)
-                    && error.partial.is_none()
-        )));
-        assert!(!actions.iter().any(|action| matches!(
-            action,
-            Action::Http(next) if next.method != safe_cex_engine::Method::Get
-        )));
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelSymbolOrders {
+                command: 82,
+                symbol: "BTCUSDT".into(),
+            }),
+        );
+        let mut sent = requests(&mut e);
+        while let Some(request) = sent.pop() {
+            if request.url.ends_with("/tpsl/cancel_order") {
+                reply(
+                    &mut e,
+                    request.id,
+                    r#"{"code":20007,"msg":"Order not found"}"#,
+                );
+                sent.extend(requests(&mut e));
+                continue;
+            }
+            assert!(request.url.ends_with("/trade/cancel_orders"));
+            let payload = request.body.as_deref().unwrap();
+            assert!(payload.contains(r#""orderId":"one""#), "{payload}");
+            assert!(payload.contains(r#""orderId":"unanswered""#), "{payload}");
+            reply(&mut e, request.id, body);
+            let actions = safe_cex_engine::test_support::prepared_now(&mut e);
+            assert!(actions.iter().any(|action| matches!(
+                action,
+                Action::Notice(Notice::CommandFailed { command: 82, error })
+                    if error.outcome == Some(safe_cex_engine::Outcome::Unknown)
+                        && error.partial.is_none()
+            )));
+            assert!(!actions.iter().any(|action| matches!(
+                action,
+                Action::Http(next) if next.method != safe_cex_engine::Method::Get
+            )));
+            assert_eq!(
+                e.store().order("one").unwrap().status,
+                OrderStatus::Canceled
+            );
+            break;
+        }
         assert_eq!(
             e.store().order("one").unwrap().status,
             OrderStatus::Canceled
         );
-        return;
+        assert_eq!(
+            e.store().order("unanswered").unwrap().status,
+            OrderStatus::Open
+        );
     }
-    panic!("ordinary cancel was not dispatched");
 }
 
 #[test]

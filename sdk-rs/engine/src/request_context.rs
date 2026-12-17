@@ -1570,6 +1570,7 @@ struct StreamedWrites {
     ids: Vec<String>,
     settled: usize,
     refused: usize,
+    tolerated_refusal: bool,
     sent_refusal: bool,
     effects: bool,
     retained: Vec<(RequestId, VenueError, RejectionReports)>,
@@ -2867,7 +2868,7 @@ impl CommandWrites {
         if self.sealed || self.serial_uncertain() {
             return Err(Error::State);
         }
-        let mut refused = stream.refused > 0;
+        let mut refused = stream.refused > 0 || stream.tolerated_refusal;
         let mut sent = stream.settled > 0;
         for attempt in self
             .attempts
@@ -2996,7 +2997,11 @@ impl CommandWrites {
                                 stream.ids.extend(partial.order_ids);
                             }
                             stream.sent_refusal |= error.outcome != Some(Outcome::NotSent);
-                            stream.refused += 1;
+                            if reports.omit_serial_detail {
+                                stream.tolerated_refusal = true;
+                            } else {
+                                stream.refused += 1;
+                            }
                             let bytes = error.message.len()
                                 + error.venue_code.as_ref().map_or(0, String::len)
                                 + error.venue_message.as_deref().map_or(0, str::len);

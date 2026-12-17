@@ -2590,10 +2590,6 @@ impl BitunixFutures {
             .as_deref()
             .filter(|_| (200..300).contains(&response.status))
             .and_then(|code| code.parse::<i64>().ok());
-        let native = code.map(|code| Native {
-            code: NativeCode::Int(code),
-            message: "",
-        });
         let mut error = error;
         self.kept_gone(command, &mut error);
         let mut refused = false;
@@ -2604,6 +2600,14 @@ impl BitunixFutures {
         if batch_unproven {
             error = error.outcome(Outcome::Unknown);
         }
+        let native = code.map(|code| Native {
+            code: NativeCode::Int(code),
+            message: if request.step.path == CANCEL_ALL {
+                error.venue_message.as_ref().map_or("", AsRef::as_ref)
+            } else {
+                ""
+            },
+        });
         let classified = if batch_unproven {
             Err(())
         } else {
@@ -3061,6 +3065,22 @@ impl BitunixFutures {
             #[serde(borrow, default = "empty_list")]
             failure_list: &'a serde_json::value::RawValue,
         }
+        if protection_id.is_some()
+            && data.trim() != "null"
+            && !serde_json::from_str::<std::collections::BTreeMap<&str, &serde_json::value::RawValue>>(data).is_ok_and(
+                |fields| {
+                    fields
+                        .keys()
+                        .all(|key| matches!(*key, "successList" | "failureList"))
+                },
+            )
+        {
+            return Self::record(
+                cx,
+                request,
+                Err("Bitunix’s cancellation reply couldn’t be read".into()),
+            );
+        }
         let ack = if data.trim() == "null" {
             Ok(Canceled {
                 success_list: empty_list(),
@@ -3099,11 +3119,15 @@ impl BitunixFutures {
         };
         let echoed: Vec<String> = successes
             .iter()
-            .filter_map(|raw| match ack_identity(raw.get(), false) {
-                Ok((Some(id), false)) if serde_json::from_str::<Item<'_>>(raw.get()).is_ok() => {
-                    Some(id)
+            .filter_map(|raw| {
+                let (id, client) = ack_identity(raw.get(), false).ok()?;
+                let row = serde_json::from_str::<Item<'_>>(raw.get()).ok()?;
+                if client
+                    || (protection_id.is_some() && row.error_code.is_some_and(|code| code.0 != 0))
+                {
+                    return None;
                 }
-                _ => None,
+                id
             })
             .collect();
         let succeeded: HashSet<&String> = echoed.iter().collect();
@@ -3152,7 +3176,30 @@ impl BitunixFutures {
             };
             (!malformed && attributed && failed.next().is_none()).then_some(answer)
         };
-        let accepted = |raw: &str| all || matches!(sole_answer(raw), Some(Ok(())));
+        // Match native identities before changing reporting order. Unattributed
+        // or malformed replies retain the existing batch classification policy.
+        let correlated = protection_id.is_none()
+            && !sweep
+            && echoed.len() + failures.len() == raw_ids.len()
+            && raw_ids.iter().collect::<HashSet<_>>().len() == raw_ids.len()
+            && raw_ids.iter().all(|raw| sole_answer(raw).is_some());
+        // Keep the ordinary display echo, but do not let an unattributed peer
+        // turn it into a proven cancellation or advance a symbol sweep.
+        let sweep_batch = protection_id.is_none()
+            && !sweep
+            && self.trading.live.get(&request.command).is_some_and(|live| {
+                live.job
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step.call, Call::CancelSymbol { .. }))
+            });
+        let unproven_sweep_batch = sweep_batch && !(clean && successes.is_empty()) && {
+            let targets: HashSet<_> = raw_ids.iter().collect();
+            echoed.len() + failures.len() != targets.len()
+                || targets.iter().any(|raw| sole_answer(raw).is_none())
+        };
+        let accepted =
+            |raw: &str| !unproven_sweep_batch && (all || matches!(sole_answer(raw), Some(Ok(()))));
         // Absent at Bitunix: the target's sole answer is `20007`.
         let not_found =
             |raw: &str| matches!(sole_answer(raw), Some(Err(Some(code))) if code.0 == 20007);
@@ -3191,6 +3238,13 @@ impl BitunixFutures {
                     }
                 });
             }
+        }
+        if unproven_sweep_batch {
+            return Self::record(
+                cx,
+                request,
+                Err("Bitunix didn’t confirm the requested cancellation".into()),
+            );
         }
         // A covered leg ends with its entry, also as a row a CREATE restored before the reply.
         let mut canceled_covered = Vec::new();
@@ -3242,34 +3296,13 @@ impl BitunixFutures {
                 );
             }
         }
-        if clean {
-            return Self::record(cx, request, Ok(canceled));
-        }
-        // Keep the ordinary display echo, but do not let an unattributed peer
-        // turn it into a proven cancellation or advance a symbol sweep.
-        if !attributed
-            && protection_id.is_none()
-            && !sweep
-            && self.trading.live.get(&request.command).is_some_and(|live| {
-                live.job
-                    .steps
-                    .iter()
-                    .any(|step| matches!(step.call, Call::CancelSymbol { .. }))
-            })
-        {
-            return Self::record(
-                cx,
-                request,
-                Err("Bitunix didn’t confirm the requested cancellation".into()),
-            );
-        }
         fn native<'a>(f: &'a Item<'_>) -> Native<'a> {
             Native {
                 code: NativeCode::Int(f.error_code.map_or(0, |code| code.0)),
                 message: f.error_msg.as_ref(),
             }
         }
-        let echoed_raw: Vec<_> = if sweep || protection_id.is_some() {
+        let echoed_raw: Vec<_> = if sweep || sweep_batch || protection_id.is_some() {
             echoed.iter().map(String::as_str).collect()
         } else {
             ids.iter()
@@ -3283,28 +3316,9 @@ impl BitunixFutures {
             .map(|id| BatchItem::Accepted(id))
             .chain(failures.iter().map(|f| BatchItem::Native(native(f))))
             .collect();
-        // Match native identities before changing reporting order. Unattributed
-        // or malformed replies retain the existing batch classification policy.
-        let correlated = protection_id.is_none()
-            && !sweep
-            && !malformed
-            && items.len() == ids.len()
-            && failures.iter().all(|failure| {
-                !failure.order_id.is_empty()
-                    && raw_ids.iter().any(|raw| raw == failure.order_id.as_ref())
-                    && !succeeded.iter().any(|id| id.as_str() == failure.order_id)
-                    && failures
-                        .iter()
-                        .filter(|other| other.order_id == failure.order_id)
-                        .count()
-                        == 1
-            })
-            && raw_ids.iter().all(|raw| {
-                succeeded.contains(raw)
-                    || failures
-                        .iter()
-                        .any(|failure| failure.order_id == raw.as_str())
-            });
+        if clean {
+            return Self::record(cx, request, Ok(canceled));
+        }
         if correlated {
             items = raw_ids
                 .iter()
@@ -3363,7 +3377,7 @@ impl BitunixFutures {
         }
         let expected = if protection_id.is_some() {
             1
-        } else if sweep {
+        } else if sweep || sweep_batch {
             items.len()
         } else {
             ids.len()
