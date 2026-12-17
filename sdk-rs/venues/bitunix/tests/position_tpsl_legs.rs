@@ -1045,6 +1045,22 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
             200,
             r#"{"code":0,"data":{"failureList":[{"errorCode":20003},{"errorCode":20003}]}}"#,
         ),
+        (
+            200,
+            r#"{"code":0,"data":{"successList":[{"orderId":"pos-tpsl"}],"failureList":[{"orderId":"other","errorCode":20003}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003},{"orderId":"pos-tpsl","errorCode":20007}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003},{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
+        ),
         (200, r#"{"code":20003,"msg":"business refusal"}"#),
         (200, r#"{"code":20007,"msg":"Order not found"}"#),
         (503, r#"{"code":20007,"msg":"Order not found"}"#),
@@ -1099,16 +1115,24 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
                 _ => None,
             })
             .unwrap();
-        if body.contains(r#""failureList":[{"errorCode":20003}"#) {
-            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-        } else if status == 503 {
-            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+        let rejected = body.contains(r#""code":20003"#)
+            || (status == 200 && body.contains(r#""code":20007"#))
+            || body
+                == r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#;
+        assert_eq!(
+            error.outcome,
+            Some(if rejected {
+                safe_cex_engine::Outcome::Rejected
+            } else {
+                safe_cex_engine::Outcome::Unknown
+            }),
+            "{body}: {error:?}"
+        );
+        if status == 503 {
             assert_eq!(
                 error.cause_code,
                 Some(safe_cex_engine::ErrorCause::WriteHttp5xx)
             );
-        } else if body.contains(r#""code":20007"#) || body.contains(r#""code":20003"#) {
-            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
         }
         assert_eq!(
             e.store().order("pos-tpsl__position-1__tp").unwrap().status,

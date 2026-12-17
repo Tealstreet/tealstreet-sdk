@@ -2449,7 +2449,7 @@ impl BitunixFutures {
                     cx.http_write_fact(
                         &request.context,
                         WriteFact::Failed {
-                            fact,
+                            fact: fact.without_serial_refusal_detail(),
                             known_effects: false,
                         },
                         None,
@@ -3115,6 +3115,20 @@ impl BitunixFutures {
             || !failures_valid
             || successes.len() != succeeded.len()
             || failures.len() != rejected.len();
+        if let Some(raw) = protection_id {
+            let attributed = successes.len() + rejected.len() <= 1
+                && echoed.iter().all(|id| id == raw)
+                && failures
+                    .iter()
+                    .all(|failure| failure.order_id.as_ref() == raw);
+            if malformed || !attributed {
+                return Self::record(
+                    cx,
+                    request,
+                    Err("Bitunix didn’t confirm the requested cancellation".into()),
+                );
+            }
+        }
         // Native: a clean code-0 answer cancels every target unless an ACK is
         // required; otherwise only the echoed IDs are proven. A sweep's targets are its rows.
         let clean = !require_ack
@@ -3231,21 +3245,36 @@ impl BitunixFutures {
         if clean {
             return Self::record(cx, request, Ok(canceled));
         }
+        // Keep the ordinary display echo, but do not let an unattributed peer
+        // turn it into a proven cancellation or advance a symbol sweep.
+        if !attributed
+            && protection_id.is_none()
+            && !sweep
+            && self.trading.live.get(&request.command).is_some_and(|live| {
+                live.job
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step.call, Call::CancelSymbol { .. }))
+            })
+        {
+            return Self::record(
+                cx,
+                request,
+                Err("Bitunix didn’t confirm the requested cancellation".into()),
+            );
+        }
         fn native<'a>(f: &'a Item<'_>) -> Native<'a> {
             Native {
                 code: NativeCode::Int(f.error_code.map_or(0, |code| code.0)),
                 message: f.error_msg.as_ref(),
             }
         }
-        let echoed_raw: Vec<_> = if sweep {
+        let echoed_raw: Vec<_> = if sweep || protection_id.is_some() {
             echoed.iter().map(String::as_str).collect()
         } else {
             ids.iter()
                 .zip(&raw_ids)
-                .filter(|(_, raw)| {
-                    protection_id.is_none_or(|requested| requested == raw.as_str())
-                        && succeeded.contains(raw)
-                })
+                .filter(|(_, raw)| succeeded.contains(raw))
                 .map(|(_, raw)| raw.as_str())
                 .collect()
         };
@@ -3256,7 +3285,8 @@ impl BitunixFutures {
             .collect();
         // Match native identities before changing reporting order. Unattributed
         // or malformed replies retain the existing batch classification policy.
-        let correlated = !sweep
+        let correlated = protection_id.is_none()
+            && !sweep
             && !malformed
             && items.len() == ids.len()
             && failures.iter().all(|failure| {
@@ -3328,17 +3358,16 @@ impl BitunixFutures {
                 report.record(id, result);
             }
         }
-        if malformed
-            || protection_id.is_some_and(|requested| {
-                failures
-                    .iter()
-                    .any(|failure| failure.order_id.as_ref() != requested)
-            })
-        {
+        if malformed {
             items.push(BatchItem::Accepted(""));
         }
-        // A sweep has no caller list to count against: its rows are the answer.
-        let expected = if sweep { items.len() } else { ids.len() };
+        let expected = if protection_id.is_some() {
+            1
+        } else if sweep {
+            items.len()
+        } else {
+            ids.len()
+        };
         let message = failures
             .iter()
             .map(|f| {

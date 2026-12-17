@@ -391,6 +391,16 @@ impl Fact {
         &self.error
     }
 
+    /// Keep a tolerated refusal in the accounting without retaining its diagnostic
+    /// as the reason for a later failure in the serial plan.
+    #[cfg(feature = "serial-plans")]
+    pub fn without_serial_refusal_detail(mut self) -> Self {
+        if self.error.outcome == Some(Outcome::Rejected) {
+            self.error.omit_serial_refusal_detail = true;
+        }
+        self
+    }
+
     /// Passive closed detail; classification and attempt authority stay unchanged.
     #[cfg(feature = "bingx-write-diagnostics")]
     pub fn with_bingx_write_shape(
