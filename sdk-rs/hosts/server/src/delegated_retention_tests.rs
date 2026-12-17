@@ -1950,7 +1950,7 @@ async fn a_release_from_a_stale_account_never_revokes_a_successor_sharing_the_re
             let key = KeyRef("primary.signing".into());
             assert!(
                 registry
-                    .release_delegated(&stale, 0, Arc::new(|_| true))
+                    .release_delegated(&stale, 0, Arc::new(|_| true), BuilderFeePolicy::default())
                     .is_err()
             );
             assert_eq!(

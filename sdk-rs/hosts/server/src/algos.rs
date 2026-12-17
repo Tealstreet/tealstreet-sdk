@@ -53,6 +53,10 @@ pub enum AlgoInput {
     },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
+    DisposeKeepingOrders {
+        reason: String,
+        stopped: Option<StopNotice>,
+    },
     /// The account is going away: settle algos, then dispose the engine.
     /// The reason reaches the order audit log and the client. With no browser
     /// to tell, `stopped` keeps the notice for the account's next init.
@@ -227,6 +231,19 @@ impl Running {
     }
     pub(crate) fn mark_released(&self, until: tokio::time::Instant) {
         *self.release_marked.lock().unwrap() = Some(until);
+    }
+    pub(crate) fn fence_stopped_twaps(&self, until: tokio::time::Instant) {
+        self.mark_released(until);
+        if let Some(guard) = self.released.get() {
+            guard.record(
+                self.jobs()
+                    .0
+                    .into_iter()
+                    .filter(|work| work.kind == "twap")
+                    .map(|work| work.id),
+                until,
+            );
+        }
     }
     /// The TWAPs a release's `Dispose` or fence stops, from the host's last list before it
     /// stops them.
@@ -2111,9 +2128,12 @@ pub(crate) async fn run_with_identity(
                     }
                 }
                 Some(AlgoInput::Dispose { reason, stopped, server_stopped }) => {
-                    break Some((reason, stopped, server_stopped));
+                    break Some((reason, stopped, server_stopped, false));
                 }
-                None => break Some(("account disposed".to_owned(), None, None)),
+                Some(AlgoInput::DisposeKeepingOrders { reason, stopped }) => {
+                    break Some((reason, stopped, None, true));
+                }
+                None => break Some(("account disposed".to_owned(), None, None, false)),
             },
         }
     };
@@ -2123,9 +2143,11 @@ pub(crate) async fn run_with_identity(
     // Completions emitted while settling below still refine these rows; progress cannot revive them.
     running.algo_snapshots.lock().unwrap().invalidate();
     // Disposal contract: stop TWAPs, let chaser cancels settle, then the scope, then the engine.
-    let (disposing, reason, stopped, server_stopped) = match ended {
-        Some((reason, stopped, server_stopped)) => (true, reason, stopped, server_stopped),
-        None => (false, "algo feed ended".to_owned(), None, None),
+    let (disposing, reason, stopped, server_stopped, preserve_orders) = match ended {
+        Some((reason, stopped, server_stopped, preserve_orders)) => {
+            (true, reason, stopped, server_stopped, preserve_orders)
+        }
+        None => (false, "algo feed ended".to_owned(), None, None, false),
     };
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
@@ -2137,9 +2159,17 @@ pub(crate) async fn run_with_identity(
         let _ = queued.send(());
     }
     let stop_notices = |may_rest| stop_notices(&chasers, &twaps, &port.store(), reason, may_rest);
-    let (stopped_notices, unsettled_notices) = (stop_notices(false), stop_notices(true));
+    let (stopped_notices, unsettled_notices) = (stop_notices(preserve_orders), stop_notices(true));
     // Kept for the next init only when no browser is there to be sent them.
     let unheard_notices = || port.take_unheard_for_dispose();
+    let twap_ends = twaps.iter().filter_map(|twap| {
+        let id = twap["id"].as_str()?;
+        Some(algo_msg(
+            &name,
+            "twap:complete",
+            serde_json::json!({"id": id, "end": "stopped"}).to_string(),
+        ))
+    });
     let mut kept = Kept::default();
     match &stopped {
         Some(stopped) => {
@@ -2147,6 +2177,9 @@ pub(crate) async fn run_with_identity(
             kept.notices.extend(errors);
             kept.notices.extend(unsettled_notices.iter().cloned());
             kept.ends = ends;
+            if preserve_orders {
+                kept.ends.extend(twap_ends);
+            }
             if kept != Kept::default() {
                 stopped(kept.clone());
             }
@@ -2155,9 +2188,16 @@ pub(crate) async fn run_with_identity(
             for notice in &stopped_notices {
                 (port.broadcast)(Some(notice.frame(&name)));
             }
+            if preserve_orders {
+                for frame in twap_ends {
+                    (port.broadcast)(Some(frame));
+                }
+            }
         }
     }
-    twap.terminate_all();
+    if !preserve_orders {
+        twap.terminate_all();
+    }
     let errors_before = port.errors.get();
     let settling = async {
         twap.placements_settled().await;
@@ -2165,49 +2205,53 @@ pub(crate) async fn run_with_identity(
     };
     // The main loop has ended, so the cancels' answers and the rows they close
     // must still be read here, or every drain waits out its deadline.
-    let pumped = async {
-        tokio::pin!(settling);
-        let mut feed_open = true;
-        loop {
-            tokio::select! {
-                biased;
-                () = &mut settling => break,
-                batch = feed.next(), if feed_open => {
-                    let Some(batch) = batch else {
-                        feed_open = false;
-                        continue;
-                    };
-                    for notice in &batch.notices {
-                        port.settle(notice);
-                    }
-                    if batch.rejoined {
-                        port.client.set(feed.client());
-                        for (_, waiter) in port.pending.borrow_mut().drain() {
-                            let mut error =
-                                VenueError::new("The account connection was interrupted. Check your open orders before trying again.");
-                            error.outcome = Some(Outcome::Unknown);
-                            let _ = waiter.send(Err(error));
+    let deadline_passed = if preserve_orders {
+        false
+    } else {
+        let pumped = async {
+            tokio::pin!(settling);
+            let mut feed_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut settling => break,
+                    batch = feed.next(), if feed_open => {
+                        let Some(batch) = batch else {
+                            feed_open = false;
+                            continue;
+                        };
+                        for notice in &batch.notices {
+                            port.settle(notice);
                         }
-                    }
-                    if (batch.frames > 0 || batch.rejoined)
-                        && let Some(snapshot) = handle.read_with_minimum(projection::project).await
-                    {
-                        let live_fills = live_fills(&tap, &batch);
-                        let change = port.apply(snapshot, batch.fills, batch.rejoined);
-                        if let (Some(tap), Some(fills)) = (&tap, live_fills) {
-                            tap.record_fills(&fills, &port.store());
+                        if batch.rejoined {
+                            port.client.set(feed.client());
+                            for (_, waiter) in port.pending.borrow_mut().drain() {
+                                let mut error =
+                                    VenueError::new("The account connection was interrupted. Check your open orders before trying again.");
+                                error.outcome = Some(Outcome::Unknown);
+                                let _ = waiter.send(Err(error));
+                            }
                         }
-                        port.subscribers
-                            .borrow_mut()
-                            .retain(|tx| tx.send(change.clone()).is_ok());
+                        if (batch.frames > 0 || batch.rejoined)
+                            && let Some(snapshot) = handle.read_with_minimum(projection::project).await
+                        {
+                            let live_fills = live_fills(&tap, &batch);
+                            let change = port.apply(snapshot, batch.fills, batch.rejoined);
+                            if let (Some(tap), Some(fills)) = (&tap, live_fills) {
+                                tap.record_fills(&fills, &port.store());
+                            }
+                            port.subscribers
+                                .borrow_mut()
+                                .retain(|tx| tx.send(change.clone()).is_ok());
+                        }
                     }
                 }
             }
-        }
+        };
+        tokio::time::timeout(SHUTDOWN_DEADLINE, pumped)
+            .await
+            .is_err()
     };
-    let deadline_passed = tokio::time::timeout(SHUTDOWN_DEADLINE, pumped)
-        .await
-        .is_err();
     // The debounce task dies with the scope: send what it was holding now.
     if let Some(tap) = &tap {
         tap.flush_fills(&port.store(), true);

@@ -518,6 +518,15 @@ async fn a_cosigned_tab_already_on_the_resident_keeps_its_hold_through_the_switc
 
 #[tokio::test]
 async fn an_account_built_delegated_has_no_browser_signer_and_is_still_released() {
+    assert_rebuild_on_release(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn proved_delegated_release_applies_a_changed_builder_fee_policy() {
+    assert_rebuild_on_release(true).await;
+}
+
+async fn assert_rebuild_on_release(exempt: bool) {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = tests::registry();
@@ -550,6 +559,8 @@ async fn an_account_built_delegated_has_no_browser_signer_and_is_still_released(
             let resident = account.delegated().unwrap().provider();
             let key = KeyRef("resident/signing".into());
 
+            let _fee_policy =
+                BuilderFeeExemptSocket::mark(&registry, 9, BuilderFeePolicy::new(exempt, 20));
             let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
             let joined = joined.unwrap();
             assert!(
@@ -557,14 +568,23 @@ async fn an_account_built_delegated_has_no_browser_signer_and_is_still_released(
                 "the slice-2 shape is rebuilt, as before AGT-383"
             );
             assert!(joined.delegated().is_none());
+            assert_eq!(joined.builder_fee_policy.lock().unwrap().exempt, exempt);
             assert_eq!(
                 resident.can_sign(&key, Algorithm::HmacSha256),
                 Capability::Unsupported
             );
-            assert!(matches!(
-                inbox.try_recv(),
-                Ok(crate::algos::AlgoInput::Dispose { .. })
-            ));
+            let disposition = inbox.try_recv().unwrap();
+            if exempt {
+                assert!(matches!(
+                    disposition,
+                    crate::algos::AlgoInput::DisposeKeepingOrders { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    disposition,
+                    crate::algos::AlgoInput::Dispose { .. }
+                ));
+            }
             registry.dispose(&joined, Disposal::PageDisposed);
         })
         .await;

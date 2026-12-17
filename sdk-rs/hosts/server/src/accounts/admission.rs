@@ -44,6 +44,7 @@ pub(crate) struct ProbePermit {
     replace_retained_account: Option<String>,
     pub(super) local_deadline: Option<tokio::time::Instant>,
     verified_socket: Option<u64>,
+    pub(crate) stop_outbox: Option<Outbox>,
     pub(super) public_join: Option<PublicJoinProof>,
     pub(super) registered_public: Option<Arc<PublicKey>>,
     /// An explicit Delegated choice: the release bar it saw on arrival (`None`: no bar).
@@ -274,6 +275,7 @@ impl Registry {
             replace_retained_account: init.replace_retained_account.clone(),
             local_deadline,
             verified_socket: None,
+            stop_outbox: None,
             public_join,
             registered_public: None,
             claim,

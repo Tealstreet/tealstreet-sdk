@@ -552,20 +552,23 @@ impl Session {
             let interval = probe.init.publication().expect("validated init");
             let candidate = completed.candidate.ok();
             out = out.account(&completed.account_name);
+            let stop_out = crate::out::JoinStopOut::default();
             let account = match probe.permit {
-                Ok(permit) => self
-                    .registry
-                    .obtain_probed_join(
-                        self.user(),
-                        &probe.init,
-                        self.socket,
-                        self.identity.token.clone(),
-                        out.outbox(),
-                        candidate.as_ref().map(crate::delegated::Credentials::pair),
-                        permit,
-                    )
-                    .await
-                    .map_err(|refusal| refusal.at(RefusalStage::AccountAttach)),
+                Ok(mut permit) => {
+                    permit.stop_outbox = Some(stop_out.outbox());
+                    self.registry
+                        .obtain_probed_join(
+                            self.user(),
+                            &probe.init,
+                            self.socket,
+                            self.identity.token.clone(),
+                            out.outbox(),
+                            candidate.as_ref().map(crate::delegated::Credentials::pair),
+                            permit,
+                        )
+                        .await
+                        .map_err(|refusal| refusal.at(RefusalStage::AccountAttach))
+                }
                 Err(refusal) => Err(refusal),
             };
             drop(candidate);
@@ -645,6 +648,7 @@ impl Session {
                                 crate::interruption::DelegatedKeyStatus::KeyAvailable,
                             );
                         }
+                        stop_out.bind(&out);
                         self.registry.interruptions.deliver(
                             self.user(),
                             &completed.account_name,
@@ -665,6 +669,7 @@ impl Session {
                     }
                 }
                 Err(refusal) => {
+                    stop_out.bind(&out);
                     if let Some(diagnostic) = &probe.diagnostic {
                         diagnostic.refused(refusal.clone());
                     }
@@ -1795,6 +1800,8 @@ impl Session {
             } else {
                 account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
             }
+            self.registry
+                .observe_reused_builder_fee_policy(&account, self.socket);
             previous.finish_registration(&out);
             if self
                 .resnapshot(&init.account_name, Some(interval.clone()))
