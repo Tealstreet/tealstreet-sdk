@@ -397,6 +397,13 @@ fn ack_identity(raw: &str, allow_client: bool) -> Result<(Option<String>, bool),
     });
     Ok((id, malformed))
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AmendAck<'a> {
+    #[serde(borrow, default, alias = "id", deserialize_with = "crate::wire::text")]
+    order_id: Str<'a>,
+}
+
 fn stop(t: Option<StopTriggerType>) -> &'static str {
     if t == Some(StopTriggerType::MarkPrice) {
         "MARK_PRICE"
@@ -2375,13 +2382,14 @@ impl BitunixFutures {
                 return self.reconcile_position_protection(cx, request);
             }
             let proven_native_id = object
-                && ack_identity(data, false).is_ok_and(|(id, malformed)| {
-                    !malformed
-                        && id.is_some_and(|id| match &request.step.call {
-                            Call::Amend { parent, .. } => &id == parent,
-                            _ => true,
-                        })
-                });
+                && match &request.step.call {
+                    Call::Amend { parent, .. } => serde_json::from_str::<AmendAck<'_>>(data)
+                        .is_ok_and(|ack| {
+                            !ack.order_id.trim().is_empty() && ack.order_id.as_ref() == parent
+                        }),
+                    _ => ack_identity(data, false)
+                        .is_ok_and(|(id, malformed)| id.is_some() && !malformed),
+                };
             if !proven_native_id {
                 return self.write_refused(
                     cx,
@@ -3300,13 +3308,7 @@ impl BitunixFutures {
         parent: &str,
         leg: Option<&'static str>,
     ) -> Result<(), Option<VenueError>> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Ack<'a> {
-            #[serde(borrow, default, alias = "id", deserialize_with = "crate::wire::text")]
-            order_id: Str<'a>,
-        }
-        let accepted = match serde_json::from_str::<Ack<'_>>(data) {
+        let accepted = match serde_json::from_str::<AmendAck<'_>>(data) {
             Ok(ack) => {
                 let raw = if ack.order_id.is_empty() {
                     parent
@@ -3373,10 +3375,6 @@ impl BitunixFutures {
             let raw = row.order_id.as_ref();
             let trusted_id = active.expected_id.as_deref() == Some(raw)
                 || active.previous_expected_id.as_deref() == Some(raw);
-            if row.symbol.is_empty() && trusted_id && crate::account::terminal_tpsl_close(row) {
-                self.account.terminal.insert(raw.to_owned(), cx.now);
-                self.account.full_position_ids.remove(raw);
-            }
             let follows_release = active.awaiting_readback
                 || live
                     .telemetry_request

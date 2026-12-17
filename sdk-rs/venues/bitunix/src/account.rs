@@ -251,6 +251,7 @@ pub struct AccountState {
     pub position_ids: HashMap<String, String>,
     pub ws_position_ids: HashMap<String, String>,
     pub native: HashMap<String, NativeOrder>,
+    lost_protection_ids: HashMap<String, String>,
     /// Raw ids known to be a position TP/SL: the REST pending list carries no `type` (AGT-71).
     pub full_position_ids: HashSet<String>,
     pub tifs: HashMap<String, TimeInForce>,
@@ -1352,6 +1353,8 @@ impl BitunixFutures {
                     self.apply_orders_snapshot(&regular_rows, tpsl)
                 }) {
                     self.debounce(cx, Axis::Orders);
+                } else {
+                    self.prune_lost_protection_ids(cx.store);
                 }
             }
             return;
@@ -1502,6 +1505,7 @@ impl BitunixFutures {
             self.debounce(cx, Axis::Orders);
             return;
         }
+        self.prune_lost_protection_ids(cx.store);
         // A slot counts only when its own clean snapshot pays the debt. The
         // release reports from the earlier slot's dispatch epoch, so a mark
         // made after either census began survives it.
@@ -1516,6 +1520,12 @@ impl BitunixFutures {
             }
         }
     }
+    fn prune_lost_protection_ids(&mut self, store: &safe_cex_engine::Store) {
+        self.account
+            .lost_protection_ids
+            .retain(|id, _| store.lost_order(id).is_some());
+    }
+
     fn apply_orders_snapshot(&mut self, current: &[Order], mut read: Read) -> Vec<Order> {
         let tpsl = read.axis == Axis::Tpsl;
         read.order_accepted
@@ -1566,6 +1576,18 @@ impl BitunixFutures {
             .cloned()
             .collect();
         let retained: std::collections::HashSet<_> = orders.iter().map(|o| o.id.clone()).collect();
+        if tpsl {
+            for row in current.iter().filter(|row| {
+                !retained.contains(&row.id)
+                    && matches!(row.kind, OrderType::TakeProfit | OrderType::StopLoss)
+            }) {
+                if let Some(native) = self.account.native.get(&row.id) {
+                    self.account
+                        .lost_protection_ids
+                        .insert(row.id.clone(), native.raw_id.clone());
+                }
+            }
+        }
         self.account.native.retain(|id, _| retained.contains(id));
         for (id, baseline) in read.baselines {
             // A snapshot must not consume an observed execution awaiting price or side.
@@ -1919,11 +1941,11 @@ impl BitunixFutures {
                         .filter(|row| {
                             row.id == raw
                                 || (tpsl
-                                    && matches!(
-                                        (row.id.rsplit_once("__"), row.kind),
-                                        (Some((id, "tp")), OrderType::TakeProfit)
-                                            | (Some((id, "sl")), OrderType::StopLoss) if id == raw || id.split_once("__").is_some_and(|(native, _)| native == raw)
-                                    ))
+                                    && self
+                                        .account
+                                        .lost_protection_ids
+                                        .get(&row.id)
+                                        .is_some_and(|id| id == raw))
                                 || self
                                     .account
                                     .native
@@ -1977,6 +1999,10 @@ impl BitunixFutures {
                         self.observe_position_protection(cx, &o);
                     }
                     if raw.is_empty() || o.symbol.is_empty() {
+                        if tpsl && !raw.is_empty() && terminal_tpsl_close(&o) {
+                            self.account.terminal.insert(raw.to_owned(), cx.now);
+                            self.account.full_position_ids.remove(raw);
+                        }
                         self.observe_order(cx, tpsl, order_identity(text), false);
                         self.account.generations[2] += 1;
                         self.debounce(cx, Axis::Orders);

@@ -727,17 +727,20 @@ fn sparse_close_uses_both_lost_leg_timestamps_after_tpsl_snapshot() {
     let (mut e, socket) = startup();
     let initial = prepared_now(&mut e);
     drive(&mut e, initial, NO_TPSL);
-    let event_with_time =
-        WS_BOTH.replace(r#""event":"UPDATE""#, r#""event":"CREATE","mtime":"1000""#);
+    let event_with_time = WS_BOTH
+        .replace("pos-tpsl", "opaque__native-id")
+        .replace(r#""event":"UPDATE""#, r#""event":"CREATE","mtime":"1000""#);
     event(&mut e, socket, &event_with_time);
     let snapshot = prepared_now(&mut e);
     drive(
         &mut e,
         snapshot,
-        &BOTH.replace(r#""tpPrice":"#, r#""mtime":"1000","tpPrice":"#),
+        &BOTH
+            .replace("pos-tpsl", "opaque__native-id")
+            .replace(r#""tpPrice":"#, r#""mtime":"1000","tpPrice":"#),
     );
-    let sl = "pos-tpsl__position-1__sl";
-    let tp = "pos-tpsl__position-1__tp";
+    let sl = "opaque__native-id__position-1__sl";
+    let tp = "opaque__native-id__position-1__tp";
     assert!(e.store().order(sl).is_some() && e.store().order(tp).is_some());
     e.handle(
         101.0,
@@ -768,9 +771,10 @@ fn sparse_close_uses_both_lost_leg_timestamps_after_tpsl_snapshot() {
     event(
         &mut e,
         socket,
-        r#"{"ch":"tpsl","data":{"event":"CLOSE","orderId":"pos-tpsl","status":"CANCELED","mtime":"1"}}"#,
+        r#"{"ch":"tpsl","data":{"event":"CLOSE","orderId":"opaque__native-id","status":"CANCELED","mtime":"1"}}"#,
     );
     let pending = BOTH
+        .replace("pos-tpsl", "opaque__native-id")
         .replace("100000", "101000")
         .replace(
             r#""symbol":"BTCUSDT""#,
@@ -785,4 +789,51 @@ fn sparse_close_uses_both_lost_leg_timestamps_after_tpsl_snapshot() {
         )),
         "{actions:?}"
     );
+}
+
+#[test]
+fn sparse_terminal_close_before_native_id_is_known_blocks_placement_readback() {
+    let (mut e, socket) = startup();
+    let mut stop = protection(OrderType::StopLoss, 100000.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 111, stop, NO_TPSL);
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"CLOSE","orderId":"pos-tpsl","status":"CANCELED"}}"#,
+    );
+    let actions = settle_null_id(&mut e, write, 111, PROVEN_PENDING);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 111, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    assert!(e.store().order("pos-tpsl").is_none());
+}
+
+#[test]
+fn full_position_amend_accepts_lossless_numeric_native_ack() {
+    const RAW: &str = "9007199254740993";
+    let (mut e, socket) = startup();
+    let initial = prepared_now(&mut e);
+    drive(&mut e, initial, NO_TPSL);
+    event(&mut e, socket, &WS_SL.replace("pos-tpsl", RAW));
+    let snapshot = prepared_now(&mut e);
+    drive(&mut e, snapshot, &SL_ONLY.replace("pos-tpsl", RAW));
+    e.handle(
+        101.,
+        Event::Command(Command::AmendOrder {
+            command: 112,
+            id: RAW.into(),
+            price: Some(101000.0),
+            amount: None,
+        }),
+    );
+    let write = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+        .unwrap();
+    reply(
+        &mut e,
+        write.id,
+        &format!(r#"{{"code":0,"data":{{"orderId":{RAW}}}}}"#),
+    );
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 112, result }) if result == &format!(r#"["{RAW}"]"#))), "{actions:?}");
 }
