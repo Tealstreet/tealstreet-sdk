@@ -295,7 +295,9 @@ fn unproven_status(response: &Response<'_>, intent: Intent) -> Option<Verdict> {
         return None;
     }
     match crate::request_context::ResponseProof::from_status(response.status) {
-        crate::request_context::ResponseProof::Unproven(kind, _) => Some(Verdict::Unknown(Some(kind))),
+        crate::request_context::ResponseProof::Unproven(kind, _) => {
+            Some(Verdict::Unknown(Some(kind)))
+        }
         crate::request_context::ResponseProof::NativeCodec => None,
     }
 }
