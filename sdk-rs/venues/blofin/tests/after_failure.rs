@@ -187,7 +187,7 @@ fn entry_with_stop() -> Harness {
         "balances",
         r#"{"code":"0","data":[{"balance":"1000","available":"1000","frozen":"0"}]}"#,
     );
-    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"4","filledSize":"1","price":"60000","slTriggerPrice":"55000","state":"partially_filled"}]}"#);
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"4","filledSize":"1","price":"60000","slTriggerPrice":"55000","slTriggerPriceType":"last","state":"partially_filled"}]}"#);
     for path in [
         "orders-pending",
         "orders-tpsl-pending",
@@ -608,7 +608,7 @@ fn protective_cancel_replacement_stops_after_an_unknown_cancel() {
         "balances",
         r#"{"code":"0","data":[{"balance":"1000","available":"1000","frozen":"0"}]}"#,
     );
-    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","slTriggerPrice":"55000","state":"partially_filled"}]}"#);
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","slTriggerPrice":"55000","slTriggerPriceType":"last","state":"partially_filled"}]}"#);
     for path in [
         "orders-pending",
         "orders-tpsl-pending",

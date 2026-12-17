@@ -42,7 +42,7 @@ fn seed_attached_entry(h: &mut Harness, filled: u32) {
     } else {
         "partially_filled"
     };
-    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","slTriggerPrice":"55000"}}]}}"#));
+    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"last"}}]}}"#));
     for path in [
         "orders-pending",
         "orders-tpsl-pending",
@@ -1464,7 +1464,7 @@ fn editing_inline_virtual_protection_preserves_parent_remainder() {
         "balances",
         r#"{"code":"0","data":[{"balance":"1000","available":"1000","frozen":"0"}]}"#,
     );
-    h.reply("orders-pending",r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","state":"partially_filled","tpTriggerPrice":"65000","slTriggerPrice":"55000"}]}"#);
+    h.reply("orders-pending",r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","state":"partially_filled","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"last"}]}"#);
     for path in [
         "orders-pending",
         "orders-tpsl-pending",
@@ -2840,4 +2840,40 @@ fn conflicting_census_row_does_not_release_the_stored_markets_write_fence() {
     h.requests.clear();
     place(&mut h, placement);
     assert!(h.requests.iter().all(|(method, _)| *method == Method::Get));
+}
+
+#[test]
+fn tp_removal_fallback_rechecks_size_at_http_release() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let bracket = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#;
+    h.ws(bracket);
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["91__take_profit".into()],
+        }),
+    );
+    h.collect();
+    let amend = h.take("amend-tpsl");
+    h.handle(
+        h.now,
+        Event::HttpResponse {
+            request: amend.id,
+            response: safe_cex_engine::Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":"102014","msg":"amend refused","data":null}"#,
+            },
+        },
+    );
+    h.ws(&bracket.replace(r#""size":"4""#, r#""size":"5""#));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|(_, path)| path.contains("cancel-tpsl"))
+    );
+    assert_eq!(h.e.store().order("91__stop_loss").unwrap().amount, 0.005);
 }

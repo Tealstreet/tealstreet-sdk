@@ -27,7 +27,10 @@ fn writes(h: &Harness) -> Vec<String> {
 
 /// A buy limit entry 4/10 filled, carrying TP 65000 and SL 55000.
 fn partly_filled(h: &mut Harness) {
-    partly_filled_with(h, r#""tpTriggerPrice":"65000","slTriggerPrice":"55000""#);
+    partly_filled_with(
+        h,
+        r#""tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"last""#,
+    );
 }
 /// The same entry with `legs` as its row's TP/SL fields.
 fn partly_filled_with(h: &mut Harness, legs: &str) {
@@ -242,9 +245,9 @@ fn a_put_back_keeps_each_legs_trigger_reference() {
             "index",
             "mark",
         ),
-        // An untyped row is BloFin's default, sent explicitly.
+        // A reported Last stop is preserved even when the take-profit source is omitted.
         (
-            r#""tpTriggerPrice":"65000","slTriggerPrice":"55000""#,
+            r#""tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"last""#,
             "last",
             "last",
         ),
@@ -669,4 +672,22 @@ fn partially_accepted_split_replacement_never_puts_back_the_old_remainder() {
         "one cancel and one replacement; no put-back"
     );
     assert!(writes(&h).is_empty());
+}
+
+#[test]
+fn partially_filled_inline_edit_with_unknown_stop_source_leaves_it_in_place() {
+    let mut h = Harness::new();
+    partly_filled_with(
+        &mut h,
+        r#""tpTriggerPrice":"65000","slTriggerPrice":"55000""#,
+    );
+    edit_stop(&mut h, 56000.0);
+    h.collect();
+    assert!(writes(&h).is_empty());
+    assert!(
+        failure(&h)
+            .unwrap()
+            .message
+            .contains("stop-loss trigger source")
+    );
 }

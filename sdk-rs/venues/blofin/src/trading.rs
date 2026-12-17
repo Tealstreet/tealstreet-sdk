@@ -1662,16 +1662,63 @@ impl Blofin {
         let Effect::Cancel(_) = &request.step.effect else {
             return Ok(());
         };
-        let Some(guard) = self
+        let Some(active) = self
             .trading
             .active
             .as_ref()
             .filter(|active| active.job.command == request.command && !active.job.restoring)
-            .and_then(|active| active.job.guard.as_ref())
         else {
             return Ok(());
         };
-        guard.validate(store, release.time.raw_ms)
+        if !self.tpsl_fallback_matches(
+            store,
+            active.job.amend_verify.as_ref(),
+            &active.job.canceling,
+        ) {
+            return Err(VenueError::new(
+                "BloFin protection changed before cancel; check Open Orders",
+            ));
+        }
+        if let Some(guard) = &active.job.guard {
+            guard.validate(store, release.time.raw_ms)?;
+        }
+        Ok(())
+    }
+
+    fn tpsl_fallback_matches(
+        &self,
+        store: &safe_cex_engine::Store,
+        verify: Option<&Step>,
+        canceling: &[String],
+    ) -> bool {
+        let Some(Effect::VerifyTpsl {
+            tpsl_id,
+            kept,
+            survivor,
+            size,
+            ..
+        }) = verify.map(|step| &step.effect)
+        else {
+            return true;
+        };
+        let suffix = if *kept == OrderType::StopLoss {
+            "stop_loss"
+        } else {
+            "take_profit"
+        };
+        let id = format!("{tpsl_id}__{suffix}");
+        live_tpsl_size(store, &id, *size, canceling.contains(&id))
+            && self.account.sources.get(&id).is_some_and(|source| {
+                source.same_native_order(survivor)
+                    && source.algo_id == survivor.algo_id
+                    && source.order_id == survivor.order_id
+                    && source.tp == survivor.tp
+                    && source.sl == survivor.sl
+                    && source.tp_type == survivor.tp_type
+                    && source.sl_type == survivor.sl_type
+                    && source.tp_order_price == survivor.tp_order_price
+                    && source.sl_order_price == survivor.sl_order_price
+            })
     }
     /// A stop edit BloFin can make in place: the edited field alone (omitted
     /// fields stay unchanged), then a read that must show exactly that edit.
@@ -2450,6 +2497,12 @@ impl Blofin {
                 .filter(|s| s.tpsl_id.is_empty() && !s.order_id.is_empty())
                 .and_then(|s| cx.store.order(&s.order_id))
         {
+            let parent_source = self.account.sources.get(&parent.id);
+            if order.kind == OrderType::StopLoss
+                || parent_source.is_some_and(|source| source.sl > 0.0)
+            {
+                require_preserved_stop_source(parent_source)?;
+            }
             // Editing attached protection cannot resize its entry.
             let mut rows = self.replacement(cx, parent, None, None)?;
             for (_, p, _) in &mut rows {
@@ -3767,7 +3820,7 @@ impl Blofin {
             };
             let kept_id = format!("{tpsl_id}__{kept_suffix}");
             let removed = format!("{tpsl_id}__{removed_suffix}");
-            let survivor_is_live = live_tpsl_size(cx, &kept_id, *size);
+            let survivor_is_live = live_tpsl_size(cx.store, &kept_id, *size, false);
             let confirmed = survivor_is_live
                 && self
                     .account
@@ -3799,6 +3852,15 @@ impl Blofin {
                     current,
                     VenueError::new("BloFin did not confirm the TP/SL edit; check Open Orders"),
                 );
+            }
+            if let Some(source) = self
+                .account
+                .sources
+                .get(&kept_id)
+                .filter(|source| !source.order_id.is_empty())
+                .cloned()
+            {
+                self.clear_linked_protection_leg(cx, &source, removed_suffix);
             }
             if self
                 .account
@@ -4371,33 +4433,8 @@ impl Blofin {
                 if !definite_refusal(&error) || job.amend_fallback.is_empty() {
                     return Err(error);
                 }
-                let Some(Effect::VerifyTpsl {
-                    tpsl_id,
-                    kept,
-                    survivor,
-                    size,
-                    ..
-                }) = job.amend_verify.as_ref().map(|step| &step.effect)
-                else {
-                    return Err(error);
-                };
-                let suffix = if *kept == OrderType::StopLoss {
-                    "stop_loss"
-                } else {
-                    "take_profit"
-                };
-                let id = format!("{tpsl_id}__{suffix}");
-                if !live_tpsl_size(cx, &id, *size)
-                    || !self.account.sources.get(&id).is_some_and(|source| {
-                        source.same_native_order(survivor)
-                            && source.algo_id == survivor.algo_id
-                            && source.tp == survivor.tp
-                            && source.sl == survivor.sl
-                            && source.tp_type == survivor.tp_type
-                            && source.sl_type == survivor.sl_type
-                            && source.tp_order_price == survivor.tp_order_price
-                            && source.sl_order_price == survivor.sl_order_price
-                    })
+                if job.amend_verify.is_none()
+                    || !self.tpsl_fallback_matches(cx.store, job.amend_verify.as_ref(), &[])
                 {
                     return Err(error);
                 }
@@ -4455,9 +4492,10 @@ impl Blofin {
     }
 }
 
-fn live_tpsl_size(cx: &Cx<'_, Pending>, id: &str, size: f64) -> bool {
-    cx.store.order(id).is_some_and(|order| {
-        order.status == OrderStatus::Open
+fn live_tpsl_size(store: &safe_cex_engine::Store, id: &str, size: f64, own_cancel: bool) -> bool {
+    store.order(id).is_some_and(|order| {
+        (order.status == OrderStatus::Open
+            || (own_cancel && order.status == OrderStatus::Canceling))
             && order
                 .extra
                 .as_ref()

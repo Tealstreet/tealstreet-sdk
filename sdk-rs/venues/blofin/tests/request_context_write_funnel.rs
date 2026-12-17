@@ -274,7 +274,7 @@ fn seed_entry(h: &mut Harness) {
         "balances",
         r#"{"code":"0","data":[{"balance":"1000","available":"1000","frozen":"0"}]}"#,
     );
-    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"1","price":"60000","slTriggerPrice":"55000","state":"partially_filled"}]}"#);
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"1","price":"60000","slTriggerPrice":"55000","slTriggerPriceType":"last","state":"partially_filled"}]}"#);
     for path in [
         "orders-pending",
         "orders-tpsl-pending",
@@ -1297,6 +1297,21 @@ fn a_malformed_row_with_a_stored_copy_does_not_hold_the_uncertain_fence() {
     answer_census(&mut h, MALFORMED_STORED);
     command(&mut h, place(801, 1.0));
     assert_eq!(count(&h, "batch-orders"), 1, "the row predates the write");
+}
+
+#[test]
+fn a_malformed_conflicting_instrument_does_not_release_the_stored_fence() {
+    let mut h = seeded();
+    seed_order(&mut h, "12", "");
+    command(&mut h, place(800, 1.0));
+    reply(&mut h, "batch-orders", 503, "Service Unavailable");
+    answer_census(
+        &mut h,
+        &MALFORMED_STORED.replace("BTC-USDT", "UNKNOWN-USDT"),
+    );
+    command(&mut h, place(801, 1.0));
+    assert_eq!(count(&h, "batch-orders"), 0);
+    assert_eq!(failure(&h, 801).outcome, Some(Outcome::NotSent));
 }
 
 // TEAL-488: these two pinned "closes are never fenced". The fence now admits a

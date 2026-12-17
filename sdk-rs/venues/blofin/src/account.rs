@@ -1148,7 +1148,11 @@ impl Blofin {
         };
         // Reduce-only triggers are Conditional too, keeping `reduce_only`; TP/SL
         // rows on this channel carry `tpslId` and orderType `conditional`.
-        if o.order_type == "trigger" && !o.algo_id.is_empty() && o.trigger_price.0 > 0.0 {
+        if o.tpsl_id.is_empty()
+            && o.order_type == "trigger"
+            && !o.algo_id.is_empty()
+            && o.trigger_price.0 > 0.0
+        {
             let whole_position = o.size.unwrap_or_default().0 == -1.0;
             let amount = if whole_position { 0.0 } else { amount };
             return vec![Order {
@@ -1788,6 +1792,15 @@ impl Blofin {
         let message = format!("BloFin skipped malformed order row {cursor}");
         log_skip(cx, &mut self.account.order_skips, &cursor, level, message);
         for id in ids {
+            if let Some(instrument) = row.inst_id.as_deref().filter(|id| !id.is_empty())
+                && let Some(order) = cx.store.order(&id)
+                && cx
+                    .store
+                    .market(&order.symbol)
+                    .is_some_and(|market| market.id != instrument)
+            {
+                self.account.census_unproven.push(order.symbol.clone());
+            }
             rows.reject(Some(id));
         }
         Some(cursor)
@@ -2513,6 +2526,7 @@ impl Blofin {
                         }) {
                             continue;
                         }
+                        let known_native = native && prior.is_some();
                         let ordinary = !native && row.algo_id.is_empty();
                         if ordinary && row.size.is_some_and(|size| size.0 <= 0.0) {
                             row.size = None;
@@ -2668,6 +2682,9 @@ impl Blofin {
                                 [("take_profit", tp_price), ("stop_loss", sl_price)]
                             {
                                 if price.is_some_and(|price| price.0 == 0.0) {
+                                    if known_native {
+                                        self.clear_linked_protection_leg(cx, &source, suffix);
+                                    }
                                     let id = format!("{}__{suffix}", source.tpsl_id);
                                     if self.account.sources.get(&id).is_some_and(|known| {
                                         known.same_native_order(&source)
@@ -2675,7 +2692,6 @@ impl Blofin {
                                                 || known.algo_id.is_empty()
                                                 || known.algo_id == source.algo_id)
                                     }) {
-                                        self.clear_linked_private_leg(cx, &source, suffix);
                                         self.account.amend_fences.remove(&id);
                                         self.account.sources.remove(&id);
                                         self.account.source_written.remove(&id);
@@ -2865,7 +2881,7 @@ impl Blofin {
             _ => {}
         }
     }
-    fn clear_linked_private_leg(
+    pub(crate) fn clear_linked_protection_leg(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         native: &Source,
