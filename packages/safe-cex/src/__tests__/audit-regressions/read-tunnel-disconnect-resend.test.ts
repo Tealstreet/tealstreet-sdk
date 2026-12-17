@@ -34,7 +34,16 @@ const pageEngine = (
     elapseMs = 0,
     wallStepMs = 0,
     resendHangs = false,
-  }: { detail?: Record<string, unknown>; elapseMs?: number; wallStepMs?: number; resendHangs?: boolean } = {},
+    publicDataOnly = true,
+    onSend,
+  }: {
+    detail?: Record<string, unknown>;
+    elapseMs?: number;
+    wallStepMs?: number;
+    resendHangs?: boolean;
+    publicDataOnly?: boolean;
+    onSend?: (exchange: RustEngineExchange) => void;
+  } = {},
 ) => {
   const sends: string[] = [];
   const waits: number[] = [];
@@ -50,6 +59,7 @@ const pageEngine = (
       waits.push(timeoutMs);
       now += elapseMs;
       wall += wallStepMs;
+      onSend?.(value);
       const failed = sends.filter((sent) => sent === op).length <= failures;
       if (!failed && resendHangs) return '[]';
       return JSON.stringify([
@@ -72,7 +82,7 @@ const pageEngine = (
   setWasmEngineLoader(() => new Promise(() => {}));
   const value = new RustEngineExchange(
     'binance',
-    { key: '', secret: '', publicDataOnly: true, extra: { rustCommandTimeoutMs: 5_000 } },
+    { key: '', secret: '', publicDataOnly, extra: { rustCommandTimeoutMs: 5_000 } },
     new FrameStore(),
   );
   exchanges.push(value);
@@ -187,5 +197,45 @@ describe('a read lost to a tunnel disconnect', () => {
     await expect(read).rejects.toMatchObject({ message: DISCONNECT, kind: 'network' });
     expect(captureException).toHaveBeenCalledOnce();
     expect(captureException.mock.calls[0][1].tags).toMatchObject({ transient_read_op: 'fetchCandles' });
+  });
+
+  it('floors a fractional remaining wait for the host', async () => {
+    const { exchange, waits } = pageEngine(1, DISCONNECT, { elapseMs: 2_000.25 });
+    await expect(exchange.command({ op: 'fetchCandles' })).resolves.toEqual([]);
+    expect(waits).toEqual([5_000, 2_999]);
+    expect(captureException).not.toHaveBeenCalled();
+  });
+
+  it('does not resend when a serializer rewrites the admitted op on its receiver', async () => {
+    const { exchange, sends } = pageEngine(1, DISCONNECT, { publicDataOnly: false });
+    let serialized = 0;
+    const command: Record<string, unknown> = {
+      op: 'fetchFills',
+      symbol: 'BTCUSDT',
+      toJSON(this: Record<string, unknown>) {
+        serialized += 1;
+        if (serialized === 2) this.op = 'cancelSymbolOrders';
+        const { toJSON: _toJSON, ...fields } = this;
+        return fields;
+      },
+    };
+    await expect(exchange.command(command)).rejects.toMatchObject({ message: DISCONNECT });
+    expect(sends).toEqual(['fetchFills']);
+    expect(captureException.mock.calls[0][1].tags).toMatchObject({ transient_read_op: 'fetchFills' });
+  });
+
+  it('refuses the resend of a private history read once the account is on public data', async () => {
+    const { exchange, sends } = pageEngine(1, DISCONNECT, {
+      publicDataOnly: false,
+      onSend: (current) => {
+        (current.options as { publicDataOnly?: boolean }).publicDataOnly = true;
+      },
+    });
+    await expect(exchange.command({ op: 'fetchFills', symbol: 'BTCUSDT' })).rejects.toMatchObject({
+      kind: 'unsupported',
+      outcome: 'notSent',
+    });
+    expect(sends).toEqual(['fetchFills']);
+    expect(captureException).not.toHaveBeenCalled();
   });
 });

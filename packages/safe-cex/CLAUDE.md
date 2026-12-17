@@ -2090,7 +2090,8 @@ before its command failure is reported (TEAL-820, TEALSTREET-NEXT-EVS). One tunn
 every read in flight on it, and the host sink counted three such candle reads as a persistent outage.
 Only the host's untyped text qualifies: kind `network`, no venue code, no write command. The resend
 waits for the reconnected tunnel within what is left of the caller's one deadline, measured on
-`performance.now()` (none under 1 s), and carries a plain copy whose op must still be the read. A
+`performance.now()` and floored at handoff (none under 1 s). It carries a plain copy whose op must
+still be the op admitted at entry, which also keys reporting, and rechecks the public-data refusal. A
 second loss is reported as before; a resend that hits the bare `COMMAND_TIMEOUT` (its shortened wait
 can expire before the engine's request budget, ED8) reports the original disconnect instead. Other
 causes, timeouts, writes and unlisted ops are never resent. The transport's relay outage notice
