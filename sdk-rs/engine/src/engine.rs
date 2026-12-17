@@ -1910,6 +1910,7 @@ struct RefreshRead {
     /// The account scope keys committed (Bybit's categories): an account
     /// read lands only once every key has.
     keys: Vec<String>,
+    account_mutation: Option<u64>,
     symbols: Vec<String>,
     /// Symbols a commit refused (the stream changed them after the release);
     /// `refused_all` when a whole scope was refused.
@@ -1971,6 +1972,7 @@ impl OrdersRefresh {
             scope: scope.clone(),
             deadline: now + ORDERS_REFRESH_DEADLINE_MS,
             keys: Vec::new(),
+            account_mutation: None,
             symbols: Vec::new(),
             refused: Vec::new(),
             refused_all: false,
@@ -1991,6 +1993,7 @@ impl OrdersRefresh {
         scope: crate::order_read_cover::OrderReadScope<'_>,
         refused: Option<&[String]>,
         unproven: &[String],
+        last_mutation: u64,
     ) -> Option<(Option<Vec<String>>, f64)> {
         use crate::order_read_cover::OrderReadScope;
         let read = self.in_flight.as_mut().filter(|read| read.epoch <= epoch)?;
@@ -2022,6 +2025,8 @@ impl OrdersRefresh {
         read.sent = read.sent.min(sent);
         read.released = read.released.min(epoch);
         if let OrderReadScope::Account { key, account: keys } = scope {
+            let first_mutation = *read.account_mutation.get_or_insert(last_mutation);
+            read.refused_all |= first_mutation != last_mutation;
             if !read.keys.iter().any(|landed| landed == key) {
                 read.keys.push(key.to_owned());
             }
@@ -2046,7 +2051,8 @@ impl OrdersRefresh {
         if self.pending.as_ref().is_some_and(|(asked, pending, _)| {
             *asked <= read.released
                 && !read.unproven
-                && (account_landed
+                && !read.refused_all
+                && (account_landed && (pending.is_some() || read.refused.is_empty())
                     || pending.as_ref().is_some_and(|symbols| {
                         symbols.iter().all(|symbol| read.symbols.contains(symbol))
                     }))
@@ -2054,7 +2060,10 @@ impl OrdersRefresh {
             let (_, pending, _) = self.pending.take().expect("checked above");
             scope = Self::merge(scope, pending);
         }
-        let owed = if read.refused_all {
+        let retry_account = scope.is_none()
+            && (!read.refused.is_empty()
+                || (read.unproven && !std::mem::replace(&mut self.retried, true)));
+        let owed = if read.refused_all || retry_account {
             scope
         } else {
             let refused = read.refused.into_iter();
@@ -3863,10 +3872,14 @@ impl<P> Cx<'_, P> {
         unproven: &[String],
     ) {
         let core = &mut self.io.core;
-        if let Some((owed, not_before)) = core
-            .orders_refresh
-            .landed(read.epoch, read.sent, scope, refused, unproven)
-        {
+        if let Some((owed, not_before)) = core.orders_refresh.landed(
+            read.epoch,
+            read.sent,
+            scope,
+            refused,
+            unproven,
+            self.store.last_orders_mutation(),
+        ) {
             let epoch = core.order_locks.advance();
             core.orders_refresh.demand(epoch, owed, not_before);
         }
@@ -7202,6 +7215,15 @@ impl<V: Venue> Engine<V> {
             }
             Event::Command(Command::Venue {
                 command,
+                action: VenueAction::RefreshOrders { symbols: None },
+            }) if self.venue.refreshes_orders() && !self.venue.refreshes_account_orders() => {
+                if !cx.io.core.frame_fed {
+                    self.venue.reconcile_uncertain(&mut cx, None);
+                }
+                cx.done(command, "null".into());
+            }
+            Event::Command(Command::Venue {
+                command,
                 action:
                     _action @ (VenueAction::RefreshOrders { .. }
                     | VenueAction::RefreshOrdersWithToken { .. }),
@@ -7213,7 +7235,16 @@ impl<V: Venue> Engine<V> {
                     let epoch = cx.io.core.order_locks.advance();
                     let symbols = match _action {
                         VenueAction::RefreshOrdersWithToken { symbols, token } => {
-                            cx.store.set_orders_read_token(epoch, token);
+                            if !cx.store.set_orders_read_token(epoch, token) {
+                                cx.refuse_before_entry(
+                                    command,
+                                    VenueError::new(
+                                        "Orders refresh token is invalid or the source is busy",
+                                    )
+                                    .outcome(crate::Outcome::NotSent),
+                                );
+                                return;
+                            }
                             symbols
                         }
                         VenueAction::RefreshOrders { symbols } => symbols,

@@ -45,7 +45,8 @@ pub enum OrderReadScope<'a> {
 
 #[derive(Default)]
 pub(crate) struct Covers {
-    causal: Option<CausalCover>,
+    causal: Vec<CausalCover>,
+    last_mutation: u64,
     /// Advanced by every row change and accepted read commit.
     clock: u64,
     /// The sequence of the last full row replacement (every symbol changed).
@@ -63,6 +64,7 @@ pub(crate) struct Covers {
 
 struct CausalCover {
     epoch: u64,
+    retain_until: f64,
     token: String,
     scopes: HashSet<Box<str>>,
     account: bool,
@@ -71,7 +73,7 @@ struct CausalCover {
 
 impl Covers {
     #[cfg(feature = "order-locks")]
-    pub(crate) fn set_token(&mut self, epoch: u64, token: String) {
+    pub(crate) fn set_token(&mut self, epoch: u64, token: String, now: f64) -> bool {
         if token.len() != 49
             || !token.as_bytes().iter().enumerate().all(|(index, byte)| {
                 if matches!(index, 8 | 13 | 18 | 23 | 36) {
@@ -80,29 +82,49 @@ impl Covers {
                     byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()
                 }
             })
-            || self
-                .causal
-                .as_ref()
-                .is_some_and(|cover| cover.token == token)
         {
-            return;
+            return false;
         }
-        self.causal = Some(CausalCover {
+        self.causal.retain(|cover| cover.retain_until > now);
+        if self.causal.iter().any(|cover| cover.token == token) {
+            return true;
+        }
+        if self.causal.len() >= 64 {
+            return false;
+        }
+        self.causal.push(CausalCover {
             epoch,
+            retain_until: now + 4. * crate::engine::ORDERS_REFRESH_DEADLINE_MS,
             token,
             scopes: HashSet::new(),
             account: false,
             symbols: HashSet::new(),
         });
+        true
     }
 
-    pub(crate) fn causal_cover(&self) -> Option<(&str, bool, impl Iterator<Item = &str>)> {
-        let cover = self.causal.as_ref()?;
-        (cover.account || !cover.symbols.is_empty()).then_some((
-            cover.token.as_str(),
-            cover.account,
-            cover.symbols.iter().map(|symbol| &**symbol),
-        ))
+    pub(crate) fn causal_covers(
+        &self,
+        now: f64,
+    ) -> impl Iterator<Item = (&str, bool, impl Iterator<Item = &str>)> {
+        self.causal
+            .iter()
+            .rev()
+            .filter(move |cover| {
+                cover.retain_until > now && (cover.account || !cover.symbols.is_empty())
+            })
+            .map(|cover| {
+                (
+                    cover.token.as_str(),
+                    cover.account,
+                    cover.symbols.iter().map(|symbol| &**symbol),
+                )
+            })
+    }
+
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn last_mutation(&self) -> u64 {
+        self.last_mutation
     }
 
     /// The sequence a read released now records.
@@ -113,7 +135,8 @@ impl Covers {
     pub(crate) fn mutated_all(&mut self) {
         self.clock += 1;
         self.full = self.clock;
-        if let Some(cover) = &mut self.causal {
+        self.last_mutation = self.clock;
+        for cover in &mut self.causal {
             cover.scopes.clear();
             cover.account = false;
             cover.symbols.clear();
@@ -123,7 +146,7 @@ impl Covers {
     /// Every row is gone and nothing proves anything: covers start over, while
     /// the sequence and provenance keep refusing reads released before this.
     pub(crate) fn reset(&mut self) {
-        self.causal = None;
+        self.causal.clear();
         self.mutated_all();
         self.scopes.clear();
         self.account = None;
@@ -141,7 +164,8 @@ impl Covers {
     pub(crate) fn mutated(&mut self, symbol: &str) {
         self.clock += 1;
         self.stamp(symbol, self.clock);
-        if let Some(cover) = &mut self.causal {
+        self.last_mutation = self.clock;
+        for cover in &mut self.causal {
             cover.symbols.remove(symbol);
             // Membership may depend on the venue's account partitions.
             cover.scopes.clear();
@@ -211,7 +235,7 @@ impl Covers {
         for symbol in written {
             self.stamp(symbol, revision);
         }
-        if let Some(cover) = &mut self.causal {
+        for cover in &mut self.causal {
             let after_ask = read.epoch >= cover.epoch;
             match scope {
                 OrderReadScope::Account { key, account } => {

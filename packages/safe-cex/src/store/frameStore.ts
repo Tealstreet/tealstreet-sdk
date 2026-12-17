@@ -214,22 +214,24 @@ export class FrameStore {
   private readonly nativeSections = new NativeSectionState();
   /** The source's ORDERS_READ covers, committed with the ORDERS rows beside them. */
   private ordersRead: OrdersRead | undefined;
-  private causalOrdersRead: ReturnType<Frame['ordersReadToken']>;
+  private causalOrdersRead: ReturnType<Frame['ordersReadTokens']> | undefined;
 
   /** Token covering the accepted orders for this symbol (empty string for the account). */
   ordersReadToken(symbol: string): string | undefined {
-    const cover = this.causalOrdersRead;
-    if (!this.needsSnapshot && cover && (cover.account || cover.symbols.has(symbol))) return cover.token;
-    return undefined;
+    if (this.needsSnapshot) return undefined;
+    return this.causalOrdersRead?.find((cover) => cover.account || cover.symbols.has(symbol))?.token;
   }
   /** A coalesced refresh can cover an earlier request from this same page exchange. */
   hasOrdersReadCover(symbol: string, requested: string): boolean {
-    const covered = this.ordersReadToken(symbol);
+    if (this.needsSnapshot) return false;
     return (
-      covered !== undefined &&
-      requested.length === covered.length &&
-      covered.slice(0, -12) === requested.slice(0, -12) &&
-      covered >= requested
+      this.causalOrdersRead?.some(
+        ({ account, symbols, token }) =>
+          (account || symbols.has(symbol)) &&
+          requested.length === token.length &&
+          token.slice(0, -12) === requested.slice(0, -12) &&
+          token >= requested,
+      ) ?? false
     );
   }
 
@@ -640,7 +642,7 @@ export class FrameStore {
         if (rows) {
           accepted |= LOADED_FLAG.ORDERS;
           ordersRead = frame.ordersRead?.();
-          causalOrdersRead = frame.ordersReadToken?.();
+          causalOrdersRead = frame.ordersReadTokens?.();
         }
       }
     }, LOADED_FLAG.ORDERS);

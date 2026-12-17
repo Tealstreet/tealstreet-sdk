@@ -90,8 +90,10 @@ keep its returned token. Wait for `store.hasOrdersReadCover(symbol, token)` and 
 Missing coverage means the result is unknown. Phemex accepts symbol-scoped token
 requests and rejects account-wide token requests. Both worker and hosted sources receive
 the token through `refreshAccountOrders` and echo it beside committed ORDERS in SCXF
-section 36. The source tracks the latest tokenized request. A coalesced read can satisfy
-earlier tokens from the same exchange instance when it covers their symbols.
+section 36. A frame can carry several section 36 covers. `Frame.ordersReadTokens()`
+returns them newest first and `Frame.ordersReadToken()` returns the first.
+The source retains recent tokens independently across page namespaces and refuses
+new tokens when its retention limit is reached.
 
 ## Baselines and recovery
 

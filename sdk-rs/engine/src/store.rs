@@ -969,8 +969,13 @@ impl Store {
     }
 
     #[cfg(feature = "order-locks")]
-    pub(crate) fn set_orders_read_token(&mut self, epoch: u64, token: String) {
-        self.read_covers.set_token(epoch, token);
+    pub(crate) fn set_orders_read_token(&mut self, epoch: u64, token: String) -> bool {
+        self.read_covers.set_token(epoch, token, self.clock)
+    }
+
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn last_orders_mutation(&self) -> u64 {
+        self.read_covers.last_mutation()
     }
 
     /// Commit one read's rows for `scope`, atomically with the cover it proves.
@@ -1865,7 +1870,7 @@ impl Store {
             if self.read_covers.any() {
                 self.write_orders_read(w);
             }
-            if let Some((token, account, symbols)) = self.read_covers.causal_cover() {
+            for (token, account, symbols) in self.read_covers.causal_covers(self.clock) {
                 w.begin(section::ORDERS_READ_TOKEN);
                 let token = w.string(token);
                 w.u32(token);
@@ -2756,7 +2761,13 @@ mod tests {
                 store.commit_orders_read(before_ask, ACCOUNT, |_| true, vec![], &[]),
                 Some(vec![])
             );
-            assert!(store.read_covers.causal_cover().is_none());
+            assert!(
+                store
+                    .read_covers
+                    .causal_covers(store.clock)
+                    .next()
+                    .is_none()
+            );
 
             let after_ask = OrderReadMark {
                 epoch: 1,
@@ -2767,7 +2778,8 @@ mod tests {
                 store.commit_orders_read(after_ask, btc, |_| false, vec![], &[]),
                 Some(vec![])
             );
-            let (token, account, symbols) = store.read_covers.causal_cover().unwrap();
+            let (token, account, symbols) =
+                store.read_covers.causal_covers(store.clock).next().unwrap();
             assert_eq!(token, TOKEN);
             assert!(!account);
             assert_eq!(symbols.collect::<Vec<_>>(), ["BTC"]);
@@ -2811,6 +2823,54 @@ mod tests {
             };
             store.commit_orders_read(read, ACCOUNT, |_| true, vec![], &[]);
             assert!(!drained_sections(&mut store).contains(&section::ORDERS_READ_TOKEN));
+        }
+
+        #[cfg(feature = "order-locks")]
+        #[test]
+        fn a_new_namespace_keeps_an_older_in_flight_symbols_proof() {
+            const BTC: &str = "01234567-89ab-4def-8123-456789abcdef-000000000001";
+            const ETH: &str = "11234567-89ab-4def-8123-456789abcdef-000000000001";
+            let mut store = Store::default();
+            assert!(store.set_orders_read_token(1, BTC.into()));
+            let btc = OrderReadMark {
+                epoch: 1,
+                ..release(&store, 1.)
+            };
+            assert!(store.set_orders_read_token(2, ETH.into()));
+            store.commit_orders_read(
+                btc,
+                OrderReadScope::Symbols(&["BTC"]),
+                |_| true,
+                vec![],
+                &[],
+            );
+            let eth = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 2.)
+            };
+            store.commit_orders_read(
+                eth,
+                OrderReadScope::Symbols(&["ETH"]),
+                |_| true,
+                vec![],
+                &[],
+            );
+            let covers: Vec<_> = store
+                .read_covers
+                .causal_covers(store.clock)
+                .map(|(token, _, symbols)| (token, symbols.collect::<Vec<_>>()))
+                .collect();
+            assert_eq!(covers.len(), 2);
+            assert_eq!(covers[0], (ETH, vec!["ETH"]));
+            assert!(covers[1].1.contains(&"BTC"));
+            assert_eq!(covers[1].0, BTC);
+            assert!(
+                store
+                    .read_covers
+                    .causal_covers(4. * crate::engine::ORDERS_REFRESH_DEADLINE_MS)
+                    .next()
+                    .is_none()
+            );
         }
 
         fn ids(store: &Store) -> Vec<&str> {

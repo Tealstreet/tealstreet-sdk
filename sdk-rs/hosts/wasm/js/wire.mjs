@@ -727,7 +727,20 @@ export class Frame {
 
   /** A causal cover carried beside ORDERS. */
   ordersReadToken() {
-    const section = this.first(SECTION.ORDERS_READ_TOKEN);
+    return this.ordersReadTokens()[0];
+  }
+
+  ordersReadTokens() {
+    const covers = [];
+    for (const section of this.of(SECTION.ORDERS_READ_TOKEN)) {
+      const cover = this.readOrdersReadToken(section);
+      if (!cover) return [];
+      covers.push(cover);
+    }
+    return covers;
+  }
+
+  readOrdersReadToken(section) {
     if (!section || section.revision !== 0 || section.length < 16) return undefined;
     const { view } = this;
     const { offset } = section;

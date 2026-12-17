@@ -507,6 +507,25 @@ describe('orders read covers', () => {
     expect(store.hasOrdersReadCover('BTCUSDT', requested)).toBe(false);
   });
 
+  it('recognizes two covers for the same symbol from different page namespaces', () => {
+    const store = new FrameStore();
+    const first = '01234567-89ab-4def-8123-456789abcdef-000000000001';
+    const second = '11234567-89ab-4def-8123-456789abcdef-000000000001';
+    const tokenCover = (ref: number) => {
+      const payload = new Uint8Array(16);
+      const view = new DataView(payload.buffer);
+      view.setUint32(0, ref, true);
+      view.setUint32(8, 1, true);
+      view.setUint32(12, 2, true);
+      return { kind: 36, revision: 0, payload };
+    };
+    const frame = scxf(3_000, [noOrders, strings([first, second, 'BTCUSDT']), tokenCover(1), tokenCover(0)]);
+    expect(frame.ordersReadTokens()).toHaveLength(2);
+    store.ingest(frame, { snapshot: true });
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(true);
+    expect(store.hasOrdersReadCover('BTCUSDT', second)).toBe(true);
+  });
+
   it('converts source send times to this realm and takes a symbol’s newer cover', () => {
     const store = new FrameStore();
     expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();

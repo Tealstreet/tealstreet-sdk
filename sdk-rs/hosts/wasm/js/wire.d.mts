@@ -283,6 +283,7 @@ export class Frame {
   /** ORDERS_READ revision 1; undefined when absent, malformed or another revision. */
   ordersRead(): OrdersRead | undefined;
   ordersReadToken(): { token: string; account: boolean; symbols: ReadonlySet<string> } | undefined;
+  ordersReadTokens(): { token: string; account: boolean; symbols: ReadonlySet<string> }[];
   markets(): MarketTable | undefined;
   predictionMarkets(): PredictionMarketTable | undefined;
   instrumentClassifications(): InstrumentClassificationTable | undefined;

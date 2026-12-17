@@ -314,6 +314,18 @@ fn tokenized_orders_refresh_requires_an_explicit_symbol_scope() {
         Action::Notice(Notice::CommandFailed { command: 1, .. })
     )));
 
+    let legacy = command(
+        &mut e,
+        Command::Venue {
+            command: 3,
+            action: VenueAction::RefreshOrders { symbols: None },
+        },
+    );
+    assert!(legacy.iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::CommandDone { command: 3, .. })
+    )));
+    assert!(requests(&legacy).is_empty());
     let symbol = command(&mut e, refresh(2, Some(vec!["BTCUSDT".into()])));
     let read = requests(&symbol)
         .into_iter()

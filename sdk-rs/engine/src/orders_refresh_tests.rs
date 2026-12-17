@@ -487,7 +487,7 @@ fn a_late_released_symbol_read_does_not_answer_another_symbols_ask() {
     assert_eq!(refresh.start(0.), Some(Some(vec!["BTC".into()])));
     refresh.ask(2, Some(vec!["ETH".into()]));
     assert_eq!(
-        refresh.landed(2, 1., OrderReadScope::Symbols(&["BTC"]), Some(&[]), &[]),
+        refresh.landed(2, 1., OrderReadScope::Symbols(&["BTC"]), Some(&[]), &[], 0),
         None
     );
     assert_eq!(refresh.start(2.), Some(Some(vec!["ETH".into()])));
@@ -520,4 +520,27 @@ fn a_symbol_only_source_refuses_an_account_token_but_accepts_a_symbol_token() {
     h.collect(2.);
     assert_eq!(h.done, vec![8]);
     assert_eq!(h.reads(), &[Some(vec!["BTC".into()])]);
+}
+
+#[test]
+fn an_interleaved_mutation_keeps_the_account_census_owed() {
+    let mut refresh = super::OrdersRefresh::default();
+    refresh.ask(1, None);
+    assert_eq!(refresh.start(0.), Some(None));
+    refresh.ask(2, None);
+    let account = &["linear", "inverse"];
+    let linear = OrderReadScope::Account {
+        key: "linear",
+        account,
+    };
+    let inverse = OrderReadScope::Account {
+        key: "inverse",
+        account,
+    };
+    assert_eq!(refresh.landed(2, 1., linear, Some(&[]), &[], 0), None);
+    assert_eq!(
+        refresh.landed(2, 2., inverse, Some(&[]), &[], 1),
+        Some((None, 1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
+    );
+    assert!(refresh.pending.is_some());
 }
