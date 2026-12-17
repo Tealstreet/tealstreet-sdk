@@ -356,7 +356,7 @@ impl AmendCheck {
             "tpslId" => {
                 source.tpsl_id == id && compatible_algo_alias(&self.algo_alias, &source.algo_id)
             }
-            "algoId" => source.algo_id == id,
+            "algoId" => source.algo_id == id && source.tpsl_id.is_empty(),
             _ => source.order_id == id && source.tpsl_id.is_empty() && source.algo_id.is_empty(),
         }
     }
@@ -3767,14 +3767,7 @@ impl Blofin {
             };
             let kept_id = format!("{tpsl_id}__{kept_suffix}");
             let removed = format!("{tpsl_id}__{removed_suffix}");
-            let survivor_is_live = cx.store.order(&kept_id).is_some_and(|order| {
-                order.status == OrderStatus::Open
-                    && order
-                        .extra
-                        .as_ref()
-                        .and_then(|extra| extra.remaining_native)
-                        == Some(*size)
-            });
+            let survivor_is_live = live_tpsl_size(cx, &kept_id, *size);
             let confirmed = survivor_is_live
                 && self
                     .account
@@ -4382,6 +4375,7 @@ impl Blofin {
                     tpsl_id,
                     kept,
                     survivor,
+                    size,
                     ..
                 }) = job.amend_verify.as_ref().map(|step| &step.effect)
                 else {
@@ -4393,16 +4387,18 @@ impl Blofin {
                     "take_profit"
                 };
                 let id = format!("{tpsl_id}__{suffix}");
-                if !self.account.sources.get(&id).is_some_and(|source| {
-                    source.same_native_order(survivor)
-                        && source.algo_id == survivor.algo_id
-                        && source.tp == survivor.tp
-                        && source.sl == survivor.sl
-                        && source.tp_type == survivor.tp_type
-                        && source.sl_type == survivor.sl_type
-                        && source.tp_order_price == survivor.tp_order_price
-                        && source.sl_order_price == survivor.sl_order_price
-                }) {
+                if !live_tpsl_size(cx, &id, *size)
+                    || !self.account.sources.get(&id).is_some_and(|source| {
+                        source.same_native_order(survivor)
+                            && source.algo_id == survivor.algo_id
+                            && source.tp == survivor.tp
+                            && source.sl == survivor.sl
+                            && source.tp_type == survivor.tp_type
+                            && source.sl_type == survivor.sl_type
+                            && source.tp_order_price == survivor.tp_order_price
+                            && source.sl_order_price == survivor.sl_order_price
+                    })
+                {
                     return Err(error);
                 }
                 let fallback = std::mem::take(&mut job.amend_fallback);
@@ -4457,6 +4453,17 @@ impl Blofin {
             }
         }
     }
+}
+
+fn live_tpsl_size(cx: &Cx<'_, Pending>, id: &str, size: f64) -> bool {
+    cx.store.order(id).is_some_and(|order| {
+        order.status == OrderStatus::Open
+            && order
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.remaining_native)
+                == Some(size)
+    })
 }
 
 fn whole_position_size(size: f64) -> f64 {
@@ -4683,6 +4690,7 @@ fn verify_amend(
         row.id(key) == id.as_str()
             && (row.inst_id.is_empty() || row.inst_id == expected.inst_id.as_str())
             && (*key != "orderId" || (row.tpsl_id.is_empty() && row.algo_id.is_empty()))
+            && (*key != "algoId" || row.tpsl_id.is_empty())
             && (*key != "tpslId" || compatible_algo_alias(algo_alias, &row.algo_id))
     };
     let row = match &reply.data {

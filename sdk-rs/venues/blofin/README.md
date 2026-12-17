@@ -262,3 +262,20 @@ delivery that executed. Writes therefore stay Unknown, with check-open-orders gu
 naming 152405, are never resent, and halt a TWAP. Startup still treats it as transient.
 BloFin documents no server-time endpoint; protocol time stays the host's
 synchronized clock (TEALSTREET-NEXT-E6R).
+
+## Sparse protection updates
+
+The instrument and native order family are part of the order identity. A
+conflicting census row preserves the stored order and leaves its market
+unproven for write reconciliation. A conditional amend requires conditional
+readback even when a native TP/SL row reports the same algo ID.
+
+Missing or invalid trigger and execution prices preserve known geometry for
+the same identity. An explicit trigger clear removes the linked leg across
+both the private feed and census, including the parent's synthetic projection.
+An ordinary order retains its known size on a private null size. Native TP/SL
+uses null size for whole-position protection.
+
+Removing one leg in place requires live readback at the expected surviving
+size. A definite native refusal permits cancel-and-replace only while the
+surviving leg still matches the planned size and protection source.

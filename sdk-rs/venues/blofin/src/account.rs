@@ -1638,6 +1638,9 @@ impl Blofin {
                             rows.reject(None);
                         }
                         for id in ids {
+                            if conflict && let Some(order) = cx.store.order(&id) {
+                                self.account.census_unproven.push(order.symbol.clone());
+                            }
                             rows.reject(Some(id));
                         }
                         if let Some(symbol) = market {
@@ -2510,6 +2513,10 @@ impl Blofin {
                         }) {
                             continue;
                         }
+                        let ordinary = !native && row.algo_id.is_empty();
+                        if ordinary && row.size.is_some_and(|size| size.0 <= 0.0) {
+                            row.size = None;
+                        }
                         if let Some((id, prior)) = prior.filter(|(_, prior)| {
                             prior.inst_id == source.inst_id
                                 && prior.tpsl_id == source.tpsl_id
@@ -2591,6 +2598,9 @@ impl Blofin {
                                 source.position_side.clone_from(&prior.position_side);
                             }
                         }
+                        if ordinary && row.size.is_none() && !terminal {
+                            continue;
+                        }
                         if terminal {
                             self.account.source_writes += 1;
                             source.observe_references(None, self.account.source_writes);
@@ -2665,6 +2675,7 @@ impl Blofin {
                                                 || known.algo_id.is_empty()
                                                 || known.algo_id == source.algo_id)
                                     }) {
+                                        self.clear_linked_private_leg(cx, &source, suffix);
                                         self.account.amend_fences.remove(&id);
                                         self.account.sources.remove(&id);
                                         self.account.source_written.remove(&id);
@@ -2854,6 +2865,36 @@ impl Blofin {
             _ => {}
         }
     }
+    fn clear_linked_private_leg(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        native: &Source,
+        suffix: &str,
+    ) {
+        let parent_id = &native.order_id;
+        let Some(parent) = self.account.sources.get_mut(parent_id).filter(|parent| {
+            parent.inst_id == native.inst_id
+                && parent.tpsl_id.is_empty()
+                && parent.algo_id.is_empty()
+        }) else {
+            return;
+        };
+        if suffix == "stop_loss" {
+            parent.sl = 0.0;
+            parent.sl_order_price = 0.0;
+            parent.sl_type.clear();
+        } else {
+            parent.tp = 0.0;
+            parent.tp_order_price = 0.0;
+            parent.tp_type.clear();
+        }
+        let synthetic = format!("{parent_id}__{suffix}");
+        self.account.amend_fences.remove(&synthetic);
+        self.account.source_written.remove(&synthetic);
+        self.account.sources.remove(&synthetic);
+        cx.store.remove_orders(&[&synthetic]);
+    }
+
     fn sync_private_protection_group(
         &mut self,
         cx: &mut Cx<'_, Pending>,
