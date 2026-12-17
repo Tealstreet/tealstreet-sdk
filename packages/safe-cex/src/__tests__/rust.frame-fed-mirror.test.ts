@@ -1047,7 +1047,7 @@ describe('frame-fed main-thread mirror', () => {
     expect(fake.applied.at(-1)).toEqual({ snapshot: false, bytes: delta.byteLength });
   });
 
-  it('re-requests stale recovery snapshots before either the UI or page engine consumes them', async () => {
+  it.each([false, true])('re-requests stale recovery snapshots even if both consumers drop the delta (%s)', async (pageRefuses) => {
     vi.useFakeTimers();
     const timed = (time: number, orders: Order[]) => {
       const bytes = consumerFrame({ orders });
@@ -1074,10 +1074,11 @@ describe('frame-fed main-thread mirror', () => {
         ingest(frame, options);
         throw new FrameApplyError('Order book snapshot required for BTCUSDT', true);
       });
+      fake.refuseNext = pageRefuses;
       exchange.ingestSourceFrame(timed(10, [restingOrder]), false);
       await vi.advanceTimersByTimeAsync(0);
       expect(rpc).toHaveBeenCalledTimes(1);
-      // The UI lost its baseline, but the page engine still consumes this newer delta.
+      // The newer delta supersedes recovery even when neither consumer has a baseline.
       exchange.ingestSourceFrame(timed(20, []), false);
       const applied = fake.applied.length;
       const uiOrders = store.orders;
@@ -1092,6 +1093,22 @@ describe('frame-fed main-thread mirror', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('rejects a source frame with malformed capabilities before applying its display rows', async () => {
+    exchange = mirrorWith(fakeEngine()).exchange;
+    await exchange.frameFedReady;
+    const original = consumerFrame({ orders: [restingOrder] });
+    const bytes = new Uint8Array(original.byteLength + 16);
+    bytes.set(new Uint8Array(original));
+    const view = new DataView(bytes.buffer);
+    view.setUint16(6, view.getUint16(6, true) + 1, true);
+    view.setUint16(original.byteLength, 19, true);
+    view.setUint32(original.byteLength + 4, 8, true);
+    view.setUint32(original.byteLength + 12, 0xffffffff, true);
+    const ingest = vi.spyOn(exchange.store, 'ingest');
+    expect(exchange.ingestSourceFrame(bytes.buffer, true)).toBe(false);
+    expect(ingest).not.toHaveBeenCalled();
   });
 
   // TEAL-290: a cancel waits, bounded, for the page engine's orders rather than being

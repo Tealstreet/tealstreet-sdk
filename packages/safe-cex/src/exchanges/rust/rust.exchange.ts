@@ -1596,7 +1596,15 @@ export class RustEngineExchange extends BaseExchange {
     const pageStarved = host !== undefined && !page;
     if (pageStarved && !this.pageOrdersStale && sourceFrameMayHaveOrders(frame)) this.pageOrdersStale = true;
     if (!display) this.store.invalidateOrdersReadProof();
-    if (!display && !page) return false;
+    if (!display && !page) {
+      try {
+        // Dropped deltas still supersede a pending recovery snapshot.
+        this.noteWorkerFrameTime(new Frame(frame).time);
+      } catch {
+        // A malformed frame cannot advance the source watermark.
+      }
+      return false;
+    }
     let rejected = false;
     // The source owns every account section, including algos and derived rows.
     if (display) {
@@ -3089,7 +3097,7 @@ export class RustEngineExchange extends BaseExchange {
     try {
       this.store.apply(frame, !this.frameConsumerDecodesMarketData || this.feedBookListeners.size > 0, snapshot);
     } catch (error) {
-      needsSnapshot = true;
+      needsSnapshot = error instanceof FrameApplyError;
       if (error instanceof FrameApplyError && error.bookRejected) rejected('books', error);
       diagnosticConsole.error('Engine frame apply failed', error);
     }

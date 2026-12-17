@@ -1882,7 +1882,10 @@ export class BaseExchange implements Exchange {
         const capabilities = decoded.capabilities();
         if (capabilities) this.adoptEngineCapabilities(capabilities);
       } catch (error) {
+        rejected('frame', error);
         diagnosticConsole.error('Engine capabilities section failed', error);
+        if (recover) this.requestWorkerFrameRecovery();
+        return false;
       }
       try {
         applier.ingest(decoded, { snapshot });
@@ -1892,8 +1895,6 @@ export class BaseExchange implements Exchange {
           needsSnapshot = true;
           if (error.bookRejected) rejected('books', error);
           if (error.otherRejected) this.workerFrameRejectedSections.reject('frame', error);
-        } else {
-          rejected('frame', error);
         }
         diagnosticConsole.error('Engine frame apply failed', error);
       }
