@@ -3311,11 +3311,24 @@ fn survivor_only_restore_does_not_report_unplaced_take_profit() {
             failure.outcome == Some(safe_cex_engine::Outcome::Unknown),
             !proven
         );
-        let rows = failure.elements.as_ref().unwrap();
+        let physical_ids = failure
+            .partial
+            .as_ref()
+            .map_or(&[][..], |partial| partial.order_ids.as_slice());
+        assert_eq!(physical_ids, if proven { &["191"][..] } else { &[][..] });
         assert!(
-            rows.iter()
-                .any(|row| matches!(row.result, ElementResult::NotSent { .. }))
+            h.e.store()
+                .orders()
+                .iter()
+                .all(|order| { order.kind != safe_cex_engine::model::OrderType::TakeProfit })
         );
+        let rows = failure.elements.as_ref().unwrap();
+        let addition = rows
+            .iter()
+            .find(|row| row.element.client_order_id.as_deref() == payload["clientOrderId"].as_str())
+            .unwrap();
+        assert_eq!(addition.element.index, 1);
+        assert!(matches!(addition.result, ElementResult::NotSent { .. }));
         assert!(
             rows.iter()
                 .all(|row| !matches!(row.result, ElementResult::Placed { .. }))
