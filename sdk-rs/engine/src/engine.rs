@@ -1893,7 +1893,7 @@ struct OrdersRefresh {
     in_flight: Option<RefreshRead>,
     /// New asks are coalesced separately from work that already spent its retry.
     pending: Option<(u64, Option<Vec<String>>)>,
-    retry: Option<(u64, Option<Vec<String>>, f64)>,
+    retries: Vec<(u64, Option<Vec<String>>, f64)>,
 }
 
 /// The refresh read out, and what its landed parts have proved so far.
@@ -1935,14 +1935,7 @@ impl OrdersRefresh {
 
     /// Retry attempted scopes without consuming the allowance of pending asks.
     fn demand(&mut self, epoch: u64, scope: Option<Vec<String>>, not_before: f64) {
-        self.retry = Some(match self.retry.take() {
-            Some((older, pending, waits)) => (
-                epoch.max(older),
-                Self::merge(pending, scope),
-                waits.max(not_before),
-            ),
-            None => (epoch, scope, not_before),
-        });
+        self.retries.push((epoch, scope, not_before));
     }
 
     fn ask(&mut self, epoch: u64, scope: Option<Vec<String>>) {
@@ -1959,7 +1952,7 @@ impl OrdersRefresh {
         if self.in_flight.is_some() {
             return None;
         }
-        let retry_covers_pending = self.retry.as_ref().is_some_and(|(_, retry, _)| {
+        let retry_covers_pending = self.retries.iter().any(|(_, retry, _)| {
             self.pending.as_ref().is_some_and(|(_, pending)| {
                 retry.as_ref().is_none_or(|symbols| {
                     pending
@@ -1968,18 +1961,27 @@ impl OrdersRefresh {
                 })
             })
         });
-        let retry_due = self.retry.as_ref().is_some_and(|(.., at)| *at <= now);
-        let (epoch, scope, retried) =
-            if !retry_due && !retry_covers_pending && self.pending.is_some() {
-                let (epoch, scope) = self.pending.take().expect("checked above");
-                (epoch, scope, false)
-            } else {
-                if self.retry.as_ref().is_some_and(|(.., at)| *at > now) {
-                    return None;
-                }
-                let (epoch, scope, _) = self.retry.take()?;
-                (epoch, scope, true)
-            };
+        let mut due = None;
+        self.retries.retain_mut(|(epoch, scope, at)| {
+            if *at > now {
+                return true;
+            }
+            let scope = scope.take();
+            due = Some(match due.take() {
+                Some((older, pending)) => ((*epoch).max(older), Self::merge(pending, scope)),
+                None => (*epoch, scope),
+            });
+            false
+        });
+        let (epoch, scope, retried) = if let Some((epoch, scope)) = due {
+            (epoch, scope, true)
+        } else {
+            if retry_covers_pending {
+                return None;
+            }
+            let (epoch, scope) = self.pending.take()?;
+            (epoch, scope, false)
+        };
         self.in_flight = Some(RefreshRead {
             epoch,
             scope: scope.clone(),
@@ -2117,10 +2119,11 @@ impl OrdersRefresh {
             .as_ref()
             .map(|read| read.deadline)
             .or_else(|| {
-                self.retry
-                    .as_ref()
+                self.retries
+                    .iter()
                     .map(|(.., at)| *at)
                     .filter(|at| at.is_finite())
+                    .min_by(f64::total_cmp)
             })
     }
 }

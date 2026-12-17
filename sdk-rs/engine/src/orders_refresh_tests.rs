@@ -660,3 +660,26 @@ fn due_symbol_retry_runs_before_disjoint_fresh_work() {
             .is_some()
     );
 }
+
+#[test]
+fn disjoint_refusal_does_not_postpone_an_already_due_retry() {
+    let mut refresh = super::OrdersRefresh::default();
+    let btc = Some(vec!["BTC".into()]);
+    let eth = Some(vec!["ETH".into()]);
+    refresh.demand(1, btc.clone(), 100.);
+    refresh.demand(2, eth.clone(), 200.);
+    assert_eq!(refresh.start(101.), Some(btc));
+    assert_eq!(
+        refresh.landed(
+            2,
+            101.,
+            OrderReadScope::Symbols(&["BTC"]),
+            Some(&[]),
+            &[],
+            0
+        ),
+        None
+    );
+    assert_eq!(refresh.start(199.), None);
+    assert_eq!(refresh.start(200.), Some(eth));
+}

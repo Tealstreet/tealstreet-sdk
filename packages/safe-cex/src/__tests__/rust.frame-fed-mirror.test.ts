@@ -1048,6 +1048,40 @@ describe('frame-fed main-thread mirror', () => {
     expect(fake.applied.at(-1)).toEqual({ snapshot: false, bytes: delta.byteLength });
   });
 
+  it('retries a recovery snapshot accepted by display but refused by the page engine', async () => {
+    vi.useFakeTimers();
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    const snapshot = consumerFrame({
+      markets: [],
+      orders: [],
+      balance: { used: 0, free: 42, total: 42, upnl: 0 },
+    });
+    const request = vi.spyOn(exchange, 'callMethodInWorker')
+      .mockImplementationOnce(async () => {
+        fake.refuseNext = true;
+        return { frame: snapshot } as never;
+      })
+      .mockResolvedValue({ frame: snapshot } as never);
+    try {
+      expect(exchange.ingestSourceFrame(consumerFrame({ orders: [] }), true)).toBe(true);
+      expect(exchange.ingestSourceFrame(new ArrayBuffer(0), false)).toBe(false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(request).toHaveBeenCalledOnce();
+      expect(exchange.store.hasMarketIdentity).toBe(true);
+      expect(exchange.store.balance.total).toBe(42);
+      expect(exchange.store.needsOrdersProofSnapshot).toBe(true);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(exchange.store.needsOrdersProofSnapshot).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([false, true])('re-requests stale recovery snapshots even if both consumers drop the delta (%s)', async (pageRefuses) => {
     vi.useFakeTimers();
     const timed = (time: number, orders: Order[]) => {

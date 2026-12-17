@@ -1632,6 +1632,7 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.emit('frameFed:needsSnapshot');
     }
     if (rejected || pageStarved || !display) return false;
+    this.settleWorkerFrameRecovery();
     if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
     return true;
   }

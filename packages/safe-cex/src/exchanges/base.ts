@@ -1837,12 +1837,34 @@ export class BaseExchange implements Exchange {
    * object messages are emitted, so subscribers cannot tell the difference.
    */
   applyWorkerFrame(buffer: ArrayBuffer, snapshot = false): boolean {
-    return this.store.withOrdersReadProof(() => this.applyWorkerFrameBuffer(buffer, true, snapshot).displayAccepted);
+    return this.applyDisplayWorkerFrame(buffer, true, snapshot);
   }
 
   /** A frame-recovery snapshot from the worker; a frame-fed mirror also hands it to its page engine. */
   protected applyWorkerRecoverySnapshot(buffer: ArrayBuffer): boolean {
-    return this.store.withOrdersReadProof(() => this.applyWorkerFrameBuffer(buffer, false, true).displayAccepted);
+    return this.applyDisplayWorkerFrame(buffer, false, true);
+  }
+
+  private applyDisplayWorkerFrame(buffer: ArrayBuffer, recover: boolean, snapshot: boolean): boolean {
+    const accepted = this.store.withOrdersReadProof(
+      () => this.applyWorkerFrameBuffer(buffer, recover, snapshot).displayAccepted,
+    );
+    if (accepted) this.settleWorkerFrameRecovery();
+    return accepted;
+  }
+
+  protected settleWorkerFrameRecovery(): void {
+    if (
+      this.workerFrameRecoveryAttempts === 0 ||
+      this.workerFrameRejectedSections.size > 0 ||
+      this.store.needsOrdersProofSnapshot
+    ) return;
+    clearTimeout(this.workerFrameRecoveryTimer);
+    this.workerFrameRecoveryTimer = undefined;
+    this.workerFrameRecoveryQueued = false;
+    this.workerFrameRecoveryAttempts = 0;
+    this.workerFrameRecoveryAt = 0;
+    this.workerFrameRecoveryRevision++;
   }
 
   protected applyWorkerFrameBuffer(
@@ -1855,7 +1877,6 @@ export class BaseExchange implements Exchange {
     let frame: Frame | undefined;
     let sourceAccepted = false;
     let needsSnapshot = false;
-    const recovering = this.workerFrameRejectedSections.size > 0 || applier.needsOrdersProofSnapshot;
     const notified = new Set<string>();
     const rejected = (section: 'frame' | 'books' | 'candles' | 'fills', error: unknown) => {
       needsSnapshot = true;
@@ -1944,14 +1965,6 @@ export class BaseExchange implements Exchange {
         'fills',
         (rows) => this.workerFrameRejectedSections.acceptFills(rows.length > 0),
       );
-      if (recovering && !needsSnapshot && !applier.needsOrdersProofSnapshot && this.workerFrameRejectedSections.size === 0) {
-        clearTimeout(this.workerFrameRecoveryTimer);
-        this.workerFrameRecoveryTimer = undefined;
-        this.workerFrameRecoveryQueued = false;
-        this.workerFrameRecoveryAttempts = 0;
-        this.workerFrameRecoveryAt = 0;
-        this.workerFrameRecoveryRevision++;
-      }
     }
     if (needsSnapshot) {
       applier.invalidateOrdersReadProof();
