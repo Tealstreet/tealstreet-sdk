@@ -565,6 +565,26 @@ async fn delegated_release_keeps_the_builder_fee_watermark_until_successor_publi
                 BuilderFeePolicy::new(true, 25),
             );
             assert_eq!(stale.err().as_deref(), Some(STALE_BUILDER_FEE_POLICY));
+            let newer = registry
+                .begin_init_with_policy(
+                    "A",
+                    key,
+                    false,
+                    fingerprint,
+                    None,
+                    BuilderFeePolicy::new(true, 40),
+                )
+                .unwrap();
+            drop(newer);
+            let stale = registry.begin_init_with_policy(
+                "A",
+                key,
+                false,
+                fingerprint,
+                None,
+                BuilderFeePolicy::new(false, 35),
+            );
+            assert_eq!(stale.err().as_deref(), Some(STALE_BUILDER_FEE_POLICY));
         })
         .await;
 }

@@ -1869,6 +1869,13 @@ pub(crate) async fn run_with_identity(
                         if let Some(receipt) = action { receipt.finish(Err(serde_json::json!({"message":message,"outcome":"notSent"}))); }
                         continue;
                     }
+                    if op == "twap:state" && !running.twap_restore_ready().await {
+                        let message = "Account handover is still stopping TWAPs. Retry restore after reconnecting.";
+                        if action.is_some() { audit_refusal("restore_handover"); }
+                        port.emit("error", serde_json::json!(message).to_string());
+                        if let Some(receipt) = action { receipt.finish(Err(serde_json::json!({"message":message,"outcome":"notSent"}))); }
+                        continue;
+                    }
                     if !running.io_allowed() {
                         if action.is_some() { audit_refusal("io_fenced"); }
                         port.emit("error", crate::user_drain::refusal().to_string());
@@ -1899,10 +1906,6 @@ pub(crate) async fn run_with_identity(
                     }
                     let epoch = running.restore_epoch();
                     if op == "twap:state" && let Ok(mut rows) = serde_json::from_str::<Vec<Value>>(&data) {
-                        if !running.twap_restore_ready().await {
-                            port.emit("error", serde_json::json!("Account handover is still stopping TWAPs. Retry restore after reconnecting.").to_string());
-                            continue;
-                        }
                         // A client's saved copy of a TWAP the release stopped ends here, so
                         // every device forgets it rather than restarting it under Cosigned.
                         for id in drop_released_restores(&mut rows, |id| running.released_twap(id)) {

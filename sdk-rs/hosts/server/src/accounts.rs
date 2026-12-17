@@ -2320,6 +2320,10 @@ impl Registry {
             }
             incarnation.builder_fee_policy =
                 incarnation.builder_fee_policy.newest(builder_fee_policy);
+            // Keep observations across a failed build while the released account has no resident.
+            if !public_only && let Some(bar) = self.delegated_bars.lock().unwrap().get_mut(&key) {
+                bar.builder_fee_policy = bar.builder_fee_policy.newest(builder_fee_policy);
+            }
             if incarnation.fingerprint != fingerprint || incarnation.public_only != public_only {
                 for previous in &incarnation.attempts {
                     previous.store(false, Ordering::Release);
