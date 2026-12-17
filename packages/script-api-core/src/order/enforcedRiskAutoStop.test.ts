@@ -18,7 +18,7 @@ import {
   autoStopUnavailableMessage,
   autoStopVenueSupport,
 } from './enforcedRiskAutoStopVenues';
-import { frozenMaxLossFor } from './enforcedRiskSettings';
+import { frozenMaxLossFor, resolveEnforcedRiskAccount, withEnforcedRiskDefaults } from './enforcedRiskSettings';
 
 /**
  * Auto stop loss (TEAL-517). The oracle never uses `autoStopPrice`'s own world: it builds the book a venue would hold
@@ -787,4 +787,27 @@ describe('autoStopPrice tells a trade past its max loss from an order too big', 
       reason: 'unknown',
     });
   });
+});
+
+it.each([
+  { configured: undefined, price: 99.5, percent: 0.5 },
+  { configured: 2, price: 98, percent: 2 },
+])('caps a long add at the $percent% minimum stop distance', ({ configured, price, percent }) => {
+  const book = enforcedRiskBook(kept(Long, 1, 100));
+  const settings = withEnforcedRiskDefaults({
+    enabled: true,
+    autoStopLoss: true,
+    maxLoss: { kind: 'amount', value: 10 },
+    bufferBps: 0,
+    ...(configured !== undefined ? { minStopDistancePct: configured } : {}),
+  });
+  const result = autoStopOpening(
+    { ...book, referencePrice: 100, policy: resolveEnforcedRiskAccount(settings, 'main') },
+    Long,
+    [{ price: 100, nativeSize: 20, marketFilled: true }],
+  );
+  expect(result).toMatchObject({ kind: 'price', price, minStopDistancePct: percent });
+  if (result.kind !== 'price') throw new Error('expected a capped add');
+  expect(result.sentSize).toBeGreaterThan(0);
+  expect(result.sentSize).toBeLessThan(result.requestedSize);
 });

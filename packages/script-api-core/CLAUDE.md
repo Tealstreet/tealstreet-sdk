@@ -56,6 +56,10 @@ stays reserved until evidence tied to it releases it, never on a timer) and
 captured account binding; nothing here reads a store. Rules worth knowing
 before editing:
 
+- Auto SL adds to an open side use `minStopDistancePct` (default 0.5%) as the minimum
+  distance from the reference price. The opening search applies the floor at venue ticks and
+  reports the percentage when it caps the order at that floor.
+
 - **A max loss number never crosses kinds.** `maxLossByKind` remembers the
   last value per kind (exempt overrides keep theirs); switching kinds takes
   `enforcedRiskMaxLossValueFor`, which returns that kind's own value, 1%, or

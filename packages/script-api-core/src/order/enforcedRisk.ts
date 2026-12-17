@@ -3968,7 +3968,10 @@ const searchAutoStop = (
     const noFit: NoFitAt = { kind: 'none', reason: 'noFit', nearest: at };
     return noFit;
   };
-  const near = firstTickPast(deepest, tick, isLong);
+  const entryBound = firstTickPast(deepest, tick, isLong);
+  const floor = candidate ? autoStopAddFloor(book, side)?.price : undefined;
+  const near = floor === undefined ? entryBound : isLong ? Math.min(entryBound, floor) : Math.max(entryBound, floor);
+  if (!validPrice(near)) return none('noFit');
   // rounded toward the market, so the far bound is itself a tick
   const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
   const found = nearestOnly ? (fitsAt(near) ? near : null) : searchStopTick(near, far, tick, isLong, fitsAt, fromNear);
@@ -4212,6 +4215,7 @@ export type EnforcedRiskAutoStopOpening =
       /** The legs' total before and after sizing; equal when the whole order fits. */
       readonly requestedSize: number;
       readonly sentSize: number;
+      readonly minStopDistancePct?: number;
     })
   | Extract<EnforcedRiskAutoStop, { kind: 'none' }>
   | EnforcedRiskAutoStopRefused;
@@ -4221,6 +4225,21 @@ export type EnforcedRiskAutoStopOpening =
  * one `autoStopPrice` search. Past it the largest size found so far is sent, which fits but may not be the largest.
  */
 const MAX_AUTO_STOP_CAP_PROBES = 32;
+
+const autoStopAddFloor = (book: EnforcedRiskBook, side: PositionSide) => {
+  const percent = book.policy.kind === 'enforced' ? book.policy.minStopDistancePct : undefined;
+  const reference = book.referencePrice;
+  const tick = book.ctx.market.precision.price;
+  if (percent === undefined || !validPrice(reference) || !validPrice(tick) || !holdsPositionOn(book, side))
+    return undefined;
+  const distance = reference * (percent / 100);
+  const isLong = side === PositionSide.Long;
+  const bound = isLong ? reference - distance : reference + distance;
+  const rounded = isLong ? roundDownToMultiple(bound, tick) : roundUpToMultiple(bound, tick);
+  const price = isLong && rounded > bound ? firstTickPast(rounded, tick, true) : rounded;
+  const marketTick = firstTickPast(reference, tick, isLong);
+  return (isLong ? price < marketTick : price > marketTick) ? { price, percent } : undefined;
+};
 
 /**
  * Auto stop loss's opening order (TEAL-517): the auto stop price with the candidate's legs included, and where no stop
@@ -4306,6 +4325,13 @@ export const autoStopOpening = (
   if (!found) return closing > 0 ? closeOnly() : whole;
   const { best, bestLegs } = found;
   const sentSize = bestLegs.reduce((total, leg) => total + leg.nativeSize, 0);
+  const floor = autoStopAddFloor(book, side);
+  if (floor && raw.kind === 'none' && 'nearest' in raw && raw.nearest === floor.price) {
+    const atFloor = at(bestLegs, true);
+    if (atFloor.kind === 'price' && atFloor.price === floor.price) {
+      return { ...atFloor, legs: bestLegs, requestedSize, sentSize, minStopDistancePct: floor.percent };
+    }
+  }
   return { ...best, legs: bestLegs, requestedSize, sentSize };
 };
 
