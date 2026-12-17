@@ -1139,7 +1139,7 @@ impl Blofin {
             take_profit: None,
             stop_loss: None,
             extra: Some(OrderExtra {
-                remaining_native: Some(clean(o.size.unwrap_or_default().0 - o.filled_size.0)),
+                remaining_native: o.size.map(|size| clean(size.0 - o.filled_size.0)),
                 filled_in_placement_units: Some(o.filled_size.0),
                 // BloFin's cancel names no cause, and positions cannot prove one (its
                 // streams are unordered), so no reject reason is inferred.
@@ -2549,8 +2549,12 @@ impl Blofin {
                             source.tp = tp_price.map_or(prior.tp, |price| price.0);
                             source.sl = sl_price.map_or(prior.sl, |price| price.0);
                             if native && terminal {
-                                source.tp = prior.tp;
-                                source.sl = prior.sl;
+                                source.tp = tp_price
+                                    .filter(|price| price.0 > 0.0)
+                                    .map_or(prior.tp, |price| price.0);
+                                source.sl = sl_price
+                                    .filter(|price| price.0 > 0.0)
+                                    .map_or(prior.sl, |price| price.0);
                             }
                             source.tp_order_price =
                                 tp_execution.map_or(prior.tp_order_price, |price| price.0);
@@ -2620,7 +2624,10 @@ impl Blofin {
                         }
                         if terminal {
                             self.account.source_writes += 1;
-                            source.observe_references(None, self.account.source_writes);
+                            source.observe_references(
+                                prior.map(|(_, prior)| prior),
+                                self.account.source_writes,
+                            );
                             self.retain_terminal_amend_source(&source, None);
                         }
                         if native {

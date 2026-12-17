@@ -4491,6 +4491,19 @@ impl Blofin {
                                     .iter()
                                     .any(|receipt| receipt.identity == row.client_order_id)));
 
+                    let receipts = &request.step.receipts;
+                    let collides = restoring_protection
+                        && ["stop_loss", "take_profit"].iter().any(|suffix| {
+                            let projected = format!("{id}__{suffix}");
+                            self.account.sources.get(&projected).is_some_and(|known| {
+                                known.inst_id == *inst_id && known.tpsl_id == *id
+                            }) && cx.store.order(&projected).is_some_and(|order| {
+                                !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                                    && !receipts.iter().any(|receipt| {
+                                        order.client_order_id.as_deref() == Some(&receipt.identity)
+                                    })
+                            })
+                        });
                     if refused && !gone && !foreign {
                         items.push(BatchItem::Native(native(&row.code, row.message())));
                         results.push(failed_element(
@@ -4502,6 +4515,7 @@ impl Blofin {
                         maybe_live |= outcome_unknown(&row.code, row.message());
                         error = Some(format!("BloFin placement rejected: {}", row.message()));
                     } else if foreign
+                        || collides
                         || (restoring_protection
                             && (row.code != "0"
                                 || !safe_cex_engine::request_context::write_identity_fits(id)

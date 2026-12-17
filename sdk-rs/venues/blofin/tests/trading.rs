@@ -3062,8 +3062,37 @@ fn place_full_position_tp(h: &mut Harness) {
 }
 
 #[test]
-fn private_cancel_before_exact_ack_retains_owed_stop() {
+fn first_seen_unknown_size_cannot_release_a_protective_cancel() {
     for adding in [false, true] {
+        for size in ["", r#","size":"malformed""#, r#","size":null"#] {
+            let mut h = Harness::new();
+            h.open_private();
+            h.seed();
+            let tp = if adding {
+                ""
+            } else {
+                r#","tpTriggerPrice":"65000""#
+            };
+            h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","side":"sell","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"{size}{tp}}}]}}"#));
+            if adding {
+                place_full_position_tp(&mut h);
+            } else {
+                seed_distinct_bracket(&mut h, 92, 54000, 5);
+                cancel_distinct_take_profits(&mut h, &[91, 92]);
+            }
+            if size.ends_with("null") {
+                h.take("cancel-tpsl");
+            } else {
+                assert!(h.requests.iter().all(|(method, _)| *method == Method::Get));
+                assert!(!h.failures.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn private_cancel_before_exact_ack_retains_owed_stop() {
+    for (adding, explicit) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut h = Harness::new();
         h.open_private();
         h.seed();
@@ -3076,7 +3105,12 @@ fn private_cancel_before_exact_ack_retains_owed_stop() {
             cancel_distinct_take_profits(&mut h, &[91, 92]);
         }
         let cancel = h.take("cancel-tpsl");
-        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","state":"canceled","slTriggerPriceType":"last"}]}"#);
+        let terminal = if explicit {
+            r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","state":"canceled","slTriggerPriceType":"last","slTriggerPrice":"54900"}]}"#
+        } else {
+            r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","state":"canceled"}]}"#
+        };
+        h.ws(terminal);
         let reply = if adding {
             r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#
         } else {
@@ -3087,8 +3121,14 @@ fn private_cancel_before_exact_ack_retains_owed_stop() {
         let restore = h.take("order-tpsl");
         let payload: serde_json::Value =
             serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
-        assert_eq!(payload["slTriggerPrice"], "55000");
-        assert_eq!(payload["slTriggerPriceType"], "last");
+        assert_eq!(
+            payload["slTriggerPrice"],
+            if explicit { "54900" } else { "55000" }
+        );
+        assert_eq!(
+            payload["slTriggerPriceType"],
+            if explicit { "last" } else { "mark" }
+        );
         assert_eq!(payload["size"], if adding { "-1" } else { "4" });
     }
 }
@@ -3290,6 +3330,7 @@ fn failed_protection_restore_does_not_discard_other_owed_restores() {
         r#"{"code":"0","data":{"tpslId":" 191","code":"0"}}"#,
         "oversize",
         "duplicate",
+        r#"{"code":"0","data":{"tpslId":"101","code":"0"}}"#,
         "transport",
     ] {
         let mut h = Harness::new();
