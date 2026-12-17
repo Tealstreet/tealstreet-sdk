@@ -1230,6 +1230,15 @@ impl Blofin {
             _ => self.account.sources.get_key_value(row.algo_id.as_ref()),
         };
         let mut cleared = [false; 2];
+        if family == 1
+            && prior.is_none()
+            && matches!(
+                row.state.as_ref(),
+                "filled" | "effective" | "canceled" | "partially_canceled" | "order_failed"
+            )
+        {
+            return (source, Vec::new(), cleared, false);
+        }
         if prior.is_some_and(|(_, prior)| !source.same_native_order(prior)) {
             return (source, Vec::new(), cleared, true);
         }
@@ -2520,6 +2529,9 @@ impl Blofin {
                         let prior = prior_id
                             .as_ref()
                             .and_then(|id| self.account.sources.get(id).map(|prior| (id, prior)));
+                        if native && terminal && prior.is_none() {
+                            continue;
+                        }
                         if prior.is_some_and(|(_, prior)| {
                             !source.same_native_order(prior)
                                 || (native
