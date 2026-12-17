@@ -679,6 +679,7 @@ fn lost_cancel_route<'s>(
 /// kept copy with the kept legs proven attached to it inline, and a tpsl's kept legs.
 fn cancel_store_ids(
     store: &safe_cex_engine::Store,
+    sources: &HashMap<String, account::Source>,
     ids: &[String],
     family: u8,
     real: &str,
@@ -686,7 +687,19 @@ fn cancel_store_ids(
     let mut out: Vec<String> = store
         .orders()
         .iter()
-        .filter(|o| o.id == real || o.id.split("__").next() == Some(real))
+        .filter(|order| match family {
+            0 => {
+                (order.id == real && matches!(order.kind, OrderType::Limit | OrderType::Market))
+                    || (order.parent_id.as_deref() == Some(real)
+                        && sources
+                            .get(&order.id)
+                            .is_none_or(|source| source.tpsl_id.is_empty()))
+            }
+            1 => sources
+                .get(&order.id)
+                .is_some_and(|source| source.tpsl_id == real),
+            _ => order.id == real && order.kind == OrderType::Conditional,
+        })
         .map(|o| o.id.clone())
         .collect();
     let routed = |id: &str| lost_cancel_route(store, id, ids).is_some_and(|(_, f)| f == family);
@@ -1492,7 +1505,13 @@ impl Blofin {
                 if let Some(target) = self.trading.acknowledged.get(id) {
                     if seen.insert((target.family, target.id.clone())) {
                         // An acknowledged id ends the same rows and copies as a listed one.
-                        let store_ids = cancel_store_ids(cx.store, ids, target.family, &target.id);
+                        let store_ids = cancel_store_ids(
+                            cx.store,
+                            &self.account.sources,
+                            ids,
+                            target.family,
+                            &target.id,
+                        );
                         out.push(Target {
                             store_ids,
                             ..target.clone()
@@ -1538,7 +1557,8 @@ impl Blofin {
                 let real = id.split("__").next().unwrap_or(id);
                 if seen.insert((family, real.to_string())) {
                     // Rows and copies sharing the native id end with its answer, never reopened.
-                    let store_ids = cancel_store_ids(cx.store, ids, family, real);
+                    let store_ids =
+                        cancel_store_ids(cx.store, &self.account.sources, ids, family, real);
                     out.push(Target {
                         id: real.to_string(),
                         inst_id: m.id.clone(),
@@ -1568,8 +1588,16 @@ impl Blofin {
             } else {
                 0
             };
-            let real = id.split("__").next().unwrap_or(id);
             let source = self.account.sources.get(id);
+            let real = match source {
+                Some(source) if family == 1 && !source.tpsl_id.is_empty() => {
+                    source.tpsl_id.as_str()
+                }
+                Some(source) if family == 1 && !source.order_id.is_empty() => {
+                    source.order_id.as_str()
+                }
+                _ => id.split("__").next().unwrap_or(id),
+            };
             if family == 2 && source.is_none_or(|s| s.algo_id != *id || s.inst_id != m.id) {
                 return Err("The BloFin conditional order’s details need to load before it can be cancelled".into());
             }
@@ -1582,8 +1610,13 @@ impl Blofin {
                 family
             };
             if seen.insert((family, real.to_string())) {
-                let store_ids = cancel_store_ids(cx.store, ids, family, real);
-                let native_order = cx.store.order(real).unwrap_or(order);
+                let store_ids =
+                    cancel_store_ids(cx.store, &self.account.sources, ids, family, real);
+                let native_order = if family == 0 {
+                    cx.store.order(real).unwrap_or(order)
+                } else {
+                    order
+                };
                 let filled_native = native_order
                     .extra
                     .as_ref()
@@ -1697,6 +1730,26 @@ impl Blofin {
             guard.validate(store, release.time.raw_ms)?;
         }
         Ok(())
+    }
+
+    fn keep_protection(&self, order: &Order) -> Result<KeptProtection, String> {
+        let source = self
+            .account
+            .sources
+            .get(&order.id)
+            .filter(|source| !source.tpsl_id.is_empty())
+            .ok_or("BloFin protection details need to load before cancel")?;
+        let size = order
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.remaining_native)
+            .ok_or("BloFin protection size needs to load before cancel")?;
+        Ok(KeptProtection {
+            id: order.id.clone(),
+            size,
+            side: order.side,
+            source: source.clone(),
+        })
     }
 
     fn kept_protection_matches(
@@ -2727,6 +2780,7 @@ impl Blofin {
                                     self.account.sources.get(&opposite.id),
                                 )?;
                             }
+                            job.kept_protection.push(self.keep_protection(opposite)?);
                             p.protection
                                 .merge_leg(opposite, self.account.sources.get(&opposite.id));
                             cancel_ids.push(opposite.id.clone());
@@ -2769,13 +2823,12 @@ impl Blofin {
                     let mut blocked_fallback = None;
                     let mut seen = HashSet::new();
                     for id in &ids {
-                        let real = id.split("__").next().unwrap_or(id);
-                        // A leg of a pending entry is the entry's own; only a tpsl order's legs are siblings.
-                        let entry_leg = cx.store.order(real).is_some_and(|o| {
-                            !matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
-                        });
                         if let Some(order) = cx.store.order(id)
-                            && !entry_leg
+                            && let Some(native) = self
+                                .account
+                                .sources
+                                .get(id)
+                                .filter(|source| !source.tpsl_id.is_empty())
                             && !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
                             && matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
                         {
@@ -2785,7 +2838,11 @@ impl Blofin {
                                 !matches!(o.status, OrderStatus::Closed | OrderStatus::Canceled)
                                     && o.id != *id
                                     && !ids.contains(&o.id)
-                                    && o.id.split("__").next() == Some(real)
+                                    && self
+                                        .account
+                                        .sources
+                                        .get(&o.id)
+                                        .is_some_and(|source| source.same_native_order(native))
                                     && matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
                             }) {
                                 if seen.insert(sibling.id.clone()) {
@@ -2797,22 +2854,12 @@ impl Blofin {
                                         blocked_fallback = Some(error);
                                         continue;
                                     }
-                                    let source = self.account.sources.get(&sibling.id).ok_or(
-                                        "BloFin protection details need to load before cancel",
-                                    )?;
-                                    let remaining = sibling
-                                        .extra
-                                        .as_ref()
-                                        .and_then(|extra| extra.remaining_native)
-                                        .ok_or(
-                                            "BloFin protection size needs to load before cancel",
-                                        )?;
-                                    job.kept_protection.push(KeptProtection {
-                                        id: sibling.id.clone(),
-                                        size: remaining,
-                                        side: sibling.side,
-                                        source: source.clone(),
-                                    });
+                                    let guard = self.keep_protection(sibling)?;
+                                    let target = (
+                                        guard.source.inst_id.clone(),
+                                        guard.source.tpsl_id.clone(),
+                                    );
+                                    job.kept_protection.push(guard);
                                     let size = (sibling.amount <= 0.0).then_some(0.0);
                                     job.replacing_stop = Some((
                                         sibling.id.clone(),
@@ -2825,10 +2872,7 @@ impl Blofin {
                                         p.protection.retain_leg(sibling.kind);
                                         p.attach_algo_orders.clear();
                                     }
-                                    preserved.insert(
-                                        (source.inst_id.clone(), source.tpsl_id.clone()),
-                                        rows,
-                                    );
+                                    preserved.insert(target, rows);
                                 }
                             }
                         }
@@ -4582,6 +4626,8 @@ fn tpsl_confirms_removal(
         tpsl_id: crate::wire::Str<'a>,
         #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
         algo_id: crate::wire::Str<'a>,
+        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+        order_id: crate::wire::Str<'a>,
         #[serde(default, deserialize_with = "crate::wire::present_trigger_price")]
         tp_trigger_price: Option<crate::wire::Number>,
         #[serde(default, deserialize_with = "crate::wire::present_trigger_price")]
@@ -4647,6 +4693,7 @@ fn tpsl_confirms_removal(
                 && (row.algo_id.is_empty()
                     || source.algo_id.is_empty()
                     || row.algo_id == source.algo_id)
+                && compatible_algo_alias(&source.order_id, &row.order_id)
                 && expected_price > 0.0
                 && price.is_some_and(|price| price.0 == expected_price)
                 && (expected_execution == 0.0

@@ -2102,37 +2102,45 @@ fn mixed_family_terminal_frame_leaves_conditional_alias_open() {
 
 #[test]
 fn verified_native_tp_removal_survives_a_sparse_parent_census() {
-    let mut h = Harness::new();
-    attached(&mut h, "0", "live");
-    h.ws(&BRACKET_FRAME.replace(
-        r#""tpslId":"500","side":"sell""#,
-        r#""tpslId":"500","orderId":"12","side":"buy""#,
-    ));
-    h.handle(
-        1.0,
-        Event::Command(Command::CancelOrders {
-            command: 7,
-            ids: vec!["500__take_profit".into()],
-        }),
-    );
-    h.collect();
-    h.reply(
-        "amend-tpsl",
-        r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
-    );
-    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","size":"4","tpTriggerPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
-    assert!(done(&h), "{:?}", failure(&h));
-    fire_census(&mut h);
-    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","size":"10","price":"60000","state":"live"}]}"#);
-    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
-    h.reply(
-        "orders-tpsl-pending",
-        r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","state":"live"}]}"#,
-    );
-    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
-    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
-    assert!(h.e.store().order("12__take_profit").is_none());
-    assert!(h.e.store().order("500__stop_loss").is_some());
+    for parent in ["", r#","orderId":"foreign""#] {
+        let mut h = Harness::new();
+        attached(&mut h, "0", "live");
+        h.ws(&BRACKET_FRAME.replace(
+            r#""tpslId":"500","side":"sell""#,
+            r#""tpslId":"500","orderId":"12","side":"buy""#,
+        ));
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["500__take_profit".into()],
+            }),
+        );
+        h.collect();
+        h.reply(
+            "amend-tpsl",
+            r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
+        );
+        h.reply("orders-tpsl-pending", &r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","size":"4","tpTriggerPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"PARENT}]}"#.replace("PARENT", parent));
+        if !parent.is_empty() {
+            assert!(!done(&h));
+            assert!(failure(&h).unwrap().message.contains("did not confirm"));
+            assert!(h.e.store().order("12__take_profit").is_some());
+            continue;
+        }
+        assert!(done(&h), "{:?}", failure(&h));
+        fire_census(&mut h);
+        h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","size":"10","price":"60000","state":"live"}]}"#);
+        h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+        h.reply(
+            "orders-tpsl-pending",
+            r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","state":"live"}]}"#,
+        );
+        h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+        h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+        assert!(h.e.store().order("12__take_profit").is_none());
+        assert!(h.e.store().order("500__stop_loss").is_some());
+    }
 }
 
 #[test]

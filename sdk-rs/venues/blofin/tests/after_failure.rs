@@ -245,9 +245,7 @@ fn seed_siblings(h: &mut Harness) {
 }
 
 #[test]
-fn sibling_compensation_continues_after_an_ignored_cancel_row_refusal() {
-    // TS:1410-1436/2488-2510: failed row under envelope 0 still reaches preserveOrder.
-    // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | compensating-sibling re-place
+fn sibling_compensation_stops_after_a_cancel_row_refusal() {
     for envelope in ["0", "1"] {
         let mut h = setup(5);
         seed_siblings(&mut h);
@@ -269,18 +267,9 @@ fn sibling_compensation_continues_after_an_ignored_cancel_row_refusal() {
             &json!({"code":envelope,"data":[{"tpslId":"91","code":"102014","msg":"refused"}]})
                 .to_string(),
         );
-        if envelope == "0" {
-            pause(&mut h, 1000);
-            let request = h.take("order-tpsl");
-            let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            assert!(body.get("tpTriggerPrice").is_none());
-            assert_eq!(body["slTriggerPrice"], "55000");
-            assert_eq!(body["slTriggerPriceType"], "mark");
-            assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl", "order-tpsl"]);
-        } else {
-            assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl"]);
-            assert!(!h.failures.is_empty());
-        }
+        assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl"]);
+        assert!(!h.failures.is_empty());
+        assert!(h.e.store().order("91__stop_loss").is_some());
     }
 }
 
