@@ -591,6 +591,15 @@ async fn delegated_release_keeps_the_builder_fee_watermark_until_successor_publi
 
 #[tokio::test]
 async fn in_place_cosigned_return_keeps_the_builder_fee_watermark_after_disposal() {
+    assert_in_place_fee_watermark(false).await;
+}
+
+#[tokio::test]
+async fn in_place_builder_fee_claim_transfers_the_release_watermark() {
+    assert_in_place_fee_watermark(true).await;
+}
+
+async fn assert_in_place_fee_watermark(claim: bool) {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = tests::registry();
@@ -613,6 +622,52 @@ async fn in_place_cosigned_return_keeps_the_builder_fee_watermark_after_disposal
             let (returned, _) = cosigned_join(&registry, &init(true), 9).await;
             assert!(Arc::ptr_eq(&returned.unwrap(), account));
             drop(pending);
+            if claim {
+                let init = InitPayload {
+                    claim_delegated: Some(true),
+                    ..delegated_reinit("claim")
+                };
+                let _claiming =
+                    BuilderFeeExemptSocket::mark(&registry, 10, BuilderFeePolicy::new(false, 41));
+                let permit = registry
+                    .probe_permit("A", &init)
+                    .unwrap()
+                    .verified_fixture(10);
+                let claimed = registry
+                    .obtain_probed_join(
+                        "A",
+                        &init,
+                        10,
+                        Some(("synthetic-valid-token".into(), u64::MAX)),
+                        Arc::new(|_| true),
+                        Some(DelegatedPair::new(
+                            init.key.clone(),
+                            "synthetic-secret".into(),
+                            None,
+                        )),
+                        permit,
+                    )
+                    .await
+                    .unwrap();
+                assert!(Arc::ptr_eq(&claimed, account));
+                assert!(claimed.delegated().is_some());
+                assert!(registry.delegated_bar(&("A".into(), key.into())).is_none());
+                assert_eq!(
+                    *claimed.builder_fee_policy.lock().unwrap(),
+                    BuilderFeePolicy::new(false, 45)
+                );
+                let stale = registry.begin_init_with_policy(
+                    "A",
+                    key,
+                    false,
+                    &account.fingerprint,
+                    None,
+                    BuilderFeePolicy::new(true, 44),
+                );
+                assert_eq!(stale.err().as_deref(), Some(STALE_BUILDER_FEE_POLICY));
+                registry.dispose(account, Disposal::PageDisposed);
+                return;
+            }
             registry.dispose(account, Disposal::PageDisposed);
             assert_eq!(registry.account_count(), 0);
             let stale = registry.begin_init_with_policy(

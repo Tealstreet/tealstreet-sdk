@@ -2653,6 +2653,7 @@ impl Registry {
                         // One step under the accounts lock with a release's mode decision, so
                         // an upgrade cannot land after a release read this account as COSIGNED.
                         let upgraded = {
+                            let pending = self.pending_inits.lock().unwrap();
                             let accounts = self.accounts.lock().unwrap();
                             if !accounts
                                 .get(&(account.user.clone(), account.registry_name().to_owned()))
@@ -2662,6 +2663,20 @@ impl Registry {
                             }
                             attempt.check_delegated_bar()?;
                             self.resident_budget.check(&accounts, &attempt.key, None)?;
+                            let mut policy = account.builder_fee_policy.lock().unwrap();
+                            let mut observed = policy.newest(builder_fee_policy);
+                            if let Some(entry) =
+                                pending.get(&attempt.key).filter(|entry| !entry.public_only)
+                            {
+                                observed = observed.newest(entry.builder_fee_policy);
+                            }
+                            if let Some(bar) = self.delegated_bars.lock().unwrap().get(&attempt.key)
+                            {
+                                observed = observed.newest(bar.builder_fee_policy);
+                            }
+                            if observed.exempt != policy.exempt {
+                                return Err(STALE_BUILDER_FEE_POLICY.into());
+                            }
                             let upgraded =
                                 match (public, attempt.authority.proved_registration.as_deref()) {
                                     (Some(proof), _) => account
@@ -2673,6 +2688,7 @@ impl Registry {
                                     (None, None) => account.signing.upgrade(resident),
                                 }
                                 .map_err(|reason| reason.reason().to_owned())?;
+                            *policy = observed;
                             attempt.lift_delegated_bar();
                             upgraded
                         };
