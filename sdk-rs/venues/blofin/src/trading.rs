@@ -213,6 +213,7 @@ struct Job {
     /// The read-back that must show the kept leg after an accepted amend-tpsl.
     amend_verify: Option<Step>,
     amend_fallback: VecDeque<Step>,
+    kept_protection: Vec<KeptProtection>,
     /// An amend's replaced original, re-checked when its cancel is finally sent.
     guard: Option<StopGuard>,
     /// The original placed again, unchanged, once its replacement is refused.
@@ -227,6 +228,13 @@ struct Job {
     terminal_amend_rows: Vec<String>,
     report: crate::unknown_telemetry::Report,
 }
+struct KeptProtection {
+    id: String,
+    size: f64,
+    side: OrderSide,
+    source: account::Source,
+}
+
 /// The amended order (and the entry it is attached to) as planned, and the
 /// replacement trigger's reference: the cancel goes only while all still hold.
 struct StopGuard {
@@ -887,6 +895,7 @@ impl Job {
             replacing_order: None,
             amend_verify: None,
             amend_fallback: VecDeque::new(),
+            kept_protection: Vec::new(),
             guard: None,
             restore: VecDeque::new(),
             restoring: false,
@@ -1659,7 +1668,7 @@ impl Blofin {
         let Pending::Trade(request) = pending else {
             return Ok(());
         };
-        let Effect::Cancel(_) = &request.step.effect else {
+        let Effect::Cancel(targets) = &request.step.effect else {
             return Ok(());
         };
         let Some(active) = self
@@ -1670,11 +1679,16 @@ impl Blofin {
         else {
             return Ok(());
         };
-        if !self.tpsl_fallback_matches(
-            store,
-            active.job.amend_verify.as_ref(),
-            &active.job.canceling,
-        ) {
+        let mut guards = active.job.kept_protection.iter().filter(|guard| {
+            targets.iter().any(|target| {
+                target.family == 1
+                    && target.id == guard.source.tpsl_id
+                    && target.inst_id == guard.source.inst_id
+            })
+        });
+        if !guards.all(|guard| {
+            self.kept_protection_matches(store, guard, active.job.canceling.contains(&guard.id))
+        }) {
             return Err(VenueError::new(
                 "BloFin protection changed before cancel; check Open Orders",
             ));
@@ -1685,33 +1699,23 @@ impl Blofin {
         Ok(())
     }
 
-    fn tpsl_fallback_matches(
+    fn kept_protection_matches(
         &self,
         store: &safe_cex_engine::Store,
-        verify: Option<&Step>,
-        canceling: &[String],
+        guard: &KeptProtection,
+        own_cancel: bool,
     ) -> bool {
-        let Some(Effect::VerifyTpsl {
-            tpsl_id,
-            kept,
-            survivor,
-            size,
-            ..
-        }) = verify.map(|step| &step.effect)
-        else {
-            return true;
-        };
-        let suffix = if *kept == OrderType::StopLoss {
-            "stop_loss"
-        } else {
-            "take_profit"
-        };
-        let id = format!("{tpsl_id}__{suffix}");
-        live_tpsl_size(store, &id, *size, canceling.contains(&id))
-            && self.account.sources.get(&id).is_some_and(|source| {
+        let survivor = &guard.source;
+        live_tpsl_size(store, &guard.id, guard.size, own_cancel)
+            && store
+                .order(&guard.id)
+                .is_some_and(|order| order.side == guard.side)
+            && self.account.sources.get(&guard.id).is_some_and(|source| {
                 source.same_native_order(survivor)
                     && source.algo_id == survivor.algo_id
                     && source.order_id == survivor.order_id
+                    && source.position_side == survivor.position_side
+                    && source.margin_mode == survivor.margin_mode
                     && source.tp == survivor.tp
                     && source.sl == survivor.sl
                     && source.tp_type == survivor.tp_type
@@ -2793,6 +2797,22 @@ impl Blofin {
                                         blocked_fallback = Some(error);
                                         continue;
                                     }
+                                    let source = self.account.sources.get(&sibling.id).ok_or(
+                                        "BloFin protection details need to load before cancel",
+                                    )?;
+                                    let remaining = sibling
+                                        .extra
+                                        .as_ref()
+                                        .and_then(|extra| extra.remaining_native)
+                                        .ok_or(
+                                            "BloFin protection size needs to load before cancel",
+                                        )?;
+                                    job.kept_protection.push(KeptProtection {
+                                        id: sibling.id.clone(),
+                                        size: remaining,
+                                        side: sibling.side,
+                                        source: source.clone(),
+                                    });
                                     let size = (sibling.amount <= 0.0).then_some(0.0);
                                     job.replacing_stop = Some((
                                         sibling.id.clone(),
@@ -4434,7 +4454,10 @@ impl Blofin {
                     return Err(error);
                 }
                 if job.amend_verify.is_none()
-                    || !self.tpsl_fallback_matches(cx.store, job.amend_verify.as_ref(), &[])
+                    || !job
+                        .kept_protection
+                        .iter()
+                        .all(|guard| self.kept_protection_matches(cx.store, guard, false))
                 {
                     return Err(error);
                 }

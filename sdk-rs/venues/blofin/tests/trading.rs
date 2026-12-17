@@ -2877,3 +2877,39 @@ fn tp_removal_fallback_rechecks_size_at_http_release() {
     );
     assert_eq!(h.e.store().order("91__stop_loss").unwrap().amount, 0.005);
 }
+
+#[test]
+fn multi_id_cancel_rechecks_survivor_size_and_position_at_release() {
+    let bracket = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#;
+    for (field, change) in [
+        (r#""size":"4""#, r#""size":"5""#),
+        (r#""positionSide":"net""#, r#""positionSide":"long""#),
+        (r#""marginMode":"cross""#, r#""marginMode":"isolated""#),
+        ("", ""),
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(bracket);
+        h.ws(&bracket.replace("91", "92"));
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["91__take_profit".into(), "92__take_profit".into()],
+            }),
+        );
+        if field.is_empty() {
+            h.collect();
+        } else {
+            h.ws(&bracket.replace(field, change));
+        }
+        assert_eq!(
+            h.requests
+                .iter()
+                .any(|(_, path)| path.contains("cancel-tpsl")),
+            field.is_empty(),
+            "{field}"
+        );
+    }
+}

@@ -1314,6 +1314,33 @@ fn a_malformed_conflicting_instrument_does_not_release_the_stored_fence() {
     assert_eq!(failure(&h, 801).outcome, Some(Outcome::NotSent));
 }
 
+#[test]
+fn malformed_conflicting_row_leaves_the_reported_markets_fence_held() {
+    let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+    let mut eth = instruments["data"][0].clone();
+    eth["instId"] = serde_json::json!("ETH-USDT");
+    eth["baseCurrency"] = serde_json::json!("ETH");
+    instruments["data"].as_array_mut().unwrap().push(eth);
+    let mut h = Harness::with_instruments(&instruments.to_string());
+    h.open_private();
+    h.seed();
+    seed_order(&mut h, "12", "");
+    let eth_order = |command| {
+        let mut opts = limit(1.0);
+        opts.symbol = "ETHUSDT".into();
+        Command::PlaceOrders {
+            command,
+            orders: vec![opts],
+        }
+    };
+    command(&mut h, eth_order(800));
+    reply(&mut h, "batch-orders", 503, "Service Unavailable");
+    answer_census(&mut h, &MALFORMED_STORED.replace("BTC-USDT", "ETH-USDT"));
+    command(&mut h, eth_order(801));
+    assert_eq!(count(&h, "batch-orders"), 0);
+    assert_eq!(failure(&h, 801).outcome, Some(Outcome::NotSent));
+}
+
 // TEAL-488: these two pinned "closes are never fenced". The fence now admits a
 // reduce-only close only where `enforcesReduceOnly` is proven, and BloFin's is not,
 // so the close waits for the reconcile read like any order.

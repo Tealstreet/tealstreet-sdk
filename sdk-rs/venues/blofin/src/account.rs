@@ -1247,16 +1247,14 @@ impl Blofin {
                 return (source, Vec::new(), cleared, true);
             }
             let attachment = row.attach_algo_orders.first();
-            if row.tp_trigger_price.is_none()
-                && attachment.and_then(|leg| leg.tp_trigger_price).is_none()
-            {
-                source.tp = prior.tp;
-            }
-            if row.sl_trigger_price.is_none()
-                && attachment.and_then(|leg| leg.sl_trigger_price).is_none()
-            {
-                source.sl = prior.sl;
-            }
+            let tp = row
+                .tp_trigger_price
+                .or_else(|| attachment.and_then(|leg| leg.tp_trigger_price));
+            let sl = row
+                .sl_trigger_price
+                .or_else(|| attachment.and_then(|leg| leg.sl_trigger_price));
+            source.tp = tp.map_or(prior.tp, |price| price.0);
+            source.sl = sl.map_or(prior.sl, |price| price.0);
             if row.tp_order_price.is_none()
                 && attachment.and_then(|leg| leg.tp_order_price).is_none()
             {
@@ -1276,8 +1274,10 @@ impl Blofin {
             }
             if family == 1 {
                 cleared = [
-                    prior.tp > 0.0 && source.tp == 0.0,
-                    prior.sl > 0.0 && source.sl == 0.0,
+                    tp.is_some_and(|price| price.0 == 0.0)
+                        && (prior.tp > 0.0 || !source.order_id.is_empty()),
+                    sl.is_some_and(|price| price.0 == 0.0)
+                        && (prior.sl > 0.0 || !source.order_id.is_empty()),
                 ];
             }
         }
@@ -1800,6 +1800,9 @@ impl Blofin {
                     .is_some_and(|market| market.id != instrument)
             {
                 self.account.census_unproven.push(order.symbol.clone());
+                if let Some(market) = cx.store.market_by_id(instrument) {
+                    self.account.census_unproven.push(market.symbol.clone());
+                }
             }
             rows.reject(Some(id));
         }
