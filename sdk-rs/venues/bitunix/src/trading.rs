@@ -2360,10 +2360,19 @@ impl BitunixFutures {
         cx.store.invalidate_order_snapshots();
         let data = match error::response_data(&response, true) {
             Ok(data) => data,
-            // A stale TP/SL: filled or canceled already. The reconcile below settles which.
+            // A symbol sweep can skip an already absent row, with no sibling to recreate.
             Err(error)
                 if request.step.path == CANCEL_TPSL
-                    && error.venue_code.as_deref() == Some("20007") =>
+                    && (200..300).contains(&response.status)
+                    && error.venue_code.as_deref() == Some("20007")
+                    && self.trading.live.get(&command).is_some_and(|live| {
+                        live.job.kept.is_none()
+                            && live
+                                .job
+                                .steps
+                                .iter()
+                                .any(|step| matches!(step.call, Call::CancelSymbol { .. }))
+                    }) =>
             {
                 "null"
             }

@@ -1021,9 +1021,14 @@ fn retired_private_socket_cannot_prove_typeless_readback() {
 
 #[test]
 fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
-    for response in [
-        r#"{"code":0,"data":{"successList":[{"orderId":"foreign"}]}}"#,
-        r#"{"code":20003,"msg":"business refusal"}"#,
+    for (status, body) in [
+        (
+            200,
+            r#"{"code":0,"data":{"successList":[{"orderId":"foreign"}]}}"#,
+        ),
+        (200, r#"{"code":20003,"msg":"business refusal"}"#),
+        (200, r#"{"code":20007,"msg":"Order not found"}"#),
+        (503, r#"{"code":20007,"msg":"Order not found"}"#),
     ] {
         let (mut e, socket) = startup();
         event(&mut e, socket, &WS_BOTH.replace("UPDATE", "CREATE"));
@@ -1041,7 +1046,17 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
             .into_iter()
             .find(|r| r.url.ends_with("/tpsl/cancel_order"))
             .unwrap();
-        reply(&mut e, cancel.id, response);
+        e.handle(
+            0.0,
+            Event::HttpResponse {
+                request: cancel.id,
+                response: safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
         let actions = prepared_now(&mut e);
         assert!(
             actions.iter().any(|a| matches!(
@@ -1055,6 +1070,11 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
                 .iter()
                 .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
         );
+        // Parent remains live and its stream updates still apply.
+        let sl = "pos-tpsl__position-1__sl";
+        assert_eq!(e.store().order(sl).unwrap().status, OrderStatus::Open);
+        event(&mut e, socket, &WS_BOTH.replace("100000", "102000"));
+        assert_eq!(e.store().order(sl).unwrap().price, 102000.0);
     }
 }
 
