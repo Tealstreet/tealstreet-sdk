@@ -316,6 +316,8 @@ interface Admitted {
   readonly sizing?: OpeningOrderSizing;
 }
 
+const BITGET_VENUES: readonly string[] = ['bitget', 'bitgetusdc', 'bitgetinverse'];
+
 /**
  * One governed opening, decided and reserved. Undefined when the mode does not govern the order (R3: a reduce-only
  * order or close always passes and reserves nothing). Throws `EnforcedRiskRefusalError` when nothing may be sent.
@@ -344,25 +346,30 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
   assertAboveMinimum(sizing, market, exchange.name);
 
+  // Native Bitget refuses an Index TP/SL on every product and account mode; refuse it before Mark replaces it.
   if (
-    exchange.name === 'bitget' &&
-    exchange.bitgetAccountMode === 'uta' &&
+    BITGET_VENUES.includes(exchange.name) &&
     stopLoss !== undefined &&
     order.slTriggerType === OrderStopTriggerType.IndexPrice
   ) {
     refuse('Bitget TP/SL cannot trigger from Index price. Choose Last or Mark price.');
   }
 
+  // Only an opening carries the enforced-risk stop; a reducing part keeps the caller's sources.
+  const opening = !part.reduceOnly;
   const slTriggerType =
     stopLoss === undefined
       ? undefined
-      : (resolveEnforcedRiskStopTrigger(
-          getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode: exchange.bitgetAccountMode }),
-          order.slTriggerType,
-        ) ?? order.slTriggerType);
+      : opening
+        ? (resolveEnforcedRiskStopTrigger(
+            getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode: exchange.bitgetAccountMode }),
+            order.slTriggerType,
+          ) ?? order.slTriggerType)
+        : order.slTriggerType;
 
   // KuCoin uses a single source for both attached legs.
-  const kucoinBracket = exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit !== undefined;
+  const kucoinBracket =
+    opening && exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit !== undefined;
   if (kucoinBracket && order.tpTriggerType !== undefined && order.tpTriggerType !== slTriggerType) {
     refuse('KuCoin attached TP/SL must use the same trigger source');
   }

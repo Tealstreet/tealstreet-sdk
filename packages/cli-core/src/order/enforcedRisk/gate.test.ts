@@ -196,6 +196,49 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
     expect(prepareCliOrder(exchange, marketBuy(0.01)).slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
   });
 
+  it.each([
+    ['bitget', 'uta'],
+    ['bitget', 'classic'],
+    ['bitgetusdc', 'uta'],
+    ['bitgetusdc', 'classic'],
+    ['bitgetinverse', undefined],
+  ] as const)('refuses an Index stop on %s (%s) instead of sending it as Mark', (name, bitgetAccountMode) => {
+    const exchange = {
+      ...exchangeWith(),
+      name,
+      bitgetAccountMode,
+      readPositions: vi.fn(),
+      capabilities: { freshPositions: true },
+    };
+    const order = marketBuy(0.01, { slTriggerType: OrderStopTriggerType.IndexPrice });
+
+    expect(() => exchange.placeOrder(prepareCliOrder(exchange, order))).toThrow(/cannot trigger from Index price/);
+    expect(exchange.placeOrder).not.toHaveBeenCalled();
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  it('keeps the attached sources of a KuCoin buy that only reduces a short', () => {
+    const exchange = {
+      ...exchangeWith({ positions: [openPosition(PositionSide.Short, 0.05, 60_000)] }),
+      name: 'kucoin',
+    };
+    const sent = prepareCliOrder(
+      exchange,
+      marketBuy(0.01, {
+        stopLoss: 59_000,
+        slTriggerType: OrderStopTriggerType.LastPrice,
+        takeProfit: 62_000,
+        tpTriggerType: OrderStopTriggerType.LastPrice,
+      }),
+    );
+
+    expect(sent).toMatchObject({
+      reduceOnly: true,
+      slTriggerType: OrderStopTriggerType.LastPrice,
+      tpTriggerType: OrderStopTriggerType.LastPrice,
+    });
+  });
+
   it('overrides an explicit Last stop for a governed opening and preserves it outside enforced risk', () => {
     const order = marketBuy(0.01, { stopLoss: 59_000, slTriggerType: OrderStopTriggerType.LastPrice });
     expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
