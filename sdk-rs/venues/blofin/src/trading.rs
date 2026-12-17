@@ -2099,7 +2099,8 @@ impl Blofin {
                     .market(&order.symbol)
                     .is_some_and(|market| market.id == target.inst_id)
             }) && (store.market_by_id(&target.inst_id).is_some_and(|market| {
-                self.filled_native(&market.symbol, target.family, id) > target.filled_native
+                self.filled_native(&market.symbol, target.family, id, target.caller.as_deref())
+                    > target.filled_native
             }) || store.order(id).is_some_and(|order| {
                 order.status == OrderStatus::Closed || order.filled > target.filled
             }))
@@ -2462,10 +2463,11 @@ impl Blofin {
         };
         Ok(Some(vec![amend, verify]))
     }
-    pub(crate) fn note_protection_execution(&mut self, source: &account::Source) {
+    pub(crate) fn note_protection_execution(&mut self, source: &account::Source, caller: &str) {
         if let Some(active) = self.trading.active.as_mut() {
             for guard in &mut active.job.kept_protection {
                 if guard.source.same_native_order(source)
+                    && (caller.is_empty() || guard.caller.as_deref() == Some(caller))
                     && compatible_algo_alias(&guard.source.algo_id, &source.algo_id)
                     && (source.order_id.is_empty() || source.order_id == guard.source.order_id)
                 {
@@ -3269,6 +3271,23 @@ impl Blofin {
                     let mut aliases = Vec::new();
                     for (old, restored) in &self.trading.restored {
                         let root = old.id.split("__").next().unwrap_or(&old.id);
+                        if ids.iter().any(|id| id == root)
+                            && (self
+                                .listed_cancel_scopes(cx.store, root)
+                                .any(|(_, _, order)| {
+                                    order.id != old.id
+                                        || order.symbol != old.symbol
+                                        || order.kind != old.kind
+                                        || order.client_order_id != old.client_order_id
+                                })
+                                || self
+                                    .trading
+                                    .acknowledged
+                                    .values()
+                                    .any(|target| target.id == root))
+                        {
+                            continue;
+                        }
                         let old_match = |id: &String| {
                             id.split("__").next() == Some(root)
                                 && cx.store.order(id).is_none_or(|order| {
@@ -4678,6 +4697,7 @@ impl Blofin {
                 // Legacy TS:2248-2256 checks normal row messages, :2304 only
                 // checks the TP/SL envelope, and :2045 checks trigger row codes/IDs.
                 let restoring_protection = request.step.restore_target.is_some();
+                let restoring = restoring_protection || job.restoring;
                 let dispatch_failed = reply.code != "0"
                     || match family {
                         0 => rows.iter().any(ResultRow::normal_dispatch_failed),
@@ -4737,7 +4757,7 @@ impl Blofin {
                     let refused = !row.code.is_empty() && row.code != "0";
                     let gone = matches!(&*row.code, "1000" | "102068");
                     let odd = row.has_unproven_error();
-                    let foreign = restoring_protection
+                    let foreign = restoring
                         && ((!row.inst_id.is_empty() && row.inst_id != *inst_id)
                             || (!row.client_order_id.is_empty()
                                 && !request
@@ -4782,7 +4802,7 @@ impl Blofin {
                     } else if foreign
                         || collides
                         || ambiguous_route
-                        || (restoring_protection
+                        || (restoring
                             && (row.code != "0"
                                 || !safe_cex_engine::request_context::write_identity_fits(id)
                                 || id.chars().any(char::is_whitespace)
@@ -4877,7 +4897,7 @@ impl Blofin {
                         };
                     }
                 }
-                if contradiction || restoring_protection && unproven {
+                if contradiction || restoring && unproven {
                     accepted.clear();
                 }
                 let survivor_only = request.step.survivor_only;
@@ -4898,6 +4918,10 @@ impl Blofin {
                     let message = error.clone().unwrap_or_default();
                     let _ = cx.http_write_batch(context, &CODES, *count, &items, message, None);
                 }
+                if !unproven {
+                    let retained = cx.recorded_placement_ids(context).unwrap_or_default();
+                    accepted.retain(|(id, _)| retained.contains(id));
+                }
                 for (id, caller) in accepted {
                     if restoring_protection {
                         job.restored_identities
@@ -4915,9 +4939,13 @@ impl Blofin {
                     if job.restoring {
                         job.put_back_targets.push(target.clone());
                     }
-                    if !self.listed_cancel_scopes(cx.store, &id).any(
-                        |(listed_family, market, _)| listed_family == *family && market == inst_id,
-                    ) {
+                    if !unproven
+                        && !self.listed_cancel_scopes(cx.store, &id).any(
+                            |(listed_family, market, _)| {
+                                listed_family == *family && market == inst_id
+                            },
+                        )
+                    {
                         self.trading
                             .acknowledged
                             .insert((*family, inst_id.clone(), id.clone()), target);
@@ -4926,7 +4954,7 @@ impl Blofin {
                         job.ids.push(id);
                     }
                 }
-                if !(dispatch_failed || restoring_protection && (unproven || refused)) {
+                if !(dispatch_failed || restoring && (unproven || refused)) {
                     return Ok(());
                 }
                 let error = error.unwrap_or_else(|| {
@@ -4982,19 +5010,21 @@ impl Blofin {
                 }
                 let mut proof = HashSet::new();
                 let mut matched: Vec<Option<&ResultRow<'_>>> = vec![None; targets.len()];
+                let mut duplicate = vec![false; targets.len()];
                 let mut unproven = rows.len() != targets.len();
                 let mut error =
                     unproven.then(|| "BloFin cancellation response count mismatch".to_owned());
+                let native_names = |row: &ResultRow<'_>, target: &Target| match target.family {
+                    0 => row.order_id == target.id,
+                    1 => {
+                        row.tpsl_id == target.id
+                            || (!strict_tpsl(target) && row.algo_id == target.id)
+                    }
+                    _ => row.algo_id == target.id,
+                };
                 let names = |row: &ResultRow<'_>, target: &Target| {
                     (row.inst_id.is_empty() || row.inst_id == target.inst_id)
-                        && match target.family {
-                            0 => row.order_id == target.id,
-                            1 => {
-                                row.tpsl_id == target.id
-                                    || (!strict_tpsl(target) && row.algo_id == target.id)
-                            }
-                            _ => row.algo_id == target.id,
-                        }
+                        && native_names(row, target)
                 };
                 for row in &rows {
                     // A gone trigger's one row answers with null identities.
@@ -5013,11 +5043,17 @@ impl Blofin {
                     };
                     match found {
                         None => {
+                            for (index, target) in targets.iter().enumerate() {
+                                if native_names(row, target) {
+                                    duplicate[index] = true;
+                                }
+                            }
                             unproven = true;
                             error =
                                 Some("BloFin cancellation returned an unrelated identity".into());
                         }
                         Some(index) if matched[index].is_some() => {
+                            duplicate[index] = true;
                             unproven = true;
                             error =
                                 Some("BloFin cancellation returned duplicate identities".into());
@@ -5035,9 +5071,10 @@ impl Blofin {
                 let mut maybe_live = false;
                 for (index, (target, row)) in targets.iter().zip(&matched).enumerate() {
                     let row = row.filter(|row| {
-                        (row.client_order_id.is_empty()
-                            || target.caller.as_deref() == Some(&row.client_order_id)
-                            || (!strict_tpsl(target) && target.caller.is_none()))
+                        !duplicate[index]
+                            && (row.client_order_id.is_empty()
+                                || target.caller.as_deref() == Some(&row.client_order_id)
+                                || (!strict_tpsl(target) && target.caller.is_none()))
                             && (!strict_tpsl(target)
                                 || (row.tpsl_id == target.id
                                     && !row.code.is_empty()

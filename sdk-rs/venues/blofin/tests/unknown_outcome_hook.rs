@@ -438,6 +438,31 @@ fn an_accepted_id_over_the_engine_field_budget_emits_one_scrubbed_event() {
 }
 
 #[test]
+fn bounded_id_after_oversized_ack_does_not_create_a_cancel_route() {
+    let mut h = ready(false);
+    h.handle(1.0, Event::Command(Command::PlaceOrders {
+        command: 7,
+        orders: serde_json::from_str(r#"[{"symbol":"BTCUSDT","type":"market","side":"buy","amount":1},{"symbol":"BTCUSDT","type":"market","side":"buy","amount":1}]"#).unwrap(),
+    }));
+    h.collect();
+    h.reply("batch-orders", &serde_json::json!({"code":"0","data":[{"orderId":"1".repeat(1025),"code":"0"},{"orderId":"191","code":"0"}]}).to_string());
+    assert_eq!(h.failures.last().unwrap().outcome, Some(Outcome::Unknown));
+    h.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["191".into()],
+        }),
+    );
+    h.collect();
+    assert!(
+        h.pending
+            .iter()
+            .all(|request| !request.url.ends_with("/cancel-batch-orders"))
+    );
+}
+
+#[test]
 fn journal_derived_native_unknown_emits_once() {
     for frame_fed in [false, true] {
         let mut h = ready(frame_fed);

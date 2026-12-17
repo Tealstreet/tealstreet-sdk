@@ -2402,6 +2402,22 @@ impl<P> Cx<'_, P> {
         self.record_native_batch::<true>(context, table, expected, items, message, reports)
     }
 
+    /// Placement identities retained by the journal for this released attempt.
+    pub fn recorded_placement_ids(&self, context: &Context) -> Result<&[String], Error> {
+        let delivery = self.current_write_delivery(context)?;
+        let owner = self
+            .io
+            .core
+            .request_contexts
+            .owner_entry(context.owner())
+            .ok_or(Error::Revoked)?;
+        Ok(owner
+            .writes
+            .as_ref()
+            .ok_or(Error::State)?
+            .recorded_placement_ids(delivery.attempt.request))
+    }
+
     /// Record an accepted non-creating batch without publishing its target IDs
     /// as created orders. Classification and absent-order fencing stay shared.
     pub fn http_write_applied_batch(

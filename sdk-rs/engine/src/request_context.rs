@@ -2238,6 +2238,22 @@ impl CommandWrites {
         self.validate_recorded_attempt(id).map(|_| ())
     }
 
+    pub(super) fn recorded_placement_ids(&self, id: RequestId) -> &[String] {
+        self.attempts
+            .iter()
+            .find(|attempt| attempt.id == id && attempt.released)
+            .and_then(|attempt| attempt.result.as_ref())
+            .filter(|result| {
+                matches!(
+                    result,
+                    WriteResult::Accepted { .. }
+                        | WriteResult::KnownPartial(_)
+                        | WriteResult::PartialUnknown(_)
+                )
+            })
+            .map_or(&[], WriteResult::order_ids)
+    }
+
     fn validate_recorded_attempt(&self, id: RequestId) -> Result<&WriteAttempt, Error> {
         if self.sealed {
             return Err(Error::State);

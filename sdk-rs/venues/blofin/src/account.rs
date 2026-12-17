@@ -88,12 +88,18 @@ pub struct Source {
     pub tp_order_price: f64,
     pub sl_order_price: f64,
 }
-fn execution_key(symbol: &str, family: u8, id: &str) -> String {
-    format!("{symbol}\0{family}\0{id}")
+fn execution_key(symbol: &str, family: u8, id: &str, caller: Option<&str>) -> String {
+    let caller = caller.unwrap_or_default();
+    format!("{symbol}\0{family}\0{caller}\0{id}")
 }
 
 fn order_execution_key(order: &Order) -> String {
-    execution_key(&order.symbol, terminal_family(order), &order.id)
+    execution_key(
+        &order.symbol,
+        terminal_family(order),
+        &order.id,
+        order.client_order_id.as_deref(),
+    )
 }
 
 fn terminal_family(order: &Order) -> u8 {
@@ -185,6 +191,7 @@ impl Source {
 // Keep early observations until the first complete REST census proves a prefix.
 struct Execution {
     key: String,
+    caller: Option<String>,
     fill: Fill,
     qty: f64,
     value: f64,
@@ -781,9 +788,15 @@ impl Blofin {
                 }
         })
     }
-    pub(crate) fn filled_native(&self, symbol: &str, family: u8, id: &str) -> f64 {
+    pub(crate) fn filled_native(
+        &self,
+        symbol: &str,
+        family: u8,
+        id: &str,
+        caller: Option<&str>,
+    ) -> f64 {
         self.account
-            .execution_baseline(&execution_key(symbol, family, id))
+            .execution_baseline(&execution_key(symbol, family, id, caller))
             .map_or(0.0, |value| value.0)
     }
     pub(crate) fn signed(&self) -> bool {
@@ -1303,6 +1316,34 @@ impl Blofin {
             1 => Self::native_source(&self.account.sources, &source),
             _ => self.account.sources.get_key_value(row.algo_id.as_ref()),
         };
+        let stored = prior
+            .and_then(|(id, _)| cx.store.order(id))
+            .filter(|order| {
+                cx.store
+                    .market(&order.symbol)
+                    .is_some_and(|market| market.id == source.inst_id)
+            });
+        let new_caller = stored.is_some_and(|order| {
+            !row.client_order_id.is_empty()
+                && order
+                    .client_order_id
+                    .as_deref()
+                    .is_some_and(|caller| caller != row.client_order_id)
+        });
+        if new_caller
+            && matches!(
+                row.state.as_ref(),
+                "filled" | "effective" | "canceled" | "partially_canceled" | "order_failed"
+            )
+        {
+            return (source, Vec::new(), [false; 2], true);
+        }
+        if row.client_order_id.is_empty()
+            && let Some(caller) = stored.and_then(|order| order.client_order_id.as_ref())
+        {
+            row.client_order_id = caller.clone().into();
+        }
+        let prior = prior.filter(|_| !new_caller);
         let mut cleared = [false; 2];
         if family == 1
             && prior.is_none()
@@ -2176,10 +2217,11 @@ impl Blofin {
                         if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
                             && let Some(market) = cx.store.market(&order.symbol)
                         {
-                            self.account.remember_terminal(
+                            self.account.remember_canceled_identity(
                                 &market.id,
                                 terminal_family(order),
                                 &order.id,
+                                order.client_order_id.as_deref(),
                             );
                         }
                     }
@@ -2194,11 +2236,13 @@ impl Blofin {
                                     &order.symbol,
                                     terminal_family(order),
                                     &order.id,
+                                    order.client_order_id.as_deref(),
                                 )
                                 || current.iter().any(|existing| {
                                     existing.id == order.id
                                         && existing.symbol == order.symbol
                                         && terminal_family(existing) == terminal_family(order)
+                                        && existing.client_order_id == order.client_order_id
                                 }))
                     });
                     let retained: HashSet<_> = rows.iter().map(|order| order.id.clone()).collect();
@@ -2226,6 +2270,7 @@ impl Blofin {
                                 existing.id == order.id
                                     && existing.symbol == order.symbol
                                     && terminal_family(existing) == terminal_family(order)
+                                    && existing.client_order_id == order.client_order_id
                             })
                             .filter(|existing| existing.filled > order.filled)
                         {
@@ -2595,7 +2640,7 @@ impl Blofin {
                                 | "order_failed"
                         );
                         if native && matches!(row.state.as_ref(), "effective" | "filled") {
-                            self.note_protection_execution(&source);
+                            self.note_protection_execution(&source, &row.client_order_id);
                         }
                         let prior_id = if !row.algo_id.is_empty()
                             && (row.order_type == "trigger"
@@ -2633,6 +2678,20 @@ impl Blofin {
                         }) {
                             continue;
                         }
+                        let new_caller =
+                            prior
+                                .and_then(|(id, _)| cx.store.order(id))
+                                .is_some_and(|order| {
+                                    !row.client_order_id.is_empty()
+                                        && order
+                                            .client_order_id
+                                            .as_deref()
+                                            .is_some_and(|caller| caller != row.client_order_id)
+                                });
+                        if terminal && new_caller {
+                            continue;
+                        }
+                        let prior = prior.filter(|_| !new_caller);
                         let known_native = native && prior.is_some();
                         let ordinary = !native && row.algo_id.is_empty();
                         if ordinary && row.size.is_some_and(|size| size.0 <= 0.0) {
@@ -2672,6 +2731,7 @@ impl Blofin {
                                             &order.symbol,
                                             terminal_family(order),
                                             id,
+                                            order.client_order_id.as_deref(),
                                         )
                                         .max(
                                             order
@@ -2845,10 +2905,11 @@ impl Blofin {
                                 }
                                 self.account.amend_fences.remove(&order.id);
                                 let first_terminal = !self.order_terminal(cx.store, &order);
-                                self.account.remember_terminal(
+                                self.account.remember_canceled_identity(
                                     &source.inst_id,
                                     terminal_family(&order),
                                     &order.id,
+                                    order.client_order_id.as_deref(),
                                 );
                                 if let Some(previous) = self.account.sources.remove(&order.id) {
                                     self.retain_terminal_amend_source(&previous, Some(&order.id));
@@ -2868,6 +2929,7 @@ impl Blofin {
                                         &order.symbol,
                                         terminal_family(&order),
                                         &order.id,
+                                        order.client_order_id.as_deref(),
                                     ) == 0.0
                                     && cx.store.order(&order.id).is_some_and(|existing| {
                                         existing.filled == 0.0
@@ -2913,6 +2975,7 @@ impl Blofin {
                             let same_scope = stored.is_none_or(|existing| {
                                 existing.symbol == order.symbol
                                     && terminal_family(existing) == terminal_family(&order)
+                                    && existing.client_order_id == order.client_order_id
                             });
                             if same_scope
                                 && (row.filled_size.0
@@ -2920,6 +2983,7 @@ impl Blofin {
                                         &order.symbol,
                                         terminal_family(&order),
                                         &order.id,
+                                        order.client_order_id.as_deref(),
                                     )
                                     || stored.is_some_and(|existing| {
                                         matches!(
@@ -3155,7 +3219,12 @@ impl Blofin {
         } else {
             &row.order_id
         };
-        let key = execution_key(&order.symbol, terminal_family(order), id);
+        let key = execution_key(
+            &order.symbol,
+            terminal_family(order),
+            id,
+            order.client_order_id.as_deref(),
+        );
         let proven_live = self.account.execution_is_live(&key);
         let qty = row.filled_size.0;
         let value = qty * row.average_price.0;
@@ -3174,6 +3243,7 @@ impl Blofin {
             .unwrap_or(1.0);
         let execution = Execution {
             key: key.clone(),
+            caller: order.client_order_id.clone(),
             fill: Fill {
                 id: None,
                 order_id: id.to_string(),
@@ -3296,7 +3366,12 @@ impl Blofin {
                 // seeding a large census. Never turn that eviction into a zero prefix.
                 if let Some(source) = sources.get(&execution.fill.order_id).filter(|source| {
                     execution.key
-                        == execution_key(&execution.fill.symbol, 0, &execution.fill.order_id)
+                        == execution_key(
+                            &execution.fill.symbol,
+                            0,
+                            &execution.fill.order_id,
+                            execution.caller.as_deref(),
+                        )
                         && cx
                             .store
                             .market(&execution.fill.symbol)
@@ -3327,6 +3402,7 @@ impl Blofin {
             updated,
             #[cfg(not(target_arch = "wasm32"))]
             triggered_by,
+            ..
         } = execution;
         let previous = self
             .account
