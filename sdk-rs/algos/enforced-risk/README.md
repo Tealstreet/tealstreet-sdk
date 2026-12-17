@@ -101,3 +101,8 @@ or invalid overrides inherit the global setting, and the effective default is
 0.5%. Values must be greater than zero and less than 100. When the floor falls
 between ticks, the stop rounds away from market. The max-loss and liquidation
 checks still apply, and closes and reduce-only orders bypass add sizing.
+
+The TypeScript parity fixtures still use the legacy Auto SL policy. For those
+comparisons, the Rust harness supplies a positive distance small enough to
+leave the existing tick bound in force. Rust opening tests cover the active
+default, account configuration, and sizing at the floor.

@@ -192,7 +192,12 @@ pub(crate) fn add_stop_floor(book: &Book, side: PositionSide) -> Option<(f64, f6
         }
         PositionSide::Short => round_up_to_multiple(reference + distance, tick),
     };
-    Some((price, percent))
+    let market_tick = first_tick_past(reference, tick, side == PositionSide::Long);
+    let binds = match side {
+        PositionSide::Long => price < market_tick,
+        PositionSide::Short => price > market_tick,
+    };
+    binds.then_some((price, percent))
 }
 
 /// TS: searchAutoStop. TS defaults: `nearestOnly` false, `fromNear` false.
@@ -378,12 +383,14 @@ pub(crate) fn search_auto_stop(
         .then(|| add_stop_floor(book, side))
         .flatten()
     {
-        Some((floor, _)) if past(floor, entry_bound) => floor,
+        Some((floor, _)) if past(floor, entry_bound) => {
+            if !valid_price(Some(floor)) {
+                return SearchedAutoStop::none(Reason::NoFit);
+            }
+            floor
+        }
         _ => entry_bound,
     };
-    if !valid_price(Some(near)) {
-        return SearchedAutoStop::none(Reason::NoFit);
-    }
     // rounded toward the market, so the far bound is itself a tick
     let far = if is_long {
         tick
@@ -398,7 +405,11 @@ pub(crate) fn search_auto_stop(
     let Some(found) = found else {
         return failed(near);
     };
-    let mut price = if past(near, found) { near } else { found };
+    let mut price = if near != entry_bound && past(near, found) {
+        near
+    } else {
+        found
+    };
     let mut clamped_by_liquidation = false;
     let liquidation = match (&candidate, options.liquidation_price) {
         (Some(candidate), Some(liquidation)) if open && valid_price(Some(liquidation)) => Some(
