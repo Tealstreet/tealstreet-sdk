@@ -18,7 +18,14 @@ struct Terms {
     cadence: Duration,
     t1: bool,
     expires: Instant,
+    /// Set when the lease is added; a renewal keeps it, a withdrawal and a
+    /// new lease for the same key does not.
+    generation: u64,
 }
+
+/// The leases covering one account, each with its generation: what a frame's
+/// send history belongs to.
+pub(crate) type Watch = Vec<(Option<String>, u64)>;
 
 struct Sent {
     at: Instant,
@@ -38,9 +45,8 @@ pub(crate) struct Leases {
     sent: HashMap<(String, String), Sent>,
     /// `slow`: no stream goes faster than this on the current link.
     floor: Duration,
-    /// Raised whenever a lease is added, withdrawn or lapses, so a write
-    /// decided before such a change records no history (`record`).
-    revision: u64,
+    /// The next lease's generation.
+    generations: u64,
 }
 
 pub(crate) enum Applied {
@@ -57,26 +63,30 @@ impl Leases {
         if interest.target != InterestTarget::Stream(AccountKind::Positions) {
             return Applied::Ignored;
         }
+        // A lease that lapsed before this frame was read is gone, even if the
+        // expiry pass has not run: renewing its key starts a new watch.
+        self.expire(received);
         let key = (interest.owner.clone(), interest.account.clone());
         if interest.lease_ms == 0 {
-            if self.terms.remove(&key).is_some() {
-                self.revision += 1;
-            }
+            self.terms.remove(&key);
             self.forget_unwatched();
             return Applied::Withdrawn;
         }
-        if !self.terms.contains_key(&key) {
-            if self.terms.len() >= MAX_LEASES {
-                return Applied::Ignored;
+        let generation = match self.terms.get(&key) {
+            Some(terms) => terms.generation,
+            None if self.terms.len() >= MAX_LEASES => return Applied::Ignored,
+            None => {
+                self.generations += 1;
+                self.generations
             }
-            self.revision += 1;
-        }
+        };
         self.terms.insert(
             key,
             Terms {
                 cadence: Duration::from_millis(interest.cadence_ms),
                 t1: interest.t1,
                 expires: received + Duration::from_millis(interest.lease_ms),
+                generation,
             },
         );
         Applied::Leased
@@ -99,7 +109,6 @@ impl Leases {
         let before = self.terms.len();
         self.terms.retain(|_, terms| terms.expires > now);
         if self.terms.len() != before {
-            self.revision += 1;
             self.forget_unwatched();
         }
     }
@@ -183,24 +192,34 @@ impl Leases {
         due
     }
 
-    /// The lease-set revision a write decides under.
-    pub fn revision(&self) -> u64 {
-        self.revision
+    /// The leases covering this account now, by key and generation.
+    pub fn watch(&self, owner: &str, digest: &str) -> Watch {
+        let mut watch: Watch = self
+            .terms
+            .iter()
+            .filter(|((o, account), _)| {
+                o == owner && account.as_deref().is_none_or(|a| a == digest)
+            })
+            .map(|((_, account), terms)| (account.clone(), terms.generation))
+            .collect();
+        watch.sort();
+        watch
     }
 
-    /// A frame decided under `revision` was written for this account, with or
-    /// without T1, at `at`. If any lease came or went while it was in flight
-    /// (a withdrawal, or a withdrawal and a new watch), nothing is recorded,
-    /// so the current watch still gets its first frame at once.
+    /// A frame decided under `watch` was written for this account, with or
+    /// without T1, at `at`. It is recorded only if the account's watch is
+    /// unchanged: one withdrawn, or withdrawn and added again, while the frame
+    /// was in flight keeps no history from it, so the new watch still gets its
+    /// first frame at once. Other accounts' leases and `slow` do not matter.
     pub fn record(
         &mut self,
         owner: &str,
         observation: &Observation,
         t1: bool,
         at: Instant,
-        revision: u64,
+        watch: &Watch,
     ) {
-        if revision != self.revision {
+        if self.watch(owner, &observation.account.digest) != *watch {
             return;
         }
         self.sent.insert(
@@ -352,8 +371,8 @@ mod tests {
     ) -> Vec<(usize, bool)> {
         let due = leases.due(owner, seen, now);
         for (index, t1) in &due {
-            let revision = leases.revision();
-            leases.record(owner, &seen[*index], *t1, now, revision);
+            let watch = leases.watch(owner, &seen[*index].account.digest);
+            leases.record(owner, &seen[*index], *t1, now, &watch);
         }
         due
     }
@@ -710,8 +729,8 @@ mod tests {
             vec![(0, true)],
             "a skipped write leaves it due"
         );
-        let revision = leases.revision();
-        leases.record(OWNER, &seen[0], false, start, revision);
+        let watch = leases.watch(OWNER, &seen[0].account.digest);
+        leases.record(OWNER, &seen[0], false, start, &watch);
         assert_eq!(
             leases.due(OWNER, &seen, start),
             vec![(0, true)],
@@ -862,26 +881,48 @@ mod tests {
     }
 
     #[test]
-    fn a_watch_change_during_a_write_records_no_history() {
+    fn only_the_accounts_own_watch_change_drops_its_history() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(Some(digest('a')), 60_000, false, 120_000), start);
+        leases.apply(&interest(Some(digest('b')), 60_000, false, 120_000), start);
+        let a = [observation('a', 1.0, "e:1")];
+        let decided = leases.watch(OWNER, &digest('a'));
+        // Unrelated churn and backpressure while A's frame is in flight.
+        leases.apply(&interest(Some(digest('b')), 60_000, false, 0), start);
+        leases.apply(&interest(Some(digest('c')), 60_000, false, 120_000), start);
+        leases.slow(5_000);
+        leases.apply(&interest(Some(digest('a')), 60_000, false, 120_000), start);
+        leases.record(OWNER, &a[0], false, start, &decided);
+        assert!(
+            leases.due(OWNER, &a, start).is_empty(),
+            "A's renewed watch keeps the history of its written frame"
+        );
+        let decided = leases.watch(OWNER, &digest('a'));
+        leases.apply(&interest(Some(digest('a')), 60_000, false, 0), start);
+        leases.apply(&interest(Some(digest('a')), 60_000, false, 120_000), start);
+        leases.record(OWNER, &a[0], false, start, &decided);
+        assert_eq!(
+            leases.due(OWNER, &a, start),
+            vec![(0, false)],
+            "withdrawn and re-added in flight: the new watch gets its first frame at once"
+        );
+    }
+
+    #[test]
+    fn renewing_a_lease_that_already_lapsed_is_a_new_watch() {
         let start = Instant::now();
         let mut leases = Leases::default();
         leases.apply(&interest(None, 60_000, false, 120_000), start);
         let seen = [observation('a', 1.0, "e:1")];
-        let decided = leases.revision();
-        leases.apply(&interest(None, 60_000, false, 0), start);
-        leases.apply(&interest(None, 60_000, false, 120_000), start);
-        leases.record(OWNER, &seen[0], false, start, decided);
+        send(&mut leases, OWNER, &seen, start);
+        let late = start + Duration::from_secs(121);
+        // No expiry pass ran between the lapse and the renewal.
+        leases.apply(&interest(None, 60_000, false, 120_000), late);
         assert_eq!(
-            leases.due(OWNER, &seen, start),
+            leases.due(OWNER, &seen, late),
             vec![(0, false)],
-            "the rewatch still gets its first frame at once"
-        );
-        leases.apply(&interest(None, 60_000, false, 120_000), start);
-        let renewed = leases.revision();
-        leases.record(OWNER, &seen[0], false, start, renewed);
-        assert!(
-            leases.due(OWNER, &seen, start).is_empty(),
-            "a renewal keeps history"
+            "the renewed key is a new watch: its first frame goes at once"
         );
     }
 }

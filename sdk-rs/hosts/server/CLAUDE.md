@@ -783,25 +783,36 @@ field, and never log the token. Contract, env vars and delivery semantics:
 
 `src/event_link.rs` is the box's end of REALTIME_EVENTS_v1 §7/§8: one WebSocket to
 the hub at the host-notify host's `/internal/events`, with the host-notify bearer and
-`X-Tealstreet-Box`. `TEALSTREET_EVENT_LINK_URL` overrides the path or scheme but must
-name the host-notify host, since the bearer belongs to it; `off` turns the link off,
-and no host notify means no link. It sends `hello`, keeps `interest` leases (§8: they
-outlive a reconnect and lapse only 2 minutes after their last renewal, so a link
-blip never blanks a widget; the hub re-sends or withdraws on `hello`), and reads hub frames on their own task so
-a withdrawal or T1 downgrade lands while stores are read or frames written. It
-publishes only DELEGATED residents still running (§22: no COSIGNED or LOCAL), and only
-under the owner's unfenced router lease with an epoch: per-account frames carry its
-`ownerEpoch`. Stores are polled each `TICK` for a change of side, size or `loaded`, and
-a send wakes at its exact cadence (never faster than `slow`). `observedAt` is stamped
-in the engine turn that reads the rows. Every frame is checked right before it is
-written: the lease still covers the account (T1 only if it still asks), and lease
-epoch and generation, account object and signing generation are unchanged. `loaded` is
-`positions_complete()`, false while any leg's size is unreadable; such a leg is a row
-with an unknown size. Epochs are `box:boot:n`, `n` raised per account object and
-signing generation (`Epochs`), so a return and re-claim between reads is a new epoch. Gaps (`EventLink::report_gap`, for Phase 3's outbox) are
-validated before the ledger keeps them, kept one per epoch, widened in place and
-resent each link until acked. The link closes after 45 s with no hub frame and on a
-socket write past `SEND_TIMEOUT`. Frames are only the events crate's types.
+`X-Tealstreet-Box`. `TEALSTREET_EVENT_LINK_URL` may override the path or scheme but
+must name the host-notify host, since the bearer belongs to it; `off` turns the link
+off, and no host notify means no link.
+
+- The session task alone owns the socket and reads and writes it from one poll loop
+  (`Session::wait`): a hub frame is applied as soon as it is read (at most
+  `MAX_READS_PER_POLL` per poll, so pings and writes are never starved), and a frame
+  is decided synchronously right before `start_send`, after the socket has flushed
+  and is ready. Never split the socket or queue hub frames: that reopens the window
+  in which a frame is decided under terms a later withdrawal, T1 downgrade or `slow`
+  changed.
+- Interest leases (§8) outlive a reconnect and lapse 2 minutes after their last
+  renewal; renewing a lapsed key is a new watch. Send history is kept per account's
+  watch (`Leases::watch`): a frame written while that watch was withdrawn or replaced
+  records none, so the new watch gets its first frame at once.
+- It publishes only DELEGATED residents still running (§22) whose own router grant is
+  the owner's current one, enforced or shadowed (`Running::lease_current`,
+  `Permit::current`); frames carry that grant's `ownerEpoch`, and custody, signing
+  generation and epoch are checked again at the write.
+- `positions` goes at the lease's cadence (never under `slow`) and at once on a change
+  of side, size or `loaded`, a new epoch or T1 turning on; T1 only under a lease with
+  `t1`. `observedAt` is stamped in the engine turn that reads the rows. `loaded` is
+  `positions_complete()`, false while any leg's size is unreadable (such a leg is a row
+  with an unknown size). Epochs are `box:boot:n`, `n` raised per account object and
+  signing generation (`Epochs`).
+- Silence is inclusive at 45 s after the last hub frame was read; pings go every 15 s,
+  also during store reads and between writes; every write has `SEND_TIMEOUT`.
+- Gaps (`EventLink::report_gap`, for Phase 3's outbox) are validated before the ledger
+  keeps them, kept one per epoch with ledger-wide revisions, and resent each link
+  until acked. Frames are only the events crate's types.
 
 ## DELEGATED reconnect resume
 

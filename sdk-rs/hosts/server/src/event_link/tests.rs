@@ -4,7 +4,6 @@ use super::*;
 use safe_cex_engine::model::{Position, PositionSide};
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
-use tealstreet_events::v1::Interest;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -457,25 +456,34 @@ fn the_link_rides_on_host_notify_and_can_be_turned_off() {
     assert!(Config::parse(Some("ws://127.0.0.1:9/internal/events"), loopback.as_ref()).is_ok());
 }
 
-/// A link's inbox fed by the test instead of a socket reader.
-fn inbox() -> (tokio::sync::mpsc::Sender<Inbound>, Inbox) {
-    let (frames, received) = tokio::sync::mpsc::channel(64);
-    let mut ping = tokio::time::interval(Duration::from_millis(v1::LINK_PING_MS));
-    ping.reset();
-    let inbox = Inbox {
-        frames: received,
-        silence: Box::pin(tokio::time::sleep(Duration::from_millis(
-            v1::LINK_SILENT_MS,
-        ))),
-        ping,
-        heard_until: Instant::now() + Duration::from_millis(v1::LINK_SILENT_MS),
-        poll_now: true,
-    };
-    (frames, inbox)
-}
+/// The hub side of a fake socket: what the test pushes, the box reads.
+#[derive(Clone, Default)]
+struct Wire(
+    Arc<
+        Mutex<(
+            std::collections::VecDeque<Message>,
+            Option<std::task::Waker>,
+        )>,
+    >,
+);
 
-fn text(frame: Value) -> Inbound {
-    Inbound::Text(frame.to_string(), Instant::now())
+impl Wire {
+    fn push(&self, message: Message) {
+        let mut wire = self.0.lock().unwrap();
+        wire.0.push_back(message);
+        if let Some(waker) = wire.1.take() {
+            waker.wake();
+        }
+    }
+
+    fn tell(&self, frame: Value) {
+        self.push(Message::text(frame.to_string()));
+    }
+
+    /// Any frame proves the hub is there; a pong is the smallest.
+    fn heard(&self) {
+        self.push(Message::Pong(Default::default()));
+    }
 }
 
 /// A writer the test holds back: readiness and flush each wait until released.
@@ -577,16 +585,23 @@ impl futures_util::Sink<Message> for Gate {
     }
 }
 
-/// A socket-like gate for `StreamExt::split`: its read half never yields.
-struct Duplex(Gate);
+/// A fake socket: the box reads what `Wire` pushes and writes through `Gate`.
+struct Duplex(Gate, Wire);
 
 impl futures_util::Stream for Duplex {
-    type Item = ();
+    type Item = Result<Message, ()>;
     fn poll_next(
         self: Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<()>> {
-        std::task::Poll::Pending
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Message, ()>>> {
+        let mut wire = self.1.0.lock().unwrap();
+        match wire.0.pop_front() {
+            Some(message) => std::task::Poll::Ready(Some(Ok(message))),
+            None => {
+                wire.1 = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        }
     }
 }
 
@@ -657,18 +672,15 @@ fn accounts(count: u8) -> Source {
     })
 }
 
-/// Runs the link loop over the gate, returning how it ended.
-fn drive_gate(
-    gate: &Gate,
-    book: &Arc<Book>,
-    mut inbox: Inbox,
-) -> tokio::task::JoinHandle<(&'static str, Leases)> {
-    let (mut sink, source) = (gate.clone(), source(book.clone()));
+/// Runs a link session over the fake socket, returning how it ended.
+fn run(gate: &Gate, wire: &Wire, source: Source) -> tokio::task::JoinHandle<&'static str> {
+    let socket = Duplex(gate.clone(), wire.clone());
     tokio::spawn(async move {
         let mut leases = Leases::default();
         let gaps = Mutex::new(Gaps::default());
-        let end = drive(&mut sink, &mut inbox, &source, &mut leases, &gaps, TICK).await;
-        (end, leases)
+        Session::new(socket)
+            .drive(&source, &mut leases, &gaps, TICK)
+            .await
     })
 }
 
@@ -683,11 +695,10 @@ fn book() -> Arc<Book> {
 
 #[tokio::test(start_paused = true)]
 async fn pings_keep_going_while_a_slow_poll_reads_stores() {
-    let (gate, book) = (Gate::default(), book());
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
     *book.delay.lock().unwrap() = Duration::from_secs(40);
-    let (frames, inbox) = inbox();
-    let link = drive_gate(&gate, &book, inbox);
-    frames.send(text(interest(false, 120_000))).await.unwrap();
+    let link = run(&gate, &wire, source(book.clone()));
+    wire.tell(interest(false, 120_000));
     tokio::time::sleep(Duration::from_secs(31)).await;
     assert_eq!(
         book.reads.load(Ordering::Relaxed),
@@ -701,14 +712,12 @@ async fn pings_keep_going_while_a_slow_poll_reads_stores() {
 
 #[tokio::test(start_paused = true)]
 async fn a_held_write_ends_the_link_at_its_timeout() {
-    let (gate, book) = (Gate::default(), book());
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
     gate.set(true, false);
-    let (frames, inbox) = inbox();
     let started = Instant::now();
-    let link = drive_gate(&gate, &book, inbox);
-    frames.send(text(interest(false, 120_000))).await.unwrap();
-    let (end, _) = link.await.unwrap();
-    assert_eq!(end, "send failed");
+    let link = run(&gate, &wire, source(book));
+    wire.tell(interest(false, 120_000));
+    assert_eq!(link.await.unwrap(), "send failed");
     let took = started.elapsed();
     assert!(
         (SEND_TIMEOUT..SEND_TIMEOUT + Duration::from_secs(1)).contains(&took),
@@ -719,14 +728,12 @@ async fn a_held_write_ends_the_link_at_its_timeout() {
 
 #[tokio::test(start_paused = true)]
 async fn the_link_ends_45s_after_the_hub_was_last_heard_even_mid_poll() {
-    let (gate, book) = (Gate::default(), book());
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
     *book.delay.lock().unwrap() = Duration::from_secs(120);
-    let (frames, inbox) = inbox();
     let started = Instant::now();
-    let link = drive_gate(&gate, &book, inbox);
-    frames.send(text(interest(false, 120_000))).await.unwrap();
-    let (end, _) = link.await.unwrap();
-    assert_eq!(end, "hub silent");
+    let link = run(&gate, &wire, source(book));
+    wire.tell(interest(false, 120_000));
+    assert_eq!(link.await.unwrap(), "hub silent");
     let silent = started.elapsed();
     assert!(
         (Duration::from_secs(45)..Duration::from_secs(46)).contains(&silent),
@@ -738,52 +745,64 @@ async fn the_link_ends_45s_after_the_hub_was_last_heard_even_mid_poll() {
     );
 }
 
+/// At exactly 45 s the link is silent: a frame read then revives nothing, and a
+/// state frame due at that instant is not written.
 #[tokio::test(start_paused = true)]
-async fn silence_counts_from_when_a_frame_was_read_not_applied() {
-    let (gate, book) = (Gate::default(), book());
-    let (frames, inbox) = inbox();
-    let link = drive_gate(&gate, &book, inbox);
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    let read_long_ago = Instant::now() - Duration::from_secs(40);
-    frames.send(Inbound::Heard(read_long_ago)).await.unwrap();
-    let applied = Instant::now();
-    let (end, _) = link.await.unwrap();
-    assert_eq!(end, "hub silent");
-    let after = applied.elapsed();
+async fn silence_is_inclusive_at_the_deadline_even_with_a_write_due() {
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
+    let link = run(&gate, &wire, source(book));
+    let mut lease = interest(false, 120_000);
+    lease["cadenceMs"] = json!(45_000);
+    wire.tell(lease);
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    wire.heard();
+    assert_eq!(link.await.unwrap(), "hub silent");
+    assert_eq!(gate.states().len(), 1, "only the first frame, none at 45 s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_read_in_time_keeps_the_link_45s_from_its_receipt() {
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
+    let started = Instant::now();
+    let link = run(&gate, &wire, source(book));
+    tokio::time::sleep(Duration::from_secs(44)).await;
+    wire.heard();
+    tokio::time::sleep(Duration::from_secs(44)).await;
+    assert!(!link.is_finished(), "heard at 44 s: alive at 88 s");
+    assert_eq!(link.await.unwrap(), "hub silent");
+    let ended = started.elapsed();
     assert!(
-        after <= Duration::from_secs(6),
-        "no fresh 45 s from late processing: {after:?}"
+        (Duration::from_secs(89)..Duration::from_secs(90)).contains(&ended),
+        "{ended:?}"
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_withdrawal_while_the_socket_is_busy_stops_the_frame_it_would_send() {
-    let (gate, book) = (Gate::default(), book());
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
     gate.set(true, false);
-    let (frames, inbox) = inbox();
-    let link = drive_gate(&gate, &book, inbox);
-    frames.send(text(interest(true, 120_000))).await.unwrap();
+    let link = run(&gate, &wire, source(book));
+    wire.tell(interest(true, 120_000));
     tokio::time::sleep(Duration::from_millis(500)).await;
-    frames.send(text(interest(true, 0))).await.unwrap();
+    wire.tell(interest(true, 0));
     tokio::time::sleep(Duration::from_millis(100)).await;
     gate.set(false, false);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(
         gate.states().is_empty(),
-        "built only after the withdrawal: nothing to send"
+        "decided once the socket was ready, after the withdrawal: nothing to send"
     );
     link.abort();
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_t1_downgrade_while_the_socket_is_busy_sends_no_amounts() {
-    let (gate, book) = (Gate::default(), book());
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
     gate.set(true, false);
-    let (frames, inbox) = inbox();
-    let link = drive_gate(&gate, &book, inbox);
-    frames.send(text(interest(true, 120_000))).await.unwrap();
+    let link = run(&gate, &wire, source(book));
+    wire.tell(interest(true, 120_000));
     tokio::time::sleep(Duration::from_millis(500)).await;
-    frames.send(text(interest(false, 120_000))).await.unwrap();
+    wire.tell(interest(false, 120_000));
     tokio::time::sleep(Duration::from_millis(100)).await;
     gate.set(false, false);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -797,41 +816,129 @@ async fn a_t1_downgrade_while_the_socket_is_busy_sends_no_amounts() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_withdrawal_during_a_flush_leaves_no_history_so_a_new_watch_sends_at_once() {
-    let (gate, book) = (Gate::default(), book());
+async fn a_rewatch_during_a_flush_still_gets_its_first_frame_at_once() {
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
     gate.0.lock().unwrap().flush_delay = Duration::from_secs(2);
-    let (frames, inbox) = inbox();
-    let link = drive_gate(&gate, &book, inbox);
+    let link = run(&gate, &wire, source(book));
     let mut slow = interest(false, 120_000);
     slow["cadenceMs"] = json!(60_000);
-    frames.send(text(slow.clone())).await.unwrap();
+    wire.tell(slow.clone());
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(gate.states().len(), 1, "handed over, still flushing");
-    frames.send(text(interest(false, 0))).await.unwrap();
-    frames.send(text(slow)).await.unwrap();
+    wire.tell(interest(false, 0));
+    wire.tell(slow);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
         gate.states().len(),
         2,
-        "the rewatch during the flush sends at once, not 60 s later"
+        "the rewatch sends at once, not 60 s later"
     );
     link.abort();
 }
 
-#[tokio::test]
-async fn a_withdrawal_read_before_the_link_failed_outlives_it() {
-    let mut leases = Leases::default();
-    let gaps = Mutex::new(Gaps::default());
-    let lease: Interest = serde_json::from_value(interest(true, 120_000)).unwrap();
-    leases.apply(&lease, Instant::now());
-    let (frames, mut inbox) = inbox();
-    frames.send(text(interest(true, 0))).await.unwrap();
-    frames.send(Inbound::Ended("read ended")).await.unwrap();
-    inbox.salvage(&mut leases, &gaps);
+#[tokio::test(start_paused = true)]
+async fn pings_go_out_between_the_writes_of_a_long_batch() {
+    let (gate, wire) = (Gate::default(), Wire::default());
+    gate.0.lock().unwrap().flush_delay = Duration::from_secs(6);
+    let link = run(&gate, &wire, accounts(5));
+    let mut lease = interest(false, 120_000);
+    lease["cadenceMs"] = json!(3_600_000);
+    wire.tell(lease);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    wire.heard();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(gate.states().len() < 5, "still inside the batch");
     assert!(
-        leases.owners().is_empty(),
-        "the next link starts without the withdrawn lease"
+        gate.pings() >= 1,
+        "the 15 s ping went out between its writes"
     );
+    link.abort();
+}
+
+/// Hub frames arriving faster than they are applied never hold back a due
+/// ping, and a frame decided meanwhile still follows the latest terms.
+#[tokio::test(start_paused = true)]
+async fn sustained_hub_traffic_never_starves_pings_or_stales_a_decision() {
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
+    let link = run(&gate, &wire, source(book));
+    wire.tell(interest(true, 120_000));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    wire.tell(interest(false, 120_000));
+    let flood = {
+        let wire = wire.clone();
+        tokio::spawn(async move {
+            loop {
+                for _ in 0..(MAX_READS_PER_POLL * 4) {
+                    wire.heard();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(15_100)).await;
+    assert!(
+        gate.pings() >= 1,
+        "the 15 s ping went out on time under the flood"
+    );
+    let states = gate.states();
+    assert!(states.len() >= 2);
+    assert!(
+        states[1..]
+            .iter()
+            .all(|state| state["envelope"].get("t1").is_none()),
+        "every frame after the downgrade was decided under it"
+    );
+    flood.abort();
+    link.abort();
+}
+
+/// The production adapter: tokio-tungstenite over a tiny in-memory pipe, so a
+/// frame really blocks while the hub is not reading, and the hub's downgrade
+/// really arrives through the socket's read half meanwhile.
+#[tokio::test(start_paused = true)]
+async fn through_the_real_socket_adapter_a_downgrade_read_while_blocked_wins() {
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let (near, far) = tokio::io::duplex(256);
+    let box_side = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+    let mut hub = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+    let book = book();
+    let source = source(book);
+    let link = tokio::spawn(async move {
+        let mut leases = Leases::default();
+        let gaps = Mutex::new(Gaps::default());
+        Session::new(box_side)
+            .drive(&source, &mut leases, &gaps, TICK)
+            .await
+    });
+    hub.send(Message::text(interest(true, 120_000).to_string()))
+        .await
+        .unwrap();
+    // The first frame outgrows the pipe: its flush blocks until the hub reads.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    hub.send(Message::text(interest(false, 120_000).to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut states = Vec::new();
+    while states.len() < 2 {
+        let message = tokio::time::timeout(Duration::from_secs(3), hub.next())
+            .await
+            .expect("a frame")
+            .expect("open")
+            .expect("readable");
+        if let Message::Text(text) = message {
+            states.push(serde_json::from_str::<Value>(text.as_str()).unwrap());
+        }
+    }
+    assert!(
+        states[0]["envelope"].get("t1").is_some(),
+        "the first frame was committed before the downgrade"
+    );
+    assert!(
+        states[1]["envelope"].get("t1").is_none(),
+        "the next was decided after the downgrade it read while blocked"
+    );
+    link.abort();
 }
 
 fn grant(registry: &crate::accounts::Registry, epoch: u64) {
@@ -893,80 +1000,6 @@ async fn a_resident_from_a_retired_grant_is_not_current_under_a_new_one() {
         new_resident.lease_current(),
         "a resident registered under it is current"
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_frame_read_after_the_hub_fell_silent_ends_the_link() {
-    let (gate, book) = (Gate::default(), book());
-    let (frames, inbox) = inbox();
-    let started = Instant::now();
-    let link = drive_gate(&gate, &book, inbox);
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    frames
-        .send(Inbound::Heard(started + Duration::from_secs(46)))
-        .await
-        .unwrap();
-    let (end, _) = link.await.unwrap();
-    assert_eq!(
-        end, "hub silent",
-        "read past its deadline, it revives nothing"
-    );
-    assert!(started.elapsed() < Duration::from_secs(11));
-}
-
-/// Through the real split write half, over a socket still busy with an earlier
-/// frame: the split sink's own slot is empty, but the frame is decided only
-/// once the socket drained, so a downgrade read meanwhile wins.
-#[tokio::test(start_paused = true)]
-async fn through_a_real_split_sink_a_downgrade_read_while_the_socket_was_busy_wins() {
-    let (gate, book) = (Gate::default(), book());
-    gate.set(true, true);
-    let (mut sink, _read) = futures_util::StreamExt::split(Duplex(gate.clone()));
-    let (frames, mut inbox) = inbox();
-    let source = source(book.clone());
-    let link = tokio::spawn(async move {
-        let mut leases = Leases::default();
-        let gaps = Mutex::new(Gaps::default());
-        drive(&mut sink, &mut inbox, &source, &mut leases, &gaps, TICK).await
-    });
-    frames.send(text(interest(true, 120_000))).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    frames.send(text(interest(false, 120_000))).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    gate.set(false, false);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let states = gate.states();
-    assert!(!states.is_empty());
-    assert!(
-        states[0]["envelope"].get("t1").is_none(),
-        "nothing was staged under the old T1 terms"
-    );
-    link.abort();
-}
-
-#[tokio::test(start_paused = true)]
-async fn pings_go_out_between_the_writes_of_a_long_batch() {
-    let gate = Gate::default();
-    gate.0.lock().unwrap().flush_delay = Duration::from_secs(6);
-    let (frames, mut inbox) = inbox();
-    let (mut sink, source) = (gate.clone(), accounts(5));
-    let link = tokio::spawn(async move {
-        let mut leases = Leases::default();
-        let gaps = Mutex::new(Gaps::default());
-        drive(&mut sink, &mut inbox, &source, &mut leases, &gaps, TICK).await
-    });
-    let mut lease = interest(false, 120_000);
-    lease["cadenceMs"] = json!(3_600_000);
-    frames.send(text(lease)).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(20)).await;
-    frames.send(Inbound::Heard(Instant::now())).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(gate.states().len() < 5, "still inside the batch");
-    assert!(
-        gate.pings() >= 1,
-        "the 15 s ping went out between its writes"
-    );
-    link.abort();
 }
 
 /// Shadow (unenforced) leases: `Permit::allowed` stays true across an owner
