@@ -5155,3 +5155,18 @@ Rule 17 restores the 10 KiB reserve with KiB rounding.
 | module | measured B | cap before | rule-17 target | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | hyperliquid | 2635882 | 2632704 | 2647040 | 2647040 | 11158 |
+
+## 2026-12-17 — TEAL-81 orders refresh scope tracking (#4386)
+
+Rust SDK run 49942907029 sealed the Bybit family at merge source
+`f201f64353049071316a8a8fd2424a23bba7ae27` for PR head
+`598bd854a0a8b2bff69725f0dbff03283bfa6bbe`. Both the family job
+153936362958 and replay measurement job 153936363556 hit the same ceiling.
+The web and Node artifacts both measure 2,932,371 B and have SHA-256
+`3dfe9302513b530aeeff510a56babb77497f088138100c6d700c45152d976744`.
+This build includes the refresh scope accounting for disjoint pending asks.
+Rule 17 restores the 10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bybit | 2932371 | 2931712 | 2942976 | 2942976 | 10605 |
