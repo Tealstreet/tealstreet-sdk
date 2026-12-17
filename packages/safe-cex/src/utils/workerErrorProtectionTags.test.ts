@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 
 import { workerErrorProtectionTags } from './workerErrorProtectionTags';
@@ -66,5 +67,50 @@ describe('workerErrorProtectionTags', () => {
       },
     });
     expect(workerErrorProtectionTags(error)).toEqual({ worker_error_unprotected: true });
+  });
+
+  describe('Bybit leverage risk-limit refusal', () => {
+    const rejection = { kind: 'rejected', outcome: 'rejected', venueCode: '110013' } as const;
+    const message = 'cannot set leverage [6600] gt maxLeverage [5000] by risk limit';
+    const row = { index: 0, status: 'notSent', error: { ...rejection, message } } as const;
+    const nativeError = (changes: Record<string, unknown> = {}) =>
+      Object.assign(new Error(message), { ...rejection, command: 'setLeverage', elements: [row], ...changes });
+
+    it('preserves explicit no-effect proof through a worker clone while retaining the journal fact', async () => {
+      const { ExchangeError } = await import('@tealstreet/safe-cex-wasm/host');
+      const error = Object.assign(new ExchangeError(message, { ...rejection, message, elements: [row] }), {
+        command: 'setLeverage',
+      });
+      const packet = structuredClone({ error, tags: workerErrorProtectionTags(error) });
+      expect(packet.error.message).toBe(message);
+      expect(packet.error).not.toHaveProperty('elements');
+      expect(error.elements).toEqual([row]);
+      expect(packet.tags).toEqual({ worker_error_partial: true, worker_error_leverage_no_effect: true });
+    });
+
+    it.each([
+      { command: 'placeOrders' },
+      { kind: 'internal' },
+      { venueCode: '110043' },
+      { outcome: 'unknown' },
+      { protection: 'restored' },
+      { partialOrderIds: ['synthetic-id'] },
+      { partialOrderCount: 1 },
+      { elements: [] },
+      { elements: [{ ...row, error: undefined }] },
+      { elements: [{ ...row, error: { ...row.error, outcome: 'unknown' } }] },
+      { elements: [{ ...row, error: { ...row.error, partial: { orderIds: ['synthetic-id'] } } }] },
+      { elements: [{ ...row, error: { ...row.error, elements: [{ status: 'unknown' }] } }] },
+      { elements: [{ ...row, error: { ...row.error, protection: 'restored' } }] },
+      { elements: [{ ...row, status: 'unknown' }] },
+      { elements: [{ ...row, status: 'applied' }] },
+      { elements: [row, { index: 1, status: 'applied', effect: 'settings' }] },
+    ])('retains conservative reporting without no-effect proof for %j', (changes) => {
+      const tags = workerErrorProtectionTags(nativeError(changes));
+      expect(tags).not.toHaveProperty('worker_error_leverage_no_effect');
+      if (!('elements' in changes) || (Array.isArray(changes.elements) && changes.elements.length > 0)) {
+        expect(tags).toHaveProperty('worker_error_partial', true);
+      }
+    });
   });
 });

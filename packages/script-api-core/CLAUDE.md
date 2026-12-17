@@ -291,14 +291,20 @@ before)`; an unbounded trade bounds nothing, so there only an amend that
   the last stop (review A of #4216, seed 2,100,001 run 2,516, long: a whole
   stop at 60,059 past the market, `far` moved 57,465 → 57,599 across a
   reservation resting at 57,548.5 takes the venue from 6.87 to unbounded), so
-  it keeps the gap's refusal. Refusing every crossing edit over-refuses: with
-  no model, crossing is the only stranding signal provable. In a 2,000-run
-  sample of seed 2,100,001, 8 of the 10 crossing edits this check refused would
-  have raised no venue worst case (review A of #4216). TEAL-512 narrows this
-  once the model covers these books. A smaller stop, or a stop-limit whose kept limit
-  is worse than a market exit at the new trigger, is not closer. A known
-  model's closer refusals (`beyondLastStop`, `exceedsMaxLoss`, TEAL-485) are
-  unchanged (TEAL-512). Cancels never reach the gate, so they are always
+  it keeps the gap's refusal unless the exact listing proves the crossing safe.
+  TEAL-695 lists an immediate stop beside indivisible at-once fills: stops may
+  fire before, between or after those fills, preserving each world's fixed
+  relative fill order. It compares the same kept entries, bracket scopes and
+  flat-drop behavior before and after. At-once fills that can split, unread
+  brackets and multi-term reservations remain outside this proof. A smaller
+  stop, or a stop-limit whose kept limit is worse than a market exit at the new
+  trigger, still needs the model. Known-model closer refusals (`beyondLastStop`,
+  `exceedsMaxLoss`) also pass when the exact listing clears them. For same-size
+  closer edits it now includes independent resting reservations at one known
+  set of terms, with a known bracket or known absence of one; shared order/send
+  identities, older terms and possible unheard fills remain unlisted. A bounded
+  proof suppresses the strict walk's spurious unbounded warning on that edit.
+  Cancels never reach the gate, so they are always
   admitted; reduce-only closes pass as `reducing`. An opening that fills at
   once beside a stop past the market still refuses `pastMarket`; one that rests
   on the loss side with its own stop, where nothing else fills at once, fills

@@ -10,7 +10,7 @@ use safe_cex_num::{
 
 use super::auto_stop::auto_stop_opening;
 use super::decide::decide_with_bracket;
-use super::exact::exact_venue_worlds;
+use super::exact::{ExactOptions, exact_venue_worlds};
 use super::exposure::{
     conversion_ready, costs_ready, entry_side_of, model_trade, side_position, valid_price,
 };
@@ -224,7 +224,8 @@ pub(crate) fn listed_committed_loss(
             None => return model.committed_loss,
         },
     };
-    let Some(exact) = exact_venue_worlds(&landed, side, policy, position, None, None, None) else {
+    let Some(exact) = exact_venue_worlds(&landed, side, policy, position, ExactOptions::default())
+    else {
         return model.committed_loss;
     };
     if exact.worlds.is_empty() {

@@ -5,7 +5,9 @@ use super::decide::{
     describe_entry, listed, not_enforced_market, per_side, refusal_message, unbounded_trade_warning,
 };
 use super::entry_stop::*;
-use super::exact::{ExactBudget, ExactScope, ExactWorld, affine_most, exact_venue_worlds};
+use super::exact::{
+    ExactBudget, ExactOptions, ExactScope, ExactWorld, affine_most, exact_venue_worlds,
+};
 use super::exposure::{
     WORKING_STOP, conversion_ready, costs_ready, covers_every_entry, entry_side_of,
     is_working_opening_order, model_trade, side_position, valid_price, valid_size,
@@ -480,18 +482,24 @@ fn exactly_admits(book: &Book, side: PositionSide, edit: &StopEdit, budget: &Exa
         side,
         policy,
         &position,
-        Some(&stop_override(edit, true, edit.from_price)),
-        None,
-        Some(budget),
+        ExactOptions {
+            stop_override: Some(&stop_override(edit, true, edit.from_price)),
+            budget: Some(budget),
+            closer_terms: same_size_closer(side, edit),
+            ..ExactOptions::default()
+        },
     );
     let now = exact_venue_worlds(
         book,
         side,
         policy,
         &position,
-        Some(&stop_override(edit, false, edit.to_price)),
-        None,
-        Some(budget),
+        ExactOptions {
+            stop_override: Some(&stop_override(edit, false, edit.to_price)),
+            budget: Some(budget),
+            closer_terms: same_size_closer(side, edit),
+            ..ExactOptions::default()
+        },
     );
     let Some(now) = now else {
         return false;
@@ -1844,7 +1852,22 @@ fn with_fallback(
     {
         return allow();
     }
+    if matches!(&decision, StopEditDecision::Refuse(refuse) if refuse.reason == StopEditRefusal::PastMarket)
+        && same_size_closer(side, edit)
+        && exactly_admits(book, side, edit, &ExactBudget::fresh())
+    {
+        return allow();
+    }
     decision
+}
+
+fn same_size_closer(side: PositionSide, edit: &StopEdit) -> bool {
+    size_change(edit) == SizeChange::Same
+        && if side == PositionSide::Long {
+            edit.to_price > edit.from_price
+        } else {
+            edit.to_price < edit.from_price
+        }
 }
 
 /// Judge a stop edit from its captured old and new terms, and append the same warning as the budget.
@@ -1894,6 +1917,28 @@ pub fn decide_stop_edit(
             ..ModelOptions::default()
         },
     );
+    if model.unknown.is_none()
+        && !model.committed_loss.is_finite()
+        && matches!(decision, StopEditDecision::Allow(_))
+        && same_size_closer(side, edit)
+    {
+        let exact = exact_venue_worlds(
+            book,
+            side,
+            policy,
+            &position,
+            ExactOptions {
+                stop_override: Some(&stop),
+                closer_terms: true,
+                ..ExactOptions::default()
+            },
+        );
+        if exact.is_some_and(|exact| {
+            !exact.worlds.is_empty() && exact.worlds.iter().all(|world| world.loss.is_finite())
+        }) {
+            return decision;
+        }
+    }
     if model.unknown.is_none()
         && listed_committed_loss(book, side, policy, &position, &model, Some(&stop)).is_finite()
     {
