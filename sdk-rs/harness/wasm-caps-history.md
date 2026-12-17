@@ -5229,3 +5229,15 @@ master `608601a13d`). Rule 17 restores the 10 KiB reserve with KiB rounding.
 | kucoinspot | 2857987 | 2856960 | 2869248 | **2869248** (+12288) | 11261 |
 | txflow | 2411537 | 2409472 | 2422784 | **2422784** (+13312) | 11247 |
 | woo | 3127727 | 3126272 | 3138560 | **3138560** (+12288) | 10833 |
+
+## 2026-12-17 — TEAL-81 combined replay budget (#4386)
+
+Rust SDK run 49959554336, combined jobs 153992132616 and 153992132720, measured
+19,815,864 B for web and Node at PR head `47e318fd10`. The sealed SHA-256
+was `21b48599c2b41b9876dda17470386220b104d38b6800d377e1ea11170904b5f2`.
+The artifact exceeded the existing cap by 2,488 B. Rule 17 restores the
+10 KiB reserve with KiB rounding.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 19815864 | 19813376 | 19826688 | 19826688 | 10824 |
