@@ -18,15 +18,18 @@ const ID_OVERFLOW: &str = " [truncated IDs: reconcile remaining identities throu
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResponseProof {
     NativeCodec,
-    Unproven(ErrorKind, ErrorCause),
+    Unproven(ErrorKind, Option<ErrorCause>),
 }
 
 impl ResponseProof {
     pub(crate) fn from_status(status: u16) -> Self {
         match status {
-            408 => Self::Unproven(ErrorKind::Timeout, ErrorCause::WriteHttp4xx),
-            429 => Self::Unproven(ErrorKind::RateLimited, ErrorCause::WriteHttp4xx),
-            500.. => Self::Unproven(ErrorKind::VenueUnavailable, ErrorCause::WriteHttp5xx),
+            408 => Self::Unproven(ErrorKind::Timeout, Some(ErrorCause::WriteHttp4xx)),
+            429 => Self::Unproven(ErrorKind::RateLimited, Some(ErrorCause::WriteHttp4xx)),
+            500.. => Self::Unproven(
+                ErrorKind::VenueUnavailable,
+                ErrorCause::unproven_write_http(status),
+            ),
             _ => Self::NativeCodec,
         }
     }
@@ -34,12 +37,13 @@ impl ResponseProof {
     pub(crate) fn error(self) -> Option<VenueError> {
         match self {
             Self::NativeCodec => None,
-            Self::Unproven(kind, cause) => Some(
-                VenueError::new(crate::UNKNOWN_HTTP_OUTCOME_TEXT)
+            Self::Unproven(kind, cause) => {
+                let mut error = VenueError::new(crate::UNKNOWN_HTTP_OUTCOME_TEXT)
                     .kind(kind)
-                    .outcome(Outcome::Unknown)
-                    .cause_code(cause),
-            ),
+                    .outcome(Outcome::Unknown);
+                error.cause_code = cause;
+                Some(error)
+            }
         }
     }
 }
@@ -348,6 +352,9 @@ mod write_plan_tests {
             assert_eq!(wire["outcome"], "unknown");
             assert_eq!(wire["causeCode"], cause);
         }
+        let outside_http_range = ResponseProof::from_status(600).error().unwrap();
+        assert_eq!(outside_http_range.outcome, Some(Outcome::Unknown));
+        assert_eq!(outside_http_range.cause_code, None);
         assert!(ResponseProof::from_status(400).error().is_none());
     }
 

@@ -4389,19 +4389,10 @@ impl crate::engine::CoreCx<'_> {
             Err(error) => {
                 let mut error = error.with_ip_whitelist_hint();
                 error.clear_unsafe_protective_refusal();
-                if error.outcome == Some(crate::Outcome::Unknown) && error.cause_code.is_none() {
-                    error.cause_code = match engine_unknown {
-                        Some(source) if source.status.is_some() => source
-                            .status
-                            .filter(|status| matches!(status, 408 | 429 | 500..=599))
-                            .and_then(crate::ErrorCause::unproven_write_http),
-                        Some(source) if !source.journal => {
-                            Some(crate::ErrorCause::interrupted_write(
-                                error.kind.unwrap_or(crate::ErrorKind::Network),
-                            ))
-                        }
-                        _ => None,
-                    };
+                if error.outcome == Some(crate::Outcome::Unknown) {
+                    error.cause_code = engine_unknown
+                        .and_then(|source| source.cause)
+                        .or(error.cause_code);
                 }
                 if error
                     .cause_code
@@ -6784,10 +6775,11 @@ impl<V: Venue> Engine<V> {
                 )),
             );
             if recorded.is_ok() && released_unknown {
+                let cause = crate::ErrorCause::interrupted_write(self.io.core.http_failure_kind);
                 self.io
                     .core
                     .request_contexts
-                    .remember_engine_unknown(delivery, None);
+                    .remember_engine_unknown(delivery, None, Some(cause));
             }
         }
         if let Some(delivery) = delivery.as_ref() {

@@ -1458,6 +1458,11 @@ fn failed_without_write(e: &mut TestEngine, command: u32) -> (String, bool) {
     (error, wrote)
 }
 fn fallback_to_replacement(e: &mut TestEngine, command: u32) -> safe_cex_engine::HttpRequest {
+    let actions = fallback_to_replacement_actions(e, command);
+    after_failure_writes(&actions)[0].clone()
+}
+
+fn fallback_to_replacement_actions(e: &mut TestEngine, command: u32) -> Vec<Action> {
     e.handle(
         1.0,
         Event::Command(Command::AmendOrder {
@@ -1479,7 +1484,7 @@ fn fallback_to_replacement(e: &mut TestEngine, command: u32) -> safe_cex_engine:
         cancel.id,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
-    requests(e).remove(0)
+    safe_cex_engine::test_support::prepared_actions(e, 100.0)
 }
 
 #[test]
@@ -1822,6 +1827,37 @@ fn unknown_fallback_replacement_http503_keeps_engine_sealed_wording() {
     assert_eq!(
         failures[0].message,
         "Bitunix couldn’t confirm this change.\nContext: This order change wasn’t confirmed because a later request didn’t complete. Check your open orders before trying again."
+    );
+}
+
+#[test]
+fn replacement_timeout_retains_original_refusal_kind_but_uses_attempt_cause() {
+    let (mut e, _) = startup();
+    let actions = fallback_to_replacement_actions(&mut e, 1108);
+    assert_eq!(after_failure_writes(&actions).len(), 1);
+    for action in actions {
+        if let Action::SetTimer { timer, at_ms } = action
+            && (20_000.0..=20_100.0).contains(&at_ms)
+        {
+            e.handle(at_ms, Event::TimerFired { timer });
+        }
+    }
+    let actions = after_failure_actions(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed {
+                command: 1108,
+                error,
+            }) => Some(error),
+            _ => None,
+        })
+        .expect("released replacement timed out");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::WriteTimeout)
     );
 }
 

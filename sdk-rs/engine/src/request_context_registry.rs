@@ -471,7 +471,12 @@ impl ContextRegistry {
     }
 
     /// Retain the first engine-owned failure until this owner generation seals.
-    pub(super) fn remember_engine_unknown(&mut self, delivery: &Delivery, status: Option<u16>) {
+    pub(super) fn remember_engine_unknown(
+        &mut self,
+        delivery: &Delivery,
+        status: Option<u16>,
+        cause: Option<crate::ErrorCause>,
+    ) {
         if let Some(owner) = self.owner_entry_mut(delivery.context.owner()) {
             owner
                 .engine_unknown
@@ -479,6 +484,7 @@ impl ContextRegistry {
                     request: delivery.attempt.request,
                     status,
                     journal: false,
+                    cause,
                     projected: false,
                 });
         }

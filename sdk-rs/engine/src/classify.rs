@@ -401,6 +401,14 @@ impl Fact {
         self
     }
 
+    /// Attach a closed diagnostic to an already unproven reply.
+    pub fn with_unknown_cause(mut self, cause: Option<crate::ErrorCause>) -> Self {
+        if matches!(self.verdict, Verdict::Unknown(_)) {
+            self.error.cause_code = cause;
+        }
+        self
+    }
+
     /// Native order IDs this reply carried: reconciliation evidence only.
     pub fn with_order_ids(mut self, order_ids: &[String]) -> Self {
         self.error = self.error.partial_ids(order_ids);
