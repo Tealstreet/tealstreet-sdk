@@ -95,7 +95,7 @@ params, and the English default, so a host translates them as the web does today
 ### Auto SL add sizing
 
 For an add to an open position, Auto SL caps size using a stop at least
-`minStopDistancePercent` away from the current reference price. The field is
+`minStopDistancePct` away from the current reference price. The field is
 optional in enforced risk settings and in governed account overrides. Missing
 or invalid overrides inherit the global setting, and the effective default is
 0.5%. Values must be greater than zero and less than 100. When the floor falls

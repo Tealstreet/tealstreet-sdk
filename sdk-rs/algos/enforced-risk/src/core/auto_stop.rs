@@ -378,11 +378,11 @@ pub(crate) fn search_auto_stop(
     };
     let entry_bound = first_tick_past(deepest, tick, is_long);
     let past = |at: f64, bound: f64| if is_long { at < bound } else { at > bound };
-    let near = match candidate
+    let floor = candidate
         .is_some()
         .then(|| add_stop_floor(book, side))
-        .flatten()
-    {
+        .flatten();
+    let near = match floor {
         Some((floor, _)) if past(floor, entry_bound) => {
             if !valid_price(Some(floor)) {
                 return SearchedAutoStop::none(Reason::NoFit);
@@ -391,6 +391,52 @@ pub(crate) fn search_auto_stop(
         }
         _ => entry_bound,
     };
+    let liquidation = match (&candidate, options.liquidation_price) {
+        (Some(candidate), Some(liquidation)) if open && valid_price(Some(liquidation)) => Some(
+            liquidation_after(book, candidate, &position, liquidation, is_long),
+        ),
+        _ => options.liquidation_price,
+    };
+    let liquidation_bound =
+        liquidation
+            .filter(|&at| open && valid_price(Some(at)))
+            .map(|liquidation| {
+                let buffer = options
+                    .liquidation_buffer_bps
+                    .unwrap_or(DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS)
+                    / 10_000.0;
+                // the nearest tick that stays the buffer short of liquidation, toward the market
+                if is_long {
+                    round_up_to_multiple(liquidation * (1.0 + buffer), tick)
+                } else {
+                    round_down_to_multiple(liquidation * (1.0 - buffer), tick)
+                }
+            });
+    // Sentry F9H: a max loss larger than the trade can lose sends the search to its far bound, which
+    // every venue refuses; an entry resting past the band needs its stop one tick past the deepest.
+    let learned = book
+        .auto_stop_max_adverse_move_bps
+        .and_then(|bps| if is_long { bps.long } else { bps.short });
+    let band = auto_stop_venue_band(reference, tick, is_long, learned);
+    let band_bound = if past(entry_bound, band) {
+        entry_bound
+    } else {
+        band
+    };
+    let at_floor = floor.is_some_and(|(price, _)| price == near);
+    if at_floor {
+        if past(near, band_bound) {
+            return SearchedAutoStop::none(Reason::NoFit);
+        }
+        if let Some(bound) = liquidation_bound
+            && past(near, bound)
+        {
+            return SearchedAutoStop::None {
+                reason: Reason::Liquidation,
+                nearest: (!past(entry_bound, bound)).then_some(near),
+            };
+        }
+    }
     // rounded toward the market, so the far bound is itself a tick
     let far = if is_long {
         tick
@@ -405,50 +451,20 @@ pub(crate) fn search_auto_stop(
     let Some(found) = found else {
         return failed(near);
     };
-    let mut price = if near != entry_bound && past(near, found) {
+    let mut price = if at_floor && past(near, found) {
         near
     } else {
         found
     };
     let mut clamped_by_liquidation = false;
-    let liquidation = match (&candidate, options.liquidation_price) {
-        (Some(candidate), Some(liquidation)) if open && valid_price(Some(liquidation)) => Some(
-            liquidation_after(book, candidate, &position, liquidation, is_long),
-        ),
-        _ => options.liquidation_price,
-    };
-    if let Some(liquidation) = liquidation.filter(|&at| open && valid_price(Some(at))) {
-        let buffer = options
-            .liquidation_buffer_bps
-            .unwrap_or(DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS)
-            / 10_000.0;
-        // the nearest tick that stays the buffer short of liquidation, toward the market
-        let bound = if is_long {
-            round_up_to_multiple(liquidation * (1.0 + buffer), tick)
-        } else {
-            round_down_to_multiple(liquidation * (1.0 - buffer), tick)
-        };
-        if past(price, bound) {
-            if past(near, bound) {
-                return SearchedAutoStop::none(Reason::Liquidation);
-            }
-            price = bound;
-            clamped_by_liquidation = true;
+    if let Some(bound) = liquidation_bound
+        && past(price, bound)
+    {
+        if past(near, bound) {
+            return SearchedAutoStop::none(Reason::Liquidation);
         }
-    }
-    // Sentry F9H: a max loss larger than the trade can lose sends the search to its far bound, which
-    // every venue refuses; an entry resting past the band needs its stop one tick past the deepest.
-    let learned = book
-        .auto_stop_max_adverse_move_bps
-        .and_then(|bps| if is_long { bps.long } else { bps.short });
-    let band = auto_stop_venue_band(reference, tick, is_long, learned);
-    let band_bound = if past(entry_bound, band) {
-        entry_bound
-    } else {
-        band
-    };
-    if past(near, band_bound) {
-        return SearchedAutoStop::none(Reason::NoFit);
+        price = bound;
+        clamped_by_liquidation = true;
     }
     let mut clamped_by_venue_band = false;
     if past(price, band_bound) {
@@ -825,8 +841,8 @@ pub fn auto_stop_opening(
         match &raw {
             SearchedAutoStop::Refused(refused) => AutoStopOpening::Refused(refused.clone()),
             SearchedAutoStop::None {
+                reason: AutoStopNoneReason::NoFit,
                 nearest: Some(nearest),
-                ..
             } => AutoStopOpening::Refused(AutoStopRefused {
                 price: *nearest,
                 reason: Refusal::ExceedsMaxLoss,
@@ -841,8 +857,15 @@ pub fn auto_stop_opening(
     if whole_reason == Some(AutoStopNoneReason::PastMaxLoss) && closing > 0.0 {
         return close_only();
     }
-    // a trade past its max loss fits no size, so it is not searched
-    if whole_reason != Some(AutoStopNoneReason::NoFit) {
+    // A candidate can move liquidation across the floor. Smaller adds change that bound.
+    let liquidation_limits_floor = matches!(
+        raw,
+        SearchedAutoStop::None {
+            reason: AutoStopNoneReason::Liquidation,
+            nearest: Some(_),
+        }
+    );
+    if whole_reason != Some(AutoStopNoneReason::NoFit) && !liquidation_limits_floor {
         return whole;
     }
     let lot_step = match book.lot_step {

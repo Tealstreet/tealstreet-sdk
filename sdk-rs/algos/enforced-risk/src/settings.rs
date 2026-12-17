@@ -111,7 +111,7 @@ pub enum AccountOverride {
         max_loss: MaxLoss,
         #[serde(
             default,
-            rename = "minStopDistancePercent",
+            rename = "minStopDistancePct",
             skip_serializing_if = "Option::is_none"
         )]
         min_stop_distance_percent: Option<f64>,
@@ -134,7 +134,11 @@ pub struct ModeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_loss_by_kind: Option<MaxLossByKind>,
     pub buffer_bps: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "minStopDistancePct",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_stop_distance_percent: Option<f64>,
     pub account_overrides: BTreeMap<String, AccountOverride>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -175,7 +179,11 @@ pub enum AccountPolicy {
 pub struct EnforcedPolicy {
     pub max_loss: MaxLoss,
     pub buffer_bps: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "minStopDistancePct",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_stop_distance_percent: Option<f64>,
 }
 
@@ -320,7 +328,7 @@ fn parse_override(raw: &Value) -> Option<AccountOverride> {
     let remembered = max_loss_by_kind.len() > 1;
     Some(AccountOverride::Governed {
         max_loss,
-        min_stop_distance_percent: number(raw.get("minStopDistancePercent"))
+        min_stop_distance_percent: number(raw.get("minStopDistancePct"))
             .filter(valid_min_stop_distance),
         max_loss_by_kind: remembered.then_some(max_loss_by_kind),
     })
@@ -359,7 +367,7 @@ pub fn with_enforced_risk_defaults(raw: &Value) -> ModeSettings {
         max_loss_by_kind: Some(max_loss_by_kind),
         buffer_bps,
         account_overrides,
-        min_stop_distance_percent: number(raw.get("minStopDistancePercent"))
+        min_stop_distance_percent: number(raw.get("minStopDistancePct"))
             .filter(valid_min_stop_distance),
         auto_stop_loss: raw.get("autoStopLoss") == Some(&Value::Bool(true)),
     }
@@ -454,21 +462,21 @@ mod tests {
         assert!(
             serde_json::to_value(&legacy)
                 .unwrap()
-                .get("minStopDistancePercent")
+                .get("minStopDistancePct")
                 .is_none()
         );
         let configured = with_enforced_risk_defaults(&json!({
             "enabled": true,
-            "minStopDistancePercent": 0.75,
+            "minStopDistancePct": 0.75,
             "accountOverrides": {
-                "custom": {"maxLoss": {"kind": "amount", "value": 100}, "minStopDistancePercent": 1.5},
-                "invalid": {"maxLoss": {"kind": "amount", "value": 100}, "minStopDistancePercent": 0}
+                "custom": {"maxLoss": {"kind": "amount", "value": 100}, "minStopDistancePct": 1.5},
+                "invalid": {"maxLoss": {"kind": "amount", "value": 100}, "minStopDistancePct": 0}
             }
         }));
         assert_eq!(percent(&configured, "default"), 0.75);
         assert_eq!(percent(&configured, "custom"), 1.5);
         assert_eq!(
-            serde_json::to_value(&configured).unwrap()["accountOverrides"]["custom"]["minStopDistancePercent"],
+            serde_json::to_value(&configured).unwrap()["accountOverrides"]["custom"]["minStopDistancePct"],
             json!(1.5)
         );
         assert_eq!(percent(&configured, "invalid"), 0.75);
