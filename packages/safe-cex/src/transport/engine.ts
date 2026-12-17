@@ -1173,7 +1173,7 @@ const httpTransport = (
             headers: wireHeaders(headers),
             timeoutMs: remaining(),
             signal,
-            onHttpHandoff: () => { httpHandedOff = true; },
+            ...(admission ? { onHttpHandoff: () => { httpHandedOff = true; } } : {}),
           };
           if (intent === undefined) delete network.timeoutMs;
           let send: () => Promise<HttpResponse>;
