@@ -116,16 +116,15 @@ impl Source {
                 previous.map(|p| (&p.sl_type, p.sl_reference_seq)),
             ),
         ] {
-            if price <= 0.0 {
-                continue;
-            }
-            if kind.is_empty() {
-                if let Some((known, known_seq)) = prior {
-                    kind.clone_from(known);
-                    *revision = known_seq;
+            if !kind.is_empty() {
+                if *revision == 0 {
+                    *revision = seq;
                 }
-            } else if *revision == 0 {
-                *revision = seq;
+            } else if price > 0.0
+                && let Some((known, known_seq)) = prior
+            {
+                kind.clone_from(known);
+                *revision = known_seq;
             }
         }
     }
@@ -264,7 +263,7 @@ pub(crate) struct Account {
     pub(crate) source_written: HashMap<String, u64>,
     fills: HashMap<String, ExecutionPrefix>,
     fill_order: VecDeque<String>,
-    terminal: HashSet<String>,
+    pub(crate) terminal: HashSet<String>,
     terminal_order: VecDeque<String>,
     tick: Option<TimerId>,
     debounce: Option<TimerId>,
@@ -2468,6 +2467,24 @@ impl Blofin {
                                         });
                                     }
                                 }
+                            }
+                            if !source.tpsl_id.is_empty() {
+                                for suffix in ["take_profit", "stop_loss"] {
+                                    let sibling_id = format!("{}__{suffix}", source.tpsl_id);
+                                    if sibling_id != order.id
+                                        && let Some(sibling) =
+                                            self.account.sources.get_mut(&sibling_id)
+                                        && sibling.inst_id == source.inst_id
+                                        && sibling.tpsl_id == source.tpsl_id
+                                    {
+                                        sibling.absorb_newer_references(&source);
+                                        source.absorb_newer_references(sibling);
+                                        cx.store.update_order(&sibling_id, |order| {
+                                            sibling.publish_references(order)
+                                        });
+                                    }
+                                }
+                                source.publish_references(&mut order);
                             }
                             self.account.amend_fences.remove(&order.id);
                             self.account.source_writes += 1;

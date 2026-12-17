@@ -343,11 +343,14 @@ struct AmendCheck {
 }
 impl AmendCheck {
     fn names_source(&self, source: &crate::account::Source) -> bool {
+        if source.inst_id != self.inst_id {
+            return false;
+        }
         let id = self.key.1.as_str();
         match self.key.0 {
             "tpslId" => source.tpsl_id == id,
             "algoId" => source.algo_id == id,
-            _ => source.order_id == id,
+            _ => source.order_id == id && source.tpsl_id.is_empty() && source.algo_id.is_empty(),
         }
     }
 }
@@ -2038,13 +2041,9 @@ impl Blofin {
         // source. A source not reading this edit's trigger is newer than the proof if it
         // reads otherwise than planned, or was written since (an edit back to it).
         if let Some((sl, observed, trigger)) = check.leg {
-            let (key, id) = (check.key.0, check.key.1.as_str());
             let account = &self.account;
             if account.sources.iter().any(|(store_id, source)| {
-                let named = match key {
-                    "tpslId" => source.tpsl_id == id,
-                    _ => source.order_id == id,
-                };
+                let named = check.names_source(source);
                 let slot = if sl { source.sl } else { source.tp };
                 let written = account
                     .source_written
@@ -2101,15 +2100,11 @@ impl Blofin {
         }
         // The next edit reads its sibling trigger back from these sources.
         if let Some((sl, _, trigger)) = check.leg {
-            let (key, id) = (check.key.0, check.key.1.as_str());
             for source in self
                 .account
                 .sources
                 .values_mut()
-                .filter(|source| match key {
-                    "tpslId" => source.tpsl_id == id,
-                    _ => source.order_id == id,
-                })
+                .filter(|source| check.names_source(source))
             {
                 *if sl { &mut source.sl } else { &mut source.tp } = trigger;
             }
@@ -3432,7 +3427,17 @@ impl Blofin {
             return self.end(cx, active, current, error);
         }
         if let Effect::VerifyAmend(check) = &request.step.effect {
-            let readback = verify_amend(&response, check);
+            let terminal = &self.account.terminal;
+            let ended_on_stream = request.step.path != TPSL_HISTORY
+                && (terminal.contains(&check.key.1)
+                    || check.rows.iter().any(|row| terminal.contains(&row.id)));
+            let readback = if ended_on_stream {
+                Err(ReadBackFault::Ended(
+                    "terminal on the private stream".into(),
+                ))
+            } else {
+                verify_amend(&response, check)
+            };
             // BloFin reports an amend's result on its orders channel (`amendResult`), so a
             // read straight after the ack can predate the edit (Sentry ETG): read it again.
             let again = !matches!(
@@ -4193,6 +4198,8 @@ const TPSL_HISTORY: &str = "/api/v1/trade/orders-tpsl-history";
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadBackRow<'a> {
+    #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+    inst_id: crate::wire::Str<'a>,
     #[serde(borrow, default)]
     order_id: crate::wire::Str<'a>,
     #[serde(borrow, default)]
@@ -4289,7 +4296,11 @@ fn verify_amend(
         OneOrMany::Many(rows) => rows.iter().collect(),
     };
     let (key, id) = (&expected.key.0, &expected.key.1);
-    let Some(row) = rows.into_iter().find(|row| row.id(key) == id.as_str()) else {
+    let Some(row) = rows.into_iter().find(|row| {
+        row.id(key) == id.as_str()
+            && (row.inst_id.is_empty() || row.inst_id == expected.inst_id.as_str())
+            && (*key != "orderId" || (row.tpsl_id.is_empty() && row.algo_id.is_empty()))
+    }) else {
         return Err(ReadBackFault::Unlisted(format!("{key} {id} is not listed")));
     };
     if matches!(&*row.state, "canceled" | "order_failed") {
