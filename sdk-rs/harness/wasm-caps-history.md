@@ -7,6 +7,21 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-17 — #4391 measures the Bitunix cap after merging #4386
+
+Bitunix web and Node both measured 2265226 B on the former SDK base
+`ae381c35e3c6` ([CI job 154014398308](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49966376765/job/154014398308))
+and 2274686 B on master `778108a91c4e`
+([CI job 154306774078](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50053549811/job/154306774078)).
+Both targets measured 2300802 B at pre-merge repair `e415acee1d9b` and 2310262 B
+at merged repair `7ad99abbee98fc1f9ed74016ea030934379bf1a4` using pinned Rust
+1.99.0, wasm-bindgen 0.2.129 and Binaryen 132. The master and PR merge deltas
+are both 9460 B. Rule 17 adds 10240 B of reserve and rounds up to KiB.
+
+| module | measured B | cap before | cap after | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| bitunix | 2310262 | 2304000 | 2321408 | `f73cc5f13c9ffb7490225255ac44c7598a18f5fefac5657748c5f5fd5612ccc1` |
+
 ## 2026-12-17 — #4391 measures Hyperliquid after the SDK base merge
 
 The repaired merged tree at `bb33b2c87bfe5a9aeba5b02d2082bb7a3adefb81`
