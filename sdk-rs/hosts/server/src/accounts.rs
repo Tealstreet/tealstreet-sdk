@@ -1293,6 +1293,7 @@ impl InitAttempt<'_> {
             && current.builder_fee_policy.lock().unwrap().exempt
                 != account.builder_fee_policy.lock().unwrap().exempt
         {
+            current.running.fence_algo_commands();
             current
                 .running
                 .fence_stopped_twaps(tokio::time::Instant::now() + retention::DELEGATED_RETENTION);
@@ -3714,6 +3715,9 @@ impl Registry {
                     builder_fee_policy: observed_policy.newest(builder_fee_policy),
                 },
             );
+            if leave_resting_orders {
+                account.running.fence_algo_commands();
+            }
             account.running.fence_stopped_twaps(until);
             // In the same step: no join can attach to the released account and miss the notice.
             if leave_resting_orders {

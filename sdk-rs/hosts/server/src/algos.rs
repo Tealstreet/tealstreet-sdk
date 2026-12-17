@@ -176,6 +176,7 @@ pub struct Running {
     /// Set by an explicit Cosigned choice, with its deadline, before it queues `Dispose`.
     release_marked: Mutex<Option<tokio::time::Instant>>,
     release_handover: Mutex<Option<tokio::sync::watch::Sender<()>>>,
+    commands_fenced: Mutex<bool>,
     unheard_budget: &'static UnheardBudget,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
@@ -196,6 +197,7 @@ impl Running {
             released: OnceLock::new(),
             release_marked: Mutex::new(None),
             release_handover: Mutex::new(None),
+            commands_fenced: Mutex::new(false),
             unheard_budget: &UNHEARD,
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
@@ -234,6 +236,15 @@ impl Running {
     pub(crate) fn mark_released(&self, until: tokio::time::Instant) {
         *self.release_marked.lock().unwrap() = Some(until);
     }
+    pub(crate) fn fence_algo_commands(&self) {
+        *self.commands_fenced.lock().unwrap() = true;
+    }
+
+    fn send_algo_command(&self, send: impl FnOnce() -> bool) -> bool {
+        let fenced = self.commands_fenced.lock().unwrap();
+        !*fenced && send()
+    }
+
     pub(crate) fn fence_stopped_twaps(&self, until: tokio::time::Instant) {
         self.mark_released(until);
         if let Some(guard) = self.released.get() {
@@ -981,7 +992,9 @@ impl AccountPort for Port {
         if let Some(id) = id {
             self.pending.borrow_mut().insert(id, tx);
         }
-        let sent = self.handle.command(self.client.get(), command);
+        let sent = self
+            .running
+            .send_algo_command(|| self.handle.command(self.client.get(), command));
         if !sent && let Some(id) = id {
             self.pending.borrow_mut().remove(&id);
         }
@@ -2545,6 +2558,14 @@ mod tests {
         old.record_released_twaps(&[serde_json::json!({"id": "started-late"})]);
         assert!(restore.await);
         assert!(successor.released_twap("started-late"));
+    }
+
+    #[test]
+    fn builder_fee_replacement_fences_algo_commands_before_cleanup() {
+        let running = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        assert!(running.send_algo_command(|| true));
+        running.fence_algo_commands();
+        assert!(!running.send_algo_command(|| panic!("retired actor must not enqueue a command")));
     }
 
     #[test]
