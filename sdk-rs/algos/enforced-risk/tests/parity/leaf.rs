@@ -287,13 +287,20 @@ fn stored_settings(input: &Wire) -> Wire {
     let frozen = raw("frozen");
     let parsed = settings::parse_enforced_risk_max_loss(raw_max_loss.as_ref());
     let remembered = settings::with_enforced_risk_max_loss_by_kind(None, by_kind.as_ref());
+    // Compare effective settings: Rust keeps the default implicit on its wire.
+    let mut defaults =
+        settings::with_enforced_risk_defaults(&raw("raw").unwrap_or(serde_json::Value::Null));
+    defaults
+        .min_stop_distance_percent
+        .get_or_insert(settings::DEFAULT_MIN_STOP_DISTANCE_PERCENT);
+    let mut policy = settings::resolve_enforced_risk_account(&mode, account);
+    if let settings::AccountPolicy::Enforced(enforced) = &mut policy {
+        enforced
+            .min_stop_distance_percent
+            .get_or_insert(settings::DEFAULT_MIN_STOP_DISTANCE_PERCENT);
+    }
     obj([
-        (
-            "defaults",
-            Wire::of(&settings::with_enforced_risk_defaults(
-                &raw("raw").unwrap_or(serde_json::Value::Null),
-            )),
-        ),
+        ("defaults", Wire::of(&defaults)),
         ("maxLoss", Wire::of(&parsed)),
         (
             "valueError",
@@ -314,10 +321,7 @@ fn stored_settings(input: &Wire) -> Wire {
                 balance,
             )),
         ),
-        (
-            "policy",
-            Wire::of(&settings::resolve_enforced_risk_account(&mode, account)),
-        ),
+        ("policy", Wire::of(&policy)),
         (
             "planned",
             Wire::of(&settings::planned_stop_for(

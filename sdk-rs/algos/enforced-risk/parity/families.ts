@@ -217,7 +217,7 @@ export const CORE_FAMILIES: Record<string, Family> = {
       assumedFill?: never;
       autoStop?: never;
     }) => {
-      const built = buildBook(book);
+      const built = buildLegacyAutoStopBook(book);
       return readEnforcedRiskBudget(built, side, assumedFill, owned(built, autoStop));
     },
   },
