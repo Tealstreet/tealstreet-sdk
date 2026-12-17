@@ -2844,4 +2844,35 @@ describe('storage recovery and refusal diagnostics', () => {
     expect(refusal).toMatchObject({ admission: { info_spend_1_owner: 'public-only' } });
     expect(JSON.stringify(info.mock.calls)).not.toContain('private-owner-do-not-retain');
   });
+  it('retains one underlying diagnostic open through caller timeouts during a blocked deletion', async () => {
+    const blocker = await new Promise<IDBDatabase>((resolve) => {
+      const request = factory.open('safe-cex-hyperliquid-info-spend', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('spend');
+      request.onsuccess = () => resolve(request.result);
+    });
+    const deletion = factory.deleteDatabase('safe-cex-hyperliquid-info-spend');
+    await flushDatabase();
+    const opened = vi.spyOn(factory, 'open');
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    try {
+      for (let i = 0; i < 4; i++) {
+        const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', Date.now() + 20_000, signal());
+        await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+        await flushDatabase();
+        await vi.advanceTimersByTimeAsync(1500);
+        await flushDatabase();
+      }
+      expect(opened.mock.calls.filter(([name]) => name === 'safe-cex-hyperliquid-info-spend')).toHaveLength(1);
+      expect(await backend.update(ORIGIN, (_state, shared) => shared)).toBe(true);
+    } finally {
+      blocker.close();
+      await new Promise<void>((resolve, reject) => {
+        deletion.onsuccess = () => resolve();
+        deletion.onerror = () => reject(deletion.error);
+      });
+      await flushDatabase();
+    }
+    expect((await backend.readSpend(ORIGIN)).spend?.reduce((sum, row) => sum + row.count, 0)).toBe(4);
+  });
 });

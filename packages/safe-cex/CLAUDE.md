@@ -139,6 +139,11 @@ Direct fetch emits the diagnostic-only `onHttpHandoff` callback after invoking
 fetch, so async pre-fetch Request validation failures cannot count as sends.
 Unchecked JavaScript owner inputs become a closed role at budget construction,
 before any counter, persistence, refusal field or breadcrumb can retain them.
+The production Requests Log wrapper forwards bound admission before claim, so
+pre-send dispatch refusals preserve `info_admission` and contributor fields.
+Handoff observers isolate both throws and rejected promises without awaiting them.
+Diagnostic caller timeouts retain the single underlying database open until its
+actual success/error, including while a database deletion blocks it.
 
 `info_spend_truncated` marks an evicted counter until its window expires. Second
 buckets can age out up to one second early. These are recent physical sends, not

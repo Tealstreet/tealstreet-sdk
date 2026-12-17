@@ -870,3 +870,13 @@ test('fetch validation failures never emit handoff observations and throwing obs
   const valid = { ...packet, headers: {}, onHttpHandoff() { throw new Error('observer'); } };
   assert.equal((await prepareFetch(valid, fetcher).bind(valid).dispatch()).status, 200);
 });
+
+test('a rejected async handoff observer is isolated without delaying fetch', async () => {
+  let invoked = 0;
+  const request = { ...packet, headers: {}, onHttpHandoff: async () => { invoked++; throw new Error('observer rejected'); } };
+  const bound = prepareFetch(request, () => Promise.resolve(new Response('ok'))).bind(request);
+  const response = bound.dispatch();
+  assert.equal(invoked, 1);
+  assert.equal((await response).status, 200);
+  await new Promise(resolve => setImmediate(resolve));
+});

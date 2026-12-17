@@ -401,7 +401,10 @@ export function prepareFetch(request, fetcher = globalThis.fetch) {
           sent = true;
           // Start fetch before constructing the response continuation.
           const response = fetcher(url.href, init);
-          try { packet.onHttpHandoff?.(); } catch { /* Diagnostics cannot affect fetch. */ }
+          try {
+            const observation = packet.onHttpHandoff?.();
+            if (observation !== undefined) void Promise.resolve(observation).catch(() => undefined);
+          } catch { /* Diagnostics cannot affect fetch. */ }
           return Promise.resolve(response).then((value) => {
             const lines = [];
             value.headers.forEach((v, name) => lines.push(`${name}: ${v}`));

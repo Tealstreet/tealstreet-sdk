@@ -317,28 +317,31 @@ class IndexedSpendStorage {
     this.cache = cache;
   }
   private open(): Promise<IDBDatabase> {
-    if (this.database) return this.database;
-    const attempt = storageAttempt<IDBDatabase>((done, fail) => {
-      const request = this.factory.open('safe-cex-hyperliquid-info-spend', 1);
-      request.onupgradeneeded = () => {
-        try {
-          request.result.createObjectStore('spend');
-        } catch (error) {
-          fail(error);
-        }
-      };
-      request.onsuccess = () => {
-        if (!done(request.result)) request.result.close();
-      };
-      request.onerror = () => fail(request.error);
-      request.onblocked = () => fail();
+    if (!this.database) {
+      // Caller timeouts never retire an underlying open that is still blocked.
+      const attempt = new Promise<IDBDatabase>((resolve, reject) => {
+        const request = this.factory.open('safe-cex-hyperliquid-info-spend', 1);
+        request.onupgradeneeded = () => {
+          try {
+            request.result.createObjectStore('spend');
+          } catch (error) {
+            reject(error);
+          }
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      this.database = attempt;
+      void attempt.catch(() => {
+        if (this.database === attempt) this.database = undefined;
+      });
+    }
+    const opening = this.database;
+    return storageAttempt<IDBDatabase>((done, fail) => {
+      void opening.then(done, fail);
     });
-    this.database = attempt;
-    void attempt.catch(() => {
-      if (this.database === attempt) this.database = undefined;
-    });
-    return attempt;
   }
+
   private async transact(key: string, incoming?: SpendState): Promise<SpendState> {
     const database = await this.open();
     return storageAttempt<SpendState>((done, fail) => {

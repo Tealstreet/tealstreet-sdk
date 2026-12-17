@@ -1,5 +1,5 @@
 // @vitest-environment node
-import type { Transport } from '@tealstreet/safe-cex-wasm/host';
+import type { EngineEvent, Transport } from '@tealstreet/safe-cex-wasm/host';
 import type { ExchangeOptions } from '../types';
 
 import { setImmediate } from 'node:timers';
@@ -326,4 +326,69 @@ it('attributes direct request() only when native fetch is actually invoked', asy
     .wait('https://api.hyperliquid.xyz', '{}', Date.now() + 90, new AbortController().signal)
     .catch((error: unknown) => error);
   expect(refusal).toMatchObject({ admission: { info_spend_1_count: 1, info_spend_1_ms: 120 } });
+});
+
+it('preserves dispatch refusal attribution through the production requests-log and host composition', async () => {
+  vi.spyOn(console, 'info').mockImplementation(() => undefined);
+  const { EngineHost } = await import('@tealstreet/safe-cex-wasm/host');
+  const { withRequestsLog } = await import('./requestsLog');
+  const { HyperliquidInfoBudget } = await import('./hyperliquidInfoBudget');
+  const { transport, raw } = await setup();
+  const budget = new HyperliquidInfoBudget();
+  const signal = new AbortController().signal;
+  const grant = await budget.wait(
+    'https://api.hyperliquid.xyz',
+    '{"type":"allMids"}',
+    Date.now() + 20_000,
+    signal,
+    'reconciliation',
+  );
+  await budget.admitDispatch('https://api.hyperliquid.xyz', grant, Date.now() + 20_000, signal, () => 0);
+  const logged = withRequestsLog(transport, 'hyperliquid', vi.fn());
+  const wire = { ...packet(7, '{"type":"allMids"}'), headers: [], timeoutMs: 1000 };
+  const token = 'p2:1:7:18446744073709551615:1';
+  const permit = 'r2:1:7:18446744073709551615:1:1';
+  let pause: Promise<void> | undefined;
+  const engine = {
+    start: () =>
+      JSON.stringify([{ op: 'managedHttp', phase: 'prepare', preparation: token, intent: 'public', packet: wire }]),
+    httpPreparationPending: () => true,
+    httpPrepared: vi.fn(() => {
+      pause = budget.response('https://api.hyperliquid.xyz', 429, 'Retry-After: 30');
+      return JSON.stringify([{ op: 'managedHttp', phase: 'bind', preparation: token, permit, packet: wire }]);
+    }),
+    httpPreparationFailed: vi.fn(() => ''),
+    httpClaim: vi.fn(() => '{"status":"released"}'),
+    prepareDispatch: () => '',
+    httpFailed: vi.fn(() => ''),
+  };
+  const events: EngineEvent[] = [];
+  const host = new EngineHost(engine as never, logged, { onEvent: (event) => events.push(event) });
+  try {
+    host.start();
+    await flush();
+    await pause;
+    await flush();
+    expect(engine.httpPrepared).toHaveBeenCalledOnce();
+    expect(raw.request).not.toHaveBeenCalled();
+    expect(engine.httpClaim).not.toHaveBeenCalled();
+    expect(engine.httpFailed).not.toHaveBeenCalled();
+    expect(engine.httpPreparationFailed.mock.calls[0]?.slice(0, 2)).toEqual([token, 'infoAdmissionTimedOut']);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        code: 'http.request_failed',
+        fields: expect.objectContaining({
+          kind: 'timeout',
+          cause: 'info_admission',
+          info_admission_stage: 'dispatch',
+          info_spend_1_class: 'reconciliation',
+          info_spend_1_owner: 'public-only',
+          info_spend_1_count: 1,
+          info_spend_1_ms: 120,
+        }),
+      }),
+    );
+  } finally {
+    host.dispose();
+  }
 });
