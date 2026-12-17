@@ -3386,6 +3386,15 @@ impl Venue for BybitLinear {
         !self.variant.is_hyro()
     }
 
+    fn refreshes_orders_symbol(&self, symbol: &str) -> bool {
+        let category = Category::for_symbol(symbol);
+        if self.variant.is_spot() {
+            category != Category::Option
+        } else {
+            self.category_enabled(category)
+        }
+    }
+
     // reconcile_uncertain reads every product's orders at once; the engine
     // re-asks until a clean fresh read clears the fence. HyroTrader keeps its
     // own same-intent retry, which recovers identity through link reads.

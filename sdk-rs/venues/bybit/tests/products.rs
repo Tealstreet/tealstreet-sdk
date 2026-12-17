@@ -2144,3 +2144,53 @@ fn degraded_option_catalog_cannot_shorten_an_account_orders_proof() {
             .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
     );
 }
+
+#[test]
+fn disabled_option_symbol_cannot_receive_an_orders_read_token() {
+    let mut options = options(true);
+    options.enable_option_markets = false;
+    let mut h = Harness::started(options);
+    h.command(Command::Venue {
+        command: 90,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: Some(vec![OPTION.into()]),
+            token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+        },
+    });
+    assert_eq!(
+        failed(&h, 90).kind,
+        Some(safe_cex_engine::ErrorKind::Unsupported)
+    );
+}
+
+#[test]
+fn mismatched_orders_response_category_cannot_complete_account_proof() {
+    use safe_cex_engine::wire::{section, sections};
+    let mut h = ready(true);
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, EMPTY);
+    }
+    h.command(Command::Venue {
+        command: 90,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: None,
+            token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+        },
+    });
+    for category in ["linear", "inverse", "option"] {
+        let body = if category == "option" {
+            r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[]}}"#
+        } else {
+            EMPTY
+        };
+        while h.requests.iter().any(|r| {
+            r.url.contains("/v5/order/realtime") && r.url.contains(&format!("category={category}"))
+        }) {
+            respond(&mut h, "/v5/order/realtime", category, None, body);
+        }
+    }
+    assert!(
+        !sections(h.engine.snapshot_frame(h.now))
+            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
+}

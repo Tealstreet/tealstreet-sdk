@@ -617,7 +617,7 @@ pub(crate) fn success_with_null_list(body: &str) -> bool {
         .is_ok_and(|envelope| envelope.ret_code == 0 && envelope.result.list.get() == "null")
 }
 
-pub(crate) fn valid_snapshot_list(body: &str, cursor: &str) -> bool {
+pub(crate) fn valid_snapshot_list(body: &str, cursor: &str, category: Option<Category>) -> bool {
     #[derive(serde::Deserialize)]
     struct Envelope {
         result: List,
@@ -626,12 +626,19 @@ pub(crate) fn valid_snapshot_list(body: &str, cursor: &str) -> bool {
     #[serde(rename_all = "camelCase")]
     struct List {
         list: Option<Vec<serde::de::IgnoredAny>>,
+        category: Option<String>,
         #[serde(default)]
         next_page_cursor: Option<String>,
     }
     serde_json::from_str::<Envelope>(body).is_ok_and(|envelope| {
         let _ = envelope.result.list;
-        envelope
+        category.is_none_or(|expected| {
+            envelope
+                .result
+                .category
+                .as_deref()
+                .is_none_or(|actual| actual == expected.as_str())
+        }) && envelope
             .result
             .next_page_cursor
             .is_none_or(|next| next.is_empty() || next != cursor)
@@ -3486,7 +3493,7 @@ impl BybitLinear {
                 let malformed = invalid
                     || outcome
                         .as_ref()
-                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor));
+                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor, Some(self.category)));
                 let outcome = if malformed {
                     Err("Malformed Bybit private snapshot".to_owned())
                 } else {
@@ -3548,7 +3555,7 @@ impl BybitLinear {
                 let malformed = invalid
                     || outcome
                         .as_ref()
-                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor));
+                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor, None));
                 let outcome = if malformed {
                     Err("Malformed Bybit private snapshot".to_owned())
                 } else {
@@ -4509,7 +4516,7 @@ mod row_class_tests {
     fn a_null_list_counts_only_on_success() {
         let null = r#"{"retCode":0,"result":{"list":null}}"#;
         assert!(success_with_null_list(null));
-        assert!(valid_snapshot_list(null, ""));
+        assert!(valid_snapshot_list(null, "", None));
         assert!(!success_with_null_list(
             r#"{"retCode":10001,"result":{"list":null}}"#
         ));

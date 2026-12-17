@@ -5111,6 +5111,11 @@ pub trait Venue {
         false
     }
 
+    /// Whether an explicit symbol belongs to this source's orders census.
+    fn refreshes_orders_symbol(&self, _symbol: &str) -> bool {
+        true
+    }
+
     /// Whether a tokenized refresh can prove an account-wide orders census.
     fn refreshes_account_orders(&self) -> bool {
         self.refreshes_orders()
@@ -7286,7 +7291,14 @@ impl<V: Venue> Engine<V> {
             }) if !cfg!(feature = "order-locks")
                 || cx.io.core.frame_fed
                 || !self.venue.refreshes_orders()
-                || (symbols.is_none() && !self.venue.refreshes_account_orders()) =>
+                || symbols.as_ref().map_or_else(
+                    || !self.venue.refreshes_account_orders(),
+                    |symbols| {
+                        symbols
+                            .iter()
+                            .any(|symbol| !self.venue.refreshes_orders_symbol(symbol))
+                    },
+                ) =>
             {
                 cx.refuse_before_entry(
                     command,
