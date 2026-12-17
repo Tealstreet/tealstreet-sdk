@@ -2256,3 +2256,58 @@ fn a_terminal_frame_keeps_conflicting_source_evidence_for_effective_history() {
             .contains("different protection trigger source")
     );
 }
+
+#[test]
+fn sparse_private_updates_preserve_reduce_only_and_post_only() {
+    use safe_cex_engine::model::TimeInForce;
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","orderCategory":"normal","orderType":"post_only","side":"sell","size":"10","price":"60000","reduceOnly":true,"state":"live"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","orderCategory":"normal","slTriggerPriceType":"mark"}]}"#);
+    let order = stored(&h, "12");
+    assert!(order.reduce_only);
+    assert_eq!(order.time_in_force, Some(TimeInForce::PostOnly));
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","orderCategory":"normal","orderType":"limit","reduceOnly":false}]}"#);
+    let order = stored(&h, "12");
+    assert!(!order.reduce_only);
+    assert_eq!(order.time_in_force, Some(TimeInForce::GoodTillCancel));
+}
+
+#[test]
+fn a_second_terminal_source_observation_fences_effective_history() {
+    let mut h = Harness::new();
+    let read = tpsl_edit_leaves_pending(&mut h);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","slTriggerPriceType":"last","state":"effective"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","slTriggerPriceType":"mark","state":"effective"}]}"#);
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"last","size":"4","state":"effective"}]}"#);
+    assert!(!done(&h));
+    assert!(
+        failure(&h)
+            .unwrap()
+            .message
+            .contains("different protection trigger source")
+    );
+}
+
+#[test]
+fn terminal_detail_proves_a_limit_edit_and_refreshes_without_a_private_frame() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.reply(
+        "order-detail",
+        &FILLED_AT_60000.replace("60000.0", "61000.0"),
+    );
+    assert!(done(&h), "{:?}", failure(&h));
+    assert!(
+        h.pending
+            .iter()
+            .any(|r| r.url.contains("/api/v1/trade/orders-pending"))
+    );
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    assert!(h.e.store().order("12").is_none());
+}

@@ -2278,6 +2278,8 @@ impl Blofin {
                     sl_price: Option<Number>,
                     #[serde(default)]
                     size: Option<Number>,
+                    #[serde(rename = "reduceOnly", default)]
+                    reduce_only: Option<crate::wire::Boolean>,
                     #[serde(rename = "createTime", default)]
                     created: Number,
                     #[serde(
@@ -2300,6 +2302,7 @@ impl Blofin {
                             tp_price,
                             sl_price,
                             size,
+                            reduce_only,
                         }) = serde_json::from_str::<StreamOrder<'_>>(raw.get())
                         else {
                             cx.notice(
@@ -2315,6 +2318,8 @@ impl Blofin {
                         row.tp_trigger_price = tp_price.unwrap_or_default();
                         row.sl_trigger_price = sl_price.unwrap_or_default();
                         row.size = size.unwrap_or_default();
+                        let omitted_reduce_only = reduce_only.is_none();
+                        row.reduce_only = reduce_only.unwrap_or_default();
                         let mut source = Self::source(&row);
                         let native = !row.tpsl_id.is_empty();
                         let prior_id = if native {
@@ -2392,11 +2397,19 @@ impl Blofin {
                                 if !native && row.price.0 == 0.0 {
                                     row.price = Number(order.price);
                                 }
-                                if !native && row.order_category.is_empty() {
-                                    row.order_category = "normal".into();
-                                    if row.order_type.is_empty() && order.kind == OrderType::Market
-                                    {
-                                        row.order_type = "market".into();
+                                if omitted_reduce_only {
+                                    row.reduce_only = crate::wire::Boolean(order.reduce_only);
+                                }
+                                if !native {
+                                    if row.order_category.is_empty() {
+                                        row.order_category = "normal".into();
+                                    }
+                                    if row.order_type.is_empty() {
+                                        if order.time_in_force == Some(TimeInForce::PostOnly) {
+                                            row.order_type = "post_only".into();
+                                        } else if order.kind == OrderType::Market {
+                                            row.order_type = "market".into();
+                                        }
                                     }
                                 }
                                 if row.client_order_id.is_empty()
@@ -2415,6 +2428,18 @@ impl Blofin {
                             if source.position_side.is_empty() {
                                 source.position_side.clone_from(&prior.position_side);
                             }
+                        }
+                        if matches!(
+                            row.state.as_ref(),
+                            "filled"
+                                | "effective"
+                                | "canceled"
+                                | "partially_canceled"
+                                | "order_failed"
+                        ) {
+                            self.account.source_writes += 1;
+                            source.observe_references(None, self.account.source_writes);
+                            self.retain_terminal_amend_source(&source);
                         }
                         let orders = self.map_orders(cx, &row);
                         if filled.is_some_and(|qty| qty.0 == 0.0)
@@ -2477,10 +2502,6 @@ impl Blofin {
                                 if let Some(previous) = self.account.sources.remove(&order.id) {
                                     self.retain_terminal_amend_source(&previous);
                                 }
-                                let mut terminal_source = source.clone();
-                                terminal_source
-                                    .observe_references(None, self.account.source_writes + 1);
-                                self.retain_terminal_amend_source(&terminal_source);
                                 self.account.source_written.remove(&order.id);
                                 // BloFin accepts a reduce-only order with nothing to reduce and then
                                 // cancels it without a word. Say what happened, once, and claim no

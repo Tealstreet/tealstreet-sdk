@@ -3565,12 +3565,11 @@ impl Blofin {
                         "the local order changed after the edit was sent".into(),
                     ));
                 }
-                Ok(())
+                Ok(terminal_proof)
             });
             return match readback {
-                Ok(()) => {
-                    // Proven from history, the order has left the book since: refresh it.
-                    if request.step.path == TPSL_HISTORY {
+                Ok(terminal_proof) => {
+                    if terminal_proof || request.step.path == TPSL_HISTORY {
                         self.reconcile_orders(cx);
                     }
                     // A DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215).
