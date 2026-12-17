@@ -125,7 +125,9 @@ uncertain-commit replay idempotent and preserve the original handoff timestamp.
 Attribution uses a separate IndexedDB database with best-effort writes and an
 atomic read/validate/merge/write transaction, so concurrent writers retain both
 snapshots. Each egress retains one in-flight write and at most one merged pending
-snapshot, so diagnostic stalls cannot queue one write per handoff. Diagnostic
+snapshot, so diagnostic stalls cannot queue one write per handoff. Empty drains
+retire synchronously before their promise settles, so late microtasks start a
+new drain rather than append to one that already finished. Diagnostic
 reads and writes cannot lock or degrade enforcement storage;
 older clock writers cannot erase spend. Background prefetch refreshes cached evidence; refusals use available snapshots
 synchronously and never wait for diagnostic I/O. Same-key cached evidence also

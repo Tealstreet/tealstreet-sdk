@@ -2787,4 +2787,47 @@ describe('storage recovery and refusal diagnostics', () => {
     expect(writes).toBe(2);
     expect((await backend.readSpend(ORIGIN)).spend?.[0]).toMatchObject({ count: 12, weight: 24, ms: 1440 });
   });
+  it('persists a write queued after the drain sees no work but before its promise settles', async () => {
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const snapshot = (count: number) => ({
+      spend: [
+        {
+          id: 'race:1',
+          at: Date.now(),
+          owner: 'account-worker' as const,
+          readClass: 'normal' as const,
+          engine: 'race:1',
+          count,
+          weight: count * 2,
+          ms: count * 120,
+        },
+      ],
+    });
+    type Snapshot = ReturnType<typeof snapshot>;
+    const diagnostics = (
+      backend as unknown as {
+        diagnostics: {
+          write(key: string, value: Snapshot): void;
+          transact(key: string, value?: Snapshot): Promise<Snapshot>;
+        };
+      }
+    ).diagnostics;
+    let complete!: () => void;
+    const transaction = vi
+      .spyOn(diagnostics, 'transact')
+      .mockImplementationOnce(
+        () =>
+          new Promise<Snapshot>((resolve) => {
+            complete = () => resolve(snapshot(1));
+          }),
+      )
+      .mockImplementation(async (_key, incoming) => incoming ?? snapshot(0));
+    diagnostics.write(ORIGIN, snapshot(1));
+    await Promise.resolve();
+    complete();
+    queueMicrotask(() => diagnostics.write(ORIGIN, snapshot(2)));
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(transaction).toHaveBeenCalledTimes(2);
+    expect(transaction.mock.calls[1][1]).toEqual(snapshot(2));
+  });
 });

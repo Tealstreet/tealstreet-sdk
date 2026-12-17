@@ -376,21 +376,20 @@ class IndexedSpendStorage {
     }
     const entry: { queued?: SpendState; done: Promise<void> } = { queued: incoming, done: Promise.resolve() };
     this.pending.set(key, entry);
-    entry.done = Promise.resolve()
-      .then(async () => {
-        while (entry.queued) {
-          const snapshot = entry.queued;
-          entry.queued = undefined;
-          try {
-            await this.transact(key, snapshot);
-          } catch {
-            /* Continue with the one merged pending snapshot. */
-          }
+    entry.done = Promise.resolve().then(async () => {
+      while (entry.queued) {
+        const snapshot = entry.queued;
+        entry.queued = undefined;
+        try {
+          await this.transact(key, snapshot);
+        } catch {
+          /* Continue with the one merged pending snapshot. */
         }
-      })
-      .finally(() => {
-        if (this.pending.get(key) === entry) this.pending.delete(key);
-      });
+      }
+      // Retire in the same continuation that observes an empty queue; a later
+      // microtask must start a new drain rather than append to a finished one.
+      if (this.pending.get(key) === entry) this.pending.delete(key);
+    });
   }
 
   read(key: string): Promise<SpendState> {
