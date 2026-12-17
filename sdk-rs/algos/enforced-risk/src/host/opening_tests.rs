@@ -111,6 +111,7 @@ fn core_book(positions: Vec<Position>, orders: Vec<Order>) -> Book {
     book.policy = AccountPolicy::Enforced(EnforcedPolicy {
         max_loss: MaxLoss::PercentOfAdjustedBalance { value: 1.0 },
         buffer_bps: 5.0,
+        min_stop_distance_percent: None,
     });
     book.positions = positions;
     book.lot_step = Some(0.001);
@@ -506,4 +507,90 @@ fn a_tightened_book_puts_the_traders_stops_back() {
     );
     assert_eq!(tightened.orders[0], core.orders[0]);
     assert!(Rc::ptr_eq(&tightened.orders[1], &book.orders[1]));
+}
+
+fn price_add(side: PositionSide, size: f64) -> AutoStopOpening {
+    let book = core_book(
+        vec![open_position(side, 0.05, 60_000.0)],
+        vec![stop_order(
+            "stop",
+            side,
+            if side == PositionSide::Long {
+                59_000.0
+            } else {
+                61_000.0
+            },
+            0.05,
+        )],
+    );
+    auto_stop_opening(
+        &book,
+        side,
+        &market_buy(60_000.0, size).legs,
+        &AutoStopOpeningOptions::default(),
+    )
+}
+
+#[test]
+fn caps_long_and_short_adds_at_default_distance() {
+    for (side, floor) in [
+        (PositionSide::Long, 59_700.0),
+        (PositionSide::Short, 60_300.0),
+    ] {
+        let AutoStopOpening::Price(at) = price_add(side, 0.8) else {
+            panic!("a smaller add fits");
+        };
+        assert!(at.sent_size > 0.0 && at.sent_size < at.requested_size);
+        assert_eq!(at.price, floor);
+        assert_eq!(at.min_stop_distance_percent, Some(0.5));
+    }
+}
+
+#[test]
+fn admitted_adds_respect_default_distance() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        for lots in 1..=1_000 {
+            if let AutoStopOpening::Price(at) = price_add(side, f64::from(lots) / 1_000.0) {
+                let distance = match side {
+                    PositionSide::Long => 60_000.0 - at.price,
+                    PositionSide::Short => at.price - 60_000.0,
+                };
+                assert!(distance >= 300.0, "{side:?} {lots} lots: {at:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn host_names_the_distance_when_it_caps_an_add() {
+    let side = PositionSide::Long;
+    let book = core_book(
+        vec![open_position(side, 0.05, 60_000.0)],
+        vec![stop_order("stop", side, 59_000.0, 0.05)],
+    );
+    let decision = decide_enforced_risk_opening(
+        &state(),
+        &book,
+        &market_buy(60_000.0, 0.8),
+        GateMode::Cap,
+        true,
+        OpeningOptions {
+            preview: true,
+            ..options()
+        },
+        &[],
+        T0,
+    );
+    let OpeningDecision::Decision {
+        outcome: Outcome::Sent(_),
+        worded: Some(message),
+        ..
+    } = decision
+    else {
+        panic!("expected an admitted cap with wording: {decision:?}");
+    };
+    assert_eq!(
+        message.text,
+        "Size capped: the stop would be closer than 0.5% from price."
+    );
 }

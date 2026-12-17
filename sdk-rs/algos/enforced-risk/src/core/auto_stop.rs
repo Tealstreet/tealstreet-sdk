@@ -167,6 +167,34 @@ fn same_key(a: f64, b: f64) -> bool {
     a == b || (a.is_nan() && b.is_nan())
 }
 
+pub(crate) fn add_stop_floor(book: &Book, side: PositionSide) -> Option<(f64, f64)> {
+    let AccountPolicy::Enforced(policy) = &book.policy else {
+        return None;
+    };
+    let reference = book
+        .reference_price
+        .filter(|price| valid_price(Some(*price)))?;
+    let tick = book.ctx.market.precision.price;
+    if !valid_price(Some(tick)) || side_position(book, side)?.native_size <= 0.0 {
+        return None;
+    }
+    let percent = policy.min_stop_distance_percent();
+    let distance = reference * (percent / 100.0);
+    let price = match side {
+        PositionSide::Long => {
+            let bound = reference - distance;
+            let rounded = round_down_to_multiple(bound, tick);
+            if rounded > bound {
+                first_tick_past(rounded, tick, true)
+            } else {
+                rounded
+            }
+        }
+        PositionSide::Short => round_up_to_multiple(reference + distance, tick),
+    };
+    Some((price, percent))
+}
+
 /// TS: searchAutoStop. TS defaults: `nearestOnly` false, `fromNear` false.
 // ports JS `!(a > b)`, which NaN satisfies
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -343,7 +371,19 @@ pub(crate) fn search_auto_stop(
             nearest: Some(at),
         }
     };
-    let near = first_tick_past(deepest, tick, is_long);
+    let entry_bound = first_tick_past(deepest, tick, is_long);
+    let past = |at: f64, bound: f64| if is_long { at < bound } else { at > bound };
+    let near = match candidate
+        .is_some()
+        .then(|| add_stop_floor(book, side))
+        .flatten()
+    {
+        Some((floor, _)) if past(floor, entry_bound) => floor,
+        _ => entry_bound,
+    };
+    if !valid_price(Some(near)) {
+        return SearchedAutoStop::none(Reason::NoFit);
+    }
     // rounded toward the market, so the far bound is itself a tick
     let far = if is_long {
         tick
@@ -358,9 +398,7 @@ pub(crate) fn search_auto_stop(
     let Some(found) = found else {
         return failed(near);
     };
-    // nearer to the market is nearer on both sides: a long's stop is higher, a short's lower
-    let past = |at: f64, bound: f64| if is_long { at < bound } else { at > bound };
-    let mut price = found;
+    let mut price = if past(near, found) { near } else { found };
     let mut clamped_by_liquidation = false;
     let liquidation = match (&candidate, options.liquidation_price) {
         (Some(candidate), Some(liquidation)) if open && valid_price(Some(liquidation)) => Some(
@@ -393,7 +431,14 @@ pub(crate) fn search_auto_stop(
         .auto_stop_max_adverse_move_bps
         .and_then(|bps| if is_long { bps.long } else { bps.short });
     let band = auto_stop_venue_band(reference, tick, is_long, learned);
-    let band_bound = if past(near, band) { near } else { band };
+    let band_bound = if past(entry_bound, band) {
+        entry_bound
+    } else {
+        band
+    };
+    if past(near, band_bound) {
+        return SearchedAutoStop::none(Reason::NoFit);
+    }
     let mut clamped_by_venue_band = false;
     if past(price, band_bound) {
         price = band_bound;
@@ -739,6 +784,7 @@ pub fn auto_stop_opening(
                 price: found.price,
                 clamped_by_liquidation: found.clamped_by_liquidation,
                 clamped_by_venue_band: found.clamped_by_venue_band,
+                min_stop_distance_percent: None,
                 legs: legs.to_vec(),
                 requested_size,
                 sent_size: requested_size,
@@ -860,12 +906,22 @@ pub fn auto_stop_opening(
         },
     };
     let Some(Sized {
-        best,
+        mut best,
         legs: best_legs,
     }) = found
     else {
         return if closing > 0.0 { close_only() } else { whole };
     };
+    let min_stop_distance_percent = add_stop_floor(book, side).and_then(|(floor, percent)| {
+        if matches!(raw, SearchedAutoStop::None { nearest: Some(price), .. } if price == floor)
+            && let SearchedAutoStop::Price(at_floor) = at(&best_legs, true, false)
+            && at_floor.price == floor
+        {
+            best = at_floor;
+            return Some(percent);
+        }
+        None
+    });
     let sent_size = best_legs
         .iter()
         .fold(0.0, |total, leg| total + leg.native_size);
@@ -873,6 +929,7 @@ pub fn auto_stop_opening(
         price: best.price,
         clamped_by_liquidation: best.clamped_by_liquidation,
         clamped_by_venue_band: best.clamped_by_venue_band,
+        min_stop_distance_percent,
         legs: best_legs,
         requested_size,
         sent_size,
