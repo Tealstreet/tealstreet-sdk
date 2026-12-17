@@ -2603,6 +2603,8 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
         accountConfig: running.accountConfig,
       })),
     warn: (text) => console.warn(text),
+    // simulation covers every write: Auto SL places, moves and cancels nothing while it is on
+    simulating: () => preprocessStore.getSimulation(),
   });
 
   // Hosted webhooks (docs/plans/WEBHOOK_RELAY_v1.md). Each delivered body goes

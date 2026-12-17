@@ -22,6 +22,7 @@ import {
   refreshEnforcedRiskSettingsIfStale,
   requestEnforcedRiskReadAfterNow,
   enforcedRiskSettingsReadSeq,
+  writeAutoStopExcludedForget,
   writeAutoStopFrozen,
   disableAutoStopLoss,
 } from './enforced-risk-settings';
@@ -151,7 +152,7 @@ describe('enforced risk setting', () => {
     const frozen = { main: { BTCUSDT: { long: { value: 250, from: { kind: 'amount', value: 250 } } } } };
     let answerPatch: (response: Response) => void = () => {};
     fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answerPatch = resolve)));
-    const write = writeAutoStopFrozen({ main: { BTCUSDT: { long: null } } }, { main: { BTCUSDT: { long: null } } });
+    const write = writeAutoStopFrozen({ main: { BTCUSDT: { long: null } } }, 0);
     fetchMock.mockResolvedValueOnce(Response.json({ ...enabledBody, revision: 3, enforcedRiskAutoStopFrozen: frozen }));
     await refreshEnforcedRiskSettings();
     const installed = enforcedRiskSettingsReadSeq();
@@ -180,26 +181,102 @@ describe('enforced risk setting', () => {
     expect(readEnforcedRiskSnapshot()?.revision).toBe(8);
   });
 
-  it('PATCHes only the frozen change and keeps the answer', async () => {
+  it('PATCHes the frozen change with the base counter, and reads the counter it produced', async () => {
     const frozen = { main: { BTCUSDT: { long: { maxLoss: 50, frozenAt: 1 } } } };
-    fetchMock.mockResolvedValueOnce(Response.json({ ...enabledBody, enforcedRiskAutoStopFrozen: frozen }));
-    const was = { main: { BTCUSDT: { long: null } } };
-    await expect(writeAutoStopFrozen(frozen, was)).resolves.toEqual({ conflicts: [] });
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        ...enabledBody,
+        enforcedRiskAutoStopFrozen: frozen,
+        enforcedRiskAutoStopFrozenRevision: 4,
+        frozenConflicts: [],
+        frozenRevision: 4,
+      }),
+    );
+    await expect(writeAutoStopFrozen(frozen, 3)).resolves.toEqual({
+      conflicts: [],
+      frozenRevision: 4,
+      seq: expect.any(Number),
+    });
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(init.method).toBe('PATCH');
+    // the base is a JSON number, and no expected sides are sent
     expect(JSON.parse(init.body as string)).toEqual({
       enforcedRiskAutoStopFrozen: frozen,
-      enforcedRiskAutoStopFrozenExpected: was,
+      enforcedRiskAutoStopFrozenBase: 3,
     });
-    expect(readEnforcedRiskSnapshot()?.frozen).toEqual(frozen);
+    expect(readEnforcedRiskSnapshot()).toMatchObject({ frozen, frozenRevision: 4 });
+    // the record moved since the base: every side is named, and the current counter comes back
     fetchMock.mockResolvedValueOnce(
-      Response.json({ ...enabledBody, frozenConflicts: [['main', 'BTCUSDT', 'long'], 'junk'] }),
+      Response.json({
+        ...enabledBody,
+        enforcedRiskAutoStopFrozenRevision: 6,
+        frozenConflicts: [['main', 'BTCUSDT', 'long'], 'junk'],
+        frozenRevision: 6,
+      }),
     );
-    await expect(writeAutoStopFrozen(frozen, was)).resolves.toEqual({ conflicts: [['main', 'BTCUSDT', 'long']] });
+    await expect(writeAutoStopFrozen(frozen, 4)).resolves.toEqual({
+      conflicts: [['main', 'BTCUSDT', 'long']],
+      frozenRevision: 6,
+      seq: expect.any(Number),
+    });
     fetchMock.mockResolvedValueOnce(new Response('too large', { status: 413 }));
-    await expect(writeAutoStopFrozen(frozen, was)).resolves.toBe('refused');
+    await expect(writeAutoStopFrozen(frozen, 6)).resolves.toBe('refused');
     fetchMock.mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
-    await expect(writeAutoStopFrozen(frozen, was)).rejects.toThrow('503');
+    await expect(writeAutoStopFrozen(frozen, 6)).rejects.toThrow('503');
+  });
+
+  it('reads the frozen counter as 0 when the server does not send it', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json(enabledBody));
+    await refreshEnforcedRiskSettings();
+    expect(readEnforcedRiskSnapshot()?.frozenRevision).toBe(0);
+    fetchMock.mockResolvedValueOnce(Response.json({ ...enabledBody, enforcedRiskAutoStopFrozenRevision: -1 }));
+    await refreshEnforcedRiskSettings();
+    expect(readEnforcedRiskSnapshot()?.frozenRevision).toBe(0);
+  });
+
+  it('holds openings behind a pushed revision or resync even with no stored read (A11)', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
+    await refreshEnforcedRiskSettings();
+    expect(readEnforcedRiskSettings()).toEqual({ status: 'off' });
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answer = resolve)));
+    noteEnforcedRiskRevisionPushed(4);
+    // the crate's defaults stand in for closes, which never wait
+    expect(readEnforcedRiskSettings()).toEqual({ status: 'updating', settings: { enabled: false }, plannedStops: {} });
+    answer(Response.json({ ...enabledBody, revision: 4 }));
+    await vi.waitFor(() => expect(readEnforcedRiskSettings().status).toBe('known'));
+    __resetEnforcedRiskSettingsForTest();
+    rmSync(getStoragePath('enforced-risk.json'), { force: true });
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(() => {}));
+    noteEnforcedRiskSettingsResync();
+    expect(readEnforcedRiskSettings().status).toBe('updating');
+  });
+
+  it('PATCHes the exclusions seen flat against the critical base, and reads a moved revision', async () => {
+    const sides = [
+      ['main', 'BTCUSDT', 'long'],
+      ['main', 'ETHUSDT', 'short'],
+    ] as const;
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ ...enabledBody, revision: 7, forgotten: [['main', 'BTCUSDT', 'long'], 'junk'] }),
+    );
+    await expect(writeAutoStopExcludedForget(sides, 7)).resolves.toEqual({ forgotten: [['main', 'BTCUSDT', 'long']] });
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('http://localhost:3000/api/cli/enforced-risk');
+    expect(init.method).toBe('PATCH');
+    expect((init.headers as Record<string, string>)[CRITICAL_BASE_HEADER]).toBe('7');
+    expect((init.headers as Record<string, string>).authorization).toBe('Bearer proxy-token');
+    expect(JSON.parse(init.body as string)).toEqual({ enforcedRiskAutoStopExcludedForget: sides });
+    // the answer's snapshot lands like any read
+    expect(readEnforcedRiskSnapshot()?.revision).toBe(7);
+    fetchMock.mockResolvedValueOnce(Response.json({ error: 'critical_settings_moved' }, { status: 409 }));
+    await expect(writeAutoStopExcludedForget(sides, 7)).resolves.toBe('moved');
+    fetchMock.mockResolvedValueOnce(new Response('too large', { status: 413 }));
+    await expect(writeAutoStopExcludedForget(sides, 7)).resolves.toBe('refused');
+    fetchMock.mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
+    await expect(writeAutoStopExcludedForget(sides, 7)).rejects.toThrow('503');
+    vi.mocked(getAuthState).mockReturnValue({ state: 'not_logged_in' } as never);
+    await expect(writeAutoStopExcludedForget(sides, 7)).rejects.toThrow('not signed in');
   });
 
   it('blocks maintenance when the server does not send ownership evidence', async () => {

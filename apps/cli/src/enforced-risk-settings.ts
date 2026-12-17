@@ -49,6 +49,9 @@ export interface EnforcedRiskPayload {
    * means the server predates it: Auto SL then writes nothing, since it would price stops off the live balance.
    */
   readonly frozen: Record<string, unknown> | null | undefined;
+  /** The frozen record's write counter (`enforcedRiskAutoStopFrozenRevision`, 0 when absent): every write moves it,
+   * and a frozen write names the one it was made against. */
+  readonly frozenRevision: number;
   /** The settings' critical revision, when the server publishes it. */
   readonly revision?: number;
 }
@@ -112,6 +115,11 @@ export const parseEnforcedRiskPayload = (raw: unknown): EnforcedRiskPayload | nu
       raw.enforcedRiskAutoStopFrozen === null || isRecord(raw.enforcedRiskAutoStopFrozen)
         ? raw.enforcedRiskAutoStopFrozen
         : undefined,
+    frozenRevision:
+      Number.isSafeInteger(raw.enforcedRiskAutoStopFrozenRevision) &&
+      (raw.enforcedRiskAutoStopFrozenRevision as number) >= 0
+        ? (raw.enforcedRiskAutoStopFrozenRevision as number)
+        : 0,
     ...(typeof raw.revision === 'number' && Number.isFinite(raw.revision) ? { revision: raw.revision } : {}),
   };
 };
@@ -145,6 +153,7 @@ const save = (stored: Stored): void => {
         enforcedRiskAutoStopExcluded: stored.excluded,
         enforcedRiskAutoStopOwned: stored.owned,
         ...(stored.frozen !== undefined ? { enforcedRiskAutoStopFrozen: stored.frozen } : {}),
+        enforcedRiskAutoStopFrozenRevision: stored.frozenRevision,
         ...(stored.revision !== undefined ? { revision: stored.revision } : {}),
         readAt: stored.readAt,
       },
@@ -167,13 +176,20 @@ const settingsOf = (stored: Stored): EnforcedRiskModeSettings => {
   return parsed.settings;
 };
 
-/** What cli-core's gate reads. Never signed in, or never read for this user: off. */
+/**
+ * What cli-core's gate reads. Never signed in, or never read for this user: off, unless a pushed revision (or a
+ * resync) is waiting for its read: that revision may have turned the mode on, so openings wait for it as they would
+ * on a stored read. Closes go on under the crate's defaults.
+ */
 export const readEnforcedRiskSettings = (): CliEnforcedRiskSettingsRead => {
   if (getAuthState().state === 'not_logged_in') return { status: 'off' };
   const stored = load();
-  if (!stored) return { status: 'off' };
-  const status = required !== null || resyncAfterSeq !== null ? 'updating' : 'known';
-  return { status, settings: settingsOf(stored), plannedStops: stored.plannedStops };
+  const behind = required !== null || resyncAfterSeq !== null;
+  if (!stored)
+    return behind
+      ? { status: 'updating', settings: withEnforcedRiskDefaults(null), plannedStops: {} }
+      : { status: 'off' };
+  return { status: behind ? 'updating' : 'known', settings: settingsOf(stored), plannedStops: stored.plannedStops };
 };
 
 /** What the Auto SL maintainer and `risk status` read: the raw stored records beside the crate's settings. */
@@ -426,14 +442,18 @@ export async function disableAutoStopLoss(): Promise<DisableAutoStopLossResult> 
 /**
  * Sends the frozen max loss sides this process's Auto SL rounds changed (TEAL-726, as web's `frozenWriter`), so a
  * device taking the lease next adopts them instead of freezing again at its own balance. `change` is
- * `{account: {symbol: {long?|short?: record | null}}}` (null removes a side) and `expected` what each side held when
- * this process changed it. Resolves with the sides the server left because another device changed them since, or
- * `refused` for a change it will never take (400, 413). Throws when it may be retried.
+ * `{account: {symbol: {long?|short?: record | null}}}` (null removes a side) and `base` the record's write counter it
+ * was made against. If the record moved since (any device's write), nothing is written and `conflicts` names every
+ * side; otherwise none. `frozenRevision` is the counter after it, `seq` this request's number. `refused` is a change
+ * the server will never take (400, 413). Throws when it may be retried.
  */
 export async function writeAutoStopFrozen(
   change: Record<string, unknown>,
-  expected: Record<string, unknown>,
-): Promise<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'> {
+  base: number,
+): Promise<
+  | { readonly conflicts: readonly (readonly string[])[]; readonly frozenRevision?: number; readonly seq: number }
+  | 'refused'
+> {
   const session = captureStorageSession();
   const token = getProxyTokenFromConfig();
   if (getAuthState().state !== 'signed_in' || !token) throw new Error('not signed in');
@@ -441,13 +461,16 @@ export async function writeAutoStopFrozen(
   const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
     method: 'PATCH',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ enforcedRiskAutoStopFrozen: change, enforcedRiskAutoStopFrozenExpected: expected }),
+    body: JSON.stringify({ enforcedRiskAutoStopFrozen: change, enforcedRiskAutoStopFrozenBase: base }),
     signal: AbortSignal.timeout(TIMEOUT_MS * 2),
   });
   if (!session.isCurrent()) throw new Error('your login changed');
   if (response.status === 400 || response.status === 413) return 'refused';
   if (!response.ok) throw new Error(`the server answered ${response.status}`);
-  const raw = (await response.json().catch(() => null)) as { frozenConflicts?: unknown } | null;
+  const raw = (await response.json().catch(() => null)) as {
+    frozenConflicts?: unknown;
+    frozenRevision?: unknown;
+  } | null;
   if (!session.isCurrent()) throw new Error('your login changed');
   const payload = parseEnforcedRiskPayload(raw);
   if (payload) landed(payload, seq);
@@ -457,7 +480,11 @@ export async function writeAutoStopFrozen(
           Array.isArray(ref) && ref.length === 3 && ref.every((part) => typeof part === 'string'),
       )
     : [];
-  return { conflicts };
+  const frozenRevision =
+    Number.isSafeInteger(raw?.frozenRevision) && (raw?.frozenRevision as number) >= 0
+      ? (raw?.frozenRevision as number)
+      : undefined;
+  return { conflicts, ...(frozenRevision !== undefined ? { frozenRevision } : {}), seq };
 }
 
 /**
@@ -481,6 +508,47 @@ export async function writeAutoStopOwned(record: unknown): Promise<void> {
   const payload = parseEnforcedRiskPayload(await response.json().catch(() => null));
   if (!session.isCurrent()) throw new Error('your login changed');
   if (payload) landed(payload, seq);
+}
+
+/**
+ * Removes Auto SL exclusions this process saw flat (TEAL-600), only while the critical revision is still
+ * `baseRevision`, so a newer exclusion (an off/on cycle since) is never removed. `sides` are `[account, symbol, side]`.
+ * Resolves with the sides the server removed, `moved` when the revision moved (nothing removed), or `refused` for a
+ * write it will never take (400, 413). Throws when it may be retried.
+ */
+export async function writeAutoStopExcludedForget(
+  sides: readonly (readonly [string, string, string])[],
+  baseRevision: number,
+): Promise<{ readonly forgotten: readonly (readonly string[])[] } | 'moved' | 'refused'> {
+  const session = captureStorageSession();
+  const token = getProxyTokenFromConfig();
+  if (getAuthState().state !== 'signed_in' || !token) throw new Error('not signed in');
+  const seq = ++requestSeq;
+  const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
+    method: 'PATCH',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      [CRITICAL_BASE_HEADER]: String(baseRevision),
+    },
+    body: JSON.stringify({ enforcedRiskAutoStopExcludedForget: sides }),
+    signal: AbortSignal.timeout(TIMEOUT_MS * 2),
+  });
+  if (!session.isCurrent()) throw new Error('your login changed');
+  if (response.status === 400 || response.status === 413) return 'refused';
+  const raw = (await response.json().catch(() => null)) as { error?: unknown; forgotten?: unknown } | null;
+  if (!session.isCurrent()) throw new Error('your login changed');
+  if (response.status === 409 && raw?.error === 'critical_settings_moved') return 'moved';
+  if (!response.ok) throw new Error(`the server answered ${response.status}`);
+  const payload = parseEnforcedRiskPayload(raw);
+  if (payload) landed(payload, seq);
+  const forgotten = Array.isArray(raw?.forgotten)
+    ? raw.forgotten.filter(
+        (ref): ref is string[] =>
+          Array.isArray(ref) && ref.length === 3 && ref.every((part) => typeof part === 'string'),
+      )
+    : [];
+  return { forgotten };
 }
 
 /** REPL only: keep the setting fresh in the background. Unref'd, so it never holds the process open. */

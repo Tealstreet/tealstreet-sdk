@@ -129,15 +129,28 @@ describe('Auto SL driver on the real crate', () => {
     const venue = fakeExchange();
     const leases = createAutoStopLeases({ gateway: gateway.socket, deviceId: () => CLI });
     const warn = vi.fn();
+    let rounds = 0;
     const driver = createAutoStopDriver({
       leases,
-      createCore: (coreSettings) => wrapWasmMaintainer(wasm.AutoStopMaintainer, coreSettings),
+      // counts the crate's passes, so each case proves a round actually ran
+      createCore: (coreSettings) => {
+        const core = wrapWasmMaintainer(wasm.AutoStopMaintainer, coreSettings);
+        const beginRound = core.beginRound;
+        return {
+          ...core,
+          beginRound: (input) => {
+            rounds++;
+            return beginRound(input);
+          },
+        };
+      },
       accounts: () => [{ name: 'main', exchange: venue.exchange, accountConfig }],
       readSettings: () => ({ settings, excluded, owned: { fresh: true }, frozen: {}, plannedStops: {} }),
       settingsReadSeq: () => Number.MAX_SAFE_INTEGER,
       requestSettingsRead: () => 0,
-      persistFrozen: async () => ({ conflicts: [] }),
+      persistFrozen: async () => ({ conflicts: [], frozenRevision: 1, seq: 1 }),
       persistOwned: async () => {},
+      persistExcludedForget: async (sides) => ({ forgotten: sides }),
       settingsCurrent: () => true,
       owner: () => 'user-1',
       lifetime: () => 1,
@@ -152,9 +165,12 @@ describe('Auto SL driver on the real crate', () => {
     };
     try {
       driver.start();
-      await run(2_000);
+      // granted at 20 ms; the takeover settles at 2,020 ms, the account frame at 2,500 ms ends it, and its round
+      // runs one debounce later
+      await run(3_500);
       await driver.idle();
       expect(leases.standing('main')).toBe('holder');
+      expect(rounds).toBeGreaterThan(0);
       if (Object.keys(excluded).length > 0) {
         expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
         expect(venue.exchange.updateOrder).not.toHaveBeenCalled();

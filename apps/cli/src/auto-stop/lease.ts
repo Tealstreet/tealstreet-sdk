@@ -96,6 +96,8 @@ interface Contender {
   lastFrameAt: number;
   /** It stopped renewing because its frames went stale, and released once. */
   stale: boolean;
+  /** Bumped by a stale release: an answer to a claim sent before it grants nothing, however late it arrives. */
+  generation: number;
   /** The device the gateway last named, `null` for nobody, `undefined` before any answer. */
   holder: string | null | undefined;
   heartbeat?: ReturnType<typeof setTimeout>;
@@ -127,8 +129,8 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
   const now = env.now ?? Date.now;
   const contenders = new Map<string, Contender>();
   const privateSeen = new Map<string, string>();
-  /** Unanswered claims per lease key, oldest first, each with the contender that sent it. */
-  const pendingClaims = new Map<string, { at: number; by: Contender }[]>();
+  /** Unanswered claims per lease key, oldest first, each with the contender and generation that sent it. */
+  const pendingClaims = new Map<string, { at: number; by: Contender; generation: number }[]>();
   let disabled = false;
 
   const unknown = (contender: Contender) => {
@@ -172,7 +174,7 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
     contender.lastClaimAt = at;
     const queue = pendingClaims.get(contender.leaseKey) ?? [];
     pendingClaims.set(contender.leaseKey, queue);
-    if (queue.length < MAX_PENDING_CLAIMS) queue.push({ at, by: contender });
+    if (queue.length < MAX_PENDING_CLAIMS) queue.push({ at, by: contender, generation: contender.generation });
     // past the bound an answer could no longer be matched to its claim
     else uncertain();
   };
@@ -219,8 +221,10 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
     contender.lastBeatAt = at;
     if (at - contender.lastFrameAt < FRAME_STALE_MS) claim(contender);
     else if (!contender.stale) {
-      // this process sees none of the account's private frames: hand the lease to a device that does
+      // this process sees none of the account's private frames: hand the lease to a device that does. Claims still
+      // out keep their places in the queue, but their answers predate the release and grant nothing
       contender.stale = true;
+      contender.generation++;
       if (contender.holder === env.deviceId()) release(contender);
       unknown(contender);
     }
@@ -256,9 +260,9 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
     }
     for (const contender of [...contenders.values()]) {
       if (contender.leaseKey !== frame.account) continue;
-      // an answer to a claim a departed contender sent says nothing about its replacement's standing: the replacement
-      // claimed after the release, and its own answer is still to come
-      if (answered && answered.by !== contender) continue;
+      // an answer to a claim a departed contender sent, or one sent before a stale release, says nothing about the
+      // standing now: the release came after it, and the answer to the claim since is still to come
+      if (answered && (answered.by !== contender || answered.generation !== contender.generation)) continue;
       if (holder !== null) contender.lastAnswerAt = at;
       contender.holder = holder;
       if (holder !== env.deviceId()) contender.grantedUntil = 0;
@@ -321,6 +325,7 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
         lastAliveAt: at,
         lastFrameAt: at,
         stale: false,
+        generation: 0,
         holder: undefined,
         reported: 'pending',
       };

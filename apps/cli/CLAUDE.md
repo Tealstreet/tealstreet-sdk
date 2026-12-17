@@ -305,11 +305,17 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   departed contender's claims stay queued, so a late answer to one is never credited to its replacement. A
   `lease.error` (it answers a claim without naming it), an answer with no claim, or a full claim queue make the
   order uncertain: every contender goes `pending` and the socket restarts, since no answer to an old socket's
-  claim reaches a new one. A grant credited too late would outlive the gateway's.
+  claim reaches a new one. A grant credited too late would outlive the gateway's. **A stale-stream release retires
+  every claim still out** (`generation`): they keep their FIFO slots, so later answers still match in order, but a
+  delayed answer to one grants nothing to the same contender after it resumes.
 - **Background rounds write only as `holder` with an unexpired grant, checked before EVERY send step.** Stricter
   than web: no `fallback` standing. Standby, no answer, a closed or silent socket, `lease.error`, or settings not
   current (a pushed revision newer than the read, or a read older than 60 s) send nothing. A grant lost mid-round
   answers the crate `accountChanged` and the round ends.
+- **Simulation sends nothing** (`simulation on`, persisted in `simulation.json`; `repl.ts` passes
+  `preprocessStore.getSimulation`): the driver's sync stands down and releases every lease, and the drive loop checks
+  it again immediately before every place, amend and cancel, so turning it on stops a round already running. A
+  pre-entry tighten under simulation refuses its opening. An unreadable flag counts as on.
 - **The pre-entry tighten runs on the device that sends the order, whatever its standing** (as web, TEAL-648):
   `tightenThenAdmitAutoStop` (exported from `auto-stop/index.ts` for the gate) runs the crate's tighten to its end,
   then returns `admitOrder` under this process's Auto SL state; `autoStopActive` says when the gate takes that
@@ -328,19 +334,36 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   side**: each round or tighten diffs the core's record before and after and queues the sides it changed, tagged
   with the grant it ran under (`send` for a pre-entry tighten). A side whose grant ended is dropped, never sent, so
   the next holder's freeze is never overwritten. One PATCH (`writeAutoStopFrozen`) is out at a time; sides changed
-  meanwhile go after it settles. A 409 means another device changed one of those sides since the server's read
-  (NX #11883): those sides are dropped, never resent, and a read decides. The core's record is the stored one with the unconfirmed sides over it, so another
-  device's side on the same account stays; an acknowledged side is kept over it until a read sent after the write
-  is installed. No read resets the record while a round or tighten is running.
+  meanwhile go after it settles. **Writes are fenced by the frozen record's write counter** (NX #11883):
+  `enforcedRiskAutoStopFrozenRevision` on every read and PATCH snapshot (0 when absent), and the PATCH body is
+  `{enforcedRiskAutoStopFrozen, enforcedRiskAutoStopFrozenBase: <number>}`; there are no expected sides or per-side
+  ids, and sending the old `Expected` key is a 400. **The base is the newer, by request number, of the installed
+  read's counter and this process's last taken write's `frozenRevision`** (`frozenBase`): a read sent before that
+  write never rewinds it, so a follow-up queued behind the CLI's own write lands, and a batch split across writes
+  names each previous write's counter in turn. If the record moved since the base (anyone's write, web's included),
+  the server writes nothing and names every side: they are all dropped, the returned counter is NOT adopted, and no
+  frozen write goes out until the read requested after it is installed (`frozenReadBarrier`). A failed write keeps
+  its changes and recomputes the base when it is retried on the next run. The core's record is the stored one with
+  the unconfirmed sides over it, so another device's side on the same account stays; an acknowledged side is kept
+  over it until a read sent after the write is installed. No read resets the record while a round or tighten is
+  running. **When the grant's read is installed, an unsent change from before it is checked against the side it
+  adopted** (`changedFrom`, local only): one whose side differs is dropped and the read decides; unsent changes
+  never price a stop over another device's record. **Grant numbers are unique across instances and a round's change
+  is bound to its tracked entry**: a replaced exchange instance under the same name drops the old one's unsent
+  changes, and a round that ends after the replacement captures nothing. Account/symbol maps are null-prototype
+  (`emptyRecord`, `own`), so an account named `constructor` is written like any other.
 - **A grant settles before it writes** (as web's `TAKEOVER_SETTLE_MS`): a round waits 2 s for a write the previous
   holder had in flight to show, then for an account frame after it (10 s without one), as well as for the post-grant
-  settings read. A takeover lost before that read landed clears its barrier, so this device's openings are not
+  settings read. **Only an account observation ends it early** (`accountObserved`: private stream initialized and
+  healthy, positions and orders loaded); a ticker on a dead private stream does not. No round runs while the book is
+  not loaded (`bookLoaded`), the fallback included. A takeover lost before that read landed clears its barrier, so this device's openings are not
   refused as "taking over" while it stands by.
 - **The settings link is web's** (`criticalSettingsLink.ts`): `settings.subscribed`, `settings.resync` and
   `settings.unavailable` each require a fresh read, and while the gateway's link is down a read is current for 15 s
   (`ENFORCED_RISK_LINK_DOWN_CURRENT_MS`), not 60, with reads every 10 s. A pushed revision or resync no read has caught
   up with makes `readEnforcedRiskSettings` answer `updating`: the gate refuses an opening (or algo start) NotSent
-  until the read lands; closes and fills still use the stored read.
+  until the read lands; closes and fills still use the stored read. With no stored read it answers `updating` too
+  (closes under the crate's defaults), never `off`: a pushed revision may have turned the mode on.
 - **The lease renews only while this process can maintain**: a frame notes the lease only when the settings read is
   current, so with reads failing or the stream down it lapses after its frame window and a device that can maintain
   takes over.
@@ -351,9 +374,14 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   bracket the reservation priced, so a fill is stopped even if the REPL drops before the maintainer's next round.
   Web sends an add bare where a Full stop already covers its fill; that check is not ported, so such an add carries
   a Partial beside the Full stop (the safe direction).
-- **An exclusion the crate forgot stays forgotten here** (TEAL-600): an excluded flat symbol is visited so the crate
-  can forget the mark when it sees the side flat, and later reads are applied without it until the stored record
-  drops it. The CLI cannot write exclusions back; that waits for a web or mobile device to see the side flat.
+- **An exclusion the crate forgot is scoped to its revision and written back** (TEAL-600): an excluded flat symbol is
+  visited so the crate can forget the mark when it sees the side flat. Each forgotten mark keeps the critical
+  `revision` of the read it was seen under; reads at that revision are applied without it until the stored record
+  drops it, and a read at another revision drops the mark (an off/on cycle may have excluded a new trade there).
+  `writeAutoStopExcludedForget` PATCHes `{enforcedRiskAutoStopExcludedForget: [[account, symbol, side], ...]}` with
+  `X-Tealstreet-Critical-Base`, one revision and at most 32 KiB per write. 200 answers the sides removed; 409
+  `critical_settings_moved` drops that revision's marks and the next read decides; any other failure keeps the mark
+  and retries after the next round. A mark read without a revision stays local.
 - **A script's close/open split is the crate's** (`HostBindings.classifyExposure` -> `cliClassifyExposure`), so the
   close a script sends first is the one the CLI gate then admits the opening against.
 - **Renews only on private-stream frames** (`privateStreamLive`); 10 s without one releases once and stops

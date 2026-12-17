@@ -11,7 +11,13 @@ import {
   LEASE_HEARTBEAT_MS,
   type AutoStopLeases,
 } from './lease';
-import { createAutoStopDriver, frozenChange, type AutoStopDriver, type CliAdmitInput } from './maintainer';
+import {
+  createAutoStopDriver,
+  frozenChange,
+  type AutoStopDriver,
+  type CliAdmitInput,
+  type FrozenWriteOutcome,
+} from './maintainer';
 import { setEnforcedRiskPolicy, type CliAdmitOutcome } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 
 /**
@@ -241,14 +247,68 @@ let readSeq: number;
 let holdReads: boolean;
 let refreshes: number;
 let persisted: Record<string, unknown>[];
-/** Last expected sides sent with a frozen write. */
-let persistedExpected: Record<string, unknown>[];
+/** The base each frozen write named, and the server's answers. */
+let persistedBases: number[];
+let frozenAnswers: FrozenWriteOutcome[];
+/** The server's frozen record write counter, and the one the installed settings read carries. */
+let frozenCounter: number;
+let installedFrozenRevision: number;
 /** Sends an ownership change; by default the server takes it. */
 let persistOwned: (record: unknown) => Promise<void>;
-let persistFrozen: (
-  change: Record<string, unknown>,
-  expected: Record<string, unknown>,
-) => Promise<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>;
+let persistFrozen: (change: Record<string, unknown>, base: number) => Promise<FrozenWriteOutcome | 'refused'>;
+
+/** The sides a `{account: {symbol: {side: record}}}` change names, as `[account, symbol, side]`. */
+const sidesOf = (change: Record<string, unknown>): string[][] =>
+  Object.entries(change as Record<string, Record<string, Record<string, unknown>>>).flatMap(([account, symbols]) =>
+    Object.entries(symbols).flatMap(([symbol, sides]) => Object.keys(sides).map((side) => [account, symbol, side])),
+  );
+
+/**
+ * The NX route's frozen write: a record that moved since `base` (any write by anyone) takes nothing and names every
+ * side; otherwise the sides are stored and the counter moves.
+ */
+const serverWrite = (change: Record<string, unknown>, base: number): FrozenWriteOutcome => {
+  const seq = ++sentSeq;
+  if (base !== frozenCounter) return { conflicts: sidesOf(change), frozenRevision: frozenCounter, seq };
+  const next = structuredClone(storedFrozen ?? {}) as Record<string, Record<string, Record<string, unknown>>>;
+  for (const [account, symbol, side] of sidesOf(change)) {
+    const value = (change as Record<string, Record<string, Record<string, unknown>>>)[account][symbol][side];
+    next[account] ??= {};
+    next[account][symbol] ??= {};
+    if (value === null) delete next[account][symbol][side];
+    else next[account][symbol][side] = value;
+  }
+  storedFrozen = next;
+  frozenCounter++;
+  return { conflicts: [], frozenRevision: frozenCounter, seq };
+};
+
+/** Records the write, then answers it as the route does. */
+const persistOnServer = async (change: Record<string, unknown>, base: number): Promise<FrozenWriteOutcome> => {
+  persisted.push(change);
+  persistedBases.push(base);
+  const answer = serverWrite(change, base);
+  frozenAnswers.push(answer);
+  return answer;
+};
+
+/** A held write's answer that says only that it was taken. */
+const taken = (): FrozenWriteOutcome => ({ conflicts: [], seq: ++sentSeq });
+
+/** The held settings read lands now, carrying the server's counter. */
+const landRead = () => {
+  holdReads = false;
+  readSeq = ++sentSeq;
+  installedFrozenRevision = frozenCounter;
+};
+/** The REPL's simulation flag, the stored critical revision, and the exclusion forgets the driver wrote back. */
+let simulating: boolean;
+let storedRevision: number | undefined;
+let forgets: { sides: readonly (readonly string[])[]; base: number }[];
+let persistExcludedForget: (
+  sides: readonly (readonly [string, string, string])[],
+  base: number,
+) => Promise<{ readonly forgotten: readonly (readonly string[])[] } | 'moved' | 'refused'>;
 
 /** Advance in small steps, delivering a store frame each 500 ms, as a live private stream would. */
 const run = async (ms: number) => {
@@ -291,28 +351,23 @@ beforeEach(() => {
   };
   freezeInRun = undefined;
   storedFrozen = {};
+  simulating = false;
+  storedRevision = undefined;
+  forgets = [];
+  persistExcludedForget = async (sides, base) => {
+    forgets.push({ sides, base });
+    return { forgotten: sides };
+  };
   sentSeq = 0;
   readSeq = 0;
   holdReads = false;
   refreshes = 0;
   persisted = [];
-  // the server stores the change side by side, as the route does
-  persistedExpected = [];
-  persistFrozen = async (change, expected) => {
-    persisted.push(change);
-    persistedExpected.push(expected);
-    const next = structuredClone(storedFrozen ?? {}) as Record<string, Record<string, Record<string, unknown>>>;
-    for (const [account, symbols] of Object.entries(change as Record<string, Record<string, Record<string, unknown>>>))
-      for (const [symbol, sides] of Object.entries(symbols))
-        for (const [side, value] of Object.entries(sides)) {
-          next[account] ??= {};
-          next[account][symbol] ??= {};
-          if (value === null) delete next[account][symbol][side];
-          else next[account][symbol][side] = value;
-        }
-    storedFrozen = next;
-    return { conflicts: [] };
-  };
+  persistedBases = [];
+  frozenAnswers = [];
+  frozenCounter = 0;
+  installedFrozenRevision = 0;
+  persistFrozen = persistOnServer;
   leases = createAutoStopLeases({ gateway: gateway.socket, deviceId: () => CLI });
   driver = createAutoStopDriver({
     leases,
@@ -323,18 +378,25 @@ beforeEach(() => {
       excluded: storedExcluded,
       owned: { fresh: true },
       frozen: storedFrozen,
+      frozenRevision: installedFrozenRevision,
       plannedStops: {},
+      revision: storedRevision,
     }),
     settingsReadSeq: () => readSeq,
     // a read lands at once unless a test holds it
     requestSettingsRead: () => {
       refreshes++;
       const target = ++sentSeq;
-      if (!holdReads) readSeq = target;
+      if (!holdReads) {
+        readSeq = target;
+        installedFrozenRevision = frozenCounter;
+      }
       return target;
     },
-    persistFrozen: (change, expected) => persistFrozen(change, expected),
+    persistFrozen: (change, base) => persistFrozen(change, base),
     persistOwned: (record) => persistOwned(record),
+    persistExcludedForget: (sides, base) => persistExcludedForget(sides, base),
+    simulating: () => simulating,
     settingsCurrent: () => settingsCurrent,
     owner: () => 'user-1',
     lifetime: () => 1,
@@ -847,6 +909,37 @@ describe('Auto SL lease answers (review of #4355)', () => {
     lease.dispose();
   });
 
+  it('grants nothing for a claim answered after a stale-stream release, and keeps later answers in order', async () => {
+    const gw = manualGateway();
+    const lease = createAutoStopLeases({ gateway: gw.socket, deviceId: () => CLI });
+    lease.contend('main', leaseKey, { onGranted: vi.fn(), onLost: vi.fn() });
+    lease.noteFrame('main', { privateHealthy: true, privateInitialized: true });
+    const grant = () => gw.deliver({ type: 'lease.state', account: leaseKey, holder: CLI, expiresInMs: 8_000 });
+    // claims at 0, 2, 4 and 6 s are answered; the 8 s renewal's answer is delayed
+    grant();
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(LEASE_HEARTBEAT_MS);
+      grant();
+    }
+    await vi.advanceTimersByTimeAsync(LEASE_HEARTBEAT_MS);
+    expect(gw.claims).toHaveLength(5);
+    // 10 s with no private frame: the CLI releases
+    await vi.advanceTimersByTimeAsync(LEASE_HEARTBEAT_MS);
+    expect(lease.standing('main')).toBe('pending');
+    // a frame at 10.1 s resumes the same contender, which claims again
+    await vi.advanceTimersByTimeAsync(100);
+    lease.noteFrame('main', { privateHealthy: true, privateInitialized: true });
+    expect(gw.claims).toHaveLength(6);
+    // the old renewal's answer at 10.2 s predates the release
+    await vi.advanceTimersByTimeAsync(100);
+    grant();
+    expect(lease.standing('main')).not.toBe('holder');
+    // the answer to the claim at 10.1 s is matched to it, in order
+    grant();
+    expect(lease.standing('main')).toBe('holder');
+    lease.dispose();
+  });
+
   it('restarts the socket when an answer cannot be matched to its claim', async () => {
     const gw = manualGateway();
     const lease = createAutoStopLeases({ gateway: gw.socket, deviceId: () => CLI });
@@ -874,8 +967,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     expect(leases.standing('main')).toBe('holder');
     expect(refreshes).toBeGreaterThanOrEqual(1);
     expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
-    holdReads = false;
-    readSeq = ++sentSeq;
+    landRead();
     await run(2_000);
     expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
   });
@@ -918,8 +1010,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(300) } } });
     // the read sent after the write lands with it, and the change is the stored record from then on
     storedFrozen = fresh;
-    holdReads = false;
-    readSeq = sentSeq;
+    landRead();
     venue.change();
     await run(2_000);
     await driver.idle();
@@ -944,10 +1035,10 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
 
   it('coalesces changes made while a write is out and sends them after it settles', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
-    const writes: Deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>[] = [];
+    const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
     persistFrozen = (change) => {
       persisted.push(change);
-      const next = deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>();
+      const next = deferred<FrozenWriteOutcome | 'refused'>();
       writes.push(next);
       return next.promise;
     };
@@ -965,7 +1056,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     await run(2_000);
     await driver.idle();
     expect(persisted).toHaveLength(1);
-    writes[0].resolve({ conflicts: [] });
+    writes[0].resolve(taken());
     await vi.advanceTimersByTimeAsync(0);
     expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(300) } } }, { main: { BTCUSDT: { long: null } } }]);
   });
@@ -1004,7 +1095,7 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     persistFrozen = async (change) => {
       persisted.push(change);
-      return { conflicts: [['main', 'BTCUSDT', 'long']] };
+      return { conflicts: [['main', 'BTCUSDT', 'long']], seq: ++sentSeq };
     };
     driver.start();
     await run(4_500);
@@ -1020,35 +1111,6 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(300) } } }]);
     // the next run works from the stored record, not the refused change
     expect(frozenHeld).toEqual({});
-  });
-
-  it('sends what each side held when it changed it, and what an earlier write out on the wire will leave', async () => {
-    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
-    const writes: Deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>[] = [];
-    persistFrozen = (change, expected) => {
-      persisted.push(change);
-      persistedExpected.push(expected);
-      const next = deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>();
-      writes.push(next);
-      return next.promise;
-    };
-    driver.start();
-    await run(4_500);
-    await driver.idle();
-    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
-    venue.change();
-    await run(2_000);
-    await driver.idle();
-    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(250));
-    venue.change();
-    await run(2_000);
-    await driver.idle();
-    writes[0].resolve({ conflicts: [] });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(persistedExpected).toEqual([
-      { main: { BTCUSDT: { long: null } } },
-      { main: { BTCUSDT: { long: record(300) } } },
-    ]);
   });
 
   it('splits a change too large for one write across several', async () => {
@@ -1142,10 +1204,10 @@ describe('Auto SL handover hardening (review of #4355, ly48tn)', () => {
     await run(4_500);
     await driver.idle();
     // a 500 freeze is sent, and its answer is held while the lease moves
-    const writes: Deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>[] = [];
+    const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
     persistFrozen = (change) => {
       persisted.push(change);
-      const next = deferred<{ readonly conflicts: readonly (readonly string[])[] } | 'refused'>();
+      const next = deferred<FrozenWriteOutcome | 'refused'>();
       writes.push(next);
       return next.promise;
     };
@@ -1163,7 +1225,7 @@ describe('Auto SL handover hardening (review of #4355, ly48tn)', () => {
     await run(6_000);
     await driver.idle();
     expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(250) } } });
-    writes[0].resolve({ conflicts: [] });
+    writes[0].resolve(taken());
   });
 
   it("a takeover lost before its read landed no longer refuses this device's openings", async () => {
@@ -1245,7 +1307,7 @@ describe('Auto SL frozen write size (review of #11883, beotin #5)', () => {
     await run(4_500);
     await driver.idle();
     persisted.length = 0;
-    persistedExpected.length = 0;
+    persistedBases.length = 0;
     // 300 sides on symbols of three-byte characters: about twice the batch bound in bytes, under it in characters
     freezeInRun = () => {
       for (let index = 0; index < 300; index++)
@@ -1263,11 +1325,14 @@ describe('Auto SL frozen write size (review of #11883, beotin #5)', () => {
         new TextEncoder().encode(
           JSON.stringify({
             enforcedRiskAutoStopFrozen: change,
-            enforcedRiskAutoStopFrozenExpected: persistedExpected[index],
+            enforcedRiskAutoStopFrozenBase: persistedBases[index],
           }),
         ).length,
     );
     expect(Math.max(...bytes)).toBeLessThanOrEqual(32 * 1024);
+    // one at a time, each naming the counter the one before it produced
+    expect(persistedBases).toEqual(persistedBases.map((_, index) => persistedBases[0] + index));
+    expect(frozenAnswers.every((answer) => answer.conflicts.length === 0)).toBe(true);
     const sent = persisted.flatMap((change) => Object.keys((change as Record<string, Record<string, unknown>>).main));
     expect(new Set(sent).size).toBe(300);
   });
@@ -1284,6 +1349,367 @@ describe('Auto SL takeover settle (review of #4355)', () => {
     expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(2_500);
     expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Auto SL in simulation mode (review of #4355, S1)', () => {
+  it('holds no lease and places nothing while simulation is on, and stands down when it is turned on', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    simulating = true;
+    driver.start();
+    await run(6_000);
+    expect(gateway.sent.some((frame) => frame.type === 'lease.claim')).toBe(false);
+    expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+    // off: the next sync contends and maintains
+    simulating = false;
+    await run(9_000);
+    await driver.idle();
+    expect(leases.standing('main')).toBe('holder');
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+    // on again: the lease is released for a device that maintains, and nothing more is sent
+    simulating = true;
+    await run(6_000);
+    expect(gateway.sent.at(-1)).toEqual({ type: 'lease.release', account: leaseKey, device: CLI });
+    expect(gateway.holder).toBeNull();
+    venue.change();
+    await run(6_000);
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+    expect(venue.exchange.updateOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('a send queued when simulation turns on never reaches the venue', async () => {
+    driver.start();
+    await run(3_500);
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+    // switched on while the first send is out, before any sync
+    simulating = true;
+    venue.placed[0].resolve(['stop-1']);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(venue.exchange.updateOrder).not.toHaveBeenCalled();
+    expect(crate.results).toEqual([{ kind: 'done', ids: ['stop-1'] }, { kind: 'accountChanged' }]);
+  });
+
+  it('refuses an opening rather than tighten while simulation is on', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(3_500);
+    await driver.idle();
+    simulating = true;
+    const outcome = await driver.tightenThenAdmit({
+      exchange: venue.exchange,
+      account: 'main',
+      inputOf: () => ({ order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {}, held: 0 }) as never,
+      apply: (result) => result,
+    });
+    expect(outcome).toEqual({ kind: 'refused', message: expect.stringMatching(/Simulation is on/) });
+    expect(crate.core.beginTighten).not.toHaveBeenCalled();
+    expect(crate.core.admitOrder).not.toHaveBeenCalled();
+  });
+});
+
+describe('Auto SL takeover settle needs an account observation (review of #4355, S3/A4)', () => {
+  it('a ticker on a dead private stream does not end the settle', async () => {
+    const health = (venue.exchange.store as { socketHealth: { privateHealthy: boolean } }).socketHealth;
+    driver.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(leases.standing('main')).toBe('holder');
+    health.privateHealthy = false;
+    for (let i = 0; i < 6; i++) {
+      venue.emit();
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+    // the private stream is back: its next frame ends the settle
+    health.privateHealthy = true;
+    venue.emit();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs no round while orders are not loaded, even past the fallback', async () => {
+    const loaded = (venue.exchange.store as { loaded: { orders: boolean } }).loaded;
+    loaded.orders = false;
+    driver.start();
+    await run(12_000);
+    expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+    loaded.orders = true;
+    await run(2_000);
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Auto SL takeover read against unsent freezes (review of #4355, S4/A6)', () => {
+  const tightenOnce = () =>
+    driver.tightenThenAdmit({
+      exchange: venue.exchange,
+      account: 'main',
+      inputOf: () => ({ order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {}, held: 0 }) as never,
+      apply: (result) => result,
+    });
+
+  /** A standby tighten freezes 500 and its PATCH fails; the browser then lets the lease go with `stored` saved. */
+  const failedStandbyFreezeThenTakeover = async (stored: unknown) => {
+    const save = persistFrozen;
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    gateway.claim(BROWSER, true, leaseKey, false);
+    driver.start();
+    await run(3_000);
+    expect(leases.standing('main')).toBe('standby');
+    persistFrozen = async () => {
+      throw new Error('the server answered 503');
+    };
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
+    await expect(tightenOnce()).resolves.toEqual(admitted);
+    freezeInRun = undefined;
+    persistFrozen = save;
+    storedFrozen = stored;
+    gateway.release(BROWSER, leaseKey);
+    await run(6_000);
+    await driver.idle();
+    expect(crate.core.beginRound).toHaveBeenCalled();
+  };
+
+  it('drops it when the adopted side differs from what it was changed from', async () => {
+    await failedStandbyFreezeThenTakeover({ main: { BTCUSDT: { long: record(250) } } });
+    expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+    expect(persisted).toEqual([]);
+  });
+
+  it('keeps it when the adopted side is still the one it was changed from', async () => {
+    await failedStandbyFreezeThenTakeover({});
+    expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(500) } } });
+    expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(500) } } }]);
+    expect(frozenAnswers.at(-1)?.conflicts).toEqual([]);
+  });
+});
+
+describe('Auto SL replaced account instance (review of #4355, S5)', () => {
+  it("never sends or overlays the old instance's freeze on the replacement", async () => {
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
+    driver.start();
+    await run(3_500);
+    expect(venue.exchange.placeOrder).toHaveBeenCalledTimes(1);
+    freezeInRun = undefined;
+    const old = venue;
+    venue = fakeExchange();
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-2']);
+    accounts = () => [{ name: 'main', exchange: venue.exchange, accountConfig }];
+    driver.sync();
+    await run(1_000);
+    expect(leases.standing('main')).toBe('holder');
+    // the old round's placement resolves only now, under the replacement's grant
+    old.placed[0].resolve(['stop-1']);
+    await run(6_000);
+    await driver.idle();
+    expect(persisted).toEqual([]);
+    expect(frozenHeld).toEqual({});
+  });
+});
+
+describe('Auto SL forgotten exclusions are scoped and persisted (review of #4355, S9/A8)', () => {
+  const ethMarket = {
+    id: 'ETHUSDT',
+    symbol: 'ETHUSDT',
+    base: 'ETH',
+    quote: 'USDT',
+    active: true,
+    precision: { amount: 0.001, price: 0.01 },
+    limits: { amount: { min: 0.001, max: 1_000 }, leverage: { min: 1, max: 100 } },
+    contractSize: 1,
+    isInverse: false,
+  };
+  const excluded = { main: { ETHUSDT: { long: true } } };
+  const appliedExcluded = () => vi.mocked(crate.core.setSettings).mock.calls.at(-1)?.[0].excluded;
+
+  /** A round sees ETHUSDT long flat at revision 5 and forgets its exclusion; later rounds forget nothing. */
+  const forgetAtRevision5 = async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    storedExcluded = excluded;
+    storedRevision = 5;
+    (venue.exchange.store as { markets: unknown[] }).markets = [ethMarket];
+    vi.mocked(crate.core.beginRound).mockImplementationOnce(() => {
+      excludedHeld = {};
+      return { finished: true };
+    });
+    vi.mocked(crate.core.beginRound).mockImplementation(() => ({ finished: true }));
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    expect(excludedHeld).toEqual({});
+  };
+
+  it('writes the forget back against the revision it was seen at, and a read at another revision drops the mark', async () => {
+    await forgetAtRevision5();
+    expect(forgets).toEqual([{ sides: [['main', 'ETHUSDT', 'long']], base: 5 }]);
+    // the server keeps listing it at 5 (say, not yet read back): the mark holds
+    await run(6_000);
+    await driver.idle();
+    expect(excludedHeld).toEqual({});
+    // an off/on cycle excluded a new trade there at 6: the fresh exclusion wins
+    storedRevision = 6;
+    await run(6_000);
+    await driver.idle();
+    expect(appliedExcluded()).toEqual(excluded);
+    expect(excludedHeld).toEqual(excluded);
+  });
+
+  it('drops the marks for a revision the server says moved, so the next read decides', async () => {
+    persistExcludedForget = async (sides, base) => {
+      forgets.push({ sides, base });
+      return 'moved';
+    };
+    await forgetAtRevision5();
+    await run(6_000);
+    await driver.idle();
+    expect(forgets).toHaveLength(1);
+    expect(excludedHeld).toEqual(excluded);
+  });
+
+  it('keeps the mark through a failed write and tries again after the next round', async () => {
+    let failing = true;
+    persistExcludedForget = async (sides, base) => {
+      forgets.push({ sides, base });
+      if (failing) throw new Error('the server answered 503');
+      return { forgotten: sides };
+    };
+    await forgetAtRevision5();
+    expect(forgets).toHaveLength(1);
+    expect(excludedHeld).toEqual({});
+    failing = false;
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(forgets).toEqual([
+      { sides: [['main', 'ETHUSDT', 'long']], base: 5 },
+      { sides: [['main', 'ETHUSDT', 'long']], base: 5 },
+    ]);
+    expect(excludedHeld).toEqual({});
+  });
+});
+
+describe('Auto SL frozen writes and the server contract (review of #4355, 8pjzhk; NX #11883)', () => {
+  it('sends a freeze on an account named constructor', async () => {
+    const sent: Record<string, unknown>[] = [];
+    persistFrozen = async (change) => {
+      sent.push(change);
+      return taken();
+    };
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    accounts = () => [{ name: 'constructor', exchange: venue.exchange, accountConfig }];
+    freezeInRun = () => {
+      frozenHeld = { constructor: { BTCUSDT: { long: record(300) } } };
+    };
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    expect(sent).toHaveLength(1);
+    expect(Object.hasOwn(sent[0], 'constructor')).toBe(true);
+    expect(JSON.parse(JSON.stringify(sent[0]))).toEqual({ constructor: { BTCUSDT: { long: record(300) } } });
+  });
+
+  it('bases a follow-up queued behind its own write on the counter that write returned, and it lands', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    // reads are held from here: the installed one still carries counter 0
+    holdReads = true;
+    let release: () => void = () => {};
+    persistFrozen = (change, base) => {
+      persisted.push(change);
+      persistedBases.push(base);
+      return new Promise((resolve) => (release = () => resolve(serverWrite(change, base))));
+    };
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    // the follow-up is queued while the first write is out
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(250));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(persisted).toHaveLength(1);
+    persistFrozen = persistOnServer;
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(persistedBases).toEqual([0, 1]);
+    expect(frozenAnswers.at(-1)).toMatchObject({ conflicts: [], frozenRevision: 2 });
+    expect(storedFrozen).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+  });
+
+  it("drops its changes when another device wrote in between, and writes again only on a read's counter", async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    holdReads = true;
+    // another device writes the record; this process has not read it
+    frozenCounter = 1;
+    const refreshesBefore = refreshes;
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(persistedBases).toEqual([0]);
+    expect(frozenAnswers[0]).toEqual({
+      conflicts: [['main', 'BTCUSDT', 'long']],
+      frozenRevision: 1,
+      seq: expect.any(Number),
+    });
+    expect(refreshes).toBeGreaterThan(refreshesBefore);
+    // a change made before the requested read lands waits for it; the returned counter is not adopted
+    freezeInRun = freeze('main', 'ETHUSDT', 'short', record(200));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(persisted).toHaveLength(1);
+    // the refused change no longer lies over the record, even before the read lands
+    expect(frozenHeld).toEqual({ main: { ETHUSDT: { short: record(200) } } });
+    freezeInRun = undefined;
+    landRead();
+    await run(6_000);
+    await driver.idle();
+    expect(persisted).toEqual([
+      { main: { BTCUSDT: { long: record(300) } } },
+      { main: { ETHUSDT: { short: record(200) } } },
+    ]);
+    expect(persistedBases).toEqual([0, 1]);
+    expect(storedFrozen).toEqual({ main: { ETHUSDT: { short: record(200) } } });
+  });
+
+  it('refuses a delayed create made at counter 0 when the record is at 2, every side, and never resends it', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    holdReads = true;
+    // another holder froze a side and cleared it since: the record is at 2, and empty again
+    frozenCounter = 2;
+    freezeInRun = () => {
+      freeze('main', 'BTCUSDT', 'long', record(300))();
+      freeze('main', 'ETHUSDT', 'short', record(200))();
+    };
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = undefined;
+    expect(persistedBases).toEqual([0]);
+    expect(frozenAnswers[0].conflicts).toEqual([
+      ['main', 'BTCUSDT', 'long'],
+      ['main', 'ETHUSDT', 'short'],
+    ]);
+    // neither side prices the next round, even before the read lands
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(frozenHeld).toEqual({});
+    landRead();
+    await run(6_000);
+    await driver.idle();
+    expect(persisted).toHaveLength(1);
+    expect(storedFrozen).toEqual({});
+    expect(frozenHeld).toEqual({});
   });
 });
 

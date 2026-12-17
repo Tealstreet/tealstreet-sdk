@@ -16,6 +16,7 @@ import {
   enforcedRiskSettingsReadSeq,
   readEnforcedRiskSnapshot,
   requestEnforcedRiskReadAfterNow,
+  writeAutoStopExcludedForget,
   writeAutoStopFrozen,
   writeAutoStopOwned,
 } from '../enforced-risk-settings';
@@ -30,6 +31,8 @@ export interface AutoStopSessionOptions {
   readonly accounts: () => MaintainedAccount[];
   readonly warn: (text: string) => void;
   readonly createSocket?: (url: string) => RelaySocket;
+  /** The REPL's persisted simulation mode: while it is on, Auto SL stands down and sends nothing to the venue. */
+  readonly simulating?: () => boolean;
 }
 
 interface Session {
@@ -73,6 +76,8 @@ const build = (opts: AutoStopSessionOptions): Session => {
     requestSettingsRead: requestEnforcedRiskReadAfterNow,
     persistFrozen: writeAutoStopFrozen,
     persistOwned: writeAutoStopOwned,
+    persistExcludedForget: writeAutoStopExcludedForget,
+    simulating: opts.simulating,
     owner: () => getStorageOwner() ?? '',
     lifetime: () => epoch,
     sessionCurrent: () => isStorageSessionCurrent(epoch),
