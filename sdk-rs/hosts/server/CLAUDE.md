@@ -796,12 +796,18 @@ off, and no host notify means no link.
   changed.
 - Interest leases (§8) outlive a reconnect and lapse 2 minutes after their last
   renewal; renewing a lapsed key is a new watch. Send history is kept per account's
-  watch (`Leases::watch`): a frame written while that watch was withdrawn or replaced
-  records none, so the new watch gets its first frame at once.
+  watch (`Leases::watch`) and counts only while that watch is unchanged, at record and
+  at every due check, so a new or replaced watch gets its first frame at once. A new
+  watch reads stores at once; it and a changed `slow` re-arm the idle wake; a renewal
+  does neither, so continuous renewals never hold back pings or polls.
 - It publishes only DELEGATED residents still running (§22) whose own router grant is
   the owner's current one, enforced or shadowed (`Running::lease_current`,
   `Permit::current`); frames carry that grant's `ownerEpoch`, and custody, signing
-  generation and epoch are checked again at the write.
+  generation and epoch are checked again at the write; the last check runs under the
+  resident's router-grant lock in the same step as `start_send`
+  (`Observation::commit`, `Permit::while_current`). A frame is prepared, then
+  rechecked (leases, silence, deadline), then committed; it is decided only once all
+  readable hub input is applied. A store read answered past `READ_TIMEOUT` is dropped.
 - `positions` goes at the lease's cadence (never under `slow`) and at once on a change
   of side, size or `loaded`, a new epoch or T1 turning on; T1 only under a lease with
   `t1`. `observedAt` is stamped in the engine turn that reads the rows. `loaded` is

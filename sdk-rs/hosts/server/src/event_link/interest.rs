@@ -32,6 +32,9 @@ struct Sent {
     shape: Shape,
     epoch: String,
     t1: bool,
+    /// The watch the frame was written under; history counts only while the
+    /// account's watch is still this one.
+    watch: Watch,
 }
 
 /// The leases the hub holds on this box, keyed by owner and account. Phase 1
@@ -50,7 +53,10 @@ pub(crate) struct Leases {
 }
 
 pub(crate) enum Applied {
-    Leased,
+    /// A new watch: no lease had this key, or it had lapsed.
+    Added,
+    /// The same watch, renewed (its terms may change).
+    Renewed,
     Withdrawn,
     /// A stream this build does not serve yet, or the lease table is full.
     Ignored,
@@ -72,12 +78,12 @@ impl Leases {
             self.forget_unwatched();
             return Applied::Withdrawn;
         }
-        let generation = match self.terms.get(&key) {
-            Some(terms) => terms.generation,
+        let (generation, applied) = match self.terms.get(&key) {
+            Some(terms) => (terms.generation, Applied::Renewed),
             None if self.terms.len() >= MAX_LEASES => return Applied::Ignored,
             None => {
                 self.generations += 1;
-                self.generations
+                (self.generations, Applied::Added)
             }
         };
         self.terms.insert(
@@ -89,7 +95,7 @@ impl Leases {
                 generation,
             },
         );
-        Applied::Leased
+        applied
     }
 
     pub fn slow(&mut self, floor_ms: u64) {
@@ -133,7 +139,8 @@ impl Leases {
             .iter()
             .filter_map(|((owner, digest), sent)| {
                 let (cadence, _) = self.covering(owner, digest)?;
-                Some(sent.at + cadence.max(self.floor))
+                // History from an earlier watch is due at once (`due`).
+                (sent.watch == self.watch(owner, digest)).then(|| sent.at + cadence.max(self.floor))
             })
             .filter(|due| *due > after)
             .min()
@@ -174,9 +181,12 @@ impl Leases {
                 continue;
             };
             let cadence = cadence.max(self.floor);
+            let watch = self.watch(owner, digest);
             let send = self
                 .sent
                 .get(&(owner.to_owned(), digest.clone()))
+                // A frame written under an earlier watch is no history for this one.
+                .filter(|sent| sent.watch == watch)
                 .is_none_or(|sent| {
                     let elapsed = now.saturating_duration_since(sent.at);
                     elapsed >= cadence
@@ -229,6 +239,7 @@ impl Leases {
                 shape: observation.positions.shape.clone(),
                 epoch: observation.epoch.clone(),
                 t1,
+                watch: watch.clone(),
             },
         );
     }
@@ -402,6 +413,10 @@ mod tests {
             epoch: epoch.into(),
             owner_epoch: 1,
             current: Box::new(|| true),
+            commit: Box::new(|send: &mut dyn FnMut()| {
+                send();
+                true
+            }),
             observed_at: 1,
             positions: project(&rows, true, |_| None, |_| None),
         }
@@ -566,14 +581,20 @@ mod tests {
         for n in 0..MAX_LEASES {
             let mut lease = interest(None, 5_000, false, 120_000);
             lease.owner = format!("u{n}");
-            assert!(matches!(leases.apply(&lease, start), Applied::Leased));
+            assert!(matches!(
+                leases.apply(&lease, start),
+                Applied::Added | Applied::Renewed
+            ));
         }
         let mut lease = interest(None, 5_000, false, 120_000);
         lease.owner = "one-more".into();
         assert!(matches!(leases.apply(&lease, start), Applied::Ignored));
         lease.owner = "u0".into();
         assert!(
-            matches!(leases.apply(&lease, start), Applied::Leased),
+            matches!(
+                leases.apply(&lease, start),
+                Applied::Added | Applied::Renewed
+            ),
             "renewal"
         );
     }
@@ -923,6 +944,32 @@ mod tests {
             leases.due(OWNER, &seen, late),
             vec![(0, false)],
             "the renewed key is a new watch: its first frame goes at once"
+        );
+    }
+
+    #[test]
+    fn history_belongs_to_the_watch_it_was_written_under() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        // A long-lived wildcard and a short exact lease on A, both slow.
+        leases.apply(&interest(None, 60_000, false, 120_000), start);
+        leases.apply(&interest(Some(digest('a')), 60_000, false, 1_000), start);
+        let seen = [observation('a', 1.0, "e:1")];
+        send(&mut leases, OWNER, &seen, start);
+        // The exact lease lapses while the wildcard keeps A covered; renewing
+        // it starts a new watch, and the old frame is no history for it.
+        let later = start + Duration::from_secs(2);
+        leases.expire(later);
+        leases.apply(&interest(Some(digest('a')), 60_000, false, 120_000), later);
+        assert_eq!(
+            leases.due(OWNER, &seen, later),
+            vec![(0, false)],
+            "the old cadence no longer suppresses the new watch's first frame"
+        );
+        assert_eq!(
+            leases.next_due(start),
+            None,
+            "and no stale deadline is armed for it"
         );
     }
 }

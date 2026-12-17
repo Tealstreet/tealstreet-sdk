@@ -139,7 +139,14 @@ pub(crate) struct Observation {
     /// Still the same lease epoch, unfenced, the same account and the same
     /// epoch: checked right before sending, after every awaited read.
     pub current: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Runs the hand-over to the socket under the resident's own router grant,
+    /// only if that grant is still current and the signing generation and
+    /// disposal are unchanged; false (not run) otherwise.
+    pub commit: Commit,
 }
+
+/// See `Observation::commit`.
+pub(crate) type Commit = Box<dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync>;
 
 /// Reads an owner's accounts on this box: every one, or only the digests given
 /// when no lease covers them all. The registry in production.
@@ -244,12 +251,98 @@ async fn connect(config: &Config) -> Result<Socket, String> {
     }
 }
 
-/// How a wait ended: its step finished, a ping fell due, or a lease was added
-/// (only waits that allow interruption return the last two).
+/// How a wait ended: its step finished, a ping fell due, or the idle wake must
+/// be re-armed (a new watch, or a changed `slow`); only waits that allow
+/// interruption return the last two.
 enum Waited<T> {
     Done(T),
     PingDue,
-    Leased,
+    Rearm,
+}
+
+/// What one hub frame changed for the driver.
+#[derive(Default)]
+struct Change {
+    /// A new watch: read stores at once.
+    poll_now: bool,
+    /// A new watch or a changed `slow`: the armed idle wake is stale.
+    rearm: bool,
+}
+
+/// A frame to write. It is decided under the current leases only once the
+/// socket can take it, rechecked after it is built, and handed to the socket
+/// under its own authority (`Session::write`).
+trait Outgoing {
+    fn prepare(&mut self, leases: &Leases) -> Option<Message>;
+    /// Still allowed after preparing: the last lease check before the commit.
+    fn still(&self, _leases: &Leases) -> bool {
+        true
+    }
+    /// Runs `send` under this frame's authority; false (and not run) when it
+    /// no longer holds.
+    fn commit(&self, send: &mut dyn FnMut()) -> bool {
+        send();
+        true
+    }
+}
+
+/// A ping or a gap: no lease or custody of its own.
+struct Plain(Option<Message>);
+
+impl Outgoing for Plain {
+    fn prepare(&mut self, _leases: &Leases) -> Option<Message> {
+        self.0.take()
+    }
+}
+
+/// One account's `positions` frame.
+struct StateFrame<'a> {
+    owner: &'a str,
+    observation: &'a Observation,
+    /// The T1 tier and watch it was decided under.
+    decided: Option<(bool, interest::Watch)>,
+}
+
+impl StateFrame<'_> {
+    fn due(&self, leases: &Leases) -> Option<bool> {
+        let observation = std::slice::from_ref(self.observation);
+        leases
+            .due(self.owner, observation, Instant::now())
+            .first()
+            .map(|&(_, t1)| t1)
+    }
+}
+
+impl Outgoing for StateFrame<'_> {
+    fn prepare(&mut self, leases: &Leases) -> Option<Message> {
+        let t1 = self.due(leases)?;
+        if !(self.observation.current)() {
+            return None;
+        }
+        let frame = BoxFrame::State {
+            envelope: Box::new(state_event(self.owner, self.observation, t1)),
+        };
+        if let Err(why) = frame.validate() {
+            Log::warn(&format!(
+                "event link: positions frame not sent ({why:?}): {frame:?}"
+            ));
+            return None;
+        }
+        let watch = leases.watch(self.owner, &self.observation.account.digest);
+        self.decided = Some((t1, watch));
+        Some(Message::text(serde_json::to_string(&frame).ok()?))
+    }
+
+    fn still(&self, leases: &Leases) -> bool {
+        let watch = leases.watch(self.owner, &self.observation.account.digest);
+        self.decided
+            .as_ref()
+            .is_some_and(|(t1, decided)| self.due(leases) == Some(*t1) && *decided == watch)
+    }
+
+    fn commit(&self, send: &mut dyn FnMut()) -> bool {
+        (self.observation.commit)(send)
+    }
 }
 
 /// One link to the hub. The session task alone owns the socket and both reads
@@ -264,8 +357,10 @@ struct Session<S> {
     silence: Pin<Box<tokio::time::Sleep>>,
     /// Keepalive pings, sent while idle, while reading stores and between writes.
     ping: tokio::time::Interval,
-    /// A lease was added: read at once rather than at the next poll.
+    /// A new watch: read stores at once rather than at the next poll.
     poll_now: bool,
+    /// The armed idle wake is stale (a new watch or a changed `slow`).
+    rearm: bool,
 }
 
 impl<S, E> Session<S>
@@ -282,6 +377,7 @@ where
             silence: Box::pin(tokio::time::sleep_until(heard_until)),
             ping,
             poll_now: true,
+            rearm: false,
         }
     }
 
@@ -300,33 +396,36 @@ where
         self.heard_until = received + Duration::from_millis(v1::LINK_SILENT_MS);
         self.silence.as_mut().reset(self.heard_until);
         match message {
-            Message::Text(text) => self.poll_now |= receive(text.as_str(), received, leases, gaps),
+            Message::Text(text) => {
+                let change = receive(text.as_str(), received, leases, gaps);
+                self.poll_now |= change.poll_now;
+                self.rearm |= change.rearm;
+            }
             Message::Close(_) => return Err("closed by hub"),
             _ => {}
         }
         Ok(())
     }
 
-    /// Waits for `step` while reading and applying hub frames: each poll first
-    /// applies up to `MAX_READS_PER_POLL` readable frames, then judges silence
-    /// inclusively, before `step` may finish. With `on_lease`, a new lease
-    /// ends the wait; with `on_ping`, a due ping does (ahead of `step`), so the
-    /// caller can act on it.
+    /// Waits for `step` while reading and applying hub frames. Each poll
+    /// applies up to `MAX_READS_PER_POLL` readable frames; then silence (and
+    /// `deadline`) are judged inclusively; then a due ping may interrupt
+    /// (`on_ping`) even under sustained input, but `step` may finish only once
+    /// all readable input has been applied, so nothing is decided ahead of a
+    /// control frame still waiting to be read; then a stale idle wake may
+    /// interrupt (`on_rearm`), after the timers.
     async fn wait<T>(
         &mut self,
         leases: &mut Leases,
         gaps: &Mutex<Gaps>,
-        (on_lease, on_ping): (bool, bool),
+        (on_rearm, on_ping): (bool, bool),
+        deadline: Option<Instant>,
         mut step: impl FnMut(&mut S, &mut std::task::Context<'_>) -> std::task::Poll<Result<T, ()>>,
     ) -> Result<Waited<T>, &'static str> {
         use std::task::Poll;
         std::future::poll_fn(|cx| {
-            for read in 0.. {
-                if read == MAX_READS_PER_POLL {
-                    // More may be waiting: come back for them after the rest.
-                    cx.waker().wake_by_ref();
-                    break;
-                }
+            let mut caught_up = false;
+            for _ in 0..MAX_READS_PER_POLL {
                 match self.socket.poll_next_unpin(cx) {
                     Poll::Ready(Some(Ok(message))) => {
                         if let Err(why) = self.read(message, Instant::now(), leases, gaps) {
@@ -334,20 +433,32 @@ where
                         }
                     }
                     Poll::Ready(Some(Err(_)) | None) => return Poll::Ready(Err("read ended")),
-                    Poll::Pending => break,
+                    Poll::Pending => {
+                        caught_up = true;
+                        break;
+                    }
                 }
             }
-            if Instant::now() >= self.heard_until {
+            let now = Instant::now();
+            if now >= self.heard_until {
                 return Poll::Ready(Err("hub silent"));
             }
-            if on_lease && self.poll_now {
-                return Poll::Ready(Ok(Waited::Leased));
+            if deadline.is_some_and(|deadline| now >= deadline) {
+                return Poll::Ready(Err("send failed"));
             }
             if on_ping && self.ping.poll_tick(cx).is_ready() {
                 return Poll::Ready(Ok(Waited::PingDue));
             }
+            if !caught_up {
+                // More input is waiting: read it before anything is decided.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             if let Poll::Ready(done) = step(&mut self.socket, cx) {
                 return Poll::Ready(done.map(Waited::Done).map_err(|()| "send failed"));
+            }
+            if on_rearm && self.rearm {
+                return Poll::Ready(Ok(Waited::Rearm));
             }
             if self.silence.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Err("hub silent"));
@@ -357,53 +468,87 @@ where
         .await
     }
 
-    /// One write (a frame or a ping): wait, reading meanwhile, until the socket
-    /// has flushed and is ready; then, with no await in between, check silence,
-    /// let `build` decide under the current leases (it may decline), and hand
-    /// the frame to `start_send`; then flush, reading meanwhile. The whole
-    /// write has `SEND_TIMEOUT`.
+    /// One write (a frame or a ping), with `SEND_TIMEOUT` overall:
+    ///
+    /// 1. Wait, reading meanwhile, until the socket has flushed and is ready
+    ///    and all readable input is applied.
+    /// 2. With no await from here to the hand-over: check silence and the
+    ///    deadline, let `out` decide and build under the current leases (it may
+    ///    decline), check them again, then hand the frame to `start_send` under
+    ///    its own authority (`Outgoing::commit`: for a state frame, the
+    ///    resident's router grant and signing generation, held while it
+    ///    commits). `start_send` commits to the socket's own write buffer.
+    /// 3. Flush, reading meanwhile; it must finish before the deadline.
     async fn write(
         &mut self,
         leases: &mut Leases,
         gaps: &Mutex<Gaps>,
-        build: impl FnOnce(&Leases) -> Option<Message>,
+        out: &mut impl Outgoing,
     ) -> Result<bool, &'static str> {
         use std::task::Poll;
         let deadline = Instant::now() + SEND_TIMEOUT;
-        let ready = self.wait(leases, gaps, (false, false), |socket, cx| {
-            match socket.poll_flush_unpin(cx) {
+        let ready = self.wait(
+            leases,
+            gaps,
+            (false, false),
+            Some(deadline),
+            |socket, cx| match socket.poll_flush_unpin(cx) {
                 Poll::Ready(Ok(())) => socket.poll_ready_unpin(cx).map_err(drop),
                 Poll::Ready(Err(_)) => Poll::Ready(Err(())),
                 Poll::Pending => Poll::Pending,
-            }
-        });
+            },
+        );
         tokio::time::timeout_at(deadline, ready)
             .await
             .map_err(|_| "send failed")??;
-        let now = Instant::now();
-        if now >= self.heard_until {
-            return Err("hub silent");
-        }
-        leases.expire(now);
-        let Some(message) = build(leases) else {
+        self.admissible(deadline)?;
+        leases.expire(Instant::now());
+        let Some(message) = out.prepare(leases) else {
             return Ok(false);
         };
-        self.socket
-            .start_send_unpin(message)
-            .map_err(|_| "send failed")?;
-        let flush = self.wait(leases, gaps, (false, false), |socket, cx| {
-            socket.poll_flush_unpin(cx).map_err(drop)
+        self.admissible(deadline)?;
+        leases.expire(Instant::now());
+        if !out.still(leases) {
+            return Ok(false);
+        }
+        let (socket, mut message, mut sent) = (&mut self.socket, Some(message), Ok(()));
+        let authorized = out.commit(&mut || {
+            if let Some(message) = message.take() {
+                sent = socket.start_send_unpin(message).map_err(drop);
+            }
         });
+        if !authorized {
+            return Ok(false);
+        }
+        sent.map_err(|()| "send failed")?;
+        let flush = self.wait(
+            leases,
+            gaps,
+            (false, false),
+            Some(deadline),
+            |socket, cx| socket.poll_flush_unpin(cx).map_err(drop),
+        );
         tokio::time::timeout_at(deadline, flush)
             .await
             .map_err(|_| "send failed")??;
         Ok(true)
     }
 
+    /// Silence and the write's deadline, both inclusive.
+    fn admissible(&self, deadline: Instant) -> Result<(), &'static str> {
+        let now = Instant::now();
+        if now >= self.heard_until {
+            return Err("hub silent");
+        }
+        if now >= deadline {
+            return Err("send failed");
+        }
+        Ok(())
+    }
+
     async fn ping(&mut self, leases: &mut Leases, gaps: &Mutex<Gaps>) -> Result<(), &'static str> {
-        self.write(leases, gaps, |_| Some(Message::Ping(Default::default())))
-            .await
-            .map(drop)
+        let mut ping = Plain(Some(Message::Ping(Default::default())));
+        self.write(leases, gaps, &mut ping).await.map(drop)
     }
 
     /// Sends a keepalive ping if one is due, so a long batch never holds it back.
@@ -428,6 +573,7 @@ where
         let mut next_poll = Instant::now();
         let mut served = next_poll.checked_sub(MIN_WAKE).unwrap_or(next_poll);
         loop {
+            self.rearm = false;
             if std::mem::take(&mut self.poll_now) {
                 next_poll = Instant::now();
             }
@@ -439,13 +585,13 @@ where
                 .max(served + MIN_WAKE);
             let mut sleep = Box::pin(tokio::time::sleep_until(wake));
             let waited = self
-                .wait(leases, gaps, (true, true), |_, cx| {
+                .wait(leases, gaps, (true, true), None, |_, cx| {
                     sleep.as_mut().poll(cx).map(Ok)
                 })
                 .await;
             let result = match waited {
                 Err(why) => return why,
-                Ok(Waited::Leased) => Ok(()),
+                Ok(Waited::Rearm) => Ok(()),
                 Ok(Waited::PingDue) => self.ping(leases, gaps).await,
                 Ok(Waited::Done(())) => {
                     served = Instant::now();
@@ -476,15 +622,15 @@ where
         let mut reads = Box::pin(futures_util::future::join_all(reads));
         let read = loop {
             let waited = self
-                .wait(leases, gaps, (false, true), |_, cx| {
+                .wait(leases, gaps, (false, true), None, |_, cx| {
                     reads.as_mut().poll(cx).map(Ok)
                 })
                 .await?;
             match waited {
                 Waited::Done(read) => break read,
                 Waited::PingDue => self.ping(leases, gaps).await?,
-                // A new lease waits for the next poll, which `drive` starts at once.
-                Waited::Leased => {}
+                // A new watch waits for the next poll, which `drive` starts at once.
+                Waited::Rearm => {}
             }
         };
         for (owner, observations) in read {
@@ -492,32 +638,16 @@ where
             let observations: Vec<_> = observations.into_iter().filter(|o| (o.current)()).collect();
             for (index, _) in leases.due(&owner, &observations, Instant::now()) {
                 self.ping_if_due(leases, gaps).await?;
-                let observation = &observations[index];
-                let mut decided = None;
-                let build = |leases: &Leases| {
-                    let &(_, t1) = leases
-                        .due(&owner, std::slice::from_ref(observation), Instant::now())
-                        .first()?;
-                    if !(observation.current)() {
-                        return None;
-                    }
-                    let frame = BoxFrame::State {
-                        envelope: Box::new(state_event(&owner, observation, t1)),
-                    };
-                    if let Err(why) = frame.validate() {
-                        Log::warn(&format!(
-                            "event link: positions frame not sent ({why:?}): {frame:?}"
-                        ));
-                        return None;
-                    }
-                    decided = Some((t1, leases.watch(&owner, &observation.account.digest)));
-                    Some(Message::text(serde_json::to_string(&frame).ok()?))
+                let mut frame = StateFrame {
+                    owner: &owner,
+                    observation: &observations[index],
+                    decided: None,
                 };
-                if self.write(leases, gaps, build).await? {
-                    let (t1, watch) = decided.expect("a written frame was decided");
+                if self.write(leases, gaps, &mut frame).await? {
+                    let (t1, watch) = frame.decided.expect("a written frame was decided");
                     // Cadence and change count from this, unless this account's
                     // watch was withdrawn or replaced while it was in flight.
-                    leases.record(&owner, observation, t1, Instant::now(), &watch);
+                    leases.record(&owner, frame.observation, t1, Instant::now(), &watch);
                 }
             }
         }
@@ -530,7 +660,7 @@ where
             }
             self.ping_if_due(leases, gaps).await?;
             let message = Message::text(serde_json::to_string(&frame).map_err(|_| "send failed")?);
-            self.write(leases, gaps, |_| Some(message)).await?;
+            self.write(leases, gaps, &mut Plain(Some(message))).await?;
         }
         Ok(())
     }
@@ -561,25 +691,38 @@ async fn session(
     Session::new(socket).drive(source, leases, gaps, tick).await
 }
 
-/// Applies one hub frame. True when a lease was added, so the link reads at once.
-fn receive(text: &str, received: Instant, leases: &mut Leases, gaps: &Mutex<Gaps>) -> bool {
+/// Applies one hub frame. A new watch reads stores at once; it and a changed
+/// `slow` re-arm the idle wake. A renewal changes neither, so a hub renewing
+/// continuously never holds polls or pings back.
+fn receive(text: &str, received: Instant, leases: &mut Leases, gaps: &Mutex<Gaps>) -> Change {
     let Ok(frame) = serde_json::from_str::<HubFrame>(text) else {
         Log::warn("event link: unreadable hub frame dropped");
-        return false;
+        return Change::default();
     };
     if frame.validate().is_err() {
         Log::warn(&format!("event link: invalid hub frame dropped: {frame:?}"));
-        return false;
+        return Change::default();
     }
     match frame {
         HubFrame::Interest(interest) => match leases.apply(&interest, received) {
-            Applied::Leased => return true,
-            Applied::Withdrawn => {}
+            Applied::Added => {
+                return Change {
+                    poll_now: true,
+                    rearm: true,
+                };
+            }
+            Applied::Renewed | Applied::Withdrawn => {}
             Applied::Ignored => {
                 Log::info(&format!("event link: interest not served: {interest:?}"));
             }
         },
-        HubFrame::Slow { state_floor_ms } => leases.slow(state_floor_ms),
+        HubFrame::Slow { state_floor_ms } => {
+            leases.slow(state_floor_ms);
+            return Change {
+                poll_now: false,
+                rearm: true,
+            };
+        }
         HubFrame::Ack { ids, refused } => {
             if !refused.is_empty() {
                 Log::warn(&format!(
@@ -593,7 +736,7 @@ fn receive(text: &str, received: Instant, leases: &mut Leases, gaps: &Mutex<Gaps
         }
         HubFrame::Unknown => {}
     }
-    false
+    Change::default()
 }
 
 /// A `positions` state frame. State is never stored, so its id only has to be
@@ -768,7 +911,28 @@ async fn observe(
                         && epochs.of(&digest, &account) == epoch
                 }
             };
+            // The last check, made under the resident's router grant while the
+            // frame is handed over: no fence, owner-epoch change, lapse, signer
+            // change or disposal can slip in between check and commit.
+            let commit = {
+                let account = account.clone();
+                let signing = account.signing_generation();
+                move |send: &mut dyn FnMut()| {
+                    account
+                        .running
+                        .while_lease_current(|| {
+                            let unchanged = account.signing_generation() == signing
+                                && account.handle.disposal_cause().is_none();
+                            if unchanged {
+                                send();
+                            }
+                            unchanged
+                        })
+                        .unwrap_or(false)
+                }
+            };
             async move {
+                let started = Instant::now();
                 // Stamped in the engine turn that reads the rows (§8 `observedAt`).
                 let read = account
                     .handle
@@ -777,6 +941,11 @@ async fn observe(
                     .await
                     .ok()
                     .flatten()?;
+                // A read answered past its limit (its poll ran late, say after a
+                // ping) is dropped, not used.
+                if started.elapsed() >= READ_TIMEOUT {
+                    return None;
+                }
                 Some(Observation {
                     account: AccountRef {
                         digest: scope.account_digest,
@@ -787,6 +956,7 @@ async fn observe(
                     observed_at,
                     positions,
                     current: Box::new(current),
+                    commit: Box::new(commit),
                 })
             }
         });

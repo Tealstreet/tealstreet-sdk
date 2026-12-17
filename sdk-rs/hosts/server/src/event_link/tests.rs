@@ -20,6 +20,8 @@ struct Book {
     reads: AtomicU64,
     /// What the emission-time check answers: false once the lease or account moved.
     current: AtomicBool,
+    /// What the guarded commit answers: false once the grant moved at the last moment.
+    committable: AtomicBool,
 }
 
 fn digest() -> String {
@@ -65,6 +67,16 @@ fn source(book: Arc<Book>) -> Source {
                     let book = book.clone();
                     Box::new(move || book.current.load(Ordering::Relaxed))
                 },
+                commit: {
+                    let book = book.clone();
+                    Box::new(move |send: &mut dyn FnMut()| {
+                        let held = book.committable.load(Ordering::Relaxed);
+                        if held {
+                            send();
+                        }
+                        held
+                    })
+                },
             }]
         })
     })
@@ -95,6 +107,7 @@ async fn start_polling(tick: Duration) -> (TcpListener, EventLink, Arc<Book>) {
         delay: Mutex::new(Duration::ZERO),
         reads: AtomicU64::new(0),
         current: AtomicBool::new(true),
+        committable: AtomicBool::new(true),
     });
     let link = EventLink::start_with(config, source(book.clone()), tick);
     (listener, link, book)
@@ -665,6 +678,10 @@ fn accounts(count: u8) -> Source {
                         observed_at: crate::accounts::now_ms(),
                         positions: positions::project(&rows, true, |_| None, |_| None),
                         current: Box::new(|| true),
+                        commit: Box::new(|send: &mut dyn FnMut()| {
+                            send();
+                            true
+                        }),
                     }
                 })
                 .collect()
@@ -674,12 +691,21 @@ fn accounts(count: u8) -> Source {
 
 /// Runs a link session over the fake socket, returning how it ended.
 fn run(gate: &Gate, wire: &Wire, source: Source) -> tokio::task::JoinHandle<&'static str> {
+    run_polling(gate, wire, source, TICK)
+}
+
+fn run_polling(
+    gate: &Gate,
+    wire: &Wire,
+    source: Source,
+    tick: Duration,
+) -> tokio::task::JoinHandle<&'static str> {
     let socket = Duplex(gate.clone(), wire.clone());
     tokio::spawn(async move {
         let mut leases = Leases::default();
         let gaps = Mutex::new(Gaps::default());
         Session::new(socket)
-            .drive(&source, &mut leases, &gaps, TICK)
+            .drive(&source, &mut leases, &gaps, tick)
             .await
     })
 }
@@ -690,6 +716,7 @@ fn book() -> Arc<Book> {
         delay: Mutex::new(Duration::ZERO),
         reads: AtomicU64::new(0),
         current: AtomicBool::new(true),
+        committable: AtomicBool::new(true),
     })
 }
 
@@ -1033,5 +1060,143 @@ async fn in_shadow_mode_a_resident_from_an_older_owner_epoch_is_not_current() {
     assert!(
         !crate::algos::Running::default().lease_current(),
         "no grant at all is never current"
+    );
+}
+
+/// A downgrade read just past one poll's read budget, while a write waits on
+/// the socket, still decides that write.
+#[tokio::test(start_paused = true)]
+async fn a_control_past_the_read_budget_still_decides_the_next_write() {
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
+    let link = run(&gate, &wire, source(book));
+    wire.tell(interest(true, 120_000));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(gate.states().len(), 1);
+    gate.set(true, false);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    for _ in 0..(MAX_READS_PER_POLL + 8) {
+        wire.heard();
+    }
+    wire.tell(interest(false, 120_000));
+    gate.set(false, false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let states = gate.states();
+    assert!(states.len() >= 2);
+    assert!(
+        states[1]["envelope"].get("t1").is_none(),
+        "the write waited for the input behind the budget"
+    );
+    link.abort();
+}
+
+/// A hub renewing continuously holds back neither pings nor store polls.
+#[tokio::test(start_paused = true)]
+async fn continuous_renewals_hold_back_neither_pings_nor_polls() {
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
+    let link = run(&gate, &wire, source(book.clone()));
+    let renewals = {
+        let wire = wire.clone();
+        tokio::spawn(async move {
+            loop {
+                wire.tell(interest(false, 120_000));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(15_100)).await;
+    assert!(gate.pings() >= 1, "the 15 s ping went out");
+    let polls = book.reads.load(Ordering::Relaxed);
+    assert!(
+        (100..=400).contains(&polls),
+        "stores polled on the 50 ms change poll, not on every renewal: {polls}"
+    );
+    renewals.abort();
+    link.abort();
+}
+
+/// A flush that only completes at the write's deadline fails the write.
+#[tokio::test(start_paused = true)]
+async fn a_flush_finishing_at_the_deadline_fails_the_write() {
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
+    gate.0.lock().unwrap().flush_delay = SEND_TIMEOUT;
+    let started = Instant::now();
+    let link = run(&gate, &wire, source(book));
+    wire.tell(interest(false, 120_000));
+    assert_eq!(link.await.unwrap(), "send failed");
+    assert!(started.elapsed() <= SEND_TIMEOUT + Duration::from_millis(100));
+}
+
+/// Lowering `slow` re-arms an idle wake armed far out under the old floor.
+#[tokio::test(start_paused = true)]
+async fn lowering_slow_re_arms_the_idle_wake() {
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
+    let link = run_polling(&gate, &wire, source(book), Duration::from_secs(600));
+    let mut lease = interest(false, 120_000);
+    lease["cadenceMs"] = json!(1_000);
+    wire.tell(json!({"type":"slow","stateFloorMs":300_000}));
+    wire.tell(lease);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        gate.states().len(),
+        1,
+        "the 300 s floor holds the second frame"
+    );
+    wire.tell(json!({"type":"slow","stateFloorMs":0}));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        gate.states().len(),
+        2,
+        "with the floor lifted the cadence is long past: it goes at once"
+    );
+    link.abort();
+}
+
+/// The final check runs under the resident's grant at the hand-over itself.
+#[tokio::test(start_paused = true)]
+async fn a_frame_whose_grant_moved_at_the_hand_over_is_not_sent() {
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
+    book.committable.store(false, Ordering::Relaxed);
+    let link = run(&gate, &wire, source(book.clone()));
+    wire.tell(interest(true, 120_000));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        gate.states().is_empty(),
+        "refused under the guard: nothing handed over"
+    );
+    book.committable.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(gate.states().len(), 1);
+    link.abort();
+}
+
+/// `Running::while_lease_current` with real router permits: the guarded commit
+/// runs only while the resident's own grant is current and unexpired.
+#[tokio::test(start_paused = true)]
+async fn the_commit_guard_runs_only_under_a_current_unexpired_grant() {
+    let registry = crate::accounts::Registry::new(
+        crate::threads::EngineThreads::start(1).unwrap(),
+        Duration::from_millis(1),
+        Duration::from_secs(60),
+    )
+    .with_router_lease(crate::router_lease::Config {
+        box_id: Some("01".into()),
+        enforce: false,
+        ..Default::default()
+    });
+    grant(&registry, 1);
+    let resident = crate::algos::Running::default();
+    resident.attach_lease(registry.router_leases.get("u").unwrap().permit());
+    assert_eq!(resident.while_lease_current(|| "sent"), Some("sent"));
+    tokio::time::advance(Duration::from_secs(46)).await;
+    assert_eq!(
+        resident.while_lease_current(|| "sent"),
+        None,
+        "lapsed, even unenforced"
+    );
+    grant(&registry, 2);
+    assert_eq!(
+        resident.while_lease_current(|| "sent"),
+        None,
+        "a newer owner epoch never revives it"
     );
 }
