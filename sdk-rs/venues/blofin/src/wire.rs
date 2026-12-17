@@ -284,8 +284,8 @@ pub struct OrderRow<'a> {
     #[serde(default)]
     pub price: Number,
     // A full-position TP/SL (sent with size -1) reads back with a null size: amount 0.
-    #[serde(default, deserialize_with = "nullable_number")]
-    pub size: Number,
+    #[serde(default, deserialize_with = "present_nullable_number")]
+    pub size: Option<Number>,
     #[serde(default)]
     pub filled_size: Number,
     #[serde(default)]
@@ -404,67 +404,62 @@ pub fn nullable_number<'de, D: Deserializer<'de>>(d: D) -> Result<Number, D::Err
 
 // A missing or malformed trigger is omitted. An explicit null removes the leg.
 pub fn present_trigger_price<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Number>, D::Error> {
-    struct TriggerPrice;
-    impl<'de> serde::de::Visitor<'de> for TriggerPrice {
-        type Value = Option<Number>;
+    d.deserialize_any(SparseNumber::<false>)
+}
 
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a nullable trigger price")
-        }
+struct SparseNumber<const SIGNED: bool>;
+impl<'de, const SIGNED: bool> serde::de::Visitor<'de> for SparseNumber<SIGNED> {
+    type Value = Option<Number>;
 
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(Some(Number(0.0)))
-        }
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a nullable trigger price")
+    }
 
-        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-            Ok((value.is_finite() && value >= 0.0).then_some(Number(value)))
-        }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Some(Number(0.0)))
+    }
 
-        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            self.visit_f64(value as f64)
-        }
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        Ok((value.is_finite() && (SIGNED || value >= 0.0)).then_some(Number(value)))
+    }
 
-        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-            self.visit_f64(value as f64)
-        }
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        self.visit_f64(value as f64)
+    }
 
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            match value.trim().parse::<f64>() {
-                Ok(value) => self.visit_f64(value),
-                Err(_) => Ok(None),
-            }
-        }
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        self.visit_f64(value as f64)
+    }
 
-        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            while map
-                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok(None)
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        match value.trim().parse::<f64>() {
+            Ok(value) => self.visit_f64(value),
+            Err(_) => Ok(None),
         }
     }
-    d.deserialize_any(TriggerPrice)
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(None)
+    }
 }
 
 pub fn present_nullable_number<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Number>, D::Error> {
-    nullable_number(d).map(Some)
+    d.deserialize_any(SparseNumber::<true>)
 }
 
 fn nullable_attachments<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Attachment<'de>>, D::Error> {

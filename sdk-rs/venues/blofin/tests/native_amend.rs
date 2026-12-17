@@ -1942,6 +1942,41 @@ fn refresh_native_stop(h: &mut Harness, fields: &str) {
 }
 
 #[test]
+fn sparse_native_census_preserves_size_and_side() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(BRACKET_FRAME);
+    fire_census(&mut h);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "orders-tpsl-pending",
+        r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","state":"live"}]}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    let stop = stored(&h, "500__stop_loss");
+    assert_eq!(stop.amount, 0.004);
+    assert_eq!(stop.side, safe_cex_engine::model::OrderSide::Sell);
+}
+
+#[test]
+fn linked_native_clear_does_not_restore_a_synthetic_stop() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","orderId":"12","tpslId":"500","side":"buy","size":"4","slTriggerPrice":"55000","state":"live"}]}"#);
+    assert!(h.e.store().order("500__stop_loss").is_some());
+    fire_census(&mut h);
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","size":"10","price":"60000","state":"live"}]}"#);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","orderId":"12","slTriggerPrice":null,"state":"live"}]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    assert!(h.e.store().order("500__stop_loss").is_none());
+    assert!(h.e.store().order("12__stop_loss").is_none());
+}
+
+#[test]
 fn native_census_can_clear_the_final_leg() {
     for clear in ["null", "0"] {
         let mut h = Harness::new();
@@ -1985,7 +2020,10 @@ fn attached_stop_census_preserves_unknown_prices_and_accepts_explicit_clear() {
     for (field, expected) in [
         ("", Some(55000.0)),
         (r#","slTriggerPrice":"invalid""#, Some(55000.0)),
-        (r#","slTriggerPrice":" 56000 ""#, Some(56000.0)),
+        (
+            r#","slTriggerPrice":" 56000 ","slOrderPrice":"invalid""#,
+            Some(56000.0),
+        ),
         (r#","slTriggerPrice":null"#, None),
         (r#","slTriggerPrice":" 0 ""#, None),
     ] {

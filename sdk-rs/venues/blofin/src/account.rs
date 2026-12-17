@@ -1108,7 +1108,7 @@ impl Blofin {
         } else {
             OrderSide::Buy
         };
-        let amount = clean(o.size.0 * m.contract_size.unwrap_or(1.0));
+        let amount = clean(o.size.unwrap_or_default().0 * m.contract_size.unwrap_or(1.0));
         let filled = clean(o.filled_size.0 * m.contract_size.unwrap_or(1.0));
         let status = match o.state.as_ref() {
             "filled" | "effective" => OrderStatus::Closed,
@@ -1139,7 +1139,7 @@ impl Blofin {
             take_profit: None,
             stop_loss: None,
             extra: Some(OrderExtra {
-                remaining_native: Some(clean(o.size.0 - o.filled_size.0)),
+                remaining_native: Some(clean(o.size.unwrap_or_default().0 - o.filled_size.0)),
                 filled_in_placement_units: Some(o.filled_size.0),
                 // BloFin's cancel names no cause, and positions cannot prove one (its
                 // streams are unordered), so no reject reason is inferred.
@@ -1149,7 +1149,7 @@ impl Blofin {
         // Reduce-only triggers are Conditional too, keeping `reduce_only`; TP/SL
         // rows on this channel carry `tpslId` and orderType `conditional`.
         if o.order_type == "trigger" && !o.algo_id.is_empty() && o.trigger_price.0 > 0.0 {
-            let whole_position = o.size.0 == -1.0;
+            let whole_position = o.size.unwrap_or_default().0 == -1.0;
             let amount = if whole_position { 0.0 } else { amount };
             return vec![Order {
                 id: o.algo_id.to_string(),
@@ -1217,19 +1217,26 @@ impl Blofin {
     ) -> (Source, Vec<Order>, bool) {
         let mut source = Self::source(row);
         let prior = match family {
-            0 => self.account.sources.get(row.order_id.as_ref()),
+            0 => self.account.sources.get_key_value(row.order_id.as_ref()),
             1 => ["stop_loss", "take_profit"].into_iter().find_map(|suffix| {
                 self.account
                     .sources
-                    .get(&format!("{}__{suffix}", row.tpsl_id))
+                    .get_key_value(&format!("{}__{suffix}", row.tpsl_id))
             }),
-            _ => self.account.sources.get(row.algo_id.as_ref()),
+            _ => self.account.sources.get_key_value(row.algo_id.as_ref()),
         };
         let mut cleared = false;
-        if let Some(prior) = prior.filter(|prior| source.same_native_order(prior)) {
+        if let Some((id, prior)) = prior.filter(|(_, prior)| source.same_native_order(prior)) {
             if source.algo_id.is_empty() {
                 source.algo_id.clone_from(&prior.algo_id);
             } else if !prior.algo_id.is_empty() && source.algo_id != prior.algo_id {
+                return (source, Vec::new(), false);
+            }
+            if family == 1
+                && !source.order_id.is_empty()
+                && !prior.order_id.is_empty()
+                && source.order_id != prior.order_id
+            {
                 return (source, Vec::new(), false);
             }
             let attachment = row.attach_algo_orders.first();
@@ -1253,6 +1260,15 @@ impl Blofin {
             {
                 source.sl_order_price = prior.sl_order_price;
             }
+            if family == 1 {
+                if row.order_id.is_empty() {
+                    row.order_id = prior.order_id.clone().into();
+                    source.order_id.clone_from(&prior.order_id);
+                }
+                if let Some(order) = cx.store.order(id) {
+                    Self::inherit_order_size_and_side(row, order, true);
+                }
+            }
             cleared = family == 1
                 && (prior.tp > 0.0 || prior.sl > 0.0)
                 && source.tp == 0.0
@@ -1263,6 +1279,29 @@ impl Blofin {
             row.sl_trigger_price = Some(Number(source.sl));
         }
         (source, self.map_orders(cx, row), cleared)
+    }
+
+    fn inherit_order_size_and_side(row: &mut OrderRow<'_>, order: &Order, native: bool) {
+        if row.size.is_none() {
+            row.size = order.extra.as_ref().and_then(|extra| {
+                extra.remaining_native.map(|remaining| {
+                    Number(remaining + extra.filled_in_placement_units.unwrap_or_default())
+                })
+            });
+        }
+        if row.side.is_empty() {
+            let side = if native && !row.order_id.is_empty() {
+                order.side.opposite()
+            } else {
+                order.side
+            };
+            row.side = if side == OrderSide::Sell {
+                "sell"
+            } else {
+                "buy"
+            }
+            .into();
+        }
     }
 
     #[inline(never)]
@@ -1599,6 +1638,14 @@ impl Blofin {
                             code::ROW_SKIPPED,
                             format!("BloFin working order {last_cursor} maps to no supported order; its stored copies stay"),
                         );
+                    }
+                    if cleared && !source.order_id.is_empty() {
+                        for suffix in ["take_profit", "stop_loss"] {
+                            let id = format!("{}__{suffix}", o.tpsl_id);
+                            if self.account.sources.contains_key(&id) {
+                                sources.insert(id, source.clone());
+                            }
+                        }
                     }
                     for order in mapped {
                         sources.insert(order.id.clone(), source.clone());
@@ -2025,6 +2072,22 @@ impl Blofin {
                                 || current.iter().any(|existing| existing.id == order.id))
                     });
                     let retained: HashSet<_> = rows.iter().map(|order| order.id.clone()).collect();
+                    let cleared: Vec<_> = sources
+                        .iter()
+                        .filter(|(id, source)| {
+                            !retained.contains(*id)
+                                && !source.tpsl_id.is_empty()
+                                && source.tp == 0.0
+                                && source.sl == 0.0
+                        })
+                        .map(|(id, source)| {
+                            (
+                                source.order_id.clone(),
+                                source.inst_id.clone(),
+                                id.ends_with("__stop_loss"),
+                            )
+                        })
+                        .collect();
                     sources.retain(|id, _| retained.contains(id));
                     for order in &mut rows {
                         if let Some(existing) = current
@@ -2035,6 +2098,19 @@ impl Blofin {
                             *order = existing.clone();
                             if let Some(source) = self.account.sources.get(&order.id) {
                                 sources.insert(order.id.clone(), source.clone());
+                            }
+                        }
+                    }
+                    for (parent, instrument, stop) in cleared {
+                        if let Some(source) = sources.get_mut(&parent).filter(|source| {
+                            source.inst_id == instrument
+                                && source.tpsl_id.is_empty()
+                                && source.algo_id.is_empty()
+                        }) {
+                            if stop {
+                                source.sl = 0.0;
+                            } else {
+                                source.tp = 0.0;
                             }
                         }
                     }
@@ -2321,8 +2397,6 @@ impl Blofin {
                     row: OrderRow<'a>,
                     #[serde(rename = "updateTime", default)]
                     updated: Number,
-                    #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
-                    size: Option<Number>,
                     #[serde(rename = "reduceOnly", default)]
                     reduce_only: Option<crate::wire::Boolean>,
                     #[serde(rename = "createTime", default)]
@@ -2344,7 +2418,6 @@ impl Blofin {
                             updated,
                             created,
                             filled,
-                            size,
                             reduce_only,
                         }) = serde_json::from_str::<StreamOrder<'_>>(raw.get())
                         else {
@@ -2358,7 +2431,6 @@ impl Blofin {
                         if let Some(qty) = filled {
                             row.filled_size = qty;
                         }
-                        row.size = size.unwrap_or_default();
                         let omitted_reduce_only = reduce_only.is_none();
                         row.reduce_only = reduce_only.unwrap_or_default();
                         let attachment = row.attach_algo_orders.first();
@@ -2452,35 +2524,7 @@ impl Blofin {
                                         ),
                                     );
                                 }
-                                if size.is_none() {
-                                    row.size = Number(
-                                        order
-                                            .extra
-                                            .as_ref()
-                                            .and_then(|extra| {
-                                                extra.remaining_native.map(|remaining| {
-                                                    remaining
-                                                        + extra
-                                                            .filled_in_placement_units
-                                                            .unwrap_or_default()
-                                                })
-                                            })
-                                            .unwrap_or_default(),
-                                    );
-                                }
-                                if row.side.is_empty() {
-                                    let side = if native && !row.order_id.is_empty() {
-                                        order.side.opposite()
-                                    } else {
-                                        order.side
-                                    };
-                                    row.side = if side == OrderSide::Sell {
-                                        "sell"
-                                    } else {
-                                        "buy"
-                                    }
-                                    .into();
-                                }
+                                Self::inherit_order_size_and_side(&mut row, order, native);
                                 if order.kind == OrderType::Conditional {
                                     row.order_type = "trigger".into();
                                     if row.trigger_price.0 == 0.0 {
