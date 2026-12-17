@@ -807,7 +807,12 @@ off, and no host notify means no link.
   resident's router-grant lock in the same step as `start_send`
   (`Observation::commit`, `Permit::while_current`). A frame is prepared, then
   rechecked (leases, silence, deadline), then committed; it is decided only once all
-  readable hub input is applied. A store read answered past `READ_TIMEOUT` is dropped.
+  readable hub input is applied (up to `CATCH_UP_LIMIT`, then that frame is skipped;
+  pings, gaps and store polls never wait for input). A store read answered past
+  `READ_TIMEOUT` is dropped. Accepted limitation (lead, 2026-12-18): a signer return or
+  native disposal racing the hand-over can let one more read-only frame out under the
+  ending epoch; the hub's custody admission and Phase 3 epoch frames are
+  authoritative. Rationale at `observe`'s `commit` in `event_link.rs`.
 - `positions` goes at the lease's cadence (never under `slow`) and at once on a change
   of side, size or `loaded`, a new epoch or T1 turning on; T1 only under a lease with
   `t1`. `observedAt` is stamped in the engine turn that reads the rows. `loaded` is

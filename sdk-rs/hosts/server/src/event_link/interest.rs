@@ -133,8 +133,8 @@ impl Leases {
     /// When the earliest watched account next falls due under the current
     /// terms and floor, so a send is not held to the next change-poll tick.
     /// Deadlines at or before `after` (the last poll, which already weighed
-    /// them) are left to the change poll.
-    pub fn next_due(&self, after: Instant) -> Option<Instant> {
+    /// them) are left to the change poll; with `None`, every deadline counts.
+    pub fn next_due(&self, after: Option<Instant>) -> Option<Instant> {
         self.sent
             .iter()
             .filter_map(|((owner, digest), sent)| {
@@ -142,7 +142,7 @@ impl Leases {
                 // History from an earlier watch is due at once (`due`).
                 (sent.watch == self.watch(owner, digest)).then(|| sent.at + cadence.max(self.floor))
             })
-            .filter(|due| *due > after)
+            .filter(|due| after.is_none_or(|after| *due > after))
             .min()
     }
 
@@ -717,11 +717,11 @@ mod tests {
     fn the_next_send_is_due_at_its_cadence_not_the_next_poll() {
         let start = Instant::now();
         let mut leases = Leases::default();
-        assert!(leases.next_due(start).is_none());
+        assert!(leases.next_due(Some(start)).is_none());
         leases.apply(&interest(None, 1_500, false, 120_000), start);
         send(&mut leases, OWNER, &[observation('a', 1.0, "e:1")], start);
         assert_eq!(
-            leases.next_due(start),
+            leases.next_due(Some(start)),
             Some(start + Duration::from_millis(1_500))
         );
         leases.slow(4_000);
@@ -732,7 +732,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            leases.next_due(start),
+            leases.next_due(Some(start)),
             Some(start + Duration::from_millis(4_000)),
             "under slow the next send waits for the floor, never a past deadline"
         );
@@ -800,18 +800,18 @@ mod tests {
         send(&mut leases, OWNER, &[observation('a', 1.0, "e:1")], start);
         leases.apply(&interest(None, 60_000, false, 120_000), start);
         assert_eq!(
-            leases.next_due(start),
+            leases.next_due(Some(start)),
             Some(start + Duration::from_secs(60)),
             "a renewal at a slower cadence moves the wake, no busy poll"
         );
         leases.slow(90_000);
         assert_eq!(
-            leases.next_due(start),
+            leases.next_due(Some(start)),
             Some(start + Duration::from_secs(90))
         );
         leases.slow(0);
         assert_eq!(
-            leases.next_due(start),
+            leases.next_due(Some(start)),
             Some(start + Duration::from_secs(60))
         );
     }
@@ -895,7 +895,7 @@ mod tests {
             "the resident left: its read is missing"
         );
         assert_eq!(
-            leases.next_due(polled),
+            leases.next_due(Some(polled)),
             None,
             "its past deadline waits for the change poll"
         );
@@ -967,9 +967,73 @@ mod tests {
             "the old cadence no longer suppresses the new watch's first frame"
         );
         assert_eq!(
-            leases.next_due(start),
+            leases.next_due(Some(start)),
             None,
             "and no stale deadline is armed for it"
+        );
+    }
+
+    #[test]
+    fn when_overlapping_watches_shrink_the_remaining_cadence_rules() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(None, 60_000, false, 120_000), start);
+        leases.apply(&interest(Some(digest('a')), 1_000, false, 2_000), start);
+        let seen = [observation('a', 1.0, "e:1")];
+        assert_eq!(send(&mut leases, OWNER, &seen, start).len(), 1);
+        let fast = start + Duration::from_secs(1);
+        assert_eq!(
+            send(&mut leases, OWNER, &seen, fast).len(),
+            1,
+            "1 s while both cover A"
+        );
+        let shrunk = start + Duration::from_secs(3);
+        leases.expire(shrunk);
+        assert_eq!(
+            send(&mut leases, OWNER, &seen, shrunk).len(),
+            1,
+            "the watch changed: its first frame goes at once"
+        );
+        for later in [4, 10, 30, 62] {
+            assert!(
+                send(
+                    &mut leases,
+                    OWNER,
+                    &seen,
+                    start + Duration::from_secs(later)
+                )
+                .is_empty(),
+                "the wildcard's 60 s cadence now rules ({later} s)"
+            );
+        }
+        assert_eq!(
+            send(&mut leases, OWNER, &seen, start + Duration::from_secs(63)).len(),
+            1
+        );
+        assert_eq!(
+            leases.next_due(None),
+            Some(start + Duration::from_secs(123))
+        );
+    }
+
+    #[test]
+    fn an_elapsed_deadline_counts_again_after_a_terms_change() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(None, 1_000, false, 120_000), start);
+        leases.slow(300_000);
+        send(&mut leases, OWNER, &[observation('a', 1.0, "e:1")], start);
+        leases.slow(0);
+        let polled = start + Duration::from_secs(5);
+        assert_eq!(
+            leases.next_due(Some(polled)),
+            None,
+            "weighed: left to the change poll"
+        );
+        assert_eq!(
+            leases.next_due(None),
+            Some(start + Duration::from_secs(1)),
+            "after the change it counts at once"
         );
     }
 }

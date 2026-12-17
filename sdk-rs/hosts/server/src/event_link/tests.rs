@@ -1200,3 +1200,102 @@ async fn the_commit_guard_runs_only_under_a_current_unexpired_grant() {
         "a newer owner epoch never revives it"
     );
 }
+
+/// A socket whose read half is never empty: what the test pushes, then pongs
+/// for ever.
+struct Endless(Gate, Wire);
+
+impl futures_util::Stream for Endless {
+    type Item = Result<Message, ()>;
+    fn poll_next(
+        self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Message, ()>>> {
+        let next = self.1.0.lock().unwrap().0.pop_front();
+        std::task::Poll::Ready(Some(Ok(next.unwrap_or(Message::Pong(Default::default())))))
+    }
+}
+
+impl futures_util::Sink<Message> for Endless {
+    type Error = ();
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        Pin::new(&mut self.0).poll_ready(cx)
+    }
+    fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), ()> {
+        Pin::new(&mut self.0).start_send(message)
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        Pin::new(&mut self.0).poll_close(cx)
+    }
+}
+
+/// Input that never runs dry: store polls and pings still progress, and no
+/// state frame is decided while input keeps arriving.
+#[tokio::test(start_paused = true)]
+async fn a_never_empty_input_queue_starves_neither_polls_nor_pings() {
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
+    wire.tell(interest(false, 120_000));
+    let socket = Endless(gate.clone(), wire);
+    let source = source(book.clone());
+    let link = tokio::spawn(async move {
+        let mut leases = Leases::default();
+        let gaps = Mutex::new(Gaps::default());
+        Session::new(socket)
+            .drive(&source, &mut leases, &gaps, TICK)
+            .await
+    });
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(
+        book.reads.load(Ordering::Relaxed) >= 2,
+        "stores still polled"
+    );
+    assert!(gate.pings() >= 1, "the 15 s ping still went out");
+    assert!(
+        gate.states().is_empty(),
+        "no state frame is decided while input keeps arriving"
+    );
+    link.abort();
+}
+
+/// A deadline that elapsed and was weighed by an ordinary change poll counts
+/// again once a lower `slow` makes it due: it goes at once, not at the next poll.
+#[tokio::test(start_paused = true)]
+async fn an_elapsed_deadline_goes_once_slow_is_lowered_after_an_ordinary_poll() {
+    let (gate, wire, book) = (Gate::default(), Wire::default(), book());
+    let link = run_polling(&gate, &wire, source(book.clone()), Duration::from_secs(2));
+    let mut lease = interest(false, 120_000);
+    lease["cadenceMs"] = json!(1_000);
+    wire.tell(json!({"type":"slow","stateFloorMs":300_000}));
+    wire.tell(lease);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(
+        book.reads.load(Ordering::Relaxed) >= 2,
+        "the 2 s change poll weighed the 1 s deadline"
+    );
+    assert_eq!(gate.states().len(), 1);
+    wire.tell(json!({"type":"slow","stateFloorMs":0}));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        gate.states().len(),
+        2,
+        "it goes at once, not at the 4 s change poll"
+    );
+    link.abort();
+}

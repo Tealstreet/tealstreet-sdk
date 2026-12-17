@@ -44,6 +44,9 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Hub frames one poll applies before it services a due ping and its step,
 /// so sustained hub traffic cannot starve either.
 pub const MAX_READS_PER_POLL: usize = 32;
+/// How long a state frame waits for hub input to stop arriving before it is
+/// skipped (the next poll decides afresh); the link itself stays up.
+pub const CATCH_UP_LIMIT: Duration = Duration::from_secs(1);
 /// A hub frame larger than this closes the link.
 pub const MAX_HUB_FRAME: usize = 64 * 1024;
 
@@ -273,6 +276,12 @@ struct Change {
 /// socket can take it, rechecked after it is built, and handed to the socket
 /// under its own authority (`Session::write`).
 trait Outgoing {
+    /// Decided from the leases: it must wait for all readable hub input
+    /// first. Pings and gaps do not, so a hub that never stops sending
+    /// starves neither.
+    fn decides(&self) -> bool {
+        false
+    }
     fn prepare(&mut self, leases: &Leases) -> Option<Message>;
     /// Still allowed after preparing: the last lease check before the commit.
     fn still(&self, _leases: &Leases) -> bool {
@@ -314,6 +323,10 @@ impl StateFrame<'_> {
 }
 
 impl Outgoing for StateFrame<'_> {
+    fn decides(&self) -> bool {
+        true
+    }
+
     fn prepare(&mut self, leases: &Leases) -> Option<Message> {
         let t1 = self.due(leases)?;
         if !(self.observation.current)() {
@@ -410,19 +423,21 @@ where
     /// Waits for `step` while reading and applying hub frames. Each poll
     /// applies up to `MAX_READS_PER_POLL` readable frames; then silence (and
     /// `deadline`) are judged inclusively; then a due ping may interrupt
-    /// (`on_ping`) even under sustained input, but `step` may finish only once
-    /// all readable input has been applied, so nothing is decided ahead of a
-    /// control frame still waiting to be read; then a stale idle wake may
-    /// interrupt (`on_rearm`), after the timers.
+    /// (`on_ping`) even under sustained input; then, with `catch_up` (a wait
+    /// before a decision), `step` may finish only once all readable input has
+    /// been applied, so nothing is decided ahead of a control frame still
+    /// waiting to be read; then a stale idle wake may interrupt (`on_rearm`),
+    /// after the timers. Store polls and pings never wait for input to stop.
     async fn wait<T>(
         &mut self,
         leases: &mut Leases,
         gaps: &Mutex<Gaps>,
-        (on_rearm, on_ping): (bool, bool),
+        (on_rearm, on_ping, catch_up): (bool, bool, bool),
         deadline: Option<Instant>,
         mut step: impl FnMut(&mut S, &mut std::task::Context<'_>) -> std::task::Poll<Result<T, ()>>,
     ) -> Result<Waited<T>, &'static str> {
         use std::task::Poll;
+        let started = Instant::now();
         std::future::poll_fn(|cx| {
             let mut caught_up = false;
             for _ in 0..MAX_READS_PER_POLL {
@@ -449,13 +464,21 @@ where
             if on_ping && self.ping.poll_tick(cx).is_ready() {
                 return Poll::Ready(Ok(Waited::PingDue));
             }
-            if !caught_up {
-                // More input is waiting: read it before anything is decided.
+            if catch_up && !caught_up {
+                // More input is waiting: read it before anything is decided,
+                // up to `CATCH_UP_LIMIT`, then skip this decision.
+                if now >= started + CATCH_UP_LIMIT {
+                    return Poll::Ready(Err("input busy"));
+                }
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
             if let Poll::Ready(done) = step(&mut self.socket, cx) {
                 return Poll::Ready(done.map(Waited::Done).map_err(|()| "send failed"));
+            }
+            if !caught_up {
+                // Come back for the rest of the input.
+                cx.waker().wake_by_ref();
             }
             if on_rearm && self.rearm {
                 return Poll::Ready(Ok(Waited::Rearm));
@@ -490,7 +513,7 @@ where
         let ready = self.wait(
             leases,
             gaps,
-            (false, false),
+            (false, false, out.decides()),
             Some(deadline),
             |socket, cx| match socket.poll_flush_unpin(cx) {
                 Poll::Ready(Ok(())) => socket.poll_ready_unpin(cx).map_err(drop),
@@ -498,9 +521,13 @@ where
                 Poll::Pending => Poll::Pending,
             },
         );
-        tokio::time::timeout_at(deadline, ready)
-            .await
-            .map_err(|_| "send failed")??;
+        match tokio::time::timeout_at(deadline, ready).await {
+            Ok(Ok(_)) => {}
+            // Input never stopped arriving: skip this frame, keep the link.
+            Ok(Err("input busy")) => return Ok(false),
+            Ok(Err(why)) => return Err(why),
+            Err(_) => return Err("send failed"),
+        }
         self.admissible(deadline)?;
         leases.expire(Instant::now());
         let Some(message) = out.prepare(leases) else {
@@ -511,20 +538,32 @@ where
         if !out.still(leases) {
             return Ok(false);
         }
-        let (socket, mut message, mut sent) = (&mut self.socket, Some(message), Ok(()));
+        let (socket, heard_until) = (&mut self.socket, self.heard_until);
+        let (mut message, mut sent) = (Some(message), Ok(false));
         let authorized = out.commit(&mut || {
+            // Silence and the deadline once more, after any wait on the guard.
+            let now = Instant::now();
+            if now >= heard_until || now >= deadline {
+                return;
+            }
             if let Some(message) = message.take() {
-                sent = socket.start_send_unpin(message).map_err(drop);
+                sent = socket
+                    .start_send_unpin(message)
+                    .map(|()| true)
+                    .map_err(drop);
             }
         });
         if !authorized {
             return Ok(false);
         }
-        sent.map_err(|()| "send failed")?;
+        if !sent.map_err(|()| "send failed")? {
+            self.admissible(deadline)?;
+            return Ok(false);
+        }
         let flush = self.wait(
             leases,
             gaps,
-            (false, false),
+            (false, false, false),
             Some(deadline),
             |socket, cx| socket.poll_flush_unpin(cx).map_err(drop),
         );
@@ -572,20 +611,25 @@ where
     ) -> &'static str {
         let mut next_poll = Instant::now();
         let mut served = next_poll.checked_sub(MIN_WAKE).unwrap_or(next_poll);
+        // Deadlines the last poll already weighed; none after a terms change.
+        let mut weighed = Some(served);
         loop {
-            self.rearm = false;
+            if std::mem::take(&mut self.rearm) {
+                weighed = None;
+            }
             if std::mem::take(&mut self.poll_now) {
                 next_poll = Instant::now();
             }
             // A deadline already past at the last poll (an account that missed
-            // its read) waits for the next change poll, never a 50 ms spin.
+            // its read) waits for the next change poll, never a 50 ms spin; one
+            // a terms change brought forward (a lower `slow`) counts at once.
             let wake = leases
-                .next_due(served)
+                .next_due(weighed)
                 .map_or(next_poll, |due| due.min(next_poll))
                 .max(served + MIN_WAKE);
             let mut sleep = Box::pin(tokio::time::sleep_until(wake));
             let waited = self
-                .wait(leases, gaps, (true, true), None, |_, cx| {
+                .wait(leases, gaps, (true, true, false), None, |_, cx| {
                     sleep.as_mut().poll(cx).map(Ok)
                 })
                 .await;
@@ -595,6 +639,7 @@ where
                 Ok(Waited::PingDue) => self.ping(leases, gaps).await,
                 Ok(Waited::Done(())) => {
                     served = Instant::now();
+                    weighed = Some(served);
                     next_poll = served + tick;
                     self.serve(source, leases, gaps).await
                 }
@@ -622,7 +667,7 @@ where
         let mut reads = Box::pin(futures_util::future::join_all(reads));
         let read = loop {
             let waited = self
-                .wait(leases, gaps, (false, true), None, |_, cx| {
+                .wait(leases, gaps, (false, true, false), None, |_, cx| {
                     reads.as_mut().poll(cx).map(Ok)
                 })
                 .await?;
@@ -912,8 +957,20 @@ async fn observe(
                 }
             };
             // The last check, made under the resident's router grant while the
-            // frame is handed over: no fence, owner-epoch change, lapse, signer
-            // change or disposal can slip in between check and commit.
+            // frame is handed over: no fence, owner-epoch change or lapse can
+            // slip in between check and commit.
+            //
+            // Accepted Phase 1 limitation (lead, 2026-12-18): a signer return
+            // (`AccountSigner::return_to_browser`) or a native disposal does
+            // not take the router-grant lock, so one landing in the few
+            // instructions between this check and `start_send` can let one
+            // more `positions` frame out under the ending epoch. It is bounded
+            // to that one read-only frame, true when it was read, sent to the
+            // same owner's hub under an epoch current microseconds earlier:
+            // nothing reaches another party and nothing trades. The hub's own
+            // custody admission (§7) and Phase 3's epoch frames are
+            // authoritative. Closing it would mean holding signer locks under
+            // the router lock, inverting the order return and admission take.
             let commit = {
                 let account = account.clone();
                 let signing = account.signing_generation();
