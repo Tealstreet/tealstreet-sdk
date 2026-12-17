@@ -637,12 +637,13 @@ the page is visible is not counted as a hidden callback.
 `workerErrorProtectionTags` derives `worker_error_unprotected: true` from the
 closed native `protection: 'unprotected'` fact, `worker_error_restored: true` from
 `protection: 'restored'`, and `worker_error_partial: true` from
-non-empty `partialOrderIds`/`partialOrderCount`/`elements` before diagnostic Error
-cloning (TEAL-288). A journal can contain a single refused write. Bybit's one
-`setLeverage` call writes both rails (TEAL-809). When both the aggregate and
-its sole `notSent` row record `rejected` with code 110013 and no partial or
-protection evidence, the worker also emits `worker_error_leverage_no_effect: true`.
-That flag preserves the proof without changing the journal or the legacy tag.
+non-empty `partialOrderIds`/`partialOrderCount` or an `elements` entry that is `placed` or
+`applied` (a write that partly landed, so the host never files it as a plain venue refusal;
+TEAL-288), before diagnostic Error cloning. A journal of only Unknown/NotSent elements is not
+partial: a lone lost amend stays `outcome: unknown` without the tag (TEAL-807). Bybit's one
+`setLeverage` call writes both rails (TEAL-809). When both the aggregate and its sole `notSent`
+row record `rejected` with code 110013 and no partial or protection evidence, the worker emits
+`worker_error_leverage_no_effect: true`, the affirmative proof that nothing changed.
 BaseExchange and direct worker error reporting attach it to plain metadata;
 custom Error properties disappear during `postMessage` structured cloning.
 Hosts may preserve these fixed safety facts through privacy projection; the SDK

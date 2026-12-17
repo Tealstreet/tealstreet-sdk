@@ -3,7 +3,7 @@
 use safe_cex_enforced_risk::currency::RiskCurrencyContext;
 use safe_cex_enforced_risk::settings::AccountPolicy;
 use safe_cex_enforced_risk::types::*;
-use safe_cex_enforced_risk::{decide_opening_amend, decide_stop_edit};
+use safe_cex_enforced_risk::{decide_opening_amend, decide_stop_edit, read_enforced_risk_budget};
 use serde_json::json;
 use std::rc::Rc;
 
@@ -181,6 +181,32 @@ fn teal_695_known_single_term_closers_pass_without_a_snap() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn teal_800_landed_closer_budget_is_bounded_in_both_directions() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        // The beyondLastStop fixture from enforcedRisk.stopCloser.test.ts after the edit lands.
+        let book = reservation_book(
+            side,
+            &[("edit", 95.0, 2.0, None), ("far", 60.0, 0.0, None)],
+            &[
+                ("bracketed", 90.0, 0.5, Some(60.0)),
+                ("bare", 95.0, 0.5, None),
+            ],
+            5.0,
+        );
+        let budget = read_enforced_risk_budget(&book, side, None, None).unwrap();
+        assert!(budget.committed_loss.is_finite(), "{side:?}: {budget:?}");
+        assert!(budget.warning.is_none(), "{side:?}: {budget:?}");
+        assert_eq!(budget.entries_beyond_last_stop, 0);
+
+        let mut uncovered = book;
+        uncovered.orders.retain(|order| order.id != "far");
+        let budget = read_enforced_risk_budget(&uncovered, side, None, None).unwrap();
+        assert_eq!(budget.committed_loss, f64::INFINITY);
+        assert!(budget.warning.is_some());
     }
 }
 

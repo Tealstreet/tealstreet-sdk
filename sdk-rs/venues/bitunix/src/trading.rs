@@ -2425,6 +2425,10 @@ impl BitunixFutures {
         };
         let (grant, unknown) = match classified {
             Ok(fact) => {
+                let cause = error
+                    .cause_code
+                    .or_else(|| safe_cex_engine::ErrorCause::unproven_write_http(response.status));
+                let fact = fact.with_unknown_cause(cause);
                 refused = fact.verdict().is_refusal();
                 let unknown = fact.error().outcome == Some(Outcome::Unknown);
                 (
@@ -2616,10 +2620,22 @@ impl BitunixFutures {
                 .map(drop)
                 .map_err(|_| None),
             // A 2xx that does not prove the write is Unknown.
-            Err(message) => match cx.http_write_unproven(&request.context, message.clone()) {
-                Ok(()) => Err(Some(error::malformed(message, true))),
-                Err(_) => Err(None),
-            },
+            Err(message) => {
+                let error = error::malformed(message, true);
+                let fact = safe_cex_engine::classify::unproven_reply(error.message.clone())
+                    .with_unknown_cause(error.cause_code);
+                match cx.http_write_fact(
+                    &request.context,
+                    WriteFact::Failed {
+                        fact,
+                        known_effects: false,
+                    },
+                    None,
+                ) {
+                    Ok(_) => Err(Some(error)),
+                    Err(_) => Err(None),
+                }
+            }
         }
     }
     fn place_answer(

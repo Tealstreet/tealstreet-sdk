@@ -1,6 +1,8 @@
 //! TS: decideStopEdit. Captured old terms, strict walks, exact-world fallback and rule B.
 
-use super::budget::{listed_committed_loss, max_loss_stop_price, stopped_loss};
+use super::budget::{
+    exact_closer_committed_loss, listed_committed_loss, max_loss_stop_price, stopped_loss,
+};
 use super::decide::{
     describe_entry, listed, not_enforced_market, per_side, refusal_message, unbounded_trade_warning,
 };
@@ -1921,23 +1923,9 @@ pub fn decide_stop_edit(
         && !model.committed_loss.is_finite()
         && matches!(decision, StopEditDecision::Allow(_))
         && same_size_closer(side, edit)
+        && exact_closer_committed_loss(book, side, policy, &position, Some(&stop)).is_some()
     {
-        let exact = exact_venue_worlds(
-            book,
-            side,
-            policy,
-            &position,
-            ExactOptions {
-                stop_override: Some(&stop),
-                closer_terms: true,
-                ..ExactOptions::default()
-            },
-        );
-        if exact.is_some_and(|exact| {
-            !exact.worlds.is_empty() && exact.worlds.iter().all(|world| world.loss.is_finite())
-        }) {
-            return decision;
-        }
+        return decision;
     }
     if model.unknown.is_none()
         && listed_committed_loss(book, side, policy, &position, &model, Some(&stop)).is_finite()
