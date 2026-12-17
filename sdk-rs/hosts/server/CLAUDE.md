@@ -900,3 +900,14 @@ probes force startup, and write-owned read prerequisites use the write reserve.
 Preserve typed rateLimited/notSent refusals before handoff and existing partial
 outcome rules. Fill eviction and retry trimming stay within their owner;
 lifecycle notices retain priority over fills at total capacity within the user cap.
+
+## Resident movement guards (TEAL-659 prerequisite)
+
+`purpose:"return-home"` idle-release requests and `protectResidents:true`
+operator-drain starts refuse `delegated-resident` while an unexpired retained
+DELEGATED provider exists. The retained-account check runs under `User::state`,
+then `accounts` and holders, before installing or converting a latch. Refusal
+leaves the signer, jobs and existing latch intact. Missing purpose, explicit
+`recovery` and unprotected operator starts retain their existing behavior.
+These guards do not export or migrate keys and do not advertise
+`residentTransferV1`; the planned-roll transfer protocol is still pending.

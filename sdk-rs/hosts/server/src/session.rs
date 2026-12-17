@@ -79,6 +79,17 @@ struct Audit {
 struct Group {
     remaining: usize,
     failures: Vec<String>,
+    unknown_cause: Result<Option<String>, ()>,
+}
+
+impl Group {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            failures: Vec::new(),
+            unknown_cause: Ok(None),
+        }
+    }
 }
 
 /// One joined client of an account. Dropping its `ClientLink` (by aborting the
@@ -2896,12 +2907,7 @@ impl Session {
                 }
             }
         }
-        let group = (plans.len() > 1).then(|| {
-            Arc::new(Mutex::new(Group {
-                remaining: plans.len(),
-                failures: Vec::new(),
-            }))
-        });
+        let group = (plans.len() > 1).then(|| Arc::new(Mutex::new(Group::new(plans.len()))));
         for plan in plans {
             match plan {
                 Plan::Reply(result) => {
@@ -3548,6 +3554,13 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
                 group
                     .failures
                     .push(error["message"].as_str().unwrap_or("failed").to_owned());
+                if let Some(code) = crate::order_contract::unknown_cause(error) {
+                    match &group.unknown_cause {
+                        Ok(None) => group.unknown_cause = Ok(Some(code.to_owned())),
+                        Ok(Some(previous)) if previous != code => group.unknown_cause = Err(()),
+                        _ => {}
+                    }
+                }
             }
             if group.remaining > 0 {
                 return false;
@@ -3555,7 +3568,7 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             if group.failures.is_empty() {
                 Ok(Value::Null)
             } else {
-                Err(failure_detail(
+                let mut detail = failure_detail(
                     "Error",
                     &format!(
                         "{name} {} failed: {}",
@@ -3567,7 +3580,14 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
                         group.failures.join("; ")
                     ),
                     false,
-                ))
+                );
+                if matches!(pending.reply, methods::Reply::Action { .. })
+                    && let Ok(Some(code)) = &group.unknown_cause
+                {
+                    detail["outcome"] = "unknown".into();
+                    detail["causeCode"] = code.as_str().into();
+                }
+                Err(detail)
             }
         }
     };

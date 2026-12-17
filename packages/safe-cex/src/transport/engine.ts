@@ -1,3 +1,4 @@
+import type { InfoBudgetOwner } from './hyperliquidInfoBudget';
 import type { DisposableAxiosAdapter, PreparedTunnelRequest } from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
 import type {
   AccountReconnectDiagnostics,
@@ -621,7 +622,9 @@ const httpTransport = (
     : undefined;
   let disposed = false;
   const infoBudget =
-    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidInfoBudget() : undefined;
+    exchange === 'hyperliquid' || exchange === 'hyperliquidspot'
+      ? new HyperliquidInfoBudget(undefined, infoFacts?.budgetOwner, infoFacts?.budgetEngine)
+      : undefined;
   const timing =
     infoBudget && onHttpTiming
       ? new HttpTiming(
@@ -1162,6 +1165,7 @@ const httpTransport = (
             if (intent === undefined && packet.url !== preparedUrl) throw new HttpPreparationError('invalid');
           });
           const finalConfig = { ...config, url, headers, data: packet.body, timeout: remaining(), signal };
+          let httpHandedOffAt: number | undefined;
           const network: Request = {
             ...packet,
             ...(intent === undefined ? {} : { route: 'direct' as const }),
@@ -1169,10 +1173,13 @@ const httpTransport = (
             headers: wireHeaders(headers),
             timeoutMs: remaining(),
             signal,
+            ...(admission ? { onHttpHandoff: () => { httpHandedOffAt = Date.now(); } } : {}),
           };
           if (intent === undefined) delete network.timeoutMs;
           let send: () => Promise<HttpResponse>;
           let ready: () => boolean;
+          let wasHandedOff = () => httpHandedOffAt !== undefined;
+          let handedOffAt = () => httpHandedOffAt;
           if (prepared.kind === 'cached') {
             ready = cacheFresh;
             send = () => {
@@ -1181,6 +1188,8 @@ const httpTransport = (
             };
           } else if (prepared.kind === 'tunnel') {
             const inner = beforeRelease(() => validateBound(prepared.resource?.bind(finalConfig)));
+            wasHandedOff = () => inner?.wasHandedOff?.() === true;
+            handedOffAt = () => inner?.handedOffAt?.();
             ready = inner ? () => inner.ready() : () => true;
             send = () => {
               const response = inner
@@ -1230,6 +1239,8 @@ const httpTransport = (
                       }
                     },
                     () => sent,
+                    () => wasHandedOff(),
+                    () => handedOffAt(),
                   ),
                 ),
                 signal,
@@ -1497,11 +1508,16 @@ export const createEngineTransport = (
   onTunnelProxyFallback?: (notice: TunnelProxyFallbackNotice) => void,
   onBybitPublicRateLimit?: (notice: BybitPublicRateLimitNotice) => void,
   onHttpTiming?: (event: EngineEvent) => void,
+  infoOwner: InfoBudgetOwner = options.workerMirror
+    ? 'page-frame-fed-writer'
+    : options.publicDataOnly
+      ? 'public-only'
+      : 'account-worker',
 ): EngineTransport => {
   options = withSecondaryReadKeyPolicy(options);
   assertEngineAccountRouting(options, exchange);
   const infoFacts =
-    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidStartupFacts() : undefined;
+    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidStartupFacts(infoOwner) : undefined;
   const provider = getTransport(options);
   const { routing, restRouting } = resolved(exchange, options, provider);
   const routes = {

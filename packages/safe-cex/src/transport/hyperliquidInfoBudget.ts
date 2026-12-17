@@ -18,6 +18,99 @@ const availableRefundSlots: number[] = [];
 let refundSlotCount = 0;
 let refundSequence = 0;
 export type InfoReadClass = 'critical' | 'reconciliation' | 'normal' | 'bulk';
+export type InfoBudgetOwner = 'page-candle-source' | 'page-frame-fed-writer' | 'account-worker' | 'public-only';
+const owners = new Set<InfoBudgetOwner>([
+  'page-candle-source',
+  'page-frame-fed-writer',
+  'account-worker',
+  'public-only',
+]);
+export const closedInfoOwner = (owner: InfoBudgetOwner): InfoBudgetOwner => owners.has(owner) ? owner : 'public-only';
+const classes = new Set<InfoReadClass>(['critical', 'reconciliation', 'normal', 'bulk']);
+const MAX_SPEND_ROWS = 128;
+const MAX_SPEND_KEYS = 64;
+let engineSequence = 0;
+export const infoBudgetEngine = () => `${dispatchRealm}:${++engineSequence}`;
+type Spend = {
+  id: string;
+  at: number;
+  owner: InfoBudgetOwner;
+  readClass: InfoReadClass;
+  engine: string;
+  count: number;
+  weight: number;
+  ms: number;
+};
+type SpendFields = Record<`info_spend_${string}`, string | number | boolean>;
+
+function truncationExpiry(value: unknown, now = Date.now()): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > now &&
+    value <= now + BUCKET_WINDOW_MS + MAX_PAUSE_MS ? value : undefined;
+}
+
+// Retain at most 128 immutable handoffs with exact receipt-clock timestamps.
+function recordSpend(state: BudgetState, spend: Spend): void {
+  const now = Date.now();
+  if (!Number.isFinite(spend.at) || spend.at <= now - BUCKET_WINDOW_MS || spend.at > now) return;
+  const rows = (state.spend ?? []).filter((row) => row.at > now - BUCKET_WINDOW_MS && row.at <= now);
+  const index = rows.findIndex((row) => row.id === spend.id);
+  if (index >= 0) {
+    // A transaction can commit before its completion callback times out. Replays
+    // merge the same handoff identity, so an uncertain commit never counts twice.
+    // An existing handoff is immutable, including its original timestamp.
+  } else {
+    if (rows.length === MAX_SPEND_ROWS)
+      state.spendTruncatedUntil = Math.max(truncationExpiry(state.spendTruncatedUntil, now) ?? 0, rows.shift()!.at + BUCKET_WINDOW_MS);
+    rows.push(spend);
+  }
+  state.spend = rows;
+}
+
+function spendFields(state: BudgetState): SpendFields {
+  const groups = new Map<
+    string,
+    {
+      owner: InfoBudgetOwner;
+      readClass: InfoReadClass;
+      count: number;
+      weight: number;
+      ms: number;
+      engines: Set<string>;
+    }
+  >();
+  const now = Date.now();
+  for (const row of state.spend ?? []) {
+    if (row.at <= now - BUCKET_WINDOW_MS || row.at > now) continue;
+    const key = `${row.owner}:${row.readClass}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { owner: row.owner, readClass: row.readClass, count: 0, weight: 0, ms: 0, engines: new Set() };
+      groups.set(key, group);
+    }
+    group.count += row.count;
+    group.weight += row.weight;
+    group.ms += row.ms;
+    group.engines.add(row.engine);
+  }
+  const fields: SpendFields = {
+    info_spend_window_ms: BUCKET_WINDOW_MS,
+    info_spend_truncated: truncationExpiry(state.spendTruncatedUntil, now) !== undefined,
+  };
+  [...groups.values()]
+    .sort((a, b) => b.ms - a.ms)
+    .slice(0, 3)
+    .forEach((row, i) => {
+      const prefix = `info_spend_${i + 1}` as const;
+      fields[`${prefix}_owner`] = row.owner;
+      fields[`${prefix}_class`] = row.readClass;
+      fields[`${prefix}_count`] = Math.min(3_600_000, Math.round(row.count));
+      fields[`${prefix}_weight`] = Math.min(3_600_000, Math.round(row.weight));
+      fields[`${prefix}_ms`] = Math.min(3_600_000, Math.round(row.ms));
+      fields[`${prefix}_engines`] = row.engines.size;
+    });
+  return fields;
+}
+
 const rank = (readClass: InfoReadClass = 'normal') =>
   readClass === 'critical' ? 0 : readClass === 'reconciliation' ? 1 : readClass === 'normal' ? 2 : 3;
 const capacity = (readClass: InfoReadClass) =>
@@ -31,6 +124,8 @@ let indexedDBOpenedInRealm = false;
 const admissionCost = (weight: number, shared: boolean) =>
   weight * MS_PER_WEIGHT * (!shared && indexedDBOpenedInRealm ? 2 : 1);
 type BudgetState = {
+  spend?: Spend[];
+  spendTruncatedUntil?: number;
   legacyInherited?: boolean;
   nextAt: number;
   pausedUntil: number;
@@ -50,6 +145,7 @@ function mergeRefundReceipts(a: BudgetState, b: BudgetState): BudgetState['refun
   return receipts;
 }
 const mergeState = (a: BudgetState, b: BudgetState): BudgetState => ({
+  ...combineSpend(a, b),
   legacyInherited: a.legacyInherited || b.legacyInherited,
   nextAt: Math.max(a.nextAt, b.nextAt),
   pausedUntil: Math.max(a.pausedUntil, b.pausedUntil),
@@ -84,6 +180,44 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
   const timestamp = (value: number | undefined, maximum: number) =>
     typeof value === 'number' && Number.isFinite(value) ? Math.max(now, Math.min(value, now + maximum)) : now;
   return {
+    spend: Array.isArray(raw.spend)
+      ? Array.from(Array.prototype.slice.call(raw.spend, 0, MAX_SPEND_ROWS) as Spend[]).flatMap((row) => {
+          if (
+            !row ||
+            typeof row.id !== 'string' ||
+            !/^[a-z0-9]+:[0-9]+$/.test(row.id) ||
+            row.id.length > 64 ||
+            !owners.has(row.owner) ||
+            !classes.has(row.readClass) ||
+            typeof row.engine !== 'string' ||
+            !/^[a-z0-9]+:[0-9]+$/.test(row.engine) ||
+            row.engine.length > 64 ||
+            !Number.isFinite(row.at) ||
+            !Number.isFinite(row.count) ||
+            !Number.isFinite(row.weight) ||
+            !Number.isFinite(row.ms) ||
+            row.at <= now - BUCKET_WINDOW_MS ||
+            row.at > now ||
+            row.count !== 1 ||
+            row.weight <= 0 ||
+            row.ms <= 0
+          )
+            return [];
+          return [
+            {
+              id: row.id,
+              at: row.at,
+              owner: row.owner,
+              readClass: row.readClass,
+              engine: row.engine,
+              count: row.count,
+              weight: row.weight,
+              ms: row.ms,
+            },
+          ];
+        })
+      : undefined,
+    spendTruncatedUntil: truncationExpiry(raw.spendTruncatedUntil, now),
     legacyInherited: raw.legacyInherited === true || undefined,
     dispatchQueue: Array.isArray(raw.dispatchQueue)
       ? raw.dispatchQueue
@@ -148,7 +282,228 @@ function storageAttempt<T>(
   });
 }
 
+type SpendState = Pick<BudgetState, 'spend' | 'spendTruncatedUntil'>;
+function combineSpend(a: SpendState, b: SpendState): SpendState {
+  const now = Date.now();
+  const cutoff = now - BUCKET_WINDOW_MS;
+  const counters = new Map<string, Spend>();
+  for (const ledger of [a, b]) {
+    for (const row of ledger.spend ?? []) {
+      if (!row || row.at <= cutoff || row.at > now) continue;
+      const previous = counters.get(row.id);
+      if (!previous && row.count === 1) counters.set(row.id, row);
+    }
+  }
+  const rows = [...counters.values()].sort((x, y) => x.at - y.at);
+  let truncatedUntil = Math.max(truncationExpiry(a.spendTruncatedUntil, now) ?? 0, truncationExpiry(b.spendTruncatedUntil, now) ?? 0);
+  const omitted = Math.max(0, rows.length - MAX_SPEND_ROWS);
+  for (let i = 0; i < omitted; i++) truncatedUntil = Math.max(truncatedUntil, rows[i].at + BUCKET_WINDOW_MS);
+  return { spend: rows.slice(omitted), spendTruncatedUntil: truncatedUntil };
+}
+
+function pruneSpendCache(cache: Map<string, SpendState>): void {
+  const now = Date.now();
+  for (const [key, value] of cache) {
+    value.spendTruncatedUntil = truncationExpiry(value.spendTruncatedUntil, now);
+    if (
+      value.spendTruncatedUntil === undefined &&
+      !value.spend?.some((row) => row.at > now - BUCKET_WINDOW_MS && row.at <= now)
+    )
+      cache.delete(key);
+  }
+  while (cache.size > MAX_SPEND_KEYS) cache.delete(cache.keys().next().value!);
+}
+
+function normalizedSpend(raw: unknown): SpendState {
+  try {
+    const state = boundedState(raw && typeof raw === 'object' ? raw : {});
+    return { spend: state.spend, spendTruncatedUntil: state.spendTruncatedUntil };
+  } catch {
+    return {};
+  }
+}
+
+const spendCaches = new WeakMap<IDBFactory, Map<string, SpendState>>();
+// Independent database: neither diagnostic reads nor queued writes lock clock storage.
+class IndexedSpendStorage {
+  private database?: IDBDatabase;
+  private opening = false;
+  private readonly openWaiters = new Set<{ done: (db: IDBDatabase) => boolean; fail: (error?: unknown) => void }>();
+  private readonly pending = new Map<string, { queued?: SpendState; done: Promise<void> }>();
+  private readonly cache: Map<string, SpendState>;
+  private readonly reading = new Set<string>();
+  private readonly refreshedAt = new Map<string, number>();
+  private prune(): void {
+    const now = Date.now();
+    pruneSpendCache(this.cache);
+    for (const [key, at] of this.refreshedAt) if (at > now || at <= now - BUCKET_WINDOW_MS) this.refreshedAt.delete(key);
+    while (this.refreshedAt.size > MAX_SPEND_KEYS) this.refreshedAt.delete(this.refreshedAt.keys().next().value!);
+  }
+  snapshot(key: string): SpendState {
+    this.prune();
+    return this.cache.get(key) ?? {};
+  }
+  prefetch(key: string): void {
+    this.prune();
+    if (this.reading.size >= MAX_SPEND_KEYS) return;
+    const elapsed = Date.now() - (this.refreshedAt.get(key) ?? -Infinity);
+    if (
+      this.pending.has(key) ||
+      this.reading.has(key) ||
+      (elapsed >= 0 && elapsed < DISPATCH_POLL_MS)
+    )
+      return;
+    this.reading.add(key);
+    this.refreshedAt.set(key, Date.now());
+    this.prune();
+    void this.read(key)
+      .catch(() => undefined)
+      .finally(() => this.reading.delete(key));
+  }
+  constructor(private readonly factory: IDBFactory) {
+    let cache = spendCaches.get(factory);
+    if (!cache) spendCaches.set(factory, (cache = new Map()));
+    this.cache = cache;
+  }
+  private open(): Promise<IDBDatabase> {
+    return storageAttempt<IDBDatabase>((done, fail) => {
+      if (this.database) {
+        done(this.database);
+        return;
+      }
+      const waiter = { done, fail };
+      this.openWaiters.add(waiter);
+      const failed = (error?: unknown) => {
+        this.opening = false;
+        for (const pending of this.openWaiters) pending.fail(error);
+        this.openWaiters.clear();
+      };
+      if (!this.opening) {
+        this.opening = true;
+        try {
+          const request = this.factory.open('safe-cex-hyperliquid-info-spend', 1);
+          request.onupgradeneeded = () => {
+            try {
+              request.result.createObjectStore('spend');
+            } catch (error) {
+              failed(error);
+            }
+          };
+          request.onerror = () => failed(request.error);
+          request.onsuccess = () => {
+            const database = request.result;
+            this.database = database;
+            database.onclose = () => {
+              if (this.database === database) this.database = undefined;
+            };
+            this.opening = false;
+            for (const pending of this.openWaiters) pending.done(request.result);
+            this.openWaiters.clear();
+          };
+        } catch (error) {
+          failed(error);
+        }
+      }
+      return () => {
+        this.openWaiters.delete(waiter);
+      };
+    });
+  }
+
+  private async transact(key: string, incoming?: SpendState): Promise<SpendState> {
+    const database = await this.open();
+    return storageAttempt<SpendState>((done, fail) => {
+      const tx = database.transaction('spend', incoming ? 'readwrite' : 'readonly');
+      const store = tx.objectStore('spend');
+      const read = store.get(key);
+      let result: SpendState = {};
+      read.onsuccess = () => {
+        try {
+          const normalized = normalizedSpend(read.result);
+          result = { spend: normalized.spend, spendTruncatedUntil: normalized.spendTruncatedUntil };
+          if (incoming) {
+            result = combineSpend(result, incoming);
+            store.put({ ...result, touchedAt: Date.now() }, key);
+            const retained: { key: IDBValidKey; at: number }[] = [];
+            const scan = store.openCursor();
+            scan.onsuccess = () => {
+              const cursor = scan.result;
+              if (cursor) {
+                const at = cursor.value?.touchedAt;
+                const now = Date.now();
+                const live = normalizedSpend(cursor.value);
+                const marker = truncationExpiry(live.spendTruncatedUntil, now);
+                let newest: number | undefined;
+                for (const row of live.spend ?? []) newest = Math.max(newest ?? row.at, row.at);
+                const retainedAt = newest ?? (marker === undefined ? undefined : Math.min(now, marker - BUCKET_WINDOW_MS));
+                if (retainedAt === undefined) cursor.delete();
+                else {
+                  if (at !== retainedAt || cursor.value?.spend?.length !== live.spend?.length ||
+                      cursor.value?.spendTruncatedUntil !== live.spendTruncatedUntil)
+                    cursor.update({ ...live, touchedAt: retainedAt });
+                  retained.push({ key: cursor.key, at: retainedAt });
+                }
+                cursor.continue();
+              } else {
+                retained.sort((a, b) => b.at - a.at);
+                for (const row of retained.slice(MAX_SPEND_KEYS)) store.delete(row.key);
+              }
+            };
+          }
+        } catch (error) {
+          fail(error);
+        }
+      };
+      tx.oncomplete = () => {
+        this.cache.set(key, combineSpend(this.snapshot(key), result));
+        this.prune();
+        done(this.snapshot(key));
+      };
+      tx.onerror = tx.onabort = () => fail(tx.error);
+      return () => tx.abort();
+    });
+  }
+  write(key: string, incoming: SpendState): void {
+    incoming = normalizedSpend(incoming);
+    if (!incoming.spend?.length && !incoming.spendTruncatedUntil) return;
+    this.cache.set(key, combineSpend(this.snapshot(key), incoming));
+    this.prune();
+    if (!this.pending.has(key) && this.pending.size >= MAX_SPEND_KEYS) return;
+    const existing = this.pending.get(key);
+    if (existing) {
+      existing.queued = combineSpend(existing.queued ?? {}, incoming);
+      return;
+    }
+    const entry: { queued?: SpendState; done: Promise<void> } = { queued: incoming, done: Promise.resolve() };
+    this.pending.set(key, entry);
+    entry.done = Promise.resolve().then(async () => {
+      while (entry.queued) {
+        const snapshot = entry.queued;
+        entry.queued = undefined;
+        try {
+          await this.transact(key, snapshot);
+        } catch {
+          /* Continue with the one merged pending snapshot. */
+        }
+      }
+      // Retire in the same continuation that observes an empty queue; a later
+      // microtask must start a new drain rather than append to a finished one.
+      if (this.pending.get(key) === entry) this.pending.delete(key);
+    });
+  }
+
+  read(key: string): Promise<SpendState> {
+    return storageAttempt<SpendState>((done, fail) => {
+      void Promise.resolve(this.pending.get(key)?.done)
+        .then(() => this.transact(key))
+        .then(done, fail);
+    });
+  }
+}
+
 export interface InfoBudgetStorage {
+  readSpend?(key: string): Promise<SpendState>;
+  spendSnapshot?(key: string): SpendState;
   update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T>;
 }
 
@@ -157,11 +512,21 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
   private database?: Promise<IDBDatabase>;
   private retryAt = 0;
   private localRevision = 0;
+  private failureRevision = 0;
   private readonly localKeys = new Set<string>();
   // The latest generation a fallback 429 minted for each key, until shared storage merges it.
   private readonly unseen429 = new Map<string, number>();
   private readonly snapshots = new Map<string, BudgetState>();
-  constructor(private readonly factory: IDBFactory) {}
+  private readonly diagnostics: IndexedSpendStorage;
+  constructor(private readonly factory: IDBFactory) {
+    this.diagnostics = new IndexedSpendStorage(factory);
+  }
+  readSpend(key: string): Promise<SpendState> {
+    return this.diagnostics.read(key);
+  }
+  spendSnapshot(key: string): SpendState {
+    return this.diagnostics.snapshot(key);
+  }
   private open(): Promise<IDBDatabase> {
     if (this.database) return this.database;
     const attempt = storageAttempt<IDBDatabase>((done, fail) => {
@@ -191,7 +556,14 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
     });
     return attempt;
   }
-  async update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
+  update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
+    return new Promise((resolve, reject) => {
+      // Delivery may refuse early; the independent completion path still owns
+      // connection retirement, cooldown and fallback reporting on failure.
+      void this.updateClock(key, change, reject).then(resolve, reject);
+    });
+  }
+  private async updateClock<T>(key: string, change: (state: BudgetState, shared: boolean) => T, refuse: (error: unknown) => void): Promise<T> {
     const local = () => {
       const snapshot = this.snapshots.get(key);
       if (snapshot) {
@@ -213,7 +585,9 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
       let callbackError: unknown;
       try {
         const database = await this.open();
+        this.diagnostics.prefetch(key);
         if (this.retryAt > Date.now()) return local();
+        const failureRevision = this.failureRevision;
         return await storageAttempt<T>((done, fail) => {
           const transaction = database.transaction('budgets', 'readwrite');
           const store = transaction.objectStore('budgets');
@@ -226,7 +600,13 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
           read.onsuccess = () => {
             if (expired) return;
             try {
-              let state = boundedState(read.result ?? emptyState());
+              const {
+                spend: _ignoredSpend,
+                spendTruncatedUntil: _ignoredTruncation,
+                ...storedClock
+              } = read.result ?? emptyState();
+              let state = boundedState(storedClock);
+              Object.assign(state, this.diagnostics.snapshot(key));
               mergedRevision = this.localRevision;
               if (this.localKeys.has(key)) {
                 // Grants reserve nothing, so recovery keeps the generation unless a fallback 429 never
@@ -250,17 +630,29 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
               }
               // Commit clock normalization even when admission refuses this read.
               saved = callbackFailed ? state : changed;
-              store.put(saved, key);
+              const { spend, spendTruncatedUntil, ...clock } = saved;
+              store.put(clock, key);
+              // Deliver a proved deadline refusal while the clock write and its
+              // timeout/abort protection continue independently.
+              if (callbackFailed && callbackError instanceof HttpPreparationError && callbackError.code === 'HTTP_PREPARATION_TIMED_OUT')
+                refuse(callbackError);
+              if (recovered || spend !== state.spend || spendTruncatedUntil !== state.spendTruncatedUntil)
+                void Promise.resolve()
+                  .then(() => this.diagnostics.write(key, { spend, spendTruncatedUntil }))
+                  .catch(() => undefined);
             } catch (error) {
               fail(error);
             }
           };
           transaction.oncomplete = () => {
-            if (saved) this.snapshots.set(key, { ...saved });
+            if (saved) {
+              const { spend: _spend, spendTruncatedUntil: _truncated, ...clock } = saved;
+              this.snapshots.set(key, clock);
+            }
             if (recovered?.local429 !== undefined && this.unseen429.get(key) === recovered.local429)
               this.unseen429.delete(key);
             // An earlier transaction cannot clear newer fallback admissions.
-            if (mergedRevision === this.localRevision) {
+            if (mergedRevision === this.localRevision && failureRevision === this.failureRevision) {
               this.retryAt = 0;
               if (recovered) storageBreadcrumb('recovered', { local_429: recovered.local429 !== undefined });
               this.localKeys.delete(key);
@@ -279,6 +671,7 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
         void this.database?.then((database) => database.close()).catch(() => undefined);
         this.database = undefined;
         if (!callbackFailed && error instanceof StorageTimeoutError && attempt === 0) continue;
+        this.failureRevision += 1;
         this.retryAt = Date.now() + STORAGE_COOLDOWN_MS;
         storageBreadcrumb('fell back to local admission', {
           storage_failure: error instanceof StorageTimeoutError ? 'timeout' : 'error',
@@ -293,18 +686,26 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
 
 class MemoryInfoBudgetStorage implements InfoBudgetStorage {
   private readonly states = new Map<string, BudgetState>();
+  private readonly spend = new Map<string, SpendState>();
+  private save(key: string, state: BudgetState): void {
+    const { spend, spendTruncatedUntil, ...clock } = state;
+    this.states.set(key, clock);
+    this.spend.set(key, { spend, spendTruncatedUntil });
+    pruneSpendCache(this.spend);
+  }
   remember(key: string, snapshot: BudgetState): void {
-    this.states.set(key, mergeState(this.snapshot(key), snapshot));
+    this.save(key, mergeState(this.snapshot(key), snapshot));
   }
   snapshot(key: string): BudgetState {
-    return boundedState(this.states.get(key));
+    pruneSpendCache(this.spend);
+    return boundedState({ ...this.states.get(key), ...this.spend.get(key) });
   }
   async update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
     const state = this.snapshot(key);
-    this.states.set(key, state);
+    this.save(key, state);
     const changed = { ...state };
     const result = change(changed, false);
-    this.states.set(key, changed);
+    this.save(key, changed);
     return result;
   }
 }
@@ -456,8 +857,10 @@ export type InfoAdmissionFacts = {
   info_pause_ms: number;
   info_generation_changed: boolean;
   info_storage: 'shared' | 'fallback' | 'memory';
+} & SpendFields;
+type AdmissionObservation = Omit<InfoAdmissionFacts, 'info_weight' | 'info_read_class' | 'info_admission_stage'> & {
+  spendState: BudgetState;
 };
-type AdmissionObservation = Omit<InfoAdmissionFacts, 'info_weight' | 'info_read_class' | 'info_admission_stage'>;
 
 function observeAdmission(
   state: BudgetState,
@@ -470,6 +873,7 @@ function observeAdmission(
   const ordered = [...queue].sort((a, b) => queueRank(a, now) - queueRank(b, now));
   const position = waiterId ? ordered.findIndex((row) => row.id === waiterId) : -1;
   return {
+    spendState: state,
     info_queue_depth: queue.length,
     info_queue_ahead: position < 0 ? ordered.length : position,
     info_debt_ms: Math.max(0, Math.round(state.nextAt - now)),
@@ -484,11 +888,27 @@ const infoAdmissionFailure = (
   error: unknown,
   facts: Pick<InfoAdmissionFacts, 'info_weight' | 'info_read_class' | 'info_admission_stage'>,
   observed: AdmissionObservation | undefined,
+  lookup?: () => SpendState,
 ): unknown => {
   if (!(error instanceof HttpPreparationError) || error.code !== 'HTTP_PREPARATION_TIMED_OUT') return error;
   const refusal = new HttpPreparationError('timedOut', 'info_admission');
   if (!observed) return refusal;
-  const admission: InfoAdmissionFacts = Object.freeze({ ...facts, ...observed });
+  const { spendState, ...observation } = observed;
+  let summary: SpendFields = {};
+  try {
+    let recent: SpendState = spendState;
+    if (lookup) {
+      try {
+        recent = combineSpend(spendState, lookup());
+      } catch {
+        /* Keep local evidence. */
+      }
+    }
+    summary = spendFields({ ...spendState, ...recent });
+  } catch {
+    /* Malformed diagnostics cannot replace the refusal. */
+  }
+  const admission: InfoAdmissionFacts = Object.freeze({ ...facts, ...observation, ...summary });
   Object.defineProperty(refusal, 'admission', { value: admission });
   try {
     diagnosticConsole.info('Hyperliquid /info admission refused', admission);
@@ -519,7 +939,14 @@ export function hyperliquidInfoBudgetKey(origin: string, endpoint?: string, tunn
 /** Admission precedes managed HTTP claim; only a physical handoff consumes tokens. */
 export class HyperliquidInfoBudget {
   private readonly inherited = new Map<string, Promise<boolean>>();
-  constructor(private readonly backend: InfoBudgetStorage = storage()) {}
+  private readonly owner: InfoBudgetOwner;
+  constructor(
+    private readonly backend: InfoBudgetStorage = storage(),
+    owner: InfoBudgetOwner = 'public-only',
+    private readonly engine: string = infoBudgetEngine(),
+  ) {
+    this.owner = closedInfoOwner(owner);
+  }
 
   private update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
     const boundary = key.indexOf('|egress=');
@@ -546,7 +973,11 @@ export class HyperliquidInfoBudget {
             this.backend.update(key, (state, shared) => {
               if (state.legacyInherited) return true;
               const durable = legacy.shared && shared;
-              Object.assign(state, mergeState(state, legacy.state), { legacyInherited: durable || undefined });
+              Object.assign(state, mergeState(state, legacy.state), {
+                spend: state.spend,
+                spendTruncatedUntil: state.spendTruncatedUntil,
+                legacyInherited: durable || undefined,
+              });
               return durable;
             }),
           );
@@ -656,6 +1087,7 @@ export class HyperliquidInfoBudget {
             error,
             { info_weight: weight, info_read_class: readClass, info_admission_stage: 'prepare' },
             observed,
+            this.backend.spendSnapshot ? () => this.backend.spendSnapshot!(origin) : undefined,
           );
     }
   }
@@ -667,22 +1099,48 @@ export class HyperliquidInfoBudget {
     signal: AbortSignal,
     send: () => T,
     wasSent: () => boolean = () => true,
+    wasHandedOff: () => boolean = wasSent,
+    handedOffAt: () => number | undefined = Date.now,
   ): Promise<T> {
     // A cancellation predating this stage is not an admission diagnosis.
     const abortedBeforeAdmission = signal.aborted;
     let cost = 0;
     const readClass = grant.readClass ?? 'normal';
+    const diagnosticClass = classes.has(readClass) ? readClass : 'normal';
     const waiterId = grant.waiterId ?? `${dispatchRealm}:${++dispatchSequence}`;
     const lease = () => ({
       id: waiterId,
       until: Math.min(deadline, Date.now() + DISPATCH_LEASE_MS),
-      readClass,
+      readClass: diagnosticClass,
       ...(grant.agesAt ? { agesAt: grant.agesAt } : {}),
     });
     let observed: AdmissionObservation | undefined;
     let charged = false;
     let dispatched = false;
     let handoffStarted = false;
+    let provenRefusal = false;
+    let spend: Spend | undefined;
+
+    const noteSpend = (state: BudgetState) => {
+      try {
+        if (!spend) {
+          if (!wasHandedOff()) return;
+          spend = {
+            id: `${dispatchRealm}:${++dispatchSequence}`,
+            at: handedOffAt() ?? NaN,
+            owner: this.owner,
+            engine: this.engine,
+            readClass: diagnosticClass,
+            count: 1,
+            weight: grant.weight,
+            ms: cost,
+          };
+        }
+        recordSpend(state, spend);
+      } catch {
+        /* Diagnostics cannot affect a physical handoff. */
+      }
+    };
     const active = () => {
       signal.throwIfAborted();
       if (Date.now() >= deadline) throw new HttpPreparationError('timedOut');
@@ -731,7 +1189,10 @@ export class HyperliquidInfoBudget {
         let handoffCalled = false;
         const decision = await new Promise<{ at: number } | { value: T }>((resolve, reject) => {
           void this.update(origin, (state, shared) => {
-            if (handoffCalled) return;
+            if (handoffCalled) {
+              if (dispatched) noteSpend(state);
+              return;
+            }
             observed = observeAdmission(state, shared, undefined, grant.generation);
             active();
             if (state.pausedUntil > Date.now() || state.generation !== grant.generation)
@@ -755,6 +1216,7 @@ export class HyperliquidInfoBudget {
               reject(error);
             } finally {
               dispatched = wasSent();
+              if (dispatched) noteSpend(state);
             }
           })
             .then((waiting) => {
@@ -769,13 +1231,17 @@ export class HyperliquidInfoBudget {
         await waitUntil(decision.at, signal);
       }
     } catch (error) {
-      throw handoffStarted || abortedBeforeAdmission
-        ? error
-        : infoAdmissionFailure(
-            error,
-            { info_weight: grant.weight, info_read_class: readClass, info_admission_stage: 'dispatch' },
-            observed,
-          );
+      const failure =
+        handoffStarted || abortedBeforeAdmission
+          ? error
+          : infoAdmissionFailure(
+              error,
+              { info_weight: grant.weight, info_read_class: diagnosticClass, info_admission_stage: 'dispatch' },
+              observed,
+              this.backend.spendSnapshot ? () => this.backend.spendSnapshot!(origin) : undefined,
+            );
+      provenRefusal = failure instanceof HttpPreparationError && failure.cause === 'info_admission';
+      throw failure;
     } finally {
       grant.cancelWait?.();
       if (!dispatched) {
@@ -783,7 +1249,7 @@ export class HyperliquidInfoBudget {
         const slot = availableRefundSlots.pop() ?? refundSlotCount++;
         const receiptKey = `${dispatchRealm}:${slot}`;
         const sequence = ++refundSequence;
-        await this.update(origin, (state) => {
+        const cleanup = this.update(origin, (state) => {
           state.dispatchQueue = state.dispatchQueue?.filter((row) => row.id !== waiterId);
           // A 429 replaced the old token generation; refunds cannot weaken that floor.
           if (
@@ -799,6 +1265,8 @@ export class HyperliquidInfoBudget {
           .finally(() => {
             availableRefundSlots.push(slot);
           });
+        if (provenRefusal) void cleanup;
+        else await cleanup;
       }
     }
   }

@@ -5,6 +5,91 @@ use safe_cex_engine::signing::{Algorithm, Capability, KeyRef};
 
 const RETAIN: Duration = Duration::from_secs(48 * 60 * 60);
 
+#[tokio::test(start_paused = true)]
+async fn resident_transfer_movement_guards_preserve_retained_signing_and_install_no_latch() {
+    tokio::task::LocalSet::new().run_until(async {
+        let registry = tests::registry();
+        let (account, mut inbox) = resident(&registry, "transfer-guard");
+        let provider = account.delegated().unwrap().provider();
+        let key = KeyRef("primary.signing".into());
+        let socket = registry.user_drains.reserve_socket("transfer-guard").unwrap();
+        assert!(!registry.has_retained_delegated("transfer-guard"));
+        assert_eq!(registry.start_protected_user_drain("transfer-guard", 1000), Err("live-socket"));
+        registry.park("guard-resume".into(), "transfer-guard", vec![(account.clone(), 7)]);
+        drop(socket);
+        assert!(registry.has_retained_delegated("transfer-guard"));
+        assert_eq!(registry.start_protected_user_drain("transfer-guard", 1000), Err("delegated-resident"));
+        assert!(matches!(registry.return_home_release("transfer-guard", "return-home", Duration::from_secs(20)),
+            Err(crate::user_drain::IdleReleaseError::Refused(refusal)) if refusal["reason"] == "delegated-resident"));
+        assert!(registry.user_drains.status("transfer-guard")["drainId"].is_null());
+        assert_eq!(provider.can_sign(&key, Algorithm::HmacSha256), Capability::Supported);
+        assert!(inbox.try_recv().is_err());
+        assert_eq!(registry.account_count(), 1);
+        assert!(registry.user_drains.list().unwrap()["users"].as_array().unwrap().iter()
+            .any(|row| row["userId"] == "transfer-guard"));
+    }).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn resident_transfer_movement_guards_leave_recovery_and_explicit_operator_drains_available() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "transfer-recovery");
+            registry.park(
+                "recovery-resume".into(),
+                "transfer-recovery",
+                vec![(account, 7)],
+            );
+            let proof = registry
+                .user_drains
+                .idle_release("transfer-recovery", "recovery", Duration::from_secs(20))
+                .unwrap();
+            assert_eq!(proof["released"], true);
+            assert!(
+                registry
+                    .user_drains
+                    .cancel("transfer-recovery", proof["drainId"].as_str().unwrap())
+            );
+            assert_eq!(
+                registry.start_user_drain("transfer-recovery", 1000)["released"],
+                true
+            );
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn resident_transfer_movement_guards_do_not_keep_an_expired_key_or_another_users_resident() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "transfer-expiry");
+            registry.park(
+                "expiry-resume".into(),
+                "transfer-expiry",
+                vec![(account.clone(), 7)],
+            );
+            assert!(
+                registry
+                    .return_home_release("other-user", "other", Duration::from_secs(20))
+                    .is_ok()
+            );
+            account
+                .delegated()
+                .unwrap()
+                .retain_until(tokio::time::Instant::now());
+            assert!(!registry.has_retained_delegated("transfer-expiry"));
+            assert!(
+                registry
+                    .return_home_release("transfer-expiry", "expired", Duration::from_secs(20))
+                    .is_ok()
+            );
+            assert!(!account.delegated().unwrap().available());
+        })
+        .await;
+}
+
 fn resident(
     registry: &Registry,
     user: &str,

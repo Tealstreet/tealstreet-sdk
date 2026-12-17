@@ -3818,6 +3818,49 @@ impl Registry {
         status
     }
 
+    pub(crate) fn start_protected_user_drain(
+        &self,
+        user: &str,
+        cap_ms: u64,
+    ) -> Result<Value, &'static str> {
+        let status = self
+            .user_drains
+            .start_guarded(user, cap_ms, || self.has_retained_delegated(user))?;
+        self.algos_ended
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+        Ok(status)
+    }
+
+    pub(crate) fn has_retained_delegated(&self, user: &str) -> bool {
+        let accounts = self.accounts.lock().unwrap();
+        accounts.values().any(|account| {
+            if account.user != user {
+                return false;
+            }
+            let holders = account.holders.lock().unwrap();
+            !holders.disposed
+                && holders.retention.is_some()
+                && account
+                    .delegated()
+                    .is_some_and(|resident| resident.available())
+        })
+    }
+
+    pub(crate) fn return_home_release(
+        &self,
+        user: &str,
+        request: &str,
+        ttl: Duration,
+    ) -> Result<Value, crate::user_drain::IdleReleaseError> {
+        self.user_drains.idle_release_guarded(
+            user,
+            request,
+            ttl,
+            crate::user_drain::IdleReleasePurpose::ReturnHome,
+            || self.has_retained_delegated(user),
+        )
+    }
+
     /// Detached from the HTTP request: disconnecting an operator cannot abandon cleanup.
     pub fn force_user_drain(
         self: &Arc<Self>,
