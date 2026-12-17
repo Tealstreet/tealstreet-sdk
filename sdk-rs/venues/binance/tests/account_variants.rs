@@ -294,6 +294,28 @@ fn inverse_with(extra_catalogue_rows: &str, position_risk: &str) -> Harness {
     h
 }
 #[test]
+fn inverse_public_pnl_follows_mark_without_changing_native_pnl() {
+    let mut h = inverse();
+    let mut tickers = h.engine.store().tickers().to_vec();
+    let ticker = tickers
+        .iter_mut()
+        .find(|t| t.symbol == "BTCUSD_PERP")
+        .unwrap();
+    ticker.mark = 12_000.0;
+    ticker.last = 15_000.0;
+    h.engine.store_mut().set_tickers(tickers);
+    for (native, quote) in [(0.001, 12.0), (-0.001, -12.0), (0.0, 0.0)] {
+        h.engine
+            .store_mut()
+            .update_positions(|p| p.unrealized_pnl = native);
+        let store = h.engine.store();
+        assert_eq!(store.public_unrealized_pnl(0), Some(quote));
+        assert_eq!(store.public_positions()[0].unrealized_pnl, quote);
+        assert_eq!(store.position_output_extras(0).unwrap()[1], Some(native));
+    }
+}
+
+#[test]
 fn inverse_contracts_positions_coin_margin_and_usd_balance_are_distinct() {
     let h = inverse();
     assert!(h.requests.is_empty());
@@ -302,7 +324,7 @@ fn inverse_contracts_positions_coin_margin_and_usd_balance_are_distinct() {
         (p.contracts, p.notional, p.unrealized_pnl, p.margin_size),
         (0.02, 200.0, 0.001, Some(0.003))
     );
-    // AGT-391: published COIN-M PnL is quote-valued at the row's sizing price; the coin stays native.
+    // AGT-391: published COIN-M PnL is quote-valued at mark; the coin stays native.
     assert_eq!(h.engine.store().public_unrealized_pnl(0), Some(10.0));
     assert_eq!(
         h.engine.store().position_output_extras(0).unwrap()[1],
