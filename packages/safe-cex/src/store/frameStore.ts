@@ -523,6 +523,13 @@ export class FrameStore {
   /** Forwarding workers skip book reconstruction before transferring the frame. */
   apply(frame: Frame, applyBooks = true, snapshot = false): void {
     if (this.needsSnapshot) throw new FrameApplyError('Frame sequence gap requires snapshot');
+    let accountRead: boolean | undefined;
+    try {
+      accountRead = frame.accountRead?.();
+    } catch (error) {
+      this.causalOrdersRead = undefined;
+      throw new FrameApplyError(String(error));
+    }
     if (snapshot) this.nativeSections.reset();
     const clockSample = frame.time - Date.now();
     if (frame.time > 0 && Number.isFinite(clockSample)) {
@@ -773,7 +780,7 @@ export class FrameStore {
     // pending stream frame still owns order/position freshness when it arrives.
     if (changed) {
       try {
-        this.publish(update, snapshot || frame.accountRead?.());
+        this.publish(update, snapshot || accountRead);
       } catch (error) {
         if (!errors.length) throw error;
         errors.push(error);

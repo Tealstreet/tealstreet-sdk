@@ -315,8 +315,8 @@ fn an_account_read_frees_its_slot_only_when_every_key_lands() {
     assert_eq!(h.requests.len(), 4, "now ask 8's follow-up");
 }
 
-/// A read that refuses an asked symbol keeps demand for it, read again no
-/// sooner than 2 s after it went out; one it answered asks nothing more.
+/// A partially refused account census cannot prove its requested scope.
+/// Retry that scope no sooner than 2 s after the read went out.
 #[test]
 fn a_refused_symbol_is_asked_again_after_its_wait() {
     let mut h = Harness::with(Source {
@@ -333,8 +333,8 @@ fn a_refused_symbol_is_asked_again_after_its_wait() {
     h.advance(1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS);
     assert_eq!(
         h.reads()[1],
-        Some(vec!["BTCUSDT".to_owned()]),
-        "only what was refused"
+        Some(vec!["BTCUSDT".to_owned(), "ETHUSDT".to_owned()]),
+        "the account census did not prove the requested scope"
     );
     h.engine.venue.refuse.clear();
     let second = h.requests[1];
@@ -557,6 +557,28 @@ fn a_mutation_between_symbol_reads_leaves_the_batch_owed() {
     );
     assert_eq!(
         refresh.landed(1, 2., OrderReadScope::Symbols(&["ETH"]), Some(&[]), &[], 1),
+        Some((Some(asked), 1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
+    );
+}
+
+#[test]
+fn a_partial_account_refusal_leaves_the_requested_symbol_owed() {
+    let mut refresh = super::OrdersRefresh::default();
+    let asked = vec!["BTC".into()];
+    refresh.ask(1, Some(asked.clone()));
+    assert_eq!(refresh.start(0.), Some(Some(asked.clone())));
+    let account = &["linear", "inverse"];
+    let linear = OrderReadScope::Account {
+        key: "linear",
+        account,
+    };
+    let inverse = OrderReadScope::Account {
+        key: "inverse",
+        account,
+    };
+    assert_eq!(refresh.landed(1, 1., linear, Some(&[]), &[], 0), None);
+    assert_eq!(
+        refresh.landed(1, 2., inverse, Some(&["ETH".into()]), &[], 0),
         Some((Some(asked), 1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
     );
 }

@@ -2060,7 +2060,7 @@ impl OrdersRefresh {
             let (_, pending, _) = self.pending.take().expect("checked above");
             scope = Self::merge(scope, pending);
         }
-        let retry_account = scope.is_none()
+        let retry_account = account_landed
             && (!read.refused.is_empty()
                 || (read.unproven && !std::mem::replace(&mut self.retried, true)));
         let owed = if read.refused_all || retry_account {
