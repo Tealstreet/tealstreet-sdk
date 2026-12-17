@@ -3547,6 +3547,27 @@ impl Registry {
             }
         }
         account.handle.begin_disposal(cause);
+        if leave_resting_orders {
+            if let Some(stopped) = stopped {
+                account.running.register_fee_stop(stopped);
+            }
+            let sent = account.algos.as_ref().is_some_and(|sender| {
+                sender
+                    .send(crate::algos::AlgoInput::DisposeKeepingOrders {
+                        reason: reason.to_owned(),
+                        stopped: None,
+                    })
+                    .is_ok()
+            });
+            if !sent {
+                account.running.finish_release_without_algo_host();
+                account.running.dispose_fee_engine(&account.handle);
+                if let Some(link) = &account.link {
+                    link.mark_unavailable();
+                }
+            }
+            return;
+        }
         if !account.running.io_allowed() {
             let stopped = stopped.unwrap_or_else(|| Box::new(|_| {}));
             if !account.algos.as_ref().is_some_and(|sender| {
@@ -3563,19 +3584,13 @@ impl Registry {
             return;
         }
         let handed = account.algos.as_ref().is_some_and(|algos| {
-            let message = if leave_resting_orders {
-                crate::algos::AlgoInput::DisposeKeepingOrders {
-                    reason: reason.to_owned(),
-                    stopped,
-                }
-            } else {
-                crate::algos::AlgoInput::Dispose {
+            algos
+                .send(crate::algos::AlgoInput::Dispose {
                     reason: reason.to_owned(),
                     stopped,
                     server_stopped,
-                }
-            };
-            algos.send(message).is_ok()
+                })
+                .is_ok()
         });
         if !handed {
             account.running.finish_release_without_algo_host();

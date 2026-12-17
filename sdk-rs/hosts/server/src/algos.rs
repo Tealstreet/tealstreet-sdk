@@ -186,11 +186,16 @@ pub struct Running {
 struct ReleaseHandover {
     sender: Option<tokio::sync::watch::Sender<()>>,
     final_ids: Option<Vec<String>>,
+    fee_stop: Option<StopNotice>,
+    final_stop: Option<Kept>,
+    host_started: bool,
+    engine_disposed: bool,
 }
 
 struct AlgoHostExit<'a> {
     running: &'a Running,
     final_twaps: Option<Box<dyn Fn() -> Vec<Value>>>,
+    name: String,
 }
 
 impl Drop for AlgoHostExit<'_> {
@@ -201,6 +206,12 @@ impl Drop for AlgoHostExit<'_> {
             .map(|snapshot| snapshot())
             .unwrap_or_default();
         self.running.finish_release_handover(&twaps);
+        self.running.publish_fee_stop(fee_stop_output(
+            &[],
+            &twaps,
+            &AlgoStore::default(),
+            &self.name,
+        ));
     }
 }
 
@@ -312,7 +323,41 @@ impl Running {
     }
 
     pub(crate) fn finish_release_without_algo_host(&self) {
-        self.finish_release_handover(&[]);
+        if !self.release_handover.lock().unwrap().host_started {
+            self.finish_release_handover(&[]);
+            self.publish_fee_stop(Kept::default());
+        }
+    }
+
+    pub(crate) fn register_fee_stop(&self, stop: StopNotice) {
+        let mut handover = self.release_handover.lock().unwrap();
+        if let Some(kept) = handover.final_stop.clone() {
+            drop(handover);
+            stop(kept);
+        } else {
+            handover.fee_stop = Some(stop);
+        }
+    }
+
+    fn publish_fee_stop(&self, kept: Kept) {
+        let mut handover = self.release_handover.lock().unwrap();
+        if handover.final_stop.is_some() {
+            return;
+        }
+        handover.final_stop = Some(kept.clone());
+        let stop = handover.fee_stop.take();
+        drop(handover);
+        if let Some(stop) = stop {
+            stop(kept);
+        }
+    }
+
+    pub(crate) fn dispose_fee_engine(&self, handle: &AccountHandle) {
+        let mut handover = self.release_handover.lock().unwrap();
+        if !handover.engine_disposed {
+            handover.engine_disposed = true;
+            handle.dispose();
+        }
     }
 
     async fn twap_restore_ready(&self) -> bool {
@@ -1137,6 +1182,34 @@ fn algo_error(account_name: &str, data: &str) -> String {
 
 /// One notice per stopped algo, and with `may_rest` that its orders may still be
 /// open: with no browser, a cancel cannot be signed.
+fn fee_stop_output(
+    chasers: &[ActiveChaser],
+    twaps: &[Value],
+    store: &AlgoStore,
+    name: &str,
+) -> Kept {
+    Kept {
+        notices: stop_notices(
+            chasers,
+            twaps,
+            store,
+            "its builder fee policy changed",
+            true,
+        ),
+        ends: twaps
+            .iter()
+            .filter_map(|twap| {
+                let id = twap["id"].as_str()?;
+                Some(algo_msg(
+                    name,
+                    "twap:complete",
+                    serde_json::json!({"id": id, "end": "stopped"}).to_string(),
+                ))
+            })
+            .collect(),
+    }
+}
+
 fn stop_notices(
     chasers: &[ActiveChaser],
     twaps: &[Value],
@@ -1657,9 +1730,11 @@ pub(crate) async fn run_with_identity(
     notify: Option<crate::algo_notify::AlgoNotify>,
     mut inbox: mpsc::UnboundedReceiver<AlgoInput>,
 ) {
+    running.release_handover.lock().unwrap().host_started = true;
     let mut exit = AlgoHostExit {
         running: &running,
         final_twaps: None,
+        name: who.account.clone(),
     };
     // An algo host that cannot run never takes the account with it: the account's
     // own stop disposes the engine directly once this host is gone.
@@ -1669,7 +1744,7 @@ pub(crate) async fn run_with_identity(
             who.account
         ));
         if take_queued_fee_disposal(&mut inbox).is_some() || running.algo_commands_fenced() {
-            handle.dispose();
+            running.dispose_fee_engine(&handle);
             if let Some(signer) = &link_signer {
                 signer.mark_unavailable();
             }
@@ -2260,6 +2335,13 @@ pub(crate) async fn run_with_identity(
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
     running.finish_release_handover(&twaps);
+    let mut fee_output = fee_stop_output(&chasers, &twaps, &port.store(), &name);
+    if leave_resting_orders {
+        let (notices, ends) = port.take_unheard_for_dispose();
+        fee_output.notices.extend(notices);
+        fee_output.ends.extend(ends);
+    }
+    running.publish_fee_stop(fee_output);
     if let Some(queued) = server_stopped {
         if let Some(tap) = &tap {
             tap.server_stopped(&chasers, &twaps);
@@ -2293,6 +2375,7 @@ pub(crate) async fn run_with_identity(
                 stopped(kept.clone());
             }
         }
+        None if leave_resting_orders => {}
         None => {
             for notice in &stopped_notices {
                 (port.broadcast)(Some(notice.frame(&name)));
@@ -2411,7 +2494,11 @@ pub(crate) async fn run_with_identity(
         ));
         return;
     }
-    handle.dispose();
+    if leave_resting_orders {
+        running.dispose_fee_engine(&handle);
+    } else {
+        handle.dispose();
+    }
     if let Some(signer) = &link_signer {
         signer.mark_unavailable();
     }
@@ -2627,6 +2714,7 @@ mod tests {
         );
         drop(AlgoHostExit {
             running: &old,
+            name: "acct".into(),
             final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "started-late"})])),
         });
         assert!(restore.await);
@@ -2646,6 +2734,7 @@ mod tests {
         successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
         drop(AlgoHostExit {
             running: &old,
+            name: "acct".into(),
             final_twaps: Some(Box::new(|| {
                 vec![serde_json::json!({"id": "stopped-before-release"})]
             })),
@@ -2654,6 +2743,51 @@ mod tests {
         assert!(old.release_handover.lock().unwrap().sender.is_none());
         assert!(successor.twap_restore_ready().await);
         assert!(successor.released_twap("stopped-before-release"));
+    }
+
+    #[tokio::test]
+    async fn builder_fee_callback_and_final_twaps_survive_a_closed_inbox() {
+        let key = ("alice".to_owned(), "acct".to_owned());
+        let released: crate::accounts::ReleasedTwaps = Default::default();
+        let old = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        old.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+            released.clone(),
+            key.clone(),
+        ));
+        successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
+        old.release_handover.lock().unwrap().host_started = true;
+        old.fence_stopped_twaps(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+        let (sender, mut inbox) = mpsc::unbounded_channel();
+        inbox.close();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let output = delivered.clone();
+        old.register_fee_stop(Box::new(move |kept| output.lock().unwrap().push(kept)));
+        assert!(
+            sender
+                .send(AlgoInput::DisposeKeepingOrders {
+                    reason: "fee policy changed".into(),
+                    stopped: None,
+                })
+                .is_err()
+        );
+        old.finish_release_without_algo_host();
+        assert!(delivered.lock().unwrap().is_empty());
+        drop(AlgoHostExit {
+            running: &old,
+            name: "acct".into(),
+            final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "late-twap"})])),
+        });
+        assert!(successor.twap_restore_ready().await);
+        assert!(successor.released_twap("late-twap"));
+        let delivered = delivered.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert!(
+            delivered[0]
+                .ends
+                .iter()
+                .any(|frame| frame.contains("late-twap"))
+        );
     }
 
     #[test]
