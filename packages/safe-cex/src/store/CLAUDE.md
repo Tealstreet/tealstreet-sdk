@@ -21,6 +21,11 @@ same-frame observations fill those unpublished copies in place: Hermes (mobile)
 pays per allocation, and per-field spreads made ticker ingest twice as slow
 (AGT-91). Reentrant notifications are delivered in order.
 A failing listener does not prevent peers from running or trigger recovery.
+ORDERS rows survive across frames (TEAL-388): an account re-sends its whole table on
+any order change, so `OrderFrameReader` (wire `OrderRows`) keeps a row whose bytes and
+text match the last table's, and reuses the text of a row whose numbers alone changed.
+An unchanged table keeps its array. Equality is exact bytes, so rows, errors, proofs and
+receipts are what a fresh read gives. `yarn bench:orders` measures it (`NODE_OPTIONS=--jitless` for Hermes).
 
 `reset()` releases stream baselines and restores generated unloaded defaults.
 Defaults never establish decoded readiness. Generated `updateIds` advance only

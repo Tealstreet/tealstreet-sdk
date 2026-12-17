@@ -347,3 +347,20 @@ export class TickerState {
   identity?: (i: number) => TickerIdentity;
   apply(frame: Frame): void;
 }
+
+/**
+ * Decoded ORDERS rows kept across one stream's frames (TEAL-388): a row byte-identical
+ * to one of the last table keeps that row, and one whose text is identical reuses its
+ * strings. Every row equals what decoding the frame afresh gives.
+ */
+export class OrderRows<Row> {
+  /** The last table read, or [] after `clear()`. */
+  readonly rows: Row[];
+  clear(): void;
+  /**
+   * Undefined without an ORDERS section. `decode` builds row `i`, taking its strings from
+   * `text`, an earlier row with byte-identical text, when given. Returns the previous
+   * array when every row is unchanged and in place.
+   */
+  read(frame: Frame, decode: (table: OrderTable, i: number, text: Row | undefined) => Row): Row[] | undefined;
+}
