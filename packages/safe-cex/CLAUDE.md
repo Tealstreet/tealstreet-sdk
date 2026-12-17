@@ -2085,6 +2085,11 @@ A page engine's host rejection with no typed kind (the engine's `CommandFailed` 
 message-only text) gets that kind only for a `fetch*`/`refresh*` op whose text is an unanswered
 request (`Request timed out`, transport `disconnect`/`direct-fetch`/`timeout`), as the soft shape
 does. A typed kind stands, and writes stay unclassified (TEALSTREET-NEXT-EQV/EQZ).
+**A listed read lost to `HTTP transport request failed (cause: disconnect)` is sent once more**
+before anything reports it (TEAL-820, TEALSTREET-NEXT-EVS). One tunnel socket close fails every read
+in flight on it, and the host sink counted three such candle reads as a persistent outage. The resend
+waits for the reconnected tunnel. A second loss is reported as before. Other causes, timeouts,
+writes and unlisted ops are never resent.
 
 **An edit or cancel of an order the venue says is already filled or cancelled carries
 `cause_code: ORDER_GONE`** (engine `ErrorCause::OrderGone`, set through

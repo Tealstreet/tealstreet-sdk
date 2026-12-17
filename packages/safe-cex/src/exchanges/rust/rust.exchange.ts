@@ -557,6 +557,14 @@ const TRANSIENT_READ_OPS: ReadonlySet<string> = new Set([
   'fetchOptionChains',
   'refreshMarkets',
 ]);
+/**
+ * A listed read whose tunnel socket closed before any answer (TEAL-820, EVS): one close fails
+ * every read in flight on it, so the read is sent once more on the reconnected tunnel.
+ */
+const isReadLostToDisconnect = (op: string, error: unknown): boolean =>
+  TRANSIENT_READ_OPS.has(op) &&
+  isTransportFailure(classifiedError(error)) &&
+  (error as { message?: unknown }).message === 'HTTP transport request failed (cause: disconnect)';
 /** How long a write may queue for startup; it must not outlive its caller's wait. */
 // Same text as the native V1_ROUTE_RETIRED refusal: Aster serves no V1 order routes.
 const ASTER_V1_RETIRED =
@@ -3489,7 +3497,7 @@ export class RustEngineExchange extends BaseExchange {
     // Unreported: the account has nothing to read, which is not an error the user caused.
     if (this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(command.op))
       return Promise.reject(notReadOnPublicData(command.op));
-    try {
+    const send = async (): Promise<T> => {
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(command.op);
       if (this.engineFailure) throw this.engineFailure;
       if (this.isDisposed) throw new Error(`${this.name} was closed`);
@@ -3521,6 +3529,14 @@ export class RustEngineExchange extends BaseExchange {
       return (await (Object.keys(options).length
         ? this.host.command(command, options)
         : this.host.command(command))) as T;
+    };
+    try {
+      try {
+        return await send();
+      } catch (error) {
+        if (!isReadLostToDisconnect(command.op, error) || this.isDisposed) throw error;
+        return await send();
+      }
     } catch (error) {
       // The web's placement failure names the order; a second raw report would only repeat it.
       const callerReports = command.op === 'placeOrders' && this.options.callerReportsPlacementFailures;
