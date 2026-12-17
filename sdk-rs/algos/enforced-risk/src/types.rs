@@ -933,6 +933,84 @@ pub struct EntryStopAmend {
     pub order_id: Option<String>,
 }
 
+/// TS: EnforcedRiskStopEdit, using the host's captured old terms.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopEdit {
+    pub order_id: String,
+    pub from_price: f64,
+    pub to_price: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_native_size: Option<StopSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_native_size: Option<StopSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduce_only: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AmendMode {
+    Snap,
+    Refuse,
+}
+
+/// TS: EnforcedRiskOpeningAmend. Quantities are remaining native sizes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpeningAmend {
+    pub order_id: String,
+    pub to_price: f64,
+    pub to_native_size: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_limit_price: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OpeningAmendRefusal {
+    Risk(Refusal),
+    Amend(OpeningAmendOrderRefusal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OpeningAmendOrderRefusal {
+    OrderNotFound,
+    NotOpeningOrder,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum OpeningAmendDecision {
+    Allow,
+    Cap(OpeningAmendCap),
+    Refuse(OpeningAmendRefuse),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpeningAmendCap {
+    pub adjusted: crate::messages::AmendAdjusted,
+    pub price: f64,
+    pub native_size: f64,
+    pub committed_loss: f64,
+    pub max_loss: f64,
+    pub message: String,
+    pub message_info: MessageInfo,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpeningAmendRefuse {
+    pub reason: OpeningAmendRefusal,
+    pub fitting_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_bracket_entries: Option<Vec<UnknownBracketEntry>>,
+    pub message: String,
+    pub message_info: MessageInfo,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

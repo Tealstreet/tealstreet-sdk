@@ -16,8 +16,19 @@ in later TEAL-657 rows.
 | `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
 
-`decideStopEdit` and `decideOpeningAmend` are not ported yet. The
-`TradeModel` fields only they read carry a per-site `dead_code` allow.
+`decide_stop_edit` and `decide_opening_amend` judge captured stop terms and resting-entry amends.
+Both preserve the TypeScript decisions, including snap prices, capped sizes, cancellation advice
+and warning metadata. The `decideStopEdit` and `decideOpeningAmend` parity families exercise
+seeded general books and small books with stop-limits, tied prices and partial coverage;
+`tests/amends.rs` keeps their functional contracts independent of the temporary oracle.
+
+Same-size closer edits also ask the exact venue listing about independent resting
+reservations at one known set of terms. Beside an immediate stop, indivisible at-once
+fills are interleaved with stops at the reference, preserving each world's relative
+fill order, bracket scopes and flat-drop behavior. Split at-once fills, tied partial
+fills, unread brackets, shared reservation identities and multi-term reservations stay
+outside this proof. The `decideStopCloser` parity family and long/short functional
+regressions cover admissions and the stranding refusals that must remain.
 
 The maintenance pass keeps a standing stop up to 5 bps closer to the market
 than the target. Clamped targets and pre-entry tightening use tick equality.

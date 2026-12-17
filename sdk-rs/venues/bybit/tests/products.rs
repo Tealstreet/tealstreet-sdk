@@ -14,6 +14,29 @@ const OPTIONS: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":
 const QUOTE: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTC-25DEC26-100000-C-USDT","bid1Price":"1000","bid1Size":"1.5","ask1Price":"1010","ask1Size":"2","markPrice":"1005","indexPrice":"98950","lastPrice":"1000","markIv":"0.5","bid1Iv":"0.49","ask1Iv":"0","underlyingPrice":"99000","openInterest":"12","volume24h":"3","turnover24h":"297000","change24h":"-0.05","delta":"0.4","gamma":"0.01","vega":"12","theta":"-8"}]}}"#;
 
 #[test]
+fn unified_inverse_public_pnl_uses_mark_and_preserves_coin_pnl() {
+    let mut h = ready(true);
+    h.message("/private", r#"{"topic":"position","data":[{"category":"inverse","symbol":"BTCUSD","positionIdx":0,"side":"Buy","size":"1000","avgPrice":"49000","markPrice":"50000","positionValue":"0.02","leverage":"10","unrealisedPnl":"-0.002"}]}"#);
+    let mut tickers = h.engine.store().tickers().to_vec();
+    let ticker = tickers.iter_mut().find(|t| t.symbol == "BTCUSD").unwrap();
+    ticker.mark = 60_000.0;
+    ticker.last = 90_000.0;
+    h.engine.store_mut().set_tickers(tickers);
+    let store = h.engine.store();
+    let index = store
+        .positions()
+        .iter()
+        .position(|p| p.symbol == "BTCUSD")
+        .unwrap();
+    assert_eq!(store.public_unrealized_pnl(index), Some(-120.0));
+    assert_eq!(store.public_positions()[index].unrealized_pnl, -120.0);
+    assert_eq!(
+        store.position_output_extras(index).unwrap()[1],
+        Some(-0.002)
+    );
+}
+
+#[test]
 fn after_failure_option_rejection_keeps_the_later_option() {
     // TS catches special-order refusal: reference/bybit/bybit.exchange.ts:2969-2985.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bybit | regular Linear/Inverse create-batch runtime continuation and fallback

@@ -119,6 +119,13 @@ pub enum ErrorCause {
     /// write changed nothing: an expected refusal, never set on an Unknown outcome.
     OrderGone,
     ProtectiveAmendRefused,
+    #[serde(rename = "WRITE_HTTP_4XX")]
+    WriteHttp4xx,
+    #[serde(rename = "WRITE_HTTP_5XX")]
+    WriteHttp5xx,
+    WriteTimeout,
+    WriteDecodeUnproven,
+    WriteInterrupted,
     HistoryRateLimited,
     HistoryAuthInvalid,
     HistoryAuthPermission,
@@ -134,6 +141,22 @@ pub enum ErrorCause {
 }
 
 impl ErrorCause {
+    pub fn unproven_write_http(status: u16) -> Option<Self> {
+        match status {
+            400..=499 => Some(Self::WriteHttp4xx),
+            500..=599 => Some(Self::WriteHttp5xx),
+            _ => None,
+        }
+    }
+
+    pub fn interrupted_write(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::Timeout => Self::WriteTimeout,
+            ErrorKind::Internal => Self::WriteDecodeUnproven,
+            _ => Self::WriteInterrupted,
+        }
+    }
+
     pub fn order_refusal_str(self) -> Option<&'static str> {
         match self {
             Self::ReduceOnlyNoPosition => Some("REDUCE_ONLY_NO_POSITION"),

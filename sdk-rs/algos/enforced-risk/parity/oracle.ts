@@ -2,6 +2,7 @@ import type { Family } from './families';
 
 import { writeSync } from 'node:fs';
 import { CORE_FAMILIES } from './families';
+import { AMEND_FAMILIES } from './amendFamilies';
 import { CLI_FAMILIES } from './cliFamilies';
 import { LEAF_FAMILIES } from './leafFamilies';
 import { RESERVATION_FAMILIES } from './reservationFamilies';
@@ -17,6 +18,7 @@ import { rngOf } from './generate';
 const FAMILIES: Record<string, Family> = {
   ...LEAF_FAMILIES,
   ...CORE_FAMILIES,
+  ...AMEND_FAMILIES,
   ...RESERVATION_FAMILIES,
   ...CLI_FAMILIES,
 };
