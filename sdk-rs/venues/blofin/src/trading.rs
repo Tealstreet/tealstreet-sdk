@@ -313,6 +313,7 @@ enum Effect {
         tpsl_id: String,
         kept: OrderType,
         survivor: Box<crate::account::Source>,
+        size: f64,
     },
     Verify(Target),
     /// A native in-place stop edit (amend-order, amend-tpsl or amend-algo): a
@@ -2330,10 +2331,14 @@ impl Blofin {
         } else {
             "take_profit"
         };
-        let survivor = self
-            .account
-            .sources
-            .get(&format!("{}__{suffix}", target.id))?;
+        let survivor_id = format!("{}__{suffix}", target.id);
+        let survivor = self.account.sources.get(&survivor_id)?;
+        let size = cx
+            .store
+            .order(&survivor_id)?
+            .extra
+            .as_ref()?
+            .remaining_native?;
         let body = Amend {
             inst_id: &target.inst_id,
             tpsl_id: &target.id,
@@ -2361,6 +2366,7 @@ impl Blofin {
                 inst_id: target.inst_id.clone(),
                 tpsl_id: target.id.clone(),
                 survivor: Box::new(survivor.clone()),
+                size,
                 kept: if removing_tp {
                     OrderType::StopLoss
                 } else {
@@ -3750,6 +3756,7 @@ impl Blofin {
             tpsl_id,
             kept,
             survivor,
+            size,
         } = &request.step.effect
         {
             let keeping_sl = *kept == OrderType::StopLoss;
@@ -3760,28 +3767,37 @@ impl Blofin {
             };
             let kept_id = format!("{tpsl_id}__{kept_suffix}");
             let removed = format!("{tpsl_id}__{removed_suffix}");
-            let confirmed = self
-                .account
-                .sources
-                .get_mut(&kept_id)
-                .is_some_and(|source| {
-                    if !source.same_native_order(survivor)
-                        || (!survivor.algo_id.is_empty() && source.algo_id != survivor.algo_id)
-                        || !tpsl_confirms_removal(&response, source, *kept)
-                    {
-                        return false;
-                    }
-                    if keeping_sl {
-                        source.tp = 0.0;
-                        source.tp_order_price = 0.0;
-                        source.tp_type.clear();
-                    } else {
-                        source.sl = 0.0;
-                        source.sl_order_price = 0.0;
-                        source.sl_type.clear();
-                    }
-                    true
-                });
+            let survivor_is_live = cx.store.order(&kept_id).is_some_and(|order| {
+                order.status == OrderStatus::Open
+                    && order
+                        .extra
+                        .as_ref()
+                        .and_then(|extra| extra.remaining_native)
+                        == Some(*size)
+            });
+            let confirmed = survivor_is_live
+                && self
+                    .account
+                    .sources
+                    .get_mut(&kept_id)
+                    .is_some_and(|source| {
+                        if !source.same_native_order(survivor)
+                            || (!survivor.algo_id.is_empty() && source.algo_id != survivor.algo_id)
+                            || !tpsl_confirms_removal(&response, source, *kept, *size)
+                        {
+                            return false;
+                        }
+                        if keeping_sl {
+                            source.tp = 0.0;
+                            source.tp_order_price = 0.0;
+                            source.tp_type.clear();
+                        } else {
+                            source.sl = 0.0;
+                            source.sl_order_price = 0.0;
+                            source.sl_type.clear();
+                        }
+                        true
+                    });
             if !confirmed {
                 self.reconcile_orders(cx);
                 return self.end(
@@ -4443,27 +4459,17 @@ impl Blofin {
     }
 }
 
+fn whole_position_size(size: f64) -> f64 {
+    if size == -1.0 { 0.0 } else { size }
+}
+
 /// Whether a tpsl read shows `tpsl_id` still holding the `kept` leg's trigger.
 fn tpsl_confirms_removal(
     response: &Response<'_>,
     source: &crate::account::Source,
     kept: OrderType,
+    expected_size: f64,
 ) -> bool {
-    fn trigger<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Price {
-            Number(f64),
-            Text(String),
-        }
-        let value = match Option::<Price>::deserialize(d)? {
-            None => 0.0,
-            Some(Price::Number(value)) => value,
-            Some(Price::Text(value)) => value.parse().map_err(serde::de::Error::custom)?,
-        };
-        Ok(value.is_finite().then_some(value))
-    }
-
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Leg<'a> {
@@ -4473,18 +4479,22 @@ fn tpsl_confirms_removal(
         tpsl_id: crate::wire::Str<'a>,
         #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
         algo_id: crate::wire::Str<'a>,
-        #[serde(default, deserialize_with = "trigger")]
-        tp_trigger_price: Option<f64>,
-        #[serde(default, deserialize_with = "trigger")]
-        sl_trigger_price: Option<f64>,
-        #[serde(default, deserialize_with = "trigger")]
-        tp_order_price: Option<f64>,
-        #[serde(default, deserialize_with = "trigger")]
-        sl_order_price: Option<f64>,
+        #[serde(default, deserialize_with = "crate::wire::present_trigger_price")]
+        tp_trigger_price: Option<crate::wire::Number>,
+        #[serde(default, deserialize_with = "crate::wire::present_trigger_price")]
+        sl_trigger_price: Option<crate::wire::Number>,
+        #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
+        tp_order_price: Option<crate::wire::Number>,
+        #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
+        sl_order_price: Option<crate::wire::Number>,
         #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
         tp_trigger_price_type: crate::wire::Str<'a>,
         #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
         sl_trigger_price_type: crate::wire::Str<'a>,
+        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+        state: crate::wire::Str<'a>,
+        #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
+        size: Option<crate::wire::Number>,
     }
     let Ok(reply) = serde_json::from_str::<Data<OneOrMany<Leg<'_>>>>(response.body) else {
         return false;
@@ -4525,17 +4535,22 @@ fn tpsl_confirms_removal(
                     &source.tp_type,
                 )
             };
-            row.tpsl_id == source.tpsl_id
+            row.state == "live"
+                && row.size.is_some_and(|size| {
+                    whole_position_size(size.0) == whole_position_size(expected_size)
+                })
+                && row.tpsl_id == source.tpsl_id
                 && (row.inst_id.is_empty() || row.inst_id == source.inst_id)
                 && (row.algo_id.is_empty()
                     || source.algo_id.is_empty()
                     || row.algo_id == source.algo_id)
                 && expected_price > 0.0
-                && price == Some(expected_price)
-                && (expected_execution == 0.0 || execution == Some(expected_execution))
+                && price.is_some_and(|price| price.0 == expected_price)
+                && (expected_execution == 0.0
+                    || execution.is_some_and(|price| price.0 == expected_execution))
                 && (expected_reference.is_empty()
                     || reference.as_ref() == expected_reference.as_str())
-                && removed == Some(0.0)
+                && removed.is_some_and(|price| price.0 == 0.0)
         })
 }
 

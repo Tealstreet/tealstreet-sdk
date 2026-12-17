@@ -76,17 +76,19 @@ fn a_stream_order_after_the_census_went_out_leaves_its_cover_where_it_was() {
 /// A row the census cannot map proves no newer cover.
 #[test]
 fn an_unmappable_census_row_proves_no_newer_cover() {
-    let (mut h, before) = census_out();
-    h.reply(
+    for size in [r#"["undecodable"]"#, "null"] {
+        let (mut h, before) = census_out();
+        h.reply(
         "orders-pending",
-        r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"bad","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":["undecodable"],"price":"1","state":"live"}]}"#,
+        &r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"bad","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":SIZE,"price":"1","state":"live"}]}"#.replace("SIZE", size),
     );
-    // A page with rows is followed by the family's next page.
-    h.reply("orders-pending", EMPTY);
-    h.reply("orders-tpsl-pending", EMPTY);
-    h.reply("orders-algo-pending", EMPTY);
-    assert!(h.e.store().order("bad").is_none(), "the row was not mapped");
-    assert_eq!(account_cover(&mut h).1, before);
+        // A page with rows is followed by the family's next page.
+        h.reply("orders-pending", EMPTY);
+        h.reply("orders-tpsl-pending", EMPTY);
+        h.reply("orders-algo-pending", EMPTY);
+        assert!(h.e.store().order("bad").is_none(), "the row was not mapped");
+        assert_eq!(account_cover(&mut h).1, before);
+    }
 }
 
 fn finish_row(h: &mut Harness, category: &str) {

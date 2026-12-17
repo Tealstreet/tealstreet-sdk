@@ -2728,13 +2728,20 @@ fn adding_or_removing_a_whole_position_take_profit_keeps_an_unknown_source_stop_
 #[test]
 fn native_tp_removal_waits_for_explicit_absence_before_canceling_the_projection() {
     use safe_cex_engine::model::OrderStatus;
-    for (tp, verified) in [
-        ("", false),
-        (r#","tpTriggerPrice":"65000""#, false),
-        (r#","tpTriggerPrice":"malformed""#, false),
-        (r#","tpTriggerPrice":null,"algoId":"other""#, false),
-        (r#","tpTriggerPrice":"0""#, true),
-        (r#","tpTriggerPrice":null"#, true),
+    for (tp, state, size, verified) in [
+        ("", "live", "null", false),
+        (r#","tpTriggerPrice":"65000""#, "live", "null", false),
+        (r#","tpTriggerPrice":"malformed""#, "live", "null", false),
+        (
+            r#","tpTriggerPrice":null,"algoId":"other""#,
+            "live",
+            "null",
+            false,
+        ),
+        (r#","tpTriggerPrice":"0""#, "live", "null", true),
+        (r#","tpTriggerPrice":null"#, "live", "null", true),
+        (r#","tpTriggerPrice":null"#, "effective", "null", false),
+        (r#","tpTriggerPrice":null"#, "live", "4", false),
     ] {
         let mut h = Harness::new();
         h.open_private();
@@ -2756,7 +2763,7 @@ fn native_tp_removal_waits_for_explicit_absence_before_canceling_the_projection(
             h.e.store().order("91__take_profit").unwrap().status,
             OrderStatus::Open
         );
-        h.reply("orders-tpsl-pending", &format!(r#"{{"code":"0","data":[{{"tpslId":"91","instId":"BTC-USDT","slTriggerPrice":"55000","slTriggerPriceType":"mark"{tp}}}]}}"#));
+        h.reply("orders-tpsl-pending", &format!(r#"{{"code":"0","data":[{{"tpslId":"91","instId":"BTC-USDT","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"{state}","size":{size}{tp}}}]}}"#));
         assert_eq!(
             h.e.store().order("91__take_profit").unwrap().status,
             if verified {

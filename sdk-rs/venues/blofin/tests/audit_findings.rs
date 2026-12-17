@@ -233,7 +233,7 @@ fn cancelling_one_leg_of_a_sized_bracket_amends_it_away() {
     assert!(read.url.contains("orders-tpsl-pending"), "{}", read.url);
     h.respond(
         read,
-        r#"{"code":"0","msg":"success","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#,
+        r#"{"code":"0","msg":"success","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live","size":"4"}]}"#,
     );
     assert!(
         failure(&h).is_none(),
