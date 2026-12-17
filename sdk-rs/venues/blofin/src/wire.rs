@@ -374,9 +374,9 @@ pub struct AccountRow {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment<'a> {
-    #[serde(default, deserialize_with = "present_nullable_number")]
+    #[serde(default, deserialize_with = "present_trigger_price")]
     pub tp_trigger_price: Option<Number>,
-    #[serde(default, deserialize_with = "present_nullable_number")]
+    #[serde(default, deserialize_with = "present_trigger_price")]
     pub sl_trigger_price: Option<Number>,
     #[serde(default, deserialize_with = "present_nullable_number")]
     pub tp_order_price: Option<Number>,
@@ -400,6 +400,31 @@ pub fn optional_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Number>
 // size zero means the whole position. Other financial fields still reject JSON null.
 pub fn nullable_number<'de, D: Deserializer<'de>>(d: D) -> Result<Number, D::Error> {
     Ok(Option::<Number>::deserialize(d)?.unwrap_or_default())
+}
+
+// A missing or malformed trigger is omitted. An explicit null removes the leg.
+pub fn present_trigger_price<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Number>, D::Error> {
+    struct TriggerPrice;
+    impl<'de> serde::de::Visitor<'de> for TriggerPrice {
+        type Value = Option<Number>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a nullable trigger price")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(Number(0.0)))
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            self.visit_none()
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            optional_number(d)
+        }
+    }
+    d.deserialize_option(TriggerPrice)
 }
 
 pub fn present_nullable_number<'de, D: Deserializer<'de>>(
