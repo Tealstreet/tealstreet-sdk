@@ -59,6 +59,15 @@ implementations, so nothing restates these types by hand.
   the same for the device frames: the gateway runs it, not a check of its own.
 - **`sum_upnl` is the one summing rule** for rows and accounts: one currency,
   or the USD stablecoin class reported as `USD`; anything else is null.
+- **The event link's frames are here too** (§7, §8): `BoxFrame` (`hello`,
+  `events`, `state`, `gap`) and `HubFrame` (`ack`, `interest`, `slow`; any other
+  type parses as `Unknown`, which the box ignores). Box and hub only, so no
+  TypeScript; `tests/link.rs` pins every spelling. `interest` names its owner,
+  an account digest or `*`, one state kind, `cadenceMs`, `t1` and `leaseMs` (0
+  withdraws). A link `state` frame must carry `stream`, and a per-account one
+  its `epoch` (`box:boot:n`, `valid_epoch`: a box label may hold `.`). A gap's
+  `id` hashes owner, account, epoch, `fromSeq` and its revision
+  (`LinkGap::new`). Frame `Debug` prints no owner and no amount.
 - **Restated enums, each pinned.** The gateway's copy needs nothing from this
   workspace, so four enums restate another crate's and a test pins each in both
   directions (a variant added or removed on either side fails to compile, a
