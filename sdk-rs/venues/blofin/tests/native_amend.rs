@@ -2,7 +2,7 @@
 //! sent, a refusal leaves the order as it was, and an accepted edit must read
 //! back exactly as asked.
 mod support;
-use safe_cex_engine::model::OrderType;
+use safe_cex_engine::model::{OrderType, StopTriggerType};
 use safe_cex_engine::{Action, Command, Event, Notice};
 use support::*;
 
@@ -46,11 +46,57 @@ fn destructive(h: &Harness) -> bool {
     })
 }
 
+const BRACKET_FRAME: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#;
+
 /// A two-leg tpsl order; its stop loss is edited.
 fn bracket(h: &mut Harness) {
     h.open_private();
     h.seed();
-    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
+    h.ws(BRACKET_FRAME);
+}
+
+fn stop_reference(h: &Harness) -> Option<StopTriggerType> {
+    h.e.store()
+        .order("500__stop_loss")?
+        .extra
+        .as_ref()?
+        .sl_trigger_type
+}
+
+#[test]
+fn a_refreshed_last_stop_preserves_its_source_through_an_edit() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(&BRACKET_FRAME.replace(
+        r#""slTriggerPriceType":"last""#,
+        r#""slTriggerPriceType":"mark""#,
+    ));
+    assert_eq!(stop_reference(&h), Some(StopTriggerType::MarkPrice));
+    h.handle(10_000.0, Event::TimerFired { timer: h.tick });
+    h.collect();
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
+    h.reply(
+        "orders-tpsl-pending?limit=100&after=500",
+        r#"{"code":"0","data":[]}"#,
+    );
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    assert_eq!(stop_reference(&h), Some(StopTriggerType::LastPrice));
+
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    let request = h.take("amend-tpsl");
+    assert_eq!(
+        body(&request),
+        serde_json::json!({"instId":"BTC-USDT","tpslId":"500","newSlTriggerPrice":"56000"})
+    );
+    h.respond(
+        request,
+        r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","slTriggerPrice":"56000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
+    assert!(done(&h));
+    assert_eq!(stop_reference(&h), Some(StopTriggerType::LastPrice));
 }
 
 #[test]

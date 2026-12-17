@@ -217,14 +217,15 @@ fn stop_loss_defaults_to_mark_and_honors_explicit_last() {
 }
 
 #[test]
-fn entry_carries_the_selected_stop_trigger() {
+fn entry_carries_the_selected_bracket_triggers() {
     let mut h = Harness::new();
     h.seed();
     place(
         &mut h,
-        r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.1,"price":55000,"stopLoss":54000,"slTriggerType":"mark_price"}]"#,
+        r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.1,"price":55000,"stopLoss":54000,"slTriggerType":"mark_price","takeProfit":57000,"tpTriggerType":"mark_price"}]"#,
     );
     let request = h.take("batch-orders");
     let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
     assert_eq!(body[0]["slTriggerPriceType"], "mark");
+    assert_eq!(body[0]["tpTriggerPriceType"], "mark");
 }

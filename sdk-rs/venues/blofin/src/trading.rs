@@ -1070,11 +1070,11 @@ impl Blofin {
         let protection = Protection {
             tp_trigger_price: tp.map(num::format),
             tp_order_price: tp.map(|_| "-1".into()),
-            tp_trigger_price_type: if conditional || protective {
-                tp.map(|_| trigger(opts.tp_trigger_type).into())
-            } else {
-                None
-            },
+            tp_trigger_price_type: tp.and_then(|_| {
+                opts.tp_trigger_type
+                    .or_else(|| (conditional || protective).then_some(StopTriggerType::LastPrice))
+                    .map(|kind| trigger(Some(kind)).into())
+            }),
             sl_trigger_price: sl.map(num::format),
             sl_order_price: sl.map(|_| "-1".into()),
             sl_trigger_price_type: sl.and_then(|_| {

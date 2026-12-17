@@ -146,6 +146,34 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
     );
   });
 
+  it.each([
+    ['uta', OrderStopTriggerType.MarkPrice],
+    ['classic', undefined],
+    [undefined, undefined],
+  ] as const)('selects the supported Bitget %s entry stop trigger', (bitgetAccountMode, expected) => {
+    const exchange = {
+      ...exchangeWith(),
+      name: 'bitget',
+      bitgetAccountMode,
+      readPositions: vi.fn(),
+      capabilities: { freshPositions: true },
+    };
+    const sent = prepareCliOrder(exchange, marketBuy(0.01, { slTriggerType: OrderStopTriggerType.LastPrice }));
+    expect(sent.stopLoss).toBe(59_000);
+    expect(sent.slTriggerType).toBe(expected);
+  });
+
+  it('uses one mark trigger for both legs of a governed KuCoin bracket', () => {
+    const exchange = { ...exchangeWith(), name: 'kucoin' };
+    const sent = prepareCliOrder(exchange, marketBuy(0.01, { takeProfit: 62_000 }));
+    expect(sent).toMatchObject({
+      stopLoss: 59_000,
+      takeProfit: 62_000,
+      slTriggerType: OrderStopTriggerType.MarkPrice,
+      tpTriggerType: OrderStopTriggerType.MarkPrice,
+    });
+  });
+
   it('sends a fitting order as it is, without a warning', () => {
     const sent = prepareCliOrder(exchangeWith(), marketBuy(0.01));
     expect(sent.amount).toBe(0.01);

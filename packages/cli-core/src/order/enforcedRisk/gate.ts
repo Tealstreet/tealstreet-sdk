@@ -344,18 +344,22 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
   assertAboveMinimum(sizing, market, exchange.name);
 
+  const slTriggerType =
+    stopLoss === undefined
+      ? undefined
+      : resolveEnforcedRiskStopTrigger(
+          getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode: exchange.bitgetAccountMode }),
+          order.slTriggerType,
+        );
+
   const sent: PlaceOrderOpts = {
     ...order,
     amount: part.nativeSize,
     ...(part.reduceOnly ? { reduceOnly: true } : {}),
-    ...(stopLoss !== undefined
-      ? {
-          stopLoss,
-          slTriggerType: resolveEnforcedRiskStopTrigger(
-            getExchangeMetadata(exchange.name as ExchangeName),
-            order.slTriggerType,
-          ),
-        }
+    ...(stopLoss !== undefined ? { stopLoss, slTriggerType } : {}),
+    // KuCoin sends both attached legs with a single trigger source.
+    ...(exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit !== undefined
+      ? { tpTriggerType: slTriggerType }
       : {}),
   };
   const sendIds: string[] = [];
