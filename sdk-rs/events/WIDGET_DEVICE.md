@@ -34,7 +34,10 @@ tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D
   socket still works, and a new socket starts again). One login holds at most
   64 unexpired registrations across devices; at that cap a new `widgetId`
   registers and the least recently kept one is revoked, as a reinstall leaves
-  its old `widgetId` behind until it expires. A revoked credential reads 401.
+  its old `widgetId` behind until it expires. A revoked credential reads 401;
+  an evicted app recovers by registering with `newCredential: true` on its next
+  foreground. A socket may also send 60 widget frames a minute, past which
+  they answer `rate_limited`.
 
 ## The widget credential
 
@@ -50,6 +53,8 @@ tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D
   still authed) deletes the registration, its push token and its credential. A
   registration of the same `widgetId` by another login revokes the previous
   login's credential (owner change). Minting a new one revokes the old one.
+  A `widget.error` `unavailable` reply to `widget.unregister` means the hub
+  could not complete it: retry, or fall back to the bearer `DELETE` below.
   A revoked credential reads 401.
 - **Sign-out without a session** (the socket already dropped, or offline):
   `DELETE /widget/v1/credential` with `Authorization: Bearer <credential>`
