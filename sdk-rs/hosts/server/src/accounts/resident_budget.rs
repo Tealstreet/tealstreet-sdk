@@ -222,15 +222,20 @@ mod tests {
             ..Default::default()
         };
         let key = ("alice".to_owned(), "account".to_owned());
-        let accounts = registry.accounts.lock().unwrap();
-        let first = budget.reserve(&accounts, key.clone(), None).unwrap();
-        let repeat = budget.reserve(&accounts, key.clone(), None).unwrap();
+        let (first, repeat) = {
+            let accounts = registry.accounts.lock().unwrap();
+            (
+                budget.reserve(&accounts, key.clone(), None).unwrap(),
+                budget.reserve(&accounts, key.clone(), None).unwrap(),
+            )
+        };
         let older = registry
             .begin_init("alice", "account", false, "old-settings", None)
             .unwrap();
         let newer = registry
             .begin_init("alice", "account", false, "new-settings", None)
             .unwrap();
+        let accounts = registry.accounts.lock().unwrap();
         let successor = budget.reserve(&accounts, key, None).unwrap();
         assert!(older.authority.check_admission().is_err());
         assert!(newer.authority.check_admission().is_ok());
