@@ -4834,43 +4834,55 @@ fn guarded_cancel_reserves_capacity_for_the_whole_plan_before_dispatch() {
 
 #[test]
 fn cleanup_deadline_names_failed_in_flight_and_queued_restores() {
-    let mut h = Harness::new();
-    h.open_private();
-    h.seed();
-    seed_distinct_bracket(&mut h, 91, 55000, 4);
-    seed_distinct_bracket(&mut h, 92, 54000, 5);
-    cancel_distinct_take_profits(&mut h, &[91, 92]);
-    h.reply(
-        "cancel-tpsl",
-        r#"{"code":"0","data":[{"tpslId":"91","code":"0"},{"tpslId":"92","code":"0"}]}"#,
-    );
-    let deadline = h.now + 120_000.0;
-    let timer = h
-        .actions
-        .iter()
-        .find_map(|action| match action {
-            Action::SetTimer { timer, at_ms } if *at_ms == deadline => Some(*timer),
-            _ => None,
-        })
-        .unwrap();
-    resume_after(&mut h, 1000.0);
-    let _first = h.take("order-tpsl");
-    h.handle(deadline, Event::TimerFired { timer });
-    h.collect();
-    let error = h.failures.last().unwrap();
-    assert!(
-        error.message.contains("BTC-USDT 91 (unconfirmed)"),
-        "{error:?}"
-    );
-    assert!(
-        error.message.contains("BTC-USDT 92 (not sent)"),
-        "{error:?}"
-    );
-    assert_eq!(
-        h.requests
+    for in_flight in [true, false] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        seed_distinct_bracket(&mut h, 91, 55000, 4);
+        seed_distinct_bracket(&mut h, 92, 54000, 5);
+        cancel_distinct_take_profits(&mut h, &[91, 92]);
+        h.reply(
+            "cancel-tpsl",
+            r#"{"code":"0","data":[{"tpslId":"91","code":"0"},{"tpslId":"92","code":"0"}]}"#,
+        );
+        let deadline = h.now + 120_000.0;
+        let timer = h
+            .actions
             .iter()
-            .filter(|(_, path)| path.ends_with("/order-tpsl"))
-            .count(),
-        1
-    );
+            .find_map(|action| match action {
+                Action::SetTimer { timer, at_ms } if *at_ms == deadline => Some(*timer),
+                _ => None,
+            })
+            .unwrap();
+        if in_flight {
+            resume_after(&mut h, 1000.0);
+            let _first = h.take("order-tpsl");
+        }
+        h.handle(deadline, Event::TimerFired { timer });
+        h.collect();
+        let error = h.failures.last().unwrap();
+        assert!(
+            error.message.contains(if in_flight {
+                "BTC-USDT 91 (unconfirmed)"
+            } else {
+                "BTC-USDT 91 (not sent)"
+            }),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("BTC-USDT 92 (not sent)"),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.protection,
+            Some(safe_cex_engine::error::Protection::Unprotected)
+        );
+        assert_eq!(
+            h.requests
+                .iter()
+                .filter(|(_, path)| path.ends_with("/order-tpsl"))
+                .count(),
+            usize::from(in_flight)
+        );
+    }
 }
