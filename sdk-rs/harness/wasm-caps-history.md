@@ -5444,3 +5444,26 @@ adds the 10,240 B reserve and rounds up to a KiB.
 | --- | ---: | ---: | ---: | ---: |
 | BloFin | 2463638 | 2412544 | 2473984 | 10346 |
 | combined | 19920195 | 19856384 | 19931136 | 10941 |
+
+## 2026-12-18 — TEAL-755 reserves after the #4407 master merge (#4397)
+
+Rust SDK run 50158382820 at PR head `f1ceda612713ea9d3a93ca7703b770ea191887d2`,
+after merging master at `5417568746a` (#4407, background issuance host hook),
+measured the
+[combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50158382820/job/154675797806)
+and
+[replay combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50158382820/job/154675797677)
+jobs at 19,931,149 B with SHA-256
+`5656e8855c5622c3f7e9ae18efe57e5c2842da92b919b5db988c51aa85cbf041`, 13 B over
+the cap. The
+[BloFin family job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50158382820/job/154675799180)
+measured 2,466,871 B for web and Node, inside its cap but short of the reserve.
+The growth over the 1043dce measurements (combined +10,954 B, BloFin +3,233 B)
+comes from the master merge alone: the branch changed no code between those
+heads. Rule 17 adds the 10,240 B reserve
+and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2466871 | 2473984 | 2478080 | 11209 |
+| combined | 19931149 | 19931136 | 19942400 | 11251 |
