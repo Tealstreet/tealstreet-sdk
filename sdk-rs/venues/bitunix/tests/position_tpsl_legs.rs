@@ -58,7 +58,11 @@ fn drive(e: &mut TestEngine, mut actions: Vec<Action>, tpsl: &str) -> Vec<HttpRe
             continue;
         }
         for r in reads {
-            let answer = if r.url.contains("/tpsl/") {
+            let answer = if r.url.ends_with("/trading_pairs") {
+                PAIRS
+            } else if r.url.ends_with("/tickers") {
+                TICKERS
+            } else if r.url.contains("/tpsl/") {
                 tpsl
             } else if r.url.contains("get_pending_positions") {
                 POSITIONS
@@ -173,4 +177,118 @@ fn a_position_tpsl_with_both_legs_lists_two_orders() {
         "{legs:?}"
     );
     assert_ne!(legs[0].0, legs[1].0);
+}
+
+const NULL_ID_ACK: &str = r#"{"code":0,"data":{"orderId":null,"clientId":null},"msg":"Success"}"#;
+
+fn settle_null_id(
+    e: &mut TestEngine,
+    write: HttpRequest,
+    command: u32,
+    pending: &str,
+) -> Vec<Action> {
+    reply(e, write.id, NULL_ID_ACK);
+    let actions = prepared_now(e);
+    for action in &actions {
+        if let Action::Notice(safe_cex_engine::Notice::CommandFailed { command: id, error }) =
+            action
+        {
+            assert_ne!(*id, command, "{}", error.message);
+        }
+    }
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+    );
+    let read = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r)
+                if r.url.ends_with("/tpsl/get_pending_orders") && r.method == Method::Get =>
+            {
+                Some(r)
+            }
+            _ => None,
+        })
+        .expect("immediate pending TP/SL read after null ID");
+    reply(e, read.id, pending);
+    let actions = prepared_now(e);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+    );
+    actions
+}
+
+#[test]
+fn null_id_position_stop_and_edit_resolve_from_pending_protection() {
+    let (mut e, socket) = startup();
+    let mut stop = protection(OrderType::StopLoss, 43400.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 92, stop, NO_TPSL);
+    let pending = SL_ONLY.replace("100000", "43400");
+    let actions = settle_null_id(&mut e, write, 92, &pending);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 92, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+
+    event(&mut e, socket, &WS_SL.replace("100000", "43400"));
+    let actions = prepared_now(&mut e);
+    drive(&mut e, actions, &pending);
+    e.store_mut()
+        .update_ticker("BTCUSDT", |ticker| ticker.mark = 42000.0);
+    e.handle(
+        101.,
+        Event::Command(Command::AmendOrder {
+            command: 93,
+            id: "pos-tpsl".into(),
+            price: Some(43300.0),
+            amount: None,
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    for a in &actions {
+        if let Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 93, error }) = a {
+            panic!("{}", error.message);
+        }
+    }
+    let writes = drive(&mut e, actions, &pending);
+    let write = writes
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+        .expect("position TP/SL amend");
+    let actions = settle_null_id(&mut e, write, 93, &pending.replace("43400", "43300"));
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 93, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+}
+
+#[test]
+fn ambiguous_position_stop_identity_remains_unknown_without_resending() {
+    let (mut e, _) = startup();
+    let mut stop = protection(OrderType::StopLoss, 100000.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 94, stop, NO_TPSL);
+    let mut pending: serde_json::Value = serde_json::from_str(SL_ONLY).unwrap();
+    let mut other = pending["data"][0].clone();
+    other["id"] = "another-id".into();
+    pending["data"].as_array_mut().unwrap().push(other);
+    let actions = settle_null_id(&mut e, write, 94, &pending.to_string());
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 94, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+}
+
+#[test]
+fn frame_fed_position_stop_resolves_the_same_null_id_reply() {
+    let mut e = engine(Options {
+        key: Some("replay-key".into()),
+        secret: Some("replay-secret".into()),
+        ..Default::default()
+    });
+    e.set_frame_fed().unwrap();
+    e.start(-1000.0);
+    let actions = prepared_now(&mut e);
+    drive(&mut e, actions, NO_TPSL);
+    let mut stop = protection(OrderType::StopLoss, 43400.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 95, stop, NO_TPSL);
+    let actions = settle_null_id(&mut e, write, 95, &SL_ONLY.replace("100000", "43400"));
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 95, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
 }

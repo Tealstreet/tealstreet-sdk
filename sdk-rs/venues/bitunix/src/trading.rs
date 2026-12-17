@@ -10,8 +10,8 @@ use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{CallAuth, SerialCall, SerialPolicy, Slot};
 use safe_cex_engine::request_context::{
-    Context, Credential, HttpOwnerRetirement, Operation, Plan, Policy, Preflight, PreflightPolicy,
-    PreflightPurpose, ReconciliationData, RetryPolicy, WriteResult,
+    Context, Credential, HttpOwnerRetirement, Operation, PendingPlacement, Plan, Policy, Preflight,
+    PreflightPolicy, PreflightPurpose, ReconciliationData, RetryPolicy, WriteResult,
 };
 use safe_cex_engine::signing::Identity as SigningIdentity;
 use safe_cex_engine::text::JoinWith;
@@ -150,6 +150,10 @@ enum Call {
     CancelSymbol {
         symbol: String,
     },
+    ReconcilePositionProtection {
+        receipt: Box<PendingPlacement>,
+        target: Box<PositionProtection>,
+    },
     ReconcileReplacement {
         parent: String,
         payload: Box<Payload>,
@@ -180,7 +184,10 @@ struct Step {
 }
 impl Step {
     fn read(&self) -> bool {
-        matches!(self.call, Call::ReconcileReplacement { .. })
+        matches!(
+            self.call,
+            Call::ReconcileReplacement { .. } | Call::ReconcilePositionProtection { .. }
+        )
     }
     fn single_place(&self) -> bool {
         matches!(self.call, Call::Place { batch: false, .. })
@@ -1807,6 +1814,7 @@ impl BitunixFutures {
             }
         }
         let (method, params, body) = match &step.call {
+            Call::ReconcilePositionProtection { .. } => (Method::Get, Params::default(), None),
             Call::ReconcileReplacement { parent, .. } => {
                 (Method::Get, Params::default().str("orderId", parent), None)
             }
@@ -2231,6 +2239,9 @@ impl BitunixFutures {
         if cx.validate_plan_delivery(&plan, &request.context).is_err() {
             return;
         }
+        if matches!(request.step.call, Call::ReconcilePositionProtection { .. }) {
+            return self.position_protection_answer(cx, request, response);
+        }
         if request.step.read() {
             return self.replacement_answer(cx, request, response);
         }
@@ -2256,6 +2267,11 @@ impl BitunixFutures {
             }
             Err(error) => return self.write_refused(cx, request, &response, error),
         };
+        if matches!(request.step.path, FULL_TPSL | AMEND_FULL)
+            && serde_json::from_str::<NullProtectionAck>(data).is_ok()
+        {
+            return self.reconcile_position_protection(cx, request);
+        }
         let accepted = match &request.step.call {
             Call::Place {
                 clients,
@@ -2318,7 +2334,9 @@ impl BitunixFutures {
                 self.debounce(cx, Axis::Positions);
                 Ok(())
             }
-            Call::ReconcileReplacement { .. } => unreachable!("a Read call"),
+            Call::ReconcileReplacement { .. } | Call::ReconcilePositionProtection { .. } => {
+                unreachable!("a Read call")
+            }
         };
         // Settings writes record their acceptance here; order writes did above.
         if accepted.is_ok()
@@ -3127,6 +3145,103 @@ impl BitunixFutures {
         }
         Self::record(cx, request, accepted.map(|id| vec![id]))
     }
+    fn reconcile_position_protection(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
+        let command = request.command;
+        let mut target = match serde_json::from_str::<PositionProtection>(&request.step.body) {
+            Ok(target) => target,
+            Err(_) => {
+                return self.end(
+                    cx,
+                    command,
+                    error::malformed("Bitunix protection identity is missing", true),
+                );
+            }
+        };
+        let raw = match &request.step.call {
+            Call::Amend { id, parent, .. } => {
+                target.suffix = id.strip_prefix(parent).unwrap_or_default().to_owned();
+                Some(parent.as_str())
+            }
+            _ => None,
+        };
+        target.side = raw
+            .and_then(|id| cx.store.order(id))
+            .map(|order| order.side)
+            .or_else(|| {
+                [("long", OrderSide::Sell), ("short", OrderSide::Buy)]
+                    .into_iter()
+                    .find_map(|(label, side)| {
+                        let key = format!("{}:{label}", target.symbol);
+                        self.account
+                            .position_ids
+                            .get(&key)
+                            .or_else(|| self.account.ws_position_ids.get(&key))
+                            .filter(|id| *id == &target.position_id)
+                            .map(|_| side)
+                    })
+            });
+        let Ok(receipt) = cx.http_pending_placement(&request.context) else {
+            return self.end(
+                cx,
+                command,
+                error::malformed("Bitunix protection identity could not be retained", true),
+            );
+        };
+        let Some(live) = self.trading.live.get_mut(&command) else {
+            return;
+        };
+        live.current = Some((request.slot, request.context));
+        live.job.steps.push_front(Step {
+            path: crate::account::TPSL,
+            body: String::new(),
+            call: Call::ReconcilePositionProtection {
+                receipt: Box::new(receipt),
+                target: Box::new(target),
+            },
+            delay: 0.0,
+        });
+        self.advance(cx, command);
+    }
+
+    fn position_protection_answer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: Response<'_>,
+    ) {
+        let command = request.command;
+        let Call::ReconcilePositionProtection { receipt, target } = request.step.call else {
+            return;
+        };
+        let Some(live) = self.trading.live.get_mut(&command) else {
+            return;
+        };
+        live.current = Some((request.slot, request.context));
+        let id = error::response_data(&response, false)
+            .ok()
+            .and_then(|body| target.unique_id(body));
+        if let Some(raw) = id {
+            let id = format!("{raw}{}", target.suffix);
+            if cx
+                .resolve_placement_identity(*receipt, vec![id.clone()])
+                .is_ok()
+            {
+                self.account.full_position_ids.insert(raw);
+                live.job.ids.push(id);
+                self.debounce(cx, Axis::Tpsl);
+                return self.advance(cx, command);
+            }
+        }
+        self.end(
+            cx,
+            command,
+            error::malformed(
+                "Bitunix position TP/SL could not be uniquely identified",
+                true,
+            ),
+        );
+    }
+
     /// An ordinary cancellation rebuild reconciles its canceled parent before
     /// re-placing the remainder. The TS amend fallback has no extra Read.
     fn replacement_answer(
@@ -3221,6 +3336,79 @@ impl BitunixFutures {
         }
     }
 }
+#[derive(Deserialize)]
+struct NullProtectionAck {
+    #[serde(rename = "orderId")]
+    _order_id: (),
+    #[serde(rename = "clientId")]
+    _client_id: (),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PositionProtection {
+    symbol: String,
+    position_id: String,
+    tp_price: Option<String>,
+    sl_price: Option<String>,
+    tp_stop_type: Option<String>,
+    sl_stop_type: Option<String>,
+    #[serde(skip)]
+    side: Option<OrderSide>,
+    #[serde(skip)]
+    suffix: String,
+}
+
+impl PositionProtection {
+    fn unique_id(&self, body: &str) -> Option<String> {
+        let rows: Vec<crate::wire::OrderRow<'_>> = serde_json::from_str(body).ok()?;
+        let matches_leg = |want: &Option<String>,
+                           stop: &Option<String>,
+                           actual: Option<crate::wire::Num>,
+                           actual_stop: &str| {
+            want.as_ref().is_none_or(|price| {
+                price
+                    .parse::<f64>()
+                    .ok()
+                    .is_some_and(|price| actual.is_some_and(|actual| actual.0 == price))
+                    && stop
+                        .as_deref()
+                        .is_some_and(|stop| stop.eq_ignore_ascii_case(actual_stop))
+            })
+        };
+        let mut matches = rows.into_iter().filter(|row| {
+            row.symbol == self.symbol.as_str()
+                && row.position_id == self.position_id.as_str()
+                && !row.order_id.trim().is_empty()
+                && (row.kind.is_empty() || row.kind.eq_ignore_ascii_case("POSITION_TPSL"))
+                && (row.order_status.is_empty()
+                    || row.order_status.eq_ignore_ascii_case("NEW")
+                    || row.order_status.eq_ignore_ascii_case("OPEN"))
+                && self.side.is_some_and(|side| {
+                    row.side.is_empty()
+                        || row.side.eq_ignore_ascii_case(if side == OrderSide::Buy {
+                            "BUY"
+                        } else {
+                            "SELL"
+                        })
+                })
+                && matches_leg(
+                    &self.tp_price,
+                    &self.tp_stop_type,
+                    row.tp_price,
+                    &row.tp_stop_type,
+                )
+                && matches_leg(
+                    &self.sl_price,
+                    &self.sl_stop_type,
+                    row.sl_price,
+                    &row.sl_stop_type,
+                )
+        });
+        let id = matches.next()?.order_id.into_owned();
+        matches.next().is_none().then_some(id)
+    }
+}
 fn serial(step: &Step) -> SerialCall {
     let read = step.read();
     SerialCall {
@@ -3230,7 +3418,11 @@ fn serial(step: &Step) -> SerialCall {
         } else {
             Operation::Mutation
         },
-        timeout_ms: CALL_MS,
+        timeout_ms: if matches!(step.call, Call::ReconcilePositionProtection { .. }) {
+            5_000
+        } else {
+            CALL_MS
+        },
         // A write's one 10007 RefusedResend.
         attempts: if read { 1 } else { 2 },
         pacing: None,

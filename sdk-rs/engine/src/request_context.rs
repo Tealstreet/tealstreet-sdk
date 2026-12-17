@@ -2864,6 +2864,29 @@ impl CommandWrites {
         self
     }
 
+    /// One decoded acceptance may hold a pending identity while its serial
+    /// plan performs a read. No unresolved write may authorize a mutation.
+    pub(crate) fn can_read_pending_identity(&self, leg: u64) -> bool {
+        let Some(latest) = self.latest(leg) else {
+            return false;
+        };
+        !self.sealed
+            && !self.inherited_uncertain
+            && self
+                .attempts
+                .iter()
+                .any(|attempt| attempt.id == latest && attempt.pending_identity)
+            && self.attempts.iter().all(|attempt| {
+                !attempt.id_overflow
+                    && (attempt.id == latest || !attempt.pending_identity)
+                    && (!attempt.released
+                        || !matches!(
+                            attempt.result,
+                            None | Some(WriteResult::Failed(_) | WriteResult::PartialUnknown(_))
+                        ))
+            })
+    }
+
     /// Continuation custody: nothing uncertain, and (for a write) the leg's
     /// latest attempt released with a definitive native answer, or never
     /// released at all (refused before release: NotSent, nothing reached the venue).

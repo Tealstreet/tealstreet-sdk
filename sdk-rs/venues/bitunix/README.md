@@ -1,5 +1,14 @@
 # Bitunix futures
 
+## Position TP/SL acknowledgements (TEAL-808)
+
+The full-position place and modify endpoints can accept a write with code zero
+and explicit null order and client IDs. The serial command retains that
+acceptance while it reads pending TP/SL once on Primary with a five-second
+timeout. It returns an ID only when one row matches the position, symbol,
+closing side and submitted trigger fields. Missing, ambiguous or unreadable
+evidence leaves the command Unknown. The read never resends the write.
+
 ## Cancelling a dropped row (TEAL-289)
 
 A row that a snapshot dropped while it was open (`Store::lost_order`, after a reconnect
