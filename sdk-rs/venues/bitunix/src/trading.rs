@@ -236,6 +236,7 @@ struct Job {
     kept_sent: bool,
     /// Position identity and evidence of another in-flight write on that slot.
     active_position: Option<PositionWrite>,
+    sibling_cancel_positions: HashSet<String>,
 }
 struct CancelReport {
     targets: Vec<String>,
@@ -1278,10 +1279,15 @@ impl BitunixFutures {
                 }) {
                     let (path, p) = self.kept_leg(cx, kept)?;
                     job.kept = Some((kept.id.clone(), kept.symbol.clone(), kept.side, kept.kind));
+                    let protection = (path == FULL_TPSL)
+                        .then(|| PositionProtection::from_payload(&p, None))
+                        .flatten();
+                    if protection.is_some() {
+                        job.steps.back_mut().expect("sibling cancel").protection =
+                            PositionProtection::from_payload(&p, None);
+                    }
                     kept_steps.push(Step {
-                        protection: (path == FULL_TPSL)
-                            .then(|| PositionProtection::from_payload(&p, None))
-                            .flatten(),
+                        protection,
                         path,
                         body: text(&p),
                         call: Call::Place {
@@ -1882,25 +1888,32 @@ impl BitunixFutures {
         if !resent && let Some(target) = &mut step.protection {
             let mut overlapping = false;
             for (other, live) in &mut self.trading.live {
-                if *other != command
-                    && let Some(active) = &mut live.job.active_position
+                if *other == command {
+                    continue;
+                }
+                overlapping |= live
+                    .job
+                    .sibling_cancel_positions
+                    .contains(&target.position_id);
+                if let Some(active) = &mut live.job.active_position
                     && active.position_id == target.position_id
                 {
                     active.overlap = true;
                     overlapping = true;
                 }
             }
-            self.trading
-                .live
-                .get_mut(&command)
-                .expect("live job")
-                .job
-                .active_position = Some(PositionWrite {
-                position_id: target.position_id.clone(),
-                overlap: overlapping,
-                awaiting_readback: false,
-                witness: None,
-            });
+            let job = &mut self.trading.live.get_mut(&command).expect("live job").job;
+            if step.path == CANCEL_TPSL {
+                job.sibling_cancel_positions
+                    .insert(target.position_id.clone());
+            } else {
+                job.active_position = Some(PositionWrite {
+                    position_id: target.position_id.clone(),
+                    overlap: overlapping,
+                    awaiting_readback: false,
+                    witness: None,
+                });
+            }
             target.already_matched = self.account.native.values().any(|row| {
                 row.position_id == target.position_id
                     && !row.attached
@@ -3280,43 +3293,52 @@ impl BitunixFutures {
     }
 
     /// Only an explicit, live private full-position update can corroborate a typeless list row.
-    pub(crate) fn observe_position_protection(&mut self, row: &crate::wire::OrderRow<'_>) {
-        for active in self
-            .trading
-            .live
-            .values_mut()
-            .filter_map(|live| live.job.active_position.as_mut())
-        {
-            if !active.awaiting_readback {
+    pub(crate) fn observe_position_protection(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        row: &crate::wire::OrderRow<'_>,
+    ) {
+        for live in self.trading.live.values_mut() {
+            let Some(active) = live.job.active_position.as_mut() else {
+                continue;
+            };
+            let follows_release = active.awaiting_readback
+                || live
+                    .telemetry_request
+                    .is_some_and(|id| cx.http_was_released(id));
+            if active.position_id != row.position_id.as_ref()
+                && !active
+                    .witness
+                    .as_ref()
+                    .is_some_and(|witness| witness.id == row.order_id.as_ref())
+            {
                 continue;
             }
-            if let Some(witness) = &active.witness
-                && witness.id == row.order_id.as_ref()
-            {
-                active.witness = None;
-            }
-            if active.position_id == row.position_id.as_ref()
+            if follows_release
+                && active.position_id == row.position_id.as_ref()
                 && row.kind.eq_ignore_ascii_case("POSITION_TPSL")
                 && row.order_status.eq_ignore_ascii_case("NEW")
                 && matches!(row.event.as_ref(), "CREATE" | "UPDATE")
                 && !row.order_id.trim().is_empty()
             {
-                if active
-                    .witness
-                    .as_ref()
-                    .is_some_and(|previous| previous.id != row.order_id.as_ref())
-                {
-                    active.overlap = true;
-                }
-                active.witness = Some(ProtectionWitness {
+                let witness = ProtectionWitness {
                     id: row.order_id.to_string(),
+                    created: row.event == "CREATE",
                     symbol: row.symbol.to_string(),
                     side: row.side.to_ascii_uppercase(),
                     tp: row.tp_price.map(|n| n.0),
                     sl: row.sl_price.map(|n| n.0),
                     tp_stop: row.tp_stop_type.to_string(),
                     sl_stop: row.sl_stop_type.to_string(),
-                });
+                };
+                active.overlap |= match &active.witness {
+                    Some(previous) => previous != &witness,
+                    None => witness.created && self.account.full_position_ids.contains(&witness.id),
+                };
+                active.witness = Some(witness);
+            } else {
+                // A newer conflicting private update can outrank the pending list.
+                active.overlap = true;
             }
         }
     }
@@ -3341,7 +3363,8 @@ impl BitunixFutures {
             .filter(|active| !active.overlap)
             .and_then(|active| {
                 let body = error::response_data(&response, false).ok()?;
-                target.unique_row(body, active.witness.as_ref())
+                let row = target.unique_row(body, active.witness.as_ref())?;
+                (!self.account.terminal.contains_key(row.order_id.as_ref())).then_some(row)
             });
         if let Some(mut row) = row {
             let raw = row.order_id.to_string();
@@ -3506,8 +3529,10 @@ struct PositionWrite {
     witness: Option<ProtectionWitness>,
 }
 
+#[derive(PartialEq)]
 struct ProtectionWitness {
     id: String,
+    created: bool,
     symbol: String,
     side: String,
     tp: Option<f64>,
@@ -3559,7 +3584,16 @@ impl PositionProtection {
         sl_stop: &str,
     ) -> bool {
         let leg = |wanted: Option<(f64, &str)>, actual: Option<f64>, trigger: &str| match wanted {
-            Some((price, stop)) => actual == Some(price) && stop.eq_ignore_ascii_case(trigger),
+            Some((price, stop)) => {
+                let trigger = if trigger.eq_ignore_ascii_case("Last") {
+                    "LAST_PRICE"
+                } else if trigger.eq_ignore_ascii_case("Mark") {
+                    "MARK_PRICE"
+                } else {
+                    trigger
+                };
+                actual == Some(price) && stop.eq_ignore_ascii_case(trigger)
+            }
             None => actual.is_none(),
         };
         leg(self.tp, tp, tp_stop) && leg(self.sl, sl, sl_stop)
@@ -3600,20 +3634,22 @@ impl PositionProtection {
                 && [&candidate.qty, &candidate.tp_qty, &candidate.sl_qty]
                     .into_iter()
                     .all(|qty| qty.as_ref().is_none_or(|qty| qty.0 == 0.0));
-            let corroborated = row.kind.is_empty()
+            let agrees_with_private = witness.is_none_or(|witness| {
+                witness.id == row.order_id.as_ref()
+                    && witness.symbol == self.symbol
+                    && witness.side == side
+                    && witness.created == self.original_id.is_none()
+                    && self.matches_triggers(
+                        witness.tp,
+                        &witness.tp_stop,
+                        witness.sl,
+                        &witness.sl_stop,
+                    )
+            });
+            let corroborated = witness.is_some()
+                && row.kind.is_empty()
                 && (row.side.is_empty() || row.side.eq_ignore_ascii_case(side))
-                && (row.order_status.is_empty() || row.order_status.eq_ignore_ascii_case("NEW"))
-                && witness.is_some_and(|witness| {
-                    witness.id == row.order_id.as_ref()
-                        && witness.symbol == self.symbol
-                        && witness.side == side
-                        && self.matches_triggers(
-                            witness.tp,
-                            &witness.tp_stop,
-                            witness.sl,
-                            &witness.sl_stop,
-                        )
-                });
+                && (row.order_status.is_empty() || row.order_status.eq_ignore_ascii_case("NEW"));
             row.symbol == self.symbol.as_str()
                 && row.position_id == self.position_id.as_str()
                 && !row.order_id.trim().is_empty()
@@ -3621,6 +3657,7 @@ impl PositionProtection {
                     .original_id
                     .as_ref()
                     .is_none_or(|id| row.order_id == id.as_str())
+                && agrees_with_private
                 && (explicit || corroborated)
                 && self.matches_triggers(
                     row.tp_price.map(|n| n.0),

@@ -1962,7 +1962,7 @@ impl BitunixFutures {
                         return;
                     }
                     if tpsl && !stale_timestamp {
-                        self.observe_position_protection(&o);
+                        self.observe_position_protection(cx, &o);
                     }
                     // Capture the reconciled parent before CREATE can synthesize defaults.
                     let execution_parent = cx
