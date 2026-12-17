@@ -294,10 +294,10 @@ pub struct OrderRow<'a> {
     pub trigger_price: Number,
     #[serde(default, deserialize_with = "nullable_number")]
     pub order_price: Number,
-    #[serde(default, deserialize_with = "nullable_number")]
-    pub tp_trigger_price: Number,
-    #[serde(default, deserialize_with = "nullable_number")]
-    pub sl_trigger_price: Number,
+    #[serde(default, deserialize_with = "present_trigger_price")]
+    pub tp_trigger_price: Option<Number>,
+    #[serde(default, deserialize_with = "present_trigger_price")]
+    pub sl_trigger_price: Option<Number>,
     #[serde(default, deserialize_with = "nullable_number")]
     pub tp_order_price: Number,
     #[serde(default, deserialize_with = "nullable_number")]
@@ -429,7 +429,7 @@ pub fn present_trigger_price<'de, D: Deserializer<'de>>(d: D) -> Result<Option<N
         }
 
         fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            match value.parse::<f64>() {
+            match value.trim().parse::<f64>() {
                 Ok(value) => self.visit_f64(value),
                 Err(_) => Ok(None),
             }

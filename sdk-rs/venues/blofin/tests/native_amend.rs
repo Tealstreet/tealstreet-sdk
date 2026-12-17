@@ -76,7 +76,7 @@ fn a_refreshed_last_stop_preserves_its_source_through_an_edit() {
     h.handle(10_000.0, Event::TimerFired { timer: h.tick });
     h.collect();
     h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
-    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
     h.reply(
         "orders-tpsl-pending?limit=100&after=500",
         r#"{"code":"0","data":[]}"#,
@@ -1934,6 +1934,63 @@ fn protective_edit_publishes_and_caches_a_source_missing_from_the_original_order
 }
 
 #[test]
+fn attached_stop_census_preserves_unknown_prices_and_accepts_explicit_clear() {
+    for (field, expected) in [
+        ("", Some(55000.0)),
+        (r#","slTriggerPrice":"invalid""#, Some(55000.0)),
+        (r#","slTriggerPrice":" 56000 ""#, Some(56000.0)),
+        (r#","slTriggerPrice":null"#, None),
+        (r#","slTriggerPrice":" 0 ""#, None),
+    ] {
+        let mut h = Harness::new();
+        attached(&mut h, "0", "live");
+        h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12"}]}"#);
+        fire_census(&mut h);
+        h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","attachAlgoOrders":[{{"tpTriggerPrice":"65000"{field}}}]}}]}}"#));
+        h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+        h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+        h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+        assert_eq!(
+            h.e.store().order("12__stop_loss").map(|order| order.price),
+            expected,
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn malformed_conditional_census_stop_retains_the_replacement_guard() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let frame = |price: &str| {
+        format!(
+            r#"{{"instId":"BTC-USDT","algoId":"78","orderType":"trigger","side":"buy","size":"3","triggerPrice":"61000","orderPrice":"60900","triggerPriceType":"mark","marginMode":"isolated","positionSide":"long","state":"live","attachAlgoOrders":[{{"slTriggerPrice":"{price}","slOrderPrice":"-1"}}]}}"#
+        )
+    };
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"orders-algo"}},"data":[{}]}}"#,
+        frame("55000")
+    ));
+    fire_census(&mut h);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "orders-algo-pending",
+        &format!(r#"{{"code":"0","data":[{}]}}"#, frame("invalid")),
+    );
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    amend(&mut h, OrderType::Conditional, Some(61500.0), None);
+    assert!(
+        failure(&h)
+            .unwrap()
+            .message
+            .contains("stop-loss trigger source")
+    );
+    assert!(!destructive(&h));
+}
+
+#[test]
 fn a_census_publishes_the_sources_on_synthetic_attached_legs() {
     let mut h = Harness::new();
     attached_with_sources(
@@ -2374,7 +2431,7 @@ fn malformed_attached_trigger_preserves_a_leg_until_explicit_removal() {
     attached(&mut h, "0", "live");
     h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","attachAlgoOrders":[{"slTriggerPrice":"invalid"}]}]}"#);
     assert_eq!(stored(&h, "12__stop_loss").price, 55000.0);
-    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","attachAlgoOrders":[{"slTriggerPrice":null}]}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","attachAlgoOrders":[{"slTriggerPrice":" 0 "}]}]}"#);
     assert!(h.e.store().order("12__stop_loss").is_none());
 }
 

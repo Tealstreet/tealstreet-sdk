@@ -1165,8 +1165,16 @@ impl Blofin {
         }
         if !o.tpsl_id.is_empty() {
             return [
-                (OrderType::TakeProfit, o.tp_trigger_price.0, "take_profit"),
-                (OrderType::StopLoss, o.sl_trigger_price.0, "stop_loss"),
+                (
+                    OrderType::TakeProfit,
+                    o.tp_trigger_price.unwrap_or_default().0,
+                    "take_profit",
+                ),
+                (
+                    OrderType::StopLoss,
+                    o.sl_trigger_price.unwrap_or_default().0,
+                    "stop_loss",
+                ),
             ]
             .into_iter()
             .filter(|(_, p, _)| *p > 0.0)
@@ -1201,6 +1209,54 @@ impl Blofin {
         }]
     }
     #[inline(never)]
+    fn census_order(
+        &self,
+        cx: &Cx<'_, Pending>,
+        row: &mut OrderRow<'_>,
+        family: u8,
+    ) -> (Source, Vec<Order>) {
+        let mut source = Self::source(row);
+        let prior = match family {
+            0 => self.account.sources.get(row.order_id.as_ref()),
+            1 => ["stop_loss", "take_profit"].into_iter().find_map(|suffix| {
+                self.account
+                    .sources
+                    .get(&format!("{}__{suffix}", row.tpsl_id))
+            }),
+            _ => self.account.sources.get(row.algo_id.as_ref()),
+        };
+        if let Some(prior) = prior.filter(|prior| {
+            source.same_native_order(prior)
+                && (source.algo_id.is_empty()
+                    || prior.algo_id.is_empty()
+                    || source.algo_id == prior.algo_id)
+        }) {
+            let attachment = row.attach_algo_orders.first();
+            if row.tp_trigger_price.is_none()
+                && attachment.and_then(|leg| leg.tp_trigger_price).is_none()
+            {
+                source.tp = prior.tp;
+                if source.tp_order_price == 0.0 {
+                    source.tp_order_price = prior.tp_order_price;
+                }
+            }
+            if row.sl_trigger_price.is_none()
+                && attachment.and_then(|leg| leg.sl_trigger_price).is_none()
+            {
+                source.sl = prior.sl;
+                if source.sl_order_price == 0.0 {
+                    source.sl_order_price = prior.sl_order_price;
+                }
+            }
+        }
+        if family == 1 {
+            row.tp_trigger_price = Some(Number(source.tp));
+            row.sl_trigger_price = Some(Number(source.sl));
+        }
+        (source, self.map_orders(cx, row))
+    }
+
+    #[inline(never)]
     fn source(o: &OrderRow<'_>) -> Source {
         let attached = o.attach_algo_orders.first();
         let (tp, sl, tp_order_price, sl_order_price, tp_type, sl_type) =
@@ -1228,16 +1284,8 @@ impl Blofin {
             algo_id: o.algo_id.to_string(),
             trigger_price_type: o.trigger_price_type.to_string(),
             order_price: o.order_price.0,
-            tp: if o.tp_trigger_price.0 > 0.0 {
-                o.tp_trigger_price.0
-            } else {
-                tp
-            },
-            sl: if o.sl_trigger_price.0 > 0.0 {
-                o.sl_trigger_price.0
-            } else {
-                sl
-            },
+            tp: o.tp_trigger_price.map_or(tp, |price| price.0),
+            sl: o.sl_trigger_price.map_or(sl, |price| price.0),
             tp_type: if o.tp_trigger_price_type.is_empty() {
                 tp_type.to_owned()
             } else {
@@ -1470,7 +1518,7 @@ impl Blofin {
                 failed,
                 ..
             } => match serde_json::from_str::<OrderRow<'_>>(item) {
-                Ok(o) => {
+                Ok(mut o) => {
                     for id in [&o.order_id, &o.tpsl_id, &o.algo_id] {
                         self.account.order_skips.forget(id.as_ref());
                     }
@@ -1506,8 +1554,7 @@ impl Blofin {
                     if last_cursor.is_empty() {
                         *failed = true;
                     }
-                    let source = Self::source(&o);
-                    let mapped = self.map_orders(cx, &o);
+                    let (source, mapped) = self.census_order(cx, &mut o, *family);
                     let working = !matches!(
                         o.state.as_ref(),
                         "filled" | "effective" | "canceled" | "partially_canceled" | "order_failed"
@@ -2272,18 +2319,6 @@ impl Blofin {
                     row: OrderRow<'a>,
                     #[serde(rename = "updateTime", default)]
                     updated: Number,
-                    #[serde(
-                        rename = "tpTriggerPrice",
-                        default,
-                        deserialize_with = "crate::wire::present_trigger_price"
-                    )]
-                    tp_price: Option<Number>,
-                    #[serde(
-                        rename = "slTriggerPrice",
-                        default,
-                        deserialize_with = "crate::wire::present_trigger_price"
-                    )]
-                    sl_price: Option<Number>,
                     #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
                     size: Option<Number>,
                     #[serde(
@@ -2319,8 +2354,6 @@ impl Blofin {
                             updated,
                             created,
                             filled,
-                            tp_price,
-                            sl_price,
                             size,
                             reduce_only,
                             tp_execution,
@@ -2337,16 +2370,16 @@ impl Blofin {
                         if let Some(qty) = filled {
                             row.filled_size = qty;
                         }
-                        row.tp_trigger_price = tp_price.unwrap_or_default();
-                        row.sl_trigger_price = sl_price.unwrap_or_default();
                         row.size = size.unwrap_or_default();
                         let omitted_reduce_only = reduce_only.is_none();
                         row.reduce_only = reduce_only.unwrap_or_default();
                         let attachment = row.attach_algo_orders.first();
-                        let tp_price =
-                            tp_price.or_else(|| attachment.and_then(|leg| leg.tp_trigger_price));
-                        let sl_price =
-                            sl_price.or_else(|| attachment.and_then(|leg| leg.sl_trigger_price));
+                        let tp_price = row
+                            .tp_trigger_price
+                            .or_else(|| attachment.and_then(|leg| leg.tp_trigger_price));
+                        let sl_price = row
+                            .sl_trigger_price
+                            .or_else(|| attachment.and_then(|leg| leg.sl_trigger_price));
                         let tp_execution =
                             tp_execution.or_else(|| attachment.and_then(|leg| leg.tp_order_price));
                         let sl_execution =
@@ -2509,8 +2542,8 @@ impl Blofin {
                             self.retain_terminal_amend_source(&source, None);
                         }
                         if native {
-                            row.tp_trigger_price = Number(source.tp);
-                            row.sl_trigger_price = Number(source.sl);
+                            row.tp_trigger_price = Some(Number(source.tp));
+                            row.sl_trigger_price = Some(Number(source.sl));
                         }
                         let orders = self.map_orders(cx, &row);
                         if filled.is_some_and(|qty| qty.0 == 0.0)
