@@ -54,16 +54,21 @@ tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D
   still authed) deletes the registration, its push token and its credential. A
   registration of the same `widgetId` by another login revokes the previous
   login's credential (owner change). Minting a new one revokes the old one.
-  A `widget.error` reply to `widget.unregister` (`unavailable`, or
-  `rate_limited` from a hub that predates the exemption above) means the hub
-  did not complete it: retry, or fall back to the bearer `DELETE` below.
+  `widget.unregister` reaches only registrations made on the same socket (a
+  stale socket must not remove a newer registration). An unregister sent on a
+  socket that never registered that `widgetId` answers `widget.unregistered`
+  without deleting anything, and any other reply (`unavailable`, or
+  `rate_limited` from a hub that predates the exemption above) means it was
+  not completed. In both cases fall back to the bearer `DELETE` below.
+  **Simplest rule: on sign-out, always send the bearer `DELETE` too.**
   A revoked credential reads 401.
 - **Sign-out without a session** (the socket already dropped, or offline):
   `DELETE /widget/v1/credential` with `Authorization: Bearer <credential>`
   revokes that credential and its registration. Send it from the app's sign-out
   path whenever `widget.unregister` could not be sent; it answers 204, and 401
   for a credential already revoked. A **503** means the hub could not complete
-  it (a store failure, or no capacity within 8 s): retry it, since the
+  it (a store failure, or no capacity within 8 s; sign-outs have capacity of
+  their own, so summary traffic cannot cause it): retry it, since the
   credential stays live until a revoke succeeds or it expires.
 - **Every credential expires 30 days after the last authed `widget.register`
   that kept it.** That bounds every revocation the server never heard (an
