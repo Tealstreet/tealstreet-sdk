@@ -412,19 +412,53 @@ pub fn present_trigger_price<'de, D: Deserializer<'de>>(d: D) -> Result<Option<N
             f.write_str("a nullable trigger price")
         }
 
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
             Ok(Some(Number(0.0)))
         }
 
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            self.visit_none()
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            Ok((value.is_finite() && value >= 0.0).then_some(Number(value)))
         }
 
-        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-            optional_number(d)
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            self.visit_f64(value as f64)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            self.visit_f64(value as f64)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            match value.parse::<f64>() {
+                Ok(value) => self.visit_f64(value),
+                Err(_) => Ok(None),
+            }
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
         }
     }
-    d.deserialize_option(TriggerPrice)
+    d.deserialize_any(TriggerPrice)
 }
 
 pub fn present_nullable_number<'de, D: Deserializer<'de>>(

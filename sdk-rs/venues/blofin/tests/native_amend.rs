@@ -2397,6 +2397,34 @@ fn sparse_trigger_and_execution_prices_are_merged_independently() {
 }
 
 #[test]
+fn sparse_conditional_update_preserves_omitted_stop() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"78","orderType":"trigger","side":"buy","size":"3","triggerPrice":"61000","orderPrice":"60900","triggerPriceType":"mark","marginMode":"isolated","positionSide":"long","state":"live","slTriggerPrice":"55000","slOrderPrice":"-1"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"78","orderType":"trigger","triggerPrice":"61000","tpTriggerPrice":"65000"}]}"#);
+    amend(&mut h, OrderType::Conditional, Some(61500.0), None);
+    assert!(
+        failure(&h)
+            .unwrap()
+            .message
+            .contains("stop-loss trigger source")
+    );
+    assert!(!destructive(&h));
+}
+
+#[test]
+fn invalid_attached_trigger_does_not_suppress_sibling_removal() {
+    for invalid in ["true", "{}", "[]", "-1"] {
+        let mut h = Harness::new();
+        attached(&mut h, "0", "live");
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderId":"12","attachAlgoOrders":[{{"slTriggerPrice":{invalid},"tpTriggerPrice":null}}]}}]}}"#));
+        assert_eq!(stored(&h, "12__stop_loss").price, 55000.0);
+        assert!(h.e.store().order("12__take_profit").is_none(), "{invalid}");
+    }
+}
+
+#[test]
 fn a_conditional_with_unknown_attached_stop_source_is_not_canceled_for_an_edit() {
     let mut h = Harness::new();
     h.open_private();

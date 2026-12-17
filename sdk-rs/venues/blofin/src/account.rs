@@ -2375,6 +2375,14 @@ impl Blofin {
                                             && prior.tpsl_id == source.tpsl_id
                                     })
                                 })
+                        } else if !row.algo_id.is_empty()
+                            && (row.order_type == "trigger"
+                                || cx
+                                    .store
+                                    .order(&row.algo_id)
+                                    .is_some_and(|order| order.kind == OrderType::Conditional))
+                        {
+                            Some(row.algo_id.to_string())
                         } else {
                             Some(row.order_id.to_string())
                         };
@@ -2449,6 +2457,20 @@ impl Blofin {
                                         "buy"
                                     }
                                     .into();
+                                }
+                                if order.kind == OrderType::Conditional {
+                                    row.order_type = "trigger".into();
+                                    if row.trigger_price.0 == 0.0 {
+                                        row.trigger_price = Number(order.price);
+                                    }
+                                    if source.trigger_price_type.is_empty() {
+                                        source
+                                            .trigger_price_type
+                                            .clone_from(&prior.trigger_price_type);
+                                    }
+                                    if source.order_price == 0.0 {
+                                        source.order_price = prior.order_price;
+                                    }
                                 }
                                 if !native && row.price.0 == 0.0 {
                                     row.price = Number(order.price);
