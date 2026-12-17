@@ -7235,7 +7235,10 @@ impl<V: Venue> Engine<V> {
                     let epoch = cx.io.core.order_locks.advance();
                     let symbols = match _action {
                         VenueAction::RefreshOrdersWithToken { symbols, token } => {
-                            if !cx.store.set_orders_read_token(epoch, token) {
+                            if !cx
+                                .store
+                                .set_orders_read_token(epoch, token, symbols.as_deref())
+                            {
                                 cx.refuse_before_entry(
                                     command,
                                     VenueError::new(

@@ -969,8 +969,14 @@ impl Store {
     }
 
     #[cfg(feature = "order-locks")]
-    pub(crate) fn set_orders_read_token(&mut self, epoch: u64, token: String) -> bool {
-        self.read_covers.set_token(epoch, token, self.clock)
+    pub(crate) fn set_orders_read_token(
+        &mut self,
+        epoch: u64,
+        token: String,
+        symbols: Option<&[String]>,
+    ) -> bool {
+        self.read_covers
+            .set_token(epoch, token, symbols, self.clock)
     }
 
     #[cfg(feature = "order-locks")]
@@ -2756,7 +2762,7 @@ mod tests {
             const TOKEN: &str = "01234567-89ab-4def-8123-456789abcdef-000000000002";
             let mut store = Store::default();
             let before_ask = release(&store, 2_999.);
-            store.set_orders_read_token(1, TOKEN.to_owned());
+            store.set_orders_read_token(1, TOKEN.to_owned(), None);
             assert_eq!(
                 store.commit_orders_read(before_ask, ACCOUNT, |_| true, vec![], &[]),
                 Some(vec![])
@@ -2792,6 +2798,7 @@ mod tests {
             store.set_orders_read_token(
                 1,
                 "01234567-89ab-4def-8123-456789abcdef-000000000002".into(),
+                None,
             );
             let read = OrderReadMark {
                 epoch: 1,
@@ -2831,12 +2838,12 @@ mod tests {
             const BTC: &str = "01234567-89ab-4def-8123-456789abcdef-000000000001";
             const ETH: &str = "11234567-89ab-4def-8123-456789abcdef-000000000001";
             let mut store = Store::default();
-            assert!(store.set_orders_read_token(1, BTC.into()));
+            assert!(store.set_orders_read_token(1, BTC.into(), Some(&["BTC".into()])));
             let btc = OrderReadMark {
                 epoch: 1,
                 ..release(&store, 1.)
             };
-            assert!(store.set_orders_read_token(2, ETH.into()));
+            assert!(store.set_orders_read_token(2, ETH.into(), Some(&["ETH".into()])));
             store.commit_orders_read(
                 btc,
                 OrderReadScope::Symbols(&["BTC"]),
@@ -2844,6 +2851,19 @@ mod tests {
                 vec![],
                 &[],
             );
+            assert!(!store.set_orders_read_token(2, ETH.into(), None));
+            let later_btc = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 2.)
+            };
+            store.commit_orders_read(
+                later_btc,
+                OrderReadScope::Symbols(&["BTC"]),
+                |_| true,
+                vec![],
+                &[],
+            );
+            assert_eq!(store.read_covers.causal_covers(store.clock).count(), 1);
             let eth = OrderReadMark {
                 epoch: 2,
                 ..release(&store, 2.)
@@ -2862,8 +2882,19 @@ mod tests {
                 .collect();
             assert_eq!(covers.len(), 2);
             assert_eq!(covers[0], (ETH, vec!["ETH"]));
-            assert!(covers[1].1.contains(&"BTC"));
-            assert_eq!(covers[1].0, BTC);
+            assert_eq!(covers[1], (BTC, vec!["BTC"]));
+            drop(covers);
+
+            let account = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 3.)
+            };
+            store.commit_orders_read(account, ACCOUNT, |_| true, vec![], &[]);
+            let (token, account, symbols) =
+                store.read_covers.causal_covers(store.clock).next().unwrap();
+            assert_eq!(token, ETH);
+            assert!(!account);
+            assert_eq!(symbols.collect::<Vec<_>>(), ["ETH"]);
             assert!(
                 store
                     .read_covers

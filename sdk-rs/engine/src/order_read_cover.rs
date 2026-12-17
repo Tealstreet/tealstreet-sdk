@@ -66,6 +66,7 @@ struct CausalCover {
     epoch: u64,
     retain_until: f64,
     token: String,
+    requested: Option<Vec<String>>,
     scopes: HashSet<Box<str>>,
     account: bool,
     symbols: HashSet<Box<str>>,
@@ -73,8 +74,16 @@ struct CausalCover {
 
 impl Covers {
     #[cfg(feature = "order-locks")]
-    pub(crate) fn set_token(&mut self, epoch: u64, token: String, now: f64) -> bool {
-        if token.len() != 49
+    pub(crate) fn set_token(
+        &mut self,
+        epoch: u64,
+        token: String,
+        requested: Option<&[String]>,
+        now: f64,
+    ) -> bool {
+        if requested
+            .is_some_and(|symbols| symbols.is_empty() || symbols.iter().any(String::is_empty))
+            || token.len() != 49
             || !token.as_bytes().iter().enumerate().all(|(index, byte)| {
                 if matches!(index, 8 | 13 | 18 | 23 | 36) {
                     *byte == b'-'
@@ -86,8 +95,14 @@ impl Covers {
             return false;
         }
         self.causal.retain(|cover| cover.retain_until > now);
-        if self.causal.iter().any(|cover| cover.token == token) {
-            return true;
+        let requested = requested.map(|symbols| {
+            let mut symbols = symbols.to_vec();
+            symbols.sort_unstable();
+            symbols.dedup();
+            symbols
+        });
+        if let Some(cover) = self.causal.iter().find(|cover| cover.token == token) {
+            return cover.requested == requested;
         }
         if self.causal.len() >= 64 {
             return false;
@@ -96,6 +111,7 @@ impl Covers {
             epoch,
             retain_until: now + 4. * crate::engine::ORDERS_REFRESH_DEADLINE_MS,
             token,
+            requested,
             scopes: HashSet::new(),
             account: false,
             symbols: HashSet::new(),
@@ -114,10 +130,23 @@ impl Covers {
                 cover.retain_until > now && (cover.account || !cover.symbols.is_empty())
             })
             .map(|cover| {
+                let requested = cover.requested.as_deref();
+                let from_account = cover.account.then_some(requested).flatten();
+                let symbols = from_account
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .chain(
+                        cover
+                            .symbols
+                            .iter()
+                            .filter(move |_| !cover.account)
+                            .map(|symbol| &**symbol),
+                    );
                 (
                     cover.token.as_str(),
-                    cover.account,
-                    cover.symbols.iter().map(|symbol| &**symbol),
+                    cover.account && requested.is_none(),
+                    symbols,
                 )
             })
     }
@@ -249,6 +278,13 @@ impl Covers {
                 }
                 OrderReadScope::Symbols(symbols) => {
                     for symbol in symbols {
+                        if cover
+                            .requested
+                            .as_ref()
+                            .is_some_and(|asked| !asked.iter().any(|wanted| wanted == symbol))
+                        {
+                            continue;
+                        }
                         if after_ask
                             && !unproven.iter().any(|row| row.is_empty() || row == symbol)
                             && (written.iter().any(|row| row == symbol)

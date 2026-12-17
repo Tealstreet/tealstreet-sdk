@@ -92,7 +92,8 @@ requests and rejects account-wide token requests. Both worker and hosted sources
 the token through `refreshAccountOrders` and echo it beside committed ORDERS in SCXF
 section 36. A frame can carry several section 36 covers. `Frame.ordersReadTokens()`
 returns them newest first and `Frame.ordersReadToken()` returns the first.
-The source retains recent tokens independently across page namespaces and refuses
+A token covers only the requested scope, even when an account census supplies the
+evidence. The source retains recent tokens independently across page namespaces and refuses
 new tokens when its retention limit is reached.
 
 ## Baselines and recovery

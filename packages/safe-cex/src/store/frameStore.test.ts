@@ -497,14 +497,16 @@ describe('orders read covers', () => {
     const cover = { kind: 36, revision: 0, payload };
     store.ingest(scxf(3_101, [noOrders, strings([token, 'BTCUSDT']), cover]));
     expect(store.ordersReadToken('BTCUSDT')).toBe(token);
-    expect(store.hasOrdersReadCover('BTCUSDT', requested)).toBe(true);
-    expect(store.hasOrdersReadCover('ETHUSDT', requested)).toBe(false);
+    expect(store.hasOrdersReadCover('BTCUSDT', token)).toBe(true);
+    expect(store.hasOrdersReadCover('BTCUSDT', requested)).toBe(false);
+    expect(store.hasOrdersReadCover('ETHUSDT', token)).toBe(false);
+    expect(store.hasOrdersReadCover('', token)).toBe(false);
     expect(store.hasOrdersReadCover('BTCUSDT', requested.replace(/^0/, '1'))).toBe(false);
 
     // A later stream publication keeps the time cover while withdrawing causal evidence.
     store.ingest(scxf(3_102, [noOrders, ...ordersRead(3_100)]));
     expect(store.ordersReadCover('BTCUSDT')).toBeDefined();
-    expect(store.hasOrdersReadCover('BTCUSDT', requested)).toBe(false);
+    expect(store.hasOrdersReadCover('BTCUSDT', token)).toBe(false);
   });
 
   it('recognizes two covers for the same symbol from different page namespaces', () => {

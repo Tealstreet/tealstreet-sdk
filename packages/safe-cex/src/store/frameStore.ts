@@ -221,16 +221,12 @@ export class FrameStore {
     if (this.needsSnapshot) return undefined;
     return this.causalOrdersRead?.find((cover) => cover.account || cover.symbols.has(symbol))?.token;
   }
-  /** A coalesced refresh can cover an earlier request from this same page exchange. */
+  /** Whether the requested token proves coverage for this symbol. */
   hasOrdersReadCover(symbol: string, requested: string): boolean {
     if (this.needsSnapshot) return false;
     return (
-      this.causalOrdersRead?.some(
-        ({ account, symbols, token }) =>
-          (account || symbols.has(symbol)) &&
-          requested.length === token.length &&
-          token.slice(0, -12) === requested.slice(0, -12) &&
-          token >= requested,
+      this.causalOrdersRead?.some(({ account, symbols, token }) =>
+        token === requested && (account || symbols.has(symbol)),
       ) ?? false
     );
   }
