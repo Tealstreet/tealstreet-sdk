@@ -7,6 +7,19 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-17 — #4391 measures Hyperliquid after the SDK base merge
+
+The repaired merged tree at `bb33b2c87bfe5a9aeba5b02d2082bb7a3adefb81`
+built identical optimized web and Node Hyperliquid modules with pinned Rust
+1.99.0, wasm-bindgen 0.2.129 and Binaryen 132. The merged engine and the
+closed Unknown cause classification are shared by the family build. The
+measurement exceeded the previous ceiling by 1758 B. Rule 17 adds 10240 B
+and rounds up to KiB.
+
+| module | measured B | cap before | cap after | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| hyperliquid | 2634462 | 2632704 | 2644992 | `9c6fd8469fcc7c6ae50a3e2c3f23a48144821a0e120ad33a0544ed040f5204a1` |
+
 ## 2026-12-17 — #4391 remeasures both caps after the readback proof fixes
 
 Pinned Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132 built identical web and
