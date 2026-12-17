@@ -5208,3 +5208,17 @@ supersede the earlier TEAL-755 cap values above.
 | --- | ---: | ---: | ---: | ---: |
 | BloFin | 2376715 | 2374656 | 2387968 | 11253 |
 | Combined | 19805062 | 19811328 | 19815424 | 10362 |
+
+## 2026-12-17 — TEAL-755 combined reserve after census fixes (#4397)
+
+CI run 50049630431 measured PR head `394551c6615ff05b28f9f6c837a21f4a7c2c5131`.
+The [combined consumer job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50049630431/job/154293804833)
+and [replay combined consumer job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50049630431/job/154293804860)
+each measured 19,815,458 B for the sealed web and Node artifacts, with SHA-256
+`ec76aced0d8e167ca4ccaee2a2f7abb806f1d46f14266a01ba39eac0fdddc567`.
+
+The approved Rule 17 calculation adds 10,240 B and rounds up to a KiB.
+
+| Module | Measured B | Previous cap B | New cap B | Reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| Combined | 19815458 | 19815424 | 19826688 | 11230 |
