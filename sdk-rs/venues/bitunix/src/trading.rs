@@ -2449,10 +2449,10 @@ impl BitunixFutures {
                     cx.http_write_fact(
                         &request.context,
                         WriteFact::Failed {
-                            fact: fact.without_serial_refusal_detail(),
+                            fact,
                             known_effects: false,
                         },
-                        None,
+                        Some(safe_cex_engine::request_context::RejectionReports::tolerated_serial_refusal()),
                     )
                 })
                 .map(drop)

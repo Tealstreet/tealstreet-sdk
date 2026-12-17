@@ -703,9 +703,6 @@ pub struct VenueError {
     /// failed leg, without claiming `protection` (a put-back of unknown outcome).
     #[serde(skip)]
     pub presents: bool,
-    #[serde(skip)]
-    #[doc(hidden)]
-    pub omit_serial_refusal_detail: bool,
 }
 
 impl std::fmt::Debug for VenueError {

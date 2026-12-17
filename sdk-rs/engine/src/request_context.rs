@@ -1446,11 +1446,21 @@ const REPORT_BYTES: usize = 64 * 1024;
 /// suppresses reports (silent native codes); it never suppresses the write fact.
 #[derive(Default, PartialEq)]
 pub struct RejectionReports {
+    omit_serial_detail: bool,
     messages: Vec<String>,
     retained_bytes: usize,
 }
 
 impl RejectionReports {
+    /// Suppress a tolerated refusal's diagnostics while retaining its write fact.
+    #[cfg(feature = "serial-plans")]
+    pub fn tolerated_serial_refusal() -> Self {
+        Self {
+            omit_serial_detail: true,
+            ..Self::default()
+        }
+    }
+
     pub fn new(messages: Vec<String>) -> Result<Self, Error> {
         if messages.capacity() > REPORT_MESSAGES {
             return Err(Error::Capacity);
@@ -1471,6 +1481,7 @@ impl RejectionReports {
             return Err(Error::Capacity);
         }
         Ok(Self {
+            omit_serial_detail: false,
             messages,
             retained_bytes,
         })
@@ -2989,7 +3000,7 @@ impl CommandWrites {
                             let bytes = error.message.len()
                                 + error.venue_code.as_ref().map_or(0, String::len)
                                 + error.venue_message.as_deref().map_or(0, str::len);
-                            if !error.omit_serial_refusal_detail
+                            if !reports.omit_serial_detail
                                 && stream.retained_bytes + bytes <= evidence::RETAINED_TEXT_BYTES
                             {
                                 stream.retained_bytes += bytes;
