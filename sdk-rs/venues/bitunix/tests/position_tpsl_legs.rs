@@ -1031,6 +1031,10 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
     for (status, body) in [
         (
             200,
+            r#"{"code":0,"data":{"orderId":"pos-tpsl"},"msg":"Success"}"#,
+        ),
+        (
+            200,
             r#"{"code":0,"data":{"failureList":[["pos-tpsl","Order not found",20007]]}}"#,
         ),
         (200, r#"{"code":0,"data":{"orderId":"foreign"}}"#),

@@ -2159,6 +2159,22 @@ impl BitunixFutures {
         self.account.reask = false;
         self.account.reconcile = false;
     }
+    pub(crate) fn capture_cancel_prefix(
+        &self,
+        request: &Request,
+        evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
+    ) {
+        if request.step.path == CANCEL_ALL
+            && let Some(report) = self
+                .trading
+                .live
+                .get(&request.command)
+                .and_then(|live| live.job.cancel_report.as_ref())
+        {
+            evidence.write_plan(&report.journal);
+        }
+    }
+
     fn cancel_failure(&mut self, request: &Request, error: &VenueError) {
         let Some(report) = self
             .trading
@@ -2260,26 +2276,33 @@ impl BitunixFutures {
         self.advance(cx, command);
         true
     }
-    fn failure_continues(&self, request: &Request, status: u16) -> bool {
-        matches!(request.step.call, Call::Place { batch: true, .. })
-            || ((200..300).contains(&status)
-                && matches!(
-                    request.step.call,
-                    Call::Cancel {
-                        protection_order_id: None,
-                        ..
-                    }
-                )
-                && self.trading.live.get(&request.command).is_some_and(|live| {
-                    // A previously confirmed TP/SL cancel authorized this independent put-back.
-                    live.job.kept.is_some()
-                        && !live.job.steps.is_empty()
-                        && live
-                            .job
-                            .steps
-                            .iter()
-                            .all(|step| matches!(step.call, Call::Place { .. }))
-                }))
+    fn failure_continues(&mut self, request: &Request, status: u16) -> bool {
+        if matches!(request.step.call, Call::Place { batch: true, .. }) {
+            return true;
+        }
+        if !(200..300).contains(&status)
+            || !matches!(
+                request.step.call,
+                Call::Cancel {
+                    protection_order_id: None,
+                    ..
+                }
+            )
+        {
+            return false;
+        }
+        let Some(live) = self.trading.live.get_mut(&request.command) else {
+            return false;
+        };
+        if live.job.kept.is_none() {
+            return false;
+        }
+        // An earlier standalone cancel authorized its kept leg. Ordinary
+        // refusal cannot authorize queued attached replacements or other writes.
+        live.job.steps.retain(|step| {
+            matches!(step.call, Call::Place { .. }) && (step.path == FULL_TPSL || step.path == TPSL)
+        });
+        !live.job.steps.is_empty()
     }
 
     /// A call failed in transport; a released write is Unknown.
@@ -3057,6 +3080,24 @@ impl BitunixFutures {
             success_list: &'a serde_json::value::RawValue,
             #[serde(borrow, default = "empty_list")]
             failure_list: &'a serde_json::value::RawValue,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct CancelReceipt<'a> {
+            #[serde(borrow, deserialize_with = "crate::wire::text")]
+            order_id: Str<'a>,
+        }
+        if let Some(target) = protection_id
+            && data.trim_start().starts_with('{')
+            && serde_json::from_str::<CancelReceipt<'_>>(data)
+                .is_ok_and(|receipt| receipt.order_id == target)
+        {
+            // The documented singleton only acknowledges the request.
+            return self.unproven_cancel(
+                cx,
+                request,
+                "Bitunix acknowledged the cancellation request but didn’t confirm the cancellation",
+            );
         }
         let ack = match data.trim() {
             "null" => Some(Canceled {

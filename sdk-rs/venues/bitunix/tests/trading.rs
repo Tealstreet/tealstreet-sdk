@@ -1344,20 +1344,29 @@ fn a_stale_tpsl_does_not_abort_cancel_all() {
 #[test]
 fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
     const REFUSED: &str = r#"{"code":20003,"msg":"Sweep refused"}"#;
-    for (earlier_cancel, sweep_reply) in [
-        (false, REFUSED),
-        (true, REFUSED),
+    for (earlier_cancel, sweep_reply, status) in [
+        (false, REFUSED, 200),
+        (true, REFUSED, 200),
+        (true, r#"{"code":503,"msg":"Temporarily unavailable"}"#, 503),
         (
             true,
             r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[{"orderId":"protect","errorCode":20003}]}}"#,
+            200,
         ),
         (
             true,
             r#"{"code":0,"data":{"failureList":[{"orderId":"protect","errorCode":20003},{"orderId":"protect","errorCode":20007}]}}"#,
+            200,
         ),
         (
             true,
             r#"{"code":0,"data":{"orderId":"protect","errorCode":20003}}"#,
+            200,
+        ),
+        (
+            true,
+            r#"[0,"Success",{"successList":[{"orderId":"protect"}]}]"#,
+            200,
         ),
     ] {
         let (mut e, _) = startup();
@@ -1398,7 +1407,21 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
                 regular_accepted = true;
                 r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#
             };
-            reply(&mut e, request.id, response);
+            if status == 503 && request.url.ends_with("/trade/cancel_all_orders") {
+                e.handle(
+                    2.0,
+                    Event::HttpResponse {
+                        request: request.id,
+                        response: safe_cex_engine::Response {
+                            status,
+                            headers: "",
+                            body: response,
+                        },
+                    },
+                );
+            } else {
+                reply(&mut e, request.id, response);
+            }
             for action in safe_cex_engine::test_support::prepared_now(&mut e) {
                 match action {
                     Action::Notice(Notice::CommandFailed { command: 81, error }) => {
@@ -1423,11 +1446,14 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
                     .all(|id| !id.starts_with("protect"))
             );
             let elements = error.elements.expect("cancel outcomes");
-            assert!(elements.iter().any(|row| row.element.index == stop_index
-                && matches!(
-                    row.result,
-                    safe_cex_engine::write_plan::ElementResult::Unknown { .. }
-                )));
+            assert!(
+                status == 503
+                    || elements.iter().any(|row| row.element.index == stop_index
+                        && matches!(
+                            row.result,
+                            safe_cex_engine::write_plan::ElementResult::Unknown { .. }
+                        ))
+            );
             let applied: Vec<_> = elements
                 .iter()
                 .filter_map(|row| match &row.result {
