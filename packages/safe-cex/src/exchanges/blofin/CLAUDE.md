@@ -609,6 +609,12 @@ an auth failure — they are real rejections but not credential problems.
   native callers set `Options.broker_attribution` for the same policy. It applies
   to normal, trigger and protective placements, including replacements.
 - Format: `clientOrderId = "${BROKER_ID}${uuid}".slice(0, 32)`
+- **Per-account BrokerID (TEAL-634)**: `extra.blofinBrokerId` (1-32 ASCII
+  alphanumerics, else dropped) replaces `b3cdedc0a20880ba` in the payload
+  `brokerId` only, through the registry to `Options.broker_id`; the
+  `clientOrderId` prefix stays ours, because own-order recognition and Auto SL
+  ownership read it. Hosted accounts take it from init `blofinBrokerId`. NX sets it
+  from the referring affiliate's `blofin_broker_accounts` row.
 
 ## Tealstreet Proxy
 
