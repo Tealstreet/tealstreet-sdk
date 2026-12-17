@@ -1942,3 +1942,21 @@ latch decision. Refusal does not revoke a provider, stop a job or change a latch
 The guards add no export path or transfer capability advertisement. Planned-roll
 resident migration still requires the reviewed box-to-box protocol and router
 coordinator; these prerequisites alone do not make a resident survive a restart.
+
+### Create-only rebalance starts (TEAL-818)
+
+The local admin inventory advertises `rebalanceStartV1: true` and `bootId`.
+Each candidate without a drain returns a `rebalanceStartToken` bound to that
+user's current admission state. For this path, callers persist the selected
+mode, cap and `rebalanceAttempt: {bootId, startToken, attemptId}` before posting
+to `/admin/user-drain/start`. The attempt ID is caller generated. Use the same
+request on an uncertain response.
+
+Under the user admission lock, the start consumes the inventory token and
+creates a latch. A matching attempt replays the same latch with its current
+status. A different latch returns HTTP 409 `already-draining`, including an
+idle release latch. Changes to the cap or protection mode on a matching
+attempt return `attempt-mismatch`. A consumed or invalidated token returns
+`stale-start-token` if no latch can be replayed. A different boot returns
+`source-restarted`. Losing the original latch or source incarnation requires
+reconciling the pending move before starting a new attempt.

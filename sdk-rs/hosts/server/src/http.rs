@@ -311,6 +311,7 @@ struct UserDrainRequest {
     cap_ms: Option<u64>,
     #[serde(default)]
     protect_residents: bool,
+    rebalance_attempt: Option<crate::user_drain::RebalanceAttempt>,
 }
 
 struct Proof {
@@ -739,7 +740,11 @@ async fn admin_users(
         return StatusCode::FORBIDDEN.into_response();
     }
     match app.registry.user_drains.list() {
-        Ok(users) => axum::Json(users).into_response(),
+        Ok(mut users) => {
+            users["rebalanceStartV1"] = true.into();
+            users["bootId"] = app.registry.router_leases.boot_id().into();
+            axum::Json(users).into_response()
+        }
         Err(message) => (
             StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(json!({"error":message})),
@@ -814,6 +819,9 @@ async fn user_drain_force(
 
 async fn user_admin_action(app: Arc<App>, request: UserDrainRequest, action: &str) -> Response {
     let user = request.user_id.as_str();
+    if request.rebalance_attempt.is_some() && (action != "start" || request.drain_id.is_some()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     match action {
         "start" => {
             if *app.closing.borrow() {
@@ -827,17 +835,37 @@ async fn user_admin_action(app: Arc<App>, request: UserDrainRequest, action: &st
                 "admin user drain start user_tag={}",
                 crate::accounts::user_tag(user)
             ));
-            if request.protect_residents {
-                match app.registry.start_protected_user_drain(user, cap) {
-                    Ok(status) => axum::Json(status).into_response(),
-                    Err(reason) => (
-                        StatusCode::CONFLICT,
-                        axum::Json(json!({"released":false,"reason":reason})),
-                    )
-                        .into_response(),
+            let guarded = if let Some(attempt) = request.rebalance_attempt {
+                if [&attempt.boot_id, &attempt.start_token, &attempt.attempt_id]
+                    .iter()
+                    .any(|id| {
+                        id.is_empty()
+                            || id.len() > 64
+                            || !id
+                                .bytes()
+                                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+                    })
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
                 }
+                app.registry.start_rebalance_user_drain(
+                    user,
+                    cap,
+                    request.protect_residents,
+                    attempt,
+                )
+            } else if request.protect_residents {
+                app.registry.start_protected_user_drain(user, cap)
             } else {
-                axum::Json(app.registry.start_user_drain(user, cap)).into_response()
+                return axum::Json(app.registry.start_user_drain(user, cap)).into_response();
+            };
+            match guarded {
+                Ok(status) => axum::Json(status).into_response(),
+                Err(reason) => (
+                    StatusCode::CONFLICT,
+                    axum::Json(json!({"released":false,"reason":reason})),
+                )
+                    .into_response(),
             }
         }
         "cancel" => {

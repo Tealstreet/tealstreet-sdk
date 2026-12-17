@@ -54,7 +54,16 @@ struct Drain {
     forcing: bool,
     forced: bool,
     protect_residents: bool,
+    rebalance_attempt: Option<RebalanceAttempt>,
     idle: Option<IdleRelease>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RebalanceAttempt {
+    pub boot_id: String,
+    pub start_token: String,
+    pub attempt_id: String,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -122,6 +131,7 @@ pub(crate) struct Activity {
     sockets: usize,
     tracked: Vec<Tracked>,
     spent_requests: VecDeque<SpentRequest>,
+    rebalance_start_token: Option<String>,
 }
 
 pub struct User {
@@ -191,6 +201,10 @@ impl User {
     fn snapshot(&self) -> Value {
         let mut state = self.state.lock().unwrap();
         expire_idle(&mut state);
+        Self::snapshot_state(&mut state)
+    }
+
+    fn snapshot_state(state: &mut Activity) -> Value {
         let mut jobs = Vec::new();
         let mut pending = 0;
         state
@@ -396,6 +410,7 @@ impl Users {
             forcing: false,
             forced: false,
             protect_residents: false,
+            rebalance_attempt: None,
             idle: Some(IdleRelease {
                 purpose,
                 request_id: request.into(),
@@ -408,6 +423,7 @@ impl Users {
         };
         let proof = idle_proof(user, &drain, drain.idle.as_ref().unwrap());
         let id = drain.id.clone();
+        state.rebalance_start_token = None;
         state.drain = Some(drain);
         drop(state);
         let entry = Arc::downgrade(&entry);
@@ -459,6 +475,7 @@ impl Users {
             }
             // Explicit operator takeover retains the request history but never expires.
             retire_idle(&mut state);
+            state.rebalance_start_token = None;
             let drain = state.drain.get_or_insert_with(|| Drain {
                 id: crate::accounts::resume_id(),
                 started: Instant::now(),
@@ -468,11 +485,61 @@ impl Users {
                 forcing: false,
                 forced: false,
                 protect_residents,
+                rebalance_attempt: None,
                 idle: None,
             });
             drain.protect_residents |= protect_residents;
         }
         Ok(self.status(user))
+    }
+
+    pub(crate) fn start_rebalance(
+        &self,
+        user: &str,
+        cap_ms: u64,
+        protect_residents: bool,
+        attempt: RebalanceAttempt,
+        has_retained_resident: impl FnOnce() -> bool,
+    ) -> Result<Value, &'static str> {
+        let entry = self.get(user);
+        let mut state = entry.state.lock().unwrap();
+        expire_idle(&mut state);
+        if let Some(drain) = &state.drain {
+            if drain.rebalance_attempt.as_ref() != Some(&attempt) {
+                return Err("already-draining");
+            }
+            if drain.protect_residents != protect_residents || drain.cap_ms != cap_ms {
+                return Err("attempt-mismatch");
+            }
+        } else {
+            if state.rebalance_start_token.as_deref() != Some(&attempt.start_token) {
+                return Err("stale-start-token");
+            }
+            if protect_residents {
+                if has_retained_resident() {
+                    return Err("delegated-resident");
+                }
+                if state.sockets > 0 {
+                    return Err("live-socket");
+                }
+            }
+            state.rebalance_start_token = None;
+            state.drain = Some(Drain {
+                id: crate::accounts::resume_id(),
+                started: Instant::now(),
+                cap_ms,
+                capped: false,
+                ready: false,
+                forcing: false,
+                forced: false,
+                protect_residents,
+                rebalance_attempt: Some(attempt),
+                idle: None,
+            });
+        }
+        let mut status = User::snapshot_state(&mut state);
+        status["userTag"] = crate::accounts::user_tag(user).into();
+        Ok(status)
     }
 
     pub fn status(&self, user: &str) -> Value {
@@ -570,22 +637,30 @@ impl Users {
         }
         let mut users = Vec::new();
         for (id, entry) in entries {
-            let summary = entry.snapshot();
-            if summary["liveSockets"] == 0
-                && summary["drainId"].is_null()
-                && !entry
-                    .state
-                    .lock()
-                    .unwrap()
-                    .tracked
-                    .iter()
-                    .any(|a| a.running.strong_count() > 0)
-            {
+            let mut state = entry.state.lock().unwrap();
+            expire_idle(&mut state);
+            let mut summary = User::snapshot_state(&mut state);
+            if state.sockets == 0 && state.drain.is_none() && state.tracked.is_empty() {
                 continue;
             }
-            users.push(json!({"userId":id,"userTag":crate::accounts::user_tag(&id),"liveSockets":summary["liveSockets"],
+            let user_tag = crate::accounts::user_tag(&id);
+            summary["userTag"] = user_tag.clone().into();
+            let token = if state.drain.is_none() {
+                Some(
+                    state
+                        .rebalance_start_token
+                        .get_or_insert_with(crate::accounts::resume_id)
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            users.push(
+                json!({"userId":id,"userTag":user_tag,"liveSockets":summary["liveSockets"],
                 "hasRunningAlgo":summary["hasRunningAlgo"],"runningJobs":summary["runningJobs"],
-                "drain":if summary["drainId"].is_null() {Value::Null} else {self.status(&id)}}));
+                "rebalanceStartToken":token,
+                "drain":if state.drain.is_none() {Value::Null} else {summary}}),
+            );
         }
         users.sort_by(|a, b| {
             a["userTag"]
@@ -1564,6 +1639,86 @@ mod tests {
 #[cfg(test)]
 mod resident_movement_guard_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rebalance_start_refuses_foreign_and_idle_latches_after_inventory() {
+        for idle in [false, true] {
+            let users = Users::default();
+            let socket = users.reserve_socket("fixture").unwrap();
+            let list = users.list().unwrap();
+            let token = list["users"][0]["rebalanceStartToken"].as_str().unwrap();
+            drop(socket);
+            let foreign = if idle {
+                users
+                    .idle_release("fixture", "foreign", Duration::from_secs(20))
+                    .unwrap()
+            } else {
+                users.start("fixture", DEFAULT_CAP_MS)
+            };
+            let attempt = RebalanceAttempt {
+                boot_id: "boot".into(),
+                start_token: token.into(),
+                attempt_id: "attempt".into(),
+            };
+            assert_eq!(
+                users.start_rebalance("fixture", DEFAULT_CAP_MS, false, attempt, || false),
+                Err("already-draining")
+            );
+            assert_eq!(users.status("fixture")["drainId"], foreign["drainId"]);
+            if idle {
+                assert_eq!(
+                    users
+                        .idle_release("fixture", "foreign", Duration::from_secs(20))
+                        .unwrap(),
+                    foreign
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rebalance_start_replays_only_the_same_intent_and_cannot_recreate_after_cancel() {
+        let users = Users::default();
+        let socket = users.reserve_socket("fixture").unwrap();
+        let list = users.list().unwrap();
+        let token = list["users"][0]["rebalanceStartToken"].as_str().unwrap();
+        drop(socket);
+        let start = |id: &str, cap, protect| {
+            users.start_rebalance(
+                "fixture",
+                cap,
+                protect,
+                RebalanceAttempt {
+                    boot_id: "boot".into(),
+                    start_token: token.into(),
+                    attempt_id: id.into(),
+                },
+                || false,
+            )
+        };
+        let started = start("attempt", DEFAULT_CAP_MS, true).unwrap();
+        assert_eq!(
+            start("attempt", DEFAULT_CAP_MS, true).unwrap()["drainId"],
+            started["drainId"]
+        );
+        assert_eq!(
+            start("another-attempt", DEFAULT_CAP_MS, true),
+            Err("already-draining")
+        );
+        assert_eq!(
+            start("attempt", DEFAULT_CAP_MS, false),
+            Err("attempt-mismatch")
+        );
+        assert_eq!(
+            start("attempt", DEFAULT_CAP_MS + 1, true),
+            Err("attempt-mismatch")
+        );
+        assert!(users.cancel("fixture", started["drainId"].as_str().unwrap()));
+        assert_eq!(
+            start("attempt", DEFAULT_CAP_MS, true),
+            Err("stale-start-token")
+        );
+    }
 
     #[tokio::test]
     async fn idle_release_proof_replays_only_for_its_original_purpose() {
