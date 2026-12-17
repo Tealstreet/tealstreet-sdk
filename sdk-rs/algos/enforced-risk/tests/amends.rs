@@ -101,3 +101,202 @@ fn larger_entry_is_capped_and_smaller_same_terms_pass_without_positions() {
         );
     }
 }
+
+fn reflected(side: PositionSide, price: f64) -> f64 {
+    if side == PositionSide::Long {
+        price
+    } else {
+        200.0 - price
+    }
+}
+
+type StopTerms<'a> = (&'a str, f64, f64, Option<f64>);
+type EntryTerms<'a> = (&'a str, f64, f64, Option<f64>);
+
+fn reservation_book(
+    side: PositionSide,
+    stops: &[StopTerms<'_>],
+    entries: &[EntryTerms<'_>],
+    max: f64,
+) -> Book {
+    let mut book = book(side, false);
+    book.ctx.market.precision.amount = 0.5;
+    book.lot_step = Some(0.5);
+    book.policy = serde_json::from_value(
+        json!({"kind":"enforced","maxLoss":{"kind":"amount","value":max},"bufferBps":0}),
+    )
+    .unwrap();
+    let entry_side = if side == PositionSide::Long {
+        OrderSide::Buy
+    } else {
+        OrderSide::Sell
+    };
+    let exit_side = if side == PositionSide::Long {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    book.orders = stops.iter().map(|(id, price, size, limit)| Rc::new(serde_json::from_value(json!({"id":id,"status":"open","symbol":"SYM","type":"stop_market","side":exit_side,"price":reflected(side,*price),"amount":size,"filled":0,"remaining":size,"reduceOnly":true,"lastUpdate":0,"extra":{"conditionalOrderPrice":limit.map(|limit|reflected(side,limit))}})).unwrap())).collect();
+    book.extra_entries = Some(entries.iter().map(|(id,price,size,stop)| Rc::new(serde_json::from_value(json!({"id":id,"side":entry_side,"price":reflected(side,*price),"nativeSize":size,"marketFilled":false,"stop":stop.map(|stop|reflected(side,stop))})).unwrap())).collect());
+    book
+}
+
+#[test]
+fn teal_695_known_single_term_closers_pass_without_a_snap() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        for (stops, entries, from, to) in [
+            (
+                vec![("edit", 70.0, 2.0, None)],
+                vec![("entry", 85.0, 0.5, Some(60.0))],
+                70.0,
+                85.0,
+            ),
+            (
+                vec![("edit", 75.0, 2.0, None), ("far", 60.0, 0.0, None)],
+                vec![
+                    ("bracketed", 90.0, 0.5, Some(60.0)),
+                    ("bare", 95.0, 0.5, None),
+                ],
+                75.0,
+                95.0,
+            ),
+        ] {
+            let book = reservation_book(side, &stops, &entries, 5.0);
+            let edit = StopEdit {
+                order_id: "edit".into(),
+                from_price: reflected(side, from),
+                to_price: reflected(side, to),
+                from_native_size: None,
+                to_native_size: None,
+                reduce_only: Some(true),
+            };
+            for mode in [AmendMode::Refuse, AmendMode::Snap] {
+                let decision = decide_stop_edit(&book, side, &edit, mode);
+                assert!(
+                    matches!(
+                        decision,
+                        StopEditDecision::Allow(StopEditAllow { warning: None })
+                    ),
+                    "{side:?}: {decision:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn teal_695_rule_b_crossing_requires_indivisible_fills_and_no_strand() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        for (bracket, size, allowed) in [
+            (Some(80.0), 0.5, true),
+            (None, 0.5, false),
+            (Some(80.0), 1.0, false),
+        ] {
+            let mut book = reservation_book(
+                side,
+                &[("immediate", 101.0, 0.0, None), ("edit", 90.0, 0.0, None)],
+                &[],
+                20.0,
+            );
+            let entry_side = if side == PositionSide::Long {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            book.orders.push(Rc::new(serde_json::from_value(json!({"id":"entry","status":"open","symbol":"SYM","type":"limit","side":entry_side,"price":reflected(side,95.0),"amount":0.5,"filled":0,"remaining":0.5,"reduceOnly":false,"lastUpdate":0,"stopLoss":bracket.map(|price|reflected(side,price))})).unwrap()));
+            book.bracket_stop_of = Some(Rc::new(move |_| {
+                Some(bracket.map(|price| reflected(side, price)))
+            }));
+            book.extra_entries=Some(vec![Rc::new(serde_json::from_value(json!({"side":entry_side,"price":100,"nativeSize":size,"marketFilled":true,"stop":null})).unwrap())]);
+            let edit = StopEdit {
+                order_id: "edit".into(),
+                from_price: reflected(side, 90.0),
+                to_price: reflected(side, 96.0),
+                from_native_size: None,
+                to_native_size: None,
+                reduce_only: Some(true),
+            };
+            let decision = decide_stop_edit(&book, side, &edit, AmendMode::Refuse);
+            assert_eq!(
+                matches!(decision, StopEditDecision::Allow(_)),
+                allowed,
+                "{side:?}: {decision:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn teal_695_uncertain_terms_and_duplicate_sends_do_not_gain_admission() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let base = reservation_book(
+            side,
+            &[("edit", 70.0, 2.0, None)],
+            &[("entry", 85.0, 0.5, Some(60.0))],
+            5.0,
+        );
+        let entry = base.extra_entries.as_ref().unwrap()[0].as_ref().clone();
+        let edit = StopEdit {
+            order_id: "edit".into(),
+            from_price: reflected(side, 70.0),
+            to_price: reflected(side, 85.0),
+            from_native_size: None,
+            to_native_size: None,
+            reduce_only: Some(true),
+        };
+        for uncertain in [
+            WorkingEntry {
+                alternate_terms: true,
+                ..entry.clone()
+            },
+            WorkingEntry {
+                latest_rest: Some(reflected(side, 80.0)),
+                ..entry.clone()
+            },
+            WorkingEntry {
+                worst_fill: Some(Fill {
+                    price: reflected(side, 90.0),
+                    market_filled: false,
+                }),
+                ..entry.clone()
+            },
+            WorkingEntry {
+                bracket_unread: true,
+                ..entry.clone()
+            },
+            WorkingEntry {
+                stop: Some(None),
+                ..entry.clone()
+            },
+        ] {
+            let book = Book {
+                extra_entries: Some(vec![Rc::new(uncertain)]),
+                ..base.clone()
+            };
+            assert!(!matches!(
+                decide_stop_edit(&book, side, &edit, AmendMode::Refuse),
+                StopEditDecision::Allow(_)
+            ));
+        }
+        let duplicate = Book {
+            extra_entries: Some(vec![
+                Rc::new(entry.clone()),
+                Rc::new(WorkingEntry {
+                    id: Some("other".into()),
+                    ..entry
+                }),
+            ]),
+            reservation_of: Some(Rc::new(|_| {
+                Some(ReservationRef {
+                    send_id: "same-send".into(),
+                    order_id: None,
+                })
+            })),
+            ..base
+        };
+        assert!(!matches!(
+            decide_stop_edit(&duplicate, side, &edit, AmendMode::Refuse),
+            StopEditDecision::Allow(_)
+        ));
+    }
+}
