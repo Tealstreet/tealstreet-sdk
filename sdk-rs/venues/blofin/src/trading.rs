@@ -5484,7 +5484,7 @@ impl Blofin {
                         // The ACK's explicit caller confirms an untagged target's first attribution.
                         let first_caller = |store: &safe_cex_engine::Store, id: &str| {
                             let order = store.order(id)?.client_order_id.as_deref()?;
-                            (matches!(request.cancel_clients.get(id), Some(None))
+                            (request.cancel_clients.get(id) == Some(&None)
                                 && order == &*row.client_order_id)
                                 .then(|| order.to_owned())
                         };
