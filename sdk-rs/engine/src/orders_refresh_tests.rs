@@ -493,7 +493,7 @@ fn a_late_released_symbol_read_does_not_answer_another_symbols_ask() {
             OrderReadScope::Symbols(&["BTC"]),
             Some(&[]),
             &[],
-            |_| 0
+            &|_| 0
         ),
         None
     );
@@ -544,9 +544,9 @@ fn an_interleaved_mutation_keeps_the_account_census_owed() {
         key: "inverse",
         account,
     };
-    assert_eq!(refresh.landed(2, 1., linear, Some(&[]), &[], |_| 0), None);
+    assert_eq!(refresh.landed(2, 1., linear, Some(&[]), &[], &|_| 0), None);
     assert_eq!(
-        refresh.landed(2, 2., inverse, Some(&[]), &[], |_| 1),
+        refresh.landed(2, 2., inverse, Some(&[]), &[], &|_| 1),
         Some((None, 1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
     );
     assert!(refresh.pending.is_some());
@@ -554,11 +554,11 @@ fn an_interleaved_mutation_keeps_the_account_census_owed() {
     refresh.demand(3, None, retry);
     assert_eq!(refresh.start(retry), Some(None));
     assert_eq!(
-        refresh.landed(3, retry, linear, Some(&[]), &[], |_| 1),
+        refresh.landed(3, retry, linear, Some(&[]), &[], &|_| 1),
         None
     );
     assert_eq!(
-        refresh.landed(3, retry, inverse, Some(&[]), &[], |_| 2),
+        refresh.landed(3, retry, inverse, Some(&[]), &[], &|_| 2),
         None
     );
     assert!(
@@ -581,7 +581,7 @@ fn a_mutated_symbol_is_owed_without_retrying_the_other_symbol() {
             OrderReadScope::Symbols(&["BTC"]),
             Some(&[]),
             &[],
-            |_| 0
+            &|_| 0
         ),
         None
     );
@@ -592,7 +592,7 @@ fn a_mutated_symbol_is_owed_without_retrying_the_other_symbol() {
             OrderReadScope::Symbols(&["ETH"]),
             Some(&[]),
             &[],
-            |_| 1
+            &|_| 1
         ),
         Some((
             Some(vec!["BTC".into()]),
@@ -616,9 +616,9 @@ fn a_partial_account_refusal_leaves_the_requested_symbol_owed() {
         key: "inverse",
         account,
     };
-    assert_eq!(refresh.landed(1, 1., linear, Some(&[]), &[], |_| 0), None);
+    assert_eq!(refresh.landed(1, 1., linear, Some(&[]), &[], &|_| 0), None);
     assert_eq!(
-        refresh.landed(1, 2., inverse, Some(&["ETH".into()]), &[], |_| 0),
+        refresh.landed(1, 2., inverse, Some(&["ETH".into()]), &[], &|_| 0),
         Some((Some(asked), 1. + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
     );
 }
@@ -634,11 +634,16 @@ fn repeated_explicit_census_refusals_retry_only_once() {
             key: "all",
             account: &["all"],
         };
-        let (owed, retry) = refresh.landed(1, 1., account, refused, &[], |_| 0).unwrap();
+        let (owed, retry) = refresh
+            .landed(1, 1., account, refused, &[], &|_| 0)
+            .unwrap();
         assert_eq!(owed, asked);
         refresh.demand(2, owed, retry);
         assert_eq!(refresh.start(retry), Some(asked));
-        assert_eq!(refresh.landed(2, retry, account, refused, &[], |_| 0), None);
+        assert_eq!(
+            refresh.landed(2, retry, account, refused, &[], &|_| 0),
+            None
+        );
         assert!(refresh.start(retry + 10_000.).is_none());
     }
 }
@@ -653,12 +658,12 @@ fn an_older_refusal_keeps_a_newer_asks_retry_available() {
     refresh.ask(1, btc.clone());
     assert_eq!(refresh.start(0.), Some(btc.clone()));
     refresh.ask(2, eth.clone());
-    let (owed, retry) = refresh.landed(1, 1., btc_scope, None, &[], |_| 0).unwrap();
+    let (owed, retry) = refresh.landed(1, 1., btc_scope, None, &[], &|_| 0).unwrap();
     assert_eq!(owed, btc);
     refresh.demand(3, owed, retry);
     assert_eq!(refresh.start(2.), Some(eth.clone()));
     let (owed, retry) = refresh
-        .landed(3, 2., eth_scope, Some(&[]), &["ETH".to_owned()], |_| 0)
+        .landed(3, 2., eth_scope, Some(&[]), &["ETH".to_owned()], &|_| 0)
         .unwrap();
     assert_eq!(owed, eth);
     refresh.demand(4, owed, retry);
@@ -666,8 +671,8 @@ fn an_older_refusal_keeps_a_newer_asks_retry_available() {
         refresh.start(retry),
         Some(Some(vec!["BTC".into(), "ETH".into()]))
     );
-    assert_eq!(refresh.landed(4, retry, btc_scope, None, &[], |_| 0), None);
-    assert_eq!(refresh.landed(4, retry, eth_scope, None, &[], |_| 0), None);
+    assert_eq!(refresh.landed(4, retry, btc_scope, None, &[], &|_| 0), None);
+    assert_eq!(refresh.landed(4, retry, eth_scope, None, &[], &|_| 0), None);
     assert!(refresh.start(retry + 10_000.).is_none());
 }
 
@@ -680,13 +685,27 @@ fn due_symbol_retry_runs_before_disjoint_fresh_work() {
     refresh.ask(2, eth.clone());
     assert_eq!(refresh.start(100.), Some(btc));
     assert_eq!(
-        refresh.landed(2, 100., OrderReadScope::Symbols(&["BTC"]), None, &[], |_| 0),
+        refresh.landed(
+            2,
+            100.,
+            OrderReadScope::Symbols(&["BTC"]),
+            None,
+            &[],
+            &|_| 0
+        ),
         None
     );
     assert_eq!(refresh.start(101.), Some(eth));
     assert!(
         refresh
-            .landed(2, 101., OrderReadScope::Symbols(&["ETH"]), None, &[], |_| 0)
+            .landed(
+                2,
+                101.,
+                OrderReadScope::Symbols(&["ETH"]),
+                None,
+                &[],
+                &|_| 0
+            )
             .is_some()
     );
 }
@@ -706,7 +725,7 @@ fn disjoint_refusal_does_not_postpone_an_already_due_retry() {
             OrderReadScope::Symbols(&["BTC"]),
             Some(&[]),
             &[],
-            |_| 0
+            &|_| 0
         ),
         None
     );
@@ -728,11 +747,36 @@ fn a_partial_symbol_refusal_retries_only_the_unproven_symbol() {
             OrderReadScope::Symbols(&["BTC", "ETH"]),
             Some(&[]),
             &["ETH".into()],
-            |_| 0,
+            &|_| 0,
         )
         .unwrap();
     assert_eq!(owed, eth);
     refresh.demand(1, owed, retry_at);
     refresh.ask(2, btc.clone());
     assert_eq!(refresh.start(2.), Some(btc));
+}
+
+#[test]
+fn a_partial_symbol_timeout_preserves_its_accepted_cover() {
+    let mut refresh = super::OrdersRefresh::default();
+    let btc = OrderReadScope::Symbols(&["BTC"]);
+    refresh.ask(1, Some(vec!["BTC".into(), "ETH".into()]));
+    refresh.start(0.);
+    assert_eq!(refresh.landed(1, 1., btc, Some(&[]), &[], &|_| 1), None);
+    let deadline = refresh.deadline().unwrap();
+    refresh.expire(deadline, &|_| 1);
+    assert_eq!(refresh.start(deadline), Some(Some(vec!["ETH".into()])));
+}
+
+#[test]
+fn a_later_clean_commit_replaces_the_symbols_earlier_refusal() {
+    let mut refresh = super::OrdersRefresh::default();
+    let btc = OrderReadScope::Symbols(&["BTC"]);
+    let eth = OrderReadScope::Symbols(&["ETH"]);
+    refresh.ask(1, Some(vec!["BTC".into(), "ETH".into()]));
+    refresh.start(0.);
+    assert_eq!(refresh.landed(1, 1., btc, None, &[], &|_| 1), None);
+    assert_eq!(refresh.landed(1, 2., btc, Some(&[]), &[], &|_| 2), None);
+    assert_eq!(refresh.landed(1, 3., eth, Some(&[]), &[], &|_| 2), None);
+    assert!(refresh.start(10_000.).is_none());
 }

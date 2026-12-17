@@ -1908,7 +1908,7 @@ struct RefreshRead {
     /// read lands only once every key has.
     keys: Vec<String>,
     mutation_at_first_commit: Option<u64>,
-    symbols: Vec<(String, u64)>,
+    symbols: Vec<(String, Option<u64>)>,
     /// Symbols a commit refused (the stream changed them after the release);
     /// `refused_all` when a whole scope was refused.
     refused: Vec<String>,
@@ -1918,6 +1918,21 @@ struct RefreshRead {
     /// complete read is only as new as its oldest part (H3).
     sent: f64,
     released: u64,
+}
+
+#[cfg(feature = "order-locks")]
+impl RefreshRead {
+    fn owed_symbols(&self, revision: &dyn Fn(Option<&str>) -> u64) -> Vec<String> {
+        self.scope
+            .iter()
+            .flatten()
+            .filter(|symbol| {
+                let covered = self.symbols.iter().find(|(name, _)| name == *symbol);
+                covered.and_then(|(_, commit)| *commit) != Some(revision(Some(symbol)))
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 #[cfg(feature = "order-locks")]
@@ -2002,6 +2017,7 @@ impl OrdersRefresh {
     /// One commit of a read released at `epoch` (and `sent`) landed. Once the
     /// read out has landed whole, it answers every ask opened by its release
     /// but for the symbols it refused: the scope still owed, and when.
+    #[inline(never)]
     fn landed(
         &mut self,
         epoch: u64,
@@ -2009,7 +2025,7 @@ impl OrdersRefresh {
         scope: crate::order_read_cover::OrderReadScope<'_>,
         refused: Option<&[String]>,
         unproven: &[String],
-        revision: impl Fn(Option<&str>) -> u64,
+        revision: &dyn Fn(Option<&str>) -> u64,
     ) -> Option<(Option<Vec<String>>, f64)> {
         use crate::order_read_cover::OrderReadScope;
         let read = self.in_flight.as_mut().filter(|read| read.epoch <= epoch)?;
@@ -2022,12 +2038,14 @@ impl OrdersRefresh {
                 return None;
             }
             for &symbol in symbols {
-                if !read.symbols.iter().any(|(landed, _)| landed == symbol) {
-                    read.symbols
-                        .push((symbol.to_owned(), revision(Some(symbol))));
-                }
-                if refused.is_none() || unproven.iter().any(|row| row.is_empty() || row == symbol) {
-                    read.refused.push(symbol.to_owned());
+                let accepted = refused.is_some_and(|rows| !rows.iter().any(|row| row == symbol))
+                    && !unproven.iter().any(|row| row.is_empty() || row == symbol);
+                let revision = accepted.then(|| revision(Some(symbol)));
+                if let Some((_, latest)) = read.symbols.iter_mut().find(|(name, _)| name == symbol)
+                {
+                    *latest = revision;
+                } else {
+                    read.symbols.push((symbol.to_owned(), revision));
                 }
             }
         }
@@ -2037,10 +2055,7 @@ impl OrdersRefresh {
             let first_mutation = *read.mutation_at_first_commit.get_or_insert(last_mutation);
             read.refused_all |= first_mutation != last_mutation || refused.is_none();
             read.unproven |= !unproven.is_empty();
-        }
-        match refused {
-            None => {}
-            Some(refused) => {
+            if let Some(refused) = refused {
                 for symbol in refused {
                     if !read.refused.contains(symbol) {
                         read.refused.push(symbol.clone());
@@ -2070,16 +2085,15 @@ impl OrdersRefresh {
         {
             return None;
         }
-        let mut read = self.in_flight.take().expect("checked above");
-        if !account_landed {
-            read.refused.extend(
-                read.symbols
-                    .iter()
-                    .filter(|(symbol, committed)| revision(Some(symbol)) != *committed)
-                    .map(|(symbol, _)| symbol.clone()),
-            );
-        }
-        let clean = !read.unproven && !read.refused_all && read.refused.is_empty();
+        let read = self.in_flight.take().expect("checked above");
+        let owed = if account_landed {
+            (read.unproven || read.refused_all || !read.refused.is_empty())
+                .then(|| read.scope.clone())
+        } else {
+            let symbols = read.owed_symbols(revision);
+            (!symbols.is_empty()).then_some(Some(symbols))
+        };
+        let clean = owed.is_none();
         if clean
             && self.pending.as_ref().is_some_and(|(asked, pending)| {
                 *asked <= read.released
@@ -2096,30 +2110,12 @@ impl OrdersRefresh {
         if read.retried {
             return None;
         }
-        let scope = read.scope;
-        let owed =
-            if read.refused_all || read.unproven || (account_landed && !read.refused.is_empty()) {
-                scope
-            } else {
-                let owed: Vec<String> = match &scope {
-                    None => read.refused,
-                    Some(asked) => asked
-                        .iter()
-                        .filter(|symbol| read.refused.contains(symbol))
-                        .cloned()
-                        .collect(),
-                };
-                if owed.is_empty() {
-                    return None;
-                }
-                Some(owed)
-            };
-        Some((owed, read.sent + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
+        Some((owed?, read.sent + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
     }
 
     /// A read out past its deadline frees its slot: its asks wait again, to
     /// be re-read once; after that only a new ask starts another.
-    fn expire(&mut self, now: f64) {
+    fn expire(&mut self, now: f64, revision: &dyn Fn(Option<&str>) -> u64) {
         if self
             .in_flight
             .as_ref()
@@ -2129,7 +2125,10 @@ impl OrdersRefresh {
         }
         let read = self.in_flight.take().expect("checked above");
         if !read.retried {
-            self.demand(read.epoch, read.scope, f64::NEG_INFINITY);
+            let scope = read.scope.as_ref().map(|_| read.owed_symbols(revision));
+            if scope.as_ref().is_none_or(|symbols| !symbols.is_empty()) {
+                self.demand(read.epoch, scope, f64::NEG_INFINITY);
+            }
         }
     }
 
@@ -3918,7 +3917,7 @@ impl<P> Cx<'_, P> {
         let core = &mut self.io.core;
         if let Some((owed, not_before)) =
             core.orders_refresh
-                .landed(read.epoch, read.sent, scope, refused, unproven, |symbol| {
+                .landed(read.epoch, read.sent, scope, refused, unproven, &|symbol| {
                     self.store.orders_coverage_revision(symbol)
                 })
         {
@@ -7963,7 +7962,7 @@ impl<V: Venue> Engine<V> {
         // A refresh read that never landed frees its slot; its asks retry once.
         // A refused read's follow-up starts once its time comes.
         let refresh = &mut self.io.core.orders_refresh;
-        refresh.expire(now);
+        refresh.expire(now, &|symbol| self.store.orders_coverage_revision(symbol));
         if let Some(scope) = refresh.start(now) {
             self.io.queue_reconcile(scope, now);
         }
