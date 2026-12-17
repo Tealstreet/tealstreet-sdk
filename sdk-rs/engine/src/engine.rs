@@ -662,6 +662,10 @@ pub enum VenueAction {
     /// (`None`: the account) until a read sent after this ask lands
     /// (docs/plans/RUST_FRAME_FED_READ_COVER.md §5.2).
     RefreshOrders { symbols: Option<Vec<String>> },
+    RefreshOrdersWithToken {
+        symbols: Option<Vec<String>>,
+        token: String,
+    },
     /// Register native identities for the next source census; never cancels or seals a write.
     #[cfg(feature = "command-bitget")]
     RegisterCancelChecks {
@@ -7148,15 +7152,25 @@ impl<V: Venue> Engine<V> {
             }
             Event::Command(Command::Venue {
                 command,
-                action: VenueAction::RefreshOrders { symbols: _symbols },
+                action:
+                    _action @ (VenueAction::RefreshOrders { .. }
+                    | VenueAction::RefreshOrdersWithToken { .. }),
             }) => {
                 // Every ask opens a newer epoch, so only a read released after
                 // it answers it; one read in flight at a time (H3, H7).
                 #[cfg(feature = "order-locks")]
                 if !cx.io.core.frame_fed && self.venue.refreshes_orders() {
                     let epoch = cx.io.core.order_locks.advance();
+                    let symbols = match _action {
+                        VenueAction::RefreshOrdersWithToken { symbols, token } => {
+                            cx.store.set_orders_read_token(epoch, token);
+                            symbols
+                        }
+                        VenueAction::RefreshOrders { symbols } => symbols,
+                        _ => unreachable!(),
+                    };
                     let refresh = &mut cx.io.core.orders_refresh;
-                    refresh.ask(epoch, _symbols);
+                    refresh.ask(epoch, symbols);
                     if let Some(scope) = refresh.start(now) {
                         cx.io.queue_reconcile(scope, now);
                     }

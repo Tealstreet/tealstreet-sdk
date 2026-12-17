@@ -38,6 +38,7 @@ export const SECTION = {
   MANAGED_ORDERS: 33,
   PUBLIC_MESSAGE_HANDLER_STATS: 34,
   REQUEST_STATS: 35,
+  ORDERS_READ_TOKEN: 36,
 };
 
 export const NONE = 0xffffffff;
@@ -50,7 +51,7 @@ export const TICKER_FIELDS = [
 const LEGACY_TICKER_FIELDS = TICKER_FIELDS.slice(0, 11);
 const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
 // ORDERS_READ is read leniently, as in the Rust ingest: another revision is absent, not a frame error.
-const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ));
+const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ && kind !== SECTION.ORDERS_READ_TOKEN));
 /** Native-store sections a negotiated client may receive as revision-2 patches (TEAL-406). */
 const DELTA_SECTIONS = new Set([SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
 export const NATIVE_DELTA_REVISION = 2;
@@ -722,6 +723,30 @@ export class Frame {
       if (!symbols.has(symbol)) symbols.set(symbol, sent);
     }
     return { account: Number.isNaN(account) ? undefined : account, symbols };
+  }
+
+  /** A causal cover carried beside ORDERS. */
+  ordersReadToken() {
+    const section = this.first(SECTION.ORDERS_READ_TOKEN);
+    if (!section || section.revision !== 0 || section.length < 16) return undefined;
+    const { view } = this;
+    const { offset } = section;
+    const account = view.getUint32(offset + 4, true);
+    const count = view.getUint32(offset + 8, true);
+    if (account > 1 || count > (section.length - 12) / 4 || align8(12 + count * 4) !== section.length) return undefined;
+    try {
+      const token = this.string(view.getUint32(offset, true));
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[0-9a-f]{12}$/.test(token)) return undefined;
+      const symbols = new Set();
+      for (let i = 0; i < count; i++) {
+        const symbol = this.string(view.getUint32(offset + 12 + i * 4, true));
+        if (!symbol) return undefined;
+        symbols.add(symbol);
+      }
+      return { token, account: account === 1, symbols };
+    } catch {
+      return undefined;
+    }
   }
 
   /** Markets, replacing any earlier table: row i is market index i. */

@@ -140,6 +140,7 @@ enum CommandIn {
     RefreshOrders {
         command: u32,
         symbols: Option<Vec<String>>,
+        read_token: Option<String>,
     },
     #[cfg(feature = "command-bitget")]
     RegisterCancelChecks {
@@ -505,6 +506,8 @@ struct RefreshSettingsIn {
 #[serde(expecting = "struct variant CommandIn::RefreshOrders with 2 elements")]
 struct RefreshOrdersIn {
     command: u32,
+    #[serde(default, rename = "readToken")]
+    read_token: Option<String>,
     #[serde(default)]
     symbols: Option<Vec<String>>,
 }
@@ -842,8 +845,16 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             CommandIn::RefreshSettings { command, symbol }
         }
         Op::RefreshOrders => {
-            let RefreshOrdersIn { command, symbols } = payload(json)?;
-            CommandIn::RefreshOrders { command, symbols }
+            let RefreshOrdersIn {
+                command,
+                symbols,
+                read_token,
+            } = payload(json)?;
+            CommandIn::RefreshOrders {
+                command,
+                symbols,
+                read_token,
+            }
         }
         #[cfg(feature = "command-bitget")]
         Op::RegisterCancelChecks => {
@@ -1119,9 +1130,16 @@ impl From<CommandIn> for Command {
                 command,
                 action: crate::VenueAction::RefreshSettings { symbol },
             },
-            CommandIn::RefreshOrders { command, symbols } => Self::Venue {
+            CommandIn::RefreshOrders {
                 command,
-                action: crate::VenueAction::RefreshOrders { symbols },
+                symbols,
+                read_token,
+            } => Self::Venue {
+                command,
+                action: match read_token {
+                    Some(token) => crate::VenueAction::RefreshOrdersWithToken { symbols, token },
+                    None => crate::VenueAction::RefreshOrders { symbols },
+                },
             },
             #[cfg(feature = "command-bitget")]
             CommandIn::RegisterCancelChecks { command, orders } => Self::Venue {

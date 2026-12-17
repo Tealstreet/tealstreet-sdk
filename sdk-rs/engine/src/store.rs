@@ -968,6 +968,11 @@ impl Store {
         (candidates, admission)
     }
 
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn set_orders_read_token(&mut self, epoch: u64, token: String) {
+        self.read_covers.set_token(epoch, token);
+    }
+
     /// Commit one read's rows for `scope`, atomically with the cover it proves.
     /// A symbol whose rows changed after the read was released keeps them, and
     /// the read proves nothing for it; an account scope committed after the
@@ -1860,6 +1865,20 @@ impl Store {
             if self.read_covers.any() {
                 self.write_orders_read(w);
             }
+            if let Some((token, account, symbols)) = self.read_covers.causal_cover() {
+                w.begin(section::ORDERS_READ_TOKEN);
+                let token = w.string(token);
+                w.u32(token);
+                w.u32(u32::from(account));
+                let mut symbols: Vec<_> = symbols.collect();
+                symbols.sort_unstable();
+                w.u32(symbols.len() as u32);
+                for symbol in symbols {
+                    let symbol = w.string(symbol);
+                    w.u32(symbol);
+                }
+                w.end();
+            }
         }
         if changes.positions {
             self.write_positions(w);
@@ -2724,6 +2743,34 @@ mod tests {
                 sent,
                 epoch: 0,
             }
+        }
+
+        #[cfg(feature = "order-locks")]
+        #[test]
+        fn orders_read_token_requires_a_post_ask_commit() {
+            const TOKEN: &str = "01234567-89ab-4def-8123-456789abcdef-000000000002";
+            let mut store = Store::default();
+            let before_ask = release(&store, 2_999.);
+            store.set_orders_read_token(1, TOKEN.to_owned());
+            assert_eq!(
+                store.commit_orders_read(before_ask, ACCOUNT, |_| true, vec![], &[]),
+                Some(vec![])
+            );
+            assert!(store.read_covers.causal_cover().is_none());
+
+            let after_ask = OrderReadMark {
+                epoch: 1,
+                ..release(&store, 3_000.)
+            };
+            let btc = OrderReadScope::Symbols(&["BTC"]);
+            assert_eq!(
+                store.commit_orders_read(after_ask, btc, |_| false, vec![], &[]),
+                Some(vec![])
+            );
+            let (token, account, symbols) = store.read_covers.causal_cover().unwrap();
+            assert_eq!(token, TOKEN);
+            assert!(!account);
+            assert_eq!(symbols.collect::<Vec<_>>(), ["BTC"]);
         }
 
         fn ids(store: &Store) -> Vec<&str> {

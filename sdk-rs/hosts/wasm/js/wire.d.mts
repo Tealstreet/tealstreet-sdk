@@ -40,6 +40,7 @@ export const SECTION: {
   MANAGED_ORDERS: 33;
   PUBLIC_MESSAGE_HANDLER_STATS: 34;
   REQUEST_STATS: 35;
+  ORDERS_READ_TOKEN: 36;
 };
 export const NONE: number;
 export const TICKER_FIELDS: readonly [
@@ -277,9 +278,11 @@ export class Frame {
   readonly time: number;
   /** NONE is absent; other references require a valid STRINGS entry. */
   string(index: number): string | undefined;
+  first(kind: number): { kind: number; revision: number; offset: number; length: number } | undefined;
   accountRead(): boolean;
   /** ORDERS_READ revision 1; undefined when absent, malformed or another revision. */
   ordersRead(): OrdersRead | undefined;
+  ordersReadToken(): { token: string; account: boolean; symbols: ReadonlySet<string> } | undefined;
   markets(): MarketTable | undefined;
   predictionMarkets(): PredictionMarketTable | undefined;
   instrumentClassifications(): InstrumentClassificationTable | undefined;

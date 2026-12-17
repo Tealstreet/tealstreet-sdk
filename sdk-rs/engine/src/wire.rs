@@ -64,6 +64,8 @@ pub mod section {
     pub const PUBLIC_MESSAGE_HANDLER_STATS: u16 = 34;
     /// HTTP outcomes [ok, rateLimit, auth, network, other], emitted with STATUS.
     pub const REQUEST_STATS: u16 = 35;
+    /// ORDERS companion: token string ref, account flag, count, then symbol string refs.
+    pub const ORDERS_READ_TOKEN: u16 = 36;
 }
 
 pub mod status_flag {

@@ -6,7 +6,7 @@ import type { FrameCandle } from './candleFrames';
 
 import { dequal } from 'dequal';
 
-import { LOADED_FLAG, NativeSectionState, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
+import { LOADED_FLAG, NativeSectionState, SECTION, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
 import { initialStoreData } from '../generated/StoreData';
 import { readBalanceFrame } from './balanceFrames';
 import { BookFrames } from './bookFrames';
@@ -214,6 +214,25 @@ export class FrameStore {
   private readonly nativeSections = new NativeSectionState();
   /** The source's ORDERS_READ covers, committed with the ORDERS rows beside them. */
   private ordersRead: OrdersRead | undefined;
+  private causalOrdersRead: ReturnType<Frame['ordersReadToken']>;
+
+  /** Token covering the accepted orders for this symbol (empty string for the account). */
+  ordersReadToken(symbol: string): string | undefined {
+    const cover = this.causalOrdersRead;
+    if (!this.needsSnapshot && cover && (cover.account || cover.symbols.has(symbol))) return cover.token;
+    return undefined;
+  }
+  /** A coalesced refresh can cover an earlier request from this same page exchange. */
+  hasOrdersReadCover(symbol: string, requested: string): boolean {
+    const covered = this.ordersReadToken(symbol);
+    return (
+      covered !== undefined &&
+      requested.length === covered.length &&
+      covered.slice(0, -12) === requested.slice(0, -12) &&
+      covered >= requested
+    );
+  }
+
   /** (frame stamp - arrival) per frame: transit only delays, so the largest is closest. */
   private readonly sourceClockSamples = new Float64Array(SOURCE_CLOCK_SAMPLES).fill(Number.NaN);
   private sourceClockNext = 0;
@@ -431,6 +450,7 @@ export class FrameStore {
 
   reset(): void {
     this.ordersRead = undefined;
+    this.causalOrdersRead = undefined;
     this.nativeSections.reset();
     this.sourceClockSamples.fill(Number.NaN);
     this.sequence = undefined;
@@ -513,6 +533,7 @@ export class FrameStore {
     }
     // A writer with covers sends them beside every ORDERS; ORDERS without them clears.
     let ordersRead = snapshot ? undefined : this.ordersRead;
+    let causalOrdersRead = snapshot || frame.first?.(SECTION.ORDERS) ? undefined : this.causalOrdersRead;
     const update: { -readonly [K in keyof StoreData]?: StoreData[K] } = snapshot
       ? { ...initialStoreData, positionSettings: this.positionSettings }
       : {};
@@ -619,6 +640,7 @@ export class FrameStore {
         if (rows) {
           accepted |= LOADED_FLAG.ORDERS;
           ordersRead = frame.ordersRead?.();
+          causalOrdersRead = frame.ordersReadToken?.();
         }
       }
     }, LOADED_FLAG.ORDERS);
@@ -726,6 +748,7 @@ export class FrameStore {
     this.marketSymbols = symbols;
     this.marketIds = ids;
     this.ordersRead = ordersRead;
+    this.causalOrdersRead = marketsFailed ? undefined : causalOrdersRead;
     // Install proof before notifying startup waiters. Empty validated tables
     // count; rejected sections leave independent accepted peers usable.
     if (accepted & LOADED_FLAG.MARKETS) this.recovery.acceptMarketSnapshot();
@@ -770,6 +793,7 @@ export class FrameStore {
   }
 
   invalidateMarketIdentity(): void {
+    this.causalOrdersRead = undefined;
     this.appliedSections &= ~(LOADED_FLAG.MARKETS | LOADED_FLAG.ORDERS | LOADED_FLAG.POSITIONS | LOADED_FLAG.TICKERS);
     this.marketsNeedSnapshot = true;
     this.bookFrames.clear();

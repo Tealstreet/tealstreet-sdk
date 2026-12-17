@@ -800,6 +800,27 @@ describe('frame-fed main-thread mirror', () => {
     expect(fake.commands).toEqual([]);
   });
 
+  it('carries monotonic page tokens across the source refresh boundary', async () => {
+    const mirror = mirrorWith(fakeEngine());
+    exchange = mirror.exchange;
+    await exchange.frameFedReady;
+    const first = await exchange.requestOrdersRead(['BTCUSDT']);
+    const second = await exchange.requestOrdersRead();
+    expect(second > first).toBe(true);
+    expect(mirror.orderAsks).toEqual([
+      [['BTCUSDT'], null, first],
+      [null, null, second],
+    ]);
+
+    Object.defineProperty(exchange, 'routesToWorker', { get: () => false });
+    const command = vi.spyOn(exchange as any, 'command').mockResolvedValue(null);
+    await exchange.refreshAccountOrders(['BTCUSDT'], undefined, first);
+    expect(command).toHaveBeenCalledWith(
+      { op: 'refreshOrders', symbols: ['BTCUSDT'], readToken: first },
+      { report: false },
+    );
+  });
+
   it('still requests an ordinary source read when target registration refuses', async () => {
     exchange = mirrorWith(fakeEngine()).exchange;
     await exchange.frameFedReady;

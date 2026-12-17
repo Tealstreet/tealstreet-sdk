@@ -2370,7 +2370,7 @@ fn section_parent(kind: u16) -> Option<u16> {
         | section::DERIVATIVE_PRODUCTS => Some(section::MARKETS),
         section::POSITION_GREEKS | section::PREDICTION_HOLDINGS => Some(section::POSITIONS),
         // A segment of ORDERS never arrives without how fresh its rows are.
-        section::ORDERS_READ => Some(section::ORDERS),
+        section::ORDERS_READ | section::ORDERS_READ_TOKEN => Some(section::ORDERS),
         _ => None,
     }
 }
@@ -3900,7 +3900,13 @@ mod tests {
     #[test]
     fn orders_never_segment_apart_from_their_read_cover() {
         use safe_cex_engine::wire::section::*;
-        let frame = kinded_frame(&[(TICKERS, 400), (ORDERS, 400), (ORDERS_READ, 8), (BOOK, 400)]);
+        let frame = kinded_frame(&[
+            (TICKERS, 400),
+            (ORDERS, 400),
+            (ORDERS_READ, 8),
+            (ORDERS_READ_TOKEN, 16),
+            (BOOK, 400),
+        ]);
         // Every limit that splits the frame, including those whose boundary
         // would fall between ORDERS and its cover.
         let mut split = 0;
@@ -3913,11 +3919,13 @@ mod tests {
                 let kinds: Vec<u16> = safe_cex_engine::wire::sections(segment)
                     .map(|(kind, _)| kind)
                     .collect();
-                assert_eq!(
-                    kinds.contains(&ORDERS),
-                    kinds.contains(&ORDERS_READ),
-                    "ORDERS travels with its cover at {max}: {kinds:?}"
-                );
+                for cover in [ORDERS_READ, ORDERS_READ_TOKEN] {
+                    assert_eq!(
+                        kinds.contains(&ORDERS),
+                        kinds.contains(&cover),
+                        "ORDERS travels with its cover at {max}: {kinds:?}"
+                    );
+                }
             }
         }
         assert!(split > 0);

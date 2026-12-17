@@ -1743,7 +1743,32 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   /** Data source: send orders, for these symbols or the account, from a read sent after this call. */
-  refreshAccountOrders = async (symbols?: string[], cancelChecks?: { id: string; symbol: string }[]): Promise<void> => {
+  private ordersReadNamespace?: string;
+  private ordersReadSequence = 0;
+
+  /** Request a source read and return the page token to compare against FrameStore. */
+  requestOrdersRead = async (symbols?: string[]): Promise<string> => {
+    this.ordersReadNamespace ??= globalThis.crypto.randomUUID();
+    const sequence = ++this.ordersReadSequence;
+    if (sequence > 0xffffffffffff) throw new Error('Orders read token sequence exhausted');
+    const token = `${this.ordersReadNamespace}-${sequence.toString(16).padStart(12, '0')}`;
+    await this.refreshAccountOrders(symbols, undefined, token);
+    return token;
+  };
+
+  refreshAccountOrders = async (
+    symbols?: string[],
+    cancelChecks?: { id: string; symbol: string }[],
+    readToken?: string,
+  ): Promise<void> => {
+    const args =
+      readToken !== undefined
+        ? [symbols ?? null, cancelChecks ?? null, readToken]
+        : cancelChecks?.length
+          ? [symbols, cancelChecks]
+          : symbols !== undefined
+            ? [symbols]
+            : [];
     if (this.routesToWorker) {
       if (!this.workerOwnerSource) {
         // Preserve the legacy refresh's disposal no-op as well as its bridge wait.
@@ -1751,15 +1776,12 @@ export class RustEngineExchange extends BaseExchange {
         if (this.isDisposed) return;
         await (this.callMethodInWorker as (m: string, ...a: unknown[]) => Promise<unknown>)(
           'refreshAccountOrders',
-          ...(cancelChecks?.length ? [symbols, cancelChecks] : symbols !== undefined ? [symbols] : []),
+          ...args,
         );
         return;
       }
       try {
-        await this.callWorker(
-          'refreshAccountOrders',
-          ...(cancelChecks?.length ? [symbols, cancelChecks] : symbols !== undefined ? [symbols] : []),
-        );
+        await this.callWorker('refreshAccountOrders', ...args);
       } catch (error) {
         if (!this.isDisposed) throw error;
       }
@@ -1771,7 +1793,14 @@ export class RustEngineExchange extends BaseExchange {
       }
     } finally {
       // Registration grants no read authority; a refusal must not suppress the repair read.
-      await this.command({ op: 'refreshOrders', ...(symbols !== undefined ? { symbols } : {}) }, { report: false });
+      await this.command(
+        {
+          op: 'refreshOrders',
+          ...(symbols != null ? { symbols } : {}),
+          ...(readToken !== undefined ? { readToken } : {}),
+        },
+        { report: false },
+      );
     }
   };
 

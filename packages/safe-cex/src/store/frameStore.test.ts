@@ -481,6 +481,30 @@ describe('orders read covers', () => {
   const at = (now: number) => vi.spyOn(Date, 'now').mockReturnValue(now);
   afterEach(() => vi.restoreAllMocks());
 
+  it('rejects a read sent before the ask even when transit projects it past the ask', () => {
+    const store = new FrameStore();
+    at(3_100);
+    store.ingest(scxf(3_000, [noOrders, ...ordersRead(2_999)]), { snapshot: true });
+    expect(store.ordersReadCover('BTCUSDT')).toBe(3_099);
+    const requested = '01234567-89ab-4def-8123-456789abcdef-000000000002';
+    expect(store.hasOrdersReadCover('BTCUSDT', requested)).toBe(false);
+
+    const token = '01234567-89ab-4def-8123-456789abcdef-000000000003';
+    const payload = new Uint8Array(16);
+    const view = new DataView(payload.buffer);
+    view.setUint32(8, 1, true);
+    view.setUint32(12, 1, true);
+    const cover = { kind: 36, revision: 0, payload };
+    store.ingest(scxf(3_101, [noOrders, strings([token, 'BTCUSDT']), cover]));
+    expect(store.ordersReadToken('BTCUSDT')).toBe(token);
+    expect(store.hasOrdersReadCover('BTCUSDT', requested)).toBe(true);
+    expect(store.hasOrdersReadCover('ETHUSDT', requested)).toBe(false);
+    expect(store.hasOrdersReadCover('BTCUSDT', requested.replace(/^0/, '1'))).toBe(false);
+
+    store.ingest(scxf(3_102, [noOrders]));
+    expect(store.hasOrdersReadCover('BTCUSDT', requested)).toBe(false);
+  });
+
   it('converts source send times to this realm and takes a symbol’s newer cover', () => {
     const store = new FrameStore();
     expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
