@@ -1903,6 +1903,9 @@ impl BitunixFutures {
                 if let Ok(o) = serde_json::from_str::<OrderRow<'_>>(text) {
                     let raw = o.order_id.as_ref();
                     if raw.is_empty() || o.symbol.is_empty() {
+                        if tpsl && !raw.is_empty() {
+                            self.observe_position_protection(cx, &o);
+                        }
                         self.observe_order(cx, tpsl, order_identity(text), false);
                         self.account.generations[2] += 1;
                         self.debounce(cx, Axis::Orders);

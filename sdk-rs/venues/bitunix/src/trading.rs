@@ -142,6 +142,7 @@ enum Call {
         batch: bool,
     },
     Cancel {
+        protection_position: Option<String>,
         ids: Vec<String>,
         /// Kept attached legs the native cancel of their entry also ends. They are never
         /// sent or counted as answer rows; they end, or stay, with the entry (AGT-71).
@@ -236,7 +237,7 @@ struct Job {
     kept_sent: bool,
     /// Position identity and evidence of another in-flight write on that slot.
     active_position: Option<PositionWrite>,
-    sibling_cancel_positions: HashSet<String>,
+    protection_cancel_positions: HashSet<String>,
 }
 struct CancelReport {
     targets: Vec<String>,
@@ -1263,6 +1264,8 @@ impl BitunixFutures {
                     path: CANCEL_TPSL,
                     body: text(&p),
                     call: Call::Cancel {
+                        protection_position: (n.full_position && !n.position_id.is_empty())
+                            .then(|| n.position_id.clone()),
                         ids: affected.clone(),
                         covered: Vec::new(),
                         require_ack: false,
@@ -1282,10 +1285,6 @@ impl BitunixFutures {
                     let protection = (path == FULL_TPSL)
                         .then(|| PositionProtection::from_payload(&p, None))
                         .flatten();
-                    if protection.is_some() {
-                        job.steps.back_mut().expect("sibling cancel").protection =
-                            PositionProtection::from_payload(&p, None);
-                    }
                     kept_steps.push(Step {
                         protection,
                         path,
@@ -1343,6 +1342,7 @@ impl BitunixFutures {
                     order_list: ids.iter().map(|id| Identity { order_id: id }).collect(),
                 }),
                 call: Call::Cancel {
+                    protection_position: None,
                     ids: affected,
                     covered,
                     require_ack: true,
@@ -1885,37 +1885,49 @@ impl BitunixFutures {
         {
             live.settings_released = true;
         }
-        if !resent && let Some(target) = &mut step.protection {
+        if let Some(target) = &mut step.protection {
+            self.capture_protection_baseline(cx, target);
+        }
+        let cancel_position = match &step.call {
+            Call::Cancel {
+                protection_position,
+                ..
+            } => protection_position.as_deref(),
+            _ => None,
+        };
+        if !resent
+            && let Some(position) = cancel_position.or_else(|| {
+                step.protection
+                    .as_ref()
+                    .map(|target| target.position_id.as_str())
+            })
+        {
             let mut overlapping = false;
             for (other, live) in &mut self.trading.live {
                 if *other == command {
                     continue;
                 }
-                overlapping |= live
-                    .job
-                    .sibling_cancel_positions
-                    .contains(&target.position_id);
+                overlapping |= live.job.protection_cancel_positions.contains(position);
                 if let Some(active) = &mut live.job.active_position
-                    && active.position_id == target.position_id
+                    && active.position_id == position
                 {
                     active.overlap = true;
                     overlapping = true;
                 }
             }
             let job = &mut self.trading.live.get_mut(&command).expect("live job").job;
-            if step.path == CANCEL_TPSL {
-                job.sibling_cancel_positions
-                    .insert(target.position_id.clone());
-            } else {
+            if let Some(target) = &step.protection {
                 job.active_position = Some(PositionWrite {
                     position_id: target.position_id.clone(),
-                    original_id: target.original_id.clone(),
+                    expected_id: target.expected_id().map(str::to_owned),
                     overlap: overlapping,
+                    private_conflict: false,
                     awaiting_readback: false,
                     witness: None,
                 });
+            } else {
+                job.protection_cancel_positions.insert(position.to_owned());
             }
-            target.already_matched = self.position_protection_matches(target);
         }
         let pending = Pending::Trade(Request {
             command,
@@ -2223,6 +2235,7 @@ impl BitunixFutures {
                     order_list: vec![Identity { order_id: parent }],
                 }),
                 call: Call::Cancel {
+                    protection_position: None,
                     ids,
                     covered: Vec::new(),
                     require_ack: true,
@@ -2360,12 +2373,15 @@ impl BitunixFutures {
             {
                 return self.reconcile_position_protection(cx, request);
             }
-            let proven_amend_id = match &request.step.call {
-                Call::Amend { parent, .. } => ack_identity(data, false)
-                    .is_ok_and(|(id, bad)| id.as_deref() == Some(parent.as_str()) && !bad),
-                _ => false,
-            };
-            if !object || (request.step.path == AMEND_FULL && !proven_amend_id) {
+            let proven_native_id = object
+                && ack_identity(data, false).is_ok_and(|(id, malformed)| {
+                    !malformed
+                        && id.is_some_and(|id| match &request.step.call {
+                            Call::Amend { parent, .. } => &id == parent,
+                            _ => true,
+                        })
+                });
+            if !proven_native_id {
                 return self.write_refused(
                     cx,
                     request,
@@ -2657,21 +2673,38 @@ impl BitunixFutures {
         self.end(cx, command, error);
     }
     /// The same call bytes under the resend Context, re-signed.
-    fn position_protection_matches(&self, target: &PositionProtection) -> bool {
-        self.account.native.values().any(|row| {
-            row.position_id == target.position_id
-                && !row.attached
-                && target
+    fn capture_protection_baseline(&self, cx: &Cx<'_, Pending>, target: &mut PositionProtection) {
+        target.already_matched = false;
+        target.baseline_id = None;
+        let mut unique = None;
+        let mut multiple = false;
+        for (id, row) in &self.account.native {
+            if row.position_id != target.position_id
+                || row.attached
+                || !row.full_position
+                || !cx.store.order(id).is_some_and(|order| {
+                    matches!(order.status, OrderStatus::Open | OrderStatus::Updating)
+                })
+                || self.account.terminal.contains_key(&row.raw_id)
+                || target
                     .original_id
                     .as_ref()
-                    .is_none_or(|id| id == &row.raw_id)
-                && target.matches_triggers(
-                    row.tp,
-                    row.tp_stop.map(stop_value).unwrap_or_default(),
-                    row.sl,
-                    row.sl_stop.map(stop_value).unwrap_or_default(),
-                )
-        })
+                    .is_some_and(|id| id != &row.raw_id)
+            {
+                continue;
+            }
+            multiple |= unique.is_some_and(|id| id != row.raw_id.as_str());
+            unique = Some(row.raw_id.as_str());
+            target.already_matched |= target.matches_triggers(
+                row.tp,
+                row.tp_stop.map(stop_value).unwrap_or_default(),
+                row.sl,
+                row.sl_stop.map(stop_value).unwrap_or_default(),
+            );
+        }
+        if !multiple {
+            target.baseline_id = unique.map(str::to_owned);
+        }
     }
 
     fn issue_resent(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
@@ -2697,11 +2730,13 @@ impl BitunixFutures {
             self.options.testnet,
         );
         if let Some(target) = &mut step.protection {
-            target.already_matched = self.position_protection_matches(target);
+            self.capture_protection_baseline(cx, target);
             if let Some(live) = self.trading.live.get_mut(&command) {
                 live.telemetry_request = None;
                 if let Some(active) = &mut live.job.active_position {
                     active.witness = None;
+                    active.private_conflict = false;
+                    active.expected_id = target.expected_id().map(str::to_owned);
                     active.awaiting_readback = false;
                 }
             }
@@ -3338,7 +3373,7 @@ impl BitunixFutures {
                     .telemetry_request
                     .is_some_and(|id| cx.http_was_released(id));
             if active.position_id != row.position_id.as_ref()
-                && active.original_id.as_deref() != Some(row.order_id.as_ref())
+                && active.expected_id.as_deref() != Some(row.order_id.as_ref())
                 && !active
                     .witness
                     .as_ref()
@@ -3348,6 +3383,7 @@ impl BitunixFutures {
             }
             if follows_release
                 && active.position_id == row.position_id.as_ref()
+                && !row.symbol.is_empty()
                 && row.kind.eq_ignore_ascii_case("POSITION_TPSL")
                 && row.order_status.eq_ignore_ascii_case("NEW")
                 && matches!(row.event.as_ref(), "CREATE" | "UPDATE")
@@ -3363,14 +3399,14 @@ impl BitunixFutures {
                     tp_stop: row.tp_stop_type.to_string(),
                     sl_stop: row.sl_stop_type.to_string(),
                 };
-                active.overlap |= match &active.witness {
+                active.private_conflict |= match &active.witness {
                     Some(previous) => previous != &witness,
                     None => witness.created && self.account.full_position_ids.contains(&witness.id),
                 };
                 active.witness = Some(witness);
             } else {
                 // A newer conflicting private update can outrank the pending list.
-                active.overlap = true;
+                active.private_conflict = true;
             }
         }
     }
@@ -3392,11 +3428,22 @@ impl BitunixFutures {
         let active = live.job.active_position.take();
         let row = active
             .as_ref()
-            .filter(|active| !active.overlap)
+            .filter(|active| !active.overlap && !active.private_conflict)
             .and_then(|active| {
                 let body = error::response_data(&response, false).ok()?;
                 let row = target.unique_row(body, active.witness.as_ref())?;
-                (!self.account.terminal.contains_key(row.order_id.as_ref())).then_some(row)
+                let raw = row.order_id.as_ref();
+                let terminal = self.account.terminal.contains_key(raw)
+                    || cx.store.orders().iter().any(|order| {
+                        matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed)
+                            && (order.id == raw
+                                || self
+                                    .account
+                                    .native
+                                    .get(&order.id)
+                                    .is_some_and(|meta| meta.raw_id == raw))
+                    });
+                (!terminal).then_some(row)
             });
         if let Some(mut row) = row {
             let raw = row.order_id.to_string();
@@ -3556,8 +3603,9 @@ struct NumericSuccess {
 
 struct PositionWrite {
     position_id: String,
-    original_id: Option<String>,
+    expected_id: Option<String>,
     overlap: bool,
+    private_conflict: bool,
     awaiting_readback: bool,
     witness: Option<ProtectionWitness>,
 }
@@ -3581,6 +3629,7 @@ struct PositionProtection {
     sl: Option<(f64, &'static str)>,
     side: OrderSide,
     original_id: Option<String>,
+    baseline_id: Option<String>,
     suffix: String,
     already_matched: bool,
 }
@@ -3601,12 +3650,17 @@ impl PositionProtection {
             sl: leg(payload.sl_price.as_deref(), payload.sl_stop_type),
             side: payload.closing_side?,
             original_id: original.map(|(raw, _)| raw.to_owned()),
+            baseline_id: None,
             suffix: original
                 .and_then(|(raw, id)| id.strip_prefix(raw))
                 .unwrap_or_default()
                 .to_owned(),
             already_matched: false,
         }))
+    }
+
+    fn expected_id(&self) -> Option<&str> {
+        self.original_id.as_deref().or(self.baseline_id.as_deref())
     }
 
     fn matches_triggers(
@@ -3671,7 +3725,11 @@ impl PositionProtection {
                 witness.id == row.order_id.as_ref()
                     && witness.symbol == self.symbol
                     && witness.side == side
-                    && witness.created == self.original_id.is_none()
+                    && if witness.created {
+                        self.expected_id().is_none()
+                    } else {
+                        self.baseline_id.as_deref() == Some(witness.id.as_str())
+                    }
                     && self.matches_triggers(
                         witness.tp,
                         &witness.tp_stop,
@@ -3686,10 +3744,7 @@ impl PositionProtection {
             row.symbol == self.symbol.as_str()
                 && row.position_id == self.position_id.as_str()
                 && !row.order_id.trim().is_empty()
-                && self
-                    .original_id
-                    .as_ref()
-                    .is_none_or(|id| row.order_id == id.as_str())
+                && self.expected_id().is_none_or(|id| row.order_id == id)
                 && agrees_with_private
                 && (explicit || corroborated)
                 && self.matches_triggers(
