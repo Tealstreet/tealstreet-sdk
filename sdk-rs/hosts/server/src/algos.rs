@@ -336,6 +336,7 @@ impl Running {
         *self.release_marked.lock().unwrap() = Some(until);
     }
     pub(crate) fn fence_algo_commands(&self) {
+        let _handover = self.release_handover.lock().unwrap();
         *self.commands_fenced.lock().unwrap() = true;
     }
 
@@ -475,11 +476,25 @@ impl Running {
         })
         .await
         .is_ok()
+            && self.release_marked.lock().unwrap().is_none()
+    }
+
+    fn with_twap_restore_admission<T>(&self, dispatch: impl FnOnce() -> T) -> Option<T> {
+        // Serialize publishing the restored jobs with the retiring host's stop snapshot.
+        let _handover = self.release_handover.lock().unwrap();
+        if self.release_marked.lock().unwrap().is_some() || self.algo_commands_fenced() {
+            return None;
+        }
+        Some(dispatch())
     }
 
     fn clear_work(&self) {
-        *self.work.lock().unwrap() = (Vec::new(), 0);
+        let (_, pending) = std::mem::take(&mut *self.work.lock().unwrap());
         self.set(0, 0);
+        if pending != 0 {
+            self.ended
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
     }
 
     /// A TWAP an explicit Cosigned choice stopped on this account; no saved copy restores it.
@@ -2251,7 +2266,7 @@ async fn run_algo_host(
                         port.emit("error", serde_json::to_string(error).unwrap());
                         continue;
                     }
-                    let dispatch = || {
+                    let dispatch_and_refresh = || {
                         // Factory identity/counters belong to the resident account.
                         // Only this EXEC's adapter carries the action command port
                         // and rechecks its fence before deferred factory handoffs.
@@ -2263,6 +2278,13 @@ async fn run_algo_host(
                         } else { registry.dispatch(&op, &data, &cx) };
                         running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
                         result
+                    };
+                    let dispatch = || {
+                        if op == "twap:state" {
+                            running.with_twap_restore_admission(dispatch_and_refresh)
+                        } else {
+                            Some(dispatch_and_refresh())
+                        }
                     };
                     let client_stop = tap.as_ref().filter(|_| matches!(op.as_str(), "twap:stop" | "twap:cleanup"))
                         .and_then(|tap| Some((tap, serde_json::from_str::<String>(&data).ok()?)));
@@ -2293,6 +2315,13 @@ async fn run_algo_host(
                             }
                         } else { dispatch() }
                     } else { dispatch() };
+                    let Some(dispatched) = dispatched else {
+                        let message = "The TWAP restore stopped because its account was retired";
+                        if action.is_some() { audit_refusal("restore_retired"); }
+                        port.emit("error", serde_json::json!(message).to_string());
+                        if let Some(receipt) = action { receipt.finish(Err(serde_json::json!({"message":message,"outcome":"notSent"}))); }
+                        continue;
+                    };
                     if matches!(dispatched, Some(Ok(()))) && running.restore_epoch() == epoch
                         && let Some(id) = &resume && let Some(guard) = running.restores.get()
                         && twap.active_twaps(&name).iter().any(|row| row["id"] == id.as_str() && row["status"] == "running") {
@@ -2900,6 +2929,16 @@ mod tests {
         assert!(successor.released_twap("started-late"));
     }
 
+    #[test]
+    fn builder_fee_clear_pending_only_work_notifies_drain() {
+        let (ended, ended_rx) = tokio::sync::watch::channel(0);
+        let running = Running::new(Arc::new(ended));
+        running.refresh(&[], &[], 1);
+        running.clear_work();
+        assert_eq!(running.jobs().1, 0);
+        assert!(ended_rx.has_changed().unwrap());
+    }
+
     #[tokio::test]
     async fn builder_fee_restore_wait_does_not_capture_its_own_later_retirement() {
         let key = ("alice".to_owned(), "acct".to_owned());
@@ -2910,7 +2949,10 @@ mod tests {
             released.clone(),
             key.clone(),
         ));
-        current.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
+        current.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+            released.clone(),
+            key.clone(),
+        ));
         let until = tokio::time::Instant::now() + Duration::from_secs(60);
         predecessor.fence_stopped_twaps(until);
         let restore = current.twap_restore_ready();
@@ -2924,11 +2966,32 @@ mod tests {
         current.fence_stopped_twaps(until);
         predecessor.finish_release_handover(&[]);
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), restore)
+            !tokio::time::timeout(Duration::from_secs(1), restore)
                 .await
                 .unwrap()
         );
-        assert!(!current.twap_restore_ready().await);
+        let saved = serde_json::json!({"id": "saved"});
+        assert!(
+            current
+                .with_twap_restore_admission(|| {
+                    current.refresh(&[], std::slice::from_ref(&saved), 0);
+                })
+                .is_none()
+        );
+        assert!(current.jobs().0.is_empty());
+        current.finish_release_handover(&[]);
+        let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
+        assert!(successor.twap_restore_ready().await);
+        assert!(!successor.released_twap("saved"));
+        assert!(
+            successor
+                .with_twap_restore_admission(|| {
+                    successor.refresh(&[], &[saved], 0);
+                })
+                .is_some()
+        );
+        assert_eq!(successor.jobs().0[0].id, "saved");
     }
 
     #[tokio::test]

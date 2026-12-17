@@ -1472,8 +1472,8 @@ struct OpenSession {
 struct StopRecord {
     kept: crate::algos::Kept,
     at: tokio::time::Instant,
-    /// The resume id of the session whose expiry stopped them.
-    owner: String,
+    /// Resume IDs still owed the notice.
+    owners: std::collections::HashSet<String>,
     /// Another session has been told: a tab reopened, or another device.
     told_other: bool,
 }
@@ -3483,8 +3483,12 @@ impl Registry {
             notices.remove(&key);
             return None;
         }
-        if from == Some(record.owner.as_str()) {
-            return notices.remove(&key).map(|record| record.kept);
+        if from.is_some_and(|owner| record.owners.remove(owner)) {
+            return if record.owners.is_empty() {
+                notices.remove(&key).map(|record| record.kept)
+            } else {
+                Some(record.kept.clone())
+            };
         }
         if record.told_other {
             return None;
@@ -3520,10 +3524,54 @@ impl Registry {
                 StopRecord {
                     kept,
                     at: tokio::time::Instant::now(),
-                    owner: owner.clone(),
+                    owners: [owner.clone()].into(),
                     told_other: false,
                 },
             );
+        })
+    }
+
+    fn keep_fee_stop_for_parked(
+        &self,
+        account: &Arc<Account>,
+        live: Option<crate::algos::StopNotice>,
+    ) -> crate::algos::StopNotice {
+        let owners: std::collections::HashSet<_> = self
+            .parked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, parked)| {
+                parked
+                    .accounts
+                    .iter()
+                    .any(|(held, _)| Arc::ptr_eq(held, account))
+            })
+            .map(|(resume, _)| resume.clone())
+            .collect();
+        let key = (
+            account.user.clone(),
+            account.registry_name().to_owned(),
+            account.fingerprint.clone(),
+        );
+        let notices = self.notices.clone();
+        Box::new(move |kept| {
+            if !owners.is_empty() && kept != crate::algos::Kept::default() {
+                let mut notices = notices.lock().unwrap();
+                notices.retain(|_, record| record.at.elapsed() < NOTICE_TTL);
+                notices.insert(
+                    key.clone(),
+                    StopRecord {
+                        kept: kept.clone(),
+                        at: tokio::time::Instant::now(),
+                        owners: owners.clone(),
+                        told_other: true,
+                    },
+                );
+            }
+            if let Some(live) = &live {
+                live(kept);
+            }
         })
     }
 
@@ -3575,9 +3623,9 @@ impl Registry {
         }
         account.handle.begin_disposal(cause);
         if leave_resting_orders {
-            if let Some(stopped) = stopped {
-                account.running.register_fee_stop(stopped);
-            }
+            account
+                .running
+                .register_fee_stop(self.keep_fee_stop_for_parked(account, stopped));
             #[cfg(test)]
             if account
                 .running
@@ -6802,6 +6850,52 @@ pub(crate) mod tests {
             })
             .await;
     }
+    #[tokio::test]
+    async fn builder_fee_stop_replays_to_each_parked_holder() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                let (account, _algos) = held_account();
+                account.hold(
+                    8,
+                    Live {
+                        outbox: Arc::new(|_| true),
+                        token: None,
+                    },
+                );
+                registry.park("phone".into(), "u", vec![(account.clone(), 7)]);
+                registry.park("laptop".into(), "u", vec![(account.clone(), 8)]);
+
+                let (live, mut output) = mpsc::unbounded_channel();
+                let live = Box::new(move |kept| {
+                    let _ = live.send(kept);
+                });
+                let notify = registry.keep_fee_stop_for_parked(&account, Some(live));
+                notify("stopped".into());
+                assert_eq!(output.try_recv().unwrap().summary(), "stopped");
+                assert!(
+                    registry
+                        .take_notice("u", "acct", &account.fingerprint, None)
+                        .is_none()
+                );
+                for resume in ["phone", "laptop"] {
+                    assert_eq!(
+                        registry
+                            .take_notice("u", "acct", &account.fingerprint, Some(resume))
+                            .unwrap()
+                            .summary(),
+                        "stopped"
+                    );
+                    assert!(
+                        registry
+                            .take_notice("u", "acct", &account.fingerprint, Some(resume))
+                            .is_none()
+                    );
+                }
+            })
+            .await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stop_notice_reaches_its_owner_past_another_session_and_expires_after_a_day() {
         tokio::task::LocalSet::new()
