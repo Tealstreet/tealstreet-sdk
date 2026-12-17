@@ -39,9 +39,37 @@ impl AutoStopMaintainer {
     }
 
     #[wasm_bindgen(js_name = admitOrder)]
-    pub fn admit_order(&self, input: &str) -> Result<String, JsError> {
+    pub fn admit_order(&mut self, input: &str) -> Result<String, JsError> {
         self.inner
             .admit_order(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen(js_name = algoStart)]
+    pub fn algo_start(&self, input: &str) -> Result<String, JsError> {
+        self.inner
+            .algo_start(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen(js_name = noteOwnEntry)]
+    pub fn note_own_entry(&mut self, input: &str) -> Result<(), JsError> {
+        self.inner
+            .note_own_entry(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen(js_name = noteTraderFullStop)]
+    pub fn note_trader_full_stop(&mut self, input: &str) -> Result<String, JsError> {
+        self.inner
+            .note_trader_full_stop(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen(js_name = restoreOwnAutoStops)]
+    pub fn restore_own_auto_stops(&mut self, input: &str) -> Result<(), JsError> {
+        self.inner
+            .restore_own_auto_stops(input)
             .map_err(|error| JsError::new(&error))
     }
 

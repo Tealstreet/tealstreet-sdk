@@ -1,17 +1,23 @@
 import type { ExchangeLike } from '../../types';
 import type { Market, OrderFillEvent, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
-import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
+import type {
+  HostAdmittedOpening,
+  HostOpeningAdmission,
+  HostOpeningLeg,
+} from '@tealstreet/script-api-core/src/adapter/HostBindings';
 import type { CliEnforcedRiskHost, CliEnforcedRiskSettingsRead } from './host';
 import type {
   CliAdmitInput,
   CliAdmitOutcome,
   CliAlgoStartInput,
+  CliAlgoStartOutcome,
+  CliAutoStopLeg,
   CliGateBase,
   EnforcedRiskReservations,
 } from './policy';
 
-import { OrderSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
 import { cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
@@ -71,8 +77,6 @@ const unavailable = (reason: string, algo?: 'chase' | 'TWAP') =>
     ? `Not started. Enforced risk mode could not check this ${algo}: ${reason}.`
     : `Not sent. Enforced risk mode could not check this order: ${reason}.`;
 const autoStopFailed = (reason: string) => `Not sent. Auto SL could not admit this order: ${reason}`;
-const scriptResized = (reason: string) =>
-  `Not sent. ${reason} Under Auto SL a script order is sent only at the size and stop it is admitted with.`;
 
 const isPolicyFailure = (error: unknown): error is Error =>
   error instanceof EnforcedRiskPolicyError || error instanceof EnforcedRiskReservationError;
@@ -155,6 +159,7 @@ const admitInputOf = (
   gate: Gate,
   order: PlaceOrderOpts,
   sendId: string,
+  opening?: true,
 ): CliAdmitInput => {
   feedEvidence(exchange, market, gate.account);
   return {
@@ -170,6 +175,8 @@ const admitInputOf = (
       ...(order.stopLoss !== undefined ? { stopLoss: order.stopLoss } : {}),
       ...(order.reduceOnly ? { reduceOnly: true } : {}),
       ...(order.close ? { close: true } : {}),
+      ...(order.timeInForce !== undefined ? { timeInForce: order.timeInForce } : {}),
+      ...(opening ? { opening } : {}),
     },
   };
 };
@@ -233,6 +240,12 @@ export const resetCliEnforcedRiskLedgers = (): void => {
   resetCliLedgers();
 };
 
+/** Auto SL's own stop the sent order carries, recorded as Auto SL's once the send is answered. */
+interface OwnEntry extends CliAutoStopLeg {
+  readonly symbol: string;
+  readonly side: 'long' | 'short';
+}
+
 interface Admitted {
   readonly sent: PlaceOrderOpts;
   readonly account: string;
@@ -240,6 +253,7 @@ interface Admitted {
   readonly sendIds: readonly string[];
   /** Present only when it was sized down. */
   readonly sizing?: OpeningOrderSizing;
+  readonly ownEntry?: OwnEntry;
 }
 
 /** An Auto SL opening whose admission waits for the send: tighten, then admit, as web does. */
@@ -247,7 +261,11 @@ interface Deferred {
   readonly deferred: true;
   readonly market: Market;
   readonly order: PlaceOrderOpts;
+  /** Its closing part was already sent (a script's split order): priced all as an opening. */
+  readonly opening?: true;
 }
+
+const sideOf = (side: OrderSide): 'long' | 'short' => (side === OrderSide.Buy ? 'long' : 'short');
 
 /** Apply the crate's answer for `order`: the same for a synchronous admission and an Auto SL one at send time. */
 const applyAdmission = (
@@ -275,18 +293,20 @@ const applyAdmission = (
   };
   // past every refusal: the order goes, so say what it was sized down to
   if (outcome.sizing) gate.host.report(outcome.sizing.reason);
+  const leg = outcome.autoStopLeg;
   return {
     sent,
     account,
     sendIds: outcome.reserved ? [sendId] : [],
     ...(outcome.sizing ? { sizing: outcome.sizing } : {}),
+    ...(leg ? { ownEntry: { ...leg, symbol: order.symbol, side: sideOf(order.side) } } : {}),
   };
 };
 
-const autoStopActive = (gate: Gate, exchange: ExchangeLike, order: PlaceOrderOpts): boolean =>
+const autoStopActive = (gate: Gate, exchange: ExchangeLike, symbol: string, side: OrderSide): boolean =>
   gate.host.autoStop !== undefined &&
   gate.account !== undefined &&
-  gate.host.autoStop.active(exchange, gate.account, order.symbol, order.side === OrderSide.Buy ? 'long' : 'short');
+  gate.host.autoStop.active(exchange, gate.account, symbol, sideOf(side));
 
 /**
  * One order, decided by the crate and reserved, or deferred to its send where Auto SL is active for its side.
@@ -297,19 +317,22 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const opening = !(order.reduceOnly || order.close);
   const gate = gateFor(exchange, opening);
   if (!gate) return undefined;
-  if (opening && autoStopActive(gate, exchange, order)) return { deferred: true, market, order };
+  if (opening && autoStopActive(gate, exchange, order.symbol, order.side)) return { deferred: true, market, order };
   const sendId = `cli-send:${++sendSeq}`;
   const outcome = decide(() => cliAdmitOrder(admitInputOf(exchange, market, gate, order, sendId)), opening);
   return outcome && applyAdmission(gate, exchange, order, sendId, outcome);
 };
 
 /** An Auto SL opening at its send: the maintainer tightens, then admits; the answer applies as a synchronous one. */
-const admitAtSend = async (exchange: ExchangeLike, { market, order }: Deferred): Promise<Admitted | undefined> => {
+const admitAtSend = async (
+  exchange: ExchangeLike,
+  { market, order, opening }: Deferred,
+): Promise<Admitted | undefined> => {
   const gate = gateFor(exchange, true);
   if (!gate) return undefined;
   const sendId = `cli-send:${++sendSeq}`;
   // read fresh at each call: the maintainer reads it again after its tighten, then admits and holds in one step
-  const inputOf = () => decide(() => admitInputOf(exchange, market, gate, order, sendId), true)!;
+  const inputOf = () => decide(() => admitInputOf(exchange, market, gate, order, sendId, opening), true)!;
   const apply = (outcome: CliAdmitOutcome) => applyAdmission(gate, exchange, order, sendId, outcome);
   const { autoStop } = gate.host;
   if (autoStop && gate.account) {
@@ -323,12 +346,21 @@ const admitAtSend = async (exchange: ExchangeLike, { market, order }: Deferred):
   return apply(decide(() => cliAdmitOrder(inputOf()), true)!);
 };
 
+/** The trader's size-less stop on a side Auto SL may hold: the slot changes hands just before it is sent. */
+interface TraderFullStop {
+  readonly account: string;
+  readonly symbol: string;
+  readonly side: 'long' | 'short';
+}
+
 /** An order the gate reserved, or deferred, and has not seen dispatched yet. */
 interface PendingSend {
   readonly account?: string;
   readonly sendIds: readonly string[];
   readonly exchange: ExchangeLike;
   readonly deferred?: Deferred;
+  readonly ownEntry?: OwnEntry;
+  readonly traderFullStop?: TraderFullStop;
 }
 
 const pendingSends = new WeakMap<PlaceOrderOpts, PendingSend>();
@@ -337,7 +369,23 @@ const pendingOf = (exchange: ExchangeLike, held: Admitted): PendingSend => ({
   account: held.account,
   sendIds: held.sendIds,
   exchange,
+  ...(held.ownEntry ? { ownEntry: held.ownEntry } : {}),
 });
+
+/**
+ * A stop the trader sets for the whole position (web `createStopLossOrder`, TEAL-645): Bybit keeps one Full slot per
+ * position and may keep Auto SL's id in it, so the slot must become the trader's or Auto SL would move their stop.
+ */
+const traderFullStopOf = (exchange: ExchangeLike, order: PlaceOrderOpts): TraderFullStop | undefined => {
+  if (order.type !== OrderType.StopLoss || !(order.amount === 0 || order.close === true)) return undefined;
+  const host = cliEnforcedRiskHost();
+  if (!host?.autoStop?.takeFullSlot) return undefined;
+  const account = host.accountOf(exchange);
+  // a sell stop guards a long
+  return account
+    ? { account, symbol: order.symbol, side: order.side === OrderSide.Sell ? 'long' : 'short' }
+    : undefined;
+};
 
 /** A deferred send admitted now: the order to send and the reservation to settle (none when ungoverned). */
 const resolvePending = async (
@@ -357,6 +405,13 @@ const resolvePending = async (
  * this returns: the first reservation (or deferred Auto SL admission) on an exchange installs the wrapper.
  */
 export const gateCliOrder = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpts): PlaceOrderOpts => {
+  const traderFullStop = traderFullStopOf(exchange, order);
+  if (traderFullStop) {
+    const sent = { ...order };
+    pendingSends.set(sent, { sendIds: [], exchange, traderFullStop });
+    installCliEnforcedRiskSettlement(exchange);
+    return sent;
+  }
   const admitted = admitGated(exchange, market, order);
   if (!admitted) return order;
   if ('deferred' in admitted) {
@@ -405,28 +460,26 @@ export const admitCliOpeningOrders = (
   );
   /** The call already settled (its dispatch timed out): a later admission holds nothing and sends nothing. */
   let settled = false;
-  const admitDeferred = async () => {
-    for (const [index, slot] of slots.entries()) {
-      if (!slot?.deferred) continue;
-      const held = await admitAtSend(exchange, slot.deferred);
-      slots[index] = held && pendingOf(exchange, held);
+  // each opening leg as the adapter split it, its close already sent: admitted all as an opening, and sent with the
+  // terms the crate admitted (its size and Auto SL's stop), which the adapter takes before it freezes the order
+  const admitDeferred = async (legs: readonly HostOpeningLeg[] = []) => {
+    const admittedLegs: (HostAdmittedOpening | undefined)[] = [];
+    for (const leg of legs) {
+      const slot = slots[leg.index];
+      if (!slot?.deferred) {
+        admittedLegs.push(undefined);
+        continue;
+      }
+      const held = await admitAtSend(exchange, { ...slot.deferred, order: leg.order, opening: true });
+      slots[leg.index] = held && pendingOf(exchange, held);
       if (settled) {
-        releaseAll([slots[index]]);
-        slots[index] = undefined;
+        releaseAll([slots[leg.index]]);
+        slots[leg.index] = undefined;
         return refuse(unavailable('the order was settled before its admission finished'));
       }
-      const { order } = slot.deferred;
-      if (
-        held &&
-        (held.sent.amount !== order.amount ||
-          held.sent.stopLoss !== order.stopLoss ||
-          held.sent.reduceOnly !== order.reduceOnly)
-      ) {
-        releaseAll([slots[index]]);
-        slots[index] = undefined;
-        refuse(scriptResized(held.sizing?.reason ?? ''));
-      }
+      admittedLegs.push(held && { order: held.sent, ...(held.sizing ? { sizing: held.sizing } : {}) });
     }
+    return admittedLegs;
   };
   return {
     orders: orders.map((order, index) => {
@@ -457,9 +510,52 @@ const definitelyNotSent = (error: unknown): boolean => {
   return outcome === 'notSent' || outcome === 'rejected';
 };
 
+interface PlacementElement {
+  readonly role?: unknown;
+  readonly status?: unknown;
+  readonly orderIds?: unknown;
+}
+
+/** web `placedEntryIds`: the venue ids of entry legs a failed write's journal shows placed. */
+const placedEntryIds = (error: unknown): string[] => {
+  const elements = (error as { elements?: unknown } | null)?.elements;
+  if (!Array.isArray(elements)) return [];
+  return (elements as PlacementElement[]).flatMap((element) =>
+    element?.role === 'entry' && element.status === 'placed' && Array.isArray(element.orderIds)
+      ? element.orderIds.filter((id): id is string => typeof id === 'string')
+      : [],
+  );
+};
+
+/** web `mayHaveTakenEffect`: anything but a definitive refusal that placed nothing may be on the venue. */
+const mayHaveTakenEffect = (error: unknown): boolean => {
+  const partial = (error as { partialOrderIds?: unknown; partialOrderCount?: unknown } | null) ?? {};
+  if (
+    (Array.isArray(partial.partialOrderIds) && partial.partialOrderIds.length > 0) ||
+    Number(partial.partialOrderCount) > 0
+  )
+    return true;
+  return !definitelyNotSent(error);
+};
+
+/** web's settle (TEAL-645): an entry that carried Auto SL's stop is Auto SL's, and so is the leg it leaves. */
+const noteOwnEntry = (pending: PendingSend, result: { ids?: readonly string[]; error?: unknown }, batch: boolean) => {
+  const { account, ownEntry } = pending;
+  const autoStop = cliEnforcedRiskHost()?.autoStop;
+  if (!account || !ownEntry || !autoStop?.noteOwnEntry) return;
+  // a batch answer cannot be mapped to its orders: none of its ids is named this entry's
+  const ids = result.error === undefined && !batch ? (result.ids ?? []) : [];
+  autoStop.noteOwnEntry(pending.exchange, account, {
+    ...ownEntry,
+    entryIds: [...ids, ...placedEntryIds(result.error)],
+    mayBePlaced: result.error === undefined || mayHaveTakenEffect(result.error),
+  });
+};
+
 const settle = (pending: PendingSend, result: { ids?: readonly string[]; error?: unknown }, batch: boolean) => {
   const { account } = pending;
   if (!account) return;
+  noteOwnEntry(pending, result, batch);
   for (const sendId of pending.sendIds) {
     if (result.error !== undefined) {
       if (definitelyNotSent(result.error)) releaseCliSend(account, sendId);
@@ -471,6 +567,28 @@ const settle = (pending: PendingSend, result: { ids?: readonly string[]; error?:
 };
 
 const installed = new WeakSet<object>();
+
+/**
+ * web `createStopLossOrder`'s hand-off (TEAL-645): refused while an own HyroTrader entry's bracket rests on the side
+ * (it would replace this stop on fill), otherwise the slot is the trader's from now on, handed back to Auto SL only
+ * if the send is refused for sure. A stop always goes when no Auto SL runs here (R3).
+ */
+const sendTraderFullStop = async <T>(
+  exchange: ExchangeLike,
+  stop: TraderFullStop,
+  send: () => Promise<T>,
+): Promise<T> => {
+  const autoStop = cliEnforcedRiskHost()?.autoStop;
+  const handoff = autoStop?.takeFullSlot?.(exchange, stop.account, stop.symbol, stop.side);
+  if (handoff && 'refused' in handoff) return refuse(handoff.refused);
+  const taken = handoff?.taken ?? [];
+  try {
+    return await send();
+  } catch (error) {
+    if (taken.length > 0 && !mayHaveTakenEffect(error)) autoStop?.restoreFullSlot?.(exchange, stop.account, taken);
+    throw error;
+  }
+};
 
 /**
  * Settle each gated order by the venue's answer. The CLI's commands send what `prepareCliOrder` returns and never see
@@ -486,6 +604,8 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
     exchange.placeOrder = async function wrappedPlaceOrder(opts: PlaceOrderOpts) {
       const prepared = pendingSends.get(opts);
       pendingSends.delete(opts);
+      if (prepared?.traderFullStop)
+        return sendTraderFullStop(exchange, prepared.traderFullStop, () => placeOrder.call(exchange, opts));
       const { order, pending } = await resolvePending(exchange, opts, prepared);
       try {
         const ids = await placeOrder.call(exchange, order);
@@ -555,10 +675,16 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   const gate = gateFor(exchange, !input.reduceOnly, input.kind);
   if (!gate) return input.nativeSize;
   const sendId = `cli-algo:${++sendSeq}`;
+  // a side Auto SL runs is priced as a direct order is: at its frozen max loss, never mid-takeover (the maintainer's)
+  const { autoStop } = gate.host;
+  const viaAutoStop = !input.reduceOnly && autoStopActive(gate, exchange, input.symbol, input.side);
+  if (viaAutoStop && !autoStop?.algoStart)
+    return refuse(unavailable('auto stop loss cannot price it in this CLI session', input.kind));
   const outcome = decide(
-    () => {
+    (): CliAlgoStartOutcome => {
       feedEvidence(exchange, market, gate.account);
-      return cliAlgoStart({ ...baseOf(exchange, market, gate), input, sendId });
+      const gated = { ...baseOf(exchange, market, gate), input, sendId };
+      return viaAutoStop ? autoStop!.algoStart!(exchange, gate.account!, gated) : cliAlgoStart(gated);
     },
     !input.reduceOnly,
     input.kind,

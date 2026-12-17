@@ -11,6 +11,7 @@ use crate::cli_gate::{
     CliOrder, CliScene, Gated, RunningChase, RunningTwap, SettingsRead, cli_algo_start,
     cli_governed_account, gate_cli_algo_start,
 };
+use crate::host::state::AutoStopState;
 use crate::port::{StoreExtras, TradeRead, read_trade};
 use crate::reservations::{Reservations, no_reservations};
 use crate::types::{Order, OrderSide, PerSide, Position};
@@ -121,6 +122,9 @@ pub fn admission_wire(gated: Gated<Admission>) -> Wire {
                 if let Some(price) = admitted.auto_stop_price {
                     members.insert("autoStopPrice".into(), Wire::Num(price));
                 }
+                if let Some(leg) = &admitted.auto_stop_leg {
+                    members.insert("autoStopLeg".into(), Wire::of(leg));
+                }
             }
             out
         }
@@ -130,7 +134,7 @@ pub fn admission_wire(gated: Gated<Admission>) -> Wire {
 
 /// `cliAdmitOrder`: one opening as cli-core's `admitGated` decides it (see `engine.d.mts`).
 /// `auto_stop` is the maintainer's state where the process runs one.
-pub fn admit_order(input: &Wire, auto_stop: Option<&AutoStopHost>) -> Res<Wire> {
+pub fn admit_order(input: &Wire, auto_stop: Option<&mut AutoStopHost>) -> Res<Wire> {
     let base = base_of(input)?;
     let trade = trade_of(input.get("trade"), None)?;
     let order: CliOrder = input.get("order").read()?;
@@ -148,8 +152,8 @@ pub fn admit_order(input: &Wire, auto_stop: Option<&AutoStopHost>) -> Res<Wire> 
 }
 
 /// `cliAlgoStart`: an algo start as cli-core's `gateCliAlgoStart` decides it. `trade` null is an
-/// unlisted market.
-pub fn algo_start(input: &Wire) -> Res<Wire> {
+/// unlisted market. `auto_stop` is the maintainer's state where the process runs one.
+pub fn algo_start(input: &Wire, auto_stop: Option<&AutoStopState>) -> Res<Wire> {
     let base = base_of(input)?;
     let start: CliAlgoStartInput = input.get("input").read()?;
     let trade = match input.opt("trade").filter(|trade| !trade.is_null()) {
@@ -169,6 +173,7 @@ pub fn algo_start(input: &Wire) -> Res<Wire> {
         &base.ledger(),
         &start,
         send_id.as_deref(),
+        auto_stop,
         base.at,
     );
     let out = match gated.outcome.start {

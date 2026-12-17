@@ -130,7 +130,7 @@ pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{sy
 
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
 /// `riskText` default (no `en/trade.json` entry exists); other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 35] = [
+pub const RUNTIME_MESSAGES: [(&str, &str); 37] = [
     AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
@@ -161,6 +161,14 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 35] = [
     (AUTO_CANCEL_FAILED.0, AUTO_CANCEL_FAILED.1),
     (AUTO_MOVE_FAILED.0, AUTO_MOVE_FAILED.1),
     (AUTO_TRADER_FULL_STOP_PAST.0, AUTO_TRADER_FULL_STOP_PAST.1),
+    (
+        AUTO_TRADER_FULL_STOP_OPENING.0,
+        AUTO_TRADER_FULL_STOP_OPENING.1,
+    ),
+    (
+        AUTO_BRACKET_RESTS_UNDER_FULL_STOP.0,
+        AUTO_BRACKET_RESTS_UNDER_FULL_STOP.1,
+    ),
     (AUTO_TIGHTEN_KEPT.0, AUTO_TIGHTEN_KEPT.1),
     (AUTO_MOVING.0, AUTO_MOVING.1),
     (AUTO_TIGHTEN_FAILED.0, AUTO_TIGHTEN_FAILED.1),
@@ -272,6 +280,14 @@ const AUTO_MOVE_FAILED: Entry = (
 const AUTO_TRADER_FULL_STOP_PAST: Entry = (
     "trade.enforced-risk-runtime-auto-trader-full-stop-past",
     "your own Full stop sits past your max loss. This venue keeps one Full stop per position, so auto stop loss cannot add its own beside it. Move your stop to {{price}} or nearer, or cancel it.",
+);
+const AUTO_TRADER_FULL_STOP_OPENING: Entry = (
+    "trade.enforced-risk-runtime-auto-trader-full-stop-opening",
+    "Not sent. Your own Full stop on this side sits past your max loss, and this venue keeps one Full stop per position, so auto stop loss cannot stop this order. Move your stop to {{price}} or nearer, or cancel it, then send the order again.",
+);
+const AUTO_BRACKET_RESTS_UNDER_FULL_STOP: Entry = (
+    "trade.enforced-risk-runtime-auto-bracket-rests-under-full-stop",
+    "Not sent. A resting order on this side carries auto stop loss’s stop, and HyroTrader makes that stop the position’s Full stop when the order fills, replacing yours. Cancel that order first, then send your stop again.",
 );
 const AUTO_TIGHTEN_KEPT: Entry = (
     "trade.enforced-risk-runtime-auto-tighten-kept",
@@ -490,6 +506,20 @@ pub fn auto_trader_full_stop_past(price: f64) -> RuntimeMessage {
     )
 }
 
+/// TS: riskMessages.autoTraderFullStopOpening.
+pub fn auto_trader_full_stop_opening(price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_TRADER_FULL_STOP_OPENING.0,
+        AUTO_TRADER_FULL_STOP_OPENING.1,
+        [("price", Param::Number(price))],
+    )
+}
+
+/// TS: riskMessages.autoBracketRestsUnderFullStop.
+pub fn auto_bracket_rests_under_full_stop() -> RuntimeMessage {
+    entry(AUTO_BRACKET_RESTS_UNDER_FULL_STOP)
+}
+
 /// TS: riskMessages.autoTightenKept.
 pub fn auto_tighten_kept(symbol: &str, side: PositionSide, price: f64) -> RuntimeMessage {
     runtime(
@@ -619,6 +649,8 @@ mod tests {
             auto_cancel_failed("S", side, 1.0, reason()),
             auto_move_failed("S", side, 1.0, reason()),
             auto_trader_full_stop_past(1.0),
+            auto_trader_full_stop_opening(1.0),
+            auto_bracket_rests_under_full_stop(),
             auto_tighten_kept("S", side, 1.0),
             auto_moving(),
             auto_tighten_failed(reason()),

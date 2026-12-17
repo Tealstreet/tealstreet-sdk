@@ -165,6 +165,17 @@ export interface CliGateOrder {
   readonly stopLoss?: number;
   readonly reduceOnly?: boolean;
   readonly close?: boolean;
+  /** An IOC/FOK limit cannot rest, so the side's Full stop may cover it (`cannotRest`). */
+  readonly timeInForce?: string;
+  /** Its closing part was already sent: all of it is priced as an opening (web's gate `opening`). */
+  readonly opening?: true;
+}
+
+/** Auto SL's own stop an admitted opening carries: its answer records the entry and this leg as Auto SL's. */
+export interface CliAutoStopLeg {
+  readonly trigger: number;
+  /** An entry that cannot rest, whose leg no pass sees before the fill. */
+  readonly restless: boolean;
 }
 
 /** The exact `cliAdmitOrder` input; the Auto SL host hands it to `AutoStopMaintainer.admitOrder` unchanged. */
@@ -190,6 +201,8 @@ export type CliAdmitOutcome =
       readonly sizing?: OpeningOrderSizing;
       /** Only from the Auto SL maintainer's admission: where the side's stop goes for this order. */
       readonly autoStopPrice?: number;
+      /** Only from the Auto SL maintainer's admission: the order carries Auto SL's own stop. */
+      readonly autoStopLeg?: CliAutoStopLeg;
     };
 
 export const cliAdmitOrder = (input: CliAdmitInput): CliAdmitOutcome => callEnforcedRisk('cliAdmitOrder', input);

@@ -3,7 +3,9 @@ import type { BatchOrderResult, OrderPartResult, PlaceOrdersResult } from '../ap
 import type {
   ClassifyExposure,
   HostAcknowledgedOpening,
+  HostAdmittedOpening,
   HostOpeningAdmission,
+  HostOpeningLeg,
   HostOpeningOrderPolicy,
 } from './HostBindings';
 
@@ -53,12 +55,15 @@ const notSent = (message: string) => Object.assign(new Error(message), { outcome
 const isClosing = (order: PlaceOrderOpts): boolean =>
   order?.reduceOnly === true || order?.close === true || (order?.amount === 0 && isStopLikeOrderType(order?.type));
 
-const acknowledge = async (admission: HostAcknowledgedOpening, timeoutMs = 5_000): Promise<void> => {
+const acknowledge = async (
+  admission: HostAcknowledgedOpening,
+  timeoutMs = 5_000,
+): Promise<void | HostAdmittedOpening> => {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw notSent('Opening acknowledgement timeout is invalid');
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([
+    return await Promise.race([
       admission.beforeSend(controller.signal),
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
@@ -95,7 +100,31 @@ export const dispatchAcknowledgedOrders = async ({
   const closingCredit = new Map<string, number>();
   let firstFailure: { error: unknown } | undefined;
   let settleBatch: ReturnType<HostOpeningAdmission['reserve']> | undefined;
-  let sharedAcknowledgement: Promise<void> | undefined;
+  let sharedAcknowledgement: Promise<void | readonly (HostAdmittedOpening | undefined)[]> | undefined;
+
+  /** An admitted opening keeps its identity, never grows past its part, and is already rounded. */
+  const checkAdmitted = (admitted: PlaceOrderOpts, part: Part): PlaceOrderOpts => {
+    if (
+      admitted.symbol !== part.order.symbol ||
+      admitted.side !== part.order.side ||
+      admitted.type !== part.order.type ||
+      admitted.reduceOnly ||
+      admitted.close ||
+      admitted.amount > part.order.amount
+    ) {
+      throw notSent('Opening admission changed the order identity or increased its size');
+    }
+    const order = prepare(admitted);
+    if (order.amount > part.order.amount) throw notSent('Opening admission increased the order size');
+    if (
+      ['amount', 'price', 'triggerPrice', 'stopLoss', 'takeProfit'].some(
+        (field) => order[field as keyof PlaceOrderOpts] !== admitted[field as keyof PlaceOrderOpts],
+      )
+    ) {
+      throw notSent('Opening admission returned an unrounded order');
+    }
+    return order;
+  };
 
   const fail = (part: Part, error: unknown, sent: boolean): void => {
     firstFailure ??= { error };
@@ -124,11 +153,16 @@ export const dispatchAcknowledgedOrders = async ({
     let settled = false;
     let effective = part;
     try {
-      const order = Object.freeze({ ...(admission?.order ?? part.order) });
+      let order = Object.freeze({ ...(admission?.order ?? part.order) });
       effective = { ...part, order, ...(admission?.sizing ? { sizing: admission.sizing } : {}) };
       if (admission) {
         settle = admission.reserve();
-        await acknowledge(admission, policy.timeoutMs);
+        // terms admitted only at the send (a size cut, the stop it was admitted with) are the ones that go
+        const admitted = await acknowledge(admission, policy.timeoutMs);
+        if (admitted) {
+          order = Object.freeze({ ...checkAdmitted(admitted.order, part) });
+          effective = { ...part, order, ...(admitted.sizing ? { sizing: admitted.sizing } : {}) };
+        }
       }
       assertCurrent();
       const child = intent ? placementLegIntent(intent, `order:${part.index}:${part.kind}`) : undefined;
@@ -143,7 +177,7 @@ export const dispatchAcknowledgedOrders = async ({
           amount: order.amount,
           outcome: 'accepted',
           orderIds: Object.freeze([...ids]),
-          ...(admission?.sizing ? { sizing: admission.sizing } : {}),
+          ...(effective.sizing ? { sizing: effective.sizing } : {}),
         }),
       );
       settled = true;
@@ -223,6 +257,12 @@ export const dispatchAcknowledgedOrders = async ({
     }
   }
 
+  // the opening legs a batch admission acknowledges at once, as they are sent
+  const legs: HostOpeningLeg[] = [];
+  const admittedLeg = (index: number) => {
+    sharedAcknowledgement ??= Promise.resolve().then(() => batchAdmission!.beforeSend!(legs));
+    return sharedAcknowledgement.then((admitted) => admitted?.[legs.findIndex((leg) => leg.index === index)]);
+  };
   let reservationFailure: { error: unknown } | undefined;
   if (batchAdmission) {
     try {
@@ -241,7 +281,7 @@ export const dispatchAcknowledgedOrders = async ({
             return {
               order: { ...admitted, amount: admitted.amount - (orders[part.index].amount - part.order.amount) },
               reserve: () => () => {},
-              beforeSend: () => (sharedAcknowledgement ??= Promise.resolve().then(() => batchAdmission.beforeSend!())),
+              beforeSend: () => admittedLeg(part.index),
             };
           })
         : policy.admit(Object.freeze(openings.map((part) => part.order)));
@@ -249,26 +289,11 @@ export const dispatchAcknowledgedOrders = async ({
       for (const [i, part] of openings.entries()) {
         try {
           const admission = admissions[i];
-          if (
-            admission.order.symbol !== part.order.symbol ||
-            admission.order.side !== part.order.side ||
-            admission.order.type !== part.order.type ||
-            admission.order.reduceOnly ||
-            admission.order.close ||
-            admission.order.amount > part.order.amount ||
-            typeof admission.beforeSend !== 'function'
-          ) {
+          if (typeof admission.beforeSend !== 'function') {
             throw notSent('Opening admission changed the order identity or increased its size');
           }
-          const order = prepare(admission.order);
-          if (order.amount > part.order.amount) throw notSent('Opening admission increased the order size');
-          if (
-            ['amount', 'price', 'triggerPrice', 'stopLoss', 'takeProfit'].some(
-              (field) => order[field as keyof PlaceOrderOpts] !== admission.order[field as keyof PlaceOrderOpts],
-            )
-          ) {
-            throw notSent('Opening admission returned an unrounded order');
-          }
+          const order = checkAdmitted(admission.order, part);
+          if (batchAdmission) legs.push({ index: part.index, order });
           pending.push(send(part, { ...admission, order }));
         } catch (error) {
           fail(part, error, false);

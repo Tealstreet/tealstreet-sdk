@@ -310,9 +310,21 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
 - Auto SL (web's order: tighten, then admit): where `host.autoStop.active` holds for an opening's side, the gate
   does not decide synchronously. The order is marked pending; at send time the wrapper (or a script admission's
   `beforeSend`) builds the exact `cliAdmitOrder` input, awaits `autoStop.tightenThenAdmit`, and applies the answer
-  as the synchronous path does. A refusal or failure is NotSent. A script order's terms are read by the adapter
-  before `beforeSend`, so one the maintainer would resize refuses. Without `autoStop` (one-shot commands) every
-  opening is admitted synchronously.
+  as the synchronous path does. A refusal or failure is NotSent. A script's `beforeSend` admits each opening LEG the
+  adapter hands it (its close already sent, so `opening: true`, priced with no closing credit) and answers the terms
+  admitted, which the adapter sends: a size cut, and the bracket the crate attaches, never refuse for differing from
+  the unsplit order. Without `autoStop` (one-shot commands) every opening is admitted synchronously.
+- Auto SL ownership (TEAL-645, as web's settle): an admission whose order carries Auto SL's own stop returns
+  `autoStopLeg`; its answer (ids, a journal's placed entry legs, or none) goes to `autoStop.noteOwnEntry`, which
+  records the entries and the leg in the maintainer and sends the record. The crate sends an add bare where the
+  side's Full stop covers it and refuses one over the trader's Full stop farther out, or any resting or triggered
+  add over the trader's HyroTrader slot (its entry stop takes that slot on fill).
+- The trader's size-less stop loss (`stop` with no `$` size, `breakeven`): `gateCliOrder` routes it through the
+  wrapper, which calls `autoStop.takeFullSlot` right before the send (the slot is the trader's from then on, so
+  Auto SL never moves it) and `restoreFullSlot` only on a definitive refusal; refused while an own HyroTrader entry's
+  bracket rests on the side. Without the hooks the stop simply goes (R3).
+- An opening algo on a side Auto SL runs goes to `autoStop.algoStart` (the side's frozen max loss, refused during a
+  takeover or on settings that are not current); a host without it refuses such a start.
 - The CLI script adapter binds `admitOpeningOrders` to `admitCliOpeningOrders`: script sends settle through the
   admission's `reserve`, not the wrapper. Its `sizing` reaches the script's result and the `[script]` audit row.
 - `chase` and `twap` call `gateCliAlgoStart` (Sam, 2026-12-13): the crate gates the whole algo as one capped

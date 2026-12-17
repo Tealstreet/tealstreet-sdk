@@ -455,7 +455,7 @@ fn an_order_is_admitted_through_the_op_and_under_auto_stop_loss_through_the_main
     assert!(plain["ledger"].is_object());
     // the maintainer sizes it against the auto stop, and the order carries that stop, as on web: the reservation's
     // bracket is what the order holds, so a fill is stopped even if no maintainer runs after it
-    let m = maintainer();
+    let mut m = maintainer();
     let stops = vec![own_stop("own", 59_800.0, 0.0)];
     let auto: Value = serde_json::from_str(
         &m.admit_order(&admit_input(order, stops).to_string())
@@ -729,5 +729,352 @@ fn a_placed_stop_is_handed_over_as_the_ownership_record_once() {
         m.take_owned_record(),
         "",
         "the same record is not handed over twice"
+    );
+}
+
+// --- review of #4355: the Full slot, ownership evidence, algo freezes and tightens ---
+
+fn admit_on(venue: &str, order: Value, orders: Vec<Value>) -> Value {
+    let mut input = admit_input(order, orders);
+    input["trade"]["exchangeName"] = json!(venue);
+    input
+}
+
+fn admit_with(m: &mut Maintainer, input: Value) -> Value {
+    step(m.admit_order(&input.to_string()).unwrap())
+}
+
+/// The trader's stop in the side's one Full slot: HyroTrader's has no scope, Bybit's is position-scoped.
+fn trader_slot(venue: &str, price: f64) -> Value {
+    let mut slot = order("theirs", "stop_market", "sell", price, 0.0, true);
+    if venue != "hyrotrader" {
+        slot["extra"] = json!({ "stopScope": "position" });
+    }
+    slot
+}
+
+fn note_trader_full_stop(m: &mut Maintainer, venue: &str, orders: Vec<Value>, now: f64) -> Value {
+    let input = json!({
+        "account": "main", "exchangeName": venue, "symbol": "BTCUSDT", "side": "long",
+        "orders": orders, "now": now,
+    });
+    step(m.note_trader_full_stop(&input.to_string()).unwrap())
+}
+
+/// NX `enforcedRiskGate.autoStopLimit.test.ts`, "a market add over the trader's Full stop": the long is open with
+/// the trader's Full stop in its slot, recorded as theirs (`noteTraderFullStop`).
+fn over_trader_slot(venue: &str, stop: f64) -> Maintainer {
+    let mut m = maintainer();
+    note_trader_full_stop(&mut m, venue, vec![trader_slot(venue, stop)], T0);
+    m.take_owned_record();
+    m
+}
+
+fn market_add() -> Value {
+    json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.01 })
+}
+
+#[test]
+fn a_market_add_goes_bare_while_the_traders_full_stop_sits_within_max_loss() {
+    for venue in ["bybit", "hyrotrader"] {
+        let mut m = over_trader_slot(venue, 59_900.0);
+        let admitted = admit_with(
+            &mut m,
+            admit_on(venue, market_add(), vec![trader_slot(venue, 59_900.0)]),
+        );
+        assert_eq!(admitted["kind"], "admitted", "{venue}: {admitted}");
+        assert_eq!(admitted["amount"].as_f64(), Some(0.01), "{venue}");
+        assert!(admitted.get("stopLoss").is_none(), "{venue}: {admitted}");
+        // an add sent bare records no leg: the trader's Full stop never reads as Auto SL's
+        assert!(admitted.get("autoStopLeg").is_none(), "{venue}: {admitted}");
+        assert!(
+            admitted.get("autoStopPrice").is_none(),
+            "{venue}: {admitted}"
+        );
+    }
+}
+
+#[test]
+fn a_market_add_is_refused_while_the_traders_full_stop_sits_past_it() {
+    for venue in ["bybit", "hyrotrader"] {
+        // 0.1 at 60,000: their stop at 55,200 holds the position alone within 500, not with the add
+        let mut m = over_trader_slot(venue, 55_200.0);
+        let mut input = admit_on(venue, market_add(), vec![trader_slot(venue, 55_200.0)]);
+        input["trade"]["positions"] = json!([position(0.1)]);
+        let refused = admit_with(&mut m, input);
+        assert_eq!(refused["kind"], "refused", "{venue}: {refused}");
+        assert!(
+            refused["message"].as_str().unwrap().contains("Full stop"),
+            "{venue}: {refused}"
+        );
+    }
+}
+
+#[test]
+fn hyrotrader_refuses_a_resting_or_triggered_add_over_the_traders_full_stop() {
+    let resting = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "limit", "amount": 0.01, "price": 59_950.0 });
+    let triggered = json!({
+        "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.01, "price": 59_950.0,
+        "triggerPrice": 60_050.0,
+    });
+    for add in [resting, triggered] {
+        let mut m = over_trader_slot("hyrotrader", 59_900.0);
+        let refused = admit_with(
+            &mut m,
+            admit_on(
+                "hyrotrader",
+                add.clone(),
+                vec![trader_slot("hyrotrader", 59_900.0)],
+            ),
+        );
+        assert_eq!(refused["kind"], "refused", "{add}: {refused}");
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap()
+                .contains("resting order"),
+            "{refused}"
+        );
+        // the trader's stop stays theirs: nothing was recorded for the refused add
+        assert_eq!(m.take_owned_record(), "");
+    }
+}
+
+#[test]
+fn bybit_sends_a_resting_add_with_its_own_stop_beside_the_traders_full_stop() {
+    let mut m = over_trader_slot("bybit", 59_900.0);
+    let resting = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "limit", "amount": 0.01, "price": 59_950.0 });
+    let admitted = admit_with(
+        &mut m,
+        admit_on("bybit", resting, vec![trader_slot("bybit", 59_900.0)]),
+    );
+    assert_eq!(admitted["kind"], "admitted", "{admitted}");
+    let stop = admitted["stopLoss"].as_f64().expect("its own stop");
+    assert_eq!(
+        admitted["autoStopLeg"],
+        json!({ "trigger": stop, "restless": false })
+    );
+}
+
+/// A flat HyroTrader market buy carries Auto SL's stop; once answered, its entry and the Full row that stop leaves
+/// are Auto SL's in the record the host sends, after a reload too. A trader's own bracket stays theirs.
+#[test]
+fn an_auto_entrys_answer_records_its_entry_and_leg_as_auto_stop_losss() {
+    let mut m = maintainer();
+    let mut flat = admit_on("hyrotrader", market_add(), vec![]);
+    flat["trade"]["positions"] = json!([]);
+    let admitted = admit_with(&mut m, flat.clone());
+    assert_eq!(admitted["kind"], "admitted", "{admitted}");
+    let stop = admitted["stopLoss"].as_f64().expect("the auto bracket");
+    assert_eq!(
+        admitted["autoStopLeg"],
+        json!({ "trigger": stop, "restless": true })
+    );
+    m.take_owned_record();
+    let answered = json!({
+        "account": "main", "exchangeName": "hyrotrader", "symbol": "BTCUSDT", "side": "long",
+        "entryIds": ["e1"], "trigger": stop, "restless": true, "mayBePlaced": true, "now": T0,
+    });
+    m.note_own_entry(&answered.to_string()).unwrap();
+    let record: Value = serde_json::from_str(&m.take_owned_record()).unwrap();
+    assert!(record["entries"]["main"]["e1"].is_number(), "{record}");
+    let leg = format!("BTCUSDT|long|{}", safe_cex_num::js_number_string(stop));
+    assert!(record["legs"]["main"][&leg].is_number(), "{record}");
+
+    // the trader's own stop on the order: no leg, so nothing is recorded as Auto SL's
+    let mut own = flat;
+    own["order"]["stopLoss"] = json!(59_000.0);
+    let theirs = admit_with(&mut maintainer(), own);
+    assert_eq!(theirs["kind"], "admitted", "{theirs}");
+    assert!(theirs.get("autoStopLeg").is_none(), "{theirs}");
+}
+
+#[test]
+fn a_restless_entry_without_an_id_records_its_leg_only_while_it_may_be_placed() {
+    let answer = |may_be_placed: bool| {
+        json!({
+            "account": "main", "exchangeName": "bybit", "symbol": "BTCUSDT", "side": "long",
+            "entryIds": [], "trigger": 59_500.0, "restless": true, "mayBePlaced": may_be_placed,
+            "now": T0,
+        })
+    };
+    let mut refused = maintainer();
+    refused.note_own_entry(&answer(false).to_string()).unwrap();
+    assert_eq!(refused.take_owned_record(), "");
+    let mut unknown = maintainer();
+    unknown.note_own_entry(&answer(true).to_string()).unwrap();
+    let record: Value = serde_json::from_str(&unknown.take_owned_record()).unwrap();
+    assert!(
+        record["legs"]["main"]["BTCUSDT|long|partial|59500"].is_number(),
+        "{record}"
+    );
+}
+
+/// web `createStopLossOrder`: the trader's Full stop takes the slot from Auto SL, and a definitive refusal hands
+/// it back. While an own HyroTrader entry's bracket rests on the side the trader's stop is refused.
+#[test]
+fn a_traders_full_stop_takes_the_slot_and_a_refusal_hands_it_back() {
+    let mut m = maintainer();
+    let positions = vec![position(1.0)];
+    let first = begin(&mut m, view("bybit", vec![], positions.clone()), T0);
+    let price = first["send"]["price"].as_f64().unwrap();
+    let mut placed = order("s1", "stop_market", "sell", price, 0.0, true);
+    placed["close"] = json!(true);
+    placed["extra"] = json!({ "stopScope": "position" });
+    let scene = view("bybit", vec![placed.clone()], positions);
+    resolve(
+        &mut m,
+        json!({ "kind": "done", "ids": ["s1"] }),
+        scene.clone(),
+        T0 + 50.0,
+    );
+    m.take_owned_record();
+    let taken = note_trader_full_stop(&mut m, "bybit", vec![placed.clone()], T0 + 100.0);
+    assert_eq!(taken, json!({ "taken": ["s1"] }));
+    let record: Value = serde_json::from_str(&m.take_owned_record()).unwrap();
+    assert!(record["disowned"]["main"]["s1"].is_number(), "{record}");
+    // the slot is the trader's: the next round leaves it where it is, whatever its price
+    let mut theirs = placed.clone();
+    theirs["price"] = json!(price - 2_000.0);
+    let round = begin(
+        &mut m,
+        view("bybit", vec![theirs], vec![position(1.0)]),
+        T0 + 20_000.0,
+    );
+    assert!(
+        round.get("send").is_none_or(|send| send["kind"] != "amend"),
+        "{round}"
+    );
+    // refused for sure: the ids are Auto SL's again
+    let mut back = maintainer();
+    back.restore_own_auto_stops(
+        &json!({ "account": "main", "ids": ["s1"], "now": T0 }).to_string(),
+    )
+    .unwrap();
+    let record: Value = serde_json::from_str(&back.take_owned_record()).unwrap();
+    assert!(record["ids"]["main"]["s1"].is_number(), "{record}");
+
+    // an own HyroTrader entry's bracket resting on the side would replace the trader's stop on fill
+    let mut hyro = maintainer();
+    let mut entry = order("e1", "limit", "buy", 59_000.0, 0.01, false);
+    entry["stopLoss"] = json!(58_500.0);
+    hyro.note_own_entry(
+        &json!({
+            "account": "main", "exchangeName": "hyrotrader", "symbol": "BTCUSDT", "side": "long",
+            "entryIds": ["e1"], "trigger": 58_500.0, "restless": false, "mayBePlaced": true, "now": T0,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let refused = note_trader_full_stop(&mut hyro, "hyrotrader", vec![entry], T0);
+    assert_eq!(
+        refused["refused"]["key"], "trade.enforced-risk-runtime-auto-bracket-rests-under-full-stop",
+        "{refused}"
+    );
+    // a venue with no Full slot takes nothing
+    assert_eq!(
+        note_trader_full_stop(&mut maintainer(), "okx", vec![], T0),
+        json!({ "taken": [] })
+    );
+}
+
+/// An opening algo on a side Auto SL runs is priced at the side's frozen max loss, as a direct order is.
+#[test]
+fn an_algo_start_under_auto_stop_loss_uses_the_sides_frozen_max_loss() {
+    let mut input = admit_input(Value::Null, vec![own_stop("keep", 59_800.0, 0.0)]);
+    input["input"] = json!({ "symbol": "BTCUSDT", "side": "buy", "nativeSize": 1.0, "reduceOnly": false, "kind": "TWAP" });
+    let live = ok("cliAlgoStart", input.clone());
+    assert_eq!(live["kind"], "start", "{live}");
+    let settings = json!({
+        "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+        "frozen": { "main": { "BTCUSDT": { "long": { "value": 400, "from": { "kind": "amount", "value": 500 } } } } },
+    });
+    let m = Maintainer::new(&settings.to_string()).unwrap();
+    let frozen = step(m.algo_start(&input.to_string()).unwrap());
+    assert_eq!(frozen["kind"], "start", "{frozen}");
+    assert!(
+        frozen["nativeSize"].as_f64().unwrap() < live["nativeSize"].as_f64().unwrap(),
+        "frozen {frozen} live {live}"
+    );
+}
+
+fn two_stop_tighten(stops: Vec<Value>) -> Value {
+    json!({
+        "account": "main", "symbol": "BTCUSDT", "side": "long", "now": T0, "settingsCurrent": true,
+        "legs": [{ "price": 60_001.0, "nativeSize": 0.5, "marketFilled": true }],
+        "view": view("okx", stops, vec![position(1.0)]),
+    })
+}
+
+/// S6: between two amends, the second stop moved nearer by the trader, or disowned by a fresh read, is left as is.
+#[test]
+fn a_tighten_amends_only_stops_still_auto_stop_losss_and_still_looser() {
+    let a = own_stop("a", 59_500.0, 0.5);
+    let b = own_stop("b", 59_400.0, 0.5);
+    let mut probe = maintainer();
+    let first = step(
+        probe
+            .begin_tighten(&two_stop_tighten(vec![a.clone(), b.clone()]).to_string())
+            .unwrap(),
+    );
+    assert_eq!(first["send"]["kind"], "amend", "{first}");
+    assert_eq!(first["send"]["order"]["id"], "a");
+    let price = first["send"]["price"].as_f64().unwrap();
+    let mut a_moved = a.clone();
+    a_moved["price"] = json!(price);
+    // control: nothing changed, so the second amend goes to b at the price
+    let next = resolve(
+        &mut probe,
+        json!({ "kind": "done" }),
+        view("okx", vec![a_moved.clone(), b.clone()], vec![position(1.0)]),
+        T0 + 10.0,
+    );
+    assert_eq!(next["send"]["order"]["id"], "b", "{next}");
+
+    // the trader moved b nearer the market than the price: never loosened back to it
+    let mut m = maintainer();
+    step(
+        m.begin_tighten(&two_stop_tighten(vec![a.clone(), b.clone()]).to_string())
+            .unwrap(),
+    );
+    let mut b_nearer = b.clone();
+    b_nearer["price"] = json!(price + 50.0);
+    let after = resolve(
+        &mut m,
+        json!({ "kind": "done" }),
+        view(
+            "okx",
+            vec![a_moved.clone(), b_nearer.clone()],
+            vec![position(1.0)],
+        ),
+        T0 + 10.0,
+    );
+    assert!(after.get("send").is_none(), "{after}");
+
+    // a fresh settings read disowned b: it is the trader's and is not amended
+    let mut m = maintainer();
+    step(
+        m.begin_tighten(&two_stop_tighten(vec![a.clone(), b.clone()]).to_string())
+            .unwrap(),
+    );
+    m.set_settings(
+        &json!({
+            "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+            "owned": { "disowned": { "main": { "b": T0 + 5.0 } } },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let after = resolve(
+        &mut m,
+        json!({ "kind": "done" }),
+        view("okx", vec![a_moved, b], vec![position(1.0)]),
+        T0 + 10.0,
+    );
+    assert!(
+        after
+            .get("send")
+            .is_none_or(|send| send["order"]["id"] != "b"),
+        "{after}"
     );
 }

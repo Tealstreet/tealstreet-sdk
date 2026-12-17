@@ -90,15 +90,20 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  *   `{settings?: {status:'known', settings: ModeSettings, plannedStops} | {status:'off'},
  *     account?: string, freshPositionsRead: boolean, trade: TradeSpec, chases?: RunningChase[],
  *     twaps?: RunningTwap[], ledger: Reservations | null, sentBrackets?: {long?, short?},
- *     order: {symbol, side, type, amount, price?, triggerPrice?, stopLoss?, reduceOnly?, close?},
+ *     order: {symbol, side, type, amount, price?, triggerPrice?, stopLoss?, reduceOnly?, close?,
+ *       timeInForce?, opening?},
  *     sendId: string, at: number}`. `settings` absent is no registered host; `ledger` null is an
  *   account with no ledger yet. Output: `{kind:'ungoverned'}` (send the order unchanged) |
  *   `{kind:'refused', message, ledger?}` | `{kind:'admitted', amount, reduceOnly?: true,
  *   stopLoss?, reserved, sentBrackets, sizing?: {symbol, requestedSize, sentSize, maxLoss?,
- *   currency, reason}, autoStopPrice?, ledger}`. Send `{...order, amount, reduceOnly?, stopLoss?}`;
+ *   currency, reason}, autoStopPrice?, autoStopLeg?: {trigger, restless}, ledger}`. Send
+ *   `{...order, amount, reduceOnly?, stopLoss?}`;
  *   print `sizing.reason` first; `reserved` means the send holds a reservation under `sendId`;
  *   store `ledger` and `sentBrackets` whenever present (a refusal after the book was read keeps
- *   the resting reservations it wrote). `autoStopPrice` comes only from `AutoStopMaintainer.admitOrder`.
+ *   the resting reservations it wrote). `autoStopPrice` and `autoStopLeg` come only from
+ *   `AutoStopMaintainer.admitOrder`; `autoStopLeg` (the order carries Auto SL's own stop) goes to
+ *   `noteOwnEntry` once the send is answered. `opening: true` prices all of it as an opening (its
+ *   closing part was already sent).
  * - `cliAlgoStart` — cli-core `gateCliAlgoStart`. The same base input with `trade: TradeSpec | null`
  *   (null: unlisted), `input: {symbol, side, nativeSize, reduceOnly, kind: 'chase' | 'TWAP'}` and
  *   `sendId?` (a TWAP's start reservation). Output: `{kind:'ungoverned'}` | `{kind:'refused',
@@ -157,6 +162,24 @@ export class AutoStopMaintainer {
   active(inputJson: string): boolean;
   /** `cliAdmitOrder`, deciding as web does where Auto SL is active for the order's side. */
   admitOrder(inputJson: string): string;
+  /** `cliAlgoStart`, a side Auto SL runs priced at its frozen max loss as `admitOrder` prices it. */
+  algoStart(inputJson: string): string;
+  /**
+   * `{account, exchangeName, symbol, side: 'long' | 'short', entryIds, trigger, restless,
+   * mayBePlaced, now}`: an opening admitted with `autoStopLeg` was answered. `entryIds` are its
+   * venue ids (with a journal's placed entry legs); `mayBePlaced` is false only for a definitive
+   * notSent/rejected. Records the entries and the leg as Auto SL's; drain with `takeOwnedRecord`.
+   */
+  noteOwnEntry(inputJson: string): void;
+  /**
+   * `{account, exchangeName, symbol, side: 'long' | 'short', orders, now}`: the trader sets the
+   * side's Full stop. `{refused: RuntimeMessage}` (send nothing) | `{taken: string[]}`: the slot is
+   * the trader's from now on; hand `taken` to `restoreOwnAutoStops` if the send is definitively
+   * refused.
+   */
+  noteTraderFullStop(inputJson: string): string;
+  /** `{account, ids, now}`: the ids are Auto SL's again. */
+  restoreOwnAutoStops(inputJson: string): void;
   /**
    * `{account, owner?, lifetime?, view, now, settingsCurrent}`: the account's round (every symbol it
    * holds, both sides), as web's maintenance runs it. `owner`/`lifetime` key its memory (default

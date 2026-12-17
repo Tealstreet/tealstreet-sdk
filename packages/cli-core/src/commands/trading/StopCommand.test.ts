@@ -1,5 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { StopCommand } from './StopCommand';
+import { setCliEnforcedRiskHost } from '../../order/enforcedRisk/host';
 import type { CommandContext } from '../Command';
 import {
   OrderSide,
@@ -571,5 +572,33 @@ describe('StopCommand — suffix-USD size regression', () => {
     const order = lastOrder(ex);
     expect(order.symbol).toBe('BTCUSDT');
     expect(order.amount).toBeCloseTo(0.02);
+  });
+});
+
+// review of #4355 (S8/A3): the trader's size-less stop takes Auto SL's Full slot before it is sent, the first one too
+describe("StopCommand — the trader's Full stop under Auto SL", () => {
+  afterEach(() => setCliEnforcedRiskHost(undefined));
+
+  it('hands the Full slot to the trader before the first size-less stop is sent', async () => {
+    const steps: string[] = [];
+    const placeOrder = vi.fn(async () => {
+      steps.push('send');
+      return ['stop-1'];
+    });
+    const ex = { ...makeExchange([pos()]), name: 'bybit', placeOrder } as unknown as ExchangeLike;
+    const takeFullSlot = vi.fn(() => {
+      steps.push('take');
+      return { taken: [] };
+    });
+    setCliEnforcedRiskHost({
+      readSettings: () => ({ status: 'off' }),
+      accountOf: () => 'a',
+      report: vi.fn(),
+      autoStop: { active: () => false, tightenThenAdmit: vi.fn(), takeFullSlot },
+    });
+    const r = await new StopCommand().execute(ctx(['stop', 'at', '49000'], ex));
+    expect(r.success).toBe(true);
+    expect(steps).toEqual(['take', 'send']);
+    expect(takeFullSlot).toHaveBeenCalledWith(ex, 'a', 'BTCUSDT', 'long');
   });
 });

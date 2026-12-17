@@ -12,10 +12,13 @@ use serde::{Deserialize, Serialize};
 use crate::attached_legs::fold_attached_legs;
 use crate::core::decide::enforce_opening_risk;
 use crate::currency::{RiskCurrencyContext, native_position_size, risk_currency_of};
+use crate::host::messages as host_messages;
 use crate::host::opening::{
     OpeningDecision, OpeningOptions, auto_stop_worded, decide_enforced_risk_opening,
 };
-use crate::host::state::{AutoStopState, HostPosition};
+use crate::host::state::{
+    AutoStopState, HostPosition, is_full_stop, keeps_full_stop_on, stop_trigger_of,
+};
 use crate::port::{StoreExtras, TradeRead, read_trade};
 use crate::reservations::{
     NewReservation, ReservationLeg, ReservationLegPositions, Reservations, RestingOptions,
@@ -26,9 +29,9 @@ use crate::settings::{
     resolve_enforced_risk_account,
 };
 use crate::types::{
-    Book, Candidate, Decision, GateMode, Leg, Market, NotSentOutcome, OrderSide, OrderType,
-    Outcome, PerSide, Position, PositionMode, PositionSide, Refusal, Send as SendPart, SendReserve,
-    SentOutcome, WorkingEntry,
+    Book, Candidate, Decision, GateMode, Leg, Market, NotSentOutcome, Order, OrderSide,
+    OrderStatus, OrderType, Outcome, PerSide, Position, PositionMode, PositionSide, Refusal,
+    Send as SendPart, SendReserve, SentOutcome, WorkingEntry,
 };
 
 /// TS: CliEnforcedRiskSettingsRead. `known`: the signed-in user's synced setting as last read;
@@ -753,9 +756,17 @@ pub fn gate_cli_algo_start(
     }
     let trade = read_trade(exchange.store, exchange.extras, &input.symbol);
     let scene = trade.as_ref().map(|trade| CliScene::of(exchange, trade));
-    cli_algo_start(scene.as_ref(), host, &CliLedger::default(), input, None, at)
-        .outcome
-        .start
+    cli_algo_start(
+        scene.as_ref(),
+        host,
+        &CliLedger::default(),
+        input,
+        None,
+        None,
+        at,
+    )
+    .outcome
+    .start
 }
 
 /// What an algo start the host lets run holds on the ledger.
@@ -770,13 +781,15 @@ pub struct AlgoStarted {
 /// gated at start as one opening at its assumed fill, capped to fit, and refused only where an
 /// ordinary order would be. No stop can ride an algo's children, so a planned stop does not count.
 /// `scene` is `None` while the market is not listed. With `twap_send_id`, an admitted TWAP holds a
-/// reservation under it until its manager shows it; `at` is the host clock.
+/// reservation under it until its manager shows it; `at` is the host clock. With `auto_stop` (the
+/// maintainer's state) a side Auto SL runs is priced at its frozen max loss, as a direct order is.
 pub fn cli_algo_start(
     scene: Option<&CliScene>,
     host: Option<&CliHost>,
     ledger: &CliLedger,
     input: &CliAlgoStartInput,
     twap_send_id: Option<&str>,
+    auto_stop: Option<&AutoStopState>,
     at: f64,
 ) -> Gated<AlgoStarted> {
     let started = |start: AlgoStart| AlgoStarted {
@@ -800,7 +813,18 @@ pub fn cli_algo_start(
         Ok(None) => return unchanged(),
         Err(message) => return Gated::unread(started(AlgoStart::Refused(message))),
     };
-    let read = read_book(scene, &governed, ledger, at);
+    let mut read = read_book(scene, &governed, ledger, at);
+    let market = &scene.trade.market;
+    if let Some(state) = auto_stop.filter(|state| {
+        state.auto_stop_active_for_side(
+            governed.account,
+            Some(market),
+            scene.exchange_name,
+            position_side(input.side),
+        )
+    }) {
+        read.book = state.with_frozen_max_loss(&read.book, governed.account, &market.symbol, false);
+    }
     let decided = algo_decision(scene, &read.book, input);
     let start = |outcome: AlgoStarted, ledger: Reservations| Gated {
         outcome,
@@ -998,6 +1022,108 @@ pub struct CliOrder {
     pub reduce_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close: Option<bool>,
+    /// safe-cex `OrderTimeInForce`: an IOC/FOK limit cannot rest (`cannotRest`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_in_force: Option<String>,
+    /// TS gate input `opening`: the caller already sent this order's closing part, so all of it is
+    /// priced as an opening, never closing credit against a position that may still show that part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<bool>,
+}
+
+/// TS: cannotRest. Only a market order, or an IOC/FOK limit, with no trigger fills while the side's
+/// Full stop is there to cover it; any other entry can fill after that stop is gone.
+fn cannot_rest(order: &CliOrder) -> bool {
+    !order.trigger_price.is_some_and(|trigger| trigger > 0.0)
+        && (order.order_type == OrderType::Market
+            || (order.order_type == OrderType::Limit
+                && matches!(
+                    order.time_in_force.as_deref(),
+                    Some("ImmediateOrCancel" | "FillOrKill")
+                )))
+}
+
+/// TS: FullStopCovering. The side's Full stop on a Full-stop venue: at the bracket or nearer
+/// (`Covered`), the trader's farther out (`TraderPast`), possibly another session's own not yet in
+/// this one's record (`Pending`), or the trader's under a resting HyroTrader entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullStopCovering {
+    Covered,
+    TraderPast,
+    Pending,
+    RestingOverTrader,
+}
+
+/// TS: fullStopCoveringIn, for a side Auto SL is active on. `orders` are the venue's rows.
+fn full_stop_covering(
+    state: &mut AutoStopState,
+    account: &str,
+    exchange_name: &str,
+    orders: &[Rc<Order>],
+    order: &CliOrder,
+    stop: f64,
+    now: f64,
+) -> Option<FullStopCovering> {
+    if !keeps_full_stop_on(exchange_name) {
+        return None;
+    }
+    let side = position_side(order.side);
+    let symbol = order.symbol.as_str();
+    let open: Vec<Rc<Order>> = orders
+        .iter()
+        .filter(|o| o.status == OrderStatus::Open)
+        .cloned()
+        .collect();
+    if !cannot_rest(order) {
+        // HyroTrader applies a resting entry's attached stop as the position's Full stop on fill, replacing the trader's
+        if exchange_name != "hyrotrader" {
+            return None;
+        }
+        let trader =
+            state.trader_full_slot_stop(account, &open, symbol, side, exchange_name, now)?;
+        let pending = state.auto_stop_ownership_pending(&trader, account, exchange_name, now);
+        return Some(if pending.is_some() {
+            FullStopCovering::Pending
+        } else {
+            FullStopCovering::RestingOverTrader
+        });
+    }
+    let covers = |at: f64| {
+        let slack = 1e-9 * math_max(at, stop);
+        match side {
+            PositionSide::Long => at >= stop - slack,
+            PositionSide::Short => at <= stop + slack,
+        }
+    };
+    let own = state.whole_stop_of(account, &open, symbol, side, now);
+    let own_at = own
+        .filter(|own| is_full_stop(own))
+        .and_then(|own| stop_trigger_of(&own));
+    if own_at.is_some_and(covers) {
+        return Some(FullStopCovering::Covered);
+    }
+    let trader = state.trader_full_slot_stop(account, &open, symbol, side, exchange_name, now)?;
+    if stop_trigger_of(&trader).is_some_and(covers) {
+        return Some(FullStopCovering::Covered);
+    }
+    // possibly another session's own stop, not yet in this one's record: never told to the trader as theirs
+    let pending = state.auto_stop_ownership_pending(&trader, account, exchange_name, now);
+    Some(if pending.is_some() {
+        FullStopCovering::Pending
+    } else {
+        FullStopCovering::TraderPast
+    })
+}
+
+/// TS: fullStopRefusal. The refusal for a Full stop the bracket cannot be sent beside.
+fn full_stop_refusal(covering: Option<FullStopCovering>, stop: f64) -> Option<String> {
+    let message = match covering? {
+        FullStopCovering::Covered => return None,
+        FullStopCovering::TraderPast => host_messages::auto_trader_full_stop_opening(stop),
+        FullStopCovering::Pending => host_messages::auto_moving(),
+        FullStopCovering::RestingOverTrader => host_messages::auto_resting_unsupported(),
+    };
+    Some(message.text)
 }
 
 /// TS: marketFillPrice. Where a market order is assumed to fill: the far touch, else the last price.
@@ -1086,6 +1212,18 @@ pub struct Admitted {
     pub sizing: Option<OrderSizing>,
     /// Under Auto SL, where the side's stop goes for this order (the maintainer places it).
     pub auto_stop_price: Option<f64>,
+    /// The order carries Auto SL's own stop: its settlement records the entry and this leg as Auto SL's.
+    pub auto_stop_leg: Option<AutoStopLeg>,
+}
+
+/// Auto SL's stop an entry carries (TS settle's `bracketStop` and `restless`): what its settlement
+/// hands `rememberOwnAutoStopEntries` and `rememberOwnAutoStopLeg`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoStopLeg {
+    pub trigger: f64,
+    /// An entry that cannot rest: no pass sees its leg before the fill (TEAL-692).
+    pub restless: bool,
 }
 
 /// What `admitGated` decides for one order.
@@ -1099,8 +1237,9 @@ pub enum Admission {
 }
 
 /// The Auto SL host an admission decides under: the maintainer's state and the side's positions.
+/// The state is mutable: an ownership check notes when it first saw an unrecorded stop.
 pub struct AutoStopHost<'a> {
-    pub state: &'a AutoStopState,
+    pub state: &'a mut AutoStopState,
     pub positions: &'a [HostPosition],
     pub now: f64,
 }
@@ -1115,7 +1254,7 @@ pub fn admit_cli_order(
     ledger: &CliLedger,
     order: &CliOrder,
     send_id: &str,
-    auto_stop: Option<&AutoStopHost>,
+    auto_stop: Option<&mut AutoStopHost>,
     at: f64,
 ) -> Gated<Admission> {
     if order.reduce_only == Some(true) || order.close == Some(true) {
@@ -1126,7 +1265,11 @@ pub fn admit_cli_order(
         Ok(None) => return Gated::unread(Admission::Ungoverned),
         Err(message) => return Gated::unread(Admission::Refused(message)),
     };
-    let read = read_book(scene, &governed, ledger, at);
+    let mut read = read_book(scene, &governed, ledger, at);
+    // web's `opening`: without a reduce-only market the core credits no part of the order as closing
+    if order.opening == Some(true) {
+        read.book.reduce_only_market = false;
+    }
     let decided = order_decision(scene, &governed, &read, order, auto_stop);
     let mut state = read.ledger;
     let outcome = match decided {
@@ -1153,6 +1296,7 @@ pub fn admit_cli_order(
                         sent_brackets,
                         sizing: decided.sizing,
                         auto_stop_price: decided.auto_stop_price,
+                        auto_stop_leg: decided.auto_stop_leg,
                     })
                 }
             }
@@ -1170,6 +1314,7 @@ struct OrderDecision {
     stop_loss: Option<f64>,
     sizing: Option<OrderSizing>,
     auto_stop_price: Option<f64>,
+    auto_stop_leg: Option<AutoStopLeg>,
 }
 
 fn order_decision(
@@ -1177,7 +1322,7 @@ fn order_decision(
     governed: &Governed,
     read: &ReadBook,
     order: &CliOrder,
-    auto_stop: Option<&AutoStopHost>,
+    auto_stop: Option<&mut AutoStopHost>,
 ) -> Result<OrderDecision, String> {
     let trade = scene.trade;
     let book = &read.book;
@@ -1229,6 +1374,7 @@ fn order_decision(
             stop_loss,
             sizing: sizing.map(|sizing| order_sizing(&order.symbol, sizing)),
             auto_stop_price: None,
+            auto_stop_leg: None,
         });
     };
     auto_order_decision(scene, governed, book, order, own, leg, auto)
@@ -1255,15 +1401,14 @@ fn auto_order_decision(
     order: &CliOrder,
     own: Option<f64>,
     leg: Leg,
-    auto: &AutoStopHost,
+    auto: &mut AutoStopHost,
 ) -> Result<OrderDecision, String> {
     let trade = scene.trade;
     let symbol = trade.market.symbol.as_str();
     let account = governed.account;
     let own_stop_under_auto = own.is_some();
-    let frozen = auto
-        .state
-        .with_frozen_max_loss(book, account, symbol, false);
+    let state: &AutoStopState = auto.state;
+    let frozen = state.with_frozen_max_loss(book, account, symbol, false);
     let candidate = Candidate {
         side: order.side,
         legs: vec![leg.clone()],
@@ -1273,7 +1418,7 @@ fn auto_order_decision(
         attached_stop: own,
     };
     let decided = decide_enforced_risk_opening(
-        auto.state,
+        state,
         &frozen,
         &candidate,
         GateMode::Cap,
@@ -1316,6 +1461,7 @@ fn auto_order_decision(
             stop_loss: None,
             sizing: None,
             auto_stop_price: auto_stop.map(|at| at.price),
+            auto_stop_leg: None,
         });
     };
     let auto_trimmed = match &auto_stop {
@@ -1350,23 +1496,46 @@ fn auto_order_decision(
     });
     assert_above_minimum(sizing.as_ref(), trade, scene.exchange_name)?;
     // As web's gate (`applyBracketStop`): every entry carries the stop it was priced with, the trader's own or Auto
-    // SL's, so the reservation's bracket is the one the order holds and a fill is never left unstopped while no
-    // maintainer runs. Web sends an add bare where a Full stop already covers its fill; that check is not here yet,
-    // so such an add carries a Partial beside the Full stop (the safe direction) until it is.
-    let stop_loss = match part.bracket_stop {
+    // SL's, except where the side's Full stop already covers its fill. Beside the trader's Full stop farther out,
+    // or over it on HyroTrader (whose entry stop takes the Full slot on fill), no stop of Auto SL's can go.
+    let bracket = match part.bracket_stop {
         Some(Some(bracket)) => Some(bracket),
         _ => None,
     };
+    let covering = match (bracket, own_stop_under_auto) {
+        (Some(stop), false) => full_stop_covering(
+            auto.state,
+            account,
+            scene.exchange_name,
+            &trade.orders,
+            order,
+            stop,
+            auto.now,
+        ),
+        _ => None,
+    };
+    if let Some(refusal) = bracket.and_then(|stop| full_stop_refusal(covering, stop)) {
+        return Err(refusal);
+    }
+    let covered = covering == Some(FullStopCovering::Covered);
+    let stop_loss = bracket.filter(|_| !covered);
     Ok(OrderDecision {
         part,
         leg: admitted.legs.first().cloned().unwrap_or(leg),
         stop_loss,
         sizing: sizing.map(|sizing| order_sizing(&order.symbol, sizing)),
-        auto_stop_price: if own_stop_under_auto {
+        auto_stop_price: if own_stop_under_auto || covered {
             None
         } else {
             auto_stop.map(|at| at.price)
         },
+        // the trader's own stop stays theirs: Auto SL owns only the stops it set (TEAL-645)
+        auto_stop_leg: stop_loss
+            .filter(|_| !own_stop_under_auto)
+            .map(|trigger| AutoStopLeg {
+                trigger,
+                restless: cannot_rest(order),
+            }),
     })
 }
 

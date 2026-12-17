@@ -451,20 +451,23 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
     expect(autoStop.tightenThenAdmit).not.toHaveBeenCalled();
   });
 
-  it('admits a script opening in beforeSend, and refuses one the maintainer would resize', async () => {
-    autoStopHost(async ({ input }) => admitting(1)(input as never));
-    const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(1)])!;
-    expect(admission.orders[0].amount).toBe(1);
-    await admission.beforeSend!();
+  it('admits each script opening leg in beforeSend as an opening, and answers the terms it admitted', async () => {
+    let seen: CliAdmitInput | undefined;
+    autoStopHost(async ({ input }) => {
+      seen = input;
+      return admitting(0.3, { stopLoss: 59_000 })(input as never);
+    });
+    const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(2)])!;
+    expect(admission.orders[0].amount).toBe(2);
+    // the adapter sent the order's close first: the leg it hands over is the opening part alone
+    const leg = { index: 0, order: { ...marketBuy(2), amount: 1 } };
+    const [admitted] = (await admission.beforeSend!([leg])) ?? [];
+    expect(seen?.order).toMatchObject({ amount: 1, opening: true });
+    // the crate's size and its stop are what the adapter sends: a flat buy's own bracket is never a refusal
+    expect(admitted?.order).toMatchObject({ amount: 0.3, stopLoss: 59_000 });
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
     admission.reserve()({ ids: ['script-1'] });
     expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['script-1']);
-
-    resetCliEnforcedRiskLedgers();
-    autoStopHost(async ({ input }) => admitting(0.3)(input as never));
-    const resized = admitCliOpeningOrders(exchangeWith(), [marketBuy(1)])!;
-    await expect(resized.beforeSend!()).rejects.toThrow(/sent only at the size and stop it is admitted with/);
-    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
   });
 
   it('holds nothing when the call was settled before its Auto SL admission finished', async () => {
@@ -475,7 +478,7 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
       return admitting(1)(input as never);
     });
     const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(1)])!;
-    const before = admission.beforeSend!();
+    const before = admission.beforeSend!([{ index: 0, order: marketBuy(1) }]);
     // the dispatch timed out and settled the call as not sent
     admission.reserve()({ error: Object.assign(new Error('timed out'), { outcome: 'notSent' }) });
     finish();
@@ -504,5 +507,161 @@ describe('an algo start applies the crate answer', () => {
   it("refuses with the crate's message", () => {
     algoStart = () => ({ kind: 'refused', message: "Not started. A TWAP can't carry a stop loss." });
     expect(() => gateCliAlgoStart(exchangeWith(), algo())).toThrow("Not started. A TWAP can't carry a stop loss.");
+  });
+});
+
+describe('review of #4355: Auto SL ownership, the trader Full stop and algo starts', () => {
+  /** The REPL's Auto SL host: the crate's admission at the send, plus the ownership hooks under test. */
+  const autoStopWith = (extra: Partial<NonNullable<CliEnforcedRiskHost['autoStop']>> = {}) => {
+    const autoStop = {
+      active: vi.fn(() => true),
+      tightenThenAdmit: vi.fn(
+        async <R>({ inputOf, apply }: { inputOf: () => CliAdmitInput; apply: (outcome: CliAdmitOutcome) => R }) =>
+          apply(admit(inputOf() as never)),
+      ),
+      ...extra,
+    };
+    host = { ...host, autoStop };
+    setCliEnforcedRiskHost(host);
+    return autoStop;
+  };
+  // the placement is read after preparing: the first pending send installs the wrapper
+  const prepared = (exchange: ExchangeLike, order: Parameters<typeof prepareCliOrder>[1]) => {
+    const sent = prepareCliOrder(exchange, order);
+    return (exchange.placeOrder as (order: PlaceOrderOpts) => Promise<string[]>)(sent);
+  };
+  const failing = (fields: Record<string, unknown>) =>
+    vi.fn(async () => {
+      throw Object.assign(new Error('send failed'), fields);
+    });
+
+  // S7/A2: web's settle records the entry and the stop leg it carried, so a fresh holder knows that stop is Auto SL's
+  it('records an answered Auto SL entry and its stop leg with the maintainer, from a partial receipt too', async () => {
+    const noteOwnEntry = vi.fn();
+    autoStopWith({ noteOwnEntry });
+    admit = admitting(1, { stopLoss: 59_000, autoStopLeg: { trigger: 59_000, restless: true } });
+    const leg = { symbol: MARKET.symbol, side: 'long', trigger: 59_000, restless: true };
+
+    const answered = exchangeWith();
+    await prepared(answered, marketBuy(1));
+    expect(noteOwnEntry).toHaveBeenLastCalledWith(answered, ACCOUNT, {
+      ...leg,
+      entryIds: ['venue-1'],
+      mayBePlaced: true,
+    });
+
+    const journal = [
+      { role: 'entry', status: 'placed', orderIds: ['entry-2'] },
+      { role: 'stopLoss', status: 'unknown' },
+    ];
+    const partial = exchangeWith(failing({ outcome: 'unknown', elements: journal }));
+    await expect(prepared(partial, marketBuy(1))).rejects.toThrow('send failed');
+    expect(noteOwnEntry).toHaveBeenLastCalledWith(partial, ACCOUNT, {
+      ...leg,
+      entryIds: ['entry-2'],
+      mayBePlaced: true,
+    });
+
+    const rejected = exchangeWith(failing({ outcome: 'rejected' }));
+    await expect(prepared(rejected, marketBuy(1))).rejects.toThrow('send failed');
+    expect(noteOwnEntry).toHaveBeenLastCalledWith(rejected, ACCOUNT, { ...leg, entryIds: [], mayBePlaced: false });
+
+    // an order carrying the trader's own stop has no Auto SL leg: nothing is recorded as Auto SL's
+    noteOwnEntry.mockClear();
+    admit = admitting(1, { stopLoss: 58_000 });
+    const theirs = exchangeWith();
+    await prepared(theirs, marketBuy(1, { stopLoss: 58_000 }));
+    expect(noteOwnEntry).not.toHaveBeenCalled();
+  });
+
+  // S8/A3: web createStopLossOrder's hand-off of the side's one Full slot
+  describe("the trader's size-less stop", () => {
+    const bybit = (placeOrder: ExchangeLike['placeOrder']) =>
+      ({
+        ...exchangeWith(placeOrder),
+        name: 'bybit',
+        store: {
+          ...exchangeWith().store,
+          positions: [{ symbol: MARKET.symbol, side: 'long', contracts: 1, notional: 60_000, entryPrice: 60_000 }],
+        },
+      }) as unknown as ExchangeLike;
+    const fullStop = {
+      symbol: MARKET.symbol,
+      side: OrderSide.Sell,
+      type: OrderType.StopLoss,
+      amount: 0,
+      reduceOnly: true,
+      price: 59_000,
+      triggerPrice: 59_000,
+    };
+
+    it('takes the slot from Auto SL just before it is sent', async () => {
+      const steps: string[] = [];
+      const takeFullSlot = vi.fn(() => {
+        steps.push('take');
+        return { taken: ['auto-1'] };
+      });
+      const restoreFullSlot = vi.fn();
+      autoStopWith({ takeFullSlot, restoreFullSlot });
+      const exchange = bybit(
+        vi.fn(async () => {
+          steps.push('send');
+          return ['stop-1'];
+        }),
+      );
+      const prepared = prepareCliOrder(exchange, fullStop);
+      expect(takeFullSlot).not.toHaveBeenCalled();
+      await exchange.placeOrder!(prepared);
+      expect(steps).toEqual(['take', 'send']);
+      expect(takeFullSlot).toHaveBeenCalledWith(exchange, ACCOUNT, MARKET.symbol, 'long');
+      expect(restoreFullSlot).not.toHaveBeenCalled();
+    });
+
+    it('hands the slot back only when the send was refused for sure', async () => {
+      const restoreFullSlot = vi.fn();
+      autoStopWith({ takeFullSlot: vi.fn(() => ({ taken: ['auto-1'] })), restoreFullSlot });
+      const rejected = bybit(failing({ outcome: 'rejected' }));
+      await expect(prepared(rejected, fullStop)).rejects.toThrow('send failed');
+      expect(restoreFullSlot).toHaveBeenCalledWith(rejected, ACCOUNT, ['auto-1']);
+      restoreFullSlot.mockClear();
+      const unknown = bybit(failing({ outcome: 'unknown' }));
+      await expect(prepared(unknown, fullStop)).rejects.toThrow('send failed');
+      expect(restoreFullSlot).not.toHaveBeenCalled();
+    });
+
+    it("refuses while an own entry's bracket would replace it, and leaves a sized stop alone", async () => {
+      const placeOrder = vi.fn(async () => ['stop-1']);
+      const takeFullSlot = vi.fn(() => ({
+        refused: 'Not sent. A resting order on this side carries auto stop loss’s stop.',
+      }));
+      autoStopWith({ takeFullSlot });
+      const exchange = bybit(placeOrder);
+      await expect(prepared(exchange, fullStop)).rejects.toThrow(EnforcedRiskRefusalError);
+      expect(placeOrder).not.toHaveBeenCalled();
+      takeFullSlot.mockClear();
+      await prepared(exchange, { ...fullStop, amount: 0.5 });
+      expect(takeFullSlot).not.toHaveBeenCalled();
+    });
+  });
+
+  // A9: an algo start on a side Auto SL runs is priced by the maintainer (frozen side, takeover barrier)
+  it('starts an opening algo on an Auto SL side through the maintainer, and refuses without one', () => {
+    const algoStartAt = vi.fn((_exchange: ExchangeLike, _account: string, input: Inputs) => ({
+      kind: 'start' as const,
+      nativeSize: 0.5,
+      ledger: { sends: [held(input.sendId as string)], journals: [] },
+      reserved: false,
+    }));
+    autoStopWith({ algoStart: algoStartAt as never });
+    algoStart = () => ({ kind: 'ungoverned' });
+    const exchange = exchangeWith();
+    expect(gateCliAlgoStart(exchange, algo())).toBe(0.5);
+    expect(algoStartAt).toHaveBeenCalledWith(exchange, ACCOUNT, expect.objectContaining({ input: algo() }));
+    expect(calls.some((c) => c.op === 'cliAlgoStart')).toBe(false);
+
+    autoStopWith();
+    expect(() => gateCliAlgoStart(exchangeWith(), algo())).toThrow(/^Not started\. .*auto stop loss cannot price it/);
+    // a reduce-only algo never waits on it
+    expect(gateCliAlgoStart(exchangeWith(), algo(true))).toBe(2);
   });
 });

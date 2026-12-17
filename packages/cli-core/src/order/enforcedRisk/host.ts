@@ -1,5 +1,13 @@
 import type { ExchangeLike } from '../../types';
-import type { CliAdmitInput, CliAdmitOutcome, EnforcedRiskModeSettings, EnforcedRiskPlannedStops } from './policy';
+import type {
+  CliAdmitInput,
+  CliAdmitOutcome,
+  CliAlgoStartInput,
+  CliAlgoStartOutcome,
+  CliGateBase,
+  EnforcedRiskModeSettings,
+  EnforcedRiskPlannedStops,
+} from './policy';
 
 /**
  * What the host knows about the trader's synced `trade.enforcedRiskMode` setting (TEAL-471).
@@ -35,6 +43,21 @@ export interface CliAutoStopAdmitRequest<R> {
   readonly apply: (outcome: CliAdmitOutcome) => R;
 }
 
+/** An Auto SL opening's send answered (web's settle): what `AutoStopMaintainer.noteOwnEntry` records. */
+export interface CliAutoStopEntryAnswer {
+  readonly symbol: string;
+  readonly side: 'long' | 'short';
+  readonly trigger: number;
+  readonly restless: boolean;
+  /** The answer's venue ids, and a journal's placed entry legs. */
+  readonly entryIds: readonly string[];
+  /** False only for a definitive notSent/rejected. */
+  readonly mayBePlaced: boolean;
+}
+
+/** The trader's Full stop takes the side's slot: refused, or the ids that were Auto SL's, to hand back on a refusal. */
+export type CliTraderFullStopHandoff = { readonly refused: string } | { readonly taken: readonly string[] };
+
 /**
  * The REPL's Auto SL maintainer (TEAL-751). Where it is active for an opening's side, the opening is decided as web
  * decides it: tighten the side's stop first, then admit (`AutoStopMaintainer.admitOrder`), both at send time.
@@ -44,6 +67,27 @@ export interface CliAutoStopHost {
   active(exchange: ExchangeLike, account: string, symbol: string, side: 'long' | 'short'): boolean;
   /** Tighten, then admit. Rejecting withholds the opening NotSent. */
   tightenThenAdmit<R>(request: CliAutoStopAdmitRequest<R>): Promise<R>;
+  /** Record an answered opening's entries and stop leg as Auto SL's, and send that record to the server. */
+  noteOwnEntry?(exchange: ExchangeLike, account: string, answer: CliAutoStopEntryAnswer): void;
+  /** Before the trader's size-less stop goes out: the side's Full slot is theirs from now on (persisted). */
+  takeFullSlot?(
+    exchange: ExchangeLike,
+    account: string,
+    symbol: string,
+    side: 'long' | 'short',
+  ): CliTraderFullStopHandoff;
+  /** The trader's Full stop was definitively refused: what `takeFullSlot` took is Auto SL's again (persisted). */
+  restoreFullSlot?(exchange: ExchangeLike, account: string, ids: readonly string[]): void;
+  /**
+   * An opening chase or TWAP on a side Auto SL runs (`AutoStopMaintainer.algoStart`): priced at the side's frozen max
+   * loss, refused while the account is being taken over or the settings are not current. Without it such a start
+   * refuses.
+   */
+  algoStart?(
+    exchange: ExchangeLike,
+    account: string,
+    input: CliGateBase & { readonly input: CliAlgoStartInput; readonly sendId: string },
+  ): CliAlgoStartOutcome;
 }
 
 /**

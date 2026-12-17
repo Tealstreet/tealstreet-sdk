@@ -68,7 +68,7 @@ pub fn call(op: &str, input: &str) -> String {
 fn host_op(op: &str, input: &Wire) -> Option<Res<Wire>> {
     Some(match op {
         "cliAdmitOrder" => cli::admit_order(input, None),
-        "cliAlgoStart" => cli::algo_start(input),
+        "cliAlgoStart" => cli::algo_start(input, None),
         "cliGovernedAccount" => cli::governed_account(input),
         "reservationOp" => reservation_op(input),
         "legPositions" => leg_positions_op(input),

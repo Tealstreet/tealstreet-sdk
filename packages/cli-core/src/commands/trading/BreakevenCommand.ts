@@ -124,18 +124,18 @@ export class BreakevenCommand extends TradingBaseCommand {
         ? OrderType.TakeProfit
         : OrderType.StopLoss;
 
-    await exchange.placeOrder(
-      prepareCliOrder(exchange, {
-        symbol: targetSymbol,
-        side: orderSide,
-        type,
-        timeInForce: OrderTimeInForce.GoodTillCancel,
-        reduceOnly: true,
-        price,
-        triggerPrice: price,
-        amount: 0,
-      }),
-    );
+    // read `placeOrder` after preparing: a size-less stop installs the wrapper that hands Auto SL's Full slot over
+    const prepared = prepareCliOrder(exchange, {
+      symbol: targetSymbol,
+      side: orderSide,
+      type,
+      timeInForce: OrderTimeInForce.GoodTillCancel,
+      reduceOnly: true,
+      price,
+      triggerPrice: price,
+      amount: 0,
+    });
+    await exchange.placeOrder(prepared);
 
     const moved = price === base ? '' : ` (break-even ${base}, offset ${offsetArg})`;
     this.printSuccess(ctx, `Stop moved to ${price}${moved}`);

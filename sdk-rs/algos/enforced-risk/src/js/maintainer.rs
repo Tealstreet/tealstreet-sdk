@@ -548,15 +548,93 @@ impl Maintainer {
 
     /// `cliAdmitOrder` under this process's Auto SL state: where Auto SL is active for the order's
     /// side, the web gate's opening decision. Positions may carry `liquidationPrice`.
-    pub fn admit_order(&self, input: &str) -> Res<String> {
+    pub fn admit_order(&mut self, input: &str) -> Res<String> {
         let input = Wire::parse(input)?;
         let positions = host_positions(input.get("trade").get("positions"))?;
-        let host = AutoStopHost {
-            state: &self.state,
+        let mut host = AutoStopHost {
+            state: &mut self.state,
             positions: &positions,
             now: input.get("at").num()?,
         };
-        Ok(super::cli::admit_order(&input, Some(&host))?.to_text())
+        Ok(super::cli::admit_order(&input, Some(&mut host))?.to_text())
+    }
+
+    /// `cliAlgoStart` under this process's Auto SL state: a side Auto SL runs is priced at its
+    /// frozen max loss, as `admitOrder` prices a direct order.
+    pub fn algo_start(&self, input: &str) -> Res<String> {
+        let input = Wire::parse(input)?;
+        Ok(super::cli::algo_start(&input, Some(&self.state))?.to_text())
+    }
+
+    /// `{account, exchangeName, symbol, side, entryIds, trigger, restless, mayBePlaced, now}`: an
+    /// opening that carried Auto SL's stop (`autoStopLeg`) was answered (web's settle). Its entries
+    /// are Auto SL's, and so is its stop leg once an entry is known placed, or a restless entry may be.
+    pub fn note_own_entry(&mut self, input: &str) -> Res<()> {
+        let input = Wire::parse(input)?;
+        let account = input.get("account").str()?;
+        let now = input.get("now").num()?;
+        let entry_ids: Vec<String> = input.maybe("entryIds")?.unwrap_or_default();
+        let restless = input.get("restless").is_true();
+        self.state
+            .remember_own_auto_stop_entries(&entry_ids, account, now);
+        if !entry_ids.is_empty() || (restless && input.get("mayBePlaced").is_true()) {
+            self.state.remember_own_auto_stop_leg(
+                account,
+                input.get("exchangeName").str()?,
+                input.get("symbol").str()?,
+                input.get("side").read::<PositionSide>()?,
+                input.get("trigger").num()?,
+                restless,
+                now,
+            );
+        }
+        Ok(())
+    }
+
+    /// `{account, exchangeName, symbol, side, orders, now}`: the trader sets the side's Full stop
+    /// (web `createStopLossOrder`). `{refused: RuntimeMessage}` while an own HyroTrader entry's
+    /// bracket rests on the side (it would replace that stop on fill), else `{taken: ids}`: every id
+    /// in the slot is the trader's from now on, and `taken` were Auto SL's, to hand back on a refusal.
+    pub fn note_trader_full_stop(&mut self, input: &str) -> Res<String> {
+        let input = Wire::parse(input)?;
+        let account = input.get("account").str()?;
+        let exchange = input.get("exchangeName").str()?;
+        let symbol = input.get("symbol").str()?;
+        let side = input.get("side").read::<PositionSide>()?;
+        let now = input.get("now").num()?;
+        let orders: Vec<Rc<Order>> = input
+            .get("orders")
+            .read::<Vec<Order>>()?
+            .into_iter()
+            .map(Rc::new)
+            .collect();
+        if !keeps_full_stop_on(exchange) {
+            return Ok(obj([("taken", Wire::Arr(Vec::new()))]).to_text());
+        }
+        if self
+            .state
+            .own_bracket_rests_under_full_slot(account, &orders, symbol, side, exchange, now)
+        {
+            let refused = messages::auto_bracket_rests_under_full_stop();
+            return Ok(obj([("refused", Wire::of(&refused))]).to_text());
+        }
+        let taken = self
+            .state
+            .note_trader_full_stop(account, &orders, symbol, side, exchange, now);
+        Ok(obj([("taken", Wire::of(&taken))]).to_text())
+    }
+
+    /// `{account, ids, now}`: a trader's Full stop was definitively refused, so the ids
+    /// `noteTraderFullStop` took are Auto SL's again (web's hand-back).
+    pub fn restore_own_auto_stops(&mut self, input: &str) -> Res<()> {
+        let input = Wire::parse(input)?;
+        let account = input.get("account").str()?;
+        let now = input.get("now").num()?;
+        let ids: Vec<String> = input.maybe("ids")?.unwrap_or_default();
+        for id in ids {
+            self.state.remember_own_auto_stop(&id, account, now);
+        }
+        Ok(())
     }
 
     /// `{account, owner?, lifetime?, view, now, settingsCurrent}`: the account's round, every side
@@ -1129,7 +1207,10 @@ impl Maintainer {
                         },
                     }
                 }
-                Tighten::Amend { mut queue, moved } => {
+                Tighten::Amend {
+                    mut queue,
+                    mut moved,
+                } => {
                     if let Some(answer) = result.take() {
                         if let SendResult::Failed { message, .. } = answer {
                             self.maintainer.warn_once(
@@ -1139,6 +1220,25 @@ impl Maintainer {
                             return Step::Refused(tighten_failed(Param::Text(message)));
                         }
                         queue.pop_front();
+                    }
+                    // each amend goes only to a stop still Auto SL's and still looser than the price, as the
+                    // store and ownership show it now: one the trader moved, or a fresh read disowned, is left
+                    if !queue.is_empty() {
+                        let Some(plan) = self.plan_tighten(run, data, now) else {
+                            return Step::Finished;
+                        };
+                        let targets = tighten_targets(&plan, run.price, side);
+                        queue = queue
+                            .into_iter()
+                            .filter_map(|queued| {
+                                let current =
+                                    targets.iter().find(|stop| stop.id == queued.id).cloned();
+                                if current.is_none() {
+                                    moved.remove(&queued.id);
+                                }
+                                current
+                            })
+                            .collect();
                     }
                     let Some(stop) = queue.front().cloned() else {
                         run.stage = Tighten::Settle {
@@ -1158,7 +1258,7 @@ impl Maintainer {
                         run,
                         Action::Amend {
                             order: stop,
-                            price: Some(price),
+                            price: Some(run.price),
                             amount: None,
                         },
                     );

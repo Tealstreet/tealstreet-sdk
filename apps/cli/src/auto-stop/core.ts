@@ -3,8 +3,11 @@
 // file only types the JSON boundary and wraps the wasm class, so the driver and its tests talk to an interface.
 
 import { decodeWire, encodeWire } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
+import type { CliAutoStopEntryAnswer } from '@tealstreet/cli-core/src/order/enforcedRisk/host';
 import type {
   CliAdmitOutcome,
+  CliAlgoStartInput,
+  CliAlgoStartOutcome,
   CliGateBase,
   CliGateOrder,
   CliRunningChase,
@@ -93,6 +96,13 @@ export interface AutoStopCoreSettings {
   readonly excluded: unknown;
 }
 
+/** The account an ownership call is about, and when. */
+interface AutoStopAccountInput {
+  readonly account: string;
+  readonly exchangeName: string;
+  readonly now: number;
+}
+
 interface RunContext {
   readonly view: AutoStopStoreView;
   readonly now: number;
@@ -128,6 +138,24 @@ export interface AutoStopCore {
   ): AutoStopStep;
   /** `cliAdmitOrder` under this process's Auto SL state. */
   admitOrder(input: CliGateBase & { readonly order: CliGateOrder }): CliAdmitOutcome;
+  /** `cliAlgoStart` under this process's Auto SL state: a side it runs is priced at its frozen max loss. */
+  algoStart?(input: CliGateBase & { readonly input: CliAlgoStartInput; readonly sendId: string }): CliAlgoStartOutcome;
+  /** An opening admitted with `autoStopLeg` was answered: its entries and leg are Auto SL's (`takeOwnedRecord`). */
+  noteOwnEntry?(input: AutoStopAccountInput & CliAutoStopEntryAnswer): void;
+  /** The trader sets the side's Full stop: refused, or the ids now theirs that were Auto SL's. */
+  noteTraderFullStop?(
+    input: AutoStopAccountInput & {
+      readonly symbol: string;
+      readonly side: AutoStopSide;
+      readonly orders: readonly Order[];
+    },
+  ): { readonly refused: AutoStopMessage } | { readonly taken: readonly string[] };
+  /** The trader's Full stop was refused for sure: these ids are Auto SL's again. */
+  restoreOwnAutoStops?(input: {
+    readonly account: string;
+    readonly ids: readonly string[];
+    readonly now: number;
+  }): void;
   /** How the last step ended, and the store as it is now: the next step. */
   resolve(input: RunContext & { readonly result: AutoStopSendResult }): AutoStopStep;
   takeEvents(): AutoStopEvent[];
@@ -145,6 +173,10 @@ export interface WasmAutoStopMaintainer {
   setSettings(json: string): void;
   active(json: string): boolean;
   admitOrder(json: string): string;
+  algoStart(json: string): string;
+  noteOwnEntry(json: string): void;
+  noteTraderFullStop(json: string): string;
+  restoreOwnAutoStops(json: string): void;
   beginRound(json: string): string;
   beginTighten(json: string): string;
   resolve(json: string): string;
@@ -166,6 +198,10 @@ export const wrapWasmMaintainer = (
     setSettings: (next) => inner.setSettings(encodeWire(next)),
     active: (input) => inner.active(encodeWire(input)),
     admitOrder: (input) => decodeWire(inner.admitOrder(encodeWire(input))),
+    algoStart: (input) => decodeWire(inner.algoStart(encodeWire(input))),
+    noteOwnEntry: (input) => inner.noteOwnEntry(encodeWire(input)),
+    noteTraderFullStop: (input) => decodeWire(inner.noteTraderFullStop(encodeWire(input))),
+    restoreOwnAutoStops: (input) => inner.restoreOwnAutoStops(encodeWire(input)),
     beginRound: (input) => decodeWire(inner.beginRound(encodeWire(input))),
     beginTighten: (input) => decodeWire(inner.beginTighten(encodeWire(input))),
     resolve: (input) => decodeWire(inner.resolve(encodeWire(input))),
