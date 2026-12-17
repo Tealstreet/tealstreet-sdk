@@ -233,7 +233,7 @@ fn cancelling_one_leg_of_a_sized_bracket_amends_it_away() {
     assert!(read.url.contains("orders-tpsl-pending"), "{}", read.url);
     h.respond(
         read,
-        r#"{"code":"0","msg":"success","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":null,"slTriggerPrice":"55000","state":"live"}]}"#,
+        r#"{"code":"0","msg":"success","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#,
     );
     assert!(
         failure(&h).is_none(),
@@ -243,9 +243,9 @@ fn cancelling_one_leg_of_a_sized_bracket_amends_it_away() {
     assert!(!h.pending.iter().any(|r| r.url.contains("cancel-tpsl")));
 }
 
-/// The existing sibling fallback remains active when native read-back fails.
+/// An accepted native edit leaves the surviving leg intact on inconclusive readback.
 #[test]
-fn an_amend_whose_read_back_lacks_the_kept_leg_falls_back() {
+fn an_accepted_amend_with_inconclusive_readback_preserves_the_kept_leg() {
     let mut h = Harness::new();
     sized_bracket(&mut h);
     let r = h.take("amend-tpsl");
@@ -256,9 +256,10 @@ fn an_amend_whose_read_back_lacks_the_kept_leg_falls_back() {
     let read = h.take("tpslId=500");
     h.respond(read, r#"{"code":"0","msg":"success","data":[]}"#);
     assert!(
-        h.pending.iter().any(|r| r.url.contains("cancel-tpsl")),
-        "falls back to cancel and re-place"
+        !h.pending.iter().any(|r| r.url.contains("cancel-tpsl")),
+        "the accepted edit must not release cancel-and-replace"
     );
+    assert!(failure(&h).unwrap().message.contains("did not confirm"));
 }
 
 /// A refused amend falls back to cancel then re-place at the surviving leg's size.

@@ -612,11 +612,24 @@ fn amend(h: &mut Harness, amount: f64) {
 }
 
 #[test]
-fn legacy_unknown_protection_reference_normalizes_to_last() {
+fn conditional_replacement_preserves_known_stop_reference() {
     // TS:1292-1293/1959-1968/2006-2019 cancels then places with normalized references.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | nested-trigger-reference refusal
     for field in ["tpTriggerPriceType", "slTriggerPriceType"] {
         let mut h = amend_conditional_with_reference("garbage", field);
+        if field == "slTriggerPriceType" {
+            assert!(
+                h.failures
+                    .iter()
+                    .any(|error| error.message.contains("stop-loss trigger source"))
+            );
+            assert!(
+                h.requests
+                    .iter()
+                    .all(|(method, _)| *method != safe_cex_engine::Method::Post)
+            );
+            continue;
+        }
         assert!(h.failures.is_empty());
         h.reply(
             "cancel-algo",
@@ -626,6 +639,7 @@ fn legacy_unknown_protection_reference_normalizes_to_last() {
         let request = h.take("order-algo");
         let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(body["attachAlgoOrders"][0][field], "last");
+        assert_eq!(body["attachAlgoOrders"][0]["slTriggerPriceType"], "index");
         h.respond(
             request,
             r#"{"code":"0","data":{"algoId":"100","code":"0"}}"#,
