@@ -1355,7 +1355,23 @@ fn a_stale_tpsl_does_not_abort_cancel_all() {
 
 #[test]
 fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
-    for (earlier_cancel, contradictory_sweep) in [(false, false), (true, false), (true, true)] {
+    const REFUSED: &str = r#"{"code":20003,"msg":"Sweep refused"}"#;
+    for (earlier_cancel, sweep_reply) in [
+        (false, REFUSED),
+        (true, REFUSED),
+        (
+            true,
+            r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[{"orderId":"protect","errorCode":20003}]}}"#,
+        ),
+        (
+            true,
+            r#"{"code":0,"data":{"failureList":[{"orderId":"protect","errorCode":20003},{"orderId":"protect","errorCode":20007}]}}"#,
+        ),
+        (
+            true,
+            r#"{"code":0,"data":{"orderId":"protect","errorCode":20003}}"#,
+        ),
+    ] {
         let (mut e, _) = startup();
         if !earlier_cancel {
             let rows = e
@@ -1367,6 +1383,13 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
                 .collect();
             e.store_mut().set_orders(rows);
         }
+        let stop_index = e
+            .store()
+            .orders()
+            .iter()
+            .filter(|row| row.symbol == "BTCUSDT" && row.status == OrderStatus::Open)
+            .position(|row| row.id == "protect__position-1__sl")
+            .unwrap();
         e.handle(
             1.0,
             Event::Command(Command::CancelSymbolOrders {
@@ -1381,11 +1404,7 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
             let response = if request.url.ends_with("/tpsl/cancel_order") {
                 r#"{"code":20007,"msg":"Order not found"}"#
             } else if request.url.ends_with("/trade/cancel_all_orders") {
-                if contradictory_sweep {
-                    r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[{"orderId":"protect","errorCode":20003}]}}"#
-                } else {
-                    r#"{"code":20003,"msg":"Sweep refused"}"#
-                }
+                sweep_reply
             } else {
                 assert!(request.url.ends_with("/trade/cancel_orders"));
                 regular_accepted = true;
@@ -1406,7 +1425,7 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
         }
         assert_eq!(regular_accepted, earlier_cancel);
         let error = failure.expect("refused final sweep");
-        if contradictory_sweep {
+        if sweep_reply != REFUSED {
             assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
             assert!(
                 error
@@ -1416,6 +1435,11 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
                     .all(|id| !id.starts_with("protect"))
             );
             let elements = error.elements.expect("cancel outcomes");
+            assert!(elements.iter().any(|row| row.element.index == stop_index
+                && matches!(
+                    row.result,
+                    safe_cex_engine::write_plan::ElementResult::Unknown { .. }
+                )));
             let applied: Vec<_> = elements
                 .iter()
                 .filter_map(|row| match &row.result {
@@ -1457,65 +1481,77 @@ fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
 
 #[test]
 fn unattributed_ordinary_cancel_echo_does_not_advance_symbol_sweep() {
-    for body in [
-        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"errorCode":20003}]}}"#,
-        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"orderId":"one","errorCode":20003}]}}"#,
-        r#"{"code":0,"data":{"successList":[{"orderId":"one","errorCode":20003}],"failureList":[{"orderId":"unanswered","errorCode":20003}]}}"#,
-    ] {
-        let (mut e, socket) = startup();
-        event(
-            &mut e,
-            socket,
-            r#"{"ch":"order","data":{"event":"CREATE","symbol":"BTCUSDT","orderId":"unanswered","side":"Buy","orderType":"LIMIT","qty":"1","price":"100","status":"NEW"}}"#,
-        );
-        e.handle(
-            1.0,
-            Event::Command(Command::CancelSymbolOrders {
-                command: 82,
-                symbol: "BTCUSDT".into(),
-            }),
-        );
-        let mut sent = requests(&mut e);
-        while let Some(request) = sent.pop() {
-            if request.url.ends_with("/tpsl/cancel_order") {
-                reply(
-                    &mut e,
-                    request.id,
-                    r#"{"code":20007,"msg":"Order not found"}"#,
+    for symbol_sweep in [false, true] {
+        for body in [
+            r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"errorCode":20003}]}}"#,
+            r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"orderId":"one","errorCode":20003}]}}"#,
+            r#"{"code":0,"data":{"successList":[{"orderId":"one","errorCode":20003}],"failureList":[{"orderId":"unanswered","errorCode":20003}]}}"#,
+        ] {
+            let (mut e, socket) = startup();
+            event(
+                &mut e,
+                socket,
+                r#"{"ch":"order","data":{"event":"CREATE","symbol":"BTCUSDT","orderId":"unanswered","side":"Buy","orderType":"LIMIT","qty":"1","price":"100","status":"NEW"}}"#,
+            );
+            e.handle(
+                1.0,
+                Event::Command(if symbol_sweep {
+                    Command::CancelSymbolOrders {
+                        command: 82,
+                        symbol: "BTCUSDT".into(),
+                    }
+                } else {
+                    Command::CancelOrders {
+                        command: 82,
+                        ids: vec!["one".into(), "unanswered".into()],
+                    }
+                }),
+            );
+            let mut sent = requests(&mut e);
+            while let Some(request) = sent.pop() {
+                if request.url.ends_with("/tpsl/cancel_order") {
+                    reply(
+                        &mut e,
+                        request.id,
+                        r#"{"code":20007,"msg":"Order not found"}"#,
+                    );
+                    sent.extend(requests(&mut e));
+                    continue;
+                }
+                assert!(request.url.ends_with("/trade/cancel_orders"));
+                let payload = request.body.as_deref().unwrap();
+                assert!(payload.contains(r#""orderId":"one""#), "{payload}");
+                assert!(payload.contains(r#""orderId":"unanswered""#), "{payload}");
+                reply(&mut e, request.id, body);
+                let actions = safe_cex_engine::test_support::prepared_now(&mut e);
+                assert!(actions.iter().any(|action| matches!(
+                    action,
+                    Action::Notice(Notice::CommandFailed { command: 82, error })
+                        if error.outcome == Some(safe_cex_engine::Outcome::Unknown)
+                            && error.partial.is_none()
+                        && (symbol_sweep || error.elements.as_ref().is_some_and(|elements|
+                            elements.iter().all(|row| matches!(row.result,
+                                safe_cex_engine::write_plan::ElementResult::Unknown { .. }))))
+                )));
+                assert!(!actions.iter().any(|action| matches!(
+                    action,
+                    Action::Http(next) if next.method != safe_cex_engine::Method::Get
+                )));
+                assert_eq!(
+                    e.store().order("one").unwrap().status,
+                    OrderStatus::Canceled
                 );
-                sent.extend(requests(&mut e));
-                continue;
+                break;
             }
-            assert!(request.url.ends_with("/trade/cancel_orders"));
-            let payload = request.body.as_deref().unwrap();
-            assert!(payload.contains(r#""orderId":"one""#), "{payload}");
-            assert!(payload.contains(r#""orderId":"unanswered""#), "{payload}");
-            reply(&mut e, request.id, body);
-            let actions = safe_cex_engine::test_support::prepared_now(&mut e);
-            assert!(actions.iter().any(|action| matches!(
-                action,
-                Action::Notice(Notice::CommandFailed { command: 82, error })
-                    if error.outcome == Some(safe_cex_engine::Outcome::Unknown)
-                        && error.partial.is_none()
-            )));
-            assert!(!actions.iter().any(|action| matches!(
-                action,
-                Action::Http(next) if next.method != safe_cex_engine::Method::Get
-            )));
             assert_eq!(
                 e.store().order("one").unwrap().status,
                 OrderStatus::Canceled
             );
-            break;
+            assert_eq!(
+                e.store().order("unanswered").unwrap().status,
+                OrderStatus::Open
+            );
         }
-        assert_eq!(
-            e.store().order("one").unwrap().status,
-            OrderStatus::Canceled
-        );
-        assert_eq!(
-            e.store().order("unanswered").unwrap().status,
-            OrderStatus::Open
-        );
     }
 }
 
@@ -1681,6 +1717,7 @@ fn unknown_fallback_cancel_without_proof_stops_before_replacement() {
         r#"{"code":0}"#,
         r#"{"code":0,"data":{"successList":[],"failureList":[]}}"#,
         r#"{"code":0,"data":{"successList":[],"failureList":[{"orderId":"one","errorCode":20003,"errorMsg":"row refused"}]}}"#,
+        r#"{"code":0,"data":{"successList":[{"orderId":"one","errorCode":20003}]}}"#,
     ] {
         let (mut e, _) = startup();
         e.handle(
@@ -1701,7 +1738,7 @@ fn unknown_fallback_cancel_without_proof_stops_before_replacement() {
         let cancel = requests(&mut e).remove(0);
         reply(&mut e, cancel.id, cancel_body);
         let actions = after_failure_actions(&mut e);
-        assert!(after_failure_writes(&actions).is_empty());
+        assert!(after_failure_writes(&actions).is_empty(), "{cancel_body}");
         assert_unknown_notice(&actions, 13, &[]);
     }
 }

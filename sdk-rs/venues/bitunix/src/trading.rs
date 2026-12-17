@@ -3029,6 +3029,16 @@ impl BitunixFutures {
             Err(_) => Err(None),
         }
     }
+    fn unproven_cancel(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        message: &str,
+    ) -> Result<(), Option<VenueError>> {
+        self.cancel_failure(request, &error::malformed(message, true));
+        Self::record(cx, request, Err(message.into()))
+    }
+
     fn cancel_answer(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -3058,42 +3068,26 @@ impl BitunixFutures {
             error_code: Option<error::Code>,
         }
         #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Canceled<'a> {
             #[serde(borrow, default = "empty_list")]
             success_list: &'a serde_json::value::RawValue,
             #[serde(borrow, default = "empty_list")]
             failure_list: &'a serde_json::value::RawValue,
         }
-        if protection_id.is_some()
-            && data.trim() != "null"
-            && !serde_json::from_str::<std::collections::BTreeMap<&str, &serde_json::value::RawValue>>(data).is_ok_and(
-                |fields| {
-                    fields
-                        .keys()
-                        .all(|key| matches!(*key, "successList" | "failureList"))
-                },
-            )
-        {
-            return Self::record(
-                cx,
-                request,
-                Err("Bitunix’s cancellation reply couldn’t be read".into()),
-            );
-        }
-        let ack = if data.trim() == "null" {
-            Ok(Canceled {
+        let ack = match data.trim() {
+            "null" => Some(Canceled {
                 success_list: empty_list(),
                 failure_list: empty_list(),
-            })
-        } else {
-            serde_json::from_str::<Canceled<'_>>(data)
+            }),
+            body if body.starts_with('{') => serde_json::from_str::<Canceled<'_>>(body).ok(),
+            _ => None,
         };
-        let Ok(ack) = ack else {
-            return Self::record(
+        let Some(ack) = ack else {
+            return self.unproven_cancel(
                 cx,
                 request,
-                Err("Bitunix’s cancellation reply couldn’t be read".into()),
+                "Bitunix’s cancellation reply couldn’t be read",
             );
         };
         let raw_ids: Vec<_> = ids
@@ -3149,10 +3143,10 @@ impl BitunixFutures {
                     .iter()
                     .all(|failure| failure.order_id.as_ref() == raw);
             if malformed || !contradictory_successes.is_empty() || !attributed {
-                return Self::record(
+                return self.unproven_cancel(
                     cx,
                     request,
-                    Err("Bitunix didn’t confirm the requested cancellation".into()),
+                    "Bitunix didn’t confirm the requested cancellation",
                 );
             }
         }
@@ -3180,35 +3174,32 @@ impl BitunixFutures {
             };
             (!malformed
                 && attributed
-                && (!sweep || !contradictory_successes.contains(raw))
+                && !contradictory_successes.contains(raw)
                 && failed.next().is_none())
             .then_some(answer)
         };
-        // Match native identities before changing reporting order. Unattributed
-        // or malformed replies retain the existing batch classification policy.
-        let correlated = protection_id.is_none()
-            && !sweep
-            && echoed.len() + failures.len() == raw_ids.len()
-            && raw_ids.iter().collect::<HashSet<_>>().len() == raw_ids.len()
-            && raw_ids.iter().all(|raw| sole_answer(raw).is_some());
-        // Keep the ordinary display echo, but do not let an unattributed peer
-        // turn it into a proven cancellation or advance a symbol sweep.
-        let sweep_batch = protection_id.is_none()
-            && !sweep
-            && self.trading.live.get(&request.command).is_some_and(|live| {
-                live.job
-                    .steps
-                    .iter()
-                    .any(|step| matches!(step.call, Call::CancelSymbol { .. }))
-            });
-        let unproven_sweep_batch = sweep_batch && !(clean && successes.is_empty()) && {
-            let targets: HashSet<_> = raw_ids.iter().collect();
-            !contradictory_successes.is_empty()
-                || echoed.len() + failures.len() != targets.len()
+        // Several display legs can share one native target. Preserve request order
+        // for error selection while requiring one attributable answer per target.
+        let mut seen_targets = HashSet::new();
+        let targets: Vec<_> = raw_ids
+            .iter()
+            .filter(|raw| seen_targets.insert(raw.as_str()))
+            .collect();
+        let ordinary = protection_id.is_none() && !sweep;
+        // An amend fallback needs affirmative cancellation before its replacement.
+        let amend_fallback_refusal = !failures.is_empty()
+            && self
+                .trading
+                .live
+                .get(&request.command)
+                .is_some_and(|live| live.amend);
+        let unproven_cancel_batch = ordinary
+            && !(clean && successes.is_empty())
+            && (echoed.len() + failures.len() != targets.len()
                 || targets.iter().any(|raw| sole_answer(raw).is_none())
-        };
+                || amend_fallback_refusal);
         let accepted =
-            |raw: &str| !unproven_sweep_batch && (all || matches!(sole_answer(raw), Some(Ok(()))));
+            |raw: &str| !unproven_cancel_batch && (all || matches!(sole_answer(raw), Some(Ok(()))));
         // Absent at Bitunix: the target's sole answer is `20007`.
         let not_found =
             |raw: &str| matches!(sole_answer(raw), Some(Err(Some(code))) if code.0 == 20007);
@@ -3248,11 +3239,11 @@ impl BitunixFutures {
                 });
             }
         }
-        if unproven_sweep_batch {
-            return Self::record(
+        if unproven_cancel_batch {
+            return self.unproven_cancel(
                 cx,
                 request,
-                Err("Bitunix didn’t confirm the requested cancellation".into()),
+                "Bitunix didn’t confirm the requested cancellation",
             );
         }
         // A covered leg ends with its entry, also as a row a CREATE restored before the reply.
@@ -3311,50 +3302,38 @@ impl BitunixFutures {
                 message: f.error_msg.as_ref(),
             }
         }
-        let echoed_raw: Vec<_> = if sweep {
-            echoed
-                .iter()
-                .map(String::as_str)
-                .filter(|raw| accepted(raw))
-                .collect()
-        } else if sweep_batch || protection_id.is_some() {
-            echoed.iter().map(String::as_str).collect()
-        } else {
-            ids.iter()
-                .zip(&raw_ids)
-                .filter(|(_, raw)| succeeded.contains(raw))
-                .map(|(_, raw)| raw.as_str())
-                .collect()
-        };
-        let mut items: Vec<_> = echoed_raw
-            .iter()
-            .map(|id| BatchItem::Accepted(id))
-            .chain(
-                failures
-                    .iter()
-                    .filter(|f| !sweep || matches!(sole_answer(f.order_id.as_ref()), Some(Err(_))))
-                    .map(|f| BatchItem::Native(native(f))),
-            )
-            .collect();
         if clean {
             return Self::record(cx, request, Ok(canceled));
         }
-        if correlated {
-            items = raw_ids
+        let mut items: Vec<_> = if ordinary {
+            targets
                 .iter()
                 .map(|raw| {
-                    if succeeded.contains(raw) {
+                    if accepted(raw) {
                         BatchItem::Accepted(raw.as_str())
                     } else {
                         let failure = failures
                             .iter()
                             .find(|f| f.order_id == raw.as_str())
-                            .expect("correlated cancellation failure");
+                            .expect("attributed cancellation failure");
                         BatchItem::Native(native(failure))
                     }
                 })
-                .collect();
-        }
+                .collect()
+        } else {
+            echoed
+                .iter()
+                .map(String::as_str)
+                .filter(|raw| accepted(raw))
+                .map(BatchItem::Accepted)
+                .chain(
+                    failures
+                        .iter()
+                        .filter(|f| matches!(sole_answer(f.order_id.as_ref()), Some(Err(_))))
+                        .map(|f| BatchItem::Native(native(f))),
+                )
+                .collect()
+        };
         if let Some(report) = self
             .trading
             .live
@@ -3368,7 +3347,9 @@ impl BitunixFutures {
                 // An echo this reply cannot vouch for leaves the cancel Unknown, never Rejected.
                 let error = if succeeded.iter().any(|echo| echo.as_str() == *raw) {
                     error::malformed("Unconfirmed Bitunix cancellation echo", true)
-                } else if let Some(failure) = failures.iter().find(|f| f.order_id == *raw) {
+                } else if let Some(failure) = failures.iter().find(|f| {
+                    f.order_id == *raw && (!sweep || matches!(sole_answer(raw), Some(Err(_))))
+                }) {
                     let native = native(failure);
                     classify::error(
                         codes::BITUNIX.verdict(&native, Intent::Cancel),
@@ -3397,10 +3378,10 @@ impl BitunixFutures {
         }
         let expected = if protection_id.is_some() {
             1
-        } else if sweep || sweep_batch {
+        } else if sweep {
             items.len()
         } else {
-            ids.len()
+            targets.len()
         };
         let message = failures
             .iter()
