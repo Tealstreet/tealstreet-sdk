@@ -617,27 +617,48 @@ pub(crate) fn success_with_null_list(body: &str) -> bool {
         .is_ok_and(|envelope| envelope.ret_code == 0 && envelope.result.list.get() == "null")
 }
 
+#[derive(serde::Deserialize)]
+struct DeclaredCategory<'a> {
+    #[serde(borrow, default, deserialize_with = "present_category")]
+    category: Option<&'a serde_json::value::RawValue>,
+}
+
+fn present_category<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'de serde_json::value::RawValue>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+impl DeclaredCategory<'_> {
+    fn matches(&self, expected: Category) -> bool {
+        self.category.is_none_or(|category| {
+            serde_json::from_str::<&str>(category.get())
+                .is_ok_and(|value| value == expected.as_str())
+        })
+    }
+}
+
 pub(crate) fn valid_snapshot_list(body: &str, cursor: &str, category: Option<Category>) -> bool {
     #[derive(serde::Deserialize)]
-    struct Envelope {
-        result: List,
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        result: List<'a>,
     }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct List {
+    struct List<'a> {
         list: Option<Vec<serde::de::IgnoredAny>>,
-        category: Option<String>,
-        #[serde(default)]
+        #[serde(borrow, default, deserialize_with = "present_category")]
+        category: Option<&'a serde_json::value::RawValue>,
         next_page_cursor: Option<String>,
     }
-    serde_json::from_str::<Envelope>(body).is_ok_and(|envelope| {
+    serde_json::from_str::<Envelope<'_>>(body).is_ok_and(|envelope| {
         let _ = envelope.result.list;
         category.is_none_or(|expected| {
-            envelope
-                .result
-                .category
-                .as_deref()
-                .is_none_or(|actual| actual == expected.as_str())
+            DeclaredCategory {
+                category: envelope.result.category,
+            }
+            .matches(expected)
         }) && envelope
             .result
             .next_page_cursor
@@ -3220,6 +3241,12 @@ impl BybitLinear {
                 rejected,
                 ..
             } => {
+                if serde_json::from_str::<DeclaredCategory<'_>>(item)
+                    .is_ok_and(|declared| !declared.matches(self.category))
+                {
+                    *invalid = true;
+                    return;
+                }
                 let Ok(row) = serde_json::from_str::<OrderRow>(item) else {
                     if self.variant.is_hyro() {
                         *invalid = true;

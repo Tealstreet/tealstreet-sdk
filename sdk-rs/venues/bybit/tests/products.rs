@@ -2164,33 +2164,44 @@ fn disabled_option_symbol_cannot_receive_an_orders_read_token() {
 }
 
 #[test]
-fn mismatched_orders_response_category_cannot_complete_account_proof() {
+fn invalid_orders_response_categories_cannot_complete_account_proof() {
     use safe_cex_engine::wire::{section, sections};
-    let mut h = ready(true);
-    while h.has_request("/v5/order/realtime") {
-        h.respond("/v5/order/realtime", 200, EMPTY);
-    }
-    h.command(Command::Venue {
-        command: 90,
-        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
-            symbols: None,
-            token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
-        },
-    });
-    for category in ["linear", "inverse", "option"] {
-        let body = if category == "option" {
-            r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[]}}"#
-        } else {
-            EMPTY
-        };
-        while h.requests.iter().any(|r| {
-            r.url.contains("/v5/order/realtime") && r.url.contains(&format!("category={category}"))
-        }) {
-            respond(&mut h, "/v5/order/realtime", category, None, body);
+    for option_body in [
+        r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"category":null,"list":[]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"category":"linear","symbol":"BTCUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"category":null,"symbol":"BTCUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#,
+    ] {
+        let mut h = ready(true);
+        while h.has_request("/v5/order/realtime") {
+            h.respond("/v5/order/realtime", 200, EMPTY);
         }
+        h.message("/private", EXISTING_OPTION);
+        assert!(h.engine.store().order("existing-option").is_some());
+        h.command(Command::Venue {
+            command: 90,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: None,
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+            },
+        });
+        for category in ["linear", "inverse", "option"] {
+            let body = if category == "option" {
+                option_body
+            } else {
+                EMPTY
+            };
+            while h.requests.iter().any(|r| {
+                r.url.contains("/v5/order/realtime")
+                    && r.url.contains(&format!("category={category}"))
+            }) {
+                respond(&mut h, "/v5/order/realtime", category, None, body);
+            }
+        }
+        assert!(h.engine.store().order("existing-option").is_some());
+        assert!(
+            !sections(h.engine.snapshot_frame(h.now))
+                .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+        );
     }
-    assert!(
-        !sections(h.engine.snapshot_frame(h.now))
-            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
-    );
 }
