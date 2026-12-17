@@ -374,14 +374,14 @@ pub struct AccountRow {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment<'a> {
-    #[serde(default, deserialize_with = "nullable_number")]
-    pub tp_trigger_price: Number,
-    #[serde(default, deserialize_with = "nullable_number")]
-    pub sl_trigger_price: Number,
-    #[serde(default, deserialize_with = "nullable_number")]
-    pub tp_order_price: Number,
-    #[serde(default, deserialize_with = "nullable_number")]
-    pub sl_order_price: Number,
+    #[serde(default, deserialize_with = "present_nullable_number")]
+    pub tp_trigger_price: Option<Number>,
+    #[serde(default, deserialize_with = "present_nullable_number")]
+    pub sl_trigger_price: Option<Number>,
+    #[serde(default, deserialize_with = "present_nullable_number")]
+    pub tp_order_price: Option<Number>,
+    #[serde(default, deserialize_with = "present_nullable_number")]
+    pub sl_order_price: Option<Number>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub tp_trigger_price_type: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
@@ -400,6 +400,12 @@ pub fn optional_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Number>
 // size zero means the whole position. Other financial fields still reject JSON null.
 pub fn nullable_number<'de, D: Deserializer<'de>>(d: D) -> Result<Number, D::Error> {
     Ok(Option::<Number>::deserialize(d)?.unwrap_or_default())
+}
+
+pub fn present_nullable_number<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Number>, D::Error> {
+    nullable_number(d).map(Some)
 }
 
 fn nullable_attachments<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Attachment<'de>>, D::Error> {

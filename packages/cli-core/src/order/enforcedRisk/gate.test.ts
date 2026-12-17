@@ -148,8 +148,8 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
 
   it.each([
     ['uta', OrderStopTriggerType.MarkPrice],
-    ['classic', undefined],
-    [undefined, undefined],
+    ['classic', OrderStopTriggerType.LastPrice],
+    [undefined, OrderStopTriggerType.LastPrice],
   ] as const)('selects the supported Bitget %s entry stop trigger', (bitgetAccountMode, expected) => {
     const exchange = {
       ...exchangeWith(),

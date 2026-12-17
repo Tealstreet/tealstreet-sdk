@@ -1206,10 +1206,10 @@ impl Blofin {
         let (tp, sl, tp_order_price, sl_order_price, tp_type, sl_type) =
             attached.map_or((0.0, 0.0, 0.0, 0.0, "", ""), |a| {
                 (
-                    a.tp_trigger_price.0,
-                    a.sl_trigger_price.0,
-                    a.tp_order_price.0,
-                    a.sl_order_price.0,
+                    a.tp_trigger_price.unwrap_or_default().0,
+                    a.sl_trigger_price.unwrap_or_default().0,
+                    a.tp_order_price.unwrap_or_default().0,
+                    a.sl_order_price.unwrap_or_default().0,
                     a.tp_trigger_price_type.as_ref(),
                     a.sl_trigger_price_type.as_ref(),
                 )
@@ -2272,12 +2272,32 @@ impl Blofin {
                     row: OrderRow<'a>,
                     #[serde(rename = "updateTime", default)]
                     updated: Number,
-                    #[serde(rename = "tpTriggerPrice", default)]
+                    #[serde(
+                        rename = "tpTriggerPrice",
+                        default,
+                        deserialize_with = "crate::wire::present_nullable_number"
+                    )]
                     tp_price: Option<Number>,
-                    #[serde(rename = "slTriggerPrice", default)]
+                    #[serde(
+                        rename = "slTriggerPrice",
+                        default,
+                        deserialize_with = "crate::wire::present_nullable_number"
+                    )]
                     sl_price: Option<Number>,
-                    #[serde(default)]
+                    #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
                     size: Option<Number>,
+                    #[serde(
+                        rename = "tpOrderPrice",
+                        default,
+                        deserialize_with = "crate::wire::present_nullable_number"
+                    )]
+                    tp_execution: Option<Number>,
+                    #[serde(
+                        rename = "slOrderPrice",
+                        default,
+                        deserialize_with = "crate::wire::present_nullable_number"
+                    )]
+                    sl_execution: Option<Number>,
                     #[serde(rename = "reduceOnly", default)]
                     reduce_only: Option<crate::wire::Boolean>,
                     #[serde(rename = "createTime", default)]
@@ -2303,6 +2323,8 @@ impl Blofin {
                             sl_price,
                             size,
                             reduce_only,
+                            tp_execution,
+                            sl_execution,
                         }) = serde_json::from_str::<StreamOrder<'_>>(raw.get())
                         else {
                             cx.notice(
@@ -2320,8 +2342,29 @@ impl Blofin {
                         row.size = size.unwrap_or_default();
                         let omitted_reduce_only = reduce_only.is_none();
                         row.reduce_only = reduce_only.unwrap_or_default();
+                        let attachment = row.attach_algo_orders.first();
+                        let tp_price =
+                            tp_price.or_else(|| attachment.and_then(|leg| leg.tp_trigger_price));
+                        let sl_price =
+                            sl_price.or_else(|| attachment.and_then(|leg| leg.sl_trigger_price));
+                        let tp_execution =
+                            tp_execution.or_else(|| attachment.and_then(|leg| leg.tp_order_price));
+                        let sl_execution =
+                            sl_execution.or_else(|| attachment.and_then(|leg| leg.sl_order_price));
                         let mut source = Self::source(&row);
+                        source.tp = tp_price.unwrap_or_default().0;
+                        source.sl = sl_price.unwrap_or_default().0;
+                        source.tp_order_price = tp_execution.unwrap_or_default().0;
+                        source.sl_order_price = sl_execution.unwrap_or_default().0;
                         let native = !row.tpsl_id.is_empty();
+                        let terminal = matches!(
+                            row.state.as_ref(),
+                            "filled"
+                                | "effective"
+                                | "canceled"
+                                | "partially_canceled"
+                                | "order_failed"
+                        );
                         let prior_id = if native {
                             ["take_profit", "stop_loss"]
                                 .into_iter()
@@ -2335,23 +2378,36 @@ impl Blofin {
                         } else {
                             Some(row.order_id.to_string())
                         };
-                        if let Some((id, prior)) = prior_id
+                        let prior = prior_id
                             .as_ref()
-                            .and_then(|id| self.account.sources.get(id).map(|prior| (id, prior)))
-                            .filter(|(_, prior)| {
-                                prior.inst_id == source.inst_id
-                                    && prior.tpsl_id == source.tpsl_id
-                                    && prior.algo_id == source.algo_id
+                            .and_then(|id| self.account.sources.get(id).map(|prior| (id, prior)));
+                        if native
+                            && prior.is_some_and(|(_, prior)| {
+                                !source.algo_id.is_empty()
+                                    && !prior.algo_id.is_empty()
+                                    && source.algo_id != prior.algo_id
                             })
                         {
-                            if tp_price.is_none() && source.tp == 0.0 {
+                            continue;
+                        }
+                        if let Some((id, prior)) = prior.filter(|(_, prior)| {
+                            prior.inst_id == source.inst_id
+                                && prior.tpsl_id == source.tpsl_id
+                                && (native || prior.algo_id == source.algo_id)
+                        }) {
+                            if source.algo_id.is_empty() {
+                                source.algo_id.clone_from(&prior.algo_id);
+                            }
+                            source.tp = tp_price.map_or(prior.tp, |price| price.0);
+                            source.sl = sl_price.map_or(prior.sl, |price| price.0);
+                            if native && terminal {
                                 source.tp = prior.tp;
-                                source.tp_order_price = prior.tp_order_price;
-                            }
-                            if sl_price.is_none() && source.sl == 0.0 {
                                 source.sl = prior.sl;
-                                source.sl_order_price = prior.sl_order_price;
                             }
+                            source.tp_order_price =
+                                tp_execution.map_or(prior.tp_order_price, |price| price.0);
+                            source.sl_order_price =
+                                sl_execution.map_or(prior.sl_order_price, |price| price.0);
                             if let Some(order) = cx.store.order(id) {
                                 if filled.is_none() {
                                     source.execution_baseline = prior.execution_baseline;
@@ -2418,10 +2474,6 @@ impl Blofin {
                                     row.client_order_id = client_id.clone().into();
                                 }
                             }
-                            if native {
-                                row.tp_trigger_price = Number(source.tp);
-                                row.sl_trigger_price = Number(source.sl);
-                            }
                             if source.margin_mode.is_empty() {
                                 source.margin_mode.clone_from(&prior.margin_mode);
                             }
@@ -2429,17 +2481,14 @@ impl Blofin {
                                 source.position_side.clone_from(&prior.position_side);
                             }
                         }
-                        if matches!(
-                            row.state.as_ref(),
-                            "filled"
-                                | "effective"
-                                | "canceled"
-                                | "partially_canceled"
-                                | "order_failed"
-                        ) {
+                        if terminal {
                             self.account.source_writes += 1;
                             source.observe_references(None, self.account.source_writes);
                             self.retain_terminal_amend_source(&source);
+                        }
+                        if native {
+                            row.tp_trigger_price = Number(source.tp);
+                            row.sl_trigger_price = Number(source.sl);
                         }
                         let orders = self.map_orders(cx, &row);
                         if filled.is_some_and(|qty| qty.0 == 0.0)
@@ -2493,6 +2542,25 @@ impl Blofin {
                                 });
                             }
                             continue;
+                        }
+                        if native && !terminal {
+                            for (suffix, price) in
+                                [("take_profit", tp_price), ("stop_loss", sl_price)]
+                            {
+                                if price.is_some_and(|price| price.0 == 0.0) {
+                                    let id = format!("{}__{suffix}", source.tpsl_id);
+                                    if self.account.sources.get(&id).is_some_and(|known| {
+                                        known.same_native_order(&source)
+                                            && (source.algo_id.is_empty()
+                                                || known.algo_id == source.algo_id)
+                                    }) {
+                                        self.account.amend_fences.remove(&id);
+                                        self.account.sources.remove(&id);
+                                        self.account.source_written.remove(&id);
+                                        cx.store.remove_orders(&[&id]);
+                                    }
+                                }
+                            }
                         }
                         for mut order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
@@ -2702,6 +2770,19 @@ impl Blofin {
                 || leg.tpsl_id != source.tpsl_id
                 || (!native && (leg.order_id != order_id || !leg.algo_id.is_empty()))
             {
+                continue;
+            }
+            if !native
+                && (if suffix == "take_profit" {
+                    source.tp
+                } else {
+                    source.sl
+                }) == 0.0
+            {
+                self.account.amend_fences.remove(&leg_id);
+                self.account.sources.remove(&leg_id);
+                self.account.source_written.remove(&leg_id);
+                cx.store.remove_orders(&[&leg_id]);
                 continue;
             }
             leg.absorb_newer_references(source);

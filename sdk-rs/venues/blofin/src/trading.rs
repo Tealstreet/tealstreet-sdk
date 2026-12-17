@@ -2376,6 +2376,13 @@ impl Blofin {
                 "The BloFin trigger’s details need to load before it can be replaced".into(),
             );
         }
+        if order.kind == OrderType::Conditional
+            && source.is_some_and(|source| {
+                source.sl > 0.0 && Self::reported_trigger(&source.sl_type).is_none()
+            })
+        {
+            return Err("The BloFin stop-loss trigger source needs to load before the entry can be replaced".into());
+        }
         if let Some(price) = price {
             positive(num::adjust(price, m.precision.price), "amend price")?;
         }
@@ -4351,10 +4358,18 @@ impl ReadBackRow<'_> {
     }
     fn field(&self, name: &str) -> f64 {
         match name {
-            "tpTriggerPrice" => self.leg(self.tp_trigger_price.0, |a| a.tp_trigger_price.0),
-            "slTriggerPrice" => self.leg(self.sl_trigger_price.0, |a| a.sl_trigger_price.0),
-            "tpOrderPrice" => self.leg(self.tp_order_price.0, |a| a.tp_order_price.0),
-            "slOrderPrice" => self.leg(self.sl_order_price.0, |a| a.sl_order_price.0),
+            "tpTriggerPrice" => self.leg(self.tp_trigger_price.0, |a| {
+                a.tp_trigger_price.unwrap_or_default().0
+            }),
+            "slTriggerPrice" => self.leg(self.sl_trigger_price.0, |a| {
+                a.sl_trigger_price.unwrap_or_default().0
+            }),
+            "tpOrderPrice" => self.leg(self.tp_order_price.0, |a| {
+                a.tp_order_price.unwrap_or_default().0
+            }),
+            "slOrderPrice" => self.leg(self.sl_order_price.0, |a| {
+                a.sl_order_price.unwrap_or_default().0
+            }),
             "size" => self.size.0,
             "price" => self.price.0,
             "triggerPrice" => self.trigger_price.0,

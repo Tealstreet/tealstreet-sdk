@@ -299,10 +299,8 @@ fn seed_trigger(h: &mut Harness, reference: &str) {
 }
 
 #[test]
-fn opening_trigger_and_normalized_nested_protection_stop_after_failed_cancel() {
-    // TS:1292-1297/2513-2554: normalization doesn't bypass a failed trigger cancellation.
-    // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | nested-trigger-reference refusal
-    for reference in ["mark", "unknown"] {
+fn opening_trigger_with_known_protection_stops_after_failed_cancel() {
+    for reference in ["mark", "last"] {
         let mut h = setup(5);
         seed_trigger(&mut h, reference);
         amend(&mut h, "500", Some(62000.0), None);
@@ -693,10 +691,9 @@ fn native_metadata_path_stops_before_protection_after_unknown() {
 }
 
 #[test]
-fn normalized_nested_reference_replacement_reports_final_unknown() {
-    // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/blofin/blofin.exchange.ts:1296-1297,2038-2050.
+fn known_nested_reference_replacement_reports_final_unknown() {
     let mut h = setup(5);
-    seed_trigger(&mut h, "unknown");
+    seed_trigger(&mut h, "last");
     amend(&mut h, "500", Some(62000.0), None);
     h.reply(
         "cancel-algo",

@@ -350,7 +350,7 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
       : resolveEnforcedRiskStopTrigger(
           getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode: exchange.bitgetAccountMode }),
           order.slTriggerType,
-        );
+        ) ?? order.slTriggerType;
 
   const sent: PlaceOrderOpts = {
     ...order,

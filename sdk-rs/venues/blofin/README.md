@@ -127,7 +127,9 @@ legacy partial-placement cases remain known issues. Existing zero-size and
 trigger shape/provenance checks remain in the venue driver. Unknown
 stored protection references normalize to the TS default `last`.
 Standalone and conditional attached stop losses default to mark when the caller
-omits a trigger source. Explicit TP/SL sources are sent for standalone stops and entry brackets.
+omits a trigger source. Explicit TP/SL sources are sent for standalone stops
+and entry brackets. Cancel-and-replace of a conditional entry requires a known
+source for its attached stop loss.
 Order snapshots and private stream rows publish venue-reported sources. Partial
 private updates inherit the known leg fields for the same native order. A
 protective edit copies verified sources into the store. Newer conflicting
