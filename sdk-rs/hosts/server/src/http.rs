@@ -2183,7 +2183,7 @@ mod tests {
         }
         let status = post(
             "/admin/user-drain/status",
-            json!({"userId":"u","rebalanceAttempt":attempt(&boot, "abcd")}),
+            json!({"userId":"u","rebalanceAttempt":attempt(boot, "abcd")}),
         );
         assert_eq!(status.await.unwrap().status(), StatusCode::BAD_REQUEST);
         let restarted = start(attempt("00000000-0000-4000-8000-000000000000", "abcd"))
@@ -2193,17 +2193,17 @@ mod tests {
         let restarted: serde_json::Value = restarted.json().await.unwrap();
         assert_eq!(restarted["reason"], "source-restarted");
         assert!(registry.user_drains.status("u")["drainId"].is_null());
-        let started = start(attempt(&boot, "abcd")).await.unwrap();
+        let started = start(attempt(boot, "abcd")).await.unwrap();
         assert_eq!(started.status(), StatusCode::OK);
         let started: serde_json::Value = started.json().await.unwrap();
-        let replayed: serde_json::Value = start(attempt(&boot, "abcd"))
+        let replayed: serde_json::Value = start(attempt(boot, "abcd"))
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
         assert_eq!(replayed["drainId"], started["drainId"]);
-        let foreign = start(attempt(&boot, "ef01")).await.unwrap();
+        let foreign = start(attempt(boot, "ef01")).await.unwrap();
         assert_eq!(foreign.status(), StatusCode::CONFLICT);
         let foreign: serde_json::Value = foreign.json().await.unwrap();
         assert_eq!(foreign["reason"], "already-draining");
