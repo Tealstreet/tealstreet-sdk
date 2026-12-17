@@ -46,7 +46,10 @@ vi.mock('./HOWWebSocket', () => {
       // Microtask so the awaiting Promise sees the listener registered first.
       queueMicrotask(() => this.replyTo(data));
     };
-    sendPrepared = (message: string) => this.send(JSON.parse(message));
+    sendPrepared = (message: string) => {
+      this.send(JSON.parse(message));
+      return Date.now();
+    };
     sendToken = vi.fn();
     connectAndSubscribe = vi.fn();
   }
@@ -168,7 +171,9 @@ describe('axiosHttpOverWebsocketAdapter — config preservation invariant', () =
     expect(bound.wasHandedOff?.()).toBe(false);
     expect(bound.handedOffAt?.()).toBeUndefined();
     const dispatchAt = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(dispatchAt);
     const response = bound.dispatch();
+    clock.mockRestore();
     expect(bound.wasHandedOff?.()).toBe(true);
     expect(bound.handedOffAt?.()).toBe(dispatchAt);
     expect(mockWs.sentMessages).toHaveLength(1);

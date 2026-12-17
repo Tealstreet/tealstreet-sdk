@@ -269,7 +269,9 @@ export class HOWWebSocket {
   /** Already validated/serialized at binding; no callbacks before raw send. */
   sendPrepared = (message: string, url: string) => {
     this.validateAndSend(message, { type: 'rpc.http' }, false, true);
+    const handedOffAt = Date.now();
     this.trackDomainFromUrl(url);
+    return handedOffAt;
   };
 
   /**

@@ -1016,9 +1016,10 @@ const createAxiosHttpOverWebsocketAdapter = (
 
                   try {
                     if (remainingTime() <= 0) throw createTimeoutError(routeContext);
-                    if (frame === undefined) howWebSocket.send(framePacket);
-                    else howWebSocket.sendPrepared(frame, websocketRequest.url);
-                    handedOffAt = Date.now();
+                    if (frame === undefined) {
+                      howWebSocket.send(framePacket);
+                      handedOffAt = Date.now();
+                    } else handedOffAt = howWebSocket.sendPrepared(frame, websocketRequest.url);
                     // Diagnostics follow the physical API handoff; never sit between claim and send.
                     logTradeTunnelRequest(
                       {

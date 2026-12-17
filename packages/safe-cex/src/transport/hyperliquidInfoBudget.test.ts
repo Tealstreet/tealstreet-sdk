@@ -2792,14 +2792,14 @@ describe('storage recovery and refusal diagnostics', () => {
     const snapshot = (count: number) => ({
       spend: [
         {
-          id: 'race:1',
+          id: `race:${count}`,
           at: Date.now(),
           owner: 'account-worker' as const,
           readClass: 'normal' as const,
           engine: 'race:1',
-          count,
-          weight: count * 2,
-          ms: count * 120,
+          count: 1,
+          weight: 2,
+          ms: 120,
         },
       ],
     });
@@ -3130,6 +3130,62 @@ describe('storage recovery and refusal diagnostics', () => {
     expect(JSON.stringify(queue)).not.toContain('private-class');
     controller.abort();
     await waiting;
+  });
+
+  it.each(['abort', 'error', 'timeout'] as const)('reports clock %s after already delivering its refusal', async (mode) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    const grant = await budget.wait(ORIGIN, '{}', Date.now() + 20_000, signal());
+    await budget.response(ORIGIN, 429, 'Retry-After: 30');
+    const original = IDBDatabase.prototype.transaction;
+    let target: IDBTransaction | undefined;
+    vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (this: IDBDatabase, ...args) {
+      const tx = original.apply(this, args);
+      if (!target && args[0] === 'budgets') {
+        target = tx;
+        if (mode === 'timeout') Object.defineProperty(tx, 'oncomplete', { configurable: true, set() {} });
+      }
+      return tx;
+    });
+    const put = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, ...args) {
+      const request = put.apply(this, args);
+      if (this.transaction === target) {
+        if (mode === 'abort') queueMicrotask(() => this.transaction.abort());
+        if (mode === 'error') queueMicrotask(() => target!.onerror?.call(target!, new Event('error')));
+      }
+      return request;
+    });
+    let refusal: unknown;
+    const outcome = budget.admitDispatch(ORIGIN, grant, Date.now() + 90, signal(), vi.fn()).catch((error: unknown) => { refusal = error; });
+    await flushDatabase();
+    expect(refusal).toMatchObject({ cause: 'info_admission', admission: { info_storage: 'shared' } });
+    await outcome;
+    if (mode === 'timeout') await vi.advanceTimersByTimeAsync(1500);
+    await flushDatabase();
+    expect(info).toHaveBeenCalledWith('Hyperliquid /info budget storage fell back to local admission', expect.objectContaining({ storage_failure: mode === 'timeout' ? 'timeout' : 'error' }));
+    expect(await backend.update(ORIGIN, (_state, shared) => shared)).toBe(false);
+  });
+
+  it('normalizes null durable diagnostics and rejects a far-future truncation marker', async () => {
+    const backend = new budgetModule.IndexedInfoBudgetStorage(factory);
+    await backend.readSpend(ORIGIN);
+    const db = (backend as unknown as { diagnostics: { database: IDBDatabase } }).diagnostics.database;
+    const tx = db.transaction('spend', 'readwrite');
+    tx.objectStore('spend').put(null, ORIGIN);
+    tx.objectStore('spend').put(null, 'null-peer');
+    tx.objectStore('spend').put({ touchedAt: Date.now(), spendTruncatedUntil: Date.now() + 86_400_000 }, 'future-marker');
+    await new Promise<void>((resolve) => { tx.oncomplete = () => resolve(); });
+    expect((await backend.readSpend(ORIGIN)).spend).toBeUndefined();
+    expect((await backend.readSpend('future-marker')).spendTruncatedUntil).toBeUndefined();
+    const budget = new budgetModule.HyperliquidInfoBudget(backend);
+    const grant = await budget.wait(ORIGIN, '{}', Date.now() + 20_000, signal());
+    await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    expect((await backend.readSpend(ORIGIN)).spend).toHaveLength(1);
+    const count = db.transaction('spend').objectStore('spend').count();
+    expect(await new Promise<number>((resolve) => { count.onsuccess = () => resolve(count.result); })).toBe(1);
   });
 
 });

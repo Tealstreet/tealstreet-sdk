@@ -300,5 +300,5 @@ true after `send`/`sendPrepared` returns successfully, and stays false when the
 Promise executor rejects before socket acceptance. Charge/refund state is separate.
 
 Managed bound requests expose `handedOffAt()` alongside `wasHandedOff()`. The
-timestamp is sampled at successful socket API acceptance before diagnostic
-logging; failed socket calls leave it absent. It grants no admission authority.
+timestamp is sampled immediately after the request frame's socket send, before
+latency probes and diagnostic logging; failed socket calls leave it absent. It grants no admission authority.

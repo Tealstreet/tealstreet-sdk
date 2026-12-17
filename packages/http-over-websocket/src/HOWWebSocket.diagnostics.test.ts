@@ -104,3 +104,20 @@ it('does not claim a stopped connection is still retrying after its terminal clo
     vi.restoreAllMocks();
   }
 });
+
+it('samples the request-frame handoff before a latency probe advances the clock', () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(1000);
+  const socket = new HOWWebSocket('wss://tunnel.test/tunnel');
+  socket.ws = { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as ReconnectingWebSocket;
+  const tracker = socket as unknown as { trackDomainFromUrl(url: string): void };
+  vi.spyOn(tracker, 'trackDomainFromUrl').mockImplementation(() => { vi.setSystemTime(3000); });
+  try {
+    expect(socket.sendPrepared('{}', 'https://venue.example/info')).toBe(1000);
+    expect(socket.ws.send).toHaveBeenCalledOnce();
+    expect(Date.now()).toBe(3000);
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});

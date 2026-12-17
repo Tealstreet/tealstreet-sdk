@@ -199,7 +199,8 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
         })
       : undefined,
     spendTruncatedUntil:
-      typeof raw.spendTruncatedUntil === 'number' && Number.isFinite(raw.spendTruncatedUntil)
+      typeof raw.spendTruncatedUntil === 'number' && Number.isFinite(raw.spendTruncatedUntil) &&
+      raw.spendTruncatedUntil <= now + BUCKET_WINDOW_MS + MAX_PAUSE_MS
         ? raw.spendTruncatedUntil
         : undefined,
     legacyInherited: raw.legacyInherited === true || undefined,
@@ -231,7 +232,7 @@ function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
 }
 
 function storageAttempt<T>(
-  start: (done: (value: T) => boolean, fail: (error?: unknown) => void, refuse: (error: unknown) => void) => (() => void) | void,
+  start: (done: (value: T) => boolean, fail: (error?: unknown) => void) => (() => void) | void,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -258,7 +259,7 @@ function storageAttempt<T>(
         clearTimeout(timer);
         resolve(value);
         return true;
-      }, fail, reject);
+      }, fail);
     } catch (error) {
       fail(error);
     }
@@ -294,6 +295,15 @@ function pruneSpendCache(cache: Map<string, SpendState>): void {
       cache.delete(key);
   }
   while (cache.size > MAX_SPEND_KEYS) cache.delete(cache.keys().next().value!);
+}
+
+function normalizedSpend(raw: unknown): SpendState {
+  try {
+    const state = boundedState(raw && typeof raw === 'object' ? raw : {});
+    return { spend: state.spend, spendTruncatedUntil: state.spendTruncatedUntil };
+  } catch {
+    return {};
+  }
 }
 
 const spendCaches = new WeakMap<IDBFactory, Map<string, SpendState>>();
@@ -391,7 +401,7 @@ class IndexedSpendStorage {
       let result: SpendState = {};
       read.onsuccess = () => {
         try {
-          const normalized = boundedState(read.result);
+          const normalized = normalizedSpend(read.result);
           result = { spend: normalized.spend, spendTruncatedUntil: normalized.spendTruncatedUntil };
           if (incoming) {
             result = combineSpend(result, incoming);
@@ -403,9 +413,9 @@ class IndexedSpendStorage {
               if (cursor) {
                 const at = cursor.value?.touchedAt;
                 const now = Date.now();
-                const live = boundedState(cursor.value);
+                const live = normalizedSpend(cursor.value);
                 if (!Number.isFinite(at) || at > now || at <= now - BUCKET_WINDOW_MS ||
-                    (!live.spend?.length && !(live.spendTruncatedUntil! > now && live.spendTruncatedUntil! <= now + BUCKET_WINDOW_MS))) cursor.delete();
+                    (!live.spend?.length && !(live.spendTruncatedUntil! > now))) cursor.delete();
                 else retained.push({ key: cursor.key, at });
                 cursor.continue();
               } else {
@@ -428,6 +438,7 @@ class IndexedSpendStorage {
     });
   }
   write(key: string, incoming: SpendState): void {
+    incoming = normalizedSpend(incoming);
     if (!incoming.spend?.length && !incoming.spendTruncatedUntil) return;
     this.cache.set(key, combineSpend(this.snapshot(key), incoming));
     this.prune();
@@ -475,6 +486,7 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
   private database?: Promise<IDBDatabase>;
   private retryAt = 0;
   private localRevision = 0;
+  private failureRevision = 0;
   private readonly localKeys = new Set<string>();
   // The latest generation a fallback 429 minted for each key, until shared storage merges it.
   private readonly unseen429 = new Map<string, number>();
@@ -518,7 +530,14 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
     });
     return attempt;
   }
-  async update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
+  update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
+    return new Promise((resolve, reject) => {
+      // Delivery may refuse early; the independent completion path still owns
+      // connection retirement, cooldown and fallback reporting on failure.
+      void this.updateClock(key, change, reject).then(resolve, reject);
+    });
+  }
+  private async updateClock<T>(key: string, change: (state: BudgetState, shared: boolean) => T, refuse: (error: unknown) => void): Promise<T> {
     const local = () => {
       const snapshot = this.snapshots.get(key);
       if (snapshot) {
@@ -542,7 +561,8 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
         const database = await this.open();
         this.diagnostics.prefetch(key);
         if (this.retryAt > Date.now()) return local();
-        return await storageAttempt<T>((done, fail, refuse) => {
+        const failureRevision = this.failureRevision;
+        return await storageAttempt<T>((done, fail) => {
           const transaction = database.transaction('budgets', 'readwrite');
           const store = transaction.objectStore('budgets');
           const read = store.get(key);
@@ -603,7 +623,7 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
             if (recovered?.local429 !== undefined && this.unseen429.get(key) === recovered.local429)
               this.unseen429.delete(key);
             // An earlier transaction cannot clear newer fallback admissions.
-            if (mergedRevision === this.localRevision) {
+            if (mergedRevision === this.localRevision && failureRevision === this.failureRevision) {
               this.retryAt = 0;
               if (recovered) storageBreadcrumb('recovered', { local_429: recovered.local429 !== undefined });
               this.localKeys.delete(key);
@@ -622,6 +642,7 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
         void this.database?.then((database) => database.close()).catch(() => undefined);
         this.database = undefined;
         if (!callbackFailed && error instanceof StorageTimeoutError && attempt === 0) continue;
+        this.failureRevision += 1;
         this.retryAt = Date.now() + STORAGE_COOLDOWN_MS;
         storageBreadcrumb('fell back to local admission', {
           storage_failure: error instanceof StorageTimeoutError ? 'timeout' : 'error',

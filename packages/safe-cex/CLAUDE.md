@@ -143,9 +143,15 @@ promises are isolated without awaiting. Open callers use removable timeout waite
 around one underlying request until actual success/error. Proven refusals schedule
 mandatory queue/refund cleanup without waiting for storage before delivery.
 A proved clock-decision refusal also delivers before its completion callback;
-the normalization write keeps its existing timeout/abort protection. Unexpected
+refusal delivery and transaction settlement have separate promises. The
+normalization write keeps its existing timeout/abort protection; later failures
+still retire the connection, start cooldown and report fallback. Transactions
+started before that failure cannot clear its cooldown. Unexpected
 diagnostic database closure clears the handle; future/invalid durable rows cannot
-displace current evidence during key eviction.
+displace current evidence during key eviction. Null/malformed ledgers normalize
+to empty diagnostics. Eviction markers retain their original expiry through
+backward clock steps up to the existing five-minute clock bound; markers beyond
+that bound plus the spend window are rejected rather than clamped forward.
 
 Recent spend is not an allocation of remaining debt: 429 resets and legacy debt
 have no spender. Cross-egress legacy inheritance copies enforcement clocks only.
