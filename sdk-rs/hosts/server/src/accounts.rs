@@ -321,7 +321,12 @@ pub struct Live {
 /// scope and key id, so no client instance id can slip past it. Each bar lapses with the
 /// DELEGATED retention window, as long as the box would have kept the key; a device that
 /// returns later than that can hand its key over again.
-type DelegatedBars = HashMap<(String, String), tokio::time::Instant>;
+type DelegatedBars = HashMap<(String, String), DelegatedBar>;
+
+struct DelegatedBar {
+    until: tokio::time::Instant,
+    builder_fee_policy: BuilderFeePolicy,
+}
 
 /// The TWAP ids each release stopped, by the bar's key, each until its own release's
 /// deadline. A client's saved copy of one is never restored: the box answers it with
@@ -331,6 +336,7 @@ pub(crate) type ReleasedTwaps = Arc<Mutex<ReleasedTwapRecord>>;
 #[derive(Default)]
 pub(crate) struct ReleasedTwapRecord {
     by_account: HashMap<(String, String), HashMap<String, tokio::time::Instant>>,
+    handovers: HashMap<(String, String), Vec<tokio::sync::watch::Receiver<()>>>,
 }
 
 impl ReleasedTwapRecord {
@@ -410,6 +416,34 @@ impl ReleasedTwapGuard {
     #[cfg(test)]
     pub(crate) fn for_test(released: ReleasedTwaps, key: (String, String)) -> Self {
         Self { released, key }
+    }
+
+    pub(crate) fn begin_handover(&self) -> tokio::sync::watch::Sender<()> {
+        let (done, waiting) = tokio::sync::watch::channel(());
+        let mut released = self.released.lock().unwrap();
+        released.handovers.retain(|_, waits| {
+            waits.retain(|wait| wait.has_changed().is_ok());
+            !waits.is_empty()
+        });
+        released
+            .handovers
+            .entry(self.key.clone())
+            .or_default()
+            .push(waiting);
+        done
+    }
+
+    pub(crate) async fn wait_for_handover(&self) {
+        let waiting = self
+            .released
+            .lock()
+            .unwrap()
+            .handovers
+            .get(&self.key)
+            .cloned();
+        for mut wait in waiting.into_iter().flatten() {
+            let _ = wait.changed().await;
+        }
     }
 
     /// Records TWAPs a release stopped, each until that release's deadline.
@@ -1208,6 +1242,20 @@ impl InitAttempt<'_> {
             }
             *policy = latest.newest(*policy);
         }
+        if !account.is_public()
+            && let Some(bar) = self
+                .bars
+                .lock()
+                .unwrap()
+                .get(&self.key)
+                .filter(|bar| bar.until > tokio::time::Instant::now())
+        {
+            let mut policy = account.builder_fee_policy.lock().unwrap();
+            if !bar.builder_fee_policy.accepts(*policy) {
+                return Err(STALE_BUILDER_FEE_POLICY.into());
+            }
+            *policy = bar.builder_fee_policy.newest(*policy);
+        }
         // Renewal and replacement are atomic with the old owner's retention
         // cleanup. No failed or unpublished successor can renew that owner.
         if account
@@ -1251,9 +1299,9 @@ impl InitAttempt<'_> {
     fn check_delegated_bar(&self) -> Result<(), String> {
         let mut bars = self.bars.lock().unwrap();
         let now = tokio::time::Instant::now();
-        bars.retain(|_, until| *until > now);
+        bars.retain(|_, bar| bar.until > now);
         match bars.get(&self.key) {
-            Some(until) if self.claim != Some(Some(*until)) => Err(DELEGATED_RELEASED.into()),
+            Some(bar) if self.claim != Some(Some(bar.until)) => Err(DELEGATED_RELEASED.into()),
             _ => Ok(()),
         }
     }
@@ -1262,7 +1310,7 @@ impl InitAttempt<'_> {
     fn lift_delegated_bar(&self) {
         let mut bars = self.bars.lock().unwrap();
         if let Some(seen) = self.claim.flatten()
-            && bars.get(&self.key) == Some(&seen)
+            && bars.get(&self.key).is_some_and(|bar| bar.until == seen)
         {
             bars.remove(&self.key);
         }
@@ -2233,6 +2281,20 @@ impl Registry {
                 if !builder_fee_policy.confirmed() {
                     builder_fee_policy = current;
                 } else if !current.accepts(builder_fee_policy) {
+                    return Err(STALE_BUILDER_FEE_POLICY.into());
+                }
+            }
+            if !public_only
+                && let Some(bar) = self
+                    .delegated_bars
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .filter(|bar| bar.until > tokio::time::Instant::now())
+            {
+                if !builder_fee_policy.confirmed() {
+                    builder_fee_policy = bar.builder_fee_policy;
+                } else if !bar.builder_fee_policy.accepts(builder_fee_policy) {
                     return Err(STALE_BUILDER_FEE_POLICY.into());
                 }
             }
@@ -3587,22 +3649,14 @@ impl Registry {
             }
             let leave_resting_orders = current_policy.exempt != builder_fee_policy.exempt;
             let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
-            self.delegated_bars
-                .lock()
-                .unwrap()
-                .insert(key.clone(), until);
-            let twaps = account
-                .running
-                .jobs()
-                .0
-                .into_iter()
-                .filter(|job| job.kind == "twap");
-            self.released_twaps
-                .lock()
-                .unwrap()
-                .record(&key, twaps.map(|job| job.id), until);
-            // A TWAP the host starts before it reads `Dispose` is recorded from its final list.
-            account.running.mark_released(until);
+            self.delegated_bars.lock().unwrap().insert(
+                key.clone(),
+                DelegatedBar {
+                    until,
+                    builder_fee_policy: current_policy.newest(builder_fee_policy),
+                },
+            );
+            account.running.fence_stopped_twaps(until);
             // In the same step: no join can attach to the released account and miss the notice.
             if leave_resting_orders {
                 account.handle.begin_disposal(DisposalCause::Removed);
@@ -3694,7 +3748,10 @@ impl Registry {
                 .map_err(|reason| reason.reason().to_owned())?;
             self.delegated_bars.lock().unwrap().insert(
                 key,
-                tokio::time::Instant::now() + retention::DELEGATED_RETENTION,
+                DelegatedBar {
+                    until: tokio::time::Instant::now() + retention::DELEGATED_RETENTION,
+                    builder_fee_policy: *account.builder_fee_policy.lock().unwrap(),
+                },
             );
             holders.cancel_retention();
             let told = holders.detach_for_cosigned(holder, label);
@@ -3734,10 +3791,13 @@ impl Registry {
     pub(crate) fn bar_for_test(&self, user: &str, init: &InitPayload) {
         let name = identity::registry_name(user, init).unwrap();
         let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
-        self.delegated_bars
-            .lock()
-            .unwrap()
-            .insert((user.to_owned(), name), until);
+        self.delegated_bars.lock().unwrap().insert(
+            (user.to_owned(), name),
+            DelegatedBar {
+                until,
+                builder_fee_policy: BuilderFeePolicy::default(),
+            },
+        );
     }
 
     #[cfg(test)]
@@ -3755,8 +3815,8 @@ impl Registry {
     fn delegated_bar(&self, key: &(String, String)) -> Option<tokio::time::Instant> {
         let mut bars = self.delegated_bars.lock().unwrap();
         let now = tokio::time::Instant::now();
-        bars.retain(|_, until| *until > now);
-        bars.get(key).copied()
+        bars.retain(|_, bar| bar.until > now);
+        bars.get(key).map(|bar| bar.until)
     }
 
     /// A DELEGATED init of a released account that does not carry an explicit Delegated

@@ -175,6 +175,7 @@ pub struct Running {
     released: OnceLock<crate::accounts::ReleasedTwapGuard>,
     /// Set by an explicit Cosigned choice, with its deadline, before it queues `Dispose`.
     release_marked: Mutex<Option<tokio::time::Instant>>,
+    release_handover: Mutex<Option<tokio::sync::watch::Sender<()>>>,
     unheard_budget: &'static UnheardBudget,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
@@ -194,6 +195,7 @@ impl Running {
             restores: OnceLock::new(),
             released: OnceLock::new(),
             release_marked: Mutex::new(None),
+            release_handover: Mutex::new(None),
             unheard_budget: &UNHEARD,
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
@@ -235,6 +237,7 @@ impl Running {
     pub(crate) fn fence_stopped_twaps(&self, until: tokio::time::Instant) {
         self.mark_released(until);
         if let Some(guard) = self.released.get() {
+            *self.release_handover.lock().unwrap() = Some(guard.begin_handover());
             guard.record(
                 self.jobs()
                     .0
@@ -260,7 +263,21 @@ impl Running {
                 until,
             );
         }
+        drop(self.release_handover.lock().unwrap().take());
     }
+
+    async fn twap_restore_ready(&self) -> bool {
+        if self.release_marked.lock().unwrap().is_some() {
+            return false;
+        }
+        if let Some(guard) = self.released.get() {
+            return tokio::time::timeout(SHUTDOWN_DEADLINE, guard.wait_for_handover())
+                .await
+                .is_ok();
+        }
+        true
+    }
+
     /// A TWAP an explicit Cosigned choice stopped on this account; no saved copy restores it.
     pub(crate) fn released_twap(&self, twap: &str) -> bool {
         self.released
@@ -1882,6 +1899,10 @@ pub(crate) async fn run_with_identity(
                     }
                     let epoch = running.restore_epoch();
                     if op == "twap:state" && let Ok(mut rows) = serde_json::from_str::<Vec<Value>>(&data) {
+                        if !running.twap_restore_ready().await {
+                            port.emit("error", serde_json::json!("Account handover is still stopping TWAPs. Retry restore after reconnecting.").to_string());
+                            continue;
+                        }
                         // A client's saved copy of a TWAP the release stopped ends here, so
                         // every device forgets it rather than restarting it under Cosigned.
                         for id in drop_released_restores(&mut rows, |id| running.released_twap(id)) {
@@ -2498,6 +2519,31 @@ mod tests {
         running.record_released_twaps(&[serde_json::json!({"id": "started-late"})]);
         assert!(running.released_twap("started-late"));
     }
+    #[tokio::test]
+    async fn builder_fee_successor_waits_for_the_final_stopped_twap_list() {
+        let key = ("alice".to_owned(), "acct".to_owned());
+        let released: crate::accounts::ReleasedTwaps = Default::default();
+        let old = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        old.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+            released.clone(),
+            key.clone(),
+        ));
+        successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
+        old.fence_stopped_twaps(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+        let restore = successor.twap_restore_ready();
+        tokio::pin!(restore);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(restore.as_mut(), cx).is_pending()
+            ))
+            .await
+        );
+        old.record_released_twaps(&[serde_json::json!({"id": "started-late"})]);
+        assert!(restore.await);
+        assert!(successor.released_twap("started-late"));
+    }
+
     #[test]
     fn a_released_twap_is_dropped_from_a_restore_and_reported() {
         let mut rows = vec![

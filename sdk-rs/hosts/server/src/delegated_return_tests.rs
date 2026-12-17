@@ -526,6 +526,49 @@ async fn proved_delegated_release_applies_a_changed_builder_fee_policy() {
     assert_rebuild_on_release(true).await;
 }
 
+#[tokio::test]
+async fn delegated_release_keeps_the_builder_fee_watermark_until_successor_publication() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let Upgraded { account, .. } = upgraded(&registry);
+            let key = account.registry_name();
+            *account.builder_fee_policy.lock().unwrap() = BuilderFeePolicy::new(false, 30);
+            let fingerprint = &account.fingerprint;
+            let older = registry
+                .begin_init_with_policy(
+                    "A",
+                    key,
+                    false,
+                    fingerprint,
+                    None,
+                    BuilderFeePolicy::new(false, 20),
+                )
+                .unwrap();
+            assert!(
+                registry
+                    .release_delegated(
+                        &account,
+                        9,
+                        Arc::new(|_| true),
+                        BuilderFeePolicy::new(false, 20),
+                    )
+                    .unwrap()
+            );
+            drop(older);
+            let stale = registry.begin_init_with_policy(
+                "A",
+                key,
+                false,
+                fingerprint,
+                None,
+                BuilderFeePolicy::new(true, 25),
+            );
+            assert_eq!(stale.err().as_deref(), Some(STALE_BUILDER_FEE_POLICY));
+        })
+        .await;
+}
+
 async fn assert_rebuild_on_release(exempt: bool) {
     tokio::task::LocalSet::new()
         .run_until(async {
