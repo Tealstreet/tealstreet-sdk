@@ -7,7 +7,7 @@ use safe_cex_num::js_number_string;
 
 use super::messages::{self, RuntimeMessage};
 use super::state::{AutoStopState, HostPosition};
-use crate::core::auto_stop::add_stop_floor;
+use crate::core::auto_stop::auto_stop_add_floor;
 use crate::types::{
     AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions,
     AutoStopOptions, AutoStopOrRefused, Book, Candidate, CandidateHead, Decision, GateMode,
@@ -255,7 +255,7 @@ pub fn decide_enforced_risk_opening(
             .as_ref()
             .and_then(|at| at.min_stop_distance_percent)
             .or_else(|| {
-                let (floor, percent) = add_stop_floor(book, side)?;
+                let (floor, percent) = auto_stop_add_floor(book, side)?;
                 (refused_at == Some(floor)
                     && sent.capped
                     && sent.sends.iter().any(|send| !send.reduce_only))

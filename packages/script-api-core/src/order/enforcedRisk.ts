@@ -4235,7 +4235,8 @@ export type EnforcedRiskAutoStopOpening =
  */
 const MAX_AUTO_STOP_CAP_PROBES = 32;
 
-const autoStopAddFloor = (book: EnforcedRiskBook, side: PositionSide) => {
+/** Where Auto SL's add floor puts the stop on `side`, or `undefined` when it does not bind past the market tick. */
+export const autoStopAddFloor = (book: EnforcedRiskBook, side: PositionSide) => {
   if (book.policy.kind !== 'enforced') return undefined;
   const configured = book.policy.minStopDistancePct;
   const percent = isValidMinStopDistancePct(configured) ? configured : DEFAULT_MIN_STOP_DISTANCE_PCT;
