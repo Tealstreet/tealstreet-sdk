@@ -807,7 +807,9 @@ off, and no host notify means no link.
   generation and epoch are checked again at the write; the last check runs under the
   resident's router-grant lock in the same step as `start_send`
   (`Observation::commit`, `Permit::while_current`). A frame is prepared, then
-  rechecked (leases, silence, deadline), then committed; it is decided only once all
+  rechecked (leases, silence, deadline; a state frame with no known lease coverage is
+  refused at the hand-over), then committed. The socket is never polled at or past
+  silence or a write's deadline. A frame is decided only once all
   readable hub input is applied (up to `CATCH_UP_LIMIT`, then that frame is skipped;
   pings, gaps and store polls never wait for input). A store read answered past
   `READ_TIMEOUT` is dropped. Once input is busy, the rest of that poll's state frames

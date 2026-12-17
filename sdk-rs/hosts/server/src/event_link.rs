@@ -297,6 +297,11 @@ trait Outgoing {
     fn still(&mut self, _leases: &Leases) -> bool {
         true
     }
+    /// Sent only under interest leases (a state frame): it must carry a
+    /// `covered_until`, and fails closed without one.
+    fn leased(&self) -> bool {
+        false
+    }
     /// When the leases this frame was decided under stop covering it; the
     /// hand-over refuses at or after it.
     fn covered_until(&self) -> Option<Instant> {
@@ -373,6 +378,10 @@ impl Outgoing for StateFrame<'_> {
         // The full custody check once more, registry membership included, as
         // the last step before the guard (which cannot take the registry lock).
         self.due(leases) == Some(*t1) && *decided == watch && (self.observation.current)()
+    }
+
+    fn leased(&self) -> bool {
+        true
     }
 
     fn covered_until(&self) -> Option<Instant> {
@@ -573,8 +582,11 @@ where
         if !out.still(leases) {
             return Ok(Written::Skipped);
         }
-        let (socket, heard_until, until) =
-            (&mut self.socket, self.heard_until, out.covered_until());
+        let (socket, heard_until, until) = (
+            &mut self.socket,
+            self.heard_until,
+            out.leased().then(|| out.covered_until()),
+        );
         let (mut message, mut sent) = (Some(message), Ok(false));
         let authorized = out.commit(&mut || {
             // Silence, the deadline and the frame's lease coverage once more,
@@ -606,8 +618,8 @@ where
         tokio::time::timeout_at(deadline, flush)
             .await
             .map_err(|_| "send failed")??;
-        // A flush that only completed at or past the deadline is a failure.
-        self.admissible(deadline)?;
+        // The flush is never polled at or past the deadline (`wait` judges it
+        // before any socket poll), so a completion seen here is in time.
         Ok(Written::Sent)
     }
 
@@ -788,14 +800,18 @@ async fn session(
 }
 
 /// The last check at the hand-over, inside the guard: not silent, before the
-/// write's deadline, and still covered by the leases it was decided under.
+/// write's deadline, and, for a leased frame (`coverage` is `Some`), still
+/// covered by the leases it was decided under. A leased frame with no known
+/// coverage (`Some(None)`) is refused: the check fails closed.
 fn hand_over_allowed(
     now: Instant,
     heard_until: Instant,
     deadline: Instant,
-    covered_until: Option<Instant>,
+    coverage: Option<Option<Instant>>,
 ) -> bool {
-    now < heard_until && now < deadline && covered_until.is_none_or(|until| now < until)
+    now < heard_until
+        && now < deadline
+        && coverage.is_none_or(|until| until.is_some_and(|until| now < until))
 }
 
 /// Applies one hub frame. A new watch reads stores at once; it and a changed

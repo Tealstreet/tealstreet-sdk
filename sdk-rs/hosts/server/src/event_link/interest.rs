@@ -250,7 +250,8 @@ impl Leases {
         at: Instant,
         watch: &Watch,
     ) {
-        if !paces(watch, &self.watch(owner, &observation.account.digest)) {
+        // No lease at all decided it, or the watch changed beyond a shrink.
+        if watch.is_empty() || !paces(watch, &self.watch(owner, &observation.account.digest)) {
             return;
         }
         self.sent.insert(
@@ -1066,5 +1067,13 @@ mod tests {
             "amounts only as long as a T1 lease"
         );
         assert_eq!(leases.covered_until(OWNER, &digest('b'), true), None);
+    }
+
+    #[test]
+    fn a_frame_decided_under_no_lease_keeps_no_history() {
+        let mut leases = Leases::default();
+        let seen = observation('a', 1.0, "e:1");
+        leases.record(OWNER, &seen, false, Instant::now(), &Watch::new());
+        assert!(leases.sent.is_empty());
     }
 }

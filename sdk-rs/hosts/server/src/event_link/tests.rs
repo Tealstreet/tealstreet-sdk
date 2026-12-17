@@ -1304,7 +1304,7 @@ async fn an_elapsed_deadline_goes_once_slow_is_lowered_after_an_ordinary_poll() 
 fn the_hand_over_refuses_at_any_boundary_it_reaches() {
     let now = Instant::now();
     let later = now + Duration::from_secs(1);
-    assert!(hand_over_allowed(now, later, later, Some(later)));
+    assert!(hand_over_allowed(now, later, later, Some(Some(later))));
     assert!(
         hand_over_allowed(now, later, later, None),
         "a ping or gap has no lease"
@@ -1318,8 +1318,12 @@ fn the_hand_over_refuses_at_any_boundary_it_reaches() {
         "the write's deadline is inclusive"
     );
     assert!(
-        !hand_over_allowed(now, later, later, Some(now)),
+        !hand_over_allowed(now, later, later, Some(Some(now))),
         "the interest (or its T1 tier) lapsed while the guard was awaited"
+    );
+    assert!(
+        !hand_over_allowed(now, later, later, Some(None)),
+        "a leased frame with unknown coverage fails closed"
     );
 }
 
@@ -1467,4 +1471,241 @@ async fn input_under_the_read_budget_still_lets_frames_be_decided() {
     }
     assert_eq!(gate.states().len(), 3, "every account's first frame went");
     link.abort();
+}
+
+/// An `interest` frame as the hub sends it, parsed as the link parses it.
+fn lease(frame: Value) -> v1::Interest {
+    match serde_json::from_value::<v1::HubFrame>(frame).unwrap() {
+        v1::HubFrame::Interest(interest) => interest,
+        other => panic!("not an interest: {other:?}"),
+    }
+}
+
+/// A `StateFrame` decided under real leases carries the expiry of the leases
+/// that cover it, the T1 lease's for a T1 frame; before `still` it has none and
+/// the hand-over refuses it.
+#[tokio::test(start_paused = true)]
+async fn a_state_frame_carries_the_expiry_of_the_leases_it_was_decided_under() {
+    let observation = accounts(1)(OWNER.into(), None).await.remove(0);
+    let digest = observation.account.digest.clone();
+    let now = Instant::now();
+    let mut leases = Leases::default();
+    leases.apply(&lease(interest(false, 120_000)), now);
+    let mut frame = StateFrame {
+        owner: OWNER,
+        observation: &observation,
+        decided: None,
+        until: None,
+    };
+    assert!(frame.leased());
+    assert!(frame.prepare(&leases).is_some());
+    assert!(
+        !hand_over_allowed(now, now + TICK, now + TICK, Some(frame.covered_until())),
+        "not yet judged by `still`: no coverage, refused"
+    );
+    assert!(frame.still(&leases));
+    assert_eq!(frame.covered_until(), Some(now + Duration::from_secs(120)));
+
+    let mut exact = interest(true, 30_000);
+    exact["account"] = json!(digest);
+    leases.apply(&lease(exact), now);
+    let mut frame = StateFrame {
+        owner: OWNER,
+        observation: &observation,
+        decided: None,
+        until: None,
+    };
+    assert!(frame.prepare(&leases).is_some());
+    assert!(frame.still(&leases));
+    assert_eq!(
+        frame.covered_until(),
+        Some(now + Duration::from_secs(30)),
+        "a T1 frame is covered only as long as a T1 lease, not the wider T0 one"
+    );
+}
+
+/// A state frame that reaches the hand-over with no known coverage is refused.
+struct Uncovered<'a>(StateFrame<'a>);
+
+impl Outgoing for Uncovered<'_> {
+    fn decides(&self) -> bool {
+        self.0.decides()
+    }
+    fn prepare(&mut self, leases: &Leases) -> Option<Message> {
+        self.0.prepare(leases)
+    }
+    fn leased(&self) -> bool {
+        self.0.leased()
+    }
+    fn covered_until(&self) -> Option<Instant> {
+        self.0.covered_until()
+    }
+    fn commit(&self, send: &mut dyn FnMut()) -> bool {
+        self.0.commit(send)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leased_frame_without_coverage_fails_closed_at_the_hand_over() {
+    let (gate, wire) = (Gate::default(), Wire::default());
+    let observation = accounts(1)(OWNER.into(), None).await.remove(0);
+    let mut leases = Leases::default();
+    leases.apply(&lease(interest(false, 120_000)), Instant::now());
+    let gaps = Mutex::new(Gaps::default());
+    let mut session = Session::new(Duplex(gate.clone(), wire));
+    let mut frame = Uncovered(StateFrame {
+        owner: OWNER,
+        observation: &observation,
+        decided: None,
+        until: None,
+    });
+    assert_eq!(
+        session.write(&mut leases, &gaps, &mut frame).await,
+        Ok(Written::Skipped)
+    );
+    assert!(gate.states().is_empty());
+}
+
+/// Custody that holds at `prepare` and is gone by `still`: nothing is sent.
+#[tokio::test(start_paused = true)]
+async fn custody_lost_between_prepare_and_still_skips_the_frame() {
+    let (gate, wire) = (Gate::default(), Wire::default());
+    let mut observation = accounts(1)(OWNER.into(), None).await.remove(0);
+    let checks = Arc::new(AtomicU64::new(0));
+    observation.current = {
+        let checks = checks.clone();
+        Box::new(move || checks.fetch_add(1, Ordering::Relaxed) == 0)
+    };
+    let mut leases = Leases::default();
+    leases.apply(&lease(interest(false, 120_000)), Instant::now());
+    let gaps = Mutex::new(Gaps::default());
+    let mut session = Session::new(Duplex(gate.clone(), wire));
+    let mut frame = StateFrame {
+        owner: OWNER,
+        observation: &observation,
+        decided: None,
+        until: None,
+    };
+    assert_eq!(
+        session.write(&mut leases, &gaps, &mut frame).await,
+        Ok(Written::Skipped)
+    );
+    assert_eq!(
+        checks.load(Ordering::Relaxed),
+        2,
+        "current at prepare, not at still"
+    );
+    assert!(gate.states().is_empty());
+}
+
+/// When the box polled its socket, by kind.
+#[derive(Clone, Default)]
+struct Polls(Arc<Mutex<Vec<(&'static str, Instant)>>>);
+
+impl Polls {
+    fn record(&self, kind: &'static str) {
+        self.0.lock().unwrap().push((kind, Instant::now()));
+    }
+
+    /// Every poll of `kind`, asserting there was at least one.
+    fn of(&self, kind: &str) -> Vec<Instant> {
+        let at: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| *k == kind)
+            .map(|&(_, at)| at)
+            .collect();
+        assert!(!at.is_empty(), "no {kind} poll recorded");
+        at
+    }
+}
+
+/// `Duplex`, recording every `poll_next` and `poll_flush`.
+struct Recording(Duplex, Polls);
+
+impl futures_util::Stream for Recording {
+    type Item = Result<Message, ()>;
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Message, ()>>> {
+        self.1.record("next");
+        Pin::new(&mut self.0).poll_next(cx)
+    }
+}
+
+impl futures_util::Sink<Message> for Recording {
+    type Error = ();
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        Pin::new(&mut self.0).poll_ready(cx)
+    }
+    fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), ()> {
+        Pin::new(&mut self.0).start_send(message)
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        self.1.record("flush");
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), ()>> {
+        Pin::new(&mut self.0).poll_close(cx)
+    }
+}
+
+fn run_recording(gate: &Gate, wire: &Wire, polls: &Polls) -> tokio::task::JoinHandle<&'static str> {
+    let socket = Recording(Duplex(gate.clone(), wire.clone()), polls.clone());
+    let source = source(book());
+    tokio::spawn(async move {
+        let mut leases = Leases::default();
+        let gaps = Mutex::new(Gaps::default());
+        Session::new(socket)
+            .drive(&source, &mut leases, &gaps, TICK)
+            .await
+    })
+}
+
+/// At the silence instant, with a ping and a state frame both due then, the
+/// socket is not polled at all: silence is judged first.
+#[tokio::test(start_paused = true)]
+async fn the_socket_is_never_polled_at_or_past_silence() {
+    let (gate, wire, polls) = (Gate::default(), Wire::default(), Polls::default());
+    let silent = Instant::now() + Duration::from_millis(v1::LINK_SILENT_MS);
+    let mut lease = interest(false, 120_000);
+    lease["cadenceMs"] = json!(v1::LINK_SILENT_MS);
+    wire.tell(lease);
+    let link = run_recording(&gate, &wire, &polls);
+    assert_eq!(link.await.unwrap(), "hub silent");
+    for at in polls.of("next").into_iter().chain(polls.of("flush")) {
+        assert!(at < silent, "polled {:?} past silence", at - silent);
+    }
+}
+
+/// A flush that would complete exactly at the write's deadline is never polled
+/// then: the deadline is judged first, so the write fails.
+#[tokio::test(start_paused = true)]
+async fn the_socket_is_never_polled_at_or_past_a_writes_deadline() {
+    let (gate, wire, polls) = (Gate::default(), Wire::default(), Polls::default());
+    gate.0.lock().unwrap().flush_delay = SEND_TIMEOUT;
+    let deadline = Instant::now() + SEND_TIMEOUT;
+    wire.tell(interest(false, 120_000));
+    let link = run_recording(&gate, &wire, &polls);
+    assert_eq!(link.await.unwrap(), "send failed");
+    assert_eq!(gate.states().len(), 1, "handed over, never flushed in time");
+    for at in polls.of("next").into_iter().chain(polls.of("flush")) {
+        assert!(
+            at < deadline,
+            "polled {:?} past the deadline",
+            at - deadline
+        );
+    }
 }
