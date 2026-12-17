@@ -3080,10 +3080,21 @@ export class RustEngineExchange extends BaseExchange {
     };
     try {
       frame = new Frame(buffer);
+      this.validateSourceFrameMetadata(frame);
     } catch (error) {
       this.invalidateFrameMarketIdentity();
       rejected('frame', error);
       diagnosticConsole.error('Invalid engine frame', error);
+      if (frame && !this.isDisposed) {
+        try {
+          for (const fill of this.store.fills(frame)) {
+            this.dispatchFrameEvent(() => this.emitter.emit('fill', fill));
+            if (this.isDisposed) break;
+          }
+        } catch (fillError) {
+          diagnosticConsole.error('Engine fill section failed', fillError);
+        }
+      }
       return;
     }
     const decoded = frame;

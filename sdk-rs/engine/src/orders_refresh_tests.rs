@@ -780,3 +780,24 @@ fn a_later_clean_commit_replaces_the_symbols_earlier_refusal() {
     assert_eq!(refresh.landed(1, 3., eth, Some(&[]), &[], &|_| 2), None);
     assert!(refresh.start(10_000.).is_none());
 }
+
+#[test]
+fn a_grouped_commit_keeps_an_unproven_pending_symbol_owed() {
+    let mut refresh = super::OrdersRefresh::default();
+    let eth = Some(vec!["ETH".into()]);
+    refresh.ask(1, Some(vec!["BTC".into()]));
+    refresh.start(0.);
+    refresh.ask(2, eth.clone());
+    assert_eq!(
+        refresh.landed(
+            2,
+            1.,
+            OrderReadScope::Symbols(&["BTC", "ETH"]),
+            Some(&[]),
+            &["ETH".into()],
+            &|_| 1,
+        ),
+        None
+    );
+    assert_eq!(refresh.start(2.), Some(eth));
+}

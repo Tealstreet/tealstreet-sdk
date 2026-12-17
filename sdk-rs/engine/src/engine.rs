@@ -1922,14 +1922,17 @@ struct RefreshRead {
 
 #[cfg(feature = "order-locks")]
 impl RefreshRead {
+    fn symbol_covered(&self, symbol: &str, revision: &dyn Fn(Option<&str>) -> u64) -> bool {
+        self.symbols
+            .iter()
+            .any(|(name, commit)| name == symbol && *commit == Some(revision(Some(symbol))))
+    }
+
     fn owed_symbols(&self, revision: &dyn Fn(Option<&str>) -> u64) -> Vec<String> {
         self.scope
             .iter()
             .flatten()
-            .filter(|symbol| {
-                let covered = self.symbols.iter().find(|(name, _)| name == *symbol);
-                covered.and_then(|(_, commit)| *commit) != Some(revision(Some(symbol)))
-            })
+            .filter(|symbol| !self.symbol_covered(symbol, revision))
             .cloned()
             .collect()
     }
@@ -2099,9 +2102,9 @@ impl OrdersRefresh {
                 *asked <= read.released
                     && (account_landed
                         || pending.as_ref().is_some_and(|symbols| {
-                            symbols.iter().all(|symbol| {
-                                read.symbols.iter().any(|(landed, _)| landed == symbol)
-                            })
+                            symbols
+                                .iter()
+                                .all(|symbol| read.symbol_covered(symbol, revision))
                         }))
             })
         {

@@ -610,6 +610,34 @@ describe('Rust frame recovery callers', () => {
     },
   );
 
+  it.each(['time', 'status', 'capabilities'])(
+    'rejects invalid direct source %s while delivering original fills',
+    (metadata) => {
+      const store = new FrameStore();
+      const exchange = new RustEngineExchange('binance', { key: '', secret: '' }, store);
+      const snapshot = vi.fn(() => fixture({ fills: 0, total: 100 }));
+      installHost(exchange, snapshot);
+      const fill = vi.fn();
+      exchange.on('fill', fill);
+      const original = fixture();
+      const frame = new Uint8Array(original.byteLength + (metadata === 'time' ? 0 : 8));
+      frame.set(new Uint8Array(original));
+      const view = new DataView(frame.buffer);
+      if (metadata === 'time') view.setFloat64(8, NaN, true);
+      else {
+        view.setUint16(6, view.getUint16(6, true) + 1, true);
+        view.setUint16(original.byteLength, metadata === 'status' ? SECTION.STATUS : SECTION.CAPABILITIES, true);
+      }
+      const apply = vi.spyOn(store, 'apply');
+      receive(exchange, frame.buffer);
+      expect(snapshot).toHaveBeenCalledOnce();
+      expect(apply).toHaveBeenCalledOnce();
+      expect(fill).toHaveBeenCalledTimes(2);
+      expect(store.balance.total).toBe(100);
+      exchange.dispose();
+    },
+  );
+
   it('delivers original fills once when source metadata is rejected', async () => {
     const store = new FrameStore();
     const exchange = new BaseExchange('binance', { key: '', secret: '' }, store);

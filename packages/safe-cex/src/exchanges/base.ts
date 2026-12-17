@@ -1899,16 +1899,8 @@ export class BaseExchange implements Exchange {
     };
     try {
       const decoded = (frame = new Frame(buffer));
-      if (!Number.isFinite(decoded.time)) throw new Error('Invalid source frame time');
       this.noteWorkerFrameTime(decoded.time);
-      for (const kind of [SECTION.STATUS, SECTION.CAPABILITIES]) {
-        const sections = decoded.of(kind);
-        sections.next();
-        if (!sections.next().done) throw new Error(`Duplicate source metadata section ${kind}`);
-      }
-      const capabilities = decoded.capabilities();
-      decoded.status();
-      decoded.accountRead();
+      const capabilities = this.validateSourceFrameMetadata(decoded);
       if (display && capabilities) this.adoptEngineCapabilities(capabilities);
       sourceAccepted = true;
     } catch (error) {
@@ -1974,6 +1966,18 @@ export class BaseExchange implements Exchange {
       if (recover) this.requestWorkerFrameRecovery();
     }
     return { frame: sourceAccepted ? frame : undefined, displayAccepted: display && !needsSnapshot };
+  }
+
+  protected validateSourceFrameMetadata(frame: Frame): EngineCapabilities | undefined {
+    if (!Number.isFinite(frame.time)) throw new Error('Invalid source frame time');
+    for (const kind of [SECTION.STATUS, SECTION.CAPABILITIES]) {
+      const sections = frame.of(kind);
+      sections.next();
+      if (!sections.next().done) throw new Error(`Duplicate source metadata section ${kind}`);
+    }
+    frame.status();
+    frame.accountRead();
+    return frame.capabilities();
   }
 
   protected invalidateFrameMarketIdentity(): void {
