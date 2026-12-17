@@ -19,6 +19,11 @@ use safe_cex_engine::{CommandWait, ErrorKind, Outcome, VenueError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 const BROKER: &str = "b3cdedc0a20880ba";
+
+/// A BrokerID BloFin can take as `brokerId`; one outside this never reaches the venue.
+pub(crate) fn valid_broker_id(id: &str) -> bool {
+    (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
 const CALLER_ID_MERGED: &str = "BloFin would merge this full-position leg and the other one into one TP/SL order, which keeps only one caller client order ID. Nothing was placed.";
 /// Each call's own bound; the streamed Plan has no whole-job deadline.
 const CALL_MS: u32 = 20_000;
@@ -440,7 +445,7 @@ struct Placement {
     size: String,
     client_order_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    broker_id: Option<&'static str>,
+    broker_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     order_type: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1084,7 +1089,14 @@ impl Blofin {
             },
         };
         let mut payload = Placement {
-            broker_id: self.options.broker_attribution.then_some(BROKER),
+            // The account's own BrokerID (an affiliate's) when set; the prefix stays ours.
+            broker_id: self.options.broker_attribution.then(|| {
+                self.options
+                    .broker_id
+                    .as_deref()
+                    .unwrap_or(BROKER)
+                    .to_owned()
+            }),
             inst_id: m.id.clone(),
             margin_mode: margin(margin_mode).into(),
             position_side: side.into(),

@@ -29,6 +29,20 @@ impl Harness {
     pub fn with_broker_attribution(broker_attribution: bool) -> Self {
         Self::with_instruments_and_broker_at(INSTRUMENT, broker_attribution, 0.0)
     }
+    /// Attributed, with a per-account BrokerID (an affiliate's, TEAL-634).
+    #[allow(dead_code)]
+    pub fn with_broker_id(broker_id: &str) -> Self {
+        Self::setup_with(
+            INSTRUMENT,
+            true,
+            Some(broker_id.into()),
+            0.0,
+            None,
+            false,
+            |_| {},
+            false,
+        )
+    }
     #[allow(dead_code)]
     pub fn with_instruments(instruments: &str) -> Self {
         Self::with_instruments_and_broker_at(instruments, false, 0.0)
@@ -96,6 +110,28 @@ impl Harness {
         adjust: impl FnOnce(&mut safe_cex_engine::signing::Identities),
         frame_fed: bool,
     ) -> Self {
+        Self::setup_with(
+            instruments,
+            broker_attribution,
+            None,
+            now,
+            fill,
+            secondary,
+            adjust,
+            frame_fed,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn setup_with(
+        instruments: &str,
+        broker_attribution: bool,
+        broker_id: Option<String>,
+        now: f64,
+        fill: Option<safe_cex_engine::entropy::Fill>,
+        secondary: bool,
+        adjust: impl FnOnce(&mut safe_cex_engine::signing::Identities),
+        frame_fed: bool,
+    ) -> Self {
         // Trusted setup registers the same opaque refs the venue holds.
         let setup = if secondary {
             r#"{"primary":{"key":"key","secret":"secret","passphrase":"pass"},"secondary":{"key":"read-key","secret":"read-secret","passphrase":"read-pass"}}"#
@@ -107,6 +143,7 @@ impl Harness {
         adjust(&mut identities);
         let mut e = safe_cex_engine::test_support::seeded_engine(Blofin::new(Options {
             broker_attribution,
+            broker_id,
             identities: identities.clone(),
             ..Options::default()
         }));

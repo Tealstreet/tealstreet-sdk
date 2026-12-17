@@ -2153,6 +2153,68 @@ fn broker_payload_gate_covers_normal_trigger_and_protective_orders_without_rewri
     }
 }
 
+/// TEAL-634: a referred user's account carries its affiliate's BrokerID as the
+/// payload `brokerId` on every create family; the generated `clientOrderId` keeps
+/// the default prefix, and an unreferred account keeps the default `brokerId`.
+#[test]
+fn a_per_account_broker_id_replaces_only_the_payload_broker_id() {
+    const AFFILIATE: &str = "AffiliateBroker02";
+    for (raw, endpoint) in [
+        (
+            r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":50000}]"#,
+            "batch-orders",
+        ),
+        (
+            r#"[{"symbol":"BTCUSDT","type":"conditional","side":"buy","amount":1,"price":50000,"triggerPrice":51000}]"#,
+            "order-algo",
+        ),
+        (
+            r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":1,"price":40000}]"#,
+            "order-tpsl",
+        ),
+    ] {
+        for (broker, expected) in [(Some(AFFILIATE), AFFILIATE), (None, "b3cdedc0a20880ba")] {
+            let mut h = match broker {
+                Some(id) => Harness::with_broker_id(id),
+                None => Harness::with_broker_attribution(true),
+            };
+            h.seed();
+            place(&mut h, raw);
+            let request = h.take(endpoint);
+            let body: serde_json::Value =
+                serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+            let row = body.as_array().map_or(&body, |rows| &rows[0]);
+            assert_eq!(row["brokerId"], expected, "{endpoint}");
+            let client = row["clientOrderId"].as_str().unwrap();
+            assert!(client.starts_with("b3cdedc0a20880ba"), "{client}");
+            assert_eq!(client.len(), 32);
+        }
+    }
+}
+
+#[test]
+fn an_invalid_per_account_broker_id_never_reaches_the_venue() {
+    let too_long = "A".repeat(33);
+    for bad in [
+        "",
+        "has space",
+        "a-b",
+        "ab\"cd",
+        "brökerid",
+        too_long.as_str(),
+    ] {
+        let mut h = Harness::with_broker_id(bad);
+        h.seed();
+        place(
+            &mut h,
+            r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":50000}]"#,
+        );
+        let request = h.take("batch-orders");
+        let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body[0]["brokerId"], "b3cdedc0a20880ba", "{bad:?}");
+    }
+}
+
 #[test]
 fn mixed_unknown_cancel_keeps_ack_route_and_sends_no_partial_write() {
     for cached_first in [false, true] {

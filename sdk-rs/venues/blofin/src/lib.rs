@@ -29,6 +29,10 @@ pub struct Options {
     pub testnet: bool,
     /// TS enables payload attribution in production builds or with tealstreetProxy.
     pub broker_attribution: bool,
+    /// A per-account BrokerID (a referring affiliate's, TEAL-634) sent as the payload
+    /// `brokerId` instead of ours when attribution is on. Anything that is not 1-32
+    /// ASCII alphanumerics is dropped. Generated `clientOrderId`s keep our prefix.
+    pub broker_id: Option<String>,
     pub public_data_only: bool,
     /// Opaque refs from trusted setup; the provider holds the key material.
     pub identities: safe_cex_engine::signing::Identities,
@@ -154,7 +158,8 @@ impl Blofin {
         );
     }
 
-    pub fn new(options: Options) -> Self {
+    pub fn new(mut options: Options) -> Self {
+        options.broker_id = options.broker_id.filter(|id| trading::valid_broker_id(id));
         Self {
             options,
             account: account::Account::new(),
