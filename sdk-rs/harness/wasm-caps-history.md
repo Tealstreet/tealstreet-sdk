@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-17 — #4391 remeasures both caps after the readback proof fixes
+
+Pinned Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132 built identical web and
+Node bytes for each profile at `74815fa1f99d3ef81bbb2e6bb4d5458a8a028ef5`.
+The cap in each row adds 10240 B of Rule 17 reserve and rounds up to KiB.
+
+| module | measured B | cap before | cap after | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| bitunix | 2293662 | 2300928 | 2304000 | `db1d89b63df66a5c948d530306882fd69d0961b0f2cc13f68e6df00c83c9a649` |
+| combined | 19810170 | 19818496 | 19820544 | `ae2ac46b35625dfbb329bd5dd8ea167d3f806f0eb5c0a5fd0b7491a37723d83c` |
+
 ## 2026-12-17 — #4391 raises the combined cap
 
 Both [combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49957072649/job/153983675501)
