@@ -4,6 +4,7 @@ use super::*;
 use safe_cex_engine::model::{Position, PositionSide};
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
+use tealstreet_events::v1::Interest;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -454,4 +455,29 @@ fn the_link_rides_on_host_notify_and_can_be_turned_off() {
     )
     .unwrap();
     assert!(Config::parse(Some("ws://127.0.0.1:9/internal/events"), loopback.as_ref()).is_ok());
+}
+
+#[tokio::test]
+async fn a_withdrawal_read_before_the_link_failed_outlives_it() {
+    let (frames, received) = tokio::sync::mpsc::channel(4);
+    let mut leases = Leases::default();
+    let gaps = Mutex::new(Gaps::default());
+    let lease: Interest = serde_json::from_value(interest(true, 120_000)).unwrap();
+    leases.apply(&lease, Instant::now());
+    let withdrawal = interest(true, 0).to_string();
+    frames
+        .send(Inbound::Text(withdrawal, Instant::now()))
+        .await
+        .unwrap();
+    frames.send(Inbound::Ended("read ended")).await.unwrap();
+    let mut inbox = Inbox {
+        frames: received,
+        silence: Box::pin(tokio::time::sleep(Duration::from_secs(45))),
+        poll_now: false,
+    };
+    inbox.salvage(&mut leases, &gaps);
+    assert!(
+        leases.owners().is_empty(),
+        "the next link starts without the withdrawn lease"
+    );
 }

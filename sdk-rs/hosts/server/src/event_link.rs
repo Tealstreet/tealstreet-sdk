@@ -281,15 +281,35 @@ impl Inbox {
         Ok(())
     }
 
-    /// A write that also ends with the session when the hub has been silent
-    /// too long: the 45 s deadline holds across a whole send batch.
+    /// A write (a frame or a ping) that keeps applying hub frames while it
+    /// waits, and ends with the session when the hub has been silent too long:
+    /// a slow write neither delays the 45 s deadline nor lets queued frames
+    /// time it out.
     async fn guarded(
         &mut self,
         write: impl Future<Output = Result<(), ()>>,
+        leases: &mut Leases,
+        gaps: &Mutex<Gaps>,
     ) -> Result<(), &'static str> {
-        tokio::select! {
-            written = write => written.map_err(|()| "send failed"),
-            () = self.silence.as_mut() => Err("hub silent"),
+        tokio::pin!(write);
+        loop {
+            tokio::select! {
+                written = &mut write => return written.map_err(|()| "send failed"),
+                () = self.silence.as_mut() => return Err("hub silent"),
+                inbound = self.frames.recv() => {
+                    self.apply(inbound.unwrap_or(Inbound::Ended("read ended")), leases, gaps)?;
+                }
+            }
+        }
+    }
+
+    /// At session end: applies every hub frame already read, so a withdrawal
+    /// or a downgrade received before the link failed is not lost with it.
+    fn salvage(&mut self, leases: &mut Leases, gaps: &Mutex<Gaps>) {
+        while let Ok(inbound) = self.frames.try_recv() {
+            if let Inbound::Text(text, received) = inbound {
+                receive(&text, received, leases, gaps);
+            }
         }
     }
 
@@ -338,7 +358,7 @@ async fn session(
         };
         let _ = frames.send(Inbound::Ended(end)).await;
     });
-    let _reader = AbortOnDrop(reader);
+    let reader = AbortOnDrop(reader);
     let mut inbox = Inbox {
         frames: received,
         silence: Box::pin(tokio::time::sleep(Duration::from_millis(
@@ -346,6 +366,20 @@ async fn session(
         ))),
         poll_now: true,
     };
+    let end = drive(&mut sink, &mut inbox, source, leases, gaps, tick).await;
+    drop(reader);
+    inbox.salvage(leases, gaps);
+    end
+}
+
+async fn drive(
+    sink: &mut Sink,
+    inbox: &mut Inbox,
+    source: &Source,
+    leases: &mut Leases,
+    gaps: &Mutex<Gaps>,
+    tick: Duration,
+) -> &'static str {
     let mut ping = tokio::time::interval(Duration::from_millis(v1::LINK_PING_MS));
     ping.reset();
     let mut next_poll = Instant::now();
@@ -354,8 +388,10 @@ async fn session(
         if std::mem::take(&mut inbox.poll_now) {
             next_poll = Instant::now();
         }
+        // A deadline already past at the last poll (an account that missed its
+        // read) waits for the next change poll, never a 50 ms spin.
         let wake = leases
-            .next_due()
+            .next_due(served)
             .map_or(next_poll, |due| due.min(next_poll))
             .max(served + MIN_WAKE);
         tokio::select! {
@@ -367,14 +403,15 @@ async fn session(
             }
             () = inbox.silence.as_mut() => return "hub silent",
             _ = ping.tick() => {
-                if bounded(sink.send(Message::Ping(Default::default()))).await.is_err() {
-                    return "ping failed";
+                let ping = bounded(sink.send(Message::Ping(Default::default())));
+                if let Err(why) = inbox.guarded(ping, leases, gaps).await {
+                    return why;
                 }
             }
             () = tokio::time::sleep_until(wake.into()) => {
                 served = Instant::now();
                 next_poll = served + tick;
-                if let Err(why) = serve(&mut sink, &mut inbox, source, leases, gaps).await {
+                if let Err(why) = serve(sink, inbox, source, leases, gaps).await {
                     return why;
                 }
             }
@@ -460,8 +497,13 @@ async fn serve(
             inbox.drain(leases, gaps)?;
             leases.expire(Instant::now());
             let observation = &observations[index];
-            // A lease withdrawn or a T1 downgraded since `due` wins.
-            let Some(t1_now) = leases.eligible(&owner, &observation.account.digest) else {
+            // Frames applied since the batch was chosen win: a withdrawal, a T1
+            // downgrade, a new `slow` floor or a longer cadence.
+            let now = Instant::now();
+            let Some(&(_, t1_now)) = leases
+                .due(&owner, std::slice::from_ref(observation), now)
+                .first()
+            else {
                 continue;
             };
             if !(observation.current)() {
@@ -477,7 +519,7 @@ async fn serve(
                 ));
                 continue;
             }
-            inbox.guarded(send(sink, &frame)).await?;
+            inbox.guarded(send(sink, &frame), leases, gaps).await?;
             // What was written, when: cadence and change count from this.
             leases.record(&owner, observation, t1, Instant::now());
         }
@@ -489,7 +531,7 @@ async fn serve(
             Log::warn(&format!("event link: gap not sent ({why:?}): {frame:?}"));
             continue;
         }
-        inbox.guarded(send(sink, &frame)).await?;
+        inbox.guarded(send(sink, &frame), leases, gaps).await?;
     }
     Ok(())
 }

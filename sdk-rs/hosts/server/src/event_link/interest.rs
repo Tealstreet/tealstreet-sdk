@@ -107,19 +107,17 @@ impl Leases {
 
     /// When the earliest watched account next falls due under the current
     /// terms and floor, so a send is not held to the next change-poll tick.
-    pub fn next_due(&self) -> Option<Instant> {
+    /// Deadlines at or before `after` (the last poll, which already weighed
+    /// them) are left to the change poll.
+    pub fn next_due(&self, after: Instant) -> Option<Instant> {
         self.sent
             .iter()
             .filter_map(|((owner, digest), sent)| {
                 let (cadence, _) = self.covering(owner, digest)?;
                 Some(sent.at + cadence.max(self.floor))
             })
+            .filter(|due| *due > after)
             .min()
-    }
-
-    /// Whether a live lease still covers this account, and with T1 or not.
-    pub fn eligible(&self, owner: &str, digest: &str) -> Option<bool> {
-        self.covering(owner, digest).map(|(_, t1)| t1)
     }
 
     /// Owners with a live lease, each once.
@@ -473,7 +471,7 @@ mod tests {
             "a link blip keeps it"
         );
         assert_eq!(
-            leases.eligible(OWNER, &digest('a')),
+            leases.covering(OWNER, &digest('a')).map(|(_, t1)| t1),
             Some(true),
             "with its T1 terms"
         );
@@ -650,11 +648,11 @@ mod tests {
     fn the_next_send_is_due_at_its_cadence_not_the_next_poll() {
         let start = Instant::now();
         let mut leases = Leases::default();
-        assert!(leases.next_due().is_none());
+        assert!(leases.next_due(start).is_none());
         leases.apply(&interest(None, 1_500, false, 120_000), start);
         send(&mut leases, OWNER, &[observation('a', 1.0, "e:1")], start);
         assert_eq!(
-            leases.next_due(),
+            leases.next_due(start),
             Some(start + Duration::from_millis(1_500))
         );
         leases.slow(4_000);
@@ -665,7 +663,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            leases.next_due(),
+            leases.next_due(start),
             Some(start + Duration::from_millis(4_000)),
             "under slow the next send waits for the floor, never a past deadline"
         );
@@ -732,14 +730,20 @@ mod tests {
         send(&mut leases, OWNER, &[observation('a', 1.0, "e:1")], start);
         leases.apply(&interest(None, 60_000, false, 120_000), start);
         assert_eq!(
-            leases.next_due(),
+            leases.next_due(start),
             Some(start + Duration::from_secs(60)),
             "a renewal at a slower cadence moves the wake, no busy poll"
         );
         leases.slow(90_000);
-        assert_eq!(leases.next_due(), Some(start + Duration::from_secs(90)));
+        assert_eq!(
+            leases.next_due(start),
+            Some(start + Duration::from_secs(90))
+        );
         leases.slow(0);
-        assert_eq!(leases.next_due(), Some(start + Duration::from_secs(60)));
+        assert_eq!(
+            leases.next_due(start),
+            Some(start + Duration::from_secs(60))
+        );
     }
 
     #[test]
@@ -806,6 +810,24 @@ mod tests {
         assert!(
             leases.owners().is_empty(),
             "applied late, it still lapses on time"
+        );
+    }
+
+    #[test]
+    fn a_deadline_the_last_poll_already_weighed_never_spins() {
+        let start = Instant::now();
+        let mut leases = Leases::default();
+        leases.apply(&interest(None, 1_000, false, 120_000), start);
+        send(&mut leases, OWNER, &[observation('a', 1.0, "e:1")], start);
+        let polled = start + Duration::from_secs(2);
+        assert!(
+            send(&mut leases, OWNER, &[], polled).is_empty(),
+            "the resident left: its read is missing"
+        );
+        assert_eq!(
+            leases.next_due(polled),
+            None,
+            "its past deadline waits for the change poll"
         );
     }
 }
