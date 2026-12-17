@@ -1560,6 +1560,10 @@ impl BybitLinear {
     fn unlisted_spot_order(&self, category: Option<&str>, symbol: &str) -> bool {
         self.variant.is_spot()
             && category == Some(Category::Spot.as_str())
+            && !symbol.is_empty()
+            && symbol
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
             && Category::for_symbol(symbol) == Category::Linear
             && !self.owns_orders_symbol(symbol)
     }

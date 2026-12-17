@@ -2009,7 +2009,6 @@ fn an_inverse_re_read_at_a_new_mark_leaves_the_wallet_total_alone() {
 #[test]
 fn spot_tokens_require_catalogue_membership_and_reject_foreign_order_rows() {
     use safe_cex_engine::wire::{section, sections};
-    let mut h = startup(Variant::Spot);
     let refresh = |command, symbol: &str| Command::Venue {
         command,
         action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
@@ -2018,18 +2017,27 @@ fn spot_tokens_require_catalogue_membership_and_reject_foreign_order_rows() {
         },
     };
     let valid = r#"{"retCode":0,"result":{"list":[{"symbol":"BTCUSDT","orderId":"known-spot","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#;
-    h.respond("/v5/order/realtime", 200, valid);
-    assert!(h.engine.store().order("known-spot").is_some());
+    for foreign in [
+        ORDER.to_owned(),
+        ORDER.replace(
+            r#""symbol":"BTCUSD""#,
+            r#""category":"spot","symbol":"BTCUSDT-27DEC26""#,
+        ),
+    ] {
+        let mut h = startup(Variant::Spot);
+        h.respond("/v5/order/realtime", 200, valid);
+        assert!(h.engine.store().order("known-spot").is_some());
 
-    h.command(refresh(90, "BTCUSD"));
-    assert!(!h.has_request("/v5/order/realtime"));
-    h.command(refresh(91, "BTCUSDT"));
-    h.respond("/v5/order/realtime", 200, ORDER);
-    assert!(h.engine.store().order("known-spot").is_some());
-    assert!(
-        !sections(h.engine.snapshot_frame(h.now))
-            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
-    );
+        h.command(refresh(90, "BTCUSD"));
+        assert!(!h.has_request("/v5/order/realtime"));
+        h.command(refresh(91, "BTCUSDT"));
+        h.respond("/v5/order/realtime", 200, &foreign);
+        assert!(h.engine.store().order("known-spot").is_some());
+        assert!(
+            !sections(h.engine.snapshot_frame(h.now))
+                .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+        );
+    }
 
     let mut h = startup(Variant::Spot);
     h.respond("/v5/order/realtime", 200, valid);
