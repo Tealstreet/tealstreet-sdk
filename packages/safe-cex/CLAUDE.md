@@ -2089,8 +2089,10 @@ does. A typed kind stands, and writes stay unclassified (TEALSTREET-NEXT-EQV/EQZ
 before its command failure is reported (TEAL-820, TEALSTREET-NEXT-EVS). One tunnel socket close fails
 every read in flight on it, and the host sink counted three such candle reads as a persistent outage.
 Only the host's untyped text qualifies: kind `network`, no venue code, no write command. The resend
-waits for the reconnected tunnel within what is left of the caller's one deadline (none under 1 s),
-carries a plain copy whose op must still be the read, and a second loss is reported as before. Other
+waits for the reconnected tunnel within what is left of the caller's one deadline, measured on
+`performance.now()` (none under 1 s), and carries a plain copy whose op must still be the read. A
+second loss is reported as before; a resend that hits the bare `COMMAND_TIMEOUT` (its shortened wait
+can expire before the engine's request budget, ED8) reports the original disconnect instead. Other
 causes, timeouts, writes and unlisted ops are never resent. The transport's relay outage notice
 (once per failure streak) is separate and unchanged: the relay really dropped.
 

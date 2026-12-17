@@ -3506,7 +3506,7 @@ export class RustEngineExchange extends BaseExchange {
     // Unreported: the account has nothing to read, which is not an error the user caused.
     if (this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(command.op))
       return Promise.reject(notReadOnPublicData(command.op));
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const send = async (wire: { op: string; [field: string]: unknown }, waitMs = timeoutMs): Promise<T> => {
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(command.op);
       if (this.engineFailure) throw this.engineFailure;
@@ -3544,8 +3544,9 @@ export class RustEngineExchange extends BaseExchange {
       } catch (error) {
         if (!isReadLostToDisconnect(command.op, error) || this.isDisposed) throw error;
         // One caller deadline covers both sends, and the resend's wire op is pinned to the read.
-        const remainingMs = (timeoutMs ?? this.commandTimeoutMs) - (Date.now() - startedAt);
-        if (remainingMs < DISCONNECT_RESEND_MIN_MS) throw error;
+        const budgetMs = timeoutMs ?? this.commandTimeoutMs;
+        const remainingMs = Math.min(budgetMs, budgetMs - (performance.now() - startedAt));
+        if (!(remainingMs >= DISCONNECT_RESEND_MIN_MS)) throw error;
         let wire: { op: string; [field: string]: unknown };
         try {
           wire = JSON.parse(JSON.stringify(command));
@@ -3553,7 +3554,14 @@ export class RustEngineExchange extends BaseExchange {
           throw error;
         }
         if (wire?.op !== command.op) throw error;
-        return await send(wire, remainingMs);
+        try {
+          return await send(wire, remainingMs);
+        } catch (resendError) {
+          // A shortened wait can expire before the engine's own request budget (ED8): the read
+          // is still the one lost to the disconnect, not a wedged engine.
+          if ((resendError as { code?: unknown })?.code === 'COMMAND_TIMEOUT') throw error;
+          throw resendError;
+        }
       }
     } catch (error) {
       // The web's placement failure names the order; a second raw report would only repeat it.

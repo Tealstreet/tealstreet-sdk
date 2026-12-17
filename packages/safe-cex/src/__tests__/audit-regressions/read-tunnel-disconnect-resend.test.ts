@@ -29,19 +29,29 @@ afterEach(() => {
 const pageEngine = (
   failures: number,
   message = DISCONNECT,
-  { detail = {}, elapseMs = 0 }: { detail?: Record<string, unknown>; elapseMs?: number } = {},
+  {
+    detail = {},
+    elapseMs = 0,
+    wallStepMs = 0,
+    resendHangs = false,
+  }: { detail?: Record<string, unknown>; elapseMs?: number; wallStepMs?: number; resendHangs?: boolean } = {},
 ) => {
   const sends: string[] = [];
   const waits: number[] = [];
   let now = 1_000_000;
-  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  let wall = 2_000_000_000_000;
+  const timers: (() => void)[] = [];
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  vi.spyOn(Date, 'now').mockImplementation(() => wall);
   const engine = {
     command: (json: string) => {
       const { command, op, timeoutMs } = JSON.parse(json);
       sends.push(op);
       waits.push(timeoutMs);
       now += elapseMs;
+      wall += wallStepMs;
       const failed = sends.filter((sent) => sent === op).length <= failures;
+      if (!failed && resendHangs) return '[]';
       return JSON.stringify([
         failed
           ? { op: 'done', command, error: message, detail: { message, ...detail } }
@@ -51,7 +61,11 @@ const pageEngine = (
   };
   const host = new EngineHost(
     engine as never,
-    { now: () => 0, setTimeout: () => 0, clearTimeout: () => {} } as never,
+    {
+      now: () => 0,
+      setTimeout: (callback: () => void) => timers.push(callback),
+      clearTimeout: () => {},
+    } as never,
     {},
     { commandTimeoutMs: 5_000 },
   );
@@ -74,6 +88,7 @@ const pageEngine = (
     exchange: value as unknown as { command: (command: Record<string, unknown>) => Promise<unknown> },
     sends,
     waits,
+    expireTimers: () => timers.splice(0).forEach((fire) => fire()),
   };
 };
 
@@ -156,5 +171,21 @@ describe('a read lost to a tunnel disconnect', () => {
     };
     await expect(exchange.command(command)).rejects.toMatchObject({ message: DISCONNECT });
     expect(sends).toEqual(['fetchCandles']);
+  });
+
+  it('measures the remaining wait on the monotonic clock, not the wall clock', async () => {
+    const { exchange, waits } = pageEngine(1, DISCONNECT, { elapseMs: 2_000, wallStepMs: -60_000 });
+    await expect(exchange.command({ op: 'fetchCandles' })).resolves.toEqual([]);
+    expect(waits).toEqual([5_000, 3_000]);
+  });
+
+  it('reports the original disconnect, tagged, when the shortened resend times out', async () => {
+    const { exchange, sends, expireTimers } = pageEngine(1, DISCONNECT, { elapseMs: 2_000, resendHangs: true });
+    const read = exchange.command({ op: 'fetchCandles' });
+    await vi.waitFor(() => expect(sends).toHaveLength(2));
+    expireTimers();
+    await expect(read).rejects.toMatchObject({ message: DISCONNECT, kind: 'network' });
+    expect(captureException).toHaveBeenCalledOnce();
+    expect(captureException.mock.calls[0][1].tags).toMatchObject({ transient_read_op: 'fetchCandles' });
   });
 });
