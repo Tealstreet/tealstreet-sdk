@@ -1150,6 +1150,7 @@ struct InitAttempt<'a> {
     claim: Option<Option<tokio::time::Instant>>,
     key: (String, String),
     authority: InitAuthority,
+    builder_fee_policy: BuilderFeePolicy,
     /// Admission only: an account can subsequently be held by other tokens.
     expires_at_ms: Option<u64>,
     published: bool,
@@ -1953,9 +1954,10 @@ impl Registry {
     }
 
     pub(crate) fn matches_builder_fee_policy(&self, account: &Account, socket: u64) -> bool {
+        let incoming = self.builder_fee_policy(socket);
         account.is_public()
-            || account.builder_fee_policy.lock().unwrap().exempt
-                == self.builder_fee_policy(socket).exempt
+            || !incoming.confirmed()
+            || account.builder_fee_policy.lock().unwrap().exempt == incoming.exempt
     }
 
     fn builder_fee_policy(&self, socket: u64) -> BuilderFeePolicy {
@@ -2150,7 +2152,7 @@ impl Registry {
         public_only: bool,
         fingerprint: &str,
         expires_at_ms: Option<u64>,
-        builder_fee_policy: BuilderFeePolicy,
+        mut builder_fee_policy: BuilderFeePolicy,
     ) -> Result<InitAttempt<'_>, String> {
         crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
         let lease = if public_only {
@@ -2176,22 +2178,25 @@ impl Registry {
         {
             let mut pending = self.pending_inits.lock().unwrap();
             if !public_only
-                && self
+                && let Some(account) = self
                     .accounts
                     .lock()
                     .unwrap()
                     .get(&key)
-                    .is_some_and(|account| {
-                        !account.is_public()
-                            && !account
-                                .builder_fee_policy
-                                .lock()
-                                .unwrap()
-                                .accepts(builder_fee_policy)
-                    })
+                    .filter(|account| !account.is_public())
             {
-                return Err(STALE_BUILDER_FEE_POLICY.into());
+                let current = *account.builder_fee_policy.lock().unwrap();
+                if !builder_fee_policy.confirmed() {
+                    builder_fee_policy = current;
+                } else if !current.accepts(builder_fee_policy) {
+                    return Err(STALE_BUILDER_FEE_POLICY.into());
+                }
             }
+            // Opposite policies cannot publish as interchangeable concurrent builds.
+            let policy_fingerprint = builder_fee_policy
+                .exempt
+                .then(|| format!("{fingerprint}\nbuilderFeeExempt"));
+            let fingerprint = policy_fingerprint.as_deref().unwrap_or(fingerprint);
             let incarnation = pending
                 .entry(key.clone())
                 .or_insert_with(|| InitIncarnation {
@@ -2225,6 +2230,7 @@ impl Registry {
             claim: None,
             key,
             authority,
+            builder_fee_policy,
             expires_at_ms,
             published: false,
             _probe: None,
@@ -2395,18 +2401,15 @@ impl Registry {
         } else {
             self.builder_fee_policy(holder)
         };
-        // Opposite verified policies cannot publish as interchangeable concurrent builds.
-        let admission_fingerprint = builder_fee_policy
-            .exempt
-            .then(|| format!("{fingerprint}\nbuilderFeeExempt"));
         let mut attempt = self.begin_init_with_policy(
             user,
             &registry_name,
             public_only,
-            admission_fingerprint.as_deref().unwrap_or(&fingerprint),
+            &fingerprint,
             expires_at_ms,
             builder_fee_policy,
         )?;
+        let builder_fee_policy = attempt.builder_fee_policy;
         if apply.is_some() {
             attempt.authority.admission_expires_at = token.as_ref().map(|(_, expiry)| *expiry);
         }
@@ -7110,15 +7113,18 @@ pub(crate) mod tests {
                     "the previous algo host must be notified"
                 );
 
-                for stale_socket in [stale, registry.next_id()] {
-                    assert!(
-                        registry
-                            .obtain("u", &init, false, stale_socket, None, outbox.clone())
-                            .await
-                            .is_err()
-                    );
-                    assert!(exempt.handle.disposal_cause().is_none());
-                }
+                assert!(
+                    registry
+                        .obtain("u", &init, false, stale, None, outbox.clone())
+                        .await
+                        .is_err()
+                );
+                let unavailable = registry
+                    .obtain("u", &init, false, registry.next_id(), None, outbox.clone())
+                    .await
+                    .unwrap();
+                assert!(Arc::ptr_eq(&exempt, &unavailable));
+                assert!(exempt.handle.disposal_cause().is_none());
 
                 drop(exempt_socket);
                 let _restored_session = BuilderFeeExemptSocket::mark(

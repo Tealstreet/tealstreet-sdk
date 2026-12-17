@@ -665,20 +665,16 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
     `userId`, `user_tag`, account keys, routing or resume ownership. Browser init
     fields and query parameters cannot set it. Existing account labels retain
     their build-time value; the session-start line maps each fresh token's handle.
-  - Optional `builderFeeExempt` (TEAL-571), present only as `true` for users on
-    NX's allowlist. Only JSON `true` exempts; any other value keeps the fee
-    without refusing the token. A session whose token carries it marks its socket
-    (`BuilderFeeExemptSocket`), and every private account that socket builds, COSIGNED
-    or DELEGATED, gets the engine's one `builderFeeExempt` switch. Init fields can
-    never set it: `InitPayload` has no such field, `engine_options` copies an
-    allowlist, and the build fingerprint does not include it.
-  - A private attach compares the verified claim with the running engine's setting.
-    A change builds a successor through normal admission and reports stopped algos
-    to the joining client and existing holders. Resting orders stay at the venue.
-    COSIGNED and DELEGATED resume skip accounts with a changed policy so their next
-    init can rebuild them. A conflicting policy must have a strictly newer,
-    verified `iat` than the running or pending policy. Missing, malformed or future
-    issuance times cannot grant an exemption or replace a newer policy.
+  - Optional `builderFeeExempt` (TEAL-571) carries a confirmed boolean from NX.
+    The verified socket policy supplies the engine's exemption switch. Init fields
+    cannot set it and the client settings fingerprint omits it.
+  - A newer confirmed change rebuilds a private resident through normal admission
+    and reports stopped algos. Resting venue orders stay at the venue. COSIGNED
+    and DELEGATED resume skip residents with a changed confirmed policy.
+  - An omitted or malformed answer or an unverifiable `iat` keeps a resident's
+    current policy and defaults to fees on when there is no resident. A conflicting
+    confirmed policy requires a strictly newer `iat` than the running or pending
+    policy.
   - At `exp + 30s` the socket closes with 1008. That 30s is the same reconnect grace as `PROXY_TOKEN_RECONNECT_GRACE_MS`.
 - **Use of the token:** it is also the per-socket proxy token behind the account's `ProxyTokenProvider` (see Routing). It is never logged.
 - **Private COSIGNED join proof:** fresh connections use the same isolated native

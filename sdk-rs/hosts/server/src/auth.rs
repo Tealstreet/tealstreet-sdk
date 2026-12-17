@@ -62,6 +62,10 @@ impl BuilderFeePolicy {
         }
     }
 
+    pub(crate) fn confirmed(self) -> bool {
+        self.issued_at != 0
+    }
+
     pub(crate) fn accepts(self, incoming: Self) -> bool {
         self.exempt == incoming.exempt || incoming.issued_at > self.issued_at
     }
@@ -81,16 +85,11 @@ struct Claims {
     user_id: String,
     #[serde(default, deserialize_with = "chat_handle")]
     chat_handle: Option<ChatHandle>,
-    #[serde(default, deserialize_with = "exempt_claim")]
-    builder_fee_exempt: bool,
+    #[serde(default)]
+    builder_fee_exempt: serde_json::Value,
     exp: u64,
     #[serde(default)]
     iat: serde_json::Value,
-}
-
-/// Anything but `true` keeps the fee, and never refuses the token.
-fn exempt_claim<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    Ok(serde_json::Value::deserialize(deserializer)? == serde_json::Value::Bool(true))
 }
 
 fn chat_handle<'de, D: serde::Deserializer<'de>>(
@@ -159,7 +158,12 @@ impl Verifier {
                 user_id: claims.user_id,
                 chat_handle: claims.chat_handle,
                 expires_at_ms,
-                builder_fee_policy: BuilderFeePolicy::new(claims.builder_fee_exempt, issued_at),
+                builder_fee_policy: claims
+                    .builder_fee_exempt
+                    .as_bool()
+                    .map_or_else(BuilderFeePolicy::default, |exempt| {
+                        BuilderFeePolicy::new(exempt, issued_at)
+                    }),
             })
     }
 }
@@ -326,6 +330,10 @@ mod tests {
             let verified = Verifier::unsigned().verify(&token, now).unwrap();
             assert_eq!(verified.user_id, "auth0|opaque-user", "{claim:?}");
             assert!(!verified.builder_fee_policy.exempt, "{claim:?}");
+            assert_eq!(
+                verified.builder_fee_policy.confirmed(),
+                claim == Some(json!(false))
+            );
         }
     }
 

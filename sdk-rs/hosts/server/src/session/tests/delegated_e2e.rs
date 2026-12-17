@@ -460,11 +460,16 @@ async fn delegated_hyperliquid_rebuild_changes_builder_on_next_order() {
     let mut loaded = session.take_loaded();
     let bytes = serde_json::to_vec(&json!({"key":signer,"secret":material})).unwrap();
 
-    for (index, exempt) in [false, true, false].into_iter().enumerate() {
+    for (index, answer) in [Some(false), Some(true), None, Some(false)]
+        .into_iter()
+        .enumerate()
+    {
         let verified_policy = crate::accounts::BuilderFeeExemptSocket::mark(
             &registry,
             session.socket,
-            crate::auth::BuilderFeePolicy::new(exempt, index as u64 + 1),
+            answer.map_or_else(Default::default, |exempt| {
+                crate::auth::BuilderFeePolicy::new(exempt, index as u64 + 1)
+            }),
         );
         let mut init = sealed_init_for_offer(
             &mut session,
@@ -511,7 +516,7 @@ async fn delegated_hyperliquid_rebuild_changes_builder_on_next_order() {
         assert_eq!(observed.writes.len(), index + 1);
         assert_eq!(
             observed.writes[index]["action"].get("builder").is_none(),
-            exempt,
+            matches!(index, 1 | 2),
             "the signed action must reflect the verified builder fee policy",
         );
         drop(verified_policy);
