@@ -1597,6 +1597,7 @@ impl Blofin {
         job: &mut Job,
         order: &Order,
         price: Option<f64>,
+        reference: StopTriggerType,
     ) -> Result<(), String> {
         let leg = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
         if !leg && order.kind != OrderType::Conditional {
@@ -1613,22 +1614,18 @@ impl Blofin {
             .market(&order.symbol)
             .ok_or("Unknown replacement market")?;
         let trigger = num::adjust(price.unwrap_or(order.price), m.precision.price);
-        let kind = match (order.kind, source) {
-            (OrderType::StopLoss, Some(s)) => s.sl_type.as_str(),
-            (OrderType::TakeProfit, Some(s)) => s.tp_type.as_str(),
-            (_, Some(s)) => s.trigger_price_type.as_str(),
-            (_, None) => "",
-        };
-        let reference = match kind {
-            "mark" => StopTriggerType::MarkPrice,
-            "index" => StopTriggerType::IndexPrice,
-            _ => StopTriggerType::LastPrice,
-        };
-        let carried = match (order.kind, source) {
-            (OrderType::TakeProfit, Some(s)) => s.carried[0],
-            (OrderType::StopLoss, Some(s)) => s.carried[1],
-            _ => false,
-        };
+        // Either the leg's own copy or its entry's, which the replacement is built from.
+        let entry_source = parent
+            .as_ref()
+            .and_then(|p| self.account.sources.get(&p.id));
+        let carried = [source, entry_source]
+            .into_iter()
+            .flatten()
+            .any(|s| match order.kind {
+                OrderType::TakeProfit => s.carried[0],
+                OrderType::StopLoss => s.carried[1],
+                _ => false,
+            });
         // A leg acts only once its entry has filled; a standalone stop acts at once.
         let live = leg && parent.as_ref().is_none_or(|p| p.filled > 0.0);
         let below =
@@ -1650,14 +1647,23 @@ impl Blofin {
         job.restore = restore.steps;
         Ok(())
     }
-    /// An attached leg's source as its entry now reports it: the synthetic leg keeps the copy
-    /// it took at the snapshot, while the entry's own rows keep the entry's current.
-    fn current_leg_source(&self, id: &str) -> Option<&account::Source> {
-        let source = self.account.sources.get(id)?;
-        let entry = (source.tpsl_id.is_empty() && !source.order_id.is_empty())
-            .then(|| self.account.sources.get(&source.order_id))
-            .flatten();
-        entry.or(Some(source))
+    /// The trigger reference a replacement sends for the edited `kind`; BloFin's default last
+    /// when it names none. The cancel guard checks this one, not the leg's stored copy.
+    fn sent_reference(rows: &[(u8, Placement, Order)], kind: OrderType) -> StopTriggerType {
+        let leg = |protection: &Protection| match kind {
+            OrderType::StopLoss => protection.sl_trigger_price_type.clone(),
+            OrderType::TakeProfit => protection.tp_trigger_price_type.clone(),
+            _ => None,
+        };
+        let sent = rows.iter().find_map(|(_, p, _)| match kind {
+            OrderType::Conditional => p.trigger_price_type.clone(),
+            _ => leg(&p.protection).or_else(|| p.attach_algo_orders.first().and_then(leg)),
+        });
+        match sent.as_deref() {
+            Some("mark") => StopTriggerType::MarkPrice,
+            Some("index") => StopTriggerType::IndexPrice,
+            _ => StopTriggerType::LastPrice,
+        }
     }
     /// The final-claim re-check of an amend's destructive cancel.
     pub(crate) fn stop_release_veto(
@@ -2619,19 +2625,21 @@ impl Blofin {
                                 } else {
                                     &mut p.protection
                                 };
-                                protection.merge_leg(sibling, self.current_leg_source(&sibling.id));
+                                protection
+                                    .merge_leg(sibling, self.account.sources.get(&sibling.id));
                                 if *family == 0 {
                                     p.attach_algo_orders = vec![p.protection.clone()];
                                 }
                             } else if sibling.kind != order.kind {
                                 p.protection
-                                    .merge_leg(sibling, self.current_leg_source(&sibling.id));
+                                    .merge_leg(sibling, self.account.sources.get(&sibling.id));
                             }
                         }
                     }
+                    let sent = Self::sent_reference(&rows, order.kind);
                     Self::add_cancels(&mut job, self.cancel_targets(cx, &[id])?);
                     self.add_placements(&mut job, rows)?;
-                    self.guard_replacement(cx, &mut job, order, price)?;
+                    self.guard_replacement(cx, &mut job, order, price, sent)?;
                 }
                 Command::SetLeverage {
                     symbol, leverage, ..

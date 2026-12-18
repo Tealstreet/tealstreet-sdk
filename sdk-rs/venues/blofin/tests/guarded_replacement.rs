@@ -278,12 +278,9 @@ fn a_put_back_keeps_each_legs_trigger_reference() {
     }
 }
 
-/// A stop whose own row omitted its source keeps master's cancellation decision: the move
-/// is checked against last too, so a carried mark never authorises a cancel master refused
-/// (Codex r4). Here mark clears 56000 but last does not: nothing is sent.
-#[test]
-fn a_carried_source_never_authorises_a_cancel_master_refused() {
-    let mut h = Harness::new();
+/// A partly filled entry first seen on the stream with its stop on mark; the refresh that
+/// stream row schedules reads the stop untyped, so the synthetic legs it creates carry mark.
+fn carried_mark_stop(h: &mut Harness) -> f64 {
     let entry = |legs: &str| {
         format!(
             r#"{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","state":"partially_filled",{legs}}}"#
@@ -293,7 +290,6 @@ fn a_carried_source_never_authorises_a_cancel_master_refused() {
     let untyped = r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1""#;
     h.open_private();
     h.seed();
-    // The entry arrives on the stream with its mark; its refresh reads the stop untyped.
     h.ws(&format!(
         r#"{{"arg":{{"channel":"orders"}},"data":[{}]}}"#,
         entry(typed)
@@ -331,14 +327,19 @@ fn a_carried_source_never_authorises_a_cancel_master_refused() {
         Some(safe_cex_engine::model::StopTriggerType::MarkPrice),
         "the refresh keeps the reported mark"
     );
-    h.e.store_mut().update_ticker("BTCUSDT", |t| {
-        t.mark = 56001.0;
-        t.last = 55999.0;
-        t.index = 56001.0;
-    });
     h.requests.clear();
+    at + 1.0
+}
+fn set_prices(h: &mut Harness, mark: f64, last: f64) {
+    h.e.store_mut().update_ticker("BTCUSDT", |t| {
+        t.mark = mark;
+        t.last = last;
+        t.index = mark;
+    });
+}
+fn move_stop_without_send(h: &mut Harness, at: f64) {
     h.handle(
-        at + 1.0,
+        at,
         Event::Command(Command::AmendOrder {
             command: 7,
             id: "12__stop_loss".into(),
@@ -346,24 +347,87 @@ fn a_carried_source_never_authorises_a_cancel_master_refused() {
             amount: None,
         }),
     );
-    h.collect();
+}
+fn nothing_cancelled(h: &Harness) {
     assert!(
-        writes(&h).is_empty()
-            && !h
-                .requests
-                .iter()
-                .any(|(m, _)| *m == safe_cex_engine::Method::Post),
+        !h.requests
+            .iter()
+            .any(|(m, _)| *m == safe_cex_engine::Method::Post)
+            && !h.pending.iter().any(|r| r.url.contains("cancel")),
         "{:?}",
         h.requests
     );
+}
+
+/// A stop whose own row omitted its source keeps master's cancellation decision: the move
+/// is checked against last too, so a carried mark never authorises a cancel master refused
+/// (Codex r4). Here mark clears 56000 but last does not: nothing is sent.
+#[test]
+fn a_carried_source_never_authorises_a_cancel_master_refused() {
+    let mut h = Harness::new();
+    let at = carried_mark_stop(&mut h);
+    set_prices(&mut h, 56001.0, 55999.0);
+    move_stop_without_send(&mut h, at);
+    h.collect();
+    nothing_cancelled(&h);
     let error = failure(&h).expect("the move is refused");
     assert!(error.message.contains("last price"), "{}", error.message);
 }
 
-/// An attached sibling carried into a replacement reads its entry's current source, not the
-/// copy its synthetic row took at the snapshot (Codex r4): the stream later reported mark.
+/// The planning check alone refuses a carried move last does not clear: a last that clears
+/// before the cancel is released does not revive the edit (Codex r5).
 #[test]
-fn a_replacement_carries_the_siblings_current_source_from_its_entry() {
+fn a_carried_move_refused_at_planning_stays_refused() {
+    let mut h = Harness::new();
+    let at = carried_mark_stop(&mut h);
+    set_prices(&mut h, 56001.0, 55999.0);
+    move_stop_without_send(&mut h, at);
+    set_prices(&mut h, 56001.0, 56010.0);
+    h.collect();
+    nothing_cancelled(&h);
+    assert!(failure(&h).is_some_and(|e| e.message.contains("last price")));
+}
+
+/// The final claim alone catches a last that falls through the carried move after planning.
+#[test]
+fn a_carried_move_whose_last_crosses_before_the_send_cancels_nothing() {
+    let mut h = Harness::new();
+    let at = carried_mark_stop(&mut h);
+    set_prices(&mut h, 56010.0, 56010.0);
+    move_stop_without_send(&mut h, at);
+    set_prices(&mut h, 56010.0, 55990.0);
+    h.collect();
+    nothing_cancelled(&h);
+    let error = failure(&h).expect("the move is refused at the send");
+    assert!(error.message.contains("last price"), "{}", error.message);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+}
+
+/// The guard checks the reference the replacement sends. An untyped synthetic stop whose
+/// entry later reported mark is replaced on mark: a crossed mark refuses the move even
+/// though the leg's own copy (last) clears (Codex r5).
+#[test]
+fn the_guard_checks_the_reference_the_replacement_sends() {
+    let mut h = Harness::new();
+    partly_filled_with(
+        &mut h,
+        r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1""#,
+    );
+    h.open_private();
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","state":"partially_filled","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark"}]}"#);
+    h.requests.clear();
+    set_prices(&mut h, 55990.0, 56010.0);
+    move_stop_without_send(&mut h, 1.0);
+    h.collect();
+    nothing_cancelled(&h);
+    let error = failure(&h).expect("the move is refused");
+    assert!(error.message.contains("mark price"), "{}", error.message);
+}
+
+/// A mark the entry carried over a row that omitted it keeps master's veto for the leg the
+/// replacement builds from it, even when the leg's own copy was never carried.
+#[test]
+fn an_entry_carried_mark_keeps_masters_veto_for_its_leg() {
     let mut h = Harness::new();
     partly_filled_with(
         &mut h,
@@ -377,20 +441,13 @@ fn a_replacement_carries_the_siblings_current_source_from_its_entry() {
     };
     h.ws(&entry(r#","slTriggerPriceType":"mark""#));
     h.ws(&entry(""));
-    h.handle(
-        1.0,
-        Event::Command(Command::AmendOrder {
-            command: 7,
-            id: "12__take_profit".into(),
-            price: Some(66000.0),
-            amount: None,
-        }),
-    );
-    let replacement = to_replacement(&mut h);
-    let p = body(&replacement);
-    assert_eq!(p[0]["tpTriggerPrice"], "66000", "{p}");
-    assert_eq!(p[0]["slTriggerPrice"], "55000", "{p}");
-    assert_eq!(p[0]["slTriggerPriceType"], "mark", "{p}");
+    h.requests.clear();
+    set_prices(&mut h, 56001.0, 55999.0);
+    move_stop_without_send(&mut h, 1.0);
+    h.collect();
+    nothing_cancelled(&h);
+    let error = failure(&h).expect("the move is refused");
+    assert!(error.message.contains("last price"), "{}", error.message);
 }
 
 #[test]
