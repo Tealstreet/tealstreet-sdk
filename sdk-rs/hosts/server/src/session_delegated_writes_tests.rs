@@ -891,3 +891,58 @@ async fn the_resident_auto_stop_ends_with_its_algo_host() {
             .await;
     }
 }
+
+#[tokio::test]
+async fn risk_policy_delivery_requires_the_current_delegated_registration() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let (account, mut inbox) =
+                delegated_account_with_algo_inbox(&registry, "A", "bybit", Tape::default());
+            let (mut session, _) =
+                joined_without_runtime_opt_in(registry.clone(), "A", account.clone()).await;
+            let frame = |name: &str, instance_id: Option<&str>, revision: u64| {
+                json!({"t":"risk.policy","d":{
+                    "accountName":name,"instanceId":instance_id,
+                    "revision":revision,"mode":{"enabled":true,"autoStopLoss":true}
+                }})
+                .to_string()
+            };
+            session
+                .handle(&frame("another-account", None, 99))
+                .await
+                .unwrap();
+            session
+                .handle(&frame("synthetic-main", Some("retired-instance"), 99))
+                .await
+                .unwrap();
+            assert_eq!(account.running.risk_revision(), 0);
+            assert_eq!(account.running.automation_risk_policy(), None);
+
+            session
+                .handle(&frame("synthetic-main", None, 4))
+                .await
+                .unwrap();
+            assert_eq!(account.running.risk_revision(), 4, "published at ingress");
+            assert_eq!(account.running.automation_risk_policy(), Some((4, true)));
+            let delivery = std::iter::from_fn(|| inbox.try_recv().ok())
+                .find_map(|input| match input {
+                    crate::algos::AlgoInput::RiskPolicy(delivery) => Some(delivery),
+                    _ => None,
+                })
+                .expect("the registration delivers to its existing algo host");
+            assert_eq!(delivery.mode, json!({"enabled":true,"autoStopLoss":true}));
+
+            session
+                .handle(&frame("synthetic-main", None, 3))
+                .await
+                .unwrap();
+            assert_eq!(account.running.risk_revision(), 4);
+            assert!(
+                !std::iter::from_fn(|| inbox.try_recv().ok())
+                    .any(|input| matches!(input, crate::algos::AlgoInput::RiskPolicy(_)))
+            );
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
