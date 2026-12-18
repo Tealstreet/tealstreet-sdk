@@ -758,12 +758,12 @@ fn configured_floor_rounds_away_from_market_on_both_sides() {
 
 #[test]
 fn an_add_whose_floor_is_inside_liquidation_is_not_sized_down() {
-    // TS autoStopOpening sizes only a `noFit`: an add that fits its max loss at the floor but would put
-    // that floor past the liquidation buffer is refused as `liquidation`, never capped
+    // TS autoStopOpening sizes only a `noFit`: an add that fits its max loss at the floor but moves
+    // liquidation past the floor's buffer is refused as `liquidation`, though a smaller add would fit
     let side = PositionSide::Long;
-    let liquidation_price = Some(59_500.0);
+    let liquidation_price = Some(59_400.0);
     let book = add_book(side);
-    let legs = market_buy(60_000.0, 0.01).legs;
+    let legs = market_buy(60_150.0, 0.1).legs;
     let fits = auto_stop_opening(&book, side, &legs, &AutoStopOpeningOptions::default());
     assert!(
         matches!(&fits, AutoStopOpening::Price(at) if at.sent_size == at.requested_size),
