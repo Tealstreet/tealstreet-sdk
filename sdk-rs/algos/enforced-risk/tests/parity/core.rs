@@ -220,6 +220,16 @@ pub const FLOOR_SHAPES: &[&str] = &[
     "shortFloorAt2.211",
     "floorPastBand",
     "floorPastLiquidation",
+    "floorNamesNoFit",
+    "floorNamesRefusal",
+];
+
+/// The core's trade-room refusals (`TRADE_ROOM_REFUSALS`), as the oracle spells them.
+const TRADE_ROOM_REASONS: [&str; 4] = [
+    "overRisked",
+    "noStop",
+    "notFullyStopped",
+    "needsAttachedStop",
 ];
 
 /// Which `FLOOR_SHAPES` one oracle case is: read from the TypeScript's own answer, and for
@@ -229,6 +239,19 @@ pub fn floor_shapes(family: &str, input: &Wire, expected: &Wire) -> Vec<&'static
     let opening = expected.get("opening");
     if family != "autoStopOpeningFloor" || floor.is_null() {
         return Vec::new();
+    }
+    // TEAL-844: no size fits under the floor, and the smallest fits without it
+    if opening.opt("minStopDistancePct").is_some() {
+        match opening.get("kind").str() {
+            "none" if opening.get("reason").str() == "noFit" => return vec!["floorNamesNoFit"],
+            "refused"
+                if TRADE_ROOM_REASONS.contains(&opening.get("reason").str())
+                    && opening.get("price").num() == floor.get("price").num() =>
+            {
+                return vec!["floorNamesRefusal"];
+            }
+            _ => {}
+        }
     }
     if opening.get("kind").str() == "none" {
         return match opening.get("reason").str() {

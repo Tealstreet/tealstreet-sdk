@@ -72,7 +72,10 @@ impl SearchedAutoStop {
 }
 
 fn none_of(reason: AutoStopNoneReason) -> AutoStopOrRefused {
-    AutoStopOrRefused::None(AutoStopNone { reason })
+    AutoStopOrRefused::None(AutoStopNone {
+        reason,
+        min_stop_distance_percent: None,
+    })
 }
 
 fn with_legs(options: &AutoStopOpeningOptions, legs: Option<Vec<Leg>>) -> AutoStopOptions {
@@ -139,7 +142,10 @@ pub(crate) fn with_no_fit_reason(
     let bare = match result {
         SearchedAutoStop::Price(at) => AutoStopOrRefused::Price(at),
         SearchedAutoStop::None { reason, .. } => none_of(reason),
-        SearchedAutoStop::Refused(refused) => AutoStopOrRefused::Refused(refused),
+        SearchedAutoStop::Refused(refused) => AutoStopOrRefused::Refused(AutoStopRefused {
+            min_stop_distance_percent: None,
+            ..refused
+        }),
     };
     if !own_room {
         return bare;
@@ -388,9 +394,14 @@ pub(crate) fn search_auto_stop(
         if let Some(Decision::Refuse(refuse)) = decision
             && refuse.reason != Refusal::ExceedsMaxLoss
         {
+            // the binding floor rides inside the core (TEAL-844), only at its own price: a clamped
+            // price may fail too
             return SearchedAutoStop::Refused(AutoStopRefused {
                 price: at,
                 reason: refuse.reason,
+                min_stop_distance_percent: binding_floor
+                    .filter(|(floor, _)| *floor == at)
+                    .map(|(_, percent)| percent),
             });
         }
         if unknown_at.borrow().iter().any(|price| same_key(*price, at)) {
@@ -402,8 +413,13 @@ pub(crate) fn search_auto_stop(
             min_stop_distance_percent: binding_floor.map(|(_, percent)| percent),
         }
     };
+    // a floor that rounds to no price still names itself (TEAL-844), without a tick to stand at
     if binding_floor.is_some() && !valid_price(Some(near)) {
-        return SearchedAutoStop::none(Reason::NoFit);
+        return SearchedAutoStop::None {
+            reason: Reason::NoFit,
+            nearest: None,
+            min_stop_distance_percent: binding_floor.map(|(_, percent)| percent),
+        };
     }
     // rounded toward the market, so the far bound is itself a tick
     let far = if is_long {
@@ -828,7 +844,10 @@ pub fn auto_stop_opening(
     };
     let close_only = || -> AutoStopOpening {
         match &raw {
-            SearchedAutoStop::Refused(refused) => AutoStopOpening::Refused(refused.clone()),
+            SearchedAutoStop::Refused(refused) => AutoStopOpening::Refused(AutoStopRefused {
+                min_stop_distance_percent: None,
+                ..refused.clone()
+            }),
             SearchedAutoStop::None {
                 reason: AutoStopNoneReason::NoFit,
                 nearest: Some(nearest),
@@ -836,6 +855,7 @@ pub fn auto_stop_opening(
             } => AutoStopOpening::Refused(AutoStopRefused {
                 price: *nearest,
                 reason: Refusal::ExceedsMaxLoss,
+                min_stop_distance_percent: None,
             }),
             _ => whole.clone(),
         }
@@ -847,8 +867,18 @@ pub fn auto_stop_opening(
     if whole_reason == Some(AutoStopNoneReason::PastMaxLoss) && closing > 0.0 {
         return close_only();
     }
+    // the trade itself over its max loss at the binding add floor's own price: no size fits under
+    // the floor (TEAL-844)
+    let refused_floor = match (&whole, &raw) {
+        (AutoStopOpening::Refused(_), SearchedAutoStop::Refused(refused))
+            if TRADE_ROOM_REFUSALS.contains(&refused.reason) =>
+        {
+            refused.min_stop_distance_percent
+        }
+        _ => None,
+    };
     // a trade past its max loss fits no size, so it is not searched
-    if whole_reason != Some(AutoStopNoneReason::NoFit) {
+    if whole_reason != Some(AutoStopNoneReason::NoFit) && refused_floor.is_none() {
         return whole;
     }
     let lot_step = match book.lot_step {
@@ -873,6 +903,25 @@ pub fn auto_stop_opening(
             })
             .collect()
     };
+    // Where no size fits under the add floor, the answer names the floor if the smallest size fits
+    // without it (TEAL-844).
+    let smallest_fits_without_floor = || {
+        matches!(
+            at(&scaled(1.0), false, false, false),
+            SearchedAutoStop::Price(_)
+        )
+    };
+    if let Some(percent) = refused_floor {
+        return match whole {
+            AutoStopOpening::Refused(refused) if smallest_fits_without_floor() => {
+                AutoStopOpening::Refused(AutoStopRefused {
+                    min_stop_distance_percent: Some(percent),
+                    ..refused
+                })
+            }
+            whole => whole,
+        };
+    }
     // lo: the most lots known to fit (0 for none); hi: the most that might
     let floor_lots =
         math_round(round_to_nearest_multiple_down(requested_size, lot_step) / lot_step);
@@ -922,12 +971,37 @@ pub fn auto_stop_opening(
             _ => largest(false, true),
         },
     };
+    let floor_percent = match raw {
+        SearchedAutoStop::None {
+            min_stop_distance_percent,
+            ..
+        } => min_stop_distance_percent,
+        _ => None,
+    };
     let Some(Sized {
         mut best,
         legs: best_legs,
     }) = found
     else {
-        return if closing > 0.0 { close_only() } else { whole };
+        if closing > 0.0 {
+            return close_only();
+        }
+        // the probe cap can end a search that missed a fitting size: the floor is named only where
+        // one lot fails under it
+        return match (whole, floor_percent) {
+            (AutoStopOpening::None(none), Some(percent))
+                if !matches!(
+                    at(&scaled(1.0), false, false, true),
+                    SearchedAutoStop::Price(_)
+                ) && smallest_fits_without_floor() =>
+            {
+                AutoStopOpening::None(AutoStopNone {
+                    min_stop_distance_percent: Some(percent),
+                    ..none
+                })
+            }
+            (whole, _) => whole,
+        };
     };
     let mut min_stop_distance_percent = None;
     if let SearchedAutoStop::None {

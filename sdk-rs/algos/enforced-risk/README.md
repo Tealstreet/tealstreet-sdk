@@ -98,9 +98,18 @@ For an add to an open position, Auto SL caps size using a stop at least
 `minStopDistancePct` away from the current reference price. The field is
 optional in enforced risk settings and in governed account overrides. Missing
 or invalid overrides inherit the global setting, and the effective default is
-0.5%. Values must be greater than zero and less than 100. When the floor falls
+0.5%. Values must be greater than zero and less than 75, Auto SL's band
+(`MAX_MIN_STOP_DISTANCE_PERCENT`, TEAL-844). When the floor falls
 between ticks, the stop rounds away from market. The max-loss and liquidation
 checks still apply, and closes and reduce-only orders bypass add sizing.
+
+Where no whole lot fits under the floor, and the smallest size fits without it, the
+opening carries `minStopDistancePct` (TEAL-844): on `noFit`, or on the gate's
+trade-room `refused` at the floor's own price, where the floor puts the open trade
+past its max loss. That `refused` is still decided on the real book, the trader's
+stops put back, and the host words it `auto_no_fit_distance` only where the gate
+refuses there. A floor `noFit` is final and worded the same; without the field,
+`auto_no_fit` and the gate's own wording stay.
 
 The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
 harnesses supply a positive distance small enough to leave that bound in force.
@@ -111,8 +120,9 @@ result field, and `minStopDistancePct`, which is present only when the floor
 lowered the admitted whole-lot count. At the default seed and scale the suite
 fails if a draw stops reaching any of these: a floor-caused cap; an at-floor size
 that keeps its lots; a cap on a tick or between ticks; the short-side reference
-2.2 at tick 0.001, whose floor is 2.211; a floor past a learned venue band; or a
-floor past the liquidation buffer.
+2.2 at tick 0.001, whose floor is 2.211; a floor past a learned venue band; a
+floor past the liquidation buffer; or a no-fit or a refusal that names the floor
+(TEAL-844).
 
 Floors beyond the venue band or liquidation follow the TypeScript. The band
 clamps to the floor. An add that fits its max loss at the floor, but whose
