@@ -356,31 +356,25 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
     refuse('Bitget TP/SL cannot trigger from Index price. Choose Last or Mark price.');
   }
 
-  // Only an opening carries the enforced-risk stop; a reducing part keeps the caller's sources.
+  // Only an opening carries the enforced-risk stop; a reducing part keeps the caller's sources. KuCoin
+  // encodes one source for both attached legs, so a bracket with a TP keeps the caller's pair as sent.
   const opening = !part.reduceOnly;
+  const kucoinBracket = exchange.name === 'kucoin' && order.takeProfit !== undefined;
   const slTriggerType =
     stopLoss === undefined
       ? undefined
-      : opening
+      : opening && !kucoinBracket
         ? (resolveEnforcedRiskStopTrigger(
             getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode: exchange.bitgetAccountMode }),
             order.slTriggerType,
           ) ?? order.slTriggerType)
         : order.slTriggerType;
 
-  // KuCoin uses a single source for both attached legs.
-  const kucoinBracket =
-    opening && exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit !== undefined;
-  if (kucoinBracket && order.tpTriggerType !== undefined && order.tpTriggerType !== slTriggerType) {
-    refuse('KuCoin attached TP/SL must use the same trigger source');
-  }
-
   const sent: PlaceOrderOpts = {
     ...order,
     amount: part.nativeSize,
     ...(part.reduceOnly ? { reduceOnly: true } : {}),
     ...(stopLoss !== undefined ? { stopLoss, slTriggerType } : {}),
-    ...(kucoinBracket && order.tpTriggerType === undefined ? { tpTriggerType: slTriggerType } : {}),
   };
   const sendIds: string[] = [];
   if (part.reserve) {
