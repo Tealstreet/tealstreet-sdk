@@ -240,6 +240,9 @@ fn native_tpsl_legs_and_entries_publish_their_reported_sources() {
     let extra = |id: &str| h.e.store().order(id).and_then(|o| o.extra.clone()).unwrap();
     assert_eq!(extra("91__take_profit").tp_trigger_type, Some(IndexPrice));
     assert_eq!(extra("91__stop_loss").sl_trigger_type, Some(MarkPrice));
+    // Each leg publishes only its own source.
+    assert_eq!(extra("91__take_profit").sl_trigger_type, None);
+    assert_eq!(extra("91__stop_loss").tp_trigger_type, None);
     let entry = extra("12");
     assert_eq!(
         (entry.tp_trigger_type, entry.sl_trigger_type),
@@ -292,7 +295,7 @@ fn snapshot_tpsl_rows_publish_their_reported_sources() {
 /// a stop changed by a single-leg update never takes back the mark its sibling still caches.
 #[test]
 fn an_omitted_source_resolves_against_its_own_legs_latest_row() {
-    use safe_cex_engine::model::StopTriggerType::{LastPrice, MarkPrice};
+    use safe_cex_engine::model::StopTriggerType::LastPrice;
 
     let mut h = Harness::new();
     h.open_private();
@@ -312,5 +315,6 @@ fn an_omitted_source_resolves_against_its_own_legs_latest_row() {
     h.ws(&row(paired));
     let extra = |id: &str| h.e.store().order(id).and_then(|o| o.extra.clone()).unwrap();
     assert_eq!(extra("91__take_profit").tp_trigger_type, Some(LastPrice));
-    assert_ne!(extra("91__stop_loss").sl_trigger_type, Some(MarkPrice));
+    // The changed stop's untyped row is BloFin's last; no stored source reaches it.
+    assert_eq!(extra("91__stop_loss").sl_trigger_type, None);
 }
