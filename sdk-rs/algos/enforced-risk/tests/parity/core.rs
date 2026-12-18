@@ -209,21 +209,33 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
 }
 
 /// The active-floor shapes `autoStopOpeningFloor` must keep drawing (TEAL-828): a cap the floor caused, one
-/// at the floor that admits as many whole lots as without it, and caps with the floor exactly on or
-/// between ticks, including the short-side reference 2.2 at tick 0.001 whose stop is 2.211.
+/// at the floor that admits as many whole lots as without it, caps with the floor exactly on or between
+/// ticks, the short-side reference 2.2 at tick 0.001 whose stop is 2.211, a floor past a learned venue
+/// band priced at the floor, and a floor past the liquidation buffer answered `liquidation`.
 pub const FLOOR_SHAPES: &[&str] = &[
     "floorCapsSize",
     "floorKeepsWholeLots",
     "floorCapsOnTick",
     "floorCapsBetweenTicks",
     "shortFloorAt2.211",
+    "floorPastBand",
+    "floorPastLiquidation",
 ];
 
 /// Which `FLOOR_SHAPES` one oracle case is, read from the TypeScript's own answer.
 pub fn floor_shapes(family: &str, input: &Wire, expected: &Wire) -> Vec<&'static str> {
     let floor = expected.get("floor");
     let opening = expected.get("opening");
-    if family != "autoStopOpeningFloor" || floor.is_null() || opening.get("kind").str() != "price" {
+    if family != "autoStopOpeningFloor" || floor.is_null() {
+        return Vec::new();
+    }
+    if opening.get("kind").str() == "none" {
+        return match opening.get("reason").str() {
+            "liquidation" => vec!["floorPastLiquidation"],
+            _ => Vec::new(),
+        };
+    }
+    if opening.get("kind").str() != "price" {
         return Vec::new();
     }
     let attributed = opening.opt("minStopDistancePct").is_some();
@@ -239,6 +251,9 @@ pub fn floor_shapes(family: &str, input: &Wire, expected: &Wire) -> Vec<&'static
         }
     } else if at_floor && capped {
         shapes.push("floorKeepsWholeLots");
+    }
+    if at_floor && input.opt("edge").is_some_and(|edge| edge.str() == "band") {
+        shapes.push("floorPastBand");
     }
     if input.get("side").str() == "short" && floor.get("price").num() == 2.211 {
         shapes.push("shortFloorAt2.211");

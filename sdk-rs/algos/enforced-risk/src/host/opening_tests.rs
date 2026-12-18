@@ -620,23 +620,33 @@ fn configured_floor_rounds_away_from_market_on_both_sides() {
 }
 
 #[test]
-fn add_caps_when_full_size_would_move_liquidation_inside_the_floor() {
-    let book = add_book(PositionSide::Long);
+fn an_add_whose_floor_is_inside_liquidation_is_not_sized_down() {
+    // TS autoStopOpening sizes only a `noFit`: an add that fits its max loss at the floor but would put
+    // that floor past the liquidation buffer is refused as `liquidation`, never capped
+    let side = PositionSide::Long;
+    let liquidation_price = Some(59_500.0);
+    let book = add_book(side);
+    let legs = market_buy(60_000.0, 0.01).legs;
+    let fits = auto_stop_opening(&book, side, &legs, &AutoStopOpeningOptions::default());
+    assert!(
+        matches!(&fits, AutoStopOpening::Price(at) if at.sent_size == at.requested_size),
+        "{fits:?}"
+    );
     let result = auto_stop_opening(
         &book,
-        PositionSide::Long,
-        &market_buy(60_150.0, 0.30).legs,
+        side,
+        &legs,
         &AutoStopOpeningOptions {
-            liquidation_price: Some(59_300.0),
+            liquidation_price,
             ..AutoStopOpeningOptions::default()
         },
     );
-    let AutoStopOpening::Price(at) = result else {
-        panic!("expected a smaller add to fit: {result:?}");
-    };
-    assert_eq!(at.price, 59_700.0);
-    assert!(at.sent_size > 0.0 && at.sent_size < at.requested_size);
-    assert_eq!(at.min_stop_distance_percent, Some(0.5));
+    assert_eq!(
+        result,
+        AutoStopOpening::None(AutoStopNone {
+            reason: AutoStopNoneReason::Liquidation
+        })
+    );
 }
 
 #[test]
@@ -653,6 +663,28 @@ fn a_floor_past_the_venue_band_is_the_stop() {
     };
     assert_eq!(at.price, 59_700.0);
     assert!(at.sent_size > 0.0 && at.sent_size < at.requested_size);
+    let decision = decide_enforced_risk_opening(
+        &state(),
+        &book,
+        &market_buy(60_000.0, 0.8),
+        GateMode::Cap,
+        true,
+        OpeningOptions {
+            preview: true,
+            ..options()
+        },
+        &[],
+        T0,
+    );
+    let OpeningDecision::Decision {
+        outcome: Outcome::Sent(_),
+        candidate,
+        ..
+    } = decision
+    else {
+        panic!("expected the capped add to be sent with its floor stop: {decision:?}");
+    };
+    assert_eq!(candidate.attached_stop, Some(59_700.0));
 }
 
 #[test]

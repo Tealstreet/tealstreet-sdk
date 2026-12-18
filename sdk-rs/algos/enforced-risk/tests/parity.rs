@@ -136,9 +136,10 @@ fn enforced_risk_matches_the_typescript_oracle() {
     assert!(total > 0, "the oracle printed no cases");
     // A generator change that stops reaching the binding floor would otherwise compare nothing there.
     // Held at the default seed and scale, where every shape is known to be drawn.
-    if std::env::var_os("ENFORCED_RISK_PARITY_SEED").is_none()
-        && cases.get("autoStopOpeningFloor") == Some(&800)
-    {
+    let default_draw = ["ENFORCED_RISK_PARITY_SEED", "ENFORCED_RISK_PARITY_SCALE"]
+        .iter()
+        .all(|name| std::env::var_os(name).is_none());
+    if default_draw && cases.contains_key("autoStopOpeningFloor") {
         let missing: Vec<&&str> = parity::core::FLOOR_SHAPES
             .iter()
             .filter(|shape| !floor_shapes.contains(*shape))

@@ -830,6 +830,7 @@ pub fn auto_stop_opening(
         match &raw {
             SearchedAutoStop::Refused(refused) => AutoStopOpening::Refused(refused.clone()),
             SearchedAutoStop::None {
+                reason: AutoStopNoneReason::NoFit,
                 nearest: Some(nearest),
                 ..
             } => AutoStopOpening::Refused(AutoStopRefused {
