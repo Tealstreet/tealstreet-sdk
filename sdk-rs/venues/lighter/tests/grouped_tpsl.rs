@@ -315,6 +315,91 @@ fn grouped_5xx_and_nonce_refusal_are_unknown_and_never_resent() {
     }
 }
 
+/// Places an acknowledged group then a separate limit the venue refuses outright;
+/// `proven` legs reach the stream first. Returns the group legs and the terminal.
+fn group_then_refused_placement(
+    proven: usize,
+) -> (Vec<String>, String, safe_cex_engine::VenueError) {
+    let (mut e, s, mut t) = ready_grouped();
+    let plain = order(json!({"symbol":"BTC","type":"limit","side":"buy","amount":0.1,"price":90}));
+    let send = submit(&mut e, &mut t, vec![grouped(), plain]);
+    let legs = ids(&send);
+    let mut out = ack(&mut e, &mut t, &send);
+    let rows: Vec<(String, String)> = legs
+        .iter()
+        .take(proven)
+        .enumerate()
+        .map(|(i, leg)| (native(i), leg.clone()))
+        .collect();
+    let rows: Vec<(&str, Option<&str>, &str)> = rows
+        .iter()
+        .map(|(id, leg)| (id.as_str(), Some(leg.as_str()), "open"))
+        .collect();
+    stream(&mut e, s, NOW + 1.0, &rows);
+    let refused = r#"{"code":21701,"message":"invalid order base amount"}"#;
+    let mut plain_index = None;
+    let mut at = NOW + 2.0;
+    let error = loop {
+        out.extend(advance(&mut e, &mut t, at));
+        if let Some(Notice::CommandFailed { error, .. }) = terminals(&out, 7).into_iter().next() {
+            break error;
+        }
+        if let Some(nonce) = find(&out, "nextNonce") {
+            reply_at(&mut e, at, &nonce, 200, r#"{"code":200,"nonce":20}"#);
+        } else if let Some(send) = find(&out, "sendTx") {
+            plain_index = Some(wire(&send)["ClientOrderIndex"].to_string());
+            reply_at(&mut e, at, &send, 400, refused);
+        }
+        out = drain_at(&mut e, &mut t, at);
+        at += 50.0;
+        assert!(at < NOW + BOUND, "no terminal: {out:?}");
+    };
+    assert_eq!(count(&out, "sendTx"), 0, "nothing is resent");
+    (
+        legs,
+        plain_index.expect("the separate placement was sent"),
+        error,
+    )
+}
+
+/// TEAL-913: a refusal after an acknowledged group whose legs the stream has not
+/// proved is Unknown, listing those legs as unknown, never as previously placed.
+#[test]
+fn a_refusal_after_an_unproven_acknowledged_group_is_unknown_with_its_legs() {
+    let (legs, plain, error) = group_then_refused_placement(1);
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{}", error.message);
+    let (_, unknown) = error
+        .message
+        .split_once("unknown order indexes: ")
+        .expect("unknown legs listed");
+    let unknown = unknown.split(';').next().unwrap();
+    assert!(
+        !unknown.contains(legs[0].as_str()),
+        "the proved leg is placed: {}",
+        error.message
+    );
+    for leg in &legs[1..] {
+        assert!(unknown.contains(leg.as_str()), "{}", error.message);
+    }
+    assert!(
+        !unknown.contains(plain.as_str()),
+        "the refused order is not unknown: {}",
+        error.message
+    );
+}
+
+/// Control: once every group leg is proved, the same refusal stays partial.
+#[test]
+fn a_refusal_after_a_fully_proven_group_stays_partial() {
+    let (_, _, error) = group_then_refused_placement(3);
+    assert_eq!(error.outcome, None, "{}", error.message);
+    assert!(
+        !error.message.contains("unknown order indexes"),
+        "{}",
+        error.message
+    );
+}
+
 #[test]
 fn cancel_or_amend_of_a_pending_group_leg_is_refused_before_any_request() {
     let (mut e, _, mut t) = ready_grouped();
@@ -454,90 +539,5 @@ fn a_complete_snapshot_with_client_indexes_proves_the_group() {
     assert!(
         matches!(&done[..], [Notice::CommandDone { result, .. }] if serde_json::from_str::<Vec<String>>(result).unwrap() == legs),
         "{done:?}"
-    );
-}
-
-/// Places an acknowledged group then a separate limit the venue refuses outright;
-/// `proven` legs reach the stream first. Returns the group legs and the terminal.
-fn group_then_refused_placement(
-    proven: usize,
-) -> (Vec<String>, String, safe_cex_engine::VenueError) {
-    let (mut e, s, mut t) = ready_grouped();
-    let plain = order(json!({"symbol":"BTC","type":"limit","side":"buy","amount":0.1,"price":90}));
-    let send = submit(&mut e, &mut t, vec![grouped(), plain]);
-    let legs = ids(&send);
-    let mut out = ack(&mut e, &mut t, &send);
-    let rows: Vec<(String, String)> = legs
-        .iter()
-        .take(proven)
-        .enumerate()
-        .map(|(i, leg)| (native(i), leg.clone()))
-        .collect();
-    let rows: Vec<(&str, Option<&str>, &str)> = rows
-        .iter()
-        .map(|(id, leg)| (id.as_str(), Some(leg.as_str()), "open"))
-        .collect();
-    stream(&mut e, s, NOW + 1.0, &rows);
-    let refused = r#"{"code":21701,"message":"invalid order base amount"}"#;
-    let mut plain_index = None;
-    let mut at = NOW + 2.0;
-    let error = loop {
-        out.extend(advance(&mut e, &mut t, at));
-        if let Some(Notice::CommandFailed { error, .. }) = terminals(&out, 7).into_iter().next() {
-            break error;
-        }
-        if let Some(nonce) = find(&out, "nextNonce") {
-            reply_at(&mut e, at, &nonce, 200, r#"{"code":200,"nonce":20}"#);
-        } else if let Some(send) = find(&out, "sendTx") {
-            plain_index = Some(wire(&send)["ClientOrderIndex"].to_string());
-            reply_at(&mut e, at, &send, 400, refused);
-        }
-        out = drain_at(&mut e, &mut t, at);
-        at += 50.0;
-        assert!(at < NOW + BOUND, "no terminal: {out:?}");
-    };
-    assert_eq!(count(&out, "sendTx"), 0, "nothing is resent");
-    (
-        legs,
-        plain_index.expect("the separate placement was sent"),
-        error,
-    )
-}
-
-/// TEAL-913: a refusal after an acknowledged group whose legs the stream has not
-/// proved is Unknown, listing those legs as unknown, never as previously placed.
-#[test]
-fn a_refusal_after_an_unproven_acknowledged_group_is_unknown_with_its_legs() {
-    let (legs, plain, error) = group_then_refused_placement(1);
-    assert_eq!(error.outcome, Some(Outcome::Unknown), "{}", error.message);
-    let (_, unknown) = error
-        .message
-        .split_once("unknown order indexes: ")
-        .expect("unknown legs listed");
-    let unknown = unknown.split(';').next().unwrap();
-    assert!(
-        !unknown.contains(legs[0].as_str()),
-        "the proved leg is placed: {}",
-        error.message
-    );
-    for leg in &legs[1..] {
-        assert!(unknown.contains(leg.as_str()), "{}", error.message);
-    }
-    assert!(
-        !unknown.contains(plain.as_str()),
-        "the refused order is not unknown: {}",
-        error.message
-    );
-}
-
-/// Control: once every group leg is proved, the same refusal stays partial.
-#[test]
-fn a_refusal_after_a_fully_proven_group_stays_partial() {
-    let (_, _, error) = group_then_refused_placement(3);
-    assert_eq!(error.outcome, None, "{}", error.message);
-    assert!(
-        !error.message.contains("unknown order indexes"),
-        "{}",
-        error.message
     );
 }
