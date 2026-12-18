@@ -217,13 +217,21 @@ pub const FLOOR_SHAPES: &[&str] = &[
     "floorCapsOnTick",
     "floorCapsBetweenTicks",
     "shortFloorAt2.211",
+    "floorNamesNoFit",
 ];
 
 /// Which `FLOOR_SHAPES` one oracle case is, read from the TypeScript's own answer.
 pub fn floor_shapes(family: &str, input: &Wire, expected: &Wire) -> Vec<&'static str> {
     let floor = expected.get("floor");
     let opening = expected.get("opening");
-    if family != "autoStopOpeningFloor" || floor.is_null() || opening.get("kind").str() != "price" {
+    if family != "autoStopOpeningFloor" || floor.is_null() {
+        return Vec::new();
+    }
+    // TEAL-844: no size fits under the floor, and the smallest fits without it
+    if opening.get("kind").str() == "none" && opening.opt("minStopDistancePct").is_some() {
+        return vec!["floorNamesNoFit"];
+    }
+    if opening.get("kind").str() != "price" {
         return Vec::new();
     }
     let attributed = opening.opt("minStopDistancePct").is_some();

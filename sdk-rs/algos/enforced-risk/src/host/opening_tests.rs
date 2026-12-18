@@ -193,7 +193,8 @@ fn a_deep_resting_entry_is_set_aside() {
     assert!(matches!(
         auto_stop_price(&book, PositionSide::Long, &AutoStopOptions::default()),
         AutoStopOrRefused::None(AutoStopNone {
-            reason: AutoStopNoneReason::NoFit | AutoStopNoneReason::PastMaxLoss
+            reason: AutoStopNoneReason::NoFit | AutoStopNoneReason::PastMaxLoss,
+            ..
         })
     ));
     assert!(!past_max_loss_alone(&book, PositionSide::Long));
@@ -216,7 +217,8 @@ fn a_stop_limit_does_not_hide_a_position_past_its_max_loss() {
     assert!(matches!(
         auto_stop_price(&book, PositionSide::Long, &AutoStopOptions::default()),
         AutoStopOrRefused::None(AutoStopNone {
-            reason: AutoStopNoneReason::Unknown | AutoStopNoneReason::PastMaxLoss
+            reason: AutoStopNoneReason::Unknown | AutoStopNoneReason::PastMaxLoss,
+            ..
         })
     ));
     assert!(past_max_loss_alone(&book, PositionSide::Long));
@@ -596,6 +598,67 @@ fn host_names_the_distance_when_it_caps_an_add() {
     assert_eq!(
         message.text,
         "Size capped: the stop would be closer than 0.5% from price."
+    );
+}
+
+fn with_floor(mut book: Book, percent: f64) -> Book {
+    let AccountPolicy::Enforced(policy) = &mut book.policy else {
+        panic!("expected an enforced policy");
+    };
+    policy.min_stop_distance_percent = Some(percent);
+    book
+}
+
+// TEAL-844: where no lot fits at the floor and the smallest fits without it, the no-fit names the floor
+#[test]
+fn a_floor_that_leaves_no_lot_names_itself_on_the_no_fit() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let result = price_add(&with_floor(add_book(side), 50.0), side, 0.8);
+        assert_eq!(
+            result,
+            AutoStopOpening::None(AutoStopNone {
+                reason: AutoStopNoneReason::NoFit,
+                min_stop_distance_percent: Some(50.0),
+            }),
+            "{side:?}"
+        );
+        assert!(matches!(
+            price_add(&with_floor(add_book(side), 1e-9), side, 0.001),
+            AutoStopOpening::Price(_)
+        ));
+    }
+}
+
+#[test]
+fn host_names_the_distance_when_no_lot_fits_at_it() {
+    let side = PositionSide::Long;
+    // the stop is auto stop loss's own: the host's core book drops a trader's (TEAL-645)
+    let ours = Order {
+        client_order_id: Some("tsaslownaaaaaaaaaaaaaa".into()),
+        ..stop_order("ours", side, 59_000.0, 0.0)
+    };
+    let book = core_book(vec![open_position(side, 0.05, 60_000.0)], vec![ours]);
+    let decision = decide_enforced_risk_opening(
+        &state(),
+        &with_floor(book, 50.0),
+        &market_buy(60_000.0, 0.8),
+        GateMode::Cap,
+        true,
+        options(),
+        &[],
+        T0,
+    );
+    let OpeningDecision::Refuse { reason, message } = decision else {
+        panic!("expected a refusal: {decision:?}");
+    };
+    assert_eq!(reason, AutoStopRefusalReason::NoFit);
+    assert_eq!(
+        message.key,
+        "trade.enforced-risk-runtime-auto-no-fit-distance"
+    );
+    assert_eq!(
+        message.text,
+        "Not sent. Even the smallest size of this order would put the stop closer than 50% from price."
     );
 }
 

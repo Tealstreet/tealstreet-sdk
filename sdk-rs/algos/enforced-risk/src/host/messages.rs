@@ -129,8 +129,8 @@ pub const AUTO_STOP_LIMIT_CANCEL_KEY: &str = "trade.enforced-risk-auto-stop-limi
 pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{symbol}} {{side}}; auto stop loss then places a market stop at your max loss.";
 
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
-/// `riskText` default (no `en/trade.json` entry exists); other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 33] = [
+/// `riskText` default, and `en/trade.json`'s entry where it has one; other locales translate these keys.
+pub const RUNTIME_MESSAGES: [(&str, &str); 34] = [
     AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
@@ -142,6 +142,7 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 33] = [
     (AUTO_DATA.0, AUTO_DATA.1),
     (AUTO_PAST_MAX_LOSS.0, AUTO_PAST_MAX_LOSS.1),
     (AUTO_NO_FIT.0, AUTO_NO_FIT.1),
+    (AUTO_NO_FIT_DISTANCE.0, AUTO_NO_FIT_DISTANCE.1),
     (AUTO_LIQUIDATION.0, AUTO_LIQUIDATION.1),
     (AUTO_STOP_LIMIT_CANCEL_KEY, AUTO_STOP_LIMIT_CANCEL_DEFAULT),
     (AUTO_NO_STOP.0, AUTO_NO_STOP.1),
@@ -210,6 +211,10 @@ const AUTO_PAST_MAX_LOSS: Entry = (
 const AUTO_NO_FIT: Entry = (
     "trade.enforced-risk-runtime-auto-no-fit",
     "Not sent. No stop loss keeps this trade within its max loss with even the smallest size of this order.",
+);
+const AUTO_NO_FIT_DISTANCE: Entry = (
+    "trade.enforced-risk-runtime-auto-no-fit-distance",
+    "Not sent. Even the smallest size of this order would put the stop closer than {{percent}}% from price.",
 );
 const AUTO_LIQUIDATION: Entry = (
     "trade.enforced-risk-runtime-auto-liquidation",
@@ -346,6 +351,15 @@ pub fn auto_past_max_loss() -> RuntimeMessage {
 /// TS: riskMessages.autoNoFit.
 pub fn auto_no_fit() -> RuntimeMessage {
     entry(AUTO_NO_FIT)
+}
+
+/// A `noFit` the minimum stop distance alone caused (TEAL-844), worded as `auto_stop_distance_cap`.
+pub fn auto_no_fit_distance(percent: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_NO_FIT_DISTANCE.0,
+        AUTO_NO_FIT_DISTANCE.1,
+        [("percent", Param::Number(percent))],
+    )
 }
 
 /// TS: riskMessages.autoLiquidation.
@@ -583,6 +597,7 @@ mod tests {
             auto_data(),
             auto_past_max_loss(),
             auto_no_fit(),
+            auto_no_fit_distance(0.5),
             auto_liquidation(),
             auto_stop_limit_cancel("S", side),
             auto_no_stop(),
@@ -621,5 +636,27 @@ mod tests {
             seen.insert(message.key);
         }
         assert_eq!(seen, keys, "a listed key no function emits");
+    }
+
+    // The SDK writes the English for new keys in `en/trade.json` (TEAL-844); a default must not drift from it.
+    #[test]
+    fn defaults_match_the_english_catalog() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../apps/web/src/locales/en/trade.json"
+        );
+        let catalog: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect(path)).expect(path);
+        let mut checked = 0;
+        for (key, default) in RUNTIME_MESSAGES {
+            let entry = key
+                .strip_prefix("trade.")
+                .and_then(|name| catalog["trade"].get(name));
+            if let Some(english) = entry {
+                assert_eq!(english.as_str(), Some(default), "{key}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 2, "the catalog lost the Auto SL distance keys");
     }
 }

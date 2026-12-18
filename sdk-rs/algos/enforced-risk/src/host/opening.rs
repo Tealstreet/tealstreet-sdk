@@ -228,10 +228,14 @@ pub fn decide_enforced_risk_opening(
                 if none.reason == AutoStopNoneReason::Flat && !candidate.legs.is_empty() => {}
             AutoStopOpening::None(none) => {
                 let reason = AutoStopRefusalReason::from(none.reason);
-                return OpeningDecision::Refuse {
-                    reason,
-                    message: auto_stop_refusal(reason, symbol, side),
+                // a `noFit` the minimum stop distance alone caused names it (TEAL-844)
+                let message = match none.min_stop_distance_percent {
+                    Some(percent) if reason == AutoStopRefusalReason::NoFit => {
+                        messages::auto_no_fit_distance(percent)
+                    }
+                    _ => auto_stop_refusal(reason, symbol, side),
                 };
+                return OpeningDecision::Refuse { reason, message };
             }
         }
     }

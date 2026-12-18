@@ -22,6 +22,10 @@ import {
   readEnforcedRiskVenueFloor,
   unknownBracketMessage,
 } from '../../../../packages/script-api-core/src/order/enforcedRisk';
+import {
+  DEFAULT_MIN_STOP_DISTANCE_PCT,
+  isValidMinStopDistancePct,
+} from '../../../../packages/script-api-core/src/order/enforcedRiskSettings';
 import { bookOut, buildBook, buildLegacyAutoStopBook, type BookSpec } from './book';
 import { genBook, genCandidate, genLegs, genScene } from './generate';
 
@@ -120,7 +124,7 @@ const withHostTerms = (rng: Rng, book: BookSpec): BookSpec => {
 };
 
 /** The default, configured floors, and invalid ones the policy reads as the default. */
-const FLOOR_PERCENTS = [undefined, undefined, 0.5, 0.25, 0.75, 1, 1.5, 2, 3.3, 0.1, 5, 0, -1, 100, NaN];
+const FLOOR_PERCENTS = [undefined, undefined, 0.5, 0.25, 0.75, 1, 1.5, 2, 3.3, 0.1, 5, 74.5, 0, -1, 75, 80, 100, NaN];
 
 /** The fewest ticks a reference can be for `percent` of it to be a whole number of ticks. */
 const ticksPerWholeFloor = (percent: number) => {
@@ -139,7 +143,7 @@ const floorInput = (rng: Rng) => {
   const issueCase = rng.chance(0.08);
   const side = issueCase ? PositionSide.Short : sideOf(rng);
   const percent = issueCase ? rng.pick([undefined, 0.5]) : rng.pick(FLOOR_PERCENTS);
-  const effective = percent !== undefined && percent > 0 && percent < 100 ? percent : 0.5;
+  const effective = isValidMinStopDistancePct(percent) ? percent : DEFAULT_MIN_STOP_DISTANCE_PCT;
   const grid = issueCase ? 'exact' : rng.pick(['exact', 'exact', 'between', 'drawn'] as const);
   const drawn = genScene(rng);
   const tick = issueCase ? 0.001 : drawn.tick;

@@ -4226,7 +4226,10 @@ export type EnforcedRiskAutoStopOpening =
       readonly sentSize: number;
       readonly minStopDistancePct?: number;
     })
-  | Extract<EnforcedRiskAutoStop, { kind: 'none' }>
+  | (Extract<EnforcedRiskAutoStop, { kind: 'none' }> & {
+      /** On `noFit` only: the add floor alone kept every whole lot out, as more fit without it (TEAL-844). */
+      readonly minStopDistancePct?: number;
+    })
   | EnforcedRiskAutoStopRefused;
 
 /**
@@ -4293,8 +4296,14 @@ export const autoStopOpening = (
       : whole;
   };
   if (whole.kind === 'none' && whole.reason === 'pastMaxLoss' && closing > 0) return closeOnly();
+  // the trade itself over its max loss at the add floor's own price: no size fits under the floor (TEAL-844)
+  const floorRefused =
+    whole.kind === 'refused' && raw.kind === 'refused' && TRADE_ROOM_REFUSALS.has(raw.reason)
+      ? autoStopAddFloor(book, side)
+      : undefined;
+  const refusedAtFloor = floorRefused !== undefined && raw.kind === 'refused' && floorRefused.price === raw.price;
   // a trade past its max loss fits no size, so it is not searched
-  if (whole.reason !== 'noFit') return whole;
+  if (whole.reason !== 'noFit' && !refusedAtFloor) return whole;
   const lotStep = book.lotStep;
   if (!validPrice(lotStep) || !(requestedSize > 0)) return closing > 0 ? closeOnly() : whole;
   const sizeOf = (lots: number) => roundToNearestMultipleDown(lots * lotStep, lotStep);
@@ -4310,6 +4319,12 @@ export const autoStopOpening = (
       ),
     }));
   };
+  // Where no size fits under the add floor, the refusal names the floor if the smallest size fits without it (TEAL-844).
+  const floorNoFit = (percent: number | undefined): EnforcedRiskAutoStopOpening | undefined =>
+    typeof percent === 'number' && at(scaled(1), false, false, false).kind === 'price'
+      ? { kind: 'none', reason: 'noFit', minStopDistancePct: percent }
+      : undefined;
+  if (refusedAtFloor) return floorNoFit(floorRefused.percent) ?? whole;
   // lo: the most lots known to fit (0 for none); hi: the most that might. An off-lot order's own lot floor is a
   // smaller size than the whole order, so it is a candidate; a whole-lot order's is the order itself, which failed.
   const floorLots = Math.round(roundToNearestMultipleDown(requestedSize, lotStep) / lotStep);
@@ -4343,10 +4358,11 @@ export const autoStopOpening = (
   const probed = largest(true);
   const full = probed && at(probed.bestLegs, false, true);
   const found = probed && full?.kind === 'price' ? { best: full, bestLegs: probed.bestLegs } : probed && largest(false);
-  if (!found) return closing > 0 ? closeOnly() : whole;
+  const floorPercent =
+    'minStopDistancePct' in raw && typeof raw.minStopDistancePct === 'number' ? raw.minStopDistancePct : undefined;
+  if (!found) return closing > 0 ? closeOnly() : (floorNoFit(floorPercent) ?? whole);
   const { best, bestLegs } = found;
   const sentSize = bestLegs.reduce((total, leg) => total + leg.nativeSize, 0);
-  const floorPercent = 'minStopDistancePct' in raw ? raw.minStopDistancePct : undefined;
   if (raw.kind === 'none' && 'nearest' in raw && typeof floorPercent === 'number') {
     const atFloor = at(bestLegs, true);
     if (atFloor.kind === 'price' && atFloor.price === raw.nearest) {

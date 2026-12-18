@@ -783,6 +783,14 @@ pub enum AutoStopNoneReason {
 #[serde(rename_all = "camelCase")]
 pub struct AutoStopNone {
     pub reason: AutoStopNoneReason,
+    /// TS `minStopDistancePct`, from `autoStopOpening` on `noFit` only: the add floor alone kept
+    /// every whole lot out, as more fit without it (TEAL-844).
+    #[serde(
+        default,
+        rename = "minStopDistancePct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_stop_distance_percent: Option<f64>,
 }
 
 /// TS: EnforcedRiskAutoStopRefused, without the tag.

@@ -884,6 +884,37 @@ it.each([
 );
 
 it.each([
+  { maxLoss: 1.9, floor: 1e-12, expected: { kind: 'price', sentSize: 1 } },
+  { maxLoss: 1.9, floor: undefined, expected: { kind: 'none', reason: 'noFit', minStopDistancePct: 0.5 } },
+  // at a 2% floor the position alone loses 2: the gate's overRisked there is the floor's too
+  { maxLoss: 1.9, floor: 2, expected: { kind: 'none', reason: 'noFit', minStopDistancePct: 2 } },
+  // no lot fits without the floor either, so the refusal is the max loss's, not the floor's
+  { maxLoss: 1, floor: undefined, expected: { kind: 'none', reason: 'noFit' } },
+  { maxLoss: 0.45, floor: undefined, expected: { kind: 'refused', price: 99.5, reason: 'overRisked' } },
+])(
+  'names the floor on a no-fit only when it alone kept every lot out ($maxLoss, $floor)',
+  ({ maxLoss, floor, expected }) => {
+    // TEAL-844: long 1 @ 100, an add at 101; at the 0.5% floor one lot loses 0.5 + 1.5 = 2, closer it loses less
+    const book = enforcedRiskBook({
+      ...kept(Long, 1, 100),
+      referencePrice: 100,
+      maxLoss: { kind: 'amount', value: maxLoss },
+      bufferBps: 0,
+    });
+    if (book.policy.kind !== 'enforced') throw new Error('expected an enforced policy');
+    const zeroFeeBook = {
+      ...book,
+      lotStep: 1,
+      policy: { ...book.policy, ...(floor !== undefined && { minStopDistancePct: floor }) },
+      ctx: { ...book.ctx, market: { ...book.ctx.market, takerFee: 0 } },
+    };
+    const result = autoStopOpening(zeroFeeBook, Long, [{ price: 101, nativeSize: 100, marketFilled: true }]);
+    expect(result).toMatchObject(expected);
+    if (!('minStopDistancePct' in expected)) expect(result).not.toHaveProperty('minStopDistancePct');
+  },
+);
+
+it.each([
   { side: Long, price: 2.189, floor: undefined },
   { side: Short, price: 2.211, floor: undefined },
   { side: Long, price: 2.189, floor: 0.5 },

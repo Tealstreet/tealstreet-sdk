@@ -60,6 +60,9 @@ before editing:
   distance from the reference price. A valid governed account floor takes precedence over the global floor.
   The opening search applies the floor at venue ticks and
   reports the percentage only when the same request could send more size without the floor.
+  Where no whole lot fits under the floor but the smallest fits without it, the opening is
+  `noFit` with `minStopDistancePct`, also when the floor's own price puts the open trade over its
+  max loss (TEAL-844). A floor must be below `MAX_MIN_STOP_DISTANCE_PCT` (75%, the auto stop band).
 
 - **A max loss number never crosses kinds.** `maxLossByKind` remembers the
   last value per kind (exempt overrides keep theirs); switching kinds takes

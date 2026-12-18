@@ -72,7 +72,10 @@ impl SearchedAutoStop {
 }
 
 fn none_of(reason: AutoStopNoneReason) -> AutoStopOrRefused {
-    AutoStopOrRefused::None(AutoStopNone { reason })
+    AutoStopOrRefused::None(AutoStopNone {
+        reason,
+        min_stop_distance_percent: None,
+    })
 }
 
 fn with_legs(options: &AutoStopOpeningOptions, legs: Option<Vec<Leg>>) -> AutoStopOptions {
@@ -846,8 +849,19 @@ pub fn auto_stop_opening(
     if whole_reason == Some(AutoStopNoneReason::PastMaxLoss) && closing > 0.0 {
         return close_only();
     }
+    // the trade itself over its max loss at the add floor's own price: no size fits under the floor (TEAL-844)
+    let refused_at_floor = match (&whole, &raw) {
+        (AutoStopOpening::Refused(_), SearchedAutoStop::Refused(refused))
+            if TRADE_ROOM_REFUSALS.contains(&refused.reason) =>
+        {
+            auto_stop_add_floor(book, side)
+                .filter(|(floor, _)| *floor == refused.price)
+                .map(|(_, percent)| percent)
+        }
+        _ => None,
+    };
     // a trade past its max loss fits no size, so it is not searched
-    if whole_reason != Some(AutoStopNoneReason::NoFit) {
+    if whole_reason != Some(AutoStopNoneReason::NoFit) && refused_at_floor.is_none() {
         return whole;
     }
     let lot_step = match book.lot_step {
@@ -872,6 +886,22 @@ pub fn auto_stop_opening(
             })
             .collect()
     };
+    // Where no size fits under the add floor, the refusal names the floor if the smallest size fits
+    // without it (TEAL-844).
+    let floor_no_fit = |percent: Option<f64>| -> Option<AutoStopOpening> {
+        let percent = percent?;
+        matches!(
+            at(&scaled(1.0), false, false, false),
+            SearchedAutoStop::Price(_)
+        )
+        .then_some(AutoStopOpening::None(AutoStopNone {
+            reason: AutoStopNoneReason::NoFit,
+            min_stop_distance_percent: Some(percent),
+        }))
+    };
+    if refused_at_floor.is_some() {
+        return floor_no_fit(refused_at_floor).unwrap_or(whole);
+    }
     // lo: the most lots known to fit (0 for none); hi: the most that might
     let floor_lots =
         math_round(round_to_nearest_multiple_down(requested_size, lot_step) / lot_step);
@@ -921,12 +951,22 @@ pub fn auto_stop_opening(
             _ => largest(false, true),
         },
     };
+    let floor_percent = match raw {
+        SearchedAutoStop::None {
+            min_stop_distance_percent,
+            ..
+        } => min_stop_distance_percent,
+        _ => None,
+    };
     let Some(Sized {
         mut best,
         legs: best_legs,
     }) = found
     else {
-        return if closing > 0.0 { close_only() } else { whole };
+        if closing > 0.0 {
+            return close_only();
+        }
+        return floor_no_fit(floor_percent).unwrap_or(whole);
     };
     let mut min_stop_distance_percent = None;
     if let SearchedAutoStop::None {

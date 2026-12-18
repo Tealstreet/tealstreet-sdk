@@ -98,9 +98,16 @@ For an add to an open position, Auto SL caps size using a stop at least
 `minStopDistancePct` away from the current reference price. The field is
 optional in enforced risk settings and in governed account overrides. Missing
 or invalid overrides inherit the global setting, and the effective default is
-0.5%. Values must be greater than zero and less than 100. When the floor falls
+0.5%. Values must be greater than zero and less than 75, Auto SL's band
+(`MAX_MIN_STOP_DISTANCE_PERCENT`, TEAL-844). When the floor falls
 between ticks, the stop rounds away from market. The max-loss and liquidation
 checks still apply, and closes and reduce-only orders bypass add sizing.
+
+Where no whole lot fits under the floor, and the smallest size fits without it, the
+opening is `noFit` with `minStopDistancePct` (TEAL-844). That includes the gate's
+own trade-room refusal at the floor's price, where the floor alone puts the open
+trade past its max loss. The host words it `auto_no_fit_distance`; a `noFit` without
+the field keeps `auto_no_fit`.
 
 The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
 harnesses supply a positive distance small enough to leave that bound in force.
@@ -110,6 +117,7 @@ floor lands exactly on a tick or between ticks. They compare the floor price, ev
 result field, and `minStopDistancePct`, which is present only when the floor
 lowered the admitted whole-lot count. The suite fails if a draw stops reaching a
 floor-caused cap, an at-floor size that keeps its lots, either grid case, or the
-short-side reference 2.2 at tick 0.001 whose floor is 2.211. Floors beyond the venue band or
+short-side reference 2.2 at tick 0.001 whose floor is 2.211, or a no-fit that names
+the floor. Floors beyond the venue band or
 liquidation follow the TypeScript. The band clamps to the floor. A search whose
 floor lies past the liquidation bound answers `liquidation`, which is not sized down.
