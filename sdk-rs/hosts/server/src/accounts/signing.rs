@@ -94,6 +94,14 @@ impl AccountSigner {
     pub(super) fn resident(&self) -> Option<Arc<ResidentCopy>> {
         self.resident.lock().unwrap().clone()
     }
+    /// A resident key that can still sign: false once revoked or wiped, and on a poisoned lock.
+    pub(super) fn resident_available(&self) -> bool {
+        self.resident
+            .lock()
+            .ok()
+            .and_then(|resident| resident.clone())
+            .is_some_and(|resident| resident.available())
+    }
     #[cfg(test)]
     pub(crate) fn set_test_resident(&self, resident: Arc<ResidentCopy>) {
         *self.resident.lock().unwrap() = Some(resident);

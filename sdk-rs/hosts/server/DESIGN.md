@@ -82,6 +82,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_DIAGNOSTIC_BUILD`                                                   | `0`            | `1` enables `diagnostic:server-health` frames for verbose clients                                                                                                                                      |
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup              |
+| `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `0`            | Startup opt-in for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): `0` off, `1` on; other nonempty values refuse startup                                             |
 | `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                            |
 
 The production image compiles the `delegated-order-frames` feature but keeps its
@@ -1677,6 +1678,46 @@ a socket uses, as one more in-process client:
 - **Lifecycle:**
   - Algos are owned by the account entry in `accounts.rs` and die on dispose. Chases and TWAPs keep running while the account is parked.
 - **Wire:** algo ops (`chaser:*`, `twap:*`, `exec`) reach the algo through a registry in `accounts.rs`: `fn algo(op) -> Option<&dyn AlgoFactory>`. Replies use the existing op names.
+
+### Resident Auto SL (TEAL-835)
+
+`src/resident_auto_stop.rs` runs `safe-cex-enforced-risk`'s Auto SL maintainer (`host::maintainer`,
+the policy the web page runs) on a DELEGATED account's algo thread, over the same account port.
+Its book is the CLI gate's (`cli_gate::read_store_book`): the store alone, every resting opening
+reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
+
+- **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP=1` (read once per
+  process), a client delivered the account's policy (`AlgoInput::RiskPolicy`, highest revision
+  kept; a newer one also replaces the trader's exclusions and merges its ownership record), the
+  resident key can still sign (`ResidentCopy::available`, false on a poisoned lock), the account's
+  disposal has not begun, and no client holds it live. Each send rechecks, so a client that
+  attaches mid-round ends the round. No client advertises standing down yet (TEAL-838), so a held
+  account is the client's. It never takes the TEAL-648 lease.
+- **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
+  `{autoStopWriter: "resident" | "client"}` to live holders.
+- **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
+  of attached legs, against writers it cannot see (a LOCAL page).
+- **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
+  amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. A journal
+  line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
+  `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
+  backs off); anything else, an unreadable placement answer included, may rest.
+- **Off until its prerequisites land.** Never set `TEALSTREET_RESIDENT_AUTO_STOP=1` before all of:
+  the policy delivery (TEAL-656; until then nothing sends `RiskPolicy` and the maintainer is
+  inert), the auto stop caller-id tag (without an idempotence key, a store frame more than 10 s
+  behind an unknown placement makes a duplicate stop), clients standing down (TEAL-838) and the
+  resident's stops recorded in the TEAL-648 ownership record. Until then two writers can act on
+  one side: the crate's `owns_auto_stop` claims every auto-stop-tagged order, so the resident may
+  amend, cancel or consolidate a LOCAL page's or a parked tab's tagged stops, while that page reads
+  the resident's untagged stop as the trader's.
+- **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
+  SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
+  is what lets the resident keep writing beside such a client.
+- **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
+  chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
+  `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
+  read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
+  thread; that cost is unmeasured.
 
 ## Multi-node (fe7lgm; post-cutover design, not implemented)
 

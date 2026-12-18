@@ -53,6 +53,8 @@ pub enum AlgoInput {
     },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
+    /// A client delivered the account's risk policy (TEAL-835, §14), for the resident's Auto SL.
+    RiskPolicy(Box<crate::resident_auto_stop::Delivery>),
     /// The account is going away: settle algos, then dispose the engine.
     /// The reason reaches the order audit log and the client. With no browser
     /// to tell, `stopped` keeps the notice for the account's next init.
@@ -1549,6 +1551,7 @@ pub async fn run(
         twap_owner,
         None,
         None,
+        None,
         inbox,
     )
     .await;
@@ -1568,6 +1571,7 @@ pub(crate) async fn run_with_identity(
     twap_owner: Arc<crate::twap_owner::Binding>,
     identity: Option<String>,
     notify: Option<crate::algo_notify::AlgoNotify>,
+    auto_stop: Option<crate::resident_auto_stop::Gate>,
     mut inbox: mpsc::UnboundedReceiver<AlgoInput>,
 ) {
     // An algo host that cannot run never takes the account with it: the account's
@@ -1698,6 +1702,31 @@ pub(crate) async fn run_with_identity(
             }
         });
     }
+    // TEAL-835: the resident's Auto SL maintainer, on its own task like the recount. It stops
+    // writing the moment disposal begins, not when the scope ends after the shutdown pump.
+    let resident_stopped = Rc::new(Cell::new(false));
+    let resident_auto_stop = auto_stop.map(|gate| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (held, reach) = (port.clone(), port.clone());
+        let resident = crate::resident_auto_stop::Resident::new(
+            port.clone(),
+            &name,
+            &who.user,
+            gate,
+            Box::new(move || !(held.broadcast)(None).live.is_empty()),
+            Box::new(move |frame| {
+                (reach.broadcast)(Some(frame));
+            }),
+            resident_stopped.clone(),
+        );
+        cx.spawn(resident.run(rx));
+        tx
+    });
+    let tell_resident = |input: crate::resident_auto_stop::Input| {
+        if let Some(tx) = &resident_auto_stop {
+            let _ = tx.send(input);
+        }
+    };
     // A device foregrounded for longer than the TTL is still owed what ends after it leaves.
     {
         let port = port.clone();
@@ -2109,7 +2138,11 @@ pub(crate) async fn run_with_identity(
                 }
                 // Chases and TWAPs run on through a socket drop, until the
                 // resume window expires (Dispose) or the browser is back.
+                Some(AlgoInput::RiskPolicy(delivery)) => {
+                    tell_resident(crate::resident_auto_stop::Input::Deliver(delivery));
+                }
                 Some(AlgoInput::Joined { socket, device, replaces, outbox, delivery }) => {
+                    tell_resident(crate::resident_auto_stop::Input::Joined);
                     publish();
                     let execs = running.algo_snapshots.lock().unwrap().active_execs();
                     for row in execs {
@@ -2127,6 +2160,8 @@ pub(crate) async fn run_with_identity(
             },
         }
     };
+    resident_stopped.set(true);
+    tell_resident(crate::resident_auto_stop::Input::Stop);
     if let Some(tap) = &tap {
         tap.end();
     }

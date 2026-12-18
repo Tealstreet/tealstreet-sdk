@@ -4,9 +4,10 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 (TEAL-657, `docs/plans/REALTIME_EVENTS_v1.md` §14–15 in the monorepo). It is pure
 (no clock, threads or I/O: callers pass `now`), builds for wasm32, and reaches
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
-policy book from an `AlgoStore`). Nothing calls it yet. Wiring it into the venue
-wasm, switching the resident maintainer to it and deleting the TypeScript happen
-in later TEAL-657 rows.
+policy book from an `AlgoStore`). The hosted server links it for the DELEGATED
+resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md`
+"Resident Auto SL"). Wiring it into the venue wasm and deleting the TypeScript
+happen in later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                      |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
