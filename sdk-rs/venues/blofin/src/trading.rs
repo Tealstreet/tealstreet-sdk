@@ -217,6 +217,9 @@ struct Job {
     amend_fallback: VecDeque<Step>,
     /// An amend's replaced original, re-checked when its cancel is finally sent.
     guard: Option<StopGuard>,
+    /// The protection a cancel removes with its tpsl order and puts back: the
+    /// cancel goes only while each still reads as planned (TEAL-868).
+    kept_protection: Vec<KeptProtection>,
     /// The original placed again, unchanged, once its replacement is refused.
     restore: VecDeque<Step>,
     /// The put-back is under way: the replacement was refused.
@@ -226,6 +229,50 @@ struct Job {
     /// Re-reads of an accepted native edit that did not yet read as edited.
     amend_reads: u8,
     report: crate::unknown_telemetry::Report,
+}
+/// A protective leg as planned when its cancel put it back: its order row and source.
+struct KeptProtection {
+    order: Order,
+    source: Option<account::Source>,
+}
+impl KeptProtection {
+    fn new(order: &Order, source: Option<&account::Source>) -> Self {
+        Self {
+            order: order.clone(),
+            source: source.cloned(),
+        }
+    }
+    /// Still the leg that was planned: open at the same trigger, size and caller, in the
+    /// same position, with the same source and execution price as the put-back sends.
+    fn holds(
+        &self,
+        store: &safe_cex_engine::Store,
+        sources: &HashMap<String, account::Source>,
+    ) -> bool {
+        let planned = &self.order;
+        let order_holds = store.order(&planned.id).is_some_and(|current| {
+            matches!(current.status, OrderStatus::Open | OrderStatus::Canceling)
+                && current.price == planned.price
+                && current.amount == planned.amount
+                && current.client_order_id == planned.client_order_id
+        });
+        let leg = |s: &account::Source| {
+            if planned.kind == OrderType::StopLoss {
+                (s.sl_type.clone(), s.sl_order_price)
+            } else {
+                (s.tp_type.clone(), s.tp_order_price)
+            }
+        };
+        // A row that ends the leg drops its source with it; the status says so above.
+        let source_holds = self.source.as_ref().is_none_or(|planned| {
+            sources.get(&self.order.id).is_none_or(|current| {
+                current.margin_mode == planned.margin_mode
+                    && current.position_side == planned.position_side
+                    && leg(current) == leg(planned)
+            })
+        });
+        order_holds && source_holds
+    }
 }
 /// The amended order (and the entry it is attached to) as planned, and the
 /// replacement trigger's reference: the cancel goes only while all still hold.
@@ -863,6 +910,7 @@ impl Job {
             amend_verify: None,
             amend_fallback: VecDeque::new(),
             guard: None,
+            kept_protection: Vec::new(),
             restore: VecDeque::new(),
             restoring: false,
             verify_reads: 0,
@@ -1701,16 +1749,29 @@ impl Blofin {
         let Effect::Cancel(_) = &request.step.effect else {
             return Ok(());
         };
-        let Some(guard) = self
+        let Some(active) = self
             .trading
             .active
             .as_ref()
             .filter(|active| active.job.command == request.command && !active.job.restoring)
-            .and_then(|active| active.job.guard.as_ref())
         else {
             return Ok(());
         };
-        guard.validate(store, release.time.raw_ms)
+        // A leg the job's cancels remove and put back goes only as planned (TEAL-868).
+        if active
+            .job
+            .kept_protection
+            .iter()
+            .any(|kept| !kept.holds(store, &self.account.sources))
+        {
+            return Err(VenueError::new(
+                "BloFin protection changed before cancel; check Open Orders",
+            ));
+        }
+        match &active.job.guard {
+            Some(guard) => guard.validate(store, release.time.raw_ms),
+            None => Ok(()),
+        }
     }
     /// A stop edit BloFin can make in place: the edited field alone (omitted
     /// fields stay unchanged), then a read that must show exactly that edit.
@@ -2488,6 +2549,10 @@ impl Blofin {
                             }
                             p.protection
                                 .merge_leg(opposite, self.account.sources.get(&opposite.id));
+                            job.kept_protection.push(KeptProtection::new(
+                                opposite,
+                                self.account.sources.get(&opposite.id),
+                            ));
                             cancel_ids.push(opposite.id.clone());
                         }
                     }
@@ -2547,6 +2612,10 @@ impl Blofin {
                                     && matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
                             }) {
                                 if seen.insert(sibling.id.clone()) {
+                                    job.kept_protection.push(KeptProtection::new(
+                                        sibling,
+                                        self.account.sources.get(&sibling.id),
+                                    ));
                                     let size = (sibling.amount <= 0.0).then_some(0.0);
                                     job.replacing_stop = Some((
                                         sibling.id.clone(),

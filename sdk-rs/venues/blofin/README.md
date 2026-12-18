@@ -162,7 +162,11 @@ overshoot: amount 6 with those bounds yields `[3,3,1]`.
 `WritePlan` reports per-element outcomes without selecting execution policy.
 The existing native amendment fast path retains its cancel/re-place fallback
 for a surviving TP/SL sibling after a definite refusal or failed verification.
-Fallback steps are registered in the same journal, while unused branches remain
+A cancel that removes a TP/SL leg it puts back (a sibling of a cancelled leg, or
+the held opposite leg a full-position placement merges) is re-checked when it is
+released: the kept leg must still be open at the same trigger, size and caller,
+in the same position, with the same source and execution price. Otherwise the
+cancel is refused before it is sent (TEAL-868). Fallback steps are registered in the same journal, while unused branches remain
 notSent. Master's original-order protective put-back requires a proven refusal
 and no accepted replacement IDs: protective put-back kept per Sam's decision,
 SPLIT_PLAN_INVARIANT.md exception 2.
