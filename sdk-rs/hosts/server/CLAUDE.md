@@ -758,23 +758,25 @@ rebuild) are unchanged, and COSIGNED disposal was already holder-counted.
 
 ## Host notifications (AGT-37)
 
-`src/host_notify.rs` queues DELEGATED notifications for the gateway when
-`TEALSTREET_HOST_NOTIFY_URL` is set; unset means off, including the warning
-timer. Retention arms `delegated.shutdownWarning` in its own task and emits
+DELEGATED notifications are REALTIME_EVENTS_v1 transitions on the event link
+only (TEAL-655); the v0 HTTP lane is unused. `src/host_notify.rs` builds them
+(`Draft` holds a typed v1 body) and `event_link::Outbox` queues them while the
+link is on (`TEALSTREET_HOST_NOTIFY_URL` set, link not `off`); otherwise off,
+including the warning timer. Retention arms `delegated.shutdownWarning` in its own task and emits
 `delegated.shutdown` on expiry and drain. The algo host's `algo_notify::Tap`
 emits `fill` (every fill, with a venue-account-scoped, user-independent `fillKey` and `placedHere`
 from the native host's `own_placements` ledger, so the gateway can withhold a
 fill another user's resident placed on a shared venue account; the box never
 withholds, AGT-196, and `fillTokens`, hashes of the user, the init's exchange and account names and each framed fill the
-push covers, so the phone can pair it with its own fill toast, TEAL-160), `orderRejected` (chase/TWAP placements only, through
-`RejectTap`) and `algoStopped`; it holds the signer weakly, so it never extends
+push covers, so the phone can pair it with its own fill toast, TEAL-160), `order.rejected` (chase/TWAP placements only, through
+`RejectTap`) and `algo.stopped`; it holds the signer weakly, so it never extends
 the key owner's life. The gateway only logs the drain's `serverRestart`
 shutdown, so a box stop (drain, SIGTERM, forced user drain) marks its
 `AlgoInput::Dispose` with `server_stopped`, and the host sends one
-`algoStopped`/`serverRestart` per chase and TWAP it cuts short (AGT-119); the
+`algo.stopped`/`serverRestart` per chase and TWAP it cuts short (AGT-119); the
 drain waits for those before its bounded flush. Never re-promote the
-resident-level shutdown to cover them. Build notifications only through
-`HostNotification::build` and the typed `Fields` setters: never add a free-text
+resident-level shutdown to cover them. Build transitions only through
+`host_notify::Draft` and the events crate's typed sections: never add a free-text
 field, and never log the token. Contract, env vars and delivery semantics:
 `DELEGATED_RETENTION.md` "Host notification lane".
 
@@ -822,12 +824,28 @@ off, and no host notify means no link.
   `t1`. `observedAt` is stamped in the engine turn that reads the rows. `loaded` is
   `positions_complete()`, false while any leg's size is unreadable (such a leg is a row
   with an unknown size). Epochs are `box:boot:n`, `n` raised per account object and
-  signing generation (`Epochs`).
+  signing generation (`resident_epoch`, kept by the outbox).
 - Silence is inclusive at 45 s after the last hub frame was read; pings go every 15 s,
   also during store reads and between writes; every write has `SEND_TIMEOUT`.
-- Gaps (`EventLink::report_gap`, for Phase 3's outbox) are validated before the ledger
-  keeps them, kept one per epoch with ledger-wide revisions, and resent each link
-  until acked. Frames are only the events crate's types.
+- Gaps are validated before the ledger keeps them, kept one per epoch with ledger-wide
+  revisions, and resent each link until acked. Frames are only the events crate's types.
+- **Transitions and epochs (TEAL-655, §7).** `event_link::Outbox` is the one queue:
+  transitions take their epoch's `ownerEpoch` and gapless `seq` when queued, T1 only
+  under a live `kinds` lease asking for that kind (else absent; asked for but not
+  captured reads null), and go at once (the outbox wakes the link) in queue order,
+  resent each link until the hub acks or refuses the id. It keeps the old caps (1000,
+  200 per user) with live-only kinds evicted first; each loss is named in a `gap`.
+  `epoch` frames sit outside the caps: the start (minted by `resident_epoch` from the
+  account object and signing generation, so an upgrade or re-claim starts a new one
+  listing the jobs it adopts), the newest running list (the algo host's recount, on
+  change only, TWAPs once and never their slices), and one end. Only the algo host
+  sends a list, and none once its Tap ended. Ends: the algo host after its final flush
+  (`Fence` from the `RouterFence` handler with the list read before it pauses
+  anything; `SignerFailure` from a `Dispose` marked `signer_failed`, listing what was
+  running where the host took the stop; `ServerStop`/`Stop` otherwise); a stop site
+  whose algo host is gone sends an empty end itself; `return_delegated` sends its own
+  `Returned`, empty. A failed algo feed sends `algo.stopped {error}` per listed job
+  (`Tap::feed_failed`) and then the emptied list; the epoch runs on.
 
 ## DELEGATED reconnect resume
 

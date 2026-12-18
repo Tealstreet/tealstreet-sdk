@@ -1,18 +1,19 @@
 //! The box's end of the realtime events link (REALTIME_EVENTS_v1 §7, §8): one
 //! WebSocket to the news-gateway hub at `wss://<host-notify host>/internal/events`,
 //! with the host-notify bearer and `X-Tealstreet-Box`. It says `hello`, keeps
-//! the hub's interest leases, and sends each watched owner's `positions` state
-//! at the lease's cadence and at once on a change. Frames are the events
-//! crate's `BoxFrame`/`HubFrame`; T1 amounts go only under a lease asking for
-//! them. No key, order id, label or free text has a field to travel in.
+//! the hub's interest leases, sends each watched owner's `positions` state at
+//! the lease's cadence and at once on a change, and drains the transition
+//! outbox (`events`, `epoch` and `gap` frames) until the hub acks each id.
+//! Frames are the events crate's `BoxFrame`/`HubFrame`; T1 amounts go only
+//! under a lease asking for them. No key, order id, label or free text has a
+//! field to travel in.
 use crate::accounts::{Account, Registry};
 use crate::state::Log;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tealstreet_events::v1::{
     self, AccountBody, AccountEventV1, AccountKind, AccountRef, BoxFrame, EventClass, EventMeta,
@@ -22,13 +23,14 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 mod interest;
+mod outbox;
 mod positions;
-#[allow(dead_code)] // wired once the outbox lands
 pub(crate) mod replay;
 #[cfg(test)]
 mod tests;
 
-use interest::{Applied, Gaps, Leases};
+use interest::{Applied, Leases};
+pub use outbox::Outbox;
 use positions::Projection;
 
 /// How often leases are checked and watched stores read for a change. A send
@@ -72,6 +74,11 @@ impl std::fmt::Debug for Config {
 }
 
 impl Config {
+    /// This box's label, as `X-Tealstreet-Box` carries it.
+    pub fn box_id(&self) -> &str {
+        &self.box_id
+    }
+
     pub fn from_env(
         host_notify: Option<&crate::host_notify::Config>,
     ) -> Result<Option<Self>, String> {
@@ -163,26 +170,42 @@ pub(crate) type Source = Arc<
 
 /// The running link. Dropping it stops the link.
 pub struct EventLink {
-    gaps: Arc<Mutex<Gaps>>,
+    outbox: Arc<Outbox>,
     task: tokio::task::JoinHandle<()>,
+    /// Hands the hub's `replay` windows to residents (§10.4).
+    replays: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for EventLink {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(replays) = &self.replays {
+            replays.abort();
+        }
     }
 }
 
 impl EventLink {
-    pub fn start(config: Config, registry: Arc<Registry>) -> Self {
-        let source = registry_source(registry, config.box_id.clone());
-        Self::start_with(config, source, TICK)
+    /// Drains `outbox`, the registry's (`Registry::with_events`).
+    pub fn start(config: Config, registry: Arc<Registry>, outbox: Arc<Outbox>) -> Self {
+        let source = registry_source(registry.clone(), outbox.clone());
+        let mut link = Self::start_with(config, source, outbox.clone(), TICK);
+        link.replays = Some(tokio::spawn(replay::route(registry, outbox)));
+        link
     }
 
-    pub(crate) fn start_with(config: Config, source: Source, tick: Duration) -> Self {
-        let gaps = Arc::new(Mutex::new(Gaps::default()));
-        let task = tokio::spawn(run(config, source, gaps.clone(), tick));
-        Self { gaps, task }
+    pub(crate) fn start_with(
+        config: Config,
+        source: Source,
+        outbox: Arc<Outbox>,
+        tick: Duration,
+    ) -> Self {
+        let task = tokio::spawn(run(config, source, outbox.clone(), tick));
+        Self {
+            outbox,
+            task,
+            replays: None,
+        }
     }
 
     /// Names transitions `from..=to` of an epoch the outbox evicted (§7). It
@@ -196,14 +219,12 @@ impl EventLink {
         to: u64,
         reason: &str,
     ) -> bool {
-        self.gaps
-            .lock()
-            .unwrap()
-            .report(owner, account, epoch, from, to, reason)
+        self.outbox
+            .report_gap(owner, account, epoch, from, to, reason)
     }
 }
 
-async fn run(config: Config, source: Source, gaps: Arc<Mutex<Gaps>>, tick: Duration) {
+async fn run(config: Config, source: Source, outbox: Arc<Outbox>, tick: Duration) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     // Leases outlive a link (§8): they lapse on their own, and the hub re-sends on `hello`.
     let mut leases = Leases::default();
@@ -213,7 +234,7 @@ async fn run(config: Config, source: Source, gaps: Arc<Mutex<Gaps>>, tick: Durat
             Ok(socket) => {
                 Log::info("event link connected");
                 let started = Instant::now();
-                let end = session(socket, &config, &source, &mut leases, &gaps, tick).await;
+                let end = session(socket, &config, &source, &mut leases, &outbox, tick).await;
                 Log::info(&format!("event link closed: {end}"));
                 if started.elapsed() >= MAX_BACKOFF {
                     backoff = FIRST_BACKOFF;
@@ -438,7 +459,7 @@ where
         message: Message,
         received: Instant,
         leases: &mut Leases,
-        gaps: &Mutex<Gaps>,
+        outbox: &Outbox,
     ) -> Result<(), &'static str> {
         if received >= self.heard_until {
             return Err("hub silent");
@@ -447,7 +468,7 @@ where
         self.silence.as_mut().reset(self.heard_until);
         match message {
             Message::Text(text) => {
-                let change = receive(text.as_str(), received, leases, gaps);
+                let change = receive(text.as_str(), received, leases, outbox);
                 self.poll_now |= change.poll_now;
                 self.rearm |= change.rearm;
             }
@@ -468,7 +489,7 @@ where
     async fn wait<T>(
         &mut self,
         leases: &mut Leases,
-        gaps: &Mutex<Gaps>,
+        outbox: &Outbox,
         (on_rearm, on_ping, catch_up): (bool, bool, bool),
         deadline: Option<Instant>,
         mut step: impl FnMut(&mut S, &mut std::task::Context<'_>) -> std::task::Poll<Result<T, ()>>,
@@ -489,7 +510,7 @@ where
             for _ in 0..MAX_READS_PER_POLL {
                 match self.socket.poll_next_unpin(cx) {
                     Poll::Ready(Some(Ok(message))) => {
-                        if let Err(why) = self.read(message, Instant::now(), leases, gaps) {
+                        if let Err(why) = self.read(message, Instant::now(), leases, outbox) {
                             return Poll::Ready(Err(why));
                         }
                     }
@@ -551,14 +572,14 @@ where
     async fn write(
         &mut self,
         leases: &mut Leases,
-        gaps: &Mutex<Gaps>,
+        outbox: &Outbox,
         out: &mut impl Outgoing,
     ) -> Result<Written, &'static str> {
         use std::task::Poll;
         let deadline = Instant::now() + SEND_TIMEOUT;
         let ready = self.wait(
             leases,
-            gaps,
+            outbox,
             (false, false, out.decides()),
             Some(deadline),
             |socket, cx| match socket.poll_flush_unpin(cx) {
@@ -612,7 +633,7 @@ where
         }
         let flush = self.wait(
             leases,
-            gaps,
+            outbox,
             (false, false, false),
             Some(deadline),
             |socket, cx| socket.poll_flush_unpin(cx).map_err(drop),
@@ -637,19 +658,19 @@ where
         Ok(())
     }
 
-    async fn ping(&mut self, leases: &mut Leases, gaps: &Mutex<Gaps>) -> Result<(), &'static str> {
+    async fn ping(&mut self, leases: &mut Leases, outbox: &Outbox) -> Result<(), &'static str> {
         let mut ping = Plain(Some(Message::Ping(Default::default())));
-        self.write(leases, gaps, &mut ping).await.map(drop)
+        self.write(leases, outbox, &mut ping).await.map(drop)
     }
 
     /// Sends a keepalive ping if one is due, so a long batch never holds it back.
     async fn ping_if_due(
         &mut self,
         leases: &mut Leases,
-        gaps: &Mutex<Gaps>,
+        outbox: &Outbox,
     ) -> Result<(), &'static str> {
         if futures_util::FutureExt::now_or_never(self.ping.tick()).is_some() {
-            self.ping(leases, gaps).await?;
+            self.ping(leases, outbox).await?;
         }
         Ok(())
     }
@@ -658,7 +679,7 @@ where
         &mut self,
         source: &Source,
         leases: &mut Leases,
-        gaps: &Mutex<Gaps>,
+        outbox: &Outbox,
         tick: Duration,
     ) -> &'static str {
         let mut next_poll = Instant::now();
@@ -680,20 +701,26 @@ where
                 .map_or(next_poll, |due| due.min(next_poll))
                 .max(served + MIN_WAKE);
             let mut sleep = Box::pin(tokio::time::sleep_until(wake));
+            // Transitions go as soon as they are queued, not at the next poll.
+            let mut queued = Box::pin(outbox.wake.notified());
             let waited = self
-                .wait(leases, gaps, (true, true, false), None, |_, cx| {
-                    sleep.as_mut().poll(cx).map(Ok)
+                .wait(leases, outbox, (true, true, false), None, |_, cx| {
+                    if queued.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(Ok(false));
+                    }
+                    sleep.as_mut().poll(cx).map(|()| Ok(true))
                 })
                 .await;
             let result = match waited {
                 Err(why) => return why,
                 Ok(Waited::Rearm) => Ok(()),
-                Ok(Waited::PingDue) => self.ping(leases, gaps).await,
-                Ok(Waited::Done(())) => {
+                Ok(Waited::PingDue) => self.ping(leases, outbox).await,
+                Ok(Waited::Done(false)) => self.send_outbox(leases, outbox).await,
+                Ok(Waited::Done(true)) => {
                     served = Instant::now();
                     weighed = Some(served);
                     next_poll = served + tick;
-                    self.serve(source, leases, gaps).await
+                    self.serve(source, leases, outbox).await
                 }
             };
             if let Err(why) = result {
@@ -709,7 +736,7 @@ where
         &mut self,
         source: &Source,
         leases: &mut Leases,
-        gaps: &Mutex<Gaps>,
+        outbox: &Outbox,
     ) -> Result<(), &'static str> {
         leases.expire(Instant::now());
         let reads = leases.owners().into_iter().map(|owner| {
@@ -719,13 +746,13 @@ where
         let mut reads = Box::pin(futures_util::future::join_all(reads));
         let read = loop {
             let waited = self
-                .wait(leases, gaps, (false, true, false), None, |_, cx| {
+                .wait(leases, outbox, (false, true, false), None, |_, cx| {
                     reads.as_mut().poll(cx).map(Ok)
                 })
                 .await?;
             match waited {
                 Waited::Done(read) => break read,
-                Waited::PingDue => self.ping(leases, gaps).await?,
+                Waited::PingDue => self.ping(leases, outbox).await?,
                 // A new watch waits for the next poll, which `drive` starts at once.
                 Waited::Rearm => {}
             }
@@ -741,14 +768,14 @@ where
             leases.expire(Instant::now());
             let observations: Vec<_> = observations.into_iter().filter(|o| (o.current)()).collect();
             for (index, _) in leases.due(&owner, &observations, Instant::now()) {
-                self.ping_if_due(leases, gaps).await?;
+                self.ping_if_due(leases, outbox).await?;
                 let mut frame = StateFrame {
                     owner: &owner,
                     observation: &observations[index],
                     decided: None,
                     until: None,
                 };
-                let written = self.write(leases, gaps, &mut frame).await?;
+                let written = self.write(leases, outbox, &mut frame).await?;
                 if written == Written::Busy {
                     busy = true;
                     break;
@@ -761,16 +788,25 @@ where
                 }
             }
         }
-        let pending = gaps.lock().unwrap().unsent();
-        for gap in pending {
-            let frame = BoxFrame::Gap(gap);
+        self.send_outbox(leases, outbox).await
+    }
+
+    /// Everything the outbox has not sent on this link, in its order. A frame
+    /// is retired only by the hub's ack, so one lost with the link goes again.
+    async fn send_outbox(
+        &mut self,
+        leases: &mut Leases,
+        outbox: &Outbox,
+    ) -> Result<(), &'static str> {
+        for frame in outbox.unsent() {
             if let Err(why) = frame.validate() {
-                Log::warn(&format!("event link: gap not sent ({why:?}): {frame:?}"));
+                Log::warn(&format!("event link: frame not sent ({why:?}): {frame:?}"));
                 continue;
             }
-            self.ping_if_due(leases, gaps).await?;
+            self.ping_if_due(leases, outbox).await?;
             let message = Message::text(serde_json::to_string(&frame).map_err(|_| "send failed")?);
-            self.write(leases, gaps, &mut Plain(Some(message))).await?;
+            self.write(leases, outbox, &mut Plain(Some(message)))
+                .await?;
         }
         Ok(())
     }
@@ -781,7 +817,7 @@ async fn session(
     config: &Config,
     source: &Source,
     leases: &mut Leases,
-    gaps: &Mutex<Gaps>,
+    outbox: &Outbox,
     tick: Duration,
 ) -> &'static str {
     let hello = BoxFrame::Hello {
@@ -797,8 +833,10 @@ async fn session(
         return "hello failed";
     }
     leases.reconnected();
-    gaps.lock().unwrap().reconnected();
-    Session::new(socket).drive(source, leases, gaps, tick).await
+    outbox.reconnected();
+    Session::new(socket)
+        .drive(source, leases, outbox, tick)
+        .await
 }
 
 /// The last check at the hand-over, inside the guard: not silent, before the
@@ -819,7 +857,7 @@ fn hand_over_allowed(
 /// Applies one hub frame. A new watch reads stores at once; it and a changed
 /// `slow` re-arm the idle wake. A renewal changes neither, so a hub renewing
 /// continuously never holds polls or pings back.
-fn receive(text: &str, received: Instant, leases: &mut Leases, gaps: &Mutex<Gaps>) -> Change {
+fn receive(text: &str, received: Instant, leases: &mut Leases, outbox: &Outbox) -> Change {
     let Ok(frame) = serde_json::from_str::<HubFrame>(text) else {
         Log::warn("event link: unreadable hub frame dropped");
         return Change::default();
@@ -829,6 +867,8 @@ fn receive(text: &str, received: Instant, leases: &mut Leases, gaps: &Mutex<Gaps
         return Change::default();
     }
     match frame {
+        // A `kinds` lease asks for transitions' T1 (§6.5); they go either way.
+        HubFrame::Interest(interest) if outbox.apply_interest(&interest, received) => {}
         HubFrame::Interest(interest) => match leases.apply(&interest, received) {
             Applied::Added => {
                 return Change {
@@ -848,18 +888,8 @@ fn receive(text: &str, received: Instant, leases: &mut Leases, gaps: &Mutex<Gaps
                 rearm: true,
             };
         }
-        HubFrame::Ack { ids, refused } => {
-            if !refused.is_empty() {
-                Log::warn(&format!(
-                    "event link: hub refused {} frame(s)",
-                    refused.len()
-                ));
-            }
-            gaps.lock()
-                .unwrap()
-                .ack(ids.iter().chain(refused.iter().map(|r| &r.id)));
-        }
-        HubFrame::Replay(_) => {}
+        HubFrame::Ack { ids, refused } => outbox.ack(&ids, &refused),
+        HubFrame::Replay(replay) => outbox.replays.request(replay),
         HubFrame::Unknown => {}
     }
     Change::default()
@@ -920,64 +950,60 @@ fn jitter(backoff: Duration) -> Duration {
     backoff / 2 + backoff / 2 * u32::from(byte[0]) / 255
 }
 
-/// Epochs (§6.4): `box:boot:n`, `n` raised whenever a resident starts on an
-/// account. A new account object (a restart, a move, a rebuild) or any change
-/// of its resident signer (an upgrade, a return, a re-claim, even several
-/// between two reads) is a new resident: it is keyed by the signing generation.
-struct Epochs {
-    prefix: String,
-    next: AtomicU64,
-    /// By account digest: the resident, its signing generation, its counter.
-    seen: Mutex<HashMap<String, Resident>>,
-}
-
-type Resident = (Weak<Account>, u64, u64);
-
-impl Epochs {
-    fn new(box_id: &str) -> Self {
-        Self {
-            prefix: format!("{box_id}:{}", crate::state::boot_id()),
-            next: AtomicU64::new(1),
-            seen: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn of(&self, digest: &str, account: &Arc<Account>) -> String {
-        let generation = account.signing_generation();
-        let mut seen = self.seen.lock().unwrap();
-        seen.retain(|_, (resident, ..)| resident.strong_count() > 0);
-        let n = match seen.get(digest) {
-            Some((resident, seen_generation, n))
-                if std::ptr::eq(resident.as_ptr(), Arc::as_ptr(account))
-                    && *seen_generation == generation =>
-            {
-                *n
-            }
-            _ => {
-                let n = self.next.fetch_add(1, Ordering::Relaxed);
-                seen.insert(digest.to_owned(), (Arc::downgrade(account), generation, n));
-                n
-            }
-        };
-        format!("{}:{n}", self.prefix)
-    }
-}
-
-fn registry_source(registry: Arc<Registry>, box_id: String) -> Source {
-    let epochs = Arc::new(Epochs::new(&box_id));
+fn registry_source(registry: Arc<Registry>, outbox: Arc<Outbox>) -> Source {
     Arc::new(move |owner: String, selection: Option<Vec<String>>| {
         let registry = registry.clone();
-        let epochs = epochs.clone();
-        Box::pin(async move { observe(registry, epochs, owner, selection).await })
+        let outbox = outbox.clone();
+        Box::pin(async move { observe(registry, outbox, owner, selection).await })
     })
+}
+
+/// A resident's epoch (§6.4): `box:boot:n`, `n` raised whenever a resident
+/// starts on an account. A new account object (a restart, a move, a rebuild)
+/// or any change of its resident signer (an upgrade, a return, a re-claim) is a
+/// new resident: it is keyed by the signing generation. The current resident's
+/// epoch, ended or not; with `start`, a running DELEGATED resident with none
+/// starts one listing `start`'s jobs.
+pub(crate) fn resident_epoch(
+    outbox: &Outbox,
+    leases: &crate::router_lease::Users,
+    account: &Arc<Account>,
+    start: Option<Vec<tealstreet_events::v1::EpochJob>>,
+) -> Option<String> {
+    let scope = account.notify_scope();
+    let identity: Arc<dyn std::any::Any + Send + Sync> = account.clone();
+    let current = outbox.lookup(
+        &account.user,
+        &scope.account_digest,
+        &identity,
+        account.signing_generation(),
+    );
+    // A stop's own transitions (a retention shutdown) keep the epoch it ends.
+    let Some(jobs) = start.filter(|_| current.is_none()) else {
+        return current;
+    };
+    if !delegated_resident(account) {
+        return None;
+    }
+    outbox.resident(
+        &account.user,
+        AccountRef {
+            digest: scope.account_digest,
+            venue: scope.venue,
+        },
+        &identity,
+        account.signing_generation(),
+        lease_custody(leases, &account.user).map(|(epoch, _)| epoch),
+        || jobs,
+    )
 }
 
 /// The owner's lease epoch and generation, if this box holds a lease with an
 /// epoch that is neither fenced nor expired (an unenforced lease past its
 /// expiry still reads unfenced, so `would_fence` is checked too). A renewal
 /// keeps both; a fence or a new lease changes them.
-fn lease_custody(registry: &Registry, owner: &str) -> Option<(u64, u64)> {
-    let status = registry.router_leases.lookup(owner)?.status();
+fn lease_custody(leases: &crate::router_lease::Users, owner: &str) -> Option<(u64, u64)> {
+    let status = leases.lookup(owner)?.status();
     (!status.fenced && !status.would_fence)
         .then_some(status.owner_epoch)
         .flatten()
@@ -1004,11 +1030,11 @@ fn delegated_resident(account: &Account) -> bool {
 /// Each observation carries the check `serve` runs again just before sending.
 async fn observe(
     registry: Arc<Registry>,
-    epochs: Arc<Epochs>,
+    outbox: Arc<Outbox>,
     owner: String,
     selection: Option<Vec<String>>,
 ) -> Vec<Observation> {
-    let Some(custody) = lease_custody(&registry, &owner) else {
+    let Some(custody) = lease_custody(&registry.router_leases, &owner) else {
         return Vec::new();
     };
     let reads = registry
@@ -1021,20 +1047,21 @@ async fn observe(
                 .as_ref()
                 .is_none_or(|digests| digests.contains(&scope.account_digest))
         })
-        .map(|(scope, account)| {
-            let epoch = epochs.of(&scope.account_digest, &account);
+        .filter_map(|(scope, account)| {
+            let epoch =
+                resident_epoch(&outbox, &registry.router_leases, &account, Some(Vec::new()))?;
             let current = {
-                let (registry, epochs, owner) = (registry.clone(), epochs.clone(), owner.clone());
-                let (account, digest, epoch) =
-                    (account.clone(), scope.account_digest.clone(), epoch.clone());
+                let (registry, outbox, owner) = (registry.clone(), outbox.clone(), owner.clone());
+                let (account, epoch) = (account.clone(), epoch.clone());
                 move || {
-                    lease_custody(&registry, &owner) == Some(custody)
+                    lease_custody(&registry.router_leases, &owner) == Some(custody)
                         && delegated_resident(&account)
                         && registry
                             .event_link_accounts(&owner)
                             .iter()
                             .any(|held| Arc::ptr_eq(held, &account))
-                        && epochs.of(&digest, &account) == epoch
+                        && resident_epoch(&outbox, &registry.router_leases, &account, None)
+                            .is_some_and(|current| current == epoch)
                 }
             };
             // The last check, made under the resident's router grant while the
@@ -1071,7 +1098,7 @@ async fn observe(
                         .unwrap_or(false)
                 }
             };
-            async move {
+            Some(async move {
                 let started = Instant::now();
                 // Stamped in the engine turn that reads the rows (§8 `observedAt`).
                 let read = account
@@ -1098,7 +1125,7 @@ async fn observe(
                     current: Box::new(current),
                     commit: Box::new(commit),
                 })
-            }
+            })
         });
     futures_util::future::join_all(reads)
         .await

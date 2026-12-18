@@ -63,6 +63,9 @@ pub enum AlgoInput {
         /// user drain): each running chase and TWAP gets an `algoStopped`, and
         /// this is sent once they are queued.
         server_stopped: Option<oneshot::Sender<()>>,
+        /// A signer that kept failing stops the account: its epoch's end lists
+        /// the jobs the host found when it took the stop (§7).
+        signer_failed: bool,
     },
 }
 
@@ -1618,7 +1621,8 @@ pub(crate) async fn run_with_identity(
         ),
         None => cx.clone(),
     };
-    let chasers = safe_cex_chaser::ChaserFactory::new(tapped(crate::host_notify::Algo::Chase));
+    let chasers =
+        safe_cex_chaser::ChaserFactory::new(tapped(tealstreet_events::v1::AlgoType::Chase));
     let book = chasers.book();
     if let Some(tap) = &tap {
         let book = Rc::downgrade(&book);
@@ -1645,7 +1649,7 @@ pub(crate) async fn run_with_identity(
     let factory = if identity.is_some() {
         safe_cex_algo_twap::factory::TwapFactory::new_with_owner(
             &name,
-            tapped(crate::host_notify::Algo::Twap),
+            tapped(tealstreet_events::v1::AlgoType::Twap),
             Rc::new(book.clone()),
             twap_owner.snapshot(),
         )
@@ -1653,7 +1657,7 @@ pub(crate) async fn run_with_identity(
         safe_cex_algo_twap::factory::TwapFactory::with_owner(
             &name,
             twap_owner.snapshot(),
-            tapped(crate::host_notify::Algo::Twap),
+            tapped(tealstreet_events::v1::AlgoType::Twap),
             Rc::new(book.clone()),
         )
     };
@@ -1684,17 +1688,22 @@ pub(crate) async fn run_with_identity(
     // chases count until their cleanup ends: it may still need a signature.
     {
         let (book, twap, exec, name) = (book.clone(), twap.clone(), exec.clone(), name.clone());
-        let running = running.clone();
+        let (running, tap) = (running.clone(), tap.clone());
         cx.spawn(async move {
             let mut every = tokio::time::interval(RECOUNT_EVERY);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 every.tick().await;
+                let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
                 running.refresh(
-                    &book.active_chasers(),
-                    &twap.active_twaps(&name),
+                    &chasers,
+                    &twaps,
                     exec.pending_operations() + twap.pending_placements(),
                 );
+                // Starts the resident's epoch, and lists its jobs on every change (§7).
+                if let Some(tap) = &tap {
+                    tap.list(crate::algo_notify::epoch_jobs(&chasers, &twaps));
+                }
             }
         });
     }
@@ -1796,6 +1805,8 @@ pub(crate) async fn run_with_identity(
                     let _ = reply.send(answer);
                 }
                 Some(AlgoInput::RouterFence { stopped }) => {
+                    // What the fence stops or pauses, read before it acts (§7).
+                    let listed = crate::algo_notify::epoch_jobs(&book.active_chasers(), &twap.active_twaps(&name));
                     if let Some(tap) = &tap { tap.end(); tap.flush_fills(&port.store(), true); }
                     // The fence settles nothing: every live row's outcome is unknown from here.
                     running.algo_snapshots.lock().unwrap().invalidate();
@@ -1827,6 +1838,9 @@ pub(crate) async fn run_with_identity(
                     handle.flush_store_frames().await;
                     stopped(kept);
                     running.refresh(&[], &paused, 0);
+                    if let Some(tap) = &tap {
+                        tap.epoch_end(tealstreet_events::v1::EpochEnd::Fence, listed);
+                    }
                     handle.dispose();
                     if let Some(signer) = &link_signer { signer.mark_unavailable(); }
                     return;
@@ -2120,10 +2134,10 @@ pub(crate) async fn run_with_identity(
                         crate::state::Log::info(&format!("algo notice replayed {name}: {frame}"));
                     }
                 }
-                Some(AlgoInput::Dispose { reason, stopped, server_stopped }) => {
-                    break Some((reason, stopped, server_stopped));
+                Some(AlgoInput::Dispose { reason, stopped, server_stopped, signer_failed }) => {
+                    break Some((reason, stopped, server_stopped, signer_failed));
                 }
-                None => break Some(("account disposed".to_owned(), None, None)),
+                None => break Some(("account disposed".to_owned(), None, None, false)),
             },
         }
     };
@@ -2133,18 +2147,34 @@ pub(crate) async fn run_with_identity(
     // Completions emitted while settling below still refine these rows; progress cannot revive them.
     running.algo_snapshots.lock().unwrap().invalidate();
     // Disposal contract: stop TWAPs, let chaser cancels settle, then the scope, then the engine.
-    let (disposing, reason, stopped, server_stopped) = match ended {
-        Some((reason, stopped, server_stopped)) => (true, reason, stopped, server_stopped),
-        None => (false, "algo feed ended".to_owned(), None, None),
+    let (disposing, reason, stopped, server_stopped, signer_failed) = match ended {
+        Some((reason, stopped, server_stopped, signer_failed)) => {
+            (true, reason, stopped, server_stopped, signer_failed)
+        }
+        None => (false, "algo feed ended".to_owned(), None, None, false),
     };
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
+    // The epoch's end lists what was running where the host took the stop (§7).
+    let epoch_end = (
+        if server_stopped.is_some() {
+            tealstreet_events::v1::EpochEnd::ServerStop
+        } else if signer_failed {
+            tealstreet_events::v1::EpochEnd::SignerFailure
+        } else {
+            tealstreet_events::v1::EpochEnd::Stop
+        },
+        crate::algo_notify::epoch_jobs(&chasers, &twaps),
+    );
     running.record_released_twaps(&twaps);
     if let Some(queued) = server_stopped {
         if let Some(tap) = &tap {
             tap.server_stopped(&chasers, &twaps);
         }
         let _ = queued.send(());
+    }
+    if !disposing && let Some(tap) = &tap {
+        tap.feed_failed(&chasers, &twaps);
     }
     let stop_notices = |may_rest| stop_notices(&chasers, &twaps, &port.store(), reason, may_rest);
     let (stopped_notices, unsettled_notices) = (stop_notices(false), stop_notices(true));
@@ -2218,9 +2248,14 @@ pub(crate) async fn run_with_identity(
     let deadline_passed = tokio::time::timeout(SHUTDOWN_DEADLINE, pumped)
         .await
         .is_err();
-    // The debounce task dies with the scope: send what it was holding now.
+    // The debounce task dies with the scope: send what it was holding now,
+    // then the epoch's end, which follows its last transitions.
     if let Some(tap) = &tap {
         tap.flush_fills(&port.store(), true);
+        if disposing {
+            let (end, jobs) = epoch_end;
+            tap.epoch_end(end, jobs);
+        }
     }
     if deadline_passed {
         crate::state::Log::error(

@@ -3,9 +3,10 @@
 use serde_json::json;
 use tealstreet_events::v1::{
     AccountBody, AccountEventV1, AccountKind, AccountRef, AlgoType, BoxFrame, EpochEnd, EpochJob,
-    EventClass, EventMeta, HubFrame, LinkEpoch, LinkReplay, MAX_REPLAY_WINDOW_MS, MAX_EPOCH_JOBS, OrderSide, ShutdownT0, Interest, InterestTarget, Invalid, LinkGap, LinkRefusal, PositionRowT0,
-    PositionRowT1, PositionSide, PositionsT0, PositionsT1, Source, Stream, T1, Totals, V1,
-    event_id, replayed_fill_key,
+    EventClass, EventMeta, HubFrame, Interest, InterestTarget, Invalid, LinkEpoch, LinkGap,
+    LinkRefusal, LinkReplay, MAX_EPOCH_JOBS, MAX_REPLAY_WINDOW_MS, OrderSide, PositionRowT0,
+    PositionRowT1, PositionSide, PositionsT0, PositionsT1, ShutdownT0, Source, Stream, T1, Totals,
+    V1, event_id, replayed_fill_key,
 };
 
 const OWNER: &str = "disrupt:auth0|user";
@@ -550,9 +551,15 @@ fn an_epoch_frame_names_its_resident_jobs_and_revision() {
         LinkEpoch::frame_id(OWNER, &digest(), "exchange-01:3f0c:1", 1)
     );
 
-    let end = start.clone().ended(2, 1_765_800_009_000, EpochEnd::Fence, vec![epoch_job()]);
+    let end = start
+        .clone()
+        .ended(2, 1_765_800_009_000, EpochEnd::Fence, vec![epoch_job()]);
     assert_ne!(end.id, start.id, "every revision is its own id to ack");
-    assert_eq!(end.clean, Some(false), "a fence that found a running job is not clean");
+    assert_eq!(
+        end.clean,
+        Some(false),
+        "a fence that found a running job is not clean"
+    );
     let wire = serde_json::to_value(BoxFrame::Epoch(end.clone())).unwrap();
     assert_eq!(wire["status"], "ended");
     assert_eq!(wire["end"], "fence");
@@ -570,7 +577,10 @@ fn an_epoch_frame_refuses_bad_shapes() {
     BoxFrame::Epoch(start.clone()).validate().unwrap();
     let mut no_revision = start.clone();
     no_revision.revision = 0;
-    assert_eq!(BoxFrame::Epoch(no_revision).validate(), Err(Invalid::Stream));
+    assert_eq!(
+        BoxFrame::Epoch(no_revision).validate(),
+        Err(Invalid::Stream)
+    );
     let mut bad_epoch = start.clone();
     bad_epoch.epoch = "free text".into();
     assert_eq!(BoxFrame::Epoch(bad_epoch).validate(), Err(Invalid::Stream));
@@ -587,11 +597,18 @@ fn an_epoch_frame_refuses_bad_shapes() {
     let mut undercounted = start.clone();
     undercounted.jobs = vec![epoch_job(), epoch_job()];
     undercounted.job_count = 1;
-    assert_eq!(BoxFrame::Epoch(undercounted).validate(), Err(Invalid::Bounds));
+    assert_eq!(
+        BoxFrame::Epoch(undercounted).validate(),
+        Err(Invalid::Bounds)
+    );
     let many: Vec<_> = (0..MAX_EPOCH_JOBS + 1).map(|_| epoch_job()).collect();
     let capped = LinkEpoch::running(OWNER, account(), "exchange-01:3f0c:1", None, 1, 1, many);
     assert_eq!(capped.jobs.len(), MAX_EPOCH_JOBS, "the list is capped");
-    assert_eq!(capped.job_count as usize, MAX_EPOCH_JOBS + 1, "the count stays true");
+    assert_eq!(
+        capped.job_count as usize,
+        MAX_EPOCH_JOBS + 1,
+        "the count stays true"
+    );
     BoxFrame::Epoch(capped).validate().unwrap();
     assert!(!format!("{:?}", BoxFrame::Epoch(start)).contains(OWNER));
 }
@@ -663,12 +680,12 @@ fn replay_frame_spelling_and_bounds() {
 
 #[test]
 fn replayed_fill_keys_never_meet_live_keys() {
-    let key = replayed_fill_key("BTCUSDT", "123", "exec-9");
-    assert_eq!(key, "replay\0BTCUSDT\0123\0exec-9");
-    assert_ne!(key, replayed_fill_key("BTCUSDT", "123", "exec-10"));
-    assert_ne!(key, replayed_fill_key("BTCUSDT", "1230", "exec-9"));
+    let key = replayed_fill_key("BTCUSDT", "o123", "exec-9");
+    assert_eq!(key, "replay\0BTCUSDT\0o123\0exec-9");
+    assert_ne!(key, replayed_fill_key("BTCUSDT", "o123", "exec-10"));
+    assert_ne!(key, replayed_fill_key("BTCUSDT", "o1230", "exec-9"));
     // A live fill's key starts with its symbol, never with the replay prefix.
-    let live = "BTCUSDT\0123\0filled";
+    let live = "BTCUSDT\0o123\0filled";
     assert_ne!(
         event_id(OWNER, DIGEST, AccountKind::Fill, &key),
         event_id(OWNER, DIGEST, AccountKind::Fill, live)

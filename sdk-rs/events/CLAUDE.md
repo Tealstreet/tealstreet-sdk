@@ -60,7 +60,7 @@ implementations, so nothing restates these types by hand.
 - **`sum_upnl` is the one summing rule** for rows and accounts: one currency,
   or the USD stablecoin class reported as `USD`; anything else is null.
 - **The event link's frames are here too** (§7, §8): `BoxFrame` (`hello`,
-  `events`, `state`, `gap`) and `HubFrame` (`ack`, `interest`, `slow`, `replay`; any other
+  `events`, `state`, `gap`, `epoch`) and `HubFrame` (`ack`, `interest`, `slow`, `replay`; any other
   type parses as `Unknown`, which the box ignores). Box and hub only, so no
   TypeScript; `tests/link.rs` pins every spelling. `interest` names its owner,
   an account digest or `*`, one state kind, `cadenceMs`, `t1` and `leaseMs` (0
@@ -73,7 +73,11 @@ implementations, so nothing restates these types by hand.
   as its epoch, as NX's fixtures send. An `events` batch skips kinds this build does not
   know rather than refusing their siblings (§6.6). A gap's
   `id` hashes owner, account, epoch, `fromSeq` and its revision
-  (`LinkGap::new`). Frame `Debug` prints no owner and no amount.
+  (`LinkGap::new`). An `epoch` frame's `id` hashes owner, account, epoch and its
+  per-epoch `revision` (`LinkEpoch::frame_id`); `endedAt`, `end` and `clean` are
+  present exactly when it is `ended`, and `clean` is false only for a `fence` or
+  `signerFailure` end listing jobs. `jobs` is capped at `MAX_EPOCH_JOBS` with the
+  true `jobCount`. Frame `Debug` prints no owner and no amount.
 - **Restated enums, each pinned.** The gateway's copy needs nothing from this
   workspace, so four enums restate another crate's and a test pins each in both
   directions (a variant added or removed on either side fails to compile, a
@@ -81,5 +85,5 @@ implementations, so nothing restates these types by hand.
   `PositionSide` against `safe-cex-types` (`tests/generated.rs`), and
   `KeyReasonClass` against the box's `InitRefusalReasonClass`
   (`hosts/server/src/envelope.rs`). `FillVerb`, `AlgoType` and `ShutdownCause`
-  overlap the box's v0 `host_notify` vocabulary; Phase 3 replaces those box
-  enums with these rather than mapping between them.
+  were the box's v0 `host_notify` vocabulary; since Phase 3 the box emits these
+  directly (TEAL-655).
