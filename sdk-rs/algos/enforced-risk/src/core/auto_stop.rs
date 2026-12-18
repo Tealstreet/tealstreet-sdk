@@ -413,8 +413,13 @@ pub(crate) fn search_auto_stop(
             min_stop_distance_percent: binding_floor.map(|(_, percent)| percent),
         }
     };
+    // a floor that rounds to no price still names itself (TEAL-844), without a tick to stand at
     if binding_floor.is_some() && !valid_price(Some(near)) {
-        return SearchedAutoStop::none(Reason::NoFit);
+        return SearchedAutoStop::None {
+            reason: Reason::NoFit,
+            nearest: None,
+            min_stop_distance_percent: binding_floor.map(|(_, percent)| percent),
+        };
     }
     // rounded toward the market, so the far bound is itself a tick
     let far = if is_long {
@@ -981,8 +986,15 @@ pub fn auto_stop_opening(
         if closing > 0.0 {
             return close_only();
         }
+        // the probe cap can end a search that missed a fitting size: the floor is named only where
+        // one lot fails under it
         return match (whole, floor_percent) {
-            (AutoStopOpening::None(none), Some(percent)) if smallest_fits_without_floor() => {
+            (AutoStopOpening::None(none), Some(percent))
+                if !matches!(
+                    at(&scaled(1.0), false, false, true),
+                    SearchedAutoStop::Price(_)
+                ) && smallest_fits_without_floor() =>
+            {
                 AutoStopOpening::None(AutoStopNone {
                     min_stop_distance_percent: Some(percent),
                     ..none

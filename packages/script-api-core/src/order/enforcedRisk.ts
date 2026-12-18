@@ -3817,7 +3817,8 @@ export type EnforcedRiskAutoStop =
 interface NoFitAt {
   readonly kind: 'none';
   readonly reason: 'noFit';
-  readonly nearest: number;
+  /** Absent where the binding floor itself rounds to no price: there is no tick to refuse at. */
+  readonly nearest?: number;
   readonly minStopDistancePct?: number;
 }
 
@@ -3991,7 +3992,11 @@ const searchAutoStop = (
     };
     return noFit;
   };
-  if (bindingFloor && !validPrice(near)) return none('noFit');
+  // a floor that rounds to no price still names itself (TEAL-844), without a tick to stand at
+  if (bindingFloor && !validPrice(near)) {
+    const noFit: NoFitAt = { kind: 'none', reason: 'noFit', minStopDistancePct: bindingFloor.percent };
+    return noFit;
+  }
   // rounded toward the market, so the far bound is itself a tick
   const far = isLong ? tick : roundDownToMultiple(reference * 100, tick);
   const found = nearestOnly ? (fitsAt(near) ? near : null) : searchStopTick(near, far, tick, isLong, fitsAt, fromNear);
@@ -4389,7 +4394,11 @@ export const autoStopOpening = (
     'minStopDistancePct' in raw && typeof raw.minStopDistancePct === 'number' ? raw.minStopDistancePct : undefined;
   if (!found) {
     if (closing > 0) return closeOnly();
-    return whole.kind === 'none' && typeof floorPercent === 'number' && smallestFitsWithoutFloor()
+    // the probe cap can end a search that missed a fitting size: the floor is named only where one lot fails under it
+    return whole.kind === 'none' &&
+      typeof floorPercent === 'number' &&
+      at(scaled(1)).kind !== 'price' &&
+      smallestFitsWithoutFloor()
       ? { kind: 'none', reason: 'noFit', minStopDistancePct: floorPercent }
       : whole;
   }

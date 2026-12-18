@@ -3,14 +3,16 @@
 
 use std::rc::Rc;
 
-use safe_cex_num::js_number_string;
+use safe_cex_num::{js_number_string, math_max, math_min};
 
 use super::messages::{self, RuntimeMessage};
 use super::state::{AutoStopState, HostPosition};
 use crate::core::auto_stop::auto_stop_add_floor;
+use crate::core::budget::first_tick_past;
+use crate::core::exposure::valid_price;
 use crate::types::{
     AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions,
-    AutoStopOptions, AutoStopOrRefused, Book, Candidate, CandidateHead, Decision, GateMode,
+    AutoStopOptions, AutoStopOrRefused, Book, Candidate, CandidateHead, Decision, GateMode, Leg,
     Literal, NotSentOutcome, OrderSide, Outcome, PositionSide, Refusal,
 };
 use crate::{auto_stop_book, auto_stop_opening, auto_stop_price, enforce_opening_risk};
@@ -259,6 +261,12 @@ pub fn decide_enforced_risk_opening(
         admitted.attached_stop = stop_at;
     }
     let decided = enforce_opening_risk(&decision_book, &admitted, mode);
+    // Codex review of #4414: the core named the floor on its own book; it is the floor's only where
+    // the smallest add fits nearer than it on the real book, the trader's stops back
+    let refused_floor = refused_floor.filter(|_| {
+        matches!(decided, Outcome::NotSent(_))
+            && smallest_fits_nearer(state, book, &admitted, side, account, now)
+    });
     let worded = match &decided {
         Outcome::Sent(sent) => auto_stop
             .as_ref()
@@ -288,6 +296,62 @@ pub fn decide_enforced_risk_opening(
         auto_stop,
         auto_sized,
     }
+}
+
+/// Whether one lot of each of `candidate`'s legs is admitted on the real book (the trader's stops
+/// back) with its stop at the nearest tick past the market and its own legs. Entries resting
+/// deeper are not looked at: a stop they would strand refuses, which keeps the gate's own wording.
+fn smallest_fits_nearer(
+    state: &AutoStopState,
+    book: &Book,
+    candidate: &Candidate,
+    side: PositionSide,
+    account: &str,
+    now: f64,
+) -> bool {
+    let tick = book.ctx.market.precision.price;
+    let (Some(lot_step), Some(reference)) = (book.lot_step, book.reference_price) else {
+        return false;
+    };
+    if !valid_price(Some(lot_step)) || !valid_price(Some(reference)) || !valid_price(Some(tick)) {
+        return false;
+    }
+    let is_long = side == PositionSide::Long;
+    let deepest = candidate
+        .legs
+        .iter()
+        .flat_map(|leg| std::iter::once(leg.price).chain(leg.trigger))
+        .fold(reference, |deep, price| {
+            if is_long {
+                math_min(deep, price)
+            } else {
+                math_max(deep, price)
+            }
+        });
+    let nearest = first_tick_past(deepest, tick, is_long);
+    if !valid_price(Some(nearest)) {
+        return false;
+    }
+    let smallest = Candidate {
+        legs: candidate
+            .legs
+            .iter()
+            .map(|leg| Leg {
+                native_size: math_min(leg.native_size, lot_step),
+                ..leg.clone()
+            })
+            .collect(),
+        attached_stop: Some(nearest),
+        ..candidate.clone()
+    };
+    matches!(
+        enforce_opening_risk(
+            &tightened_book(state, book, account, side, nearest, now),
+            &smallest,
+            GateMode::Refuse,
+        ),
+        Outcome::Sent(_)
+    )
 }
 
 /// Auto stop loss's wording for an order not sent. A refusal at the add floor the core named is the

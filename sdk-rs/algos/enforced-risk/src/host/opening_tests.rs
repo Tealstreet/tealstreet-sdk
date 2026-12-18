@@ -826,6 +826,126 @@ fn a_floor_refusal_is_decided_again_with_the_traders_stops() {
     );
 }
 
+// Codex review of #4414 (CX-F1): the trader's Full stop at 59,000 is put back on the real book,
+// where the position alone loses 400: no nearer stop helps, so the gate's own refusal stands
+#[test]
+fn a_traders_full_stop_keeps_the_gates_refusal_at_the_floor() {
+    let book = core_book(
+        vec![open_position(PositionSide::Long, 0.4, 60_000.0)],
+        vec![crate::host::fixtures::full("f", 59_000.0)],
+    );
+    let candidate = Candidate {
+        legs: vec![Leg {
+            price: 59_999.0,
+            native_size: 0.001,
+            market_filled: false,
+            trigger: None,
+        }],
+        ..market_buy(60_000.0, 0.001)
+    };
+    let decision = decide_enforced_risk_opening(
+        &state(),
+        &book,
+        &candidate,
+        GateMode::Cap,
+        true,
+        options(),
+        &[],
+        T0,
+    );
+    let OpeningDecision::Decision {
+        outcome: Outcome::NotSent(not_sent),
+        worded,
+        ..
+    } = &decision
+    else {
+        panic!("expected the gate's refusal: {decision:?}");
+    };
+    assert!(
+        !worded.as_ref().is_some_and(
+            |message| message.key == "trade.enforced-risk-runtime-auto-no-fit-distance"
+        ),
+        "{decision:?}"
+    );
+    assert!(!not_sent.message.contains("closer than"), "{decision:?}");
+}
+
+// Codex review of #4414 (CX-F3): a search cut short by its probe cap does not blame the floor
+// while one lot fits under it
+#[test]
+fn the_probe_cap_does_not_blame_the_floor() {
+    // lots of 0.1: at the floor (59,700) one lot adds 30 to the position's 15, two add 60
+    let mut book = add_book(PositionSide::Long);
+    book.lot_step = Some(0.1);
+    let AccountPolicy::Enforced(policy) = &mut book.policy else {
+        panic!("expected an enforced policy");
+    };
+    policy.max_loss = MaxLoss::Amount { value: 60.0 };
+    assert!(matches!(
+        price_add(&book, PositionSide::Long, 0.1),
+        AutoStopOpening::Price(_)
+    ));
+    assert!(!matches!(
+        price_add(&book, PositionSide::Long, 0.2),
+        AutoStopOpening::Price(at) if at.sent_size > 0.15
+    ));
+    assert_eq!(
+        price_add(&book, PositionSide::Long, 2f64.powi(33) * 0.1),
+        AutoStopOpening::None(AutoStopNone {
+            reason: AutoStopNoneReason::NoFit,
+            min_stop_distance_percent: None,
+        })
+    );
+}
+
+// Codex review of #4414 (CX-F2): a binding floor that rounds to no price still names itself
+#[test]
+fn a_floor_that_rounds_to_no_price_names_itself() {
+    let mut book = with_floor(add_book(PositionSide::Long), 74.0);
+    // 26% of 60,000 is 15,600, below one 20,000 tick
+    book.ctx.market.precision.price = 20_000.0;
+    let AccountPolicy::Enforced(policy) = &mut book.policy else {
+        panic!("expected an enforced policy");
+    };
+    policy.max_loss = MaxLoss::Amount { value: 10_000.0 };
+    assert_eq!(
+        price_add(&book, PositionSide::Long, 0.8),
+        AutoStopOpening::None(AutoStopNone {
+            reason: AutoStopNoneReason::NoFit,
+            min_stop_distance_percent: Some(74.0),
+        })
+    );
+}
+
+// the host words a floor no-fit as the floor's, as a final refusal
+#[test]
+fn host_words_a_floor_no_fit() {
+    let side = PositionSide::Long;
+    let ours = Order {
+        client_order_id: Some("tsaslownaaaaaaaaaaaaaa".into()),
+        ..stop_order("ours", side, 59_000.0, 0.0)
+    };
+    let book = with_floor(
+        core_book(vec![open_position(side, 0.05, 60_000.0)], vec![ours]),
+        50.0,
+    );
+    let decision = decide_enforced_risk_opening(
+        &state(),
+        &book,
+        &market_buy(60_000.0, 0.8),
+        GateMode::Cap,
+        true,
+        options(),
+        &[],
+        T0,
+    );
+    let OpeningDecision::Refuse { reason, message } = &decision else {
+        panic!("expected a final no-fit: {decision:?}");
+    };
+    assert_eq!(*reason, AutoStopRefusalReason::NoFit);
+    assert_eq!(message, &messages::auto_no_fit_distance(50.0));
+}
+
 #[test]
 fn configured_floor_rounds_away_from_market_on_both_sides() {
     for (side, expected) in [
