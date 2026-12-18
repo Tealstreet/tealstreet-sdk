@@ -233,7 +233,10 @@ struct StopGuard {
     order: Order,
     parent: Option<Order>,
     trigger: f64,
-    reference: StopTriggerType,
+    /// Every reference the move must clear: master's original for the leg, the one the
+    /// replacement sends, and last for a source carried over a row that omitted it
+    /// (TEAL-755). The cancel goes only where master's guard would also let it go.
+    references: Vec<StopTriggerType>,
     /// The side a live protective trigger must stay on; None when nothing can
     /// fire at once (an untriggered entry or the leg of an unfilled entry).
     below: Option<bool>,
@@ -259,24 +262,26 @@ impl StopGuard {
                 unchanged()
             ))));
         }
-        let label = match self.reference {
-            StopTriggerType::MarkPrice => "mark",
-            StopTriggerType::IndexPrice => "index",
-            StopTriggerType::LastPrice => "last",
-        };
-        let Some(price) = fresh_reference(store, &self.order.symbol, self.reference, now) else {
-            return Err(refused(Some(format!(
-                "{}: a fresh {label} price is required before cancellation",
-                unchanged()
-            ))));
-        };
-        if let Some(below) = self.below
-            && ((below && self.trigger >= price) || (!below && self.trigger <= price))
-        {
-            return Err(refused(Some(format!(
-                "{}: the replacement would trigger immediately against the {label} price",
-                unchanged()
-            ))));
+        for &reference in &self.references {
+            let label = match reference {
+                StopTriggerType::MarkPrice => "mark",
+                StopTriggerType::IndexPrice => "index",
+                StopTriggerType::LastPrice => "last",
+            };
+            let Some(price) = fresh_reference(store, &self.order.symbol, reference, now) else {
+                return Err(refused(Some(format!(
+                    "{}: a fresh {label} price is required before cancellation",
+                    unchanged()
+                ))));
+            };
+            if let Some(below) = self.below
+                && ((below && self.trigger >= price) || (!below && self.trigger <= price))
+            {
+                return Err(refused(Some(format!(
+                    "{}: the replacement would trigger immediately against the {label} price",
+                    unchanged()
+                ))));
+            }
         }
         Ok(())
     }
@@ -399,10 +404,10 @@ impl Protection {
             }
         });
         let execution = if execution == 0.0 { -1.0 } else { execution };
-        let reference = if reference.is_empty() {
-            "last"
-        } else {
-            reference
+        // Only a source BloFin accepts goes back; master sent last for any other.
+        let reference = match reference {
+            "last" | "mark" | "index" => reference,
+            _ => "last",
         };
         if order.kind == OrderType::StopLoss {
             self.sl_trigger_price = Some(num::format(order.price));
@@ -955,6 +960,7 @@ impl Blofin {
         cx: &Cx<'_, Pending>,
         opts: &PlaceOrderOpts,
         source: Option<&account::Source>,
+        replacing: bool,
     ) -> Result<Vec<(u8, Placement, Order)>, String> {
         // Zero means unset for these fields, as in the TS exchange and the Bybit port.
         let opts = &PlaceOrderOpts {
@@ -1075,21 +1081,38 @@ impl Blofin {
         for p in [tp, sl].into_iter().flatten() {
             positive(p, "trigger price")?;
         }
+        // A standalone stop's own trigger type names its own leg's source when no leg
+        // source is chosen. The stop-loss mark default (TEAL-755) is for fresh placements
+        // only: a replacement keeps master's last for a source it cannot carry over.
+        let leg_source = |leg: OrderType, kind: Option<StopTriggerType>| {
+            kind.or(if opts.kind == leg {
+                opts.trigger_type
+            } else {
+                None
+            })
+        };
+        let default_source = |fresh: StopTriggerType| {
+            (conditional || protective).then_some(if replacing {
+                StopTriggerType::LastPrice
+            } else {
+                fresh
+            })
+        };
         let protection = Protection {
             tp_trigger_price: tp.map(num::format),
             tp_order_price: tp.map(|_| "-1".into()),
-            tp_trigger_price_type: if conditional || protective {
-                tp.map(|_| trigger(opts.tp_trigger_type).into())
-            } else {
-                None
-            },
+            tp_trigger_price_type: tp.and_then(|_| {
+                leg_source(OrderType::TakeProfit, opts.tp_trigger_type)
+                    .or_else(|| default_source(StopTriggerType::LastPrice))
+                    .map(|kind| trigger(Some(kind)).into())
+            }),
             sl_trigger_price: sl.map(num::format),
             sl_order_price: sl.map(|_| "-1".into()),
-            sl_trigger_price_type: if conditional || protective {
-                sl.map(|_| trigger(opts.sl_trigger_type).into())
-            } else {
-                None
-            },
+            sl_trigger_price_type: sl.and_then(|_| {
+                leg_source(OrderType::StopLoss, opts.sl_trigger_type)
+                    .or_else(|| default_source(StopTriggerType::MarkPrice))
+                    .map(|kind| trigger(Some(kind)).into())
+            }),
         };
         let mut payload = Placement {
             broker_id: self
@@ -1573,6 +1596,7 @@ impl Blofin {
         job: &mut Job,
         order: &Order,
         price: Option<f64>,
+        reference: StopTriggerType,
     ) -> Result<(), String> {
         let leg = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
         if !leg && order.kind != OrderType::Conditional {
@@ -1589,17 +1613,41 @@ impl Blofin {
             .market(&order.symbol)
             .ok_or("Unknown replacement market")?;
         let trigger = num::adjust(price.unwrap_or(order.price), m.precision.price);
+        let slot = match order.kind {
+            OrderType::TakeProfit => Some(0),
+            OrderType::StopLoss => Some(1),
+            _ => None,
+        };
+        let carried_in = |s: &account::Source| slot.is_some_and(|i| s.carried[i]);
+        // Master's original: the leg's own stored source, where a carried one reads as the
+        // last master stored for the row that omitted it.
         let kind = match (order.kind, source) {
+            (_, Some(s)) if carried_in(s) => "",
             (OrderType::StopLoss, Some(s)) => s.sl_type.as_str(),
             (OrderType::TakeProfit, Some(s)) => s.tp_type.as_str(),
             (_, Some(s)) => s.trigger_price_type.as_str(),
             (_, None) => "",
         };
-        let reference = match kind {
+        let original_reference = match kind {
             "mark" => StopTriggerType::MarkPrice,
             "index" => StopTriggerType::IndexPrice,
             _ => StopTriggerType::LastPrice,
         };
+        // The entry's source the replacement is built from: a carried one adds master's last.
+        let entry_carried = parent
+            .as_ref()
+            .and_then(|p| self.account.sources.get(&p.id))
+            .is_some_and(carried_in);
+        let mut references = Vec::new();
+        for candidate in [Some(original_reference), Some(reference)]
+            .into_iter()
+            .chain([entry_carried.then_some(StopTriggerType::LastPrice)])
+            .flatten()
+        {
+            if !references.contains(&candidate) {
+                references.push(candidate);
+            }
+        }
         // A leg acts only once its entry has filled; a standalone stop acts at once.
         let live = leg && parent.as_ref().is_none_or(|p| p.filled > 0.0);
         let below =
@@ -1608,7 +1656,7 @@ impl Blofin {
             order: order.clone(),
             parent: parent.clone(),
             trigger,
-            reference,
+            references,
             below,
         };
         guard
@@ -1619,6 +1667,26 @@ impl Blofin {
         job.guard = Some(guard);
         job.restore = restore.steps;
         Ok(())
+    }
+    /// The trigger reference a replacement sends for the edited `kind`; BloFin's default last
+    /// when it names none. The cancel guard checks this one, not the leg's stored copy.
+    fn sent_reference(rows: &[(u8, Placement, Order)], kind: OrderType) -> StopTriggerType {
+        let leg = |protection: &Protection| match kind {
+            OrderType::StopLoss => protection.sl_trigger_price_type.clone(),
+            OrderType::TakeProfit => protection.tp_trigger_price_type.clone(),
+            _ => None,
+        };
+        // A guarded leg's replacement is its entry or standalone order, whose top-level
+        // protection holds the leg; a conditional's legs are not orders of their own.
+        let sent = rows.iter().find_map(|(_, p, _)| match kind {
+            OrderType::Conditional => p.trigger_price_type.clone(),
+            _ => leg(&p.protection),
+        });
+        match sent.as_deref() {
+            Some("mark") => StopTriggerType::MarkPrice,
+            Some("index") => StopTriggerType::IndexPrice,
+            _ => StopTriggerType::LastPrice,
+        }
     }
     /// The final-claim re-check of an amend's destructive cancel.
     pub(crate) fn stop_release_veto(
@@ -1889,24 +1957,26 @@ impl Blofin {
             if source.tp > 0.0 || source.sl > 0.0 {
                 fields.push(("tpTriggerPrice", source.tp));
                 fields.push(("slTriggerPrice", source.sl));
-                for (trigger, order_price, kind, names) in [
+                for (trigger, order_price, kind, carried, names) in [
                     (
                         source.tp,
                         source.tp_order_price,
                         &source.tp_type,
+                        source.carried[0],
                         ("tpOrderPrice", "tpTriggerPriceType"),
                     ),
                     (
                         source.sl,
                         source.sl_order_price,
                         &source.sl_type,
+                        source.carried[1],
                         ("slOrderPrice", "slTriggerPriceType"),
                     ),
                 ] {
                     if trigger > 0.0 && order_price != 0.0 {
                         fields.push((names.0, order_price));
                     }
-                    if trigger > 0.0 && !kind.is_empty() {
+                    if trigger > 0.0 && !kind.is_empty() && !carried {
                         texts.push((names.1, kind.clone()));
                     }
                 }
@@ -2279,7 +2349,7 @@ impl Blofin {
             implied_volatility: None,
             attached_stop_scope: None,
         };
-        self.placement(cx, &raw, source)
+        self.placement(cx, &raw, source, true)
     }
     pub(crate) fn trading_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         // The owed refresh allocates I/O, so it waits until this command has
@@ -2387,7 +2457,7 @@ impl Blofin {
                         {
                             return Err("Duplicate caller clientOrderId".into());
                         }
-                        rows.extend(self.placement(cx, opts, None)?);
+                        rows.extend(self.placement(cx, opts, None, false)?);
                     }
                     // Combine an existing opposite full-position leg before writing.
                     let mut cancel_ids = Vec::new();
@@ -2589,9 +2659,10 @@ impl Blofin {
                             }
                         }
                     }
+                    let sent = Self::sent_reference(&rows, order.kind);
                     Self::add_cancels(&mut job, self.cancel_targets(cx, &[id])?);
                     self.add_placements(&mut job, rows)?;
-                    self.guard_replacement(cx, &mut job, order, price)?;
+                    self.guard_replacement(cx, &mut job, order, price, sent)?;
                 }
                 Command::SetLeverage {
                     symbol, leverage, ..

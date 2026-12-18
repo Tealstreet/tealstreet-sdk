@@ -1281,10 +1281,25 @@ fn full_position_combination_preserves_sibling_trigger_reference() {
 }
 #[test]
 fn cancel_one_combined_leg_recreates_only_its_sibling() {
+    // An unrecognised reported source recreates on last, as master did; the mark
+    // default is for fresh placements only.
+    for (reported, expected) in [("mark", "mark"), ("weird", "last"), ("market", "last")] {
+        let sources = format!(r#""tpTriggerPriceType":"index","slTriggerPriceType":"{reported}""#);
+        cancel_one_combined_leg_recreates_its_sibling_on(&sources, expected);
+    }
+    // The live push's generic `triggerPriceType` is not the leg's source (2026-12-18).
+    cancel_one_combined_leg_recreates_its_sibling_on(
+        r#""slTriggerPriceType":"mark","triggerPriceType":"last""#,
+        "mark",
+    );
+    cancel_one_combined_leg_recreates_its_sibling_on(r#""triggerPriceType":"mark""#, "last");
+}
+
+fn cancel_one_combined_leg_recreates_its_sibling_on(sources: &str, expected: &str) {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"index","slTriggerPrice":"55000","slOrderPrice":"54900","slTriggerPriceType":"mark","state":"live"}]}"#);
+    h.ws(&r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"54900",SOURCES,"state":"live"}]}"#.replace("SOURCES", sources));
     h.handle(
         1.0,
         Event::Command(Command::CancelOrders {
@@ -1323,7 +1338,7 @@ fn cancel_one_combined_leg_recreates_only_its_sibling() {
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
     assert!(p.get("tpTriggerPrice").is_none());
     assert_eq!(p["slTriggerPrice"], "55000");
-    assert_eq!(p["slTriggerPriceType"], "mark");
+    assert_eq!(p["slTriggerPriceType"], expected, "{sources}: {p}");
     assert_eq!(p["slOrderPrice"], "54900");
 }
 

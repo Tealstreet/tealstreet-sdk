@@ -85,6 +85,9 @@ pub struct Source {
     pub sl_type: String,
     pub tp_order_price: f64,
     pub sl_order_price: f64,
+    /// Whether the TP and SL types were carried over a row that omitted them: a carried type
+    /// is never read-back proof, as master stored none there (TEAL-755).
+    pub carried: [bool; 2],
 }
 // BloFin reports cumulative quantities/value, not individual execution IDs.
 // Keep early observations until the first complete REST census proves a prefix.
@@ -1007,6 +1010,19 @@ impl Blofin {
         }
         self.private_read(cx, &path, request, true);
     }
+    fn reported_trigger(primary: &str, attached: Option<&str>) -> Option<StopTriggerType> {
+        match if primary.is_empty() {
+            attached.unwrap_or_default()
+        } else {
+            primary
+        } {
+            "last" => Some(StopTriggerType::LastPrice),
+            "mark" => Some(StopTriggerType::MarkPrice),
+            "index" => Some(StopTriggerType::IndexPrice),
+            _ => None,
+        }
+    }
+
     pub(crate) fn map_orders(&self, cx: &Cx<'_, Pending>, o: &OrderRow<'_>) -> Vec<Order> {
         if !o.inst_type.is_empty() && !o.inst_type.eq_ignore_ascii_case("SWAP") {
             return vec![];
@@ -1026,6 +1042,17 @@ impl Blofin {
             "canceled" | "partially_canceled" | "order_failed" => OrderStatus::Canceled,
             _ => OrderStatus::Open,
         };
+        // A TP/SL leg's source is only its per-leg field: a TP/SL row's generic
+        // `triggerPriceType` read "last" for a mark stop (live, 2026-12-18).
+        let attached = o.attach_algo_orders.first();
+        let tp_trigger_type = Self::reported_trigger(
+            &o.tp_trigger_price_type,
+            attached.map(|leg| leg.tp_trigger_price_type.as_ref()),
+        );
+        let sl_trigger_type = Self::reported_trigger(
+            &o.sl_trigger_price_type,
+            attached.map(|leg| leg.sl_trigger_price_type.as_ref()),
+        );
         let base = Order {
             id: o.order_id.to_string(),
             parent_id: None,
@@ -1071,6 +1098,11 @@ impl Blofin {
                 filled: 0.0,
                 remaining: amount,
                 time_in_force: None,
+                extra: Some(OrderExtra {
+                    tp_trigger_type,
+                    sl_trigger_type,
+                    ..base.extra.clone().unwrap_or_default()
+                }),
                 ..base
             }];
         }
@@ -1094,6 +1126,15 @@ impl Blofin {
                 filled: 0.0,
                 remaining: amount,
                 time_in_force: None,
+                extra: Some(OrderExtra {
+                    tp_trigger_type: (kind == OrderType::TakeProfit)
+                        .then_some(tp_trigger_type)
+                        .flatten(),
+                    sl_trigger_type: (kind == OrderType::StopLoss)
+                        .then_some(sl_trigger_type)
+                        .flatten(),
+                    ..base.extra.clone().unwrap_or_default()
+                }),
                 ..base.clone()
             })
             .collect();
@@ -1108,8 +1149,62 @@ impl Blofin {
             } else {
                 OrderType::Limit
             },
+            extra: Some(OrderExtra {
+                tp_trigger_type,
+                sl_trigger_type,
+                ..base.extra.unwrap_or_default()
+            }),
             ..base
         }]
+    }
+    /// A row that omits an unchanged leg's source keeps the one reported before (TEAL-755),
+    /// read from that leg's own latest stored row; a genuinely untyped leg stays on BloFin's
+    /// last. Its orders publish the kept source. Every write path normalises an unknown one.
+    fn keep_omitted_sources(&self, orders: &mut [Order], source: &mut Source) {
+        let [tp_carried, sl_carried] = &mut source.carried;
+        for (leg, price, kind, carried) in [
+            (
+                OrderType::TakeProfit,
+                source.tp,
+                &mut source.tp_type,
+                tp_carried,
+            ),
+            (
+                OrderType::StopLoss,
+                source.sl,
+                &mut source.sl_type,
+                sl_carried,
+            ),
+        ] {
+            let prior = orders
+                .iter()
+                .filter(|order| {
+                    order.kind == leg
+                        || !matches!(order.kind, OrderType::TakeProfit | OrderType::StopLoss)
+                })
+                .find_map(|order| self.account.sources.get(&order.id));
+            if let Some(prior) = prior {
+                let (prior_price, prior_kind) = if leg == OrderType::TakeProfit {
+                    (prior.tp, &prior.tp_type)
+                } else {
+                    (prior.sl, &prior.sl_type)
+                };
+                if kind.is_empty() && price > 0.0 && near(price, prior_price) {
+                    kind.clone_from(prior_kind);
+                    *carried = true;
+                }
+            }
+        }
+        let kept = |kind: &str| Self::reported_trigger(kind, None);
+        for order in orders {
+            let extra = order.extra.get_or_insert_with(OrderExtra::default);
+            if order.kind != OrderType::StopLoss && extra.tp_trigger_type.is_none() {
+                extra.tp_trigger_type = kept(&source.tp_type);
+            }
+            if order.kind != OrderType::TakeProfit && extra.sl_trigger_type.is_none() {
+                extra.sl_trigger_type = kept(&source.sl_type);
+            }
+        }
     }
     fn source(o: &OrderRow<'_>) -> Source {
         let attached = o.attach_algo_orders.first();
@@ -1168,6 +1263,7 @@ impl Blofin {
             } else {
                 sl_order_price
             },
+            carried: [false; 2],
         }
     }
     fn map_position(&self, cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> Option<Position> {
@@ -1414,8 +1510,9 @@ impl Blofin {
                     if last_cursor.is_empty() {
                         *failed = true;
                     }
-                    let source = Self::source(&o);
-                    let mapped = self.map_orders(cx, &o);
+                    let mut source = Self::source(&o);
+                    let mut mapped = self.map_orders(cx, &o);
+                    self.keep_omitted_sources(&mut mapped, &mut source);
                     let working = !matches!(
                         o.state.as_ref(),
                         "filled" | "effective" | "canceled" | "partially_canceled" | "order_failed"
@@ -1958,6 +2055,13 @@ impl Blofin {
                                         .extra
                                         .as_ref()
                                         .and_then(|e| e.remaining_native),
+                                    // Each leg keeps the source its entry reported (TEAL-755).
+                                    tp_trigger_type: (kind == OrderType::TakeProfit)
+                                        .then(|| order.extra.as_ref()?.tp_trigger_type)
+                                        .flatten(),
+                                    sl_trigger_type: (kind == OrderType::StopLoss)
+                                        .then(|| order.extra.as_ref()?.sl_trigger_type)
+                                        .flatten(),
                                     ..OrderExtra::default()
                                 }),
                                 ..order.clone()
@@ -2191,7 +2295,7 @@ impl Blofin {
                         if let Some(qty) = filled {
                             row.filled_size = qty;
                         }
-                        let orders = self.map_orders(cx, &row);
+                        let mut orders = self.map_orders(cx, &row);
                         if filled.is_some_and(|qty| qty.0 == 0.0)
                             && let Some(order) = orders.first()
                             && matches!(order.kind, OrderType::Limit | OrderType::Market)
@@ -2204,7 +2308,8 @@ impl Blofin {
                         {
                             self.execution(cx, &row, &orders[0], updated.0, created.0);
                         }
-                        let source = Self::source(&row);
+                        let mut source = Self::source(&row);
+                        self.keep_omitted_sources(&mut orders, &mut source);
                         // A row sent before a proven edit keeps no price, size or source;
                         // only its fill progress, which never runs backwards, is taken.
                         if orders.iter().any(|order| {

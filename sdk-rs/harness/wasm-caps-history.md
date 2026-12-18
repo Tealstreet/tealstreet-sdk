@@ -5335,3 +5335,19 @@ against the measured build inputs, run and source; Rule 17 restores the
 
 Replay measurement jobs 154499280443 (derive) and 154499280454 (orderly)
 reported the same module sizes and hashes, failing on the same byte ceilings.
+
+## 2026-12-18 — TEAL-755 BloFin mark default and reported sources (#4420)
+
+Rust SDK run 50231284955 at PR head `beffec27b621fe50cb255635f6473084cc56643a`
+measured the BloFin family web module at 2,376,314 B (SHA-256
+`2488c50022c277a7a832c4f31a749b580a846fbf13db374eb87d26bd1b5788bf`) in the
+[family job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50231284955/job/154922390953)
+and the
+[replay measurement job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50231284955/job/154922391263),
+634 B over its 2,375,680 B cap. The growth is the stop-loss mark default and the
+reported tp/sl trigger types published by `map_orders`. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2376314 | 2375680 | 2386944 | 10630 |
