@@ -173,9 +173,9 @@ and keeps the sequence.
 **Each transaction gets its own nonce resync** (TEALSTREET-NEXT-FC5). The counter is
 per engine, so another tab, device or app signing with the same API key takes nonces
 this engine still holds, and a cancel ACK does not prove its transaction executed. A
-single, ungrouped place, cancel or setting answered `21104` (sub-500, not 405/429)
-was refused before the sequencer queued it, so it waits 150 ms, reads `nextNonce` and
-is re-signed once. That budget was spent once per command, so the second stale cancel
+single, ungrouped place, cancel or setting answered `21104` (sub-500, not 405/429, and
+not a protective edit's cancel or replacement answered 408) was refused before the
+sequencer queued it, so it waits 150 ms, reads `nextNonce` and is re-signed once. That budget was spent once per command, so the second stale cancel
 of a multi-order cancel failed with `invalid nonce`; an accepted transaction now
 restores it for the next one. Grouped and batched submits, modifies and a protective
 put-back still never resend; a grouped or batched submit answered `21104` stays Unknown.
