@@ -2740,7 +2740,12 @@ fn opening_triggers_still_validate_their_shape() {
 #[test]
 fn tp_removal_fallback_rechecks_size_at_http_release() {
     // Whether the kept stop resizes after the amend refusal, or ends while it is outstanding.
-    for (changed, ended) in [(true, false), (false, false), (true, true)] {
+    for (changed, ended) in [
+        (true, None),
+        (false, None),
+        (true, Some("canceled")),
+        (true, Some("effective")),
+    ] {
         let mut h = Harness::new();
         h.open_private();
         h.seed();
@@ -2755,8 +2760,8 @@ fn tp_removal_fallback_rechecks_size_at_http_release() {
         );
         h.collect();
         let amend = h.take("amend-tpsl");
-        if ended {
-            h.ws(&bracket.replace(r#""state":"live""#, r#""state":"canceled""#));
+        if let Some(state) = ended {
+            h.ws(&bracket.replace(r#""state":"live""#, &format!(r#""state":"{state}""#)));
         }
         h.handle(
             h.now,
@@ -2769,7 +2774,7 @@ fn tp_removal_fallback_rechecks_size_at_http_release() {
                 },
             },
         );
-        if ended {
+        if ended.is_some() {
             h.collect();
         } else if changed {
             h.ws(&bracket.replace(r#""size":"4""#, r#""size":"5""#));
@@ -2789,7 +2794,7 @@ fn tp_removal_fallback_rechecks_size_at_http_release() {
                 .any(|(_, path)| path.contains("order-tpsl"))
                 || !changed
         );
-        if changed && !ended {
+        if changed && ended.is_none() {
             assert_eq!(h.e.store().order("91__stop_loss").unwrap().amount, 0.005);
         }
         if changed {
@@ -3045,9 +3050,11 @@ fn later_cancel_failure_preserves_stops_from_confirmed_earlier_chunk() {
         let mut h = Harness::new();
         h.open_private();
         h.seed();
-        let frame = |id, size| {
+        // Each bracket's stop is its own price, so a put-back names its bracket.
+        let frame = |id: u32, size| {
             format!(
-                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"{size}","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}}]}}"#
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"{size}","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"{}","slTriggerPriceType":"mark","state":"live"}}]}}"#,
+                55000 - (id - 100) * 10
             )
         };
         for id in 100..111 {
@@ -3082,7 +3089,10 @@ fn later_cancel_failure_preserves_stops_from_confirmed_earlier_chunk() {
             let request = h.take("order-tpsl");
             let placement: serde_json::Value =
                 serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            assert_eq!(placement["slTriggerPrice"], "55000");
+            assert_eq!(
+                placement["slTriggerPrice"],
+                (55000 - (id - 200) * 10).to_string()
+            );
             assert_eq!(placement["slTriggerPriceType"], "mark");
             assert!(placement.get("tpTriggerPrice").is_none());
             h.respond(
@@ -3138,7 +3148,7 @@ fn full_position_tp_batch_restores_confirmed_chunk_before_later_veto() {
         instruments["data"].as_array_mut().unwrap().push(market);
         orders.push(serde_json::json!({"symbol":format!("ALT{n}USDT"),"type":"take_profit_market","side":"sell","amount":0,"price":65000}));
     }
-    // A plain order in the batch puts nothing back: it still goes only after every cancel.
+    // A plain order in the batch puts nothing back, so it goes first, needing no cancel.
     orders.push(serde_json::json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":60000}));
     let mut h = Harness::with_instruments(&instruments.to_string());
     h.open_private();
@@ -3161,6 +3171,11 @@ fn full_position_tp_batch_restores_confirmed_chunk_before_later_veto() {
         }),
     );
     h.collect();
+    h.reply(
+        "/trade/batch-orders",
+        r#"{"code":"0","data":[{"orderId":"55","code":"0"}]}"#,
+    );
+    resume_after(&mut h, 350.0);
     let first = h.take("cancel-tpsl");
     let requests: Vec<serde_json::Value> =
         serde_json::from_str(first.body.as_deref().unwrap()).unwrap();
@@ -3201,10 +3216,12 @@ fn full_position_tp_batch_restores_confirmed_chunk_before_later_veto() {
             .count(),
         1
     );
-    assert!(
-        !h.requests
+    assert_eq!(
+        h.requests
             .iter()
-            .any(|(_, path)| path.ends_with("/trade/batch-orders"))
+            .filter(|(_, path)| path.ends_with("/trade/batch-orders"))
+            .count(),
+        1
     );
     assert_eq!(h.e.store().order("110__stop_loss").unwrap().price, 53000.0);
     assert!(
@@ -3263,30 +3280,227 @@ fn a_cancelled_plain_order_is_read_back_before_any_put_back() {
 }
 
 #[test]
-fn a_merge_over_two_whole_position_legs_is_refused() {
+fn a_merge_over_two_held_legs_in_one_chunk_goes_as_master_sends_it() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    let stop = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#;
-    h.ws(stop);
-    h.ws(&stop.replace("91", "92"));
-    let orders = serde_json::from_str(r#"[{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":65000}]"#).unwrap();
+    let take_profit = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"66000","state":"live"}]}"#;
+    h.ws(take_profit);
+    h.ws(&take_profit.replace("91", "92"));
+    let orders = serde_json::from_str(
+        r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}]"#,
+    )
+    .unwrap();
     h.handle(
         1.0,
         Event::Command(Command::PlaceOrders { command: 7, orders }),
     );
     h.collect();
-    // The two could fall in different cancel chunks; a later refusal would strand the first.
+    let cancel = h.take("cancel-tpsl");
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
+    assert_eq!(rows.len(), 2);
+    h.respond(
+        cancel,
+        r#"{"code":"0","data":[{"tpslId":"91","code":"0"},{"tpslId":"92","code":"0"}]}"#,
+    );
+    resume_after(&mut h, 1000.0);
+    let merged: serde_json::Value =
+        serde_json::from_str(h.take("order-tpsl").body.as_deref().unwrap()).unwrap();
+    assert_eq!(merged["slTriggerPrice"], "55000");
+    assert_eq!(merged["tpTriggerPrice"], "66000");
+    assert!(h.failures.is_empty());
+}
+
+/// Two held legs one merge cancels in different chunks: only that merge is refused,
+/// its legs stay, and the command's other orders still go (TEAL-868).
+#[test]
+fn a_merge_split_across_cancel_chunks_is_refused_alone() {
+    let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+    let template = instruments["data"][0].clone();
+    for n in 0..10 {
+        let mut market = template.clone();
+        market["instId"] = serde_json::json!(format!("ALT{n}-USDT"));
+        market["baseCurrency"] = serde_json::json!(format!("ALT{n}"));
+        instruments["data"].as_array_mut().unwrap().push(market);
+    }
+    let mut h = Harness::with_instruments(&instruments.to_string());
+    h.open_private();
+    h.seed();
+    let take_profit = |inst: &str, id: u32| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"{inst}-USDT","tpslId":"{id}","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"66000","state":"live"}}]}}"#
+        )
+    };
+    for n in 1..10 {
+        h.ws(&take_profit(&format!("ALT{n}"), 300 + n));
+    }
+    h.ws(&take_profit("ALT0", 390));
+    h.ws(&take_profit("ALT0", 391));
+    // A sized stop first, then nine single merges; ALT0's merge cancels the 10th and 11th.
+    let mut orders = vec![
+        serde_json::json!({"symbol":"ALT0USDT","type":"stop_market","side":"sell","amount":2,"price":53000}),
+    ];
+    for n in 1..10 {
+        orders.push(serde_json::json!({"symbol":format!("ALT{n}USDT"),"type":"stop_market","side":"sell","amount":0,"price":55000}));
+    }
+    orders.push(serde_json::json!({"symbol":"ALT0USDT","type":"stop_market","side":"sell","amount":0,"price":55000}));
+    h.handle(
+        1.0,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: serde_json::from_value(orders.into()).unwrap(),
+        }),
+    );
+    h.collect();
+    let request = h.take("order-tpsl");
+    let sized: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(sized["instId"], "ALT0-USDT");
+    assert_eq!(sized["slTriggerPrice"], "53000");
+    h.respond(
+        request,
+        r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
+    );
+    resume_after(&mut h, 350.0);
+    let cancel = h.take("cancel-tpsl");
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
+    assert_eq!(rows.len(), 9);
+    assert!(rows.iter().all(|row| row["instId"] != "ALT0-USDT"));
+    let ack: Vec<_> = rows
+        .iter()
+        .map(|row| serde_json::json!({"tpslId":row["tpslId"],"code":"0"}))
+        .collect();
+    h.respond(
+        cancel,
+        &serde_json::json!({"code":"0","data":ack}).to_string(),
+    );
+    resume_after(&mut h, 1000.0);
+    for n in 1..10 {
+        let request = h.take("order-tpsl");
+        let merged: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(merged["instId"], format!("ALT{n}-USDT"));
+        h.respond(
+            request,
+            &serde_json::json!({"code":"0","data":{"tpslId":(500 + n).to_string(),"code":"0"}})
+                .to_string(),
+        );
+        if n < 9 {
+            resume_after(&mut h, 350.0);
+        }
+    }
+    assert!(h.pending.is_empty());
+    assert_eq!(
+        h.requests
+            .iter()
+            .filter(|(_, path)| path.contains("cancel-tpsl") || path.contains("order-tpsl"))
+            .count(),
+        11
+    );
+    assert!(h.e.store().order("390__take_profit").is_some());
+    assert!(h.e.store().order("391__take_profit").is_some());
+    let error = h
+        .failures
+        .last()
+        .expect("the refused merge ends the command");
+    assert!(
+        error
+            .message
+            .contains("more than one whole-position TP/SL for ALT0USDT"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.partial.as_ref().unwrap().order_ids.len(), 10);
+}
+
+/// A stop placed beside a merge needs no cancel, so it goes first: neither the merge's
+/// refusal nor its release check can drop it (TEAL-868).
+#[test]
+fn a_stop_beside_a_merge_goes_before_the_merge_cancel() {
+    for case in ["merge refused", "held stop changed"] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let stop = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#;
+        h.ws(stop);
+        let orders = serde_json::from_str(r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":2,"price":53000},{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":66000}]"#).unwrap();
+        h.handle(
+            1.0,
+            Event::Command(Command::PlaceOrders { command: 7, orders }),
+        );
+        h.collect();
+        let request = h.take("order-tpsl");
+        let sized: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(sized["slTriggerPrice"], "53000");
+        assert!(sized.get("tpTriggerPrice").is_none());
+        h.respond(request, r#"{"code":"0","data":{"tpslId":"95","code":"0"}}"#);
+        if case == "held stop changed" {
+            h.ws(&stop.replace("55000", "54900"));
+        }
+        resume_after(&mut h, 350.0);
+        if case == "merge refused" {
+            h.reply(
+                "cancel-tpsl",
+                r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
+            );
+            resume_after(&mut h, 1000.0);
+            let request = h.take("order-tpsl");
+            let merged: serde_json::Value =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            assert_eq!(merged["tpTriggerPrice"], "66000");
+            assert_eq!(merged["slTriggerPrice"], "55000");
+            h.respond(
+                request,
+                r#"{"code":"102014","msg":"order refused","data":null}"#,
+            );
+        }
+        assert_eq!(
+            h.requests
+                .iter()
+                .filter(|(_, path)| path.contains("cancel-tpsl"))
+                .count(),
+            usize::from(case == "merge refused"),
+            "{case}"
+        );
+        // The sized stop is the first write, so it stands either way.
+        let first_write = h
+            .requests
+            .iter()
+            .find(|(method, _)| *method == safe_cex_engine::Method::Post)
+            .unwrap();
+        assert!(first_write.1.contains("order-tpsl"), "{case}");
+        assert!(h.failures.last().is_some(), "{case}");
+    }
+}
+
+#[test]
+fn a_command_of_only_a_split_merge_sends_nothing() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    for id in 100..111 {
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"66000","state":"live"}}]}}"#
+        ));
+    }
+    let orders = serde_json::from_str(
+        r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}]"#,
+    )
+    .unwrap();
+    h.handle(
+        1.0,
+        Event::Command(Command::PlaceOrders { command: 7, orders }),
+    );
+    h.collect();
+    // Its eleven held legs take two cancel chunks: the merge alone is the command.
     assert!(
         h.requests
             .iter()
             .all(|(method, _)| *method == safe_cex_engine::Method::Get)
     );
     let error = h.failures.last().unwrap();
-    assert!(
-        error.message.contains("more than one whole-position TP/SL"),
-        "{}",
-        error.message
-    );
+    assert!(error.message.contains("more than one whole-position TP/SL"));
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }

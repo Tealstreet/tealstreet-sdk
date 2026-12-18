@@ -220,6 +220,9 @@ struct Job {
     /// The protection a cancel removes with its tpsl order and puts back: the
     /// cancel goes only while each still reads as planned (TEAL-868).
     kept_protection: Vec<KeptProtection>,
+    /// A merge refused at planning while the command's other orders go: the
+    /// command ends with it once they are done.
+    refused: Option<String>,
     /// The original placed again, unchanged, once its replacement is refused.
     restore: VecDeque<Step>,
     /// The put-back is under way: the replacement was refused.
@@ -912,6 +915,7 @@ impl Job {
             amend_fallback: VecDeque::new(),
             guard: None,
             kept_protection: Vec::new(),
+            refused: None,
             restore: VecDeque::new(),
             restoring: false,
             verify_reads: 0,
@@ -1457,21 +1461,27 @@ impl Blofin {
             })
             .collect()
     }
-    /// Each cancel chunk, then the rows putting back the legs it removes, so a later
-    /// chunk's refusal leaves them restored (TEAL-868); then every other row. A replaced
-    /// plain order is still read back before the first. `kept` names each row's leg.
+    /// Rows that put no held leg back go first, needing no cancel. Then each cancel
+    /// chunk, followed by the rows putting back the legs it removes, so a later chunk's
+    /// refusal leaves them restored (TEAL-868). A replaced plain order is still read back
+    /// before the first put-back. `kept` names each row's held legs, all in one chunk.
     fn add_cancels_and_restores(
         &self,
         job: &mut Job,
         targets: Vec<Target>,
         rows: Vec<(u8, Placement, Order)>,
-        kept: Vec<Option<String>>,
+        kept: Vec<Vec<String>>,
     ) -> Result<(), String> {
+        let (independent, dependent): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .zip(kept)
+            .partition(|(_, legs)| legs.is_empty());
+        Self::push_placements(job, independent.into_iter().map(|(row, _)| row).collect())?;
         let start = job.steps.len();
         Self::add_cancels(job, targets);
         let cancels: Vec<Step> = job.steps.drain(start..).collect();
         let mut reads = Vec::new();
-        if !rows.is_empty() {
+        if !dependent.is_empty() {
             job.replacement_targets = cancels
                 .iter()
                 .filter_map(|step| match &step.effect {
@@ -1482,18 +1492,18 @@ impl Blofin {
                 .collect();
             reads = Self::replaced_reads(&job.replacement_targets);
         }
-        let mut place = |job: &mut Job, rows: Vec<(_, Option<String>)>| {
+        let mut place = |job: &mut Job, rows: Vec<(_, Vec<String>)>| {
             job.steps.extend(reads.drain(..));
             Self::push_placements(job, rows.into_iter().map(|(row, _)| row).collect())
         };
-        let mut rest: Vec<_> = rows.into_iter().zip(kept).collect();
+        let mut rest = dependent;
         for step in cancels {
-            let removes = |leg: &Option<String>| {
-                matches!((&step.effect, leg), (Effect::Cancel(targets), Some(leg))
-                    if targets.iter().any(|t| t.store_ids.contains(leg)))
+            let removes = |legs: &Vec<String>| {
+                matches!(&step.effect, Effect::Cancel(targets)
+                    if legs.iter().any(|leg| targets.iter().any(|t| t.store_ids.contains(leg))))
             };
             let (early, later): (Vec<_>, Vec<_>) =
-                rest.into_iter().partition(|(_, leg)| removes(leg));
+                rest.into_iter().partition(|(_, legs)| removes(legs));
             rest = later;
             job.steps.push_back(step);
             if !early.is_empty() {
@@ -2587,8 +2597,7 @@ impl Blofin {
                         rows.extend(self.placement(cx, opts, None, false)?);
                     }
                     // Combine an existing opposite full-position leg before writing.
-                    let mut cancel_ids = Vec::new();
-                    let mut kept = vec![None; rows.len()];
+                    let mut kept = vec![Vec::new(); rows.len()];
                     for ((family, p, order), kept) in rows.iter_mut().zip(&mut kept) {
                         if *family != 1 || order.amount != 0.0 {
                             continue;
@@ -2620,18 +2629,43 @@ impl Blofin {
                                 opposite,
                                 self.account.sources.get(&opposite.id),
                             ));
-                            cancel_ids.push(opposite.id.clone());
-                            // Two whole-position legs could fall in different cancel chunks,
-                            // and a later chunk's refusal would strand the first (TEAL-868).
-                            if kept.replace(opposite.id.clone()).is_some() {
-                                return Err(format!(
-                                    "BloFin shows more than one whole-position TP/SL for {}, so nothing was sent. Check Open Orders.",
-                                    order.symbol
-                                ));
-                            }
+                            kept.push(opposite.id.clone());
                         }
                     }
-                    let targets = self.cancel_targets(cx, &cancel_ids)?;
+                    // A merge whose held legs fall in different cancel chunks would strand
+                    // the first if a later chunk is refused (TEAL-868). That merge alone is
+                    // refused, its held legs stay, and the command's other orders still go.
+                    let mut refused = Vec::new();
+                    let targets = loop {
+                        let cancel_ids: Vec<String> = kept.iter().flatten().cloned().collect();
+                        let targets = self.cancel_targets(cx, &cancel_ids)?;
+                        let mut chunks = Job::new(command_id, intent);
+                        Self::add_cancels(&mut chunks, targets.clone());
+                        let chunk = |leg: &String| {
+                            chunks.steps.iter().position(|step| {
+                                matches!(&step.effect, Effect::Cancel(targets)
+                                    if targets.iter().any(|t| t.store_ids.contains(leg)))
+                            })
+                        };
+                        let Some(split) = kept
+                            .iter()
+                            .position(|legs| legs.iter().any(|leg| chunk(leg) != chunk(&legs[0])))
+                        else {
+                            break targets;
+                        };
+                        refused.push(rows.remove(split).2.symbol);
+                        kept.remove(split);
+                    };
+                    if !refused.is_empty() {
+                        let message = format!(
+                            "BloFin shows more than one whole-position TP/SL for {}, so that order was not sent. Check Open Orders.",
+                            refused.join(", ")
+                        );
+                        if rows.is_empty() {
+                            return Err(message);
+                        }
+                        job.refused = Some(message);
+                    }
                     self.add_cancels_and_restores(&mut job, targets, rows, kept)?;
                 }
                 Command::CancelOrders { mut ids, .. } => {
@@ -2704,7 +2738,7 @@ impl Blofin {
                                         p.protection.retain_leg(sibling.kind);
                                         p.attach_algo_orders.clear();
                                     }
-                                    kept.extend(rows.iter().map(|_| Some(sibling.id.clone())));
+                                    kept.extend(rows.iter().map(|_| vec![sibling.id.clone()]));
                                     preserved.extend(rows);
                                 }
                             }
@@ -3263,6 +3297,9 @@ impl Blofin {
                 current,
                 unknown("BloFin job ended without its call"),
             );
+        }
+        if let Some(refused) = active.job.refused.take() {
+            return self.end(cx, active, current, VenueError::new(refused));
         }
         self.cleanup_job(cx, &active.job);
         let plan = active.plan.as_ref().expect("a job with calls has a Plan");
