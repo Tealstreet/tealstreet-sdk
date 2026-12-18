@@ -7,6 +7,7 @@ import type {
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import {
+  autoStopAddFloor,
   autoStopBook,
   autoStopOpening,
   autoStopPrice,
@@ -22,7 +23,7 @@ import {
   unknownBracketMessage,
 } from '../../../../packages/script-api-core/src/order/enforcedRisk';
 import { bookOut, buildBook, buildLegacyAutoStopBook, type BookSpec } from './book';
-import { genBook, genCandidate, genLegs } from './generate';
+import { genBook, genCandidate, genLegs, genScene } from './generate';
 
 /** One family: how to draw an input, and what the oracle answers for it. */
 export interface Family {
@@ -116,6 +117,116 @@ const withHostTerms = (rng: Rng, book: BookSpec): BookSpec => {
         }
       : {}),
   };
+};
+
+/** The default, configured floors, and invalid ones the policy reads as the default. */
+const FLOOR_PERCENTS = [undefined, undefined, 0.5, 0.25, 0.75, 1, 1.5, 2, 3.3, 0.1, 5, 0, -1, 100, NaN];
+
+/** The fewest ticks a reference can be for `percent` of it to be a whole number of ticks. */
+const ticksPerWholeFloor = (percent: number) => {
+  let ticks = 1;
+  while (Math.abs(((ticks * percent) / 100) % 1) > 1e-9 && ticks < 10_000) ticks += 1;
+  return ticks;
+};
+
+/**
+ * An add with Auto SL's minimum stop distance live (TEAL-828): an enforced policy, a position on the side and the
+ * default or a configured floor. `grid` sets the reference so the floor lands exactly on a tick, between ticks, or
+ * where `genBook` drew it. Most adds rest near the market, so the floor rather than the deepest entry is the
+ * nearest stop. TEAL-828's short-side case is reference 2.2, tick 0.001 and a 0.5% floor, whose stop is 2.211.
+ * `edge` forces the two floors TEAL-828 moved to the TypeScript's answer: past a learned venue band, and past the
+ * liquidation buffer for a one-lot add that fits its max loss there.
+ */
+const floorDraw = (rng: Rng, edge?: 'band' | 'liquidation') => {
+  const issueCase = edge === undefined && rng.chance(0.08);
+  const side = issueCase ? PositionSide.Short : sideOf(rng);
+  const percent = issueCase ? rng.pick([undefined, 0.5]) : rng.pick(FLOOR_PERCENTS);
+  const effective = percent !== undefined && percent > 0 && percent < 100 ? percent : 0.5;
+  const grid = issueCase ? 'exact' : rng.pick(['exact', 'exact', 'between', 'drawn'] as const);
+  const drawn = genScene(rng);
+  const tick = issueCase ? 0.001 : drawn.tick;
+  const step = ticksPerWholeFloor(effective);
+  const ticks = issueCase ? 2200 : Math.max(1, Math.round(drawn.center / (step * tick))) * step;
+  const reference = (grid === 'between' ? ticks + 1 : ticks) * tick;
+  const market = { ...drawn.market, precision: { ...drawn.market.precision, price: tick } };
+  const scene = { ...drawn, market, tick, center: reference };
+  const entrySide = entrySideOf(side);
+  // mostly a position already under a whole stop, where an add is priced rather than refused for its missing stop
+  const stopped = rng.chance(0.8);
+  const usable = (spec: BookSpec) =>
+    spec.policy.kind === 'enforced' &&
+    spec.positions.some((p) => p.side === side) &&
+    (!stopped ||
+      spec.orders.some(
+        (o) => o.side !== entrySide && o.type === OrderType.StopLoss && o.amount === 0 && o.status === OrderStatus.Open,
+      ));
+  let book = genBook(rng, scene);
+  while (!usable(book)) book = genBook(rng, scene);
+  book = withHostTerms(rng, book);
+  const resting = rng.chance(0.4);
+  const policy = { ...book.policy, ...(percent !== undefined && { minStopDistancePct: percent }) };
+  const loss = side === PositionSide.Long ? -1 : 1;
+  const legs = genLegs(rng, scene, entrySide, reference)
+    .map((leg) =>
+      resting || rng.chance(0.3)
+        ? leg
+        : {
+            ...leg,
+            price: Math.max(tick, Math.round((reference * (1 + (loss * rng.range(-0.2, 0.1)) / 100)) / tick) * tick),
+          },
+    )
+    .map((leg) => (edge === 'liquidation' ? { ...leg, nativeSize: book.lotStep ?? scene.lot } : leg));
+  // a learned band at a fraction of the floor's distance, and a liquidation inside the floor
+  const learnedBps = Math.max(1, Math.floor(effective * 100 * rng.range(0.2, 0.8)));
+  const liquidationPrice = Math.round((reference * (1 + (loss * effective * rng.range(0.3, 0.9)) / 100)) / tick) * tick;
+  const extraEntries = resting ? book.extraEntries : book.extraEntries?.filter((entry) => entry.side !== entrySide);
+  const input = {
+    grid,
+    ...(edge && { edge }),
+    side,
+    book: {
+      ...book,
+      policy,
+      ...(grid !== 'drawn' && { referencePrice: reference }),
+      ...(edge === 'band' && {
+        autoStopMaxAdverseMoveBps: { [side === PositionSide.Long ? 'long' : 'short']: learnedBps },
+      }),
+      orders: resting ? book.orders : book.orders.filter((o) => !isWorkingOpeningOrder(o, entrySide)),
+      extraEntries: extraEntries?.length ? extraEntries : undefined,
+    },
+    legs,
+    options: {
+      ...autoStopOptions(rng, book, side),
+      ...(rng.chance(0.2) ? { candidate: { side: rng.pick([OrderSide.Buy, OrderSide.Sell]) } } : {}),
+      ...(edge === 'liquidation' && { liquidationPrice }),
+    },
+  };
+  return input;
+};
+
+/**
+ * An add the floor caps without lowering the whole lots it admits: a book where the floor caps one large leg to
+ * `k` lots, asked for `k` lots and a fraction. Without the floor it still admits `k` whole lots, so the cap
+ * carries no `minStopDistancePct`. The oracle sizes it; past 200 draws the last draw goes as it is.
+ */
+const keepsWholeLotsDraw = (rng: Rng) => {
+  let input = floorDraw(rng);
+  for (let tries = 0; tries < 200; tries += 1, input = floorDraw(rng)) {
+    const lot = input.book.lotStep;
+    if (lot === undefined || input.legs.length === 0) continue;
+    const built = buildBook(input.book);
+    const leg = { ...input.legs[0], nativeSize: lot * 1e6 };
+    const probe = autoStopOpening(built, input.side, [leg], owned(built, input.options as never));
+    if (probe.kind !== 'price' || probe.minStopDistancePct === undefined) continue;
+    return { ...input, edge: 'keepsWholeLots', legs: [{ ...leg, nativeSize: probe.sentSize + lot * 0.9 }] };
+  }
+  return input;
+};
+
+const floorInput = (rng: Rng) => {
+  if (!rng.chance(0.18)) return floorDraw(rng);
+  const edge = rng.pick(['band', 'liquidation', 'keepsWholeLots'] as const);
+  return edge === 'keepsWholeLots' ? keepsWholeLotsDraw(rng) : floorDraw(rng, edge);
 };
 
 /** A book and a stop on it with the TS's own max-loss price for that stop (`null` when it prices none). */
@@ -396,6 +507,26 @@ export const CORE_FAMILIES: Record<string, Family> = {
     run: ({ book, side, legs, options }: { book: BookSpec; side: PositionSide; legs: never; options: never }) => {
       const built = buildLegacyAutoStopBook(book);
       return autoStopOpening(built, side, legs, owned(built, options));
+    },
+  },
+  // the floor the search starts from and every field of the result, cap attribution and its absence included
+  autoStopOpeningFloor: {
+    cases: 800,
+    input: floorInput,
+    run: ({ book, side, legs, options }: { book: BookSpec; side: PositionSide; legs: never; options: never }) => {
+      const built = buildBook(book);
+      return {
+        floor: autoStopAddFloor(built, side) ?? null,
+        opening: autoStopOpening(built, side, legs, owned(built, options)),
+      };
+    },
+  },
+  autoStopPriceFloor: {
+    cases: 300,
+    input: floorInput,
+    run: ({ book, side, legs, options }: { book: BookSpec; side: PositionSide; legs: never; options: never }) => {
+      const built = buildBook(book);
+      return autoStopPrice(built, side, { ...owned(built, options), candidateLegs: legs });
     },
   },
   decideEntryStopAmend: {
