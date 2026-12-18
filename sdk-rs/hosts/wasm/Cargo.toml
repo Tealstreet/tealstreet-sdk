@@ -8,9 +8,9 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# The Rust algos (chaser, TWAP, exec) on this engine, host-driven: every family and
-# the combined build link them (LOCAL worker algos run on Rust).
-algos = ["dep:safe-cex-algos", "dep:safe-cex-chaser", "dep:safe-cex-algo-twap"]
+# The Rust algos (chaser, TWAP, exec) and enforced risk on this engine, host-driven: every
+# family and the combined build link them (LOCAL worker algos run on Rust; TEAL-836).
+algos = ["dep:safe-cex-algos", "dep:safe-cex-chaser", "dep:safe-cex-algo-twap", "dep:safe-cex-enforced-risk"]
 algos-exec = ["algos", "dep:safe-cex-exec"]
 hosted-operation-proof = ["kraken", "safe-cex-engine/test-support"]
 # Nondefault offline qualification: fixed public fixture credentials only.
@@ -109,6 +109,7 @@ safe-cex-algos = { path = "../../algos/runtime", default-features = false, featu
 safe-cex-chaser = { path = "../../algos/chaser", optional = true }
 safe-cex-algo-twap = { path = "../../algos/twap", optional = true }
 safe-cex-exec = { path = "../../algos/exec", optional = true }
+safe-cex-enforced-risk = { path = "../../algos/enforced-risk", optional = true }
 
 [lints]
 workspace = true

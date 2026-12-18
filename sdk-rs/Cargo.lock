@@ -4655,6 +4655,7 @@ dependencies = [
  "safe-cex-algos",
  "safe-cex-chaser",
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "safe-cex-exec",
  "safe-cex-store-frames",
