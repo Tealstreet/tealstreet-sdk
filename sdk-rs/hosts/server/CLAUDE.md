@@ -636,6 +636,14 @@ about an earlier action and cannot fabricate an action refusal or negative ACK.
 See `docs/plans/callers/delegated-action-frames.md` and the shared synthetic
 `tests/data/delegated-actions-v1.json` contract.
 
+## Automation dispatch (TEAL-656)
+
+`/proof/automation/dispatch` (`src/automation.rs`) runs a router-signed trigger action on an
+existing DELEGATED resident, found by owner and account digest; it never builds or revives one.
+Access is not enough: verify the Ed25519 envelope first. Market, allowlist, size, cap, then the
+enforced-risk interim, in that order; placements use the socket's translator and its receipt
+builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
+
 ## Algo outcome notices
 
 `warning`, `chaser:complete` and `twap:complete` reach every live tab/device

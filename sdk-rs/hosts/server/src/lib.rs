@@ -7,6 +7,7 @@ mod algo_notify;
 pub mod algos;
 pub mod audit;
 pub mod auth;
+pub mod automation;
 pub mod config;
 pub mod delegated;
 #[cfg(test)]

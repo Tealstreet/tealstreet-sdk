@@ -382,7 +382,11 @@ pub(crate) fn action_wire_fingerprint(
         .collect())
 }
 
-fn canonical_value(value: &Value, out: &mut String, depth: usize) -> Result<(), &'static str> {
+pub(crate) fn canonical_value(
+    value: &Value,
+    out: &mut String,
+    depth: usize,
+) -> Result<(), &'static str> {
     if depth > 32 || out.len() > SUBMIT_MAX {
         return Err("not sent: parameters too large");
     }
