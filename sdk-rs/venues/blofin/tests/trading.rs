@@ -3348,7 +3348,12 @@ fn place_orders(h: &mut Harness, orders: Vec<serde_json::Value>) {
 }
 /// Answers every cancel and placement in turn; returns each cancel body's tpslIds.
 fn answer_all(h: &mut Harness) -> Vec<Vec<String>> {
+    answer_requests(h).0
+}
+/// The same, also returning each placement's instId in order.
+fn answer_requests(h: &mut Harness) -> (Vec<Vec<String>>, Vec<String>) {
     let mut cancels = Vec::new();
+    let mut placed = Vec::new();
     for n in 0..100 {
         let Some(index) = h.pending.iter().position(|r| r.url.contains("tpsl")) else {
             let pause = h.actions.iter().rev().find_map(|a| match a {
@@ -3383,6 +3388,7 @@ fn answer_all(h: &mut Harness) -> Vec<Vec<String>> {
             );
             cancels.push(ids);
         } else {
+            placed.push(body["instId"].as_str().unwrap().to_owned());
             h.respond(
                 request,
                 &serde_json::json!({"code":"0","data":{"tpslId":(900 + n).to_string(),"code":"0"}})
@@ -3390,70 +3396,91 @@ fn answer_all(h: &mut Harness) -> Vec<Vec<String>> {
             );
         }
     }
-    cancels
+    (cancels, placed)
 }
 
 /// Two held legs one merge cancels in different chunks: master's chunks are never
-/// repacked, so both chunks are withheld whole with every merge that needs them, and
-/// the command's other orders still go (TEAL-868).
+/// repacked, so they are withheld whole with every merge that needs them. The command's
+/// sized stop still goes, and every ending names the withheld symbols (TEAL-868).
 #[test]
 fn a_merge_split_across_cancel_chunks_withholds_both_chunks() {
-    let mut h = alt_markets(10);
-    for n in 1..10 {
-        held_take_profit(&mut h, n, 300 + n);
+    for sized_refused in [false, true] {
+        let mut h = alt_markets(10);
+        for n in 1..10 {
+            held_take_profit(&mut h, n, 300 + n);
+        }
+        held_take_profit(&mut h, 0, 390);
+        held_take_profit(&mut h, 0, 391);
+        // A sized stop first, then nine single merges; ALT0's merge cancels the 10th and 11th.
+        let mut orders = vec![
+            serde_json::json!({"symbol":"ALT0USDT","type":"stop_market","side":"sell","amount":2,"price":53000}),
+        ];
+        orders.extend((1..10).map(full_stop));
+        orders.push(full_stop(0));
+        place_orders(&mut h, orders);
+        let sized = h.take("order-tpsl");
+        let body: serde_json::Value = serde_json::from_str(sized.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["slTriggerPrice"], "53000");
+        if sized_refused {
+            h.respond(
+                sized,
+                r#"{"code":"102014","msg":"order refused","data":null}"#,
+            );
+        } else {
+            h.respond(sized, r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#);
+        }
+        assert!(answer_all(&mut h).is_empty());
+        assert_eq!(
+            h.requests
+                .iter()
+                .filter(|(_, path)| path.contains("order-tpsl"))
+                .count(),
+            1
+        );
+        for id in [301, 309, 390, 391] {
+            assert!(h.e.store().order(&format!("{id}__take_profit")).is_some());
+        }
+        let symbols: Vec<String> = (1..10).chain([0]).map(|n| format!("ALT{n}USDT")).collect();
+        let withheld = format!(
+            "BloFin shows more than one whole-position TP/SL to merge, so the orders for {} were not sent.",
+            symbols.join(", ")
+        );
+        let message = &h
+            .failures
+            .last()
+            .expect("the withheld merges end the command")
+            .message;
+        // A refused sized stop still carries the withheld symbols beside its own text.
+        if sized_refused {
+            assert!(
+                message.contains(withheld.trim_end_matches('.')),
+                "{message}"
+            );
+            assert!(message.contains("order refused"), "{message}");
+        } else {
+            assert_eq!(*message, format!("{withheld} Check Open Orders."));
+        }
     }
-    held_take_profit(&mut h, 0, 390);
-    held_take_profit(&mut h, 0, 391);
-    // A sized stop first, then nine single merges; ALT0's merge cancels the 10th and 11th.
-    let mut orders = vec![
-        serde_json::json!({"symbol":"ALT0USDT","type":"stop_market","side":"sell","amount":2,"price":53000}),
-    ];
-    orders.extend((1..10).map(full_stop));
-    orders.push(full_stop(0));
-    place_orders(&mut h, orders);
-    let sized: serde_json::Value =
-        serde_json::from_str(h.pending[0].body.as_deref().unwrap()).unwrap();
-    assert_eq!(sized["slTriggerPrice"], "53000");
-    assert!(answer_all(&mut h).is_empty());
-    assert_eq!(
-        h.requests
-            .iter()
-            .filter(|(_, path)| path.contains("order-tpsl"))
-            .count(),
-        1
-    );
-    for id in [301, 309, 390, 391] {
-        assert!(h.e.store().order(&format!("{id}__take_profit")).is_some());
-    }
-    let error = h
-        .failures
-        .last()
-        .expect("the withheld merges end the command");
-    assert!(
-        error.message.contains("more than one whole-position TP/SL"),
-        "{}",
-        error.message
-    );
-    assert!(error.message.contains("ALT9USDT") && error.message.contains("ALT0USDT"));
 }
 
-/// Only the chunks a split merge touches are withheld: an earlier chunk goes as master
-/// sends it, byte for byte, with its put-backs.
+/// A withheld chunk stands for a chunk that failed in master's order: the chunks before
+/// it go as master sends them, byte for byte, with their put-backs, and every later chunk
+/// is withheld too, with each merge that needs it (TEAL-868).
 #[test]
-fn a_split_merge_withholds_only_its_own_chunks() {
-    let mut h = alt_markets(21);
-    for n in 1..21 {
+fn a_split_merge_withholds_every_later_chunk() {
+    let mut h = alt_markets(31);
+    for n in 1..31 {
         held_take_profit(&mut h, n, 300 + n);
     }
     held_take_profit(&mut h, 0, 390);
     held_take_profit(&mut h, 0, 391);
-    // Twenty single merges fill chunks 0 and 1; ALT0's two legs open chunk 2 alone.
+    // cancel_ids: ALT1..19, 390, 391, ALT20..30: chunks [301..310], [311..319, 390],
+    // [391, 320..328], [329, 330]. ALT0 splits chunks 1 and 2; chunk 3 follows them.
     let mut orders: Vec<_> = (1..20).map(full_stop).collect();
     orders.push(full_stop(0));
-    orders.push(full_stop(20));
+    orders.extend((20..31).map(full_stop));
     place_orders(&mut h, orders);
     let cancels = answer_all(&mut h);
-    // cancel_ids: ALT1..19 (19), 390, 391, ALT20: chunks [301..310], [311..319, 390], [391, 320].
     assert_eq!(
         cancels,
         vec![(301..311).map(|id| id.to_string()).collect::<Vec<_>>()]
@@ -3465,9 +3492,209 @@ fn a_split_merge_withholds_only_its_own_chunks() {
             .count(),
         10
     );
-    let error = h.failures.last().unwrap();
-    assert!(error.message.contains("ALT11USDT") && error.message.contains("ALT20USDT"));
-    assert!(!error.message.contains("ALT1USDT,"));
+    for id in [311, 329, 330, 390, 391] {
+        assert!(h.e.store().order(&format!("{id}__take_profit")).is_some());
+    }
+    let symbols: Vec<String> = (11..20)
+        .chain([0])
+        .chain(20..31)
+        .map(|n| format!("ALT{n}USDT"))
+        .collect();
+    assert_eq!(
+        h.failures.last().unwrap().message,
+        format!(
+            "BloFin shows more than one whole-position TP/SL to merge, so the orders for {} were not sent. Check Open Orders.",
+            symbols.join(", ")
+        )
+    );
+}
+
+/// A merge whose held leg an acknowledged chunk already cancelled is still sent when a
+/// later chunk is refused for a changed leg: only put-backs needing an unsent chunk are
+/// dropped, and they are named (TEAL-868).
+#[test]
+fn a_refused_later_chunk_still_sends_put_backs_of_acknowledged_chunks() {
+    for (change, ended) in [
+        ("\"size\":\"3\",\"state\":\"live\"", false),
+        ("\"size\":\"-1\",\"state\":\"canceled\"", true),
+    ] {
+        let mut h = alt_markets(11);
+        for n in 0..11 {
+            held_take_profit(&mut h, n, 300 + n);
+        }
+        // ALT0 is merged twice; chunk 0 holds 300..309 and chunk 1 holds 310.
+        let mut orders: Vec<_> = (0..11).map(full_stop).collect();
+        orders.push(full_stop(0));
+        place_orders(&mut h, orders);
+        let first = h.take("cancel-tpsl");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(first.body.as_deref().unwrap()).unwrap();
+        assert_eq!(rows.len(), 10);
+        let acks: Vec<_> = rows
+            .iter()
+            .map(|row| serde_json::json!({"tpslId":row["tpslId"],"code":"0"}))
+            .collect();
+        h.respond(
+            first,
+            &serde_json::json!({"code":"0","data":acks}).to_string(),
+        );
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"ALT10-USDT","tpslId":"310","side":"sell",{change},"marginMode":"cross","positionSide":"net","tpTriggerPrice":"66000"}}]}}"#
+        ));
+        resume_after(&mut h, 1000.0);
+        let (cancels, placed) = answer_requests(&mut h);
+        assert!(cancels.is_empty(), "ended {ended}");
+        let mut expected: Vec<String> = (0..10).map(|n| format!("ALT{n}-USDT")).collect();
+        expected.push("ALT0-USDT".into());
+        assert_eq!(placed, expected, "ended {ended}");
+        assert_eq!(
+            h.e.store().order("310__take_profit").map(|o| o.status),
+            Some(if ended {
+                safe_cex_engine::model::OrderStatus::Canceled
+            } else {
+                safe_cex_engine::model::OrderStatus::Open
+            })
+        );
+        assert_eq!(
+            h.failures.last().unwrap().message,
+            "BloFin protection changed before cancel; check Open Orders; The orders for ALT10USDT were not sent",
+            "ended {ended}"
+        );
+        // The refused chunk's own row carries why it was not sent.
+        let elements = h.failures.last().unwrap().elements.as_ref().unwrap();
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|row| matches!(&row.result,
+                    safe_cex_engine::write_plan::ElementResult::NotSent { error: Some(error) }
+                        if error.message.starts_with("BloFin protection changed")))
+                .count(),
+            1,
+            "{elements:?}"
+        );
+    }
+}
+
+/// A refused later chunk, or a refused placement, still lets every put-back whose chunk
+/// BloFin acknowledged go; those needing the refused chunk are named (TEAL-868).
+#[test]
+fn a_refused_chunk_or_placement_still_sends_due_put_backs() {
+    for refuse_chunk in [true, false] {
+        let mut h = alt_markets(11);
+        for n in 0..11 {
+            held_take_profit(&mut h, n, 300 + n);
+        }
+        let mut orders: Vec<_> = (0..11).map(full_stop).collect();
+        orders.push(full_stop(0));
+        place_orders(&mut h, orders);
+        let mut placed = Vec::new();
+        let mut cancels = 0;
+        for n in 0..40 {
+            let Some(index) = h.pending.iter().position(|r| r.url.contains("tpsl")) else {
+                let pause = h.actions.iter().rev().find_map(|a| match a {
+                    Action::SetTimer { at_ms, .. } if *at_ms > h.now => Some(*at_ms - h.now),
+                    _ => None,
+                });
+                match pause {
+                    Some(pause) if pause <= 1000.0 => {
+                        resume_after(&mut h, pause);
+                        continue;
+                    }
+                    _ => break,
+                }
+            };
+            let request = h.pending.remove(index);
+            let body: serde_json::Value =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            if request.url.contains("cancel-tpsl") {
+                cancels += 1;
+                let rows: Vec<_> = body
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| serde_json::json!({"tpslId":row["tpslId"],"code":"0"}))
+                    .collect();
+                let reply = if refuse_chunk && cancels == 2 {
+                    r#"{"code":"102015","msg":"cancel refused","data":null}"#.to_owned()
+                } else {
+                    serde_json::json!({"code":"0","data":rows}).to_string()
+                };
+                h.respond(request, &reply);
+            } else {
+                let symbol = body["instId"].as_str().unwrap().to_owned();
+                let reply = if !refuse_chunk && symbol == "ALT10-USDT" {
+                    r#"{"code":"102014","msg":"order refused","data":null}"#.to_owned()
+                } else {
+                    serde_json::json!({"code":"0","data":{"tpslId":(900 + n).to_string(),"code":"0"}})
+                        .to_string()
+                };
+                placed.push(symbol);
+                h.respond(request, &reply);
+            }
+        }
+        assert_eq!(cancels, 2, "chunk refused {refuse_chunk}");
+        let mut expected: Vec<String> = (0..10).map(|n| format!("ALT{n}-USDT")).collect();
+        if !refuse_chunk {
+            expected.push("ALT10-USDT".into());
+        }
+        expected.push("ALT0-USDT".into());
+        assert_eq!(placed, expected, "chunk refused {refuse_chunk}");
+        let message = &h.failures.last().unwrap().message;
+        if refuse_chunk {
+            assert!(message.contains("cancel refused"), "{message}");
+            assert!(
+                message.ends_with("The orders for ALT10USDT were not sent"),
+                "{message}"
+            );
+        } else {
+            assert!(message.contains("order refused"), "{message}");
+            assert!(!message.contains("were not sent"), "{message}");
+        }
+    }
+}
+
+/// Cancel chunks go in master's order: a chunk no placement waits on never overtakes an
+/// earlier one, so a refused first chunk leaves the later target in place (TEAL-868).
+#[test]
+fn a_later_cancel_chunk_never_overtakes_an_earlier_one() {
+    let mut h = alt_markets(1);
+    for id in 100..110 {
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}}]}}"#
+        ));
+    }
+    held_take_profit(&mut h, 0, 120);
+    let mut ids: Vec<String> = (100..110).map(|id| format!("{id}__take_profit")).collect();
+    ids.push("120__take_profit".into());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders { command: 7, ids }),
+    );
+    h.collect();
+    let first = h.take("cancel-tpsl");
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(first.body.as_deref().unwrap()).unwrap();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows[0]["tpslId"], "100");
+    h.respond(
+        first,
+        r#"{"code":"102015","msg":"cancel refused","data":null}"#,
+    );
+    // Nothing was cancelled, so the unsent put-backs are not named.
+    let message = &h.failures.last().unwrap().message;
+    assert!(!message.contains("were not sent"), "{message}");
+    assert_eq!(
+        h.requests
+            .iter()
+            .filter(|(_, path)| path.contains("cancel-tpsl"))
+            .count(),
+        1
+    );
+    assert!(
+        h.e.store()
+            .order("120__take_profit")
+            .is_some_and(|o| o.status == safe_cex_engine::model::OrderStatus::Open)
+    );
 }
 
 /// Chunk membership is BloFin's real one, after a repeated held target is sent once:
@@ -3641,6 +3868,66 @@ fn a_command_of_only_a_split_merge_sends_nothing() {
             .all(|(method, _)| *method == safe_cex_engine::Method::Get)
     );
     let error = h.failures.last().unwrap();
-    assert!(error.message.contains("more than one whole-position TP/SL"));
+    assert_eq!(
+        error.message,
+        "BloFin shows more than one whole-position TP/SL to merge, so the orders for BTCUSDT were not sent. Check Open Orders."
+    );
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+}
+
+/// A put-back waits for every chunk up to its own: here an earlier chunk with nothing to
+/// put back still goes first, in master's chunk order (TEAL-868).
+#[test]
+fn a_put_back_waits_for_every_earlier_chunk() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    for id in 200..210 {
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","state":"live"}}]}}"#
+        ));
+    }
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"100","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+    let mut ids: Vec<String> = (200..210).map(|id| format!("{id}__take_profit")).collect();
+    ids.push("100__take_profit".into());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders { command: 7, ids }),
+    );
+    h.collect();
+    let mut paths = Vec::new();
+    for _ in 0..3 {
+        let request = h.pending.remove(0);
+        let path = request
+            .url
+            .split('?')
+            .next()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let reply = if path == "cancel-tpsl" {
+            let rows: Vec<_> = body
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| serde_json::json!({"tpslId":row["tpslId"],"code":"0"}))
+                .collect();
+            paths.push(format!("{path}:{}", rows.len()));
+            serde_json::json!({"code":"0","data":rows}).to_string()
+        } else {
+            assert_eq!(body["slTriggerPrice"], "55000");
+            paths.push(path);
+            r#"{"code":"0","data":{"tpslId":"300","code":"0"}}"#.to_owned()
+        };
+        h.respond(request, &reply);
+        if paths.len() < 3 {
+            resume_after(&mut h, 1000.0);
+        }
+    }
+    assert_eq!(paths, ["cancel-tpsl:10", "cancel-tpsl:1", "order-tpsl"]);
+    assert!(h.failures.is_empty(), "{:?}", h.failures.last());
 }

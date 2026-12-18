@@ -170,14 +170,22 @@ the cancel is refused before it is sent (TEAL-868). A row that already ended kee
 status when the cancel is issued, so the check sees it. Each cancel chunk checks the
 legs it and the chunks still queued remove; an earlier chunk's legs already read
 cancelled. Each chunk's put-backs go right after it, before the next chunk, so a later
-chunk's refusal or failure leaves the earlier legs restored. Placements keep master's
-order: a chunk goes just before the first placement that puts its legs back, and chunks
-no placement waits on still go first, followed by the read-back of a replaced plain
-order, so that read completes before any protection is removed. Cancel bodies stay
-master's byte for byte. When a full-position merge's held opposite legs fall in
-different cancel chunks, every chunk it touches is withheld whole, with each merge that
-needs one of those chunks; the command's other orders still go, and it then fails
-naming the withheld symbols.
+chunk's refusal or failure leaves the earlier legs restored. Cancel chunks go in
+master's order and placements in master's order, interleaved: a placement goes once
+every chunk up to the one whose legs it puts back has gone, and a chunk never overtakes
+an earlier one. A replaced plain order's read-back follows its cancel, before any
+put-back. Cancel bodies stay master's byte for byte. When a full-position merge's held
+opposite legs fall in different cancel chunks, its first chunk is treated like a chunk
+that failed in master's order: the chunks before it go as master sends them, it and
+every later chunk are withheld whole, with each merge that needs one of them, and
+placements that put no held leg back still go. Every ending of the command then names
+the withheld symbols, beside any venue error; when only withheld work remains, nothing
+is sent. When the command stops early (a later chunk's kept leg changed, or BloFin
+refuses a chunk or a placement outright), every queued put-back whose held legs BloFin
+already acknowledged cancelling still goes, as master sends it; only put-backs needing
+an unsent chunk are dropped, and the failure names their symbols. A changed leg is
+caught before a later chunk is issued, while the Plan can still carry those put-backs;
+the release check stays as the backstop.
 
 This fencing and ordering keep a two-part invariant against the master it replaced
 (TEAL-868): every request is one master plans and sends on its success path for the

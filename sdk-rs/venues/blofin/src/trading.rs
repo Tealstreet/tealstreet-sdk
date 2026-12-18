@@ -220,9 +220,17 @@ struct Job {
     /// The protection a cancel removes with its tpsl order and puts back: the
     /// cancel goes only while each still reads as planned (TEAL-868).
     kept_protection: Vec<KeptProtection>,
-    /// A merge refused at planning while the command's other orders go: the
-    /// command ends with it once they are done.
+    /// Merges withheld at planning while the command's other orders go: every
+    /// terminal of the command leads with it.
     refused: Option<String>,
+    /// Put-backs by client order id, with the held legs whose cancel they follow.
+    put_backs: HashMap<String, Vec<String>>,
+    /// Held legs whose cancel BloFin acknowledged.
+    acked: HashSet<String>,
+    /// Why the command stopped while acknowledged put-backs still go (TEAL-868).
+    stopped: Option<VenueError>,
+    /// Symbols of put-backs dropped when the command stopped.
+    skipped: Vec<String>,
     /// The original placed again, unchanged, once its replacement is refused.
     restore: VecDeque<Step>,
     /// The put-back is under way: the replacement was refused.
@@ -864,9 +872,9 @@ impl Job {
         self.pending_write = None;
     }
 
-    fn failure(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) -> VenueError {
+    fn settle_pending(&mut self, error: &VenueError) {
         if let Some((index, count)) = self.pending_write.take() {
-            let result = if definite_refusal(&error) {
+            let result = if definite_refusal(error) {
                 ElementResult::NotSent {
                     error: Some(Box::new(error.clone())),
                 }
@@ -877,6 +885,9 @@ impl Job {
             };
             self.settle_write(Some(index), vec![result; count]);
         }
+    }
+    fn failure(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) -> VenueError {
+        self.settle_pending(&error);
         let mut error = self
             .writes
             .as_ref()
@@ -893,6 +904,63 @@ impl Job {
             self.report.emit(cx, self.command, &error, &self.ids);
         }
         error
+    }
+
+    /// A held leg this cancel or a queued one removes and puts back no longer reads as
+    /// planned (TEAL-868). An earlier chunk's legs already read cancelled; they are done.
+    fn protection_changed(
+        &self,
+        targets: &[Target],
+        store: &safe_cex_engine::Store,
+        sources: &HashMap<String, account::Source>,
+    ) -> bool {
+        let queued = self.steps.iter().filter_map(|step| match &step.effect {
+            Effect::Cancel(targets) => Some(targets),
+            _ => None,
+        });
+        let removing: Vec<&Target> = targets.iter().chain(queued.flatten()).collect();
+        self.kept_protection.iter().any(|kept| {
+            removing
+                .iter()
+                .any(|target| target.store_ids.contains(&kept.order.id))
+                && !kept.holds(store, sources)
+        })
+    }
+    /// A queued put-back every one of whose held legs BloFin acknowledged cancelling.
+    fn put_back_due(&self, step: &Step) -> bool {
+        step.is_place()
+            && !step.receipts.is_empty()
+            && step.receipts.iter().all(|receipt| {
+                self.put_backs
+                    .get(&receipt.identity)
+                    .is_some_and(|legs| legs.iter().all(|leg| self.acked.contains(leg)))
+            })
+    }
+    /// Stops the command but still sends each put-back whose cancel BloFin acknowledged,
+    /// as master would; the rest are dropped and named (TEAL-868). False when none is due.
+    fn salvage(&mut self, error: &VenueError) -> bool {
+        if self.restoring || !self.steps.iter().any(|step| self.put_back_due(step)) {
+            return false;
+        }
+        let (due, dropped): (VecDeque<Step>, VecDeque<Step>) = std::mem::take(&mut self.steps)
+            .into_iter()
+            .partition(|step| self.put_back_due(step));
+        for step in &dropped {
+            self.skip(step);
+        }
+        self.steps = due;
+        self.stopped.get_or_insert_with(|| error.clone());
+        true
+    }
+    /// Names an unsent put-back's symbol once.
+    fn skip(&mut self, step: &Step) {
+        for receipt in &step.receipts {
+            if self.put_backs.contains_key(&receipt.identity)
+                && !self.skipped.contains(&receipt.symbol)
+            {
+                self.skipped.push(receipt.symbol.clone());
+            }
+        }
     }
 
     fn new(command: CommandId, intent: Intent) -> Self {
@@ -916,6 +984,10 @@ impl Job {
             guard: None,
             kept_protection: Vec::new(),
             refused: None,
+            put_backs: HashMap::new(),
+            acked: HashSet::new(),
+            stopped: None,
+            skipped: Vec::new(),
             restore: VecDeque::new(),
             restoring: false,
             verify_reads: 0,
@@ -1461,11 +1533,11 @@ impl Blofin {
             })
             .collect()
     }
-    /// Master's cancels and placements, in master's placement order, except that a cancel
-    /// chunk whose legs a placement puts back goes just before the first such placement,
-    /// so a later chunk's refusal leaves earlier put-backs in place (TEAL-868). Chunks no
-    /// placement waits on still go first, then the read-back of a replaced plain order.
-    /// `kept` names each row's held legs; `withheld` chunks are not sent at all.
+    /// Master's cancels in master's chunk order and master's placements in master's order,
+    /// interleaved: a placement goes once every chunk up to the one whose legs it puts back
+    /// has gone, so a later chunk's refusal leaves earlier put-backs in place (TEAL-868). A
+    /// replaced plain order's read-back follows its cancel, before any put-back. `kept` names
+    /// each row's held legs; `withheld` chunks are not sent at all.
     fn add_cancels_and_restores(
         &self,
         job: &mut Job,
@@ -1476,42 +1548,56 @@ impl Blofin {
     ) -> Result<(), String> {
         let start = job.steps.len();
         Self::add_cancels(job, targets);
-        let mut chunks: Vec<Option<Step>> = job
+        let mut chunks: VecDeque<(usize, Step)> = job
             .steps
             .drain(start..)
             .enumerate()
-            .map(|(index, step)| (!withheld.contains(&index)).then_some(step))
+            .filter(|(index, _)| !withheld.contains(index))
             .collect();
+        let chunk_of = |leg: &String| {
+            chunks.iter().find_map(|(index, step)| {
+                matches!(&step.effect, Effect::Cancel(targets)
+                    if targets.iter().any(|t| t.store_ids.contains(leg)))
+                .then_some(*index)
+            })
+        };
+        // A merge's first held leg names its chunk: one whose legs span chunks is withheld.
         let needs: Vec<Option<usize>> = kept
             .iter()
-            .map(|legs| {
-                let leg = legs.first()?;
-                chunks.iter().position(|step| {
-                    matches!(step, Some(Step { effect: Effect::Cancel(targets), .. })
-                        if targets.iter().any(|t| t.store_ids.contains(leg)))
-                })
-            })
+            .map(|legs| legs.first().and_then(chunk_of))
             .collect();
-        let sent: Vec<Target> = chunks
+        let plain = chunks
             .iter()
-            .flatten()
-            .filter_map(|step| match &step.effect {
-                Effect::Cancel(targets) => Some(targets.clone()),
-                _ => None,
+            .filter(|(_, step)| {
+                matches!(&step.effect, Effect::Cancel(targets) if targets.iter().any(|t| t.family == 0))
             })
-            .flatten()
-            .collect();
-        for (index, chunk) in chunks.iter_mut().enumerate() {
-            if !needs.contains(&Some(index))
-                && let Some(step) = chunk.take()
-            {
+            .map(|(index, _)| *index)
+            .max();
+        let send_through = |job: &mut Job, chunks: &mut VecDeque<(usize, Step)>, last: usize| {
+            while let Some((_, step)) = chunks.pop_front_if(|(index, _)| *index <= last) {
                 job.steps.push_back(step);
             }
-        }
+        };
         if !rows.is_empty() {
-            job.replacement_targets = sent;
+            job.replacement_targets = chunks
+                .iter()
+                .filter_map(|(_, step)| match &step.effect {
+                    Effect::Cancel(targets) => Some(targets.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            if let Some(plain) = plain {
+                send_through(job, &mut chunks, plain);
+            }
             let reads = Self::replaced_reads(&job.replacement_targets);
             job.steps.extend(reads);
+        }
+        for ((_, placement, _), legs) in rows.iter().zip(&kept) {
+            if !legs.is_empty() {
+                job.put_backs
+                    .insert(placement.client_order_id.clone(), legs.clone());
+            }
         }
         let (normal, special): (Vec<_>, Vec<_>) = rows
             .into_iter()
@@ -1519,11 +1605,12 @@ impl Blofin {
             .partition(|((family, ..), _)| *family == 0);
         Self::push_placements(job, normal.into_iter().map(|(row, _)| row).collect())?;
         for (row, need) in special {
-            if let Some(step) = need.and_then(|index| chunks[index].take()) {
-                job.steps.push_back(step);
+            if let Some(need) = need {
+                send_through(job, &mut chunks, need);
             }
             Self::push_placements(job, vec![row])?;
         }
+        job.steps.extend(chunks.into_iter().map(|(_, step)| step));
         Ok(())
     }
     fn push_placements(job: &mut Job, rows: Vec<(u8, Placement, Order)>) -> Result<(), String> {
@@ -1837,26 +1924,11 @@ impl Blofin {
         else {
             return Ok(());
         };
-        // A leg this cancel or a queued one removes and puts back goes only as planned
-        // (TEAL-868). An earlier chunk's legs already read cancelled; they are done.
-        let queued = active
+        if active
             .job
-            .steps
-            .iter()
-            .filter_map(|step| match &step.effect {
-                Effect::Cancel(targets) => Some(targets),
-                _ => None,
-            });
-        let removing: Vec<&Target> = targets.iter().chain(queued.flatten()).collect();
-        if active.job.kept_protection.iter().any(|kept| {
-            removing
-                .iter()
-                .any(|target| target.store_ids.contains(&kept.order.id))
-                && !kept.holds(store, &self.account.sources)
-        }) {
-            return Err(VenueError::new(
-                "BloFin protection changed before cancel; check Open Orders",
-            ));
+            .protection_changed(targets, store, &self.account.sources)
+        {
+            return Err(VenueError::new(PROTECTION_CHANGED));
         }
         match &active.job.guard {
             Some(guard) => guard.validate(store, release.time.raw_ms),
@@ -2648,8 +2720,8 @@ impl Blofin {
                     }
                     // A merge whose held legs fall in different cancel chunks would strand the
                     // first if a later one is refused (TEAL-868). Master's chunks stay byte for
-                    // byte: each chunk such a merge touches is withheld whole, with every merge
-                    // that needs one of them. The command's other orders still go.
+                    // byte: from the first chunk such a merge touches, every chunk is withheld whole.
+                    // Placements that put no held leg back still go.
                     let cancel_ids: Vec<String> = kept.iter().flatten().cloned().collect();
                     let targets = self.cancel_targets(cx, &cancel_ids)?;
                     let mut chunks = Job::new(command_id, intent);
@@ -2664,31 +2736,35 @@ impl Blofin {
                             })
                             .collect()
                     };
+                    // A withheld chunk stands for a chunk that failed in master's order: every
+                    // later chunk is withheld too, with each merge that needs one of them.
                     let withheld: HashSet<usize> = kept
                         .iter()
                         .map(touched)
                         .filter(|chunks| chunks.len() > 1)
                         .flatten()
-                        .collect();
+                        .min()
+                        .map_or_else(HashSet::new, |first| (first..chunks.steps.len()).collect());
                     let mut refused = Vec::new();
                     let mut sent_rows = Vec::new();
                     let mut sent_kept = Vec::new();
                     for (row, legs) in rows.into_iter().zip(kept) {
                         if touched(&legs).iter().any(|c| withheld.contains(c)) {
-                            refused.push(row.2.symbol);
+                            if !refused.contains(&row.2.symbol) {
+                                refused.push(row.2.symbol);
+                            }
                         } else {
                             sent_rows.push(row);
                             sent_kept.push(legs);
                         }
                     }
                     if !refused.is_empty() {
-                        refused.dedup();
                         let message = format!(
-                            "BloFin shows more than one whole-position TP/SL to merge, so the orders for {} were not sent. Check Open Orders.",
+                            "BloFin shows more than one whole-position TP/SL to merge, so the orders for {} were not sent.",
                             refused.join(", ")
                         );
                         if sent_rows.is_empty() {
-                            return Err(message);
+                            return Err(format!("{message} Check Open Orders."));
                         }
                         job.refused = Some(message);
                     }
@@ -3010,9 +3086,31 @@ impl Blofin {
             At::Data(slot, context) => Some((*slot, *context)),
             _ => None,
         };
-        let Some(step) = active.job.steps.pop_front() else {
+        let Some(mut step) = active.job.steps.pop_front() else {
             return self.finish(cx, active, current);
         };
+        // A later chunk whose held legs changed is refused here, while the acknowledged
+        // chunks' put-backs can still go on this Plan; the release check backs it up.
+        if let Effect::Cancel(targets) = &step.effect
+            && !matches!(at, At::Entry)
+            && active
+                .job
+                .protection_changed(targets, cx.store, &self.account.sources)
+        {
+            let error = not_sent(PROTECTION_CHANGED);
+            if active.job.salvage(&error) {
+                active.job.settle_write(
+                    step.write_index,
+                    vec![
+                        ElementResult::NotSent {
+                            error: Some(Box::new(error)),
+                        };
+                        step.element_count()
+                    ],
+                );
+                step = active.job.steps.pop_front().expect("a due put-back");
+            }
+        }
         if matches!(step.effect, Effect::Place { .. } | Effect::Verify(_))
             && active.job.replacement_targets.iter().any(|target| {
                 self.filled_native(&target.id) > target.filled_native
@@ -3264,10 +3362,13 @@ impl Blofin {
                 (!unknown).then_some(safe_cex_engine::error::Protection::Unprotected);
             error.presents = true;
         }
-        let error = active.job.failure(cx, error);
+        let mut error = active.job.failure(cx, error);
         self.cleanup_job(cx, &active.job);
         match &active.plan {
             None => {
+                if let Some(refused) = &active.job.refused {
+                    error.message = format!("{} {refused}", error.message);
+                }
                 let failed = cx.fail_preflight(&active.preflight, error);
                 debug_assert!(failed.is_ok(), "Preflight terminal stranded");
             }
@@ -3304,9 +3405,28 @@ impl Blofin {
                         safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, unknown)
                     })
                     .or(order_gone);
-                let failed = match &stop_gone {
-                    Some(note) => cx.fail_plan_noted(plan, error, note),
-                    None => cx.fail_plan(plan, error),
+                // A put-back whose cancel never went is named once anything was cancelled.
+                let unsent: Vec<Step> = active.job.steps.drain(..).collect();
+                for step in &unsent {
+                    active.job.skip(step);
+                }
+                let skipped = (!active.job.acked.is_empty() && !active.job.skipped.is_empty())
+                    .then(|| {
+                        format!(
+                            "The orders for {} were not sent.",
+                            active.job.skipped.join(", ")
+                        )
+                    });
+                // The terminal is projected from the journal: withheld merges ride its note.
+                let note: Vec<String> = stop_gone
+                    .into_iter()
+                    .chain(active.job.refused.clone())
+                    .chain(skipped)
+                    .collect();
+                let failed = if note.is_empty() {
+                    cx.fail_plan(plan, error)
+                } else {
+                    cx.fail_plan_noted(plan, error, &note.join(" "))
                 };
                 debug_assert!(failed.is_ok(), "Plan terminal stranded");
                 if active.job.join {
@@ -3322,6 +3442,9 @@ impl Blofin {
         mut active: Active,
         current: Option<(&Slot, &Context)>,
     ) {
+        if let Some(error) = active.job.stopped.take() {
+            return self.end(cx, active, current, error);
+        }
         // A final Unknown needs the venue's indexed failure terminal; done_plan
         // would otherwise seal directly without its logical outcome rows.
         if active.job.has_unknown() {
@@ -3333,7 +3456,8 @@ impl Blofin {
             );
         }
         if let Some(refused) = active.job.refused.take() {
-            return self.end(cx, active, current, VenueError::new(refused));
+            let error = VenueError::new(format!("{refused} Check Open Orders."));
+            return self.end(cx, active, current, error);
         }
         self.cleanup_job(cx, &active.job);
         let plan = active.plan.as_ref().expect("a job with calls has a Plan");
@@ -3776,8 +3900,17 @@ impl Blofin {
                 active.job.restoring = true;
                 return self.drive(cx, active, At::Data(&request.slot, &request.context));
             }
-            active.job.report.answered(response.status);
-            return self.end(cx, active, current, error);
+            // A definite refusal still lets the acknowledged chunks' put-backs go (TEAL-868).
+            if !(definite_refusal(&error) && active.job.salvage(&error)) {
+                active.job.report.answered(response.status);
+                return self.end(cx, active, current, error);
+            }
+            active.job.settle_pending(&error);
+        } else if let Effect::Cancel(targets) = &request.step.effect {
+            let legs = targets
+                .iter()
+                .flat_map(|target| target.store_ids.iter().cloned());
+            active.job.acked.extend(legs);
         }
         if active.job.has_unknown() {
             // An ignored native row: the journal's Unknown terminal reports this answer.
@@ -4669,6 +4802,7 @@ fn unknown(message: impl Into<String>) -> VenueError {
 }
 
 /// Refused before any request was sent.
+const PROTECTION_CHANGED: &str = "BloFin protection changed before cancel; check Open Orders";
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::NotSent)
 }
