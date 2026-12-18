@@ -131,9 +131,12 @@ impl Statement {
     }
 
     pub fn current_at(&self, now_ms: u64, lifetime_ms: u64) -> bool {
-        now_ms
-            .checked_sub(self.issued_at_ms)
-            .is_some_and(|age| age <= lifetime_ms)
+        self.current_within(now_ms, lifetime_ms, 0)
+    }
+    /// As `current_at`, for a clock that may trail the issuer's by up to `ahead_ms`.
+    pub fn current_within(&self, now_ms: u64, lifetime_ms: u64, ahead_ms: u64) -> bool {
+        self.issued_at_ms <= now_ms.saturating_add(ahead_ms)
+            && now_ms.saturating_sub(self.issued_at_ms) <= lifetime_ms
     }
     /// Length-delimited attempt followed by fixed-width binary fields.
     pub fn digest(&self) -> [u8; 32] {

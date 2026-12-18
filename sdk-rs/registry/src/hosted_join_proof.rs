@@ -9,6 +9,9 @@ use safe_cex_engine::signing::{
 };
 
 const MAX_AGE_MS: u64 = 15_000;
+// The page clock ignores drift under 1 s, so a fresh challenge can read as issued
+// in the future. The issuing server enforces its own deadline (TEAL-842).
+const MAX_AHEAD_MS: u64 = 5_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 pub struct Account {
@@ -75,7 +78,11 @@ impl Account {
         entropy: &[u8; 32],
     ) -> Result<(SignRequest, Pending), SignError> {
         let request = Request::from_json(raw)?;
-        if request.venue() != self.venue || !request.statement().current_at(now_ms, MAX_AGE_MS) {
+        if request.venue() != self.venue
+            || !request
+                .statement()
+                .current_within(now_ms, MAX_AGE_MS, MAX_AHEAD_MS)
+        {
             return Err(SignError::InvalidRequest);
         }
         let issued = request.statement().issued_at_ms();
@@ -111,5 +118,49 @@ impl Pending {
             return Err(SignError::InvalidResult);
         }
         Response::signed(&self.id, self.family, &result.values[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safe_cex_crypto::admission::Statement;
+    use safe_cex_engine::signing::Identity;
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn challenge() -> (Account, String) {
+        let ids = Identities {
+            primary: Some(Identity::new(
+                KeyRef("public".into()),
+                Some(KeyRef("signing".into())),
+            )),
+            secondary: None,
+        };
+        let options = serde_json::from_str("{}").unwrap();
+        let account = Account::capture("hyperliquid", &ids, &options).unwrap();
+        let statement = Statement::new("attempt", [1; 32], [2; 32], NOW).unwrap();
+        let request =
+            Request::new("id", Venue::Hyperliquid, "account", "instance", statement).unwrap();
+        (account, serde_json::to_string(&request).unwrap())
+    }
+
+    #[test]
+    fn join_proof_tolerates_a_device_clock_behind_the_issuer() {
+        let (account, raw) = challenge();
+        // TEAL-842: a page clock 600 ms behind refused every fresh challenge.
+        assert!(account.prepare(&raw, NOW - 600, &[9; 32]).is_ok());
+        assert!(account.prepare(&raw, NOW - MAX_AHEAD_MS, &[9; 32]).is_ok());
+        assert!(
+            account
+                .prepare(&raw, NOW - MAX_AHEAD_MS - 1, &[9; 32])
+                .is_err()
+        );
+        assert!(account.prepare(&raw, NOW + MAX_AGE_MS, &[9; 32]).is_ok());
+        assert!(
+            account
+                .prepare(&raw, NOW + MAX_AGE_MS + 1, &[9; 32])
+                .is_err()
+        );
     }
 }
