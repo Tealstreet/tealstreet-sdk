@@ -3,6 +3,7 @@
 // an OUT venue is refused by name before any import.
 import { betaVenueFamily } from './beta-venues.mjs';
 import { familyLoader } from './family-loader.mjs';
+export { loadPlannedStopPolicy } from './planned-stop-policy.mjs';
 
 function importFamily(family) {
   switch (family) {

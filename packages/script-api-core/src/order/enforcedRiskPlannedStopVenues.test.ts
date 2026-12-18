@@ -15,11 +15,13 @@ describe('the stop the gate names rides a resting entry only where TEAL-478 meas
         .map((kind) => `${venue}:${kind}`),
     ).sort();
     expect(admitted).toEqual(
-      ['bitunix', 'blofin', 'hyperliquid', 'kucoin', 'lighter', 'mexc'].map((venue) => `${venue}:limit`),
+      ['bitunix', 'blofin', 'bybit', 'bybitinverse', 'hyperliquid', 'kucoin', 'lighter', 'mexc'].map(
+        (venue) => `${venue}:limit`,
+      ),
     );
   });
 
-  it.each(['bybit', 'bybitinverse', 'phemex', 'hyrotrader', 'bitget', 'apexomni', 'binance', 'okx'])(
+  it.each(['bybitdemo', 'phemex', 'hyrotrader', 'bitget', 'apexomni', 'binance', 'okx'])(
     '%s is not admitted',
     (venue) => {
       expect(attachesStopOnResting(venue, false)).toBe(false);

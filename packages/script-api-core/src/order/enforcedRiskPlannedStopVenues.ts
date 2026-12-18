@@ -30,10 +30,14 @@ const ATTACHED_STOP_ON_RESTING: Readonly<Partial<Record<ExchangeName, RestingKin
   // 2026-12-09 (limit entries, OTO): DOGE 250@0.043501 + 250@0.045479 left two stop children. A limit with legs
   // is never split (the SDK refuses it). Lighter market entries are split brackets, but a market never rests.
   lighter: { limit: true, trigger: false },
+  // 2026-12-09, with SDK #4178 (`tpslMode: Partial`): DOGEUSDT 150@0.044 + 150@0.046 left two `PartialStopLoss`,
+  // 150 each; BTCUSD 5+5 alike. Every engine that sends Bybit orders carries #4178 (2026-12-13): the wasm pin
+  // (2c8ef720; live 53d9ff48), both hosted boxes (sdk-53d9ff48), and mobile, whose DELEGATED writes go through them.
+  bybit: { limit: true, trigger: false },
+  bybitinverse: { limit: true, trigger: false },
   // Not listed: phemex, hyrotrader, woo, orderly (position-scoped); backpack limits and the split-bracket venues
   // (not atomic); bitget (classic accounts untested); apexomni (the SDK's open-orders read misses its attached
-  // stops); bybit/bybitinverse until the NX wasm pin, the hosted box and mobile carry SDK #4178 (`tpslMode: Partial`;
-  // without it one Full stop covers the position); bybitdemo, lighter-robinhood and every venue with no live test.
+  // stops); bybitdemo, lighter-robinhood and every venue with no live test.
 };
 
 /** Whether the host may send the gate's named stop attached to a resting opening order (the book's `attachedStopOnResting`). */

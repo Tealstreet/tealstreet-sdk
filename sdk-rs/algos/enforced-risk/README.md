@@ -4,9 +4,12 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 (TEAL-657, `docs/plans/REALTIME_EVENTS_v1.md` §14–15 in the monorepo). It is pure
 (no clock, threads or I/O: callers pass `now`), builds for wasm32, and reaches
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
-policy book from an `AlgoStore`). Nothing calls it yet. Wiring it into the venue
-wasm, switching the resident maintainer to it and deleting the TypeScript happen
-in later TEAL-657 rows.
+policy book from an `AlgoStore`). The web's planned-stop host uses
+`WasmPlannedStops` from the standalone `planned_stop_policy` wasm for hold decisions,
+resting-entry capabilities and page state. The browser loads the policy independently
+of venue engines. Its files are carried and hash-pinned with the Bybit family.
+The host applies effects to settings and notifications.
+The full risk gate and resident maintainer cutovers remain later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                      |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -15,6 +18,7 @@ in later TEAL-657 rows.
 | `settings.rs`, `currency.rs`, `walk.rs`, `messages.rs`, `attached_legs.rs`, `venues.rs` | the matching `enforcedRisk*.ts` / `riskCurrency.ts` leaves                                               |
 | `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
+| `host/planned_stops.rs`                                                                 | the web host's `enforcedRiskPlannedStops.ts` and `holdStopAsPlanned` (TEAL-465)                          |
 
 `decide_stop_edit` and `decide_opening_amend` judge captured stop terms and resting-entry amends.
 Both preserve the TypeScript decisions, including snap prices, capped sizes, cancellation advice

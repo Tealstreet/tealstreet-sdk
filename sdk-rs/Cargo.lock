@@ -4104,6 +4104,7 @@ dependencies = [
  "safe-cex-num",
  "serde",
  "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]
