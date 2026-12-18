@@ -400,6 +400,86 @@ fn a_merged_full_leg_sends_only_a_recognised_source() {
     }
 }
 
+/// An unrecognised per-leg source is never carried forward by a row that omits it, nor
+/// sent back when the held full leg merges: it goes out as last.
+#[test]
+fn an_unrecognised_leg_source_merges_on_last() {
+    for (held, held_type, placed, placed_price, field, omitted) in [
+        (
+            "tp",
+            "tpTriggerPriceType",
+            "stop_market",
+            55000,
+            "tpTriggerPriceType",
+            true,
+        ),
+        (
+            "sl",
+            "slTriggerPriceType",
+            "take_profit_market",
+            65000,
+            "slTriggerPriceType",
+            true,
+        ),
+        (
+            "tp",
+            "tpTriggerPriceType",
+            "stop_market",
+            55000,
+            "tpTriggerPriceType",
+            false,
+        ),
+        (
+            "sl",
+            "slTriggerPriceType",
+            "take_profit_market",
+            65000,
+            "slTriggerPriceType",
+            false,
+        ),
+    ] {
+        let price = if held == "tp" { 65000 } else { 55000 };
+        let frame = |source: &str| {
+            format!(
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","{held}TriggerPrice":"{price}","{held}OrderPrice":"-1"{source},"state":"live"}}]}}"#
+            )
+        };
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(&frame(&format!(r#","{held_type}":"market""#)));
+        if omitted {
+            h.ws(&frame(""));
+        }
+        h.requests.clear();
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"{placed}","side":"sell","amount":0,"price":{placed_price}}}]"#
+            ),
+        );
+        h.reply(
+            "cancel-tpsl",
+            r#"{"code":"0","data":[{"tpslId":"91","code":"0","msg":null}]}"#,
+        );
+        if let Some((timer, at)) = h.actions.iter().rev().find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms > h.now => Some((*timer, *at_ms)),
+            _ => None,
+        }) {
+            h.handle(at, Event::TimerFired { timer });
+            h.collect();
+        }
+        let request = h.take("order-tpsl");
+        let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            body[format!("{held}TriggerPrice")],
+            price.to_string(),
+            "{held} {omitted}: {body}"
+        );
+        assert_eq!(body[field], "last", "{held} {omitted}: {body}");
+    }
+}
+
 /// TEAL-755 moves only stops to mark: a conditional entry's take-profit stays on last.
 #[test]
 fn conditional_entry_take_profit_stays_on_last() {

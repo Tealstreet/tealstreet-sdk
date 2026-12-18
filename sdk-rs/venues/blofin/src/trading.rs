@@ -399,10 +399,10 @@ impl Protection {
             }
         });
         let execution = if execution == 0.0 { -1.0 } else { execution };
-        let reference = if reference.is_empty() {
-            "last"
-        } else {
-            reference
+        // Only a source BloFin accepts goes back; master sent last for any other.
+        let reference = match reference {
+            "last" | "mark" | "index" => reference,
+            _ => "last",
         };
         if order.kind == OrderType::StopLoss {
             self.sl_trigger_price = Some(num::format(order.price));
@@ -1907,24 +1907,26 @@ impl Blofin {
             if source.tp > 0.0 || source.sl > 0.0 {
                 fields.push(("tpTriggerPrice", source.tp));
                 fields.push(("slTriggerPrice", source.sl));
-                for (trigger, order_price, kind, names) in [
+                for (trigger, order_price, kind, carried, names) in [
                     (
                         source.tp,
                         source.tp_order_price,
                         &source.tp_type,
+                        source.carried[0],
                         ("tpOrderPrice", "tpTriggerPriceType"),
                     ),
                     (
                         source.sl,
                         source.sl_order_price,
                         &source.sl_type,
+                        source.carried[1],
                         ("slOrderPrice", "slTriggerPriceType"),
                     ),
                 ] {
                     if trigger > 0.0 && order_price != 0.0 {
                         fields.push((names.0, order_price));
                     }
-                    if trigger > 0.0 && !kind.is_empty() {
+                    if trigger > 0.0 && !kind.is_empty() && !carried {
                         texts.push((names.1, kind.clone()));
                     }
                 }
