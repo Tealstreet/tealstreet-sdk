@@ -4506,12 +4506,32 @@ enum Fault {
     Unavailable,
     /// HTTP 200 with an unknown BloFin code: BloFin ends Unknown.
     InBand,
+    /// A cancel batch answered envelope 2: its first rows refused, each with its own reason.
+    RowsRefused(usize),
+    /// A cancel batch answered envelope 2: its first row refused, its second Unknown.
+    RowsMixed,
+}
+impl Fault {
+    fn cancel_only(self) -> bool {
+        matches!(self, Fault::Veto | Fault::RowsRefused(_) | Fault::RowsMixed)
+    }
+    /// The row reasons a batch fault gives a chunk of `rows` legs, each required by name.
+    fn row_reasons(self, rows: usize) -> Vec<String> {
+        let refused = match self {
+            Fault::RowsRefused(n) => n.min(rows),
+            Fault::RowsMixed => 1,
+            _ => 0,
+        };
+        (0..refused).map(|i| format!("row {i} refused")).collect()
+    }
 }
 
 /// One request attempt of a matrix run: its kind, legs or symbol, fault, and whether it
 /// reached the wire.
 struct Attempt {
     cancel: bool,
+    /// A cancel's leg count.
+    rows: usize,
     symbol: Option<String>,
     fault: Option<Fault>,
     wire: bool,
@@ -4585,9 +4605,14 @@ fn run_faults(layout: usize, faults: &[(usize, Fault)]) -> (Vec<Attempt>, Harnes
             .iter()
             .find(|(at, _)| *at == index)
             .map(|(_, fault)| *fault)
-            .filter(|fault| *fault != Fault::Veto || cancel);
+            .filter(|fault| cancel || !fault.cancel_only());
         seen.push(Attempt {
             cancel,
+            rows: if cancel {
+                body.as_array().unwrap().len()
+            } else {
+                0
+            },
             symbol: (!cancel).then(|| body["instId"].as_str().unwrap().replace('-', "")),
             fault,
             wire: false,
@@ -4643,6 +4668,23 @@ fn run_faults(layout: usize, faults: &[(usize, Fault)]) -> (Vec<Attempt>, Harnes
             attempts[attempt].wire = true;
             (attempts[attempt].cancel, attempts[attempt].fault)
         };
+        let batch = |refused: usize, unknown_row: bool| {
+            let rows: Vec<_> = body
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, row)| match i {
+                    _ if i < refused => serde_json::json!({"tpslId":row["tpslId"],"code":"102015","msg":format!("row {i} refused")}),
+                    _ if i == refused && unknown_row => serde_json::json!({"tpslId":row["tpslId"],"code":"599999","msg":"system busy"}),
+                    _ => serde_json::json!({"tpslId":row["tpslId"],"code":"0"}),
+                })
+                .collect();
+            (
+                200,
+                serde_json::json!({"code":"2","msg":"partially succeeded","data":rows}).to_string(),
+            )
+        };
         let (status, reply) = match fault {
             None if cancel => {
                 let rows: Vec<_> = body
@@ -4665,6 +4707,8 @@ fn run_faults(layout: usize, faults: &[(usize, Fault)]) -> (Vec<Attempt>, Harnes
                 200,
                 r#"{"code":"599999","msg":"system busy","data":null}"#.to_owned(),
             ),
+            Some(Fault::RowsRefused(n)) => batch(n, false),
+            Some(Fault::RowsMixed) => batch(1, true),
             Some(fault) => {
                 panic!("layout {layout} {faults:?}: a {fault:?} attempt reached the wire")
             }
@@ -4715,6 +4759,12 @@ fn check_terminal(layout: usize, faults: &[(usize, Fault)], attempts: &[Attempt]
         );
     }
     for attempt in attempts {
+        for reason in attempt
+            .fault
+            .map_or(vec![], |fault| fault.row_reasons(attempt.rows))
+        {
+            assert!(message.contains(&reason), "{label}: {reason} in {message}");
+        }
         let reason = match (attempt.fault, attempt.cancel) {
             (Some(Fault::Refused), true) => "cancel refused",
             (Some(Fault::Refused), false) => "order refused",
@@ -4730,6 +4780,7 @@ fn check_terminal(layout: usize, faults: &[(usize, Fault)], attempts: &[Attempt]
 /// Every terminal names each failed and unsent order with its reason, whatever fails and
 /// wherever (Codex r9): each request attempt of five layouts meets each fault, and every
 /// definite fault is followed by each fault at later attempts. This replaces chasing shapes.
+/// Partial cancel batches carry a distinct reason per refused row, each required (Codex r10).
 #[test]
 fn every_terminal_names_each_failed_and_unsent_order() {
     use Fault::*;
@@ -4743,14 +4794,24 @@ fn every_terminal_names_each_failed_and_unsent_order() {
         }
         assert!(clean.iter().all(|attempt| attempt.wire));
         for first in 0..clean.len() {
-            for kind in [Refused, Unprepared, Unsigned, Veto, Unavailable, InBand] {
-                if kind == Veto && !clean[first].cancel {
+            for kind in [
+                Refused,
+                Unprepared,
+                Unsigned,
+                Veto,
+                Unavailable,
+                InBand,
+                RowsRefused(2),
+                RowsRefused(3),
+                RowsMixed,
+            ] {
+                if kind.cancel_only() && !clean[first].cancel {
                     continue;
                 }
                 let faults = [(first, kind)];
                 let (attempts, h) = run_faults(layout, &faults);
                 check_terminal(layout, &faults, &attempts, &h);
-                if matches!(kind, Unavailable | InBand) {
+                if matches!(kind, Unavailable | InBand | RowsMixed) {
                     continue;
                 }
                 // The two big layouts take the next attempt only; the rest every later one.
@@ -4813,6 +4874,49 @@ fn an_in_band_unknown_keeps_the_first_reason() {
             failure.message
         );
     }
+}
+
+/// A refused placement batch keeps each row's own reason on the terminal (Codex r10): two
+/// limit orders on ALT1 answered envelope 1 with distinct reasons, ahead of ALT0's merge.
+#[test]
+fn a_refused_placement_batch_keeps_each_row_reason() {
+    let mut h = alt_markets(2);
+    held_take_profit(&mut h, 0, 300);
+    let limit = serde_json::json!({"symbol":"ALT1USDT","type":"limit","side":"buy","amount":1,"price":50000});
+    place_orders(&mut h, vec![full_stop(0), limit.clone(), limit]);
+    h.reply(
+        "batch-orders",
+        r#"{"code":"1","msg":"all failed","data":[{"orderId":"","code":"102014","msg":"first reason"},{"orderId":"","code":"102014","msg":"second reason"}]}"#,
+    );
+    assert!(h.pending.is_empty());
+    assert_eq!(
+        h.failures.last().unwrap().message,
+        "BloFin refused the orders for ALT1USDT: BloFin placement rejected: first reason; BloFin refused the orders for ALT1USDT: BloFin placement rejected: second reason; The orders for ALT0USDT were not sent"
+    );
+
+    // A refused row beside an Unknown one: only the refusal is named.
+    let mut h = alt_markets(2);
+    held_take_profit(&mut h, 0, 300);
+    let limit = serde_json::json!({"symbol":"ALT1USDT","type":"limit","side":"buy","amount":1,"price":50000});
+    place_orders(&mut h, vec![full_stop(0), limit.clone(), limit]);
+    h.reply(
+        "batch-orders",
+        r#"{"code":"1","msg":"all failed","data":[{"orderId":"","code":"102014","msg":"first reason"},{"orderId":"","code":"599999","msg":"system busy"}]}"#,
+    );
+    let failure = h.failures.last().unwrap();
+    assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(
+        failure.message.contains(
+            "BloFin refused the orders for ALT1USDT: BloFin placement rejected: first reason"
+        ),
+        "{}",
+        failure.message
+    );
+    assert!(
+        !failure.message.contains("system busy"),
+        "{}",
+        failure.message
+    );
 }
 
 /// A command refused at Plan admission (here a full request queue) sends nothing and names

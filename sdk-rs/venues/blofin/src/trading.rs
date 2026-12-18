@@ -988,34 +988,34 @@ impl Job {
     /// Records a step that definitely failed, whether or not the command stops on it, so
     /// every terminal names it with its reason (TEAL-868). An Unknown is never recorded.
     fn record_failure(&mut self, step: &Step, error: &VenueError, sent: bool) {
-        if !definite_refusal(error) {
-            return;
+        if definite_refusal(error) {
+            self.record_refusal(&error.message, &step.receipts, sent);
         }
-        // Only placements carry receipts: a cancel's failure is named by its reason alone.
-        let mut symbols: Vec<String> = Vec::new();
-        for receipt in &step.receipts {
-            if !symbols.contains(&receipt.symbol) {
-                symbols.push(receipt.symbol.clone());
-            }
-        }
-        match self
+    }
+    /// Records one definite refusal with the orders it leaves unplaced, merged by reason: a
+    /// batch's rows each give their own. Only placements carry receipts, so a cancel's
+    /// refusal is named by its reason alone.
+    fn record_refusal(&mut self, reason: &str, receipts: &[OrderIdentityReceipt], sent: bool) {
+        let failed = match self
             .owed
             .failed
-            .iter_mut()
-            .find(|failed| failed.reason == error.message)
+            .iter()
+            .position(|failed| failed.reason == reason)
         {
-            Some(failed) => {
-                for symbol in symbols {
-                    if !failed.symbols.contains(&symbol) {
-                        failed.symbols.push(symbol);
-                    }
-                }
+            Some(index) => &mut self.owed.failed[index],
+            None => {
+                self.owed.failed.push(Failed {
+                    reason: reason.to_owned(),
+                    symbols: Vec::new(),
+                    sent,
+                });
+                self.owed.failed.last_mut().expect("just recorded")
             }
-            None => self.owed.failed.push(Failed {
-                reason: error.message.clone(),
-                symbols,
-                sent,
-            }),
+        };
+        for receipt in receipts {
+            if !failed.symbols.contains(&receipt.symbol) {
+                failed.symbols.push(receipt.symbol.clone());
+            }
         }
     }
     /// The one account every terminal of a command that owes protection gives, from its
@@ -1055,8 +1055,8 @@ impl Job {
         parts
     }
     /// A definite terminal's words: the journal's first refusal, which the engine would
-    /// lead with, and the ending error, each unless the account already names it, then the
-    /// account. None when there is nothing to name.
+    /// lead with, and the ending error, each unless a recorded reason already carries it,
+    /// then the account. None when there is nothing to name.
     fn definite_words(&self, ending: &str) -> Option<String> {
         let parts = self.account();
         if parts.is_empty() {
@@ -1076,7 +1076,7 @@ impl Job {
                     .owed
                     .failed
                     .iter()
-                    .any(|failed| &failed.reason == message)
+                    .any(|failed| failed.reason.contains(message.as_str()))
             })
             .fold(String::new(), |lead, message| {
                 safe_cex_engine::error::join_note(&lead, &message)
@@ -4193,6 +4193,8 @@ impl Blofin {
                 let mut seen = HashSet::new();
                 let mut error = None;
                 let mut unproven = false;
+                // Each definite row refusal keeps its own reason for the terminal (TEAL-868).
+                let mut refusals = Vec::new();
                 for row in &rows {
                     let id = match family {
                         0 => &row.order_id,
@@ -4213,8 +4215,13 @@ impl Blofin {
                             native(&row.code, row.message()),
                             row.message(),
                         ));
-                        maybe_live |= outcome_unknown(&row.code, row.message());
-                        error = Some(format!("BloFin placement rejected: {}", row.message()));
+                        let row_unknown = outcome_unknown(&row.code, row.message());
+                        maybe_live |= row_unknown;
+                        let reason = format!("BloFin placement rejected: {}", row.message());
+                        if !row_unknown {
+                            refusals.push(reason.clone());
+                        }
+                        error = Some(reason);
                     } else if refused
                         || id.is_empty()
                         || id == "0"
@@ -4334,6 +4341,9 @@ impl Blofin {
                 if !dispatch_failed {
                     return Ok(());
                 }
+                for reason in refusals {
+                    job.record_refusal(&reason, &request.step.receipts, true);
+                }
                 let error = error.unwrap_or_else(|| {
                     rows.iter()
                         .find(|row| *family == 0 && row.normal_dispatch_failed())
@@ -4398,6 +4408,8 @@ impl Blofin {
                     .as_ref()
                     .ok_or_else(|| unknown("BloFin cancellation lacks its effect description"))?;
                 let mut maybe_live = false;
+                // Each definite row refusal keeps its own reason for the terminal (TEAL-868).
+                let mut refusals = Vec::new();
                 for (index, (target, row)) in targets.iter().zip(&matched).enumerate() {
                     let Some(row) = row else {
                         results.push(ElementResult::Unknown {
@@ -4479,11 +4491,16 @@ impl Blofin {
                             self.account.sources.remove(id);
                         }
                     } else {
-                        maybe_live |= matches!(
+                        let row_unknown = matches!(
                             CODES.verdict(&native(&row.code, row.message()), Intent::Cancel),
                             Verdict::Unknown(_)
                         );
-                        error = Some(format!("BloFin cancellation rejected: {}", row.message()));
+                        maybe_live |= row_unknown;
+                        let reason = format!("BloFin cancellation rejected: {}", row.message());
+                        if !row_unknown {
+                            refusals.push(reason.clone());
+                        }
+                        error = Some(reason);
                     }
                 }
                 if unproven || maybe_live {
@@ -4529,6 +4546,9 @@ impl Blofin {
                     })
                 {
                     error = Some(format!("BloFin cancellation rejected: {}", reply.msg));
+                }
+                for reason in refusals {
+                    job.record_refusal(&reason, &[], true);
                 }
                 match error {
                     Some(error) if unproven || maybe_live => Err(unknown(error)),

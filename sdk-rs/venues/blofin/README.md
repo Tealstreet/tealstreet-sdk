@@ -189,8 +189,8 @@ placements needing an unsent or refused cancel are dropped. An unknown outcome s
 nothing more. Every ending of a command that cancels held legs or withheld merges gives
 one account, composed from the job's own record as it ends (`Job::account`): the withheld
 merges, each step that definitely failed with its reason (a placement BloFin refused, or
-one refused at release, unprepared or unsigned, named by its symbols), then every order
-never sent. A step whose outcome is unknown is never named. The engine-sealed unknown
+one refused at release, unprepared or unsigned, named by its symbols; each refused row of
+a failed batch with its own reason), then every order never sent. A step whose outcome is unknown is never named. The engine-sealed unknown
 terminal (staged through `present_plan_failure`), BloFin's own unknown and definite
 terminals and the preflight terminal all use it; `every_terminal_names_each_failed_and_unsent_order`
 checks it over each fault at each request attempt.
