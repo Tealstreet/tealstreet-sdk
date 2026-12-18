@@ -141,7 +141,9 @@ TP/SL leg's source is only its per-leg field: live (2026-12-18, DOGE-USDT), the
 `orders-algo` push for a mark stop read `slTriggerPriceType` `mark` beside a
 generic `triggerPriceType` `last`. A later stream or snapshot row that omits an
 unchanged leg's source keeps the one that leg's own latest row reported; a
-carried source is not read-back proof for an edit. A merged leg sends
+carried source is not read-back proof for an edit, and a guarded replacement of a
+stop on a carried source must also clear last before it cancels. An attached
+sibling merged into a replacement reads its entry's current source. A merged leg sends
 `last` for an unrecognised source. See
 [BloFin's trading API](https://docs.blofin.com/index.html#trading).
 

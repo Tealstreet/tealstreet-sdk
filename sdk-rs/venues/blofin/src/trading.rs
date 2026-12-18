@@ -234,6 +234,9 @@ struct StopGuard {
     parent: Option<Order>,
     trigger: f64,
     reference: StopTriggerType,
+    /// The reference was carried over a row that omitted it (TEAL-755): the move must
+    /// also clear last, so the cancel never goes where master's last would refuse it.
+    carried: bool,
     /// The side a live protective trigger must stay on; None when nothing can
     /// fire at once (an untriggered entry or the leg of an unfilled entry).
     below: Option<bool>,
@@ -259,24 +262,27 @@ impl StopGuard {
                 unchanged()
             ))));
         }
-        let label = match self.reference {
-            StopTriggerType::MarkPrice => "mark",
-            StopTriggerType::IndexPrice => "index",
-            StopTriggerType::LastPrice => "last",
-        };
-        let Some(price) = fresh_reference(store, &self.order.symbol, self.reference, now) else {
-            return Err(refused(Some(format!(
-                "{}: a fresh {label} price is required before cancellation",
-                unchanged()
-            ))));
-        };
-        if let Some(below) = self.below
-            && ((below && self.trigger >= price) || (!below && self.trigger <= price))
-        {
-            return Err(refused(Some(format!(
-                "{}: the replacement would trigger immediately against the {label} price",
-                unchanged()
-            ))));
+        let carried = self.carried.then_some(StopTriggerType::LastPrice);
+        for reference in std::iter::once(self.reference).chain(carried) {
+            let label = match reference {
+                StopTriggerType::MarkPrice => "mark",
+                StopTriggerType::IndexPrice => "index",
+                StopTriggerType::LastPrice => "last",
+            };
+            let Some(price) = fresh_reference(store, &self.order.symbol, reference, now) else {
+                return Err(refused(Some(format!(
+                    "{}: a fresh {label} price is required before cancellation",
+                    unchanged()
+                ))));
+            };
+            if let Some(below) = self.below
+                && ((below && self.trigger >= price) || (!below && self.trigger <= price))
+            {
+                return Err(refused(Some(format!(
+                    "{}: the replacement would trigger immediately against the {label} price",
+                    unchanged()
+                ))));
+            }
         }
         Ok(())
     }
@@ -1618,6 +1624,11 @@ impl Blofin {
             "index" => StopTriggerType::IndexPrice,
             _ => StopTriggerType::LastPrice,
         };
+        let carried = match (order.kind, source) {
+            (OrderType::TakeProfit, Some(s)) => s.carried[0],
+            (OrderType::StopLoss, Some(s)) => s.carried[1],
+            _ => false,
+        };
         // A leg acts only once its entry has filled; a standalone stop acts at once.
         let live = leg && parent.as_ref().is_none_or(|p| p.filled > 0.0);
         let below =
@@ -1627,6 +1638,7 @@ impl Blofin {
             parent: parent.clone(),
             trigger,
             reference,
+            carried,
             below,
         };
         guard
@@ -1637,6 +1649,15 @@ impl Blofin {
         job.guard = Some(guard);
         job.restore = restore.steps;
         Ok(())
+    }
+    /// An attached leg's source as its entry now reports it: the synthetic leg keeps the copy
+    /// it took at the snapshot, while the entry's own rows keep the entry's current.
+    fn current_leg_source(&self, id: &str) -> Option<&account::Source> {
+        let source = self.account.sources.get(id)?;
+        let entry = (source.tpsl_id.is_empty() && !source.order_id.is_empty())
+            .then(|| self.account.sources.get(&source.order_id))
+            .flatten();
+        entry.or(Some(source))
     }
     /// The final-claim re-check of an amend's destructive cancel.
     pub(crate) fn stop_release_veto(
@@ -2598,14 +2619,13 @@ impl Blofin {
                                 } else {
                                     &mut p.protection
                                 };
-                                protection
-                                    .merge_leg(sibling, self.account.sources.get(&sibling.id));
+                                protection.merge_leg(sibling, self.current_leg_source(&sibling.id));
                                 if *family == 0 {
                                     p.attach_algo_orders = vec![p.protection.clone()];
                                 }
                             } else if sibling.kind != order.kind {
                                 p.protection
-                                    .merge_leg(sibling, self.account.sources.get(&sibling.id));
+                                    .merge_leg(sibling, self.current_leg_source(&sibling.id));
                             }
                         }
                     }

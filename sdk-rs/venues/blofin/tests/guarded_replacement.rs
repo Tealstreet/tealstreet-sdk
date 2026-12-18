@@ -278,6 +278,121 @@ fn a_put_back_keeps_each_legs_trigger_reference() {
     }
 }
 
+/// A stop whose own row omitted its source keeps master's cancellation decision: the move
+/// is checked against last too, so a carried mark never authorises a cancel master refused
+/// (Codex r4). Here mark clears 56000 but last does not: nothing is sent.
+#[test]
+fn a_carried_source_never_authorises_a_cancel_master_refused() {
+    let mut h = Harness::new();
+    let entry = |legs: &str| {
+        format!(
+            r#"{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","state":"partially_filled",{legs}}}"#
+        )
+    };
+    let typed = r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark""#;
+    let untyped = r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1""#;
+    h.open_private();
+    h.seed();
+    // The entry arrives on the stream with its mark; its refresh reads the stop untyped.
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"orders"}},"data":[{}]}}"#,
+        entry(typed)
+    ));
+    let (timer, at) = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms > h.now => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .expect("the stream schedules its own refresh");
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+    h.reply(
+        "orders-pending",
+        &format!(r#"{{"code":"0","data":[{}]}}"#, entry(untyped)),
+    );
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        while h.pending.iter().any(|r| r.url.contains(path)) {
+            h.reply(path, r#"{"code":"0","data":[]}"#);
+        }
+    }
+    assert_eq!(
+        h.e.store()
+            .order("12__stop_loss")
+            .and_then(|o| o.extra.clone())
+            .unwrap()
+            .sl_trigger_type,
+        Some(safe_cex_engine::model::StopTriggerType::MarkPrice),
+        "the refresh keeps the reported mark"
+    );
+    h.e.store_mut().update_ticker("BTCUSDT", |t| {
+        t.mark = 56001.0;
+        t.last = 55999.0;
+        t.index = 56001.0;
+    });
+    h.requests.clear();
+    h.handle(
+        at + 1.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: "12__stop_loss".into(),
+            price: Some(56000.0),
+            amount: None,
+        }),
+    );
+    h.collect();
+    assert!(
+        writes(&h).is_empty()
+            && !h
+                .requests
+                .iter()
+                .any(|(m, _)| *m == safe_cex_engine::Method::Post),
+        "{:?}",
+        h.requests
+    );
+    let error = failure(&h).expect("the move is refused");
+    assert!(error.message.contains("last price"), "{}", error.message);
+}
+
+/// An attached sibling carried into a replacement reads its entry's current source, not the
+/// copy its synthetic row took at the snapshot (Codex r4): the stream later reported mark.
+#[test]
+fn a_replacement_carries_the_siblings_current_source_from_its_entry() {
+    let mut h = Harness::new();
+    partly_filled_with(
+        &mut h,
+        r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1""#,
+    );
+    h.open_private();
+    let entry = |sl_type: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","state":"partially_filled","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"{sl_type}}}]}}"#
+        )
+    };
+    h.ws(&entry(r#","slTriggerPriceType":"mark""#));
+    h.ws(&entry(""));
+    h.handle(
+        1.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: "12__take_profit".into(),
+            price: Some(66000.0),
+            amount: None,
+        }),
+    );
+    let replacement = to_replacement(&mut h);
+    let p = body(&replacement);
+    assert_eq!(p[0]["tpTriggerPrice"], "66000", "{p}");
+    assert_eq!(p[0]["slTriggerPrice"], "55000", "{p}");
+    assert_eq!(p[0]["slTriggerPriceType"], "mark", "{p}");
+}
+
 #[test]
 fn a_bracket_leg_size_edit_is_refused_before_any_write() {
     for leg in ["12__stop_loss", "12__take_profit"] {
