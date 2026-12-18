@@ -179,9 +179,11 @@ is re-signed once. That budget was spent once per command, so the second stale c
 of a multi-order cancel failed with `invalid nonce`; an accepted transaction now
 restores it for the next one. Grouped and batched submits, modifies and a protective
 put-back still never resend; a grouped or batched submit answered `21104` stays Unknown.
-A lone `21104` with no retry left, not rate-limited (405/429) and with nothing earlier in
-the command acknowledged, is `Rejected` with cause `STALE_NONCE` (an expected refusal,
-dropped by the engine on any other outcome) and asks the user to try again. A rate-limited
+Only a definitive refusal ends `Rejected` with cause `STALE_NONCE` (an expected refusal,
+dropped by the engine on any other outcome) and asks the user to try again: a lone `21104`
+with no retry left, not rate-limited (405/429), with nothing earlier in the command
+acknowledged, and not otherwise unproven. The generic rules still make it Unknown on HTTP
+5xx, an empty venue message or a protective edit answered 408. A rate-limited
 answer, or one after an earlier acknowledged write (which may have landed), keeps the plain
 wording and outcome. The journal keeps the venue's own code and text either way.
 
