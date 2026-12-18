@@ -321,11 +321,14 @@ enum After {
     /// A definitive refusal the venue never retries.
     Refused,
     /// A first 21104, whose fresh-nonce read then fails before any resend.
-    NonceRefusedThenReadFails,
+    StaleNonceThenReadFails,
     /// A first 21104, then its fresh-nonce resend's reply proves nothing (23000).
-    NonceRefusedThenUnknown,
+    StaleNonceThenUnknown,
     /// An HTTP 503 the engine seals as Unknown without the venue's terminal.
     Unavailable,
+    /// The remaining legs are proved while the separate placement is in flight,
+    /// then it gets an HTTP 503.
+    ProvedThenUnavailable,
 }
 struct Ending {
     legs: Vec<String>,
@@ -403,15 +406,29 @@ fn group_then_separate_placement(proven: usize, after: After) -> Ending {
                     400,
                     r#"{"code":21701,"message":"invalid order base amount"}"#,
                 ),
-                After::NonceRefusedThenReadFails => {
+                After::StaleNonceThenReadFails => {
                     nonce_refused = true;
                     (400, r#"{"code":21104,"message":"invalid nonce"}"#)
                 }
-                After::NonceRefusedThenUnknown if plain_indexes.len() == 1 => {
+                After::StaleNonceThenUnknown if plain_indexes.len() == 1 => {
                     (400, r#"{"code":21104,"message":"invalid nonce"}"#)
                 }
-                After::NonceRefusedThenUnknown => (400, r#"{"code":23000,"message":"busy"}"#),
+                After::StaleNonceThenUnknown => (400, r#"{"code":23000,"message":"busy"}"#),
                 After::Unavailable => (503, r#"{"code":500,"message":"unavailable"}"#),
+                After::ProvedThenUnavailable => {
+                    let late: Vec<(String, String)> = legs
+                        .iter()
+                        .enumerate()
+                        .skip(proven)
+                        .map(|(i, leg)| (native(i), leg.clone()))
+                        .collect();
+                    let late: Vec<(&str, Option<&str>, &str)> = late
+                        .iter()
+                        .map(|(id, leg)| (id.as_str(), Some(leg.as_str()), "open"))
+                        .collect();
+                    stream(&mut e, s, at, &late);
+                    (503, r#"{"code":500,"message":"unavailable"}"#)
+                }
             };
             reply_at(&mut e, at, &send, status, body);
         }
@@ -461,13 +478,14 @@ fn group_then_separate_placement(proven: usize, after: After) -> Ending {
 /// placed; the refused order is neither, and is never resent.
 #[test]
 fn a_refusal_after_an_unproven_acknowledged_group_is_unknown_with_its_legs() {
-    for after in [After::Refused, After::NonceRefusedThenReadFails] {
+    for after in [After::Refused, After::StaleNonceThenReadFails] {
         let end = group_then_separate_placement(1, after);
         let message = &end.error.message;
         assert_eq!(end.error.outcome, Some(Outcome::Unknown), "{message}");
         assert_eq!(unknown_listed(&end.error), end.legs[1..], "{message}");
         assert_eq!(placed_listed(&end.error), end.legs[..1], "{message}");
         assert!(!message.contains(end.plain.as_str()), "{message}");
+        assert_eq!(end.placed_telemetry, end.legs[..1], "{message}");
         assert_eq!(end.plain_sends, 1, "the separate placement is sent once");
     }
 }
@@ -475,7 +493,7 @@ fn a_refusal_after_an_unproven_acknowledged_group_is_unknown_with_its_legs() {
 /// Control: once every group leg is proved, the same refusal stays partial.
 #[test]
 fn a_refusal_after_a_fully_proven_group_stays_partial() {
-    for after in [After::Refused, After::NonceRefusedThenReadFails] {
+    for after in [After::Refused, After::StaleNonceThenReadFails] {
         let end = group_then_separate_placement(3, after);
         assert_eq!(end.error.outcome, None, "{}", end.error.message);
         assert!(
@@ -491,7 +509,7 @@ fn a_refusal_after_a_fully_proven_group_stays_partial() {
 /// earlier refusal no longer clears the order, which is unknown with the legs.
 #[test]
 fn an_unknown_resend_after_a_nonce_refusal_lists_the_order_unknown() {
-    let end = group_then_separate_placement(1, After::NonceRefusedThenUnknown);
+    let end = group_then_separate_placement(1, After::StaleNonceThenUnknown);
     let message = &end.error.message;
     assert_eq!(end.error.outcome, Some(Outcome::Unknown), "{message}");
     let mut unknown = end.legs[1..].to_vec();
@@ -528,6 +546,27 @@ fn an_engine_sealed_503_after_an_unproven_group_lists_its_legs_unknown() {
         "{}",
         proven.error.message
     );
+    assert_eq!(
+        proven.plain_sends, 1,
+        "an uncertain placement is never resent"
+    );
+}
+
+/// A leg proved while the separate placement is in flight restages the words:
+/// its engine-sealed 503 lists only that placement unknown, never the proved leg.
+#[test]
+fn a_leg_proved_during_the_separate_submission_leaves_the_unknown_list() {
+    let end = group_then_separate_placement(1, After::ProvedThenUnavailable);
+    let message = &end.error.message;
+    assert_eq!(end.error.outcome, Some(Outcome::Unknown), "{message}");
+    assert_eq!(
+        unknown_listed(&end.error),
+        std::slice::from_ref(&end.plain),
+        "{message}"
+    );
+    assert_eq!(placed_listed(&end.error), end.legs, "{message}");
+    assert_eq!(end.placed_telemetry, end.legs, "{message}");
+    assert_eq!(end.plain_sends, 1, "an uncertain placement is never resent");
 }
 
 #[test]
