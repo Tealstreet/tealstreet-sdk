@@ -401,6 +401,11 @@ impl Unresolved {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn ids(&self) -> &BTreeSet<String> {
+        &self.ids
+    }
+
     fn filled_by(&self, fill: &Fill) -> bool {
         self.ids.contains(&fill.order_id) && fill.symbol == self.symbol && fill.side == self.side
     }

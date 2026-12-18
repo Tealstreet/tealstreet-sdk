@@ -94,13 +94,26 @@ pub(crate) mod log_capture {
         if LINES.with(|lines| lines.borrow().is_some()) {
             REPORTS.with(|reports| {
                 reports.borrow_mut().push(format!(
-                    "kind={} summary={} user_id={:?} user_tag={:?} venue={:?} target={:?}",
+                    "kind={} summary={} user_id={:?} user_tag={:?} venue={:?} target={:?} \
+                     error_kind={:?} venue_code={:?} startup_unloaded={:?} startup_refused={:?} \
+                     route={:?} endpoint_class={:?} cause={:?} running_jobs={:?} \
+                     paused_jobs={:?} pending_work={:?}",
                     report.kind,
                     report.summary,
                     report.user_id,
                     report.user_tag,
                     report.venue,
-                    report.target
+                    report.target,
+                    report.error_kind,
+                    report.venue_code,
+                    report.startup_unloaded,
+                    report.startup_refused,
+                    report.route,
+                    report.endpoint_class,
+                    report.cause,
+                    report.running_jobs,
+                    report.paused_jobs,
+                    report.pending_work
                 ))
             });
         }

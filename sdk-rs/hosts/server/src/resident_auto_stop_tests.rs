@@ -101,6 +101,20 @@ fn market() -> engine::Market {
 
 /// A long of 0.1 BTC at 60,000 with no stop, the market at 60,000, on Bybit.
 fn venue() -> Rc<Venue> {
+    Rc::new(Venue {
+        store: RefCell::new(long_store()),
+        sent: RefCell::default(),
+        next: Cell::new(0),
+        answer: RefCell::default(),
+        after_send: RefCell::default(),
+        silent: Cell::new(false),
+        reads: Cell::new(0),
+        subscribers: RefCell::default(),
+    })
+}
+
+/// The fixture's store: a long of 0.1 BTC at 60,000 with no stop, the market at 60,000.
+pub(crate) fn long_store() -> AlgoStore {
     let mut store = AlgoStore {
         venue: "bybit".into(),
         ..AlgoStore::default()
@@ -146,19 +160,10 @@ fn venue() -> Rc<Venue> {
         positions: true,
         positions_complete: true,
     });
-    Rc::new(Venue {
-        store: RefCell::new(store),
-        sent: RefCell::default(),
-        next: Cell::new(0),
-        answer: RefCell::default(),
-        after_send: RefCell::default(),
-        silent: Cell::new(false),
-        reads: Cell::new(0),
-        subscribers: RefCell::default(),
-    })
+    store
 }
 
-fn delivery(revision: u64, auto_stop_loss: bool) -> Delivery {
+pub(crate) fn delivery(revision: u64, auto_stop_loss: bool) -> Delivery {
     Delivery {
         revision,
         mode: json!({
@@ -181,6 +186,8 @@ struct World {
     held: Rc<Cell<bool>>,
     stopped: Rc<Cell<bool>>,
     frames: Rc<RefCell<Vec<Value>>>,
+    /// Command ids the resident marked as its own on the port.
+    marked: Rc<RefCell<Vec<CommandId>>>,
 }
 
 fn world() -> World {
@@ -224,6 +231,7 @@ fn world_gated(gate: Gate) -> World {
     let held = Rc::new(Cell::new(false));
     let frames = Rc::new(RefCell::new(Vec::new()));
     let stopped = Rc::new(Cell::new(false));
+    let marked = Rc::new(RefCell::new(Vec::new()));
     let resident = Resident::new(
         venue.clone(),
         ACCOUNT,
@@ -242,7 +250,10 @@ fn world_gated(gate: Gate) -> World {
             })
         },
         stopped.clone(),
-        Box::new(|_| {}),
+        {
+            let marked = marked.clone();
+            Box::new(move |id| marked.borrow_mut().push(id))
+        },
     );
     World {
         venue,
@@ -252,6 +263,7 @@ fn world_gated(gate: Gate) -> World {
         held,
         stopped,
         frames,
+        marked,
     }
 }
 
@@ -993,13 +1005,15 @@ async fn the_unresolved_signal_names_no_account_symbol_or_order() {
         .filter(|line| line.contains("resident_auto_stop.unresolved"))
         .collect();
     assert_eq!(reported.len(), 1);
-    // Codex r4 8: the report actually emitted, field by field
+    // Codex r4 8, r5: the report actually emitted, every field, so none can carry the symbol
     assert_eq!(
         reports,
         [format!(
             "kind=resident_auto_stop.unresolved summary=resident auto stop placement unresolved; \
              its side is held user_id=Some(\"user-1\") user_tag={:?} venue=Some(\"bybit\") \
-             target=None",
+             target=None error_kind=None venue_code=None startup_unloaded=None \
+             startup_refused=None route=None endpoint_class=None cause=None running_jobs=None \
+             paused_jobs=None pending_work=None",
             Some(crate::accounts::user_tag("user-1"))
         )]
     );
@@ -1016,13 +1030,13 @@ async fn the_unresolved_signal_names_no_account_symbol_or_order() {
 // stays held; a cancelled row ends it.
 #[tokio::test]
 async fn a_hold_ends_only_on_an_authoritative_read_of_a_working_stop() {
-    use engine::OrderStatus::{Canceled, Creating, Updating};
+    use engine::OrderStatus::{Canceled, Canceling, Creating, Updating};
     let mut world = world();
     *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
     world.resident.deliver(&delivery(1, true));
     world.resident.round(true).await;
     let trigger = world.placed()[0].trigger_price.unwrap();
-    for status in [Creating, Updating] {
+    for status in [Creating, Updating, Canceling] {
         let mut row = full_stop_at("auto-1", trigger);
         row.status = status;
         world.venue.store.borrow_mut().orders = vec![row];
@@ -1316,9 +1330,53 @@ async fn an_acknowledged_stop_holds_its_side_until_the_store_shows_it() {
         .as_mut()
         .unwrap()
         .positions = true;
+    // Claude r5 M4c: flat after its fill, but a row of it still updating or cancelling may yet
+    // rest, so it stays held until that row ends
+    for status in [
+        engine::OrderStatus::Updating,
+        engine::OrderStatus::Canceling,
+    ] {
+        let mut live = resting_stop("auto-1");
+        live.status = status;
+        absent.venue.store.borrow_mut().orders.push(live);
+        absent.settle_shown();
+        assert!(
+            !absent.resident.held().is_empty(),
+            "{status:?} is still live"
+        );
+        absent.venue.store.borrow_mut().orders.pop();
+    }
     absent.settle_shown();
     assert!(absent.resident.held().is_empty(), "filled in full: flat");
     set_current(previous);
+}
+
+// Claude r5 (#4417): every resident write is marked as the resident's before the port sees it,
+// so the port reads the account's answers to it as the resident's (pre-dispatch refusals,
+// kept-order evidence; `a_resident_write_is_answered_as_the_residents_through_the_port`).
+#[tokio::test]
+async fn a_resident_write_is_marked_before_the_port_sees_it() {
+    let mut world = world();
+    let checked = Rc::new(Cell::new(0));
+    *world.venue.after_send.borrow_mut() = Some(Box::new({
+        let (venue, marked, checked) = (
+            Rc::downgrade(&world.venue),
+            world.marked.clone(),
+            checked.clone(),
+        );
+        move || {
+            let venue = venue.upgrade().unwrap();
+            let id = venue.sent.borrow().last().unwrap().completion_id().unwrap();
+            assert!(
+                marked.borrow().contains(&id),
+                "{id} reached the port unmarked"
+            );
+            checked.set(checked.get() + 1);
+        }
+    }));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(checked.get(), 1, "one write, checked as the port saw it");
 }
 
 // A write the account never answers must not hold the signer past a bounded wait, or a return

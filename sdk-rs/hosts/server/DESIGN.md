@@ -1754,9 +1754,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   earlier command still in flight and settles nothing.
 - **On by default, inert until TEAL-656.** `TEALSTREET_RESIDENT_AUTO_STOP` defaults on (Sam,
   2026-12-18: ship it switched on); `0` turns it off. Nothing sends `RiskPolicy` until TEAL-656
-  wires its message to `deliver_risk_policy`, so until then no account has a delivered policy and
-  the maintainer writes nothing; it only wakes every 5 s. These must land before TEAL-656 ships,
-  because once a policy arrives two writers can act on one side:
+  wires its message to `deliver_risk_policy` (#4425), so until then no account has a delivered
+  policy and the maintainer writes nothing; it only wakes every 5 s. This merges as inert
+  infrastructure (lead, 2026-12-18): #4425 must not deliver a policy until every gate below
+  closes. They must land before TEAL-656 ships, because once a policy arrives two writers can act
+  on one side, and the resident's own hold can still let a second stop through (TEAL-898):
   - the auto stop caller-id tag. The crate's `owns_auto_stop` claims every auto-stop-tagged order,
     so the resident may amend, cancel or consolidate a LOCAL page's or a parked tab's tagged
     stops, while that page reads the resident's untagged stop as the trader's. Two Tealstreet
@@ -1781,7 +1783,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   - ownership records scoped by symbol, side and id (`recorded_ownership` keys account and id
     alone, so the resident can move another symbol's stop sharing an id; Codex r4 3), and the
     crate's other price-based adoption paths (the Bybit Full-slot legacy match, HyroTrader
-    `is_own_leg_after_fill`) turned off for the resident (Codex r4 4), both TEAL-871.
+    `is_own_leg_after_fill`) turned off for the resident (Codex r4 4), both TEAL-871;
+  - the hold and uncertainty gaps Codex r5 found (TEAL-898): a partial fill or an incomplete
+    positions read releases a hold; a confirmed stop turning Updating or Canceling, or the orders
+    going unloaded, lets a second placement through; an unknown amend or cancel is resent; and
+    the Hyperliquid/Bitrue place-then-cancel repricing.
 - **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
   SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
   is what lets the resident keep writing beside such a client.

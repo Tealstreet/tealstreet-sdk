@@ -1781,12 +1781,7 @@ pub(crate) async fn run_with_identity(
                 (reach.broadcast)(Some(frame));
             }),
             resident_stopped.clone(),
-            {
-                let port = port.clone();
-                Box::new(move |id| {
-                    port.resident_commands.borrow_mut().insert(id);
-                })
-            },
+            resident_marker(&port),
         );
         cx.spawn(resident.run(rx));
         tx
@@ -2438,6 +2433,15 @@ fn owed_on_rejoin(op: &str) -> bool {
     op == "warning" || is_algo_end(op)
 }
 
+/// Marks a command as the resident's own on `port` (TEAL-835): `Port::settle` then reads the
+/// account's pre-dispatch refusal of it and keeps its partial-effect evidence.
+fn resident_marker(port: &Rc<Port>) -> Box<dyn Fn(CommandId)> {
+    let port = port.clone();
+    Box::new(move |id| {
+        port.resident_commands.borrow_mut().insert(id);
+    })
+}
+
 /// A chase's or TWAP's own end: without it a page reads the vanished row as lost.
 fn is_algo_end(op: &str) -> bool {
     matches!(op, "chaser:complete" | "twap:complete")
@@ -2467,6 +2471,126 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn test_account() -> (
+        Arc<crate::accounts::Account>,
+        mpsc::UnboundedReceiver<AlgoInput>,
+    ) {
+        crate::accounts::testing::account_on(
+            crate::accounts::testing::HeldLoad {
+                placed: Arc::default(),
+                load_after_ms: None,
+                ticker: false,
+            },
+            ("A", "main", "bybit"),
+            None,
+            "fingerprint".into(),
+            Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+        )
+    }
+
+    /// The algo host's port on `account`, as `run` builds it, with no tab attached.
+    fn test_port(account: &crate::accounts::Account) -> Port {
+        Port {
+            handle: account.handle.clone(),
+            client: Cell::new(5),
+            store: RefCell::default(),
+            subscribers: RefCell::default(),
+            next: Cell::new(0),
+            pending: RefCell::default(),
+            resident_commands: RefCell::default(),
+            name: "main".into(),
+            who: crate::audit::Who {
+                user: "A".into(),
+                account: "main".into(),
+                venue: "bybit".into(),
+            },
+            emit: Box::new(|_| {}),
+            broadcast: Box::new(|_| Holding::default()),
+            placed: account.placed.clone(),
+            unheard: RefCell::default(),
+            devices: RefCell::default(),
+            errors: Cell::new(0),
+            running: account.running.clone(),
+            tap: None,
+        }
+    }
+
+    /// Codex r5 5, Claude r5 (#4417): a resident write goes through the marker the algo host
+    /// gives the resident, so the real port reads the account's answer as the resident's. A
+    /// pre-dispatch refusal (its pending limit) settles it `notSent` and its side is free at once;
+    /// a rejection that kept an order keeps its side held under the kept id. Unmarked, the port
+    /// leaves the refusal to the 60 s answer timeout and drops the kept-order evidence.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_resident_write_is_answered_as_the_residents_through_the_port() {
+        use crate::resident_auto_stop::{Gate, Holds, Input, Resident, WriteHold};
+        let refused = |id: CommandId| json!({"type": "error", "command": id, "error": "pending command limit reached"});
+        let kept = |id: CommandId| {
+            json!({"type": "done", "command": id, "error": "refused", "detail": {
+                "outcome": "rejected", "partial": {"orderIds": ["kept-1"]}}})
+        };
+        for (answer, held) in [
+            (&refused as &dyn Fn(CommandId) -> Value, None),
+            (&kept, Some(["kept-1".to_owned()].into())),
+        ] {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (account, _inbox) = test_account();
+                    let port = Rc::new(test_port(&account));
+                    *port.store.borrow_mut() = crate::resident_auto_stop::tests::long_store();
+                    let holds = Holds::default();
+                    let gate = Gate {
+                        may_write: Arc::new(|| true),
+                        admit: Arc::new(|_, enqueue| {
+                            enqueue();
+                            Some(Box::new(()) as WriteHold)
+                        }),
+                        delivered: Arc::new(|| 0),
+                        holds: holds.clone(),
+                    };
+                    let resident = Resident::new(
+                        port.clone(),
+                        "main",
+                        "A",
+                        gate,
+                        Box::new(|| false),
+                        Box::new(|_| {}),
+                        Rc::new(Cell::new(false)),
+                        resident_marker(&port),
+                    );
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    tokio::task::spawn_local(resident.run(rx));
+                    tx.send(Input::Deliver(Box::new(
+                        crate::resident_auto_stop::tests::delivery(1, true),
+                    )))
+                    .unwrap();
+                    let id = loop {
+                        tokio::task::yield_now().await;
+                        if let Some(id) = port.pending.borrow().keys().next().copied() {
+                            break id;
+                        }
+                    };
+                    assert_eq!(holds.lock().unwrap().len(), 1, "held while it is queued");
+                    port.settle(&answer(id));
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                    let ids: Vec<Option<std::collections::BTreeSet<String>>> = holds
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .map(|hold| Some(hold.ids().clone()))
+                        .collect();
+                    match &held {
+                        None => assert!(ids.is_empty(), "refused before dispatch: side free"),
+                        Some(_) => {
+                            assert_eq!(ids, std::slice::from_ref(&held), "held under the kept id")
+                        }
+                    }
+                })
+                .await;
+        }
+    }
+
     /// CodeRabbit (#4417): the native host refuses a command it never queued (its pending limit,
     /// its command IDs exhausted) with an `error` notice naming it. The port settles a resident
     /// write's `NotSent`, not after a 60 s wait as an unknown. A duplicate ID names an earlier
@@ -2477,40 +2601,8 @@ mod tests {
     async fn the_port_settles_a_refusal_before_dispatch_as_not_sent() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (account, _inbox) = crate::accounts::testing::account_on(
-                    crate::accounts::testing::HeldLoad {
-                        placed: Arc::default(),
-                        load_after_ms: None,
-                        ticker: false,
-                    },
-                    ("A", "main", "bybit"),
-                    None,
-                    "fingerprint".into(),
-                    Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
-                );
-                let port = Port {
-                    handle: account.handle.clone(),
-                    client: Cell::new(5),
-                    store: RefCell::default(),
-                    subscribers: RefCell::default(),
-                    next: Cell::new(0),
-                    pending: RefCell::default(),
-                    resident_commands: RefCell::default(),
-                    name: "main".into(),
-                    who: crate::audit::Who {
-                        user: "A".into(),
-                        account: "main".into(),
-                        venue: "bybit".into(),
-                    },
-                    emit: Box::new(|_| {}),
-                    broadcast: Box::new(|_| Holding::default()),
-                    placed: account.placed.clone(),
-                    unheard: RefCell::default(),
-                    devices: RefCell::default(),
-                    errors: Cell::new(0),
-                    running: account.running.clone(),
-                    tap: None,
-                };
+                let (account, _inbox) = test_account();
+                let port = test_port(&account);
                 let waiting = |id, resident: bool| {
                     let (tx, rx) = oneshot::channel();
                     port.pending.borrow_mut().insert(id, tx);

@@ -951,5 +951,6 @@ ship decision; `0` off), a delivered policy and no live holder. Contract and wha
 `DESIGN.md` "Resident Auto SL". Its decisions are the crate's; change policy in the crate (TS
 parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
 before the auto stop caller-id tag, TEAL-838 (client stand-down), TEAL-648 recording of resident
-stops and TEAL-871..875 land: until then the resident and a page can both act on one side (DESIGN
-lists what each fences).
+stops, TEAL-871..875 and TEAL-898 (hold and uncertainty gaps) land; #4425, which delivers it, is
+gated on them. Until then the resident and a page can both act on one side (DESIGN lists what
+each fences).
