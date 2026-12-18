@@ -1711,11 +1711,13 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
   the command is queued, so a task cut short mid-write leaves it held; only a proven no-effect
   answer frees it. Nothing on a held side is maintained (no placement, amend or cancel), past the
-  maintainer's 10 s frame hold too. An acknowledged one holds until the store shows a protective
-  stop of its symbol and side under one of the ids its answer returned, or a fill of its symbol
-  and side under one (an id alone could be another symbol's order); its ids are handed to the
-  maintainer as its own before the hold goes, so a successor that inherited the hold moves that
-  stop rather than placing a second. The resident's maintainer takes a sent stop as arrived only
+  maintainer's 10 s frame hold too. An acknowledged one holds until an authoritative read of the
+  orders (`loaded.orders`) shows a working (`Open`) protective stop of its symbol and side under
+  one of the ids its answer returned (an id alone could be another symbol's order; a row still
+  creating, updating or cancelling keeps it held), or shows such a row closed or cancelled, or
+  one of its ids filled with no row of it live and its position side flat (a partial fill keeps
+  it held). Its ids are handed to the maintainer as its own before the hold goes, so a successor
+  that inherited the hold moves that stop rather than placing a second. The resident's maintainer takes a sent stop as arrived only
   by an id (`MaintainerState::arriving_by_id`; the page adopts one by its trigger price), so a
   trader's untagged stop at that price is never owned or moved. An unknown one, or an empty acknowledgement,
   has no id to correlate, so it holds and that side stays the client's: it fails closed, never
@@ -1728,8 +1730,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   fingerprint. Both carry only the closed fields `signer.failing` does (verified user, user tag,
   venue name), never the account name, symbol or an order id. The holds live in the registry by
   `(user, registry_name)` (`Registry::resident_holds`), so an account rebuilt on this box (new
-  settings, a replacement) inherits them; a box restart or move loses them (TEAL-875, with
-  TEAL-648). The engine's uncertain-placement fence cannot stand in, since it admits enforced
+  settings, a replacement) inherits the holds still open; a box restart or move loses them
+  (TEAL-875, with TEAL-648). A rebuild does not carry confirmed ownership: once a predecessor saw
+  its stop and dropped the hold, its successor reads that stop as the trader's (TEAL-871).
+  A placement cut short before its answer (its task ended mid-write) is reported as unresolved
+  too. The algo port settles the account's pre-dispatch refusals and keeps partial-effect
+  evidence only for the resident's own commands; other algos' answers are unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
   reduce-only orders.
 - **Admission and signer hold.** Each write is admitted in one step under the registry's
   `accounts` lock, then the account's holders lock, the order `stop` takes them. It checks that
@@ -1768,7 +1774,14 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     (TEAL-874);
   - held placements kept across a box restart or move, with TEAL-648 (TEAL-875; the same-box
     part is in place). Until then an unknown placement's side is free again after a full
-    restart, and its stop may be sent a second time.
+    **box restart**, and its stop may be sent a second time;
+  - the resident's confirmed ownership kept across an **account rebuild** (TEAL-871): once the
+    predecessor has seen its stop and dropped the hold, a successor reads it as the trader's and,
+    on a plan move, places beside it (Codex r4 1);
+  - ownership records scoped by symbol, side and id (`recorded_ownership` keys account and id
+    alone, so the resident can move another symbol's stop sharing an id; Codex r4 3), and the
+    crate's other price-based adoption paths (the Bybit Full-slot legacy match, HyroTrader
+    `is_own_leg_after_fill`) turned off for the resident (Codex r4 4), both TEAL-871.
 - **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
   SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
   is what lets the resident keep writing beside such a client.

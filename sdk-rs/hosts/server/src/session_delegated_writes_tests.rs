@@ -885,8 +885,6 @@ async fn an_unanswered_resident_write_lets_go_of_the_key_when_its_host_ends() {
         .await;
 }
 
-/// TEAL-835: the resident Auto SL gate follows the box flag and the resident key, and holds the
-/// signer weakly.
 /// TEAL-835: the resident Auto SL task lives in the algo host's scope and ends with it, on a
 /// dispose and on a router fence (which returns before the dispose path).
 #[tokio::test]

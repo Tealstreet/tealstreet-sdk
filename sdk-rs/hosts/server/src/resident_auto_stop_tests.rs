@@ -242,6 +242,7 @@ fn world_gated(gate: Gate) -> World {
             })
         },
         stopped.clone(),
+        Box::new(|_| {}),
     );
     World {
         venue,
@@ -985,23 +986,188 @@ async fn the_unresolved_signal_names_no_account_symbol_or_order() {
     world.resident.deliver(&delivery(1, true));
     let log = crate::state::log_capture::capture();
     world.resident.round(true).await;
+    let reports = log.reports();
     let reported: Vec<String> = log
         .finish()
         .into_iter()
         .filter(|line| line.contains("resident_auto_stop.unresolved"))
         .collect();
     assert_eq!(reported.len(), 1);
-    let event = serde_json::to_string(&crate::telemetry::report_event(&unresolved_report(
-        "auth0|verified-synthetic-owner",
-        "bybit",
-    )))
-    .unwrap();
-    for sink in [&reported[0], &event] {
+    // Codex r4 8: the report actually emitted, field by field
+    assert_eq!(
+        reports,
+        [format!(
+            "kind=resident_auto_stop.unresolved summary=resident auto stop placement unresolved; \
+             its side is held user_id=Some(\"user-1\") user_tag={:?} venue=Some(\"bybit\") \
+             target=None",
+            Some(crate::accounts::user_tag("user-1"))
+        )]
+    );
+    for sink in [&reported[0], &reports[0]] {
         for canary in ["review-account-canary", SYMBOL, "BTC"] {
             assert!(!sink.contains(canary), "{canary} in {sink}");
         }
     }
     assert!(reported[0].contains("venue=bybit"), "{}", reported[0]);
+}
+
+// Codex r4 2: a hold ends only on an authoritative read of the orders showing its stop working.
+// While the orders read is not authoritative, or the row is in a transitional state, the side
+// stays held; a cancelled row ends it.
+#[tokio::test]
+async fn a_hold_ends_only_on_an_authoritative_read_of_a_working_stop() {
+    use engine::OrderStatus::{Canceled, Creating, Updating};
+    let mut world = world();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    for status in [Creating, Updating] {
+        let mut row = full_stop_at("auto-1", trigger);
+        row.status = status;
+        world.venue.store.borrow_mut().orders = vec![row];
+        world.settle_shown();
+        assert!(
+            !world.resident.held().is_empty(),
+            "{status:?} is not yet protection"
+        );
+    }
+    world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1", trigger)];
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .orders = false;
+    world.settle_shown();
+    assert!(
+        !world.resident.held().is_empty(),
+        "the orders read is not authoritative"
+    );
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .orders = true;
+    world.settle_shown();
+    assert!(world.resident.held().is_empty(), "control: shown working");
+
+    let mut cancelled = world_holding(Holds::default());
+    *cancelled.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    cancelled.resident.deliver(&delivery(1, true));
+    cancelled.resident.round(true).await;
+    let mut row = full_stop_at("auto-1", trigger);
+    row.status = Canceled;
+    cancelled.venue.store.borrow_mut().orders = vec![row];
+    cancelled.settle_shown();
+    assert!(
+        cancelled.resident.held().is_empty(),
+        "cancelled: nothing of it is live"
+    );
+}
+
+// Codex r4 8: the side is reserved inside the admission step, before the write reaches the port.
+#[tokio::test]
+async fn the_side_is_reserved_before_its_write_reaches_the_port() {
+    let holds = Holds::default();
+    let mut world = world_holding(holds.clone());
+    let reserved = Rc::new(Cell::new(None));
+    *world.venue.after_send.borrow_mut() = Some(Box::new({
+        let reserved = reserved.clone();
+        move || {
+            reserved.set(Some(
+                holds
+                    .lock()
+                    .unwrap()
+                    .contains_key(&side_key(SYMBOL, engine::OrderSide::Sell)),
+            ))
+        }
+    }));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(reserved.get(), Some(true));
+}
+
+// Codex r4 8: nothing on a held side is cancelled either. A Full stop of its own at the auto price
+// and a farther partial would have the partial consolidated away; with an inherited hold on that
+// side nothing is written.
+#[tokio::test]
+async fn a_held_sides_stops_are_never_cancelled() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let trigger = {
+        let mut world = world();
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        world.placed()[0].trigger_price.unwrap()
+    };
+    let writes = async |held: bool| {
+        clock.0.set(1_000_000.0);
+        let holds = Holds::default();
+        if held {
+            let mut first = world_holding(holds.clone());
+            *first.venue.answer.borrow_mut() =
+                Some(Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[]))));
+            first.resident.deliver(&delivery(1, true));
+            first.resident.round(true).await;
+        }
+        let mut world = world_holding(holds);
+        let mut full = full_stop_at("a", trigger);
+        full.client_order_id = Some("tsaslaaaaaaaaaaaaaaaaaaa".into());
+        let mut partial = resting_stop("b");
+        partial.amount = 0.05;
+        partial.remaining = 0.05;
+        partial.client_order_id = Some("tsaslbaaaaaaaaaaaaaaaaaa".into());
+        world.venue.store.borrow_mut().orders = vec![full, partial];
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        clock.0.set(1_010_000.0);
+        world.resident.round(true).await;
+        world.writes()
+    };
+    let control = writes(false).await;
+    assert!(control.contains(&"cancel"), "control: {control:?}");
+    assert_eq!(writes(true).await, Vec::<&str>::new());
+    set_current(previous);
+}
+
+// Claude r3 (late): a placement whose task is cut short before its answer is reported unresolved,
+// and its warning about a held side is said once, not every round.
+#[tokio::test(start_paused = true)]
+async fn a_write_cut_short_is_reported_and_a_held_side_warns_once() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let holds = Holds::default();
+    let mut first = world_holding(holds.clone());
+    first.venue.silent.set(true);
+    first.resident.deliver(&delivery(1, true));
+    let log = crate::state::log_capture::capture();
+    {
+        let round = first.resident.round(true);
+        tokio::pin!(round);
+        let waiting = tokio::time::timeout(Duration::from_secs(1), &mut round).await;
+        assert!(waiting.is_err(), "still waiting for its answer");
+    }
+    let mut successor = world_holding(holds);
+    successor.resident.deliver(&delivery(1, true));
+    // past the maintainer's frame hold each time, so each round plans that placement again
+    for at in [1_000_000.0, 1_200_000.0, 1_400_000.0] {
+        clock.0.set(at);
+        successor.resident.round(true).await;
+    }
+    let lines = log.finish();
+    let count = |needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
+    assert_eq!(count("resident_auto_stop.unresolved"), 1, "{lines:?}");
+    assert_eq!(count("may rest; not placing another"), 1, "{lines:?}");
+    assert!(successor.placed().is_empty());
+    set_current(previous);
 }
 
 /// The Full stop the resident places on Bybit, resting at `price`.
@@ -1116,16 +1282,42 @@ async fn an_acknowledged_stop_holds_its_side_until_the_store_shows_it() {
         assert!(!absent.resident.held().is_empty(), "{symbol} {side:?}");
     }
 
-    // its fill settles it too
+    // Codex r4 5: its fill ends it only once an authoritative read shows no row of it live and
+    // the position it guarded flat; a partial fill of a stop not yet shown stays held
     absent.resident.settle_filled(&[Fill {
         id: None,
         order_id: "auto-1".into(),
         symbol: SYMBOL.into(),
         side: engine::OrderSide::Sell,
         price: 57_000.0,
-        amount: 0.1,
+        amount: 0.01,
     }]);
-    assert!(absent.resident.held().is_empty());
+    absent.settle_shown();
+    assert!(!absent.resident.held().is_empty(), "the long is still open");
+    absent.venue.store.borrow_mut().positions[0].contracts = 0.0;
+    absent
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .positions = false;
+    absent.settle_shown();
+    assert!(
+        !absent.resident.held().is_empty(),
+        "flat, but the positions read is not authoritative"
+    );
+    absent
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .positions = true;
+    absent.settle_shown();
+    assert!(absent.resident.held().is_empty(), "filled in full: flat");
     set_current(previous);
 }
 

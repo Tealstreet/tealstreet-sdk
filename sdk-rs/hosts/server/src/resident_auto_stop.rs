@@ -26,7 +26,7 @@ use safe_cex_enforced_risk::settings::{
     PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
-use safe_cex_engine::engine::{Command, Fill};
+use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
 use serde::{Deserialize, Serialize};
@@ -314,17 +314,34 @@ pub(crate) struct Resident {
     unresolved: Holds,
     /// The policy revision the running round maintains.
     round_revision: u64,
+    /// Marks a command as the resident's on the algo port, which then settles the account's own
+    /// pre-dispatch refusal of it and keeps its partial-effect evidence (other algos keep theirs).
+    mark: Box<dyn Fn(CommandId)>,
+    /// Held sides already warned about, so a planner retrying one each round warns once.
+    warned: BTreeSet<String>,
 }
 
 /// A placement that is or may be resting but the store has not shown: an acknowledged one by
 /// the ids its answer returned, an unknown one (or an empty acknowledgement) by none. It never
 /// lapses on time, since the engine's uncertain-placement fence admits enforced reduce-only
-/// orders. With no ids nothing correlates a later row to it, so it holds until the resident is
-/// rebuilt and that side is the client's; the caller-id tag is what lets it end sooner.
+/// orders. With no ids nothing correlates a later row to it, so it holds that side for the
+/// client until a box restart or move (a rebuilt account on this box keeps it); the caller-id
+/// tag is what lets it end sooner.
 pub struct Unresolved {
     symbol: String,
     side: engine::OrderSide,
     ids: BTreeSet<String>,
+    /// One of its ids filled: once no row of it is live and its position side is flat, it ended.
+    filled: bool,
+}
+
+/// How a held placement stands in an authoritative read of the account's orders.
+enum Reconciled {
+    /// Resting: a working protective stop of its symbol and side under one of its ids.
+    Resting,
+    /// Ended: a row of it closed or cancelled, or one of its ids filled, no row of it is live
+    /// and the position it guarded is flat. A partial fill of a stop not yet shown stays held.
+    Ended,
 }
 
 impl Unresolved {
@@ -333,21 +350,55 @@ impl Unresolved {
             symbol: symbol.to_owned(),
             side,
             ids,
+            filled: false,
         }
     }
 
-    /// The store shows it: a protective stop of its symbol and side under one of its ids. An id
-    /// alone could be another symbol's order on a venue whose ids are not unique across them.
-    fn shown(&self, store: &AlgoStore) -> bool {
+    /// Its standing in `store`, or None while it may still be live and unseen: the orders read
+    /// is not yet authoritative, or a row of it is in a transitional state (creating, updating,
+    /// cancelling), which the maintainer would not count as protection. An id alone could be
+    /// another symbol's order on a venue whose ids are not unique across them.
+    fn reconciled(&self, store: &AlgoStore) -> Option<Reconciled> {
+        if !store.loaded.is_some_and(|loaded| loaded.orders) {
+            return None;
+        }
         let guards = match self.side {
             engine::OrderSide::Sell => PositionSide::Long,
             engine::OrderSide::Buy => PositionSide::Short,
         };
-        store.orders.iter().any(|order| {
-            self.ids.contains(&order.id)
-                && order.side == self.side
-                && is_loss_stop_for(&order_of(order), &self.symbol, guards)
-        })
+        let rows: Vec<&engine::Order> = store
+            .orders
+            .iter()
+            .filter(|order| {
+                self.ids.contains(&order.id)
+                    && order.side == self.side
+                    && is_loss_stop_for(&order_of(order), &self.symbol, guards)
+            })
+            .collect();
+        use engine::OrderStatus::{Canceled, Closed, Open};
+        if rows.iter().any(|order| order.status == Open) {
+            Some(Reconciled::Resting)
+        } else if rows
+            .iter()
+            .any(|order| matches!(order.status, Closed | Canceled))
+            || (self.filled && rows.is_empty() && self.guards_nothing(store, guards))
+        {
+            Some(Reconciled::Ended)
+        } else {
+            None
+        }
+    }
+
+    /// An authoritative read of the positions shows its side flat.
+    fn guards_nothing(&self, store: &AlgoStore, guards: PositionSide) -> bool {
+        let side = match guards {
+            PositionSide::Long => engine::PositionSide::Long,
+            PositionSide::Short => engine::PositionSide::Short,
+        };
+        store.loaded.is_some_and(|loaded| loaded.positions)
+            && !store.positions.iter().any(|position| {
+                position.symbol == self.symbol && position.side == side && position.contracts != 0.0
+            })
     }
 
     fn filled_by(&self, fill: &Fill) -> bool {
@@ -360,9 +411,9 @@ fn side_key(symbol: &str, side: engine::OrderSide) -> String {
     format!("{symbol}\0{side:?}")
 }
 
-/// Drops the holds whose stop the store now shows, handing their ids to `state` as the
-/// resident's own first: a successor that inherited the hold owns the stop its predecessor
-/// placed, so it moves that stop rather than placing a second.
+/// Drops the holds an authoritative read of the orders reconciles: a resting one hands its ids to
+/// `state` as the resident's own first, so a successor that inherited the hold moves that stop
+/// rather than placing a second; an ended one leaves nothing live on its side.
 fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut AutoStopState) {
     let mut held = holds
         .lock()
@@ -371,15 +422,42 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
         return;
     }
     let now = executor::now_ms();
-    held.retain(|_, placement| {
-        if !placement.shown(store) {
-            return true;
+    held.retain(|_, placement| match placement.reconciled(store) {
+        None => true,
+        Some(Reconciled::Resting) => {
+            for id in &placement.ids {
+                state.remember_own_auto_stop(id, account, now);
+            }
+            false
         }
-        for id in &placement.ids {
-            state.remember_own_auto_stop(id, account, now);
-        }
-        false
+        Some(Reconciled::Ended) => false,
     });
+}
+
+/// Reports a held placement with no id to correlate (`unresolved_report`).
+fn report_unresolved(owner: &str, venue: &str) {
+    let report = unresolved_report(owner, venue);
+    crate::state::Log::error(
+        &format!(
+            "{} user_tag={} venue={venue}",
+            report.summary,
+            report.user_tag.as_deref().unwrap_or_default()
+        ),
+        &report,
+    );
+}
+
+/// A queued placement awaiting its answer: dropped before the answer (its task cut short, as a
+/// same-box rebuild does), its side stays held with no id, so it is reported as unresolved.
+/// Holds the owner and venue to report, None once answered.
+struct Unanswered(Option<(String, String)>);
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        if let Some((owner, venue)) = self.0.take() {
+            report_unresolved(&owner, &venue);
+        }
+    }
 }
 
 /// The resident-unresolved report: closed fields only. The journal line and Sentry event never
@@ -396,6 +474,7 @@ fn unresolved_report<'a>(owner: &'a str, venue: &'a str) -> crate::telemetry::Re
 }
 
 impl Resident {
+    #[allow(clippy::too_many_arguments)] // each of the host's hooks is its own closure
     pub(crate) fn new(
         port: Rc<dyn AccountPort>,
         account: &str,
@@ -404,6 +483,7 @@ impl Resident {
         held_live: Box<dyn Fn() -> bool>,
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
+        mark: Box<dyn Fn(CommandId)>,
     ) -> Self {
         let unresolved = gate.holds.clone();
         Resident {
@@ -424,6 +504,8 @@ impl Resident {
             queued: Vec::new(),
             unresolved,
             round_revision: 0,
+            mark,
+            warned: BTreeSet::new(),
         }
     }
 
@@ -579,6 +661,8 @@ impl Resident {
                 &mut policy.state,
             );
         }
+        let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
+        self.warned.retain(|key| held.contains(key));
         let writer = self.writer_now();
         let became = writer == Writer::Resident && self.writer != Writer::Resident;
         self.advertise(writer);
@@ -608,16 +692,7 @@ impl Resident {
     /// restart or move, so it is reported (throttled per box by the Sentry fingerprint).
     fn hold(&self, key: String, placed: Unresolved) {
         if placed.ids.is_empty() {
-            let venue = self.port.store().venue.clone();
-            let report = unresolved_report(&self.owner, &venue);
-            crate::state::Log::error(
-                &format!(
-                    "{} user_tag={} venue={venue}",
-                    report.summary,
-                    report.user_tag.as_deref().unwrap_or_default()
-                ),
-                &report,
-            );
+            report_unresolved(&self.owner, &self.port.store().venue);
         }
         self.held().insert(key, placed);
     }
@@ -634,7 +709,10 @@ impl Resident {
         if held.is_empty() || fills.is_empty() {
             return;
         }
-        held.retain(|_, placement| !fills.iter().any(|fill| placement.filled_by(fill)));
+        // a partial fill leaves the stop resting: the hold ends only on an authoritative read
+        for placement in held.values_mut() {
+            placement.filled |= fills.iter().any(|fill| placement.filled_by(fill));
+        }
     }
 
     fn snapshot(&self, policy: &Policy, symbol: Option<&str>, at: f64) -> Snapshot {
@@ -781,10 +859,12 @@ impl Resident {
             Action::PlaceStop { symbol, side, .. } => {
                 let key = side_key(symbol, engine_side(*side));
                 if self.held().contains_key(&key) {
-                    crate::state::Log::warn(&format!(
-                        "{}: resident auto stop: an earlier {symbol} stop may rest; not placing another",
-                        self.account
-                    ));
+                    if self.warned.insert(key.clone()) {
+                        crate::state::Log::warn(&format!(
+                            "{}: resident auto stop: an earlier {symbol} stop may rest; not placing another",
+                            self.account
+                        ));
+                    }
                     return SendResult::Failed {
                         message: "an earlier stop on this side may rest".into(),
                         may_have_taken_effect: true,
@@ -839,7 +919,12 @@ impl Resident {
                 ),
             ),
         };
-        let (admit, port, account) = (self.gate.admit.clone(), self.port.clone(), &self.account);
+        let (admit, port, account, mark) = (
+            self.gate.admit.clone(),
+            self.port.clone(),
+            &self.account,
+            &self.mark,
+        );
         let (mut command, mut queued) = (Some(command), None);
         let (holds, provisional) = (self.unresolved.clone(), placement.clone());
         let Some(_hold) = admit(self.round_revision, &mut || {
@@ -853,6 +938,7 @@ impl Resident {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(key.clone(), Unresolved::new(symbol, *side, BTreeSet::new()));
             }
+            mark(id);
             queued = command.take().map(|command| port.command(command));
         }) else {
             return SendResult::AccountChanged;
@@ -861,7 +947,15 @@ impl Resident {
             return SendResult::AccountChanged;
         };
         let mut placed_ids: Option<BTreeSet<String>> = None;
-        let Ok(answer) = tokio::time::timeout(WRITE_ANSWER, queued).await else {
+        let mut unanswered = Unanswered(
+            placement
+                .as_ref()
+                .map(|_| (self.owner.clone(), self.port.store().venue.clone())),
+        );
+        let answer = tokio::time::timeout(WRITE_ANSWER, queued).await;
+        // answered, or timed out and reported below: either way not cut short
+        unanswered.0 = None;
+        let Ok(answer) = answer else {
             crate::state::Log::warn(&format!(
                 "{}: resident auto stop {kind}: no answer in {}s; it may still complete",
                 self.account,

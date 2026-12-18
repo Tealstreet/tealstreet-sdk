@@ -883,6 +883,8 @@ struct Port {
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     next: Cell<CommandId>,
     pending: RefCell<HashMap<CommandId, oneshot::Sender<Result<String, VenueError>>>>,
+    /// The resident Auto SL's queued commands (`resident_completion`, `refused_before_dispatch`).
+    resident_commands: RefCell<std::collections::HashSet<CommandId>>,
     name: String,
     who: crate::audit::Who,
     emit: Emit,
@@ -1328,25 +1330,56 @@ impl Port {
     }
 
     fn settle(&self, notice: &Value) {
-        let settled = match notice["type"].as_str() {
-            Some("done") => completion(notice),
-            Some("error") => match refused_before_dispatch(notice) {
-                Some(refusal) => Err(refusal),
-                None => return,
-            },
-            _ => return,
-        };
         let Some(id) = notice["command"]
             .as_u64()
             .and_then(|id| u32::try_from(id).ok())
         else {
             return;
         };
+        // TEAL-835: only the resident's own writes read the account's pre-dispatch refusals and
+        // partial-effect evidence; every other algo keeps the answers it always had
+        let resident = self.resident_commands.borrow().contains(&id);
+        let settled = match notice["type"].as_str() {
+            Some("done") if resident => resident_completion(notice),
+            Some("done") => completion(notice),
+            Some("error") if resident => match refused_before_dispatch(notice) {
+                Some(refusal) => Err(refusal),
+                None => return,
+            },
+            _ => return,
+        };
         let Some(waiter) = self.pending.borrow_mut().remove(&id) else {
             return;
         };
+        self.resident_commands.borrow_mut().remove(&id);
         let _ = waiter.send(settled);
     }
+}
+
+/// `completion` for a resident write, keeping the native evidence that part of it took effect
+/// (`partial_effects`, as a DELEGATED receipt reads it): a rejection that kept an order must not
+/// read as no effect, so it carries the kept ids and is unknown.
+fn resident_completion(notice: &Value) -> Result<String, VenueError> {
+    completion(notice).map_err(|mut error| {
+        let detail = &notice["detail"];
+        if crate::session::order_frames::partial_effects(detail) {
+            let ids = detail["partial"]["orderIds"]
+                .as_array()
+                .or(detail["partialOrderIds"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            error.partial = Some(Box::new(safe_cex_engine::error::Partial {
+                order_ids: ids,
+                total: None,
+                failed_index: None,
+            }));
+            error.outcome = Some(Outcome::Unknown);
+        }
+        error
+    })
 }
 
 /// The native host's refusals of a command it never queued: nothing reached the venue. "command
@@ -1626,6 +1659,7 @@ pub(crate) async fn run_with_identity(
         subscribers: RefCell::default(),
         next: Cell::new(0),
         pending: RefCell::default(),
+        resident_commands: RefCell::default(),
         name: name.clone(),
         who: who.clone(),
         emit,
@@ -1747,6 +1781,12 @@ pub(crate) async fn run_with_identity(
                 (reach.broadcast)(Some(frame));
             }),
             resident_stopped.clone(),
+            {
+                let port = port.clone();
+                Box::new(move |id| {
+                    port.resident_commands.borrow_mut().insert(id);
+                })
+            },
         );
         cx.spawn(resident.run(rx));
         tx
@@ -2428,9 +2468,11 @@ mod tests {
     use serde_json::json;
 
     /// CodeRabbit (#4417): the native host refuses a command it never queued (its pending limit,
-    /// its command IDs exhausted) with an `error` notice naming it. The port settles it `NotSent`,
-    /// not after a 60 s wait as an unknown. A duplicate ID names an earlier command still in
-    /// flight, so it settles nothing.
+    /// its command IDs exhausted) with an `error` notice naming it. The port settles a resident
+    /// write's `NotSent`, not after a 60 s wait as an unknown. A duplicate ID names an earlier
+    /// command still in flight, so it settles nothing. Codex r4 7, 6: only the resident's own
+    /// writes read these, and a resident write's rejection that kept an order carries the kept
+    /// ids through the decoder and is unknown; every other algo's answers are unchanged.
     #[tokio::test(flavor = "current_thread")]
     async fn the_port_settles_a_refusal_before_dispatch_as_not_sent() {
         tokio::task::LocalSet::new()
@@ -2453,6 +2495,7 @@ mod tests {
                     subscribers: RefCell::default(),
                     next: Cell::new(0),
                     pending: RefCell::default(),
+                    resident_commands: RefCell::default(),
                     name: "main".into(),
                     who: crate::audit::Who {
                         user: "A".into(),
@@ -2468,29 +2511,56 @@ mod tests {
                     running: account.running.clone(),
                     tap: None,
                 };
-                let waiting = |id| {
+                let waiting = |id, resident: bool| {
                     let (tx, rx) = oneshot::channel();
                     port.pending.borrow_mut().insert(id, tx);
+                    if resident {
+                        port.resident_commands.borrow_mut().insert(id);
+                    }
                     rx
                 };
                 let refused = |id, error| json!({"type": "error", "command": id, "error": error});
+                let mut other = waiting(1, false);
+                port.settle(&refused(1, "pending command limit reached"));
+                assert!(
+                    other.try_recv().is_err(),
+                    "another algo's command keeps the account's existing answers"
+                );
                 for (id, error) in [
-                    (1, "pending command limit reached"),
-                    (2, "account command IDs exhausted"),
+                    (2, "pending command limit reached"),
+                    (3, "account command IDs exhausted"),
                 ] {
-                    let mut rx = waiting(id);
+                    let mut rx = waiting(id, true);
                     port.settle(&refused(id, error));
                     let settled = rx.try_recv().expect("settled").unwrap_err();
                     assert_eq!(settled.outcome, Some(Outcome::NotSent), "{error}");
                     assert_eq!(settled.message, error);
                 }
-                let mut rx = waiting(3);
-                port.settle(&refused(3, "command ID already pending"));
+                let mut rx = waiting(4, true);
+                port.settle(&refused(4, "command ID already pending"));
                 assert!(rx.try_recv().is_err(), "the earlier command settles it");
-                port.settle(&json!({"type": "error", "command": 3, "error": "invalid command"}));
+                port.settle(&json!({"type": "error", "command": 4, "error": "invalid command"}));
                 assert!(rx.try_recv().is_err(), "an unknown error proves nothing");
-                port.settle(&json!({"type": "done", "command": 3, "result": "null"}));
+                port.settle(&json!({"type": "done", "command": 4, "result": "null"}));
                 assert_eq!(rx.try_recv().unwrap().unwrap(), "null", "control");
+
+                let kept = |id| {
+                    json!({"type": "done", "command": id, "error": "refused", "detail": {
+                        "outcome": "rejected", "partial": {"orderIds": ["kept-1"]}}})
+                };
+                let mut resident = waiting(5, true);
+                port.settle(&kept(5));
+                let settled = resident.try_recv().unwrap().unwrap_err();
+                assert_eq!(settled.outcome, Some(Outcome::Unknown));
+                assert_eq!(settled.partial.unwrap().order_ids, ["kept-1"]);
+                let mut other = waiting(6, false);
+                port.settle(&kept(6));
+                let settled = other.try_recv().unwrap().unwrap_err();
+                assert_eq!(
+                    (settled.outcome, settled.partial.is_none()),
+                    (Some(Outcome::Rejected), true),
+                    "another algo's decoding is unchanged"
+                );
                 account.handle.dispose();
             })
             .await;
