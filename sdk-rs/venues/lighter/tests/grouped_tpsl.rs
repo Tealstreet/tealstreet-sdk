@@ -322,6 +322,8 @@ enum After {
     Refused,
     /// A first 21104, whose fresh-nonce read then fails before any resend.
     StaleNonceThenReadFails,
+    /// A first 21104, whose fresh-nonce read is then lost in transport.
+    StaleNonceThenReadLost,
     /// A first 21104, then its fresh-nonce resend's reply proves nothing (23000).
     StaleNonceThenUnknown,
     /// An HTTP 503 the engine seals as Unknown without the venue's terminal.
@@ -409,7 +411,15 @@ fn group_then_separate_placement(proven: usize, after: After) -> Ending {
             break error;
         }
         if let Some(nonce) = find(&out, "nextNonce") {
-            if nonce_refused {
+            if nonce_refused && matches!(after, After::StaleNonceThenReadLost) {
+                e.handle(
+                    at,
+                    Event::HttpFailed {
+                        request: nonce.id,
+                        error: "transport lost",
+                    },
+                );
+            } else if nonce_refused {
                 reply_at(
                     &mut e,
                     at,
@@ -427,7 +437,7 @@ fn group_then_separate_placement(proven: usize, after: After) -> Ending {
                     400,
                     r#"{"code":21701,"message":"invalid order base amount"}"#,
                 ),
-                After::StaleNonceThenReadFails => {
+                After::StaleNonceThenReadFails | After::StaleNonceThenReadLost => {
                     nonce_refused = true;
                     (400, r#"{"code":21104,"message":"invalid nonce"}"#)
                 }
@@ -503,7 +513,11 @@ fn group_then_separate_placement(proven: usize, after: After) -> Ending {
 /// placed; the refused order is neither, and is never resent.
 #[test]
 fn a_refusal_after_an_unproven_acknowledged_group_is_unknown_with_its_legs() {
-    for after in [After::Refused, After::StaleNonceThenReadFails] {
+    for after in [
+        After::Refused,
+        After::StaleNonceThenReadFails,
+        After::StaleNonceThenReadLost,
+    ] {
         let end = group_then_separate_placement(1, after);
         let message = &end.error.message;
         assert_eq!(end.error.outcome, Some(Outcome::Unknown), "{message}");
