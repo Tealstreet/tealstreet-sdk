@@ -1982,7 +1982,7 @@ impl LinkGap {
 }
 
 /// Hub to box (§7's table). `Unknown` is any frame type this build does not
-/// know (`replay`, §10.4, until Phase 3), which the box ignores.
+/// know, which the box ignores.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum HubFrame {
@@ -1999,8 +1999,33 @@ pub enum HubFrame {
         #[serde(rename = "stateFloorMs")]
         state_floor_ms: u64,
     },
+    /// Re-read the venue's fills for a window an abnormally ended epoch could
+    /// not report (§10.4).
+    Replay(LinkReplay),
     #[serde(other)]
     Unknown,
+}
+
+/// The widest window one `replay` asks for: the venues' fill history goes back
+/// about this far, and the hub clamps `fromMs` to it.
+pub const MAX_REPLAY_WINDOW_MS: u64 = 7 * 24 * 3_600_000;
+
+/// `replay {owner, account, fromMs, toMs}` (§7, §10.4): the box reads that
+/// account's fills between the two venue times and sends each as a replayed `fill`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkReplay {
+    pub owner: String,
+    /// The account digest; a replay always names one account.
+    pub account: String,
+    pub from_ms: u64,
+    pub to_ms: u64,
+}
+
+/// A replayed fill's `event_id` key (§6.4): its order key and execution id
+/// under a prefix no live key starts with, since a live key starts with a symbol.
+pub fn replayed_fill_key(symbol: &str, order_id: &str, execution_id: &str) -> String {
+    format!("replay\0{symbol}\0{order_id}\0{execution_id}")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2182,6 +2207,11 @@ impl std::fmt::Debug for HubFrame {
                 .debug_struct("Slow")
                 .field("state_floor_ms", state_floor_ms)
                 .finish(),
+            Self::Replay(replay) => f
+                .debug_struct("Replay")
+                .field("from_ms", &replay.from_ms)
+                .field("to_ms", &replay.to_ms)
+                .finish_non_exhaustive(),
             Self::Unknown => f.write_str("Unknown"),
         }
     }
@@ -2337,6 +2367,15 @@ impl HubFrame {
             }
             Self::Slow { state_floor_ms } => {
                 check(*state_floor_ms <= MAX_STATE_CADENCE_MS, Invalid::Bounds)
+            }
+            Self::Replay(replay) => {
+                check(valid_owner(&replay.owner), Invalid::Owner)?;
+                check(valid_digest(&replay.account), Invalid::Account)?;
+                check(
+                    replay.from_ms < replay.to_ms
+                        && replay.to_ms - replay.from_ms <= MAX_REPLAY_WINDOW_MS,
+                    Invalid::Bounds,
+                )
             }
             Self::Unknown => Ok(()),
         }
