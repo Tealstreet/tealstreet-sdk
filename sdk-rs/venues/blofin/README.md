@@ -139,8 +139,8 @@ Order snapshots and private stream rows publish the venue-reported sources,
 including on an entry's attached legs, so an edit carries a reported mark. A
 standalone TP/SL row with no per-leg source reads its `triggerPriceType`, stored
 as `last` when unrecognised. A later stream or snapshot row that omits an
-unchanged leg's source keeps the recognised one that leg's own latest row
-reported; a carried source is not read-back proof for an edit. A merged leg sends
+unchanged leg's source keeps the one that leg's own latest row reported; a
+carried source is not read-back proof for an edit. A merged leg sends
 `last` for an unrecognised source. See
 [BloFin's trading API](https://docs.blofin.com/index.html#trading).
 

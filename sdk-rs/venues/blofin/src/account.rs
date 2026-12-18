@@ -1166,8 +1166,8 @@ impl Blofin {
         }]
     }
     /// A row that omits an unchanged leg's source keeps the one reported before (TEAL-755),
-    /// read from that leg's own latest stored row and only as a source BloFin accepts back;
-    /// a genuinely untyped leg stays on BloFin's last. Its orders publish the kept source.
+    /// read from that leg's own latest stored row; a genuinely untyped leg stays on BloFin's
+    /// last. Its orders publish the kept source. Every write path normalises an unknown one.
     fn keep_omitted_sources(&self, orders: &mut [Order], source: &mut Source) {
         let [tp_carried, sl_carried] = &mut source.carried;
         for (leg, price, kind, carried) in [
@@ -1197,11 +1197,7 @@ impl Blofin {
                 } else {
                     (prior.sl, &prior.sl_type)
                 };
-                if kind.is_empty()
-                    && price > 0.0
-                    && near(price, prior_price)
-                    && matches!(prior_kind.as_str(), "last" | "mark" | "index")
-                {
+                if kind.is_empty() && price > 0.0 && near(price, prior_price) {
                     kind.clone_from(prior_kind);
                     *carried = true;
                 }
