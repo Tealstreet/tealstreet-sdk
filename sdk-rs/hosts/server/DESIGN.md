@@ -82,6 +82,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_DIAGNOSTIC_BUILD`                                                   | `0`            | `1` enables `diagnostic:server-health` frames for verbose clients                                                                                                                                      |
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup              |
+| `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `0`            | Startup opt-in for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): `0` off, `1` on; other nonempty values refuse startup                                             |
 | `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                            |
 
 The production image compiles the `delegated-order-frames` feature but keeps its
@@ -1677,6 +1678,28 @@ a socket uses, as one more in-process client:
 - **Lifecycle:**
   - Algos are owned by the account entry in `accounts.rs` and die on dispose. Chases and TWAPs keep running while the account is parked.
 - **Wire:** algo ops (`chaser:*`, `twap:*`, `exec`) reach the algo through a registry in `accounts.rs`: `fn algo(op) -> Option<&dyn AlgoFactory>`. Replies use the existing op names.
+
+### Resident Auto SL (TEAL-835)
+
+`src/resident_auto_stop.rs` runs `safe-cex-enforced-risk`'s Auto SL maintainer (`host::maintainer`,
+the policy the web page runs) on a DELEGATED account's algo thread, over the same account port.
+Its book is the CLI gate's (`cli_gate::read_store_book`): the store alone, every resting opening
+reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
+
+- **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP=1`, a client delivered
+  the account's policy (`AlgoInput::RiskPolicy`, highest revision kept), the account is DELEGATED
+  now, and no client holds it live. Each send rechecks, so a client that attaches mid-round stops
+  the round. No client advertises standing down yet (TEAL-838), so a held account is the client's.
+- **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
+  `{autoStopWriter: "resident" | "client"}` to live holders.
+- **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
+  of attached legs, against writers it cannot see (a LOCAL page).
+- **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
+  amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed.
+- **Not yet.** Nothing on the socket sends `RiskPolicy` (its client message is TEAL-656), so the
+  maintainer is inert in production. Also pending: `risk.*` events (warnings go to the journal),
+  sizing automated openings, the auto stop caller-id tag, writing ownership back to the TEAL-648
+  record, and running chases/TWAPs in the book.
 
 ## Multi-node (fe7lgm; post-cutover design, not implemented)
 

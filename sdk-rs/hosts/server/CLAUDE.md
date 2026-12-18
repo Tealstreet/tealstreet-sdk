@@ -937,3 +937,10 @@ leaves the signer, jobs and existing latch intact. Missing purpose, explicit
 `recovery` and unprotected operator starts retain their existing behavior.
 These guards do not export or migrate keys and do not advertise
 `residentTransferV1`; the planned-roll transfer protocol is still pending.
+
+## Resident Auto SL (TEAL-835)
+
+`src/resident_auto_stop.rs` runs the enforced-risk crate's Auto SL maintainer natively for a
+DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP=1`, a delivered policy and no live
+holder. Contract and what is still missing: `DESIGN.md` "Resident Auto SL". Its decisions are the
+crate's; change policy in the crate (TS parity), never here.

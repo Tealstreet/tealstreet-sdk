@@ -62,6 +62,7 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         delegated_order_frames_from_env()?;
+        resident_auto_stop_from_env()?;
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let number = |name: &str, default: usize| -> Result<usize, String> {
             var(name).map_or(Ok(default), |value| {
@@ -129,10 +130,25 @@ pub(crate) fn delegated_order_frames_from_env() -> Result<bool, String> {
 }
 
 fn parse_delegated_order_frames(value: Option<&str>) -> Result<bool, String> {
+    parse_switch("TEALSTREET_DELEGATED_ORDER_FRAMES", value)
+}
+
+/// TEAL-835: whether a DELEGATED resident may maintain Auto SL itself. Startup-only, like
+/// `TEALSTREET_DELEGATED_ORDER_FRAMES`; off by default.
+pub(crate) fn resident_auto_stop_from_env() -> Result<bool, String> {
+    parse_switch(
+        "TEALSTREET_RESIDENT_AUTO_STOP",
+        std::env::var("TEALSTREET_RESIDENT_AUTO_STOP")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_switch(name: &str, value: Option<&str>) -> Result<bool, String> {
     match value {
         None | Some("" | "0") => Ok(false),
         Some("1") => Ok(true),
-        Some(_) => Err("TEALSTREET_DELEGATED_ORDER_FRAMES must be 0 or 1".into()),
+        Some(_) => Err(format!("{name} must be 0 or 1")),
     }
 }
 

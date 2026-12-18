@@ -1,0 +1,529 @@
+//! TEAL-835 (`REALTIME_EVENTS_v1` §14–15 in the monorepo): a DELEGATED resident's Auto SL
+//! maintainer. It runs `safe-cex-enforced-risk`'s `host::maintainer`, the policy the web page runs,
+//! natively over the algo host's account port, on the book a store-only host reads
+//! (`cli_gate::read_store_book`, the CLI gate's).
+//!
+//! It is the account's writer only while every gate holds: the box runs with
+//! `TEALSTREET_RESIDENT_AUTO_STOP=1`, a client delivered the account's policy, the account is
+//! DELEGATED, and no client holds it live. No client stands down yet (TEAL-838), so an attached
+//! client stays the writer and the resident yields the moment one attaches (§15.1).
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use safe_cex_algos::{AccountPort, AlgoStore, amend_command, cancel_command, executor};
+use safe_cex_enforced_risk::cli_gate::read_store_book;
+use safe_cex_enforced_risk::host::maintainer::{
+    Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
+    StoreView,
+};
+use safe_cex_enforced_risk::host::state::{AutoStopState, HostPosition};
+use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade};
+use safe_cex_enforced_risk::settings::{
+    PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
+};
+use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
+use safe_cex_engine::engine::Command;
+use safe_cex_engine::error::Outcome;
+use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+/// Memory-key lifetime (`m` = `lifetime\0k`): one per resident maintainer.
+const LIFETIME: &str = "resident";
+/// How often the writer is looked at again with nothing else to wake the maintainer: a client
+/// leaving sends no input.
+const IDLE_CHECK: Duration = Duration::from_secs(5);
+
+/// The account's policy as a client delivers it (§14), under the router's revision. Each member is
+/// the stored settings value.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Delivery {
+    pub revision: u64,
+    /// `trade.enforcedRiskMode`.
+    #[serde(default)]
+    pub mode: Value,
+    /// `trade.enforcedRiskPlannedStops`.
+    #[serde(default)]
+    pub planned_stops: PlannedStops,
+    /// `trade.enforcedRiskAutoStopFrozen`.
+    #[serde(default)]
+    pub frozen: Value,
+    /// `trade.enforcedRiskAutoStopExcluded`.
+    #[serde(default)]
+    pub excluded: Value,
+    /// The Auto SL ownership record (TEAL-648).
+    #[serde(default)]
+    pub owned: Value,
+}
+
+/// Who maintains the account's Auto SL stops (§15.1 `autoStopWriter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Writer {
+    Resident,
+    Client,
+}
+
+/// What the algo host tells the maintainer.
+pub enum Input {
+    Deliver(Box<Delivery>),
+    /// A socket joined: holders changed.
+    Joined,
+}
+
+/// What the account lends its maintainer.
+#[derive(Clone)]
+pub struct Gate {
+    /// Whether the account is DELEGATED now: a Cosigned choice moves it off the resident (§15.2).
+    pub delegated: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// The box flag, read once per account.
+pub fn enabled() -> bool {
+    crate::config::resident_auto_stop_from_env().unwrap_or(false)
+}
+
+/// The policy copy the resident keeps: the highest revision delivered.
+struct Policy {
+    revision: u64,
+    state: AutoStopState,
+    planned: PlannedStops,
+}
+
+impl Policy {
+    fn of(delivery: &Delivery) -> Self {
+        Policy {
+            revision: delivery.revision,
+            state: AutoStopState::new(
+                with_enforced_risk_defaults(&delivery.mode),
+                &delivery.owned,
+                &delivery.frozen,
+                &delivery.excluded,
+            ),
+            planned: delivery.planned_stops.clone(),
+        }
+    }
+
+    /// A newer delivery replaces the policy and the planned stops. The per-side state the
+    /// resident writes as it trades (frozen max loss, ownership) stays its own.
+    fn take(&mut self, delivery: &Delivery) -> bool {
+        if delivery.revision <= self.revision {
+            return false;
+        }
+        self.revision = delivery.revision;
+        self.state.mode = with_enforced_risk_defaults(&delivery.mode);
+        self.planned = delivery.planned_stops.clone();
+        true
+    }
+}
+
+/// One read of the store in the crate's types (TS `exchange.store`), with one symbol's market and
+/// book.
+struct Snapshot {
+    venue: String,
+    orders: Vec<Rc<Order>>,
+    positions: Vec<HostPosition>,
+    native: BTreeMap<String, f64>,
+    positions_loaded: bool,
+    positions_complete: bool,
+    orders_loaded: bool,
+    market: Option<Market>,
+    book: Option<Book>,
+}
+
+fn positive(value: f64) -> Option<f64> {
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+impl Snapshot {
+    fn read(
+        store: &AlgoStore,
+        account: &str,
+        policy: &Policy,
+        symbol: Option<&str>,
+        at: f64,
+    ) -> Self {
+        let extras = StoreExtras {
+            option_symbols: store.option_symbols.iter().cloned().collect(),
+            ..StoreExtras::default()
+        };
+        let trade = symbol.and_then(|symbol| read_trade(store, &extras, symbol));
+        let book = trade.as_ref().map(|trade| {
+            read_store_book(
+                trade,
+                account,
+                resolve_enforced_risk_account(&policy.state.mode, account),
+                Some(&policy.planned),
+                Vec::new(),
+                at,
+            )
+        });
+        let loaded = store.loaded.unwrap_or_default();
+        Snapshot {
+            venue: store.venue.clone(),
+            orders: store.orders.iter().map(|o| Rc::new(order_of(o))).collect(),
+            positions: store
+                .positions
+                .iter()
+                .map(|p| HostPosition {
+                    position: position_of(p, None),
+                    liquidation_price: positive(p.liquidation_price),
+                })
+                .collect(),
+            native: store
+                .orders
+                .iter()
+                .filter_map(|o| Some((o.id.clone(), o.extra.as_ref()?.remaining_native?)))
+                .collect(),
+            positions_loaded: loaded.positions,
+            positions_complete: loaded.positions_complete,
+            orders_loaded: loaded.orders,
+            market: trade.map(|trade| trade.market),
+            book,
+        }
+    }
+}
+
+fn side_name(side: PositionSide) -> &'static str {
+    match side {
+        PositionSide::Long => "long",
+        PositionSide::Short => "short",
+    }
+}
+
+/// TS createStopLossOrder for an auto stop: reduce-only, triggered at `price`, good till
+/// cancelled; `amount` 0 is a Full stop.
+fn stop_order(symbol: &str, side: OrderSide, price: f64, amount: f64) -> PlaceOrderOpts {
+    PlaceOrderOpts {
+        symbol: symbol.to_owned(),
+        kind: engine::OrderType::StopLoss,
+        side: match side {
+            OrderSide::Buy => engine::OrderSide::Buy,
+            OrderSide::Sell => engine::OrderSide::Sell,
+        },
+        amount,
+        price: Some(price),
+        trigger_price: Some(price),
+        max_slippage_pct: None,
+        stop_loss: None,
+        take_profit: None,
+        reduce_only: Some(true),
+        time_in_force: Some(engine::TimeInForce::GoodTillCancel),
+        trigger_type: None,
+        tp_trigger_type: None,
+        sl_trigger_type: None,
+        client_order_id: None,
+        close: None,
+        stp_mode: None,
+        bybit_bbo: None,
+        bybit_slippage_tolerance_ticks: None,
+        implied_volatility: None,
+        attached_stop_scope: None,
+    }
+}
+
+/// The resident's Auto SL maintainer for one account, run on its algo host's thread.
+pub(crate) struct Resident {
+    port: Rc<dyn AccountPort>,
+    account: String,
+    owner: String,
+    gate: Gate,
+    /// Whether any client holds the account live.
+    held_live: Box<dyn Fn() -> bool>,
+    /// Sends a frame to every live holder.
+    broadcast: Box<dyn Fn(String)>,
+    /// Taken out for the length of a round; see `delivered`.
+    policy: Option<Policy>,
+    /// A client delivered the policy: the writer gate, read while a round holds `policy`.
+    delivered: bool,
+    maintainer: MaintainerState,
+    /// Venue key `k` -> when its recheck is due (epoch ms).
+    rechecks: BTreeMap<String, f64>,
+    writer: Writer,
+}
+
+impl Resident {
+    pub(crate) fn new(
+        port: Rc<dyn AccountPort>,
+        account: &str,
+        owner: &str,
+        gate: Gate,
+        held_live: Box<dyn Fn() -> bool>,
+        broadcast: Box<dyn Fn(String)>,
+    ) -> Self {
+        Resident {
+            port,
+            account: account.to_owned(),
+            owner: owner.to_owned(),
+            gate,
+            held_live,
+            broadcast,
+            policy: None,
+            delivered: false,
+            maintainer: MaintainerState::default(),
+            rechecks: BTreeMap::new(),
+            writer: Writer::Client,
+        }
+    }
+
+    /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
+    fn writer_now(&self) -> Writer {
+        if self.delivered && (self.gate.delegated)() && !(self.held_live)() {
+            Writer::Resident
+        } else {
+            Writer::Client
+        }
+    }
+
+    fn deliver(&mut self, delivery: &Delivery) {
+        self.delivered = true;
+        match &mut self.policy {
+            Some(policy) => {
+                policy.take(delivery);
+            }
+            None => self.policy = Some(Policy::of(delivery)),
+        }
+    }
+
+    /// Tells live holders when the writer changes (`auto-stop-writer`, §15.1).
+    fn advertise(&mut self, writer: Writer) {
+        if writer == self.writer {
+            return;
+        }
+        self.writer = writer;
+        (self.broadcast)(crate::envelope::msg(
+            &self.account,
+            "auto-stop-writer",
+            json!({ "autoStopWriter": writer }),
+        ));
+    }
+
+    pub(crate) async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input>) {
+        let mut changes = self.port.subscribe();
+        loop {
+            let now = executor::now_ms();
+            let due = self
+                .rechecks
+                .values()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let wait = if due.is_finite() {
+                Duration::from_millis((due - now).clamp(0.0, IDLE_CHECK.as_millis() as f64) as u64)
+            } else {
+                IDLE_CHECK
+            };
+            // the maintainer runs as the web's does: on rows, a delivery or a due recheck
+            let mut woken = tokio::select! {
+                change = changes.recv() => {
+                    let Some(change) = change else { return };
+                    // tickers alone move no stop
+                    change.orders || change.positions || change.resync
+                }
+                input = inputs.recv() => match input {
+                    None => return,
+                    Some(Input::Deliver(delivery)) => {
+                        self.deliver(&delivery);
+                        true
+                    }
+                    Some(Input::Joined) => false,
+                },
+                () = tokio::time::sleep(wait) => {
+                    let now = executor::now_ms();
+                    let before = self.rechecks.len();
+                    self.rechecks.retain(|_, at| *at > now);
+                    self.rechecks.len() < before
+                }
+            };
+            // one round for everything already queued: it reads the store as it is now
+            while let Ok(change) = changes.try_recv() {
+                woken |= change.orders || change.positions || change.resync;
+            }
+            self.round(woken).await;
+        }
+    }
+
+    /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
+    /// just become the writer.
+    async fn round(&mut self, woken: bool) {
+        let writer = self.writer_now();
+        let became = writer == Writer::Resident && self.writer != Writer::Resident;
+        self.advertise(writer);
+        if writer != Writer::Resident || !(woken || became) {
+            return;
+        }
+        let Some(mut policy) = self.policy.take() else {
+            return;
+        };
+        self.maintain(&mut policy).await;
+        // the resident has no server record yet: its ownership stays in its own memory
+        policy.state.take_owned_changes();
+        policy.state.take_ownership_reads();
+        self.policy = Some(policy);
+    }
+
+    fn snapshot(&self, policy: &Policy, symbol: Option<&str>, at: f64) -> Snapshot {
+        Snapshot::read(&self.port.store(), &self.account, policy, symbol, at)
+    }
+
+    /// TS scheduleAutoStopMaintenance's round: every side of every live symbol plans, then
+    /// applies, one venue write at a time.
+    async fn maintain(&mut self, policy: &mut Policy) {
+        let now = executor::now_ms();
+        let all = self.snapshot(policy, None, now);
+        let symbols = self.maintainer.begin_account_round(
+            &mut policy.state,
+            &self.account,
+            &all.venue,
+            &all.orders,
+            &all.positions,
+            all.positions_loaded,
+            all.positions_complete,
+            all.orders_loaded,
+            now,
+        );
+        let mut passes = Vec::new();
+        for symbol in symbols {
+            for side in [PositionSide::Long, PositionSide::Short] {
+                let k = format!(
+                    "{}\0{}\0{symbol}\0{}",
+                    self.owner,
+                    self.account,
+                    side_name(side)
+                );
+                let m = format!("{LIFETIME}\0{k}");
+                let pass = SidePass::new(&self.account, &symbol, side, &k, &m);
+                passes.push((symbol.clone(), pass));
+            }
+        }
+        // TS applySide first awaits its lazy imports, so every side of a round plans before any applies
+        let mut planned = Vec::with_capacity(passes.len());
+        for (symbol, pass) in &mut passes {
+            planned.push(self.step(policy, symbol, pass, |pass, ctx| pass.plan(ctx)));
+        }
+        for ((symbol, mut pass), step) in passes.into_iter().zip(planned) {
+            let mut step = match step {
+                Some(step) => step,
+                None => self.step(policy, &symbol, &mut pass, |pass, ctx| pass.next(ctx)),
+            };
+            while let PassStep::Send(action) = step {
+                let result = self.send(action).await;
+                step = self.step(policy, &symbol, &mut pass, |pass, ctx| {
+                    pass.resolve(ctx, result)
+                });
+            }
+        }
+    }
+
+    /// One pass step on a fresh read of the store, its events handled.
+    fn step<T>(
+        &mut self,
+        policy: &mut Policy,
+        symbol: &str,
+        pass: &mut SidePass,
+        run: impl FnOnce(&mut SidePass, &mut PassContext<'_, '_>) -> T,
+    ) -> T {
+        let now = executor::now_ms();
+        let snapshot = self.snapshot(policy, Some(symbol), now);
+        let remaining = |order: &Order| snapshot.native.get(&order.id).copied();
+        let view = StoreView {
+            exchange_name: &snapshot.venue,
+            orders: &snapshot.orders,
+            positions: &snapshot.positions,
+            positions_loaded: snapshot.positions_loaded,
+            positions_complete: snapshot.positions_complete,
+            orders_loaded: snapshot.orders_loaded,
+            market: snapshot.market.as_ref(),
+            live_book: snapshot.book.as_ref(),
+            remaining_native: &remaining,
+        };
+        let mut ctx = PassContext {
+            pricing: &CorePricing,
+            maintainer: &mut self.maintainer,
+            state: &mut policy.state,
+            view,
+            settings_current: true,
+            now,
+        };
+        let out = run(pass, &mut ctx);
+        for event in self.maintainer.take_events() {
+            self.on_event(event, now);
+        }
+        out
+    }
+
+    fn on_event(&mut self, event: Event, now: f64) {
+        match event {
+            Event::RecheckAfter { k, delay_ms } => {
+                self.rechecks.insert(k, now + delay_ms + 100.0);
+            }
+            Event::CancelRecheck { k } => {
+                self.rechecks.remove(&k);
+            }
+            Event::Warn { message, .. } => crate::state::Log::warn(&format!(
+                "{}: resident auto stop: {}",
+                self.account, message.key
+            )),
+            Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
+        }
+    }
+
+    async fn send(&self, action: Action) -> SendResult {
+        if self.writer_now() != Writer::Resident {
+            return SendResult::AccountChanged;
+        }
+        let capabilities = self.port.capabilities();
+        let id = self.port.next_command_id();
+        let command = match action {
+            Action::Amend {
+                order,
+                price,
+                amount,
+            } => amend_command(
+                &capabilities,
+                id,
+                order.id.clone(),
+                order.symbol.clone(),
+                price,
+                amount,
+            ),
+            Action::PlaceStop {
+                symbol,
+                side,
+                price,
+                amount,
+            } => Command::PlaceOrders {
+                command: id,
+                orders: vec![stop_order(&symbol, side, price, amount)],
+            },
+            Action::Cancel { orders } => cancel_command(
+                &capabilities,
+                id,
+                orders
+                    .iter()
+                    .map(|order| CancelOrderRef {
+                        id: order.id.clone(),
+                        symbol: order.symbol.clone(),
+                    })
+                    .collect(),
+            ),
+        };
+        match self.port.command(command).await {
+            Ok(reply) => SendResult::Done {
+                ids: serde_json::from_str::<Vec<String>>(&reply).unwrap_or_default(),
+            },
+            Err(error) => SendResult::Failed {
+                may_have_taken_effect: error.outcome != Some(Outcome::NotSent),
+                message: error.message,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "resident_auto_stop_tests.rs"]
+mod tests;

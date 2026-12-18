@@ -40,6 +40,55 @@ const sceneOf = (book: BookSpec) => ({
   lot: book.ctx.market.precision.amount,
 });
 
+/** A loaded, enforced book holding a position: where an add floor can cap (the first of a few draws that is one). */
+const heldBook = (rng: Rng): BookSpec => {
+  let book = genBook(rng);
+  for (let tries = 0; tries < 20; tries += 1) {
+    const held = book.positionsLoaded && book.policy.kind === 'enforced' && book.positions.some((p) => p.contracts > 0);
+    if (held) return book;
+    book = genBook(rng);
+  }
+  return book;
+};
+
+/** A held book reduced to its positions and their loss stops, so the add floor, not a refusal, decides the size. */
+const plainHeldBook = (rng: Rng): BookSpec => {
+  const book = heldBook(rng);
+  const exits = (o: Order) =>
+    o.type === OrderType.StopLoss && book.positions.some((p) => p.contracts > 0 && o.side !== entrySideOf(p.side));
+  const orders = book.orders.filter(exits).map((o) => ({ ...o, status: OrderStatus.Open }));
+  return {
+    ...book,
+    orders,
+    extraEntries: undefined,
+    hooks: { nativeRemaining: Object.fromEntries(orders.map((o) => [o.id, o.remaining])) },
+  };
+};
+
+/** A side holding a position most of the time: the add floor binds only there. */
+const heldSideOf = (rng: Rng, book: BookSpec) => {
+  const held = book.positions.filter((p) => p.contracts > 0).map((p) => p.side);
+  return held.length > 0 && rng.chance(0.85) ? rng.pick(held) : sideOf(rng);
+};
+
+/**
+ * The policy's `minStopDistancePct`: absent (the 0.5% default), invalid (the default again), a configured percent, or
+ * one landing on a whole number of ticks from the reference, or between two ticks.
+ */
+const withAddFloor = (rng: Rng, book: BookSpec): BookSpec => {
+  if (book.policy.kind !== 'enforced' || rng.chance(0.2)) return book;
+  const reference = book.referencePrice;
+  const tick = book.ctx.market.precision.price;
+  const ticks = rng.int(1, 400) + (rng.chance(0.5) ? 0 : rng.pick([0.25, 0.5, 0.75]));
+  const minStopDistancePct =
+    typeof reference === 'number' && reference > 0 && tick > 0 && rng.chance(0.45)
+      ? (ticks * tick * 100) / reference
+      : rng.chance(0.1)
+        ? rng.pick([0, -1, 100, 150, NaN])
+        : rng.pick([0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10]);
+  return { ...book, policy: { ...book.policy, minStopDistancePct } };
+};
+
 const autoStopOptions = (rng: Rng, book: BookSpec, side: PositionSide) => {
   const stops = book.orders.filter((o) => o.side !== entrySideOf(side) && o.type !== 'limit');
   const position = book.positions.find((p) => p.side === side);
@@ -395,6 +444,46 @@ export const CORE_FAMILIES: Record<string, Family> = {
     },
     run: ({ book, side, legs, options }: { book: BookSpec; side: PositionSide; legs: never; options: never }) => {
       const built = buildLegacyAutoStopBook(book);
+      return autoStopOpening(built, side, legs, owned(built, options));
+    },
+  },
+  // TEAL-828: the add floor in force, as the resident prices adds (TEAL-835), not the legacy tick bound
+  autoStopPriceAtFloor: {
+    cases: 1500,
+    input: (rng) => {
+      const book = withAddFloor(rng, withHostTerms(rng, genBook(rng)));
+      const side = heldSideOf(rng, book);
+      const scene = sceneOf(book);
+      return {
+        book,
+        side,
+        options: {
+          ...autoStopOptions(rng, book, side),
+          candidateLegs: genLegs(rng, scene, entrySideOf(side), scene.center),
+        },
+      };
+    },
+    run: ({ book, side, options }: { book: BookSpec; side: PositionSide; options: never }) => {
+      const built = buildBook(book);
+      return autoStopPrice(built, side, owned(built, options));
+    },
+  },
+  autoStopOpeningAtFloor: {
+    cases: 2000,
+    input: (rng) => {
+      const drawn = rng.chance(0.5) ? plainHeldBook(rng) : rng.chance(0.5) ? heldBook(rng) : genBook(rng);
+      const book = withAddFloor(rng, withHostTerms(rng, drawn));
+      const side = heldSideOf(rng, book);
+      const scene = sceneOf(book);
+      return {
+        book,
+        side,
+        legs: genLegs(rng, scene, entrySideOf(side), scene.center),
+        options: autoStopOptions(rng, book, side),
+      };
+    },
+    run: ({ book, side, legs, options }: { book: BookSpec; side: PositionSide; legs: never; options: never }) => {
+      const built = buildBook(book);
       return autoStopOpening(built, side, legs, owned(built, options));
     },
   },

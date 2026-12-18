@@ -2910,6 +2910,17 @@ impl Registry {
                     held.clone(),
                 )
             });
+        // A weak signer here too: whether the account is still DELEGATED, read at each write.
+        let algo_auto_stop = (!public_only && crate::resident_auto_stop::enabled()).then(|| {
+            let signing = Arc::downgrade(&signing);
+            crate::resident_auto_stop::Gate {
+                delegated: Arc::new(move || {
+                    signing
+                        .upgrade()
+                        .is_some_and(|signing| signing.resident().is_some())
+                }),
+            }
+        });
         let (algos, algo_inbox) = if public_only {
             (None, None)
         } else {
@@ -2991,6 +3002,7 @@ impl Registry {
                                 algo_twap_owner,
                                 algo_identity,
                                 algo_notify,
+                                algo_auto_stop,
                                 inbox,
                             ));
                         }
@@ -5149,6 +5161,7 @@ pub mod testing {
             account.twap_owner.clone(),
             account.identity.clone(),
             notify,
+            None,
             inbox,
         ));
         account

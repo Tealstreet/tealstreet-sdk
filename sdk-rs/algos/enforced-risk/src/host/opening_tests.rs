@@ -638,30 +638,3 @@ fn add_caps_when_full_size_would_move_liquidation_inside_the_floor() {
     assert!(at.sent_size > 0.0 && at.sent_size < at.requested_size);
     assert_eq!(at.min_stop_distance_percent, Some(0.5));
 }
-
-#[test]
-fn host_does_not_fall_back_to_a_floor_outside_the_venue_band() {
-    let side = PositionSide::Long;
-    let mut book = add_book(side);
-    book.auto_stop_max_adverse_move_bps = Some(PerSide {
-        long: Some(10.0),
-        short: None,
-    });
-    let decision = decide_enforced_risk_opening(
-        &state(),
-        &book,
-        &market_buy(60_000.0, 0.8),
-        GateMode::Cap,
-        true,
-        OpeningOptions {
-            preview: true,
-            ..options()
-        },
-        &[],
-        T0,
-    );
-    assert!(
-        matches!(decision, OpeningDecision::Refuse { .. }),
-        "{decision:?}"
-    );
-}

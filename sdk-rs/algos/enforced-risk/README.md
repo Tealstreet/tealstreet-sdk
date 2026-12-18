@@ -4,9 +4,10 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 (TEAL-657, `docs/plans/REALTIME_EVENTS_v1.md` §14–15 in the monorepo). It is pure
 (no clock, threads or I/O: callers pass `now`), builds for wasm32, and reaches
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
-policy book from an `AlgoStore`). Nothing calls it yet. Wiring it into the venue
-wasm, switching the resident maintainer to it and deleting the TypeScript happen
-in later TEAL-657 rows.
+policy book from an `AlgoStore`). The hosted server links it for the DELEGATED
+resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md`
+"Resident Auto SL"). Wiring it into the venue wasm and deleting the TypeScript
+happen in later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                      |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -102,6 +103,12 @@ or invalid overrides inherit the global setting, and the effective default is
 between ticks, the stop rounds away from market. The max-loss and liquidation
 checks still apply, and closes and reduce-only orders bypass add sizing.
 
-The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
-harnesses supply a positive distance small enough to leave that bound in force.
-Opening tests cover the active default, configuration, and sizing at the floor.
+A floor within a few floating-point steps of a tick is that tick. A capped
+opening carries `minStopDistancePct` only when the floor cut the whole lots
+sent; the same lots with or without it carry nothing.
+
+The `autoStopPrice` and `autoStopOpening` parity families keep the legacy tick
+bound. `autoStopPriceAtFloor` and `autoStopOpeningAtFloor` run the floor in
+force (TEAL-828): absent or invalid (the default), configured, and landing on or
+between ticks on both sides. The suite fails if `autoStopOpeningAtFloor` never
+reaches a cap the floor set.

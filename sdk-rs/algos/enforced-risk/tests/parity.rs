@@ -34,6 +34,10 @@ const RUST_FAMILIES: [&[&str]; 4] = [
 
 const MAX_REPORTED_PER_FAMILY: usize = 5;
 
+/// Members some expected output of a family must carry, so a draw that stops reaching the case they
+/// prove fails instead of passing on easier cases: a cap the add floor set (TEAL-828).
+const MUST_REACH: &[(&str, &str)] = &[("autoStopOpeningAtFloor", "minStopDistancePct")];
+
 #[test]
 fn enforced_risk_matches_the_typescript_oracle() {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -60,6 +64,7 @@ fn enforced_risk_matches_the_typescript_oracle() {
     let mut cases: BTreeMap<String, usize> = BTreeMap::new();
     let mut failures: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut unknown: Vec<String> = Vec::new();
+    let mut reached: BTreeMap<&str, usize> = BTreeMap::new();
     for line in BufReader::new(stdout).lines() {
         let line = line.expect("oracle line");
         let case = Wire::from_json(serde_json::from_str(&line).expect("oracle JSON"));
@@ -68,6 +73,11 @@ fn enforced_risk_matches_the_typescript_oracle() {
         let input = case.get("input");
         let expected = case.get("output");
         *cases.entry(family.clone()).or_default() += 1;
+        for (name, member) in MUST_REACH {
+            if family == *name && expected.opt(member).is_some() {
+                *reached.entry(*member).or_default() += 1;
+            }
+        }
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&family, input)));
         let found = match outcome {
@@ -132,6 +142,15 @@ fn enforced_risk_matches_the_typescript_oracle() {
         "families Rust runs but the oracle printed no case for: {silent:?}"
     );
     assert!(total > 0, "the oracle printed no cases");
+    let unreached: Vec<&str> = MUST_REACH
+        .iter()
+        .filter(|(name, member)| cases.contains_key(*name) && !reached.contains_key(member))
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(
+        unreached.is_empty(),
+        "families whose cases never reached what they exist to prove: {unreached:?}"
+    );
     if !failures.is_empty() {
         let report: Vec<String> = failures
             .values()
