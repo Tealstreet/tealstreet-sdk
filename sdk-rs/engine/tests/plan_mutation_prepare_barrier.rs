@@ -186,6 +186,8 @@ struct Consumer {
     revoke_in_release: Option<Revocable>,
     /// Whether each of those revocations took.
     revoked_in_release: std::cell::RefCell<Vec<bool>>,
+    /// The guards the host saw held at each.
+    held_in_release: std::cell::RefCell<Vec<usize>>,
 }
 impl Consumer {
     fn issue(&mut self, cx: &mut Cx<'_, Context>) {
@@ -417,6 +419,7 @@ impl Venue for Consumer {
     ) -> Result<safe_cex_engine::request_context::Admission, safe_cex_engine::request_context::Error>
     {
         if let Some(host) = &self.revoke_in_release {
+            self.held_in_release.borrow_mut().push(host.held());
             self.revoked_in_release.borrow_mut().push(host.revoke());
         }
         Ok(safe_cex_engine::request_context::Admission::Unscheduled)
@@ -1715,6 +1718,11 @@ fn a_group_claim_holds_every_members_guard_across_its_release() {
         *engine.venue().revoked_in_release.borrow(),
         [false, false],
         "refused while the claim holds both guards"
+    );
+    assert_eq!(
+        *engine.venue().held_in_release.borrow(),
+        [2, 2],
+        "every member's guard, not one"
     );
     assert_eq!(http(&actions).len(), 2);
     assert!(failures(&actions).is_empty());

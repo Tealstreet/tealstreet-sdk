@@ -91,7 +91,10 @@ A native host may give a command a send authority (`Engine::set_command_authorit
 bound to the command entry it creates and kept by any execution it joins. Each call returns a
 guard that makes the host's revocation refuse (`Busy`), never wait: the engine holds one from
 signing activation to the signature's completion and across each claim, and refuses the send
-`notSent` when none is given. A pruned entry keeps its command's authority for the next entry.
+`notSent` when none is given. A revocation guarantees nothing is signed or claimed after it
+returns; a request claimed before it may still reach the wire, since the transport runs after
+the claim. `return_to_browser` answers `Busy` while a lease is held. A pruned entry keeps its
+command's authority for the next entry, and a fresh command cannot reuse its id meanwhile.
 Only a venue declaring `Venue::fences_command_writes` (every command write managed) takes one;
 any other refuses it, so the host answers `notSent`. Set it only after auditing the venue for
 owner-less `Cx::request` or legacy-signed writes.

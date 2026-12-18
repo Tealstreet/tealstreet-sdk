@@ -433,6 +433,16 @@ impl ContextRegistry {
 
     pub(super) fn prepare_command_entry(&mut self, command: CommandId, now: f64) -> bool {
         let Some(owner) = self.commands.get(&command) else {
+            // a pruned command's authority is still the host's: a fresh command reusing its id
+            // never takes it over (`bind_authority` rebinds only that command's next entry)
+            #[cfg(not(target_arch = "wasm32"))]
+            if self
+                .authorities
+                .get(&command)
+                .is_some_and(|bound| bound.generation.is_some())
+            {
+                return false;
+            }
             return true;
         };
         if !now.is_finite()
@@ -445,13 +455,14 @@ impl ContextRegistry {
         {
             return false;
         }
+        let generation = owner.generation;
         let old = Owner::Command {
             id: command,
-            generation: owner.generation,
+            generation,
         };
         self.commands.remove(&command);
         #[cfg(not(target_arch = "wasm32"))]
-        self.sweep_authorities();
+        self.retire_authority(command, generation);
         self.contexts.retain(|_, context| context.owner() != old);
         self.forget_read_mark(old);
         true
@@ -1037,18 +1048,18 @@ impl ContextRegistry {
         }
     }
 
-    /// Drops the authorities bound to an entry that retired or was replaced by a new command
-    /// under the same id. A pruned entry keeps its authority (see `bind_authority`).
+    /// Drops `command`'s authority if it is bound to the entry `generation` that retired or was
+    /// replaced by a new command under the same id. Only that command's: another command's
+    /// pruned entry keeps its own (see `bind_authority`).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn sweep_authorities(&mut self) {
-        let commands = &self.commands;
-        self.authorities.retain(|command, bound| {
-            bound.generation.is_none_or(|generation| {
-                commands
-                    .get(command)
-                    .is_some_and(|owner| owner.generation == generation)
-            })
-        });
+    pub(super) fn retire_authority(&mut self, command: CommandId, generation: u64) {
+        if self
+            .authorities
+            .get(&command)
+            .is_some_and(|bound| bound.generation == Some(generation))
+        {
+            self.authorities.remove(&command);
+        }
     }
 
     /// The authority a command joining an execution keeps there until it retires.
@@ -1875,9 +1886,9 @@ impl ContextRegistry {
         }
         self.forget_observer(command);
         let removed = self.commands.remove(&command);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.sweep_authorities();
         if let Some(owner) = removed {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.retire_authority(command, owner.generation);
             let retired = Owner::Command {
                 id: command,
                 generation: owner.generation,

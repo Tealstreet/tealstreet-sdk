@@ -9027,6 +9027,11 @@ impl<V: Venue> Engine<V> {
     /// Legacy unmanaged requests carry no owner, so it cannot reach them: false on a venue that
     /// does not declare `Venue::fences_command_writes`, and the host refuses that command.
     /// `now` is the time the command will be handled at.
+    ///
+    /// The contract a revocation gets: once it returns, nothing of the command is signed and
+    /// nothing is claimed. The claim is the commitment: a request claimed before it may still
+    /// reach the wire, since its transport runs after the claim and holds no guard. A held guard
+    /// makes the revocation refuse (`Busy`), never wait.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_command_authority(
         &mut self,

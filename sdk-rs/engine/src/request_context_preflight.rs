@@ -214,10 +214,10 @@ impl ContextRegistry {
         self.preflight_ready.retain(|held| held.owner() != owner);
         self.preflight_initial.retain(|held| held.owner() != owner);
         match owner {
-            Owner::Command { id, .. } => {
+            Owner::Command { id, generation } => {
                 self.commands.remove(&id);
                 #[cfg(not(target_arch = "wasm32"))]
-                self.sweep_authorities();
+                self.retire_authority(id, generation);
             }
             Owner::Execution { generation } => {
                 self.physical.remove(&generation);

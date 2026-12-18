@@ -94,7 +94,9 @@ impl AccountSigner {
     /// The authority a resident's command signs and sends under (TEAL-872). Each guard is a
     /// signing lease taken under the signer lock while the resident key can still sign. Every
     /// change of signer (`return_to_browser`) revokes that key under the same lock and refuses
-    /// `Busy` while a lease is held, so none lands between check and use.
+    /// `Busy` while a lease is held, so none lands between check and use. Once it returns,
+    /// nothing of the command is signed or claimed; a request claimed before may still reach
+    /// the wire, as its transport runs after the claim with no lease.
     #[cfg_attr(
         not(test),
         expect(

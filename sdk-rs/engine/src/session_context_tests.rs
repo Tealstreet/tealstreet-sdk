@@ -1329,6 +1329,62 @@ fn a_pruned_commands_next_entry_keeps_its_authority() {
     }
 }
 
+/// TEAL-872 (Codex r3 2, #4426): another command's retirement never takes a pruned command's
+/// authority with it. Bind 7, prune its entry, revoke it, complete an unrelated 8: 7's next
+/// context is still refused.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn another_commands_retirement_keeps_a_pruned_commands_authority() {
+    use crate::test_support::Revocable;
+    let mut engine = engine();
+    let host = Revocable::default();
+    assert!(engine.set_command_authority(1., 7, host.authority()));
+    let first = owner(&mut engine, Scope::Command(7), 1_000, 1.);
+    let late = first.deadline() + 1.;
+    engine.io.core.request_contexts.prune(late);
+    assert!(host.revoke());
+    owner(&mut engine, Scope::Command(8), 1_000, late);
+    with(&mut engine, late, |cx| cx.done(8, "null".into()));
+    assert!(engine.has_command_authority(7));
+    let next = owner(&mut engine, Scope::Command(7), 1_000, late);
+    let authorized = engine.io.core.request_contexts.authorize(next.owner());
+    assert!(
+        matches!(authorized, Err(Error::Revoked)),
+        "{:?}",
+        authorized.map(|_| ())
+    );
+}
+
+/// TEAL-872 (Codex r3 3, #4426): a fresh command reusing a pruned command's id is refused while
+/// that command's authority is outstanding, so it never takes the authority over; once the
+/// host clears it, the id is free.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_fresh_command_never_takes_a_pruned_commands_authority() {
+    use crate::test_support::Revocable;
+    let mut engine = engine();
+    assert!(engine.set_command_authority(1., 7, Revocable::default().authority()));
+    let first = owner(&mut engine, Scope::Command(7), 1_000, 1.);
+    let late = first.deadline() + 1.;
+    engine.io.core.request_contexts.prune(late);
+    assert!(
+        !engine
+            .io
+            .core
+            .request_contexts
+            .prepare_command_entry(7, late)
+    );
+    engine.clear_command_authority(7);
+    assert!(
+        engine
+            .io
+            .core
+            .request_contexts
+            .prepare_command_entry(7, late),
+        "control: the host cleared it"
+    );
+}
+
 /// A venue keeping the default: one of its command writes may be unmanaged.
 struct Unfenced;
 
