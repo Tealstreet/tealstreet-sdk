@@ -2419,14 +2419,15 @@ fn malformed_conditional_census_stop_retains_the_replacement_guard() {
 }
 
 /// BloFin's documented REST trigger row lists its attached legs whole: a removed leg reads
-/// null, or would be left out. Either way the census clears it, and the next replacement
-/// leaves it off; a malformed leg still keeps its known price.
+/// null or blank, or would be left out. Each way the census clears it, and the next
+/// replacement leaves it off; a malformed leg still keeps its known price.
 #[test]
 fn rest_trigger_census_clears_a_leg_listed_as_null_or_omitted() {
     let take_profit =
         r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","#;
     for removed in [
         r#""tpTriggerPrice":null,"tpOrderPrice":null,"tpTriggerPriceType":null,"#,
+        r#""tpTriggerPrice":"","tpOrderPrice":"","tpTriggerPriceType":"","#,
         "",
     ] {
         let mut h = Harness::new();
@@ -2460,6 +2461,80 @@ fn rest_trigger_census_clears_a_leg_listed_as_null_or_omitted() {
         assert!(legs.get("tpTriggerPrice").is_none(), "{removed:?}: {legs}");
         assert_eq!(legs["slTriggerPrice"], "55000");
     }
+}
+
+/// A REST trigger row whose attachment list is empty or null has no attached legs, so the
+/// census clears both and the next move edits the trigger in place.
+#[test]
+fn rest_trigger_census_with_an_empty_or_null_attachment_list_clears_both_legs() {
+    for list in ["[]", "null"] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let row = |attachments: &str| {
+            format!(
+                r#"{{"algoId":"78","clientOrderId":"","instId":"BTC-USDT","marginMode":"cross","positionSide":"net","side":"buy","orderType":"trigger","size":"3","leverage":"3","state":"live","triggerPrice":"61000","triggerPriceType":"last","orderPrice":"-1","brokerId":"","attachAlgoOrders":{attachments}}}"#
+            )
+        };
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{}]}}"#,
+            row(r#"[{"tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark"}]"#)
+        ));
+        fire_census(&mut h);
+        h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+        h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+        h.reply(
+            "orders-algo-pending",
+            &format!(r#"{{"code":"0","data":[{}]}}"#, row(list)),
+        );
+        h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+        amend(&mut h, OrderType::Conditional, Some(61500.0), None);
+        assert!(
+            h.pending.iter().any(|r| r.url.contains("amend-algo")),
+            "{list}: {:?}",
+            h.pending.iter().map(|r| &r.url).collect::<Vec<_>>()
+        );
+        assert!(!destructive(&h), "{list}");
+    }
+}
+
+/// A census leg with a malformed trigger and no execution price keeps both, so the
+/// replacement re-places it at its known limit execution price, not at market.
+#[test]
+fn rest_trigger_census_keeps_a_retained_legs_execution_price() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let row = |stop: &str| {
+        format!(
+            r#"{{"algoId":"78","clientOrderId":"","instId":"BTC-USDT","marginMode":"cross","positionSide":"net","side":"buy","orderType":"trigger","size":"3","leverage":"3","state":"live","triggerPrice":"61000","triggerPriceType":"last","orderPrice":"-1","brokerId":"","attachAlgoOrders":[{{{stop}}}]}}"#
+        )
+    };
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"orders-algo"}},"data":[{}]}}"#,
+        row(r#""slTriggerPrice":"55000","slOrderPrice":"54900","slTriggerPriceType":"mark""#)
+    ));
+    fire_census(&mut h);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "orders-algo-pending",
+        &format!(
+            r#"{{"code":"0","data":[{}]}}"#,
+            row(r#""slTriggerPrice":"abc","slTriggerPriceType":"mark""#)
+        ),
+    );
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    amend(&mut h, OrderType::Conditional, Some(61500.0), None);
+    h.reply(
+        "cancel-algo",
+        r#"{"code":"0","data":[{"algoId":"78","code":"0"}]}"#,
+    );
+    fire_next_timer(&mut h);
+    let replacement = h.take("order-algo");
+    let legs = &body(&replacement)["attachAlgoOrders"][0];
+    assert_eq!(legs["slTriggerPrice"], "55000", "{legs}");
+    assert_eq!(legs["slOrderPrice"], "54900", "{legs}");
 }
 
 #[test]

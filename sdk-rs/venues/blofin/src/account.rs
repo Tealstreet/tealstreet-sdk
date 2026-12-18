@@ -1446,10 +1446,12 @@ impl Blofin {
             {
                 return (source, Vec::new(), cleared, true);
             }
-            let attachment = row.attach_algo_orders.first();
-            // A REST trigger row lists its attached legs whole: a leg it omits is gone.
+            let attachment = row.attachment();
+            // A REST trigger row lists its attached legs whole: a leg it omits, or an
+            // empty or null list, means the leg is gone.
+            let listed_none = row.lists_no_attachment();
             let omitted = |field: fn(&Attachment<'_>) -> Option<Number>| {
-                (family == 2 && attachment.is_some_and(|leg| field(leg).is_none()))
+                (family == 2 && (listed_none || attachment.is_some_and(|leg| field(leg).is_none())))
                     .then_some(Number(0.0))
             };
             let tp = attached_leg(row.tp_trigger_price, attachment, |leg| leg.tp_trigger_price)
@@ -1458,15 +1460,15 @@ impl Blofin {
                 .or_else(|| omitted(|leg| leg.sl_trigger_price));
             source.tp = tp.map_or(prior.tp, |price| price.0);
             source.sl = sl.map_or(prior.sl, |price| price.0);
-            if attached_leg(row.tp_order_price, attachment, |leg| leg.tp_order_price)
-                .or_else(|| omitted(|leg| leg.tp_order_price))
-                .is_none()
+            // A retained leg keeps an execution price the row does not prove; a cleared
+            // leg's execution price goes with it.
+            if source.tp > 0.0
+                && attached_leg(row.tp_order_price, attachment, |leg| leg.tp_order_price).is_none()
             {
                 source.tp_order_price = prior.tp_order_price;
             }
-            if attached_leg(row.sl_order_price, attachment, |leg| leg.sl_order_price)
-                .or_else(|| omitted(|leg| leg.sl_order_price))
-                .is_none()
+            if source.sl > 0.0
+                && attached_leg(row.sl_order_price, attachment, |leg| leg.sl_order_price).is_none()
             {
                 source.sl_order_price = prior.sl_order_price;
             }
@@ -1535,7 +1537,7 @@ impl Blofin {
 
     #[inline(never)]
     fn source(o: &OrderRow<'_>) -> Source {
-        let attached = o.attach_algo_orders.first();
+        let attached = o.attachment();
         let (tp_type, sl_type) = attached.map_or(("", ""), |a| {
             (
                 a.tp_trigger_price_type.as_ref(),
@@ -2740,7 +2742,7 @@ impl Blofin {
                         let omitted_reduce_only = reduce_only.is_none();
                         row.reduce_only = reduce_only;
                         row.drop_trigger_tpsl_alias();
-                        let attachment = row.attach_algo_orders.first();
+                        let attachment = row.attachment();
                         let tp_price = attached_leg(row.tp_trigger_price, attachment, |leg| {
                             leg.tp_trigger_price
                         });

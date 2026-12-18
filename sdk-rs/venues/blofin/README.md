@@ -275,10 +275,12 @@ the same identity. An explicit trigger clear removes the linked leg across
 both the private feed and census, including the parent's synthetic projection.
 A row that lists `attachAlgoOrders` is not cleared by a top-level null: BloFin's
 documented `orders-algo` trigger push sends top-level nulls beside its attached legs,
-so its legs read from the attachment, as the amend read-back does. A leg the attachment
-omits or sends malformed then takes the top-level null and is cleared. A REST
-`orders-algo-pending` row has no top-level legs and lists its attachment whole, so the
-census clears a leg it omits; a malformed one keeps its known price. That push also names
+so its legs read from the attachment, as the amend read-back does. An attachment price
+that is null or blank clears its leg; a leg the attachment omits or sends malformed takes
+the top-level null and is cleared. A REST `orders-algo-pending` row has no top-level legs
+and lists its attachment whole, so the census clears a leg it omits, and both legs for an
+empty or null list; a malformed leg keeps its known trigger and execution price, and a
+kept leg keeps an execution price the row omits. That push also names
 the trigger's own algoId as its `tpslId`; such a row is the trigger order, never a
 native TP/SL order.
 An ordinary order retains its known size on a private null size. Native TP/SL
