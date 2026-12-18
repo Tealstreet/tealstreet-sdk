@@ -228,6 +228,15 @@ pub struct ApplySettings {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RiskPolicy {
+    pub account_name: String,
+    pub instance_id: Option<String>,
+    pub revision: u64,
+    pub mode: Value,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "t", content = "d", rename_all = "kebab-case")]
 pub enum Inbound {
     #[serde(rename = "order.submit")]
@@ -240,6 +249,8 @@ pub enum Inbound {
     OrderCancelQueued(crate::order_contract::CancelQueued),
     Init(Box<InitPayload>),
     ApplySettings(ApplySettings),
+    #[serde(rename = "risk.policy")]
+    RiskPolicy(RiskPolicy),
     Msg(AccountMsg),
     SignRes(Value),
     Dispose {

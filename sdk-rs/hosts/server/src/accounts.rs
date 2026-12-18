@@ -979,12 +979,16 @@ impl Account {
         holders.retention.is_some() || holders.by_id.values().any(Option::is_none)
     }
 
-    /// Sends a frame, if given, to every live socket holding this account.
     /// TEAL-835: the one ingress for a client's risk policy; TEAL-656 wires its message here.
     /// The revision is published to the account before the algo host reads it, so a resident
     /// round on an older one stops before its next write. False when no algo host reads it.
     pub fn deliver_risk_policy(&self, delivery: crate::resident_auto_stop::Delivery) -> bool {
-        self.running.note_risk_revision(delivery.revision);
+        if !self
+            .running
+            .report_risk_policy(delivery.revision, delivery.mode["enabled"] == true)
+        {
+            return false;
+        }
         self.algos.as_ref().is_some_and(|algos| {
             algos
                 .send(crate::algos::AlgoInput::RiskPolicy(Box::new(delivery)))
@@ -992,6 +996,7 @@ impl Account {
         })
     }
 
+    /// Sends a frame, if given, to every live socket holding this account.
     fn reach_live(&self, text: Option<String>) -> crate::algos::Holding {
         let holders = self.holders.lock().unwrap();
         let mut holding = crate::algos::Holding::default();
