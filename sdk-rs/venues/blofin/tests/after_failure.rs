@@ -245,9 +245,9 @@ fn seed_siblings(h: &mut Harness) {
 }
 
 #[test]
-fn sibling_compensation_continues_after_an_ignored_cancel_row_refusal() {
-    // TS:1410-1436/2488-2510: failed row under envelope 0 still reaches preserveOrder.
-    // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | compensating-sibling re-place
+fn sibling_put_back_is_skipped_after_a_refused_cancel_row() {
+    // TEAL-892: TS:1410-1436/2488-2510 still reaches preserveOrder after a refused row under
+    // envelope 0, duplicating the stop that still rests. The put-back is skipped instead.
     for envelope in ["0", "1"] {
         let mut h = setup(5);
         seed_siblings(&mut h);
@@ -269,19 +269,51 @@ fn sibling_compensation_continues_after_an_ignored_cancel_row_refusal() {
             &json!({"code":envelope,"data":[{"tpslId":"91","code":"102014","msg":"refused"}]})
                 .to_string(),
         );
-        if envelope == "0" {
-            pause(&mut h, 1000);
-            let request = h.take("order-tpsl");
-            let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            assert!(body.get("tpTriggerPrice").is_none());
-            assert_eq!(body["slTriggerPrice"], "55000");
-            assert_eq!(body["slTriggerPriceType"], "mark");
-            assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl", "order-tpsl"]);
-        } else {
-            assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl"]);
-            assert!(!h.failures.is_empty());
-        }
+        assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl"]);
+        assert_eq!(h.failures.len(), 1);
     }
+}
+
+#[test]
+fn refused_cancel_row_skips_only_its_own_put_back() {
+    // TEAL-892: a refused cancel-tpsl row leaves that TP/SL order resting, so putting its
+    // kept leg back would duplicate protection. A confirmed row's kept leg still goes back.
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = setup(5);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[
+        {"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"},
+        {"instId":"BTC-USDT","tpslId":"92","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"66000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"56000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}
+    ]}"#);
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["91__take_profit".into(), "92__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"91","code":"102014","msg":"refused"},{"tpslId":"92","code":"0","msg":"success"}]}"#,
+    );
+    pause(&mut h, 1000);
+    let request = h.take("order-tpsl");
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["slTriggerPrice"], "56000");
+    h.respond(
+        request,
+        r#"{"code":"0","data":{"tpslId":"300","code":"0"}}"#,
+    );
+    assert_eq!(writes(&h), ["cancel-tpsl", "order-tpsl"]);
+    let error = h.failures.last().expect("the refused cancel is reported");
+    assert!(error.message.contains("still open"), "{}", error.message);
+    let elements = error.elements.as_ref().unwrap();
+    assert!(
+        elements
+            .iter()
+            .any(|row| matches!(row.result, ElementResult::NotSent { .. })),
+        "{elements:?}"
+    );
 }
 
 fn seed_trigger(h: &mut Harness, reference: &str) {

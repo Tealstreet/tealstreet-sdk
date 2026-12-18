@@ -221,6 +221,10 @@ struct Job {
     restore: VecDeque<Step>,
     /// The put-back is under way: the replacement was refused.
     restoring: bool,
+    /// A cancelled TP/SL leg's sibling put back as a new order: (sibling store id, its client order id).
+    put_backs: Vec<(String, String)>,
+    /// A refused cancel row whose put-back was dropped: the order still rests (TEAL-892).
+    put_back_skipped: Option<String>,
     /// Re-reads of a cancelled original that did not yet read as cancelled.
     verify_reads: u8,
     /// Re-reads of an accepted native edit that did not yet read as edited.
@@ -865,6 +869,8 @@ impl Job {
             guard: None,
             restore: VecDeque::new(),
             restoring: false,
+            put_backs: Vec::new(),
+            put_back_skipped: None,
             verify_reads: 0,
             amend_reads: 0,
             report: Default::default(),
@@ -2201,6 +2207,44 @@ impl Blofin {
         };
         Some((amend, verify))
     }
+    /// A refused cancel row leaves its TP/SL order resting: putting its kept leg
+    /// back would duplicate that protection, so the put-back is never sent.
+    fn skip_put_backs(job: &mut Job, target: &Target, message: &str) {
+        let skipped: Vec<&str> = job
+            .put_backs
+            .iter()
+            .filter(|(kept, _)| target.store_ids.contains(kept))
+            .map(|(_, client_order_id)| client_order_id.as_str())
+            .collect();
+        let is_skipped = |step: &Step| {
+            step.placement.as_ref().is_some_and(|write| {
+                write
+                    .payloads
+                    .iter()
+                    .all(|p| skipped.contains(&p.client_order_id.as_str()))
+            })
+        };
+        let (dropped, kept): (Vec<Step>, Vec<Step>) = std::mem::take(&mut job.steps)
+            .into_iter()
+            .partition(is_skipped);
+        job.steps = kept.into();
+        if dropped.is_empty() {
+            return;
+        }
+        let words = format!(
+            "BloFin didn’t cancel TP/SL order {} ({message}). It is still open, so its other leg was not placed again",
+            target.id
+        );
+        for step in dropped {
+            let error = Box::new(not_sent(words.clone()));
+            let results = vec![ElementResult::NotSent { error: Some(error) }; step.element_count()];
+            job.settle_write(step.write_index, results);
+        }
+        job.put_back_skipped = Some(match job.put_back_skipped.take() {
+            Some(earlier) => format!("{earlier}; {words}"),
+            None => words,
+        });
+    }
     fn add_cancels(job: &mut Job, targets: Vec<Target>) {
         for family in 0..3 {
             let rows: Vec<_> = targets
@@ -2558,6 +2602,8 @@ impl Blofin {
                                     for (_, p, _) in &mut rows {
                                         p.protection.retain_leg(sibling.kind);
                                         p.attach_algo_orders.clear();
+                                        job.put_backs
+                                            .push((sibling.id.clone(), p.client_order_id.clone()));
                                     }
                                     preserved.extend(rows);
                                 }
@@ -3127,6 +3173,14 @@ impl Blofin {
                 ),
                 "Plan call seal stranded"
             );
+        }
+        if let Some(words) = active.job.put_back_skipped.take() {
+            let mut error = VenueError::new(words).partial_ids(&active.job.ids);
+            error.presents = true;
+            let error = active.job.failure(cx, error);
+            let failed = cx.fail_plan(plan, error);
+            debug_assert!(failed.is_ok(), "Plan terminal stranded");
+            return self.next_job(cx);
         }
         if active.job.restoring {
             let what = active
@@ -3893,6 +3947,7 @@ impl Blofin {
                     .as_ref()
                     .ok_or_else(|| unknown("BloFin cancellation lacks its effect description"))?;
                 let mut maybe_live = false;
+                let mut refused = Vec::new();
                 for (index, (target, row)) in targets.iter().zip(&matched).enumerate() {
                     let Some(row) = row else {
                         results.push(ElementResult::Unknown {
@@ -3974,6 +4029,7 @@ impl Blofin {
                             Verdict::Unknown(_)
                         );
                         error = Some(format!("BloFin cancellation rejected: {}", row.message()));
+                        refused.push((target, row.message()));
                     }
                 }
                 if unproven || maybe_live {
@@ -3986,6 +4042,9 @@ impl Blofin {
                     error = Some(unknown(error.clone().unwrap_or_default()).message);
                 }
                 job.settle_write(request.write_index, results);
+                for (target, message) in refused {
+                    Self::skip_put_backs(job, target, message);
+                }
                 if unproven {
                     let message = error.clone().unwrap_or_default();
                     let _ = cx.http_write_unproven(context, message);
