@@ -17,6 +17,7 @@ export class TwapOrderEnrichmentPostprocessor extends BasePostprocessor {
       }
     }
 
+    if (Object.keys(twapByOrderId).length === 0) return;
     // FrameStore keeps order rows across frames (TEAL-388): replace them, never write into them.
     store.orders = store.orders.map((order) => {
       const ownerTwap = twapByOrderId[order.id];

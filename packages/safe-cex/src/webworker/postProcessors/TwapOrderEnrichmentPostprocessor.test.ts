@@ -44,4 +44,16 @@ describe('TwapOrderEnrichmentPostprocessor', () => {
     // The input row is replaced, not written into.
     expect((twapOrder.extra as any)?.isFromTwap).toBeUndefined();
   });
+
+  it('keeps the orders array when no TWAP owns an order', () => {
+    const processor = new TwapOrderEnrichmentPostprocessor(
+      'test-account',
+      'bybit' as ExchangeName,
+      {} as ExchangeOptions,
+    );
+    const orders = [createOrder('manual-order')];
+    const store = { activeTWAPs: [], orders } as unknown as Writable<StoreData>;
+    processor.process(store);
+    expect(store.orders).toBe(orders);
+  });
 });

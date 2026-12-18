@@ -29,6 +29,8 @@ type Table = {
   /** Interning order: these strings first, then each row's text as it comes. */
   strings?: string[];
   withoutStrings?: boolean;
+  /** A four-byte section of an unknown kind before ORDERS, so its payload sits at 4 mod 8. */
+  offsetOrders?: boolean;
 };
 
 const LIMIT_OPEN = 1 << 8;
@@ -51,6 +53,7 @@ function encode({
   extraBytes = 0,
   strings: first = [],
   withoutStrings,
+  offsetOrders,
 }: Table): ArrayBuffer {
   const strings = [...first];
   const ref = (text: string | undefined) => {
@@ -61,7 +64,21 @@ function encode({
   const count = rows.length;
   const refs = rows.flatMap((r) => [ref(r.id), ref(r.clientOrderId), ref(r.parentId)]);
   const symbols = rows.map((r) => ref(r.symbol));
-  const data = align8(4 + count * 20);
+  const encoded = strings.map((s) => new TextEncoder().encode(s));
+  const head = 4 + (encoded.length + 1) * 4;
+  const table = new Uint8Array(align8(head + encoded.reduce((n, s) => n + s.length, 0)));
+  const tableView = new DataView(table.buffer);
+  tableView.setUint32(0, encoded.length, true);
+  let offset = 0;
+  encoded.forEach((s, i) => {
+    tableView.setUint32(4 + i * 4, offset, true);
+    table.set(s, head + offset);
+    offset += s.length;
+  });
+  tableView.setUint32(4 + encoded.length * 4, offset, true);
+  // The reader aligns columns to the frame, so lay them out from where ORDERS lands.
+  const ordersAt = 16 + (withoutStrings ? 0 : 8 + table.length) + (offsetOrders ? 8 + 4 : 0) + 8;
+  const data = align8(ordersAt + 4 + count * 20) - ordersAt;
   const native = data + count * 7 * 8;
   const length = revision === 1 ? native + count * 40 : native + tails * count * 8 + extraBytes;
   const orders = new Uint8Array(length);
@@ -78,20 +95,12 @@ function encode({
       view.setUint32(native + count * 36 + i * 4, symbols[i], true);
     }
   });
-  const encoded = strings.map((s) => new TextEncoder().encode(s));
-  const head = 4 + (encoded.length + 1) * 4;
-  const table = new Uint8Array(align8(head + encoded.reduce((n, s) => n + s.length, 0)));
-  const tableView = new DataView(table.buffer);
-  tableView.setUint32(0, encoded.length, true);
-  let offset = 0;
-  encoded.forEach((s, i) => {
-    tableView.setUint32(4 + i * 4, offset, true);
-    table.set(s, head + offset);
-    offset += s.length;
-  });
-  tableView.setUint32(4 + encoded.length * 4, offset, true);
   // STRINGS first keeps ORDERS, whose length may be odd, last in the frame.
-  const sections = [...(withoutStrings ? [] : [{ kind: 1, bytes: table }]), { kind: 7, bytes: orders }];
+  const sections = [
+    ...(withoutStrings ? [] : [{ kind: 1, bytes: table }]),
+    ...(offsetOrders ? [{ kind: 0xfff0, bytes: new Uint8Array(4) }] : []),
+    { kind: 7, bytes: orders },
+  ];
   const buffer = new ArrayBuffer(16 + sections.reduce((n, s) => n + 8 + s.bytes.length, 0));
   const frame = new DataView(buffer);
   frame.setUint32(0, 0x46584353, true);
@@ -133,6 +142,9 @@ function expectReuse(before: Table, after: Table, reused: number[], markets?: re
   const reader = new OrderFrameReader();
   const first = readLikeFresh(reader, before, markets);
   const second = readLikeFresh(reader, after, markets);
+  // A refusal on both sides would compare equal; these tables must read.
+  expect(first.length).toBe(before.rows.length);
+  expect(second.length).toBe(after.rows.length);
   second.forEach((value, i) =>
     reused.includes(i) ? expect(value, `row ${i}`).toBe(first[i]) : expect(first).not.toContain(value),
   );
@@ -224,6 +236,23 @@ describe('text references kept in place', () => {
     const first = readLikeFresh(reader, table);
     first.reverse();
     expect(readLikeFresh(reader, table)).toStrictEqual([...first].reverse());
+  });
+
+  it('keeps its own rows when a caller reorders each array it is given', () => {
+    const rows = [row(0), row(1), row(2)];
+    const reader = new OrderFrameReader();
+    readLikeFresh(reader, { rows, revision: 1 }).reverse();
+    readLikeFresh(reader, { rows, revision: 1 }).reverse();
+    readLikeFresh(reader, {
+      rows: rows.map((r, i) => (i === 1 ? { ...r, numbers: [7, ...r.numbers.slice(1)] } : r)),
+      revision: 1,
+    });
+  });
+
+  it('keeps an ORDERS section that starts at 4 mod 8 aligned in its copy', () => {
+    const rows = [row(0), row(1), row(2)];
+    const changed = rows.map((r, i) => (i === 1 ? { ...r, numbers: [7, ...r.numbers.slice(1)] } : r));
+    expectReuse({ rows, revision: 1, offsetOrders: true }, { rows: changed, revision: 1, offsetOrders: true }, [0, 2]);
   });
 
   it('never fills two slots with one row object', () => {
