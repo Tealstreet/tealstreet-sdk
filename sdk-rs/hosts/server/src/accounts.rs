@@ -3903,6 +3903,26 @@ impl Registry {
         Ok(status)
     }
 
+    pub(crate) fn start_rebalance_user_drain(
+        &self,
+        user: &str,
+        cap_ms: u64,
+        protect_residents: bool,
+        attempt: crate::user_drain::RebalanceAttempt,
+    ) -> Result<Value, &'static str> {
+        if attempt.boot_id != self.router_leases.boot_id() {
+            return Err("source-restarted");
+        }
+        let status =
+            self.user_drains
+                .start_rebalance(user, cap_ms, protect_residents, attempt, || {
+                    self.has_retained_delegated(user)
+                })?;
+        self.algos_ended
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+        Ok(status)
+    }
+
     pub(crate) fn has_retained_delegated(&self, user: &str) -> bool {
         let accounts = self.accounts.lock().unwrap();
         accounts.values().any(|account| {
