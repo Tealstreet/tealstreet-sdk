@@ -198,3 +198,82 @@ fn a_plain_full_leg_never_merges_away_a_held_caller_id() {
         }
     }
 }
+
+#[test]
+fn stop_loss_defaults_to_mark_and_honors_explicit_last() {
+    for (trigger_field, expected) in [("", "mark"), (r#","slTriggerType":"last_price""#, "last")] {
+        let mut h = Harness::new();
+        h.seed();
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.1,"price":55000{trigger_field}}}]"#
+            ),
+        );
+        let request = h.take("order-tpsl");
+        let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body["slTriggerPriceType"], expected);
+    }
+}
+
+#[test]
+fn conditional_entry_stop_loss_defaults_to_mark_and_honors_explicit_last() {
+    for (trigger_field, expected) in [("", "mark"), (r#","slTriggerType":"last_price""#, "last")] {
+        let mut h = Harness::new();
+        h.seed();
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"conditional","side":"buy","amount":0.1,"triggerPrice":61000,"stopLoss":55000{trigger_field}}}]"#
+            ),
+        );
+        let request = h.take("order-algo");
+        let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            body["attachAlgoOrders"][0]["slTriggerPriceType"], expected,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn entry_carries_the_selected_bracket_triggers() {
+    let mut h = Harness::new();
+    h.seed();
+    place(
+        &mut h,
+        r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.1,"price":55000,"stopLoss":54000,"slTriggerType":"mark_price","takeProfit":57000,"tpTriggerType":"mark_price"}]"#,
+    );
+    let request = h.take("batch-orders");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body[0]["slTriggerPriceType"], "mark");
+    assert_eq!(body[0]["tpTriggerPriceType"], "mark");
+}
+
+/// Only conditional entries and standalone stops default to mark (tests above); a limit
+/// or market entry bracket with no chosen source sends none, leaving BloFin's own default.
+#[test]
+fn entry_brackets_without_a_chosen_source_send_no_trigger_type() {
+    for shape in [
+        r#""type":"limit","side":"buy","amount":0.1,"price":60000"#,
+        r#""type":"market","side":"buy","amount":0.1"#,
+    ] {
+        let mut h = Harness::new();
+        h.seed();
+        place(
+            &mut h,
+            &format!(r#"[{{"symbol":"BTCUSDT",{shape},"stopLoss":55000,"takeProfit":65000}}]"#),
+        );
+        let request = h.take("batch-orders");
+        let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body[0]["slTriggerPrice"], "55000", "{body}");
+        assert!(
+            body[0].get("slTriggerPriceType").is_none(),
+            "{shape}: {body}"
+        );
+        assert!(
+            body[0].get("tpTriggerPriceType").is_none(),
+            "{shape}: {body}"
+        );
+    }
+}

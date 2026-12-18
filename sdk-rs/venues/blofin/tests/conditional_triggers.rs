@@ -181,3 +181,29 @@ fn agt46_reduce_only_hedge_triggers_target_the_closing_position_side() {
         }
     }
 }
+
+#[test]
+fn conditional_attachment_sources_are_published_from_rest_and_websocket() {
+    use safe_cex_engine::model::StopTriggerType::{LastPrice, MarkPrice};
+
+    let with_sources = |tp: &str, sl: &str| {
+        trigger("501", "3", "sell", "net").replace(
+            r#""state":"live""#,
+            &format!(
+                r#""state":"live","attachAlgoOrders":[{{"tpTriggerPrice":"53000","tpTriggerPriceType":"{tp}","slTriggerPrice":"57000","slTriggerPriceType":"{sl}"}}]"#
+            ),
+        )
+    };
+    let row = with_sources("last", "mark");
+    let mut h = ready(false, &format!(r#"{{"code":"0","data":[{row}]}}"#));
+    let sources = |h: &Harness| {
+        let extra = h.e.store().order("501").unwrap().extra.as_ref().unwrap();
+        (extra.tp_trigger_type, extra.sl_trigger_type)
+    };
+    assert_eq!(sources(&h), (Some(LastPrice), Some(MarkPrice)));
+    let row = with_sources("mark", "last");
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"orders-algo"}},"data":[{row}]}}"#
+    ));
+    assert_eq!(sources(&h), (Some(MarkPrice), Some(LastPrice)));
+}
