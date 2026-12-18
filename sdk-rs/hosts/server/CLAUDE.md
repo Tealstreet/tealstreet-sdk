@@ -948,4 +948,6 @@ Contract: `DESIGN.md` "Create-only rebalance starts".
 `src/resident_auto_stop.rs` runs the enforced-risk crate's Auto SL maintainer natively for a
 DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP=1`, a delivered policy and no live
 holder. Contract and what is still missing: `DESIGN.md` "Resident Auto SL". Its decisions are the
-crate's; change policy in the crate (TS parity), never here.
+crate's; change policy in the crate (TS parity), never here. **Never set the flag to `1`** before
+TEAL-656 (policy delivery), the auto stop caller-id tag, TEAL-838 (client stand-down) and TEAL-648
+recording of resident stops all land: until then the resident and a page can both act on one side.

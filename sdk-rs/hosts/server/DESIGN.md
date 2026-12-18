@@ -1706,7 +1706,13 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   the policy delivery (TEAL-656; until then nothing sends `RiskPolicy` and the maintainer is
   inert), the auto stop caller-id tag (without an idempotence key, a store frame more than 10 s
   behind an unknown placement makes a duplicate stop), clients standing down (TEAL-838) and the
-  resident's stops recorded in the TEAL-648 ownership record.
+  resident's stops recorded in the TEAL-648 ownership record. Until then two writers can act on
+  one side: the crate's `owns_auto_stop` claims every auto-stop-tagged order, so the resident may
+  amend, cancel or consolidate a LOCAL page's or a parked tab's tagged stops, while that page reads
+  the resident's untagged stop as the trader's.
+- **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
+  SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
+  is what lets the resident keep writing beside such a client.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
   chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
   `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can

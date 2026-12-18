@@ -813,3 +813,114 @@ async fn venue_declaration_controls_existing_order_admission() {
         })
         .await;
 }
+
+/// TEAL-835: the resident Auto SL gate follows the box flag and the resident key, and holds the
+/// signer weakly.
+#[tokio::test]
+async fn resident_auto_stop_gate_follows_the_flag_and_the_resident_key() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let (account, _inbox) =
+                delegated_account_with_algo_inbox(&registry, "A", "bybit", Tape::default());
+            let gate = |enabled, public_only| {
+                crate::accounts::resident_auto_stop_gate(enabled, public_only, &account.signing)
+            };
+            assert!(gate(false, false).is_none(), "the flag off builds no gate");
+            assert!(gate(true, true).is_none(), "a public-only account has none");
+            let owners = Arc::strong_count(&account.signing);
+            let delegated = gate(true, false).expect("a DELEGATED account with the flag on");
+            assert_eq!(Arc::strong_count(&account.signing), owners, "held weakly");
+            assert!((delegated.delegated)());
+
+            // a COSIGNED account has no resident key
+            let (cosigned, _inbox) = testing::account_on(
+                testing::HeldLoad {
+                    placed: Arc::default(),
+                    load_after_ms: None,
+                    ticker: false,
+                },
+                ("B", "synthetic-main", "bybit"),
+                Some(SignerLink::new(0, Arc::new(|_| false))),
+                "fingerprint".into(),
+                Arc::new(crate::algos::Running::new(Arc::new(
+                    tokio::sync::watch::channel(0).0,
+                ))),
+            );
+            let cosigned_gate =
+                crate::accounts::resident_auto_stop_gate(true, false, &cosigned.signing).unwrap();
+            assert!(!(cosigned_gate.delegated)());
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-835: the resident Auto SL task lives in the algo host's scope and ends with it, on a
+/// dispose and on a router fence (which returns before the dispose path).
+#[tokio::test]
+async fn the_resident_auto_stop_ends_with_its_algo_host() {
+    for fence in [false, true] {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, inbox) =
+                    delegated_account_with_algo_inbox(&registry, "A", "bybit", Tape::default());
+                let alive = Arc::new(());
+                let watch = Arc::downgrade(&alive);
+                let gate = crate::resident_auto_stop::Gate {
+                    delegated: Arc::new(move || {
+                        let _resident = &alive;
+                        false
+                    }),
+                };
+                let host = tokio::task::spawn_local(crate::algos::run_with_identity(
+                    account.handle.clone(),
+                    1_000_000,
+                    crate::audit::Who {
+                        user: account.user.clone(),
+                        account: account.name.clone(),
+                        venue: account.venue.clone(),
+                    },
+                    Box::new(|_| {}),
+                    Box::new(|_| crate::algos::Holding::default()),
+                    None,
+                    account.placed.clone(),
+                    account.held.clone(),
+                    account.running.clone(),
+                    account.twap_owner.clone(),
+                    None,
+                    None,
+                    Some(gate),
+                    inbox,
+                ));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(watch.upgrade().is_some(), "the resident runs with its host");
+                let algos = account.algos.clone().unwrap();
+                let input = if fence {
+                    crate::algos::AlgoInput::RouterFence {
+                        stopped: Box::new(|_| {}),
+                    }
+                } else {
+                    crate::algos::AlgoInput::Dispose {
+                        reason: "test".into(),
+                        stopped: None,
+                        server_stopped: None,
+                    }
+                };
+                assert!(algos.send(input).is_ok());
+                let ended = tokio::time::timeout(Duration::from_secs(5), async {
+                    while watch.upgrade().is_some() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+                assert!(
+                    ended.is_ok(),
+                    "fence={fence}: the resident outlived its host"
+                );
+                let _ = tokio::time::timeout(Duration::from_secs(15), host).await;
+                registry.dispose(&account, Disposal::PageDisposed);
+            })
+            .await;
+    }
+}

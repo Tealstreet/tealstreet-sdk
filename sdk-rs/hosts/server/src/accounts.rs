@@ -1047,6 +1047,27 @@ impl Account {
 }
 
 /// How an account's algo host reaches its sockets, without a cycle back to it.
+/// TEAL-835: the resident Auto SL gate a private account's algo host gets while the box flag is
+/// on. It holds the signer weakly, so it never extends the key owner's life, and reads at each
+/// write whether the resident key can still sign: false once COSIGNED, revoked or wiped.
+pub(crate) fn resident_auto_stop_gate(
+    enabled: bool,
+    public_only: bool,
+    signing: &Arc<AccountSigner>,
+) -> Option<crate::resident_auto_stop::Gate> {
+    if !enabled || public_only {
+        return None;
+    }
+    let signing = Arc::downgrade(signing);
+    Some(crate::resident_auto_stop::Gate {
+        delegated: Arc::new(move || {
+            signing
+                .upgrade()
+                .is_some_and(|signing| signing.resident_available())
+        }),
+    })
+}
+
 fn algo_reach(
     owner: Arc<Mutex<Option<std::sync::Weak<Account>>>>,
 ) -> (crate::algos::Emit, crate::algos::Broadcast) {
@@ -2910,17 +2931,8 @@ impl Registry {
                     held.clone(),
                 )
             });
-        // A weak signer here too: whether the resident key can still sign, read at each write.
-        let algo_auto_stop = (!public_only && crate::resident_auto_stop::enabled()).then(|| {
-            let signing = Arc::downgrade(&signing);
-            crate::resident_auto_stop::Gate {
-                delegated: Arc::new(move || {
-                    signing
-                        .upgrade()
-                        .is_some_and(|signing| signing.resident_available())
-                }),
-            }
-        });
+        let algo_auto_stop =
+            resident_auto_stop_gate(crate::resident_auto_stop::enabled(), public_only, &signing);
         let (algos, algo_inbox) = if public_only {
             (None, None)
         } else {

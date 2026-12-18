@@ -570,3 +570,25 @@ async fn the_ticker_that_first_prices_a_held_symbol_wakes_the_maintainer() {
         "once priced, tickers stop waking it"
     );
 }
+
+// review A (e): an unknown placement may rest, so the crate holds the side for its frame (a
+// recheck when the hold ends) and the next round does not place it again. The Unknown-vs-refusal
+// mapping itself is pinned by `only_a_proven_refusal_with_no_kept_order_took_no_effect`.
+#[tokio::test]
+async fn an_unknown_placement_is_held_for_its_frame_not_resent() {
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    world.resident.round(true).await;
+    assert_eq!(
+        world.placed().len(),
+        1,
+        "an unknown placement is never re-sent"
+    );
+    assert!(
+        !world.resident.rechecks.is_empty(),
+        "the frame wait ends in a recheck"
+    );
+}
