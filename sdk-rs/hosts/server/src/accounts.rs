@@ -1067,6 +1067,22 @@ impl Account {
         outboxes
     }
 
+    /// Every other confirmed DELEGATED registration a Cosigned choice by `holder` releases.
+    /// Parked, retained and offline registrations hold no outbox; the bar refuses them
+    /// with `mode_released` when they return.
+    fn released_registrations(&self, holder: u64) -> Vec<(String, Outbox, Option<Arc<str>>)> {
+        self.holders
+            .lock()
+            .unwrap()
+            .confirmed
+            .iter()
+            .filter(|((id, _), (requested, _, _))| {
+                *id != holder && *requested == crate::envelope::AccountSigningMode::Delegated
+            })
+            .map(|((_, label), (_, out, instance))| (label.clone(), out.clone(), instance.clone()))
+            .collect()
+    }
+
     /// Signing and the proxy token follow this socket, which already holds the account.
     pub fn sign_through_socket(&self, id: u64, outbox: Outbox, token: Option<(String, u64)>) {
         self.hold(id, Live { outbox, token });
@@ -1207,6 +1223,9 @@ struct InitAttempt<'a> {
     resident_reservation: Option<resident_budget::Reservation<'a>>,
     retired_resident: Option<Arc<Account>>,
     fee_rebuild_source: Option<Arc<Account>>,
+    /// A fee-changing Cosigned choice: this DELEGATED resident stays current and signing
+    /// until publication swaps the COSIGNED successor in and releases it (TEAL-831).
+    fee_release_source: Option<Arc<Account>>,
 }
 
 impl InitAttempt<'_> {
@@ -1237,6 +1256,14 @@ impl InitAttempt<'_> {
                     .delegated()
                     .zip(account.delegated())
                     .is_some_and(|(previous, next)| Arc::ptr_eq(&previous, &next)))
+        {
+            return Err("The account registration changed; account not attached".into());
+        }
+        if let Some(source) = &self.fee_release_source
+            && (!accounts
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, source))
+                || source.delegated().is_none())
         {
             return Err("The account registration changed; account not attached".into());
         }
@@ -1304,11 +1331,29 @@ impl InitAttempt<'_> {
         {
             // Before the successor is visible, so no parked session can miss it.
             claim_fee_stop_for_parked(self.parked, self.notices, current);
-            current.handle.begin_disposal(DisposalCause::Replaced);
+            let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
+            let released = self
+                .fee_release_source
+                .as_ref()
+                .is_some_and(|source| Arc::ptr_eq(source, current));
+            if released {
+                // The release's bar, set in the swap itself: a quiet DELEGATED return is
+                // refused from the moment the resident stops owning the account.
+                self.bars.lock().unwrap().insert(
+                    self.key.clone(),
+                    DelegatedBar {
+                        until,
+                        builder_fee_policy: *account.builder_fee_policy.lock().unwrap(),
+                    },
+                );
+            }
+            current.handle.begin_disposal(if released {
+                DisposalCause::Removed
+            } else {
+                DisposalCause::Replaced
+            });
             current.running.fence_algo_commands();
-            current
-                .running
-                .fence_stopped_twaps(tokio::time::Instant::now() + retention::DELEGATED_RETENTION);
+            current.running.fence_stopped_twaps(until);
         }
         let replaced = accounts.insert(self.key.clone(), account.clone());
         self.forget(&mut pending);
@@ -2060,6 +2105,17 @@ fn tell_through(account: &Account, outboxes: Vec<Outbox>) -> crate::algos::StopN
     })
 }
 
+/// Tagged: an attached registration awaits no reply, so the client admits only its own.
+fn tell_released(registrations: Vec<(String, Outbox, Option<Arc<str>>)>) {
+    for (label, out, instance) in registrations {
+        let notice = crate::envelope::delegated_released(&label);
+        out(match instance {
+            Some(instance) => crate::envelope::with_instance_id(notice, &instance),
+            None => notice,
+        });
+    }
+}
+
 pub fn build_fingerprint(init: &InitPayload) -> String {
     let public_only = init.public_only == Some(true) || init.account_name.starts_with("__pub_");
     let mut fields = match engine_options(init, public_only) {
@@ -2707,6 +2763,7 @@ impl Registry {
             resident_reservation: None,
             retired_resident: None,
             fee_rebuild_source: None,
+            fee_release_source: None,
         })
     }
 
@@ -2989,6 +3046,11 @@ impl Registry {
                             return Err(crate::envelope::ModeTransitionRefusal::Changed
                                 .reason()
                                 .into());
+                        } else if fee_policy_changed && account.delegated().is_some() {
+                            // TEAL-831: the resident keeps signing and its algos keep
+                            // running until publication swaps the built successor in.
+                            attempt.fee_release_source = Some(account);
+                            break 'existing;
                         } else if self.release_delegated(
                             &account,
                             holder,
@@ -3209,17 +3271,34 @@ impl Registry {
                 && !account.is_public()
                 && replaced.builder_fee_policy.lock().unwrap().exempt
                     != account.builder_fee_policy.lock().unwrap().exempt;
+            let released = attempt
+                .fee_release_source
+                .as_ref()
+                .is_some_and(|source| Arc::ptr_eq(source, &replaced));
             if fee_policy_changed {
+                let others = released.then(|| replaced.released_registrations(holder));
                 let mut recipients = replaced.live_outboxes();
-                recipients.push(joining_stop_outbox);
+                let same =
+                    |a: &Outbox, b: &Outbox| std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b));
+                if !recipients
+                    .iter()
+                    .any(|live| same(live, &joining_stop_outbox))
+                {
+                    recipients.push(joining_stop_outbox);
+                }
                 self.dispose_for(
                     &replaced,
                     Disposal::BuilderFeePolicyChanged {
-                        mode_released: false,
+                        mode_released: released,
                     },
-                    "its builder fee policy changed",
+                    if released {
+                        "Cosigned was selected"
+                    } else {
+                        "its builder fee policy changed"
+                    },
                     Some(tell_through(&replaced, recipients)),
                 );
+                tell_released(others.unwrap_or_default());
             } else if apply.is_some() {
                 self.stop_for_new_settings(&replaced, outbox, Disposal::SettingsChanged);
             } else {
@@ -4106,7 +4185,7 @@ impl Registry {
     ) -> Result<bool, String> {
         const CHANGED: &str = "The account registration changed; account not attached";
         let key = (account.user.clone(), account.registry_name().to_owned());
-        let leave_resting_orders = {
+        {
             let pending = self.pending_inits.lock().unwrap();
             // One step with the currency check: a DELEGATED publish or upgrade that wins the
             // accounts lock first makes this release stale, and one that loses it sees the bar.
@@ -4130,7 +4209,6 @@ impl Registry {
             if !observed_policy.accepts(builder_fee_policy) {
                 return Err(STALE_BUILDER_FEE_POLICY.into());
             }
-            let leave_resting_orders = current_policy.exempt != builder_fee_policy.exempt;
             let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
             self.delegated_bars.lock().unwrap().insert(
                 key.clone(),
@@ -4140,27 +4218,10 @@ impl Registry {
                 },
             );
             // In the same step: no join can attach to the released account and miss the notice.
-            if leave_resting_orders {
-                account.handle.begin_disposal(DisposalCause::Removed);
-                account.running.fence_algo_commands();
-            }
             account.running.fence_stopped_twaps(until);
             accounts.remove(&key);
-            leave_resting_orders
-        };
-        // Parked, retained and offline registrations hold no outbox; the bar refuses them
-        // with `mode_released` when they return.
-        let others: Vec<(String, Outbox, Option<Arc<str>>)> = account
-            .holders
-            .lock()
-            .unwrap()
-            .confirmed
-            .iter()
-            .filter(|((id, _), (requested, _, _))| {
-                *id != holder && *requested == crate::envelope::AccountSigningMode::Delegated
-            })
-            .map(|((_, label), (_, out, instance))| (label.clone(), out.clone(), instance.clone()))
-            .collect();
+        }
+        let others = account.released_registrations(holder);
         let mut told = account.live_outboxes();
         let same = |a: &Outbox, b: &Outbox| std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b));
         if !told.iter().any(|live| same(live, &outbox)) {
@@ -4168,24 +4229,11 @@ impl Registry {
         }
         self.dispose_for(
             account,
-            if leave_resting_orders {
-                Disposal::BuilderFeePolicyChanged {
-                    mode_released: true,
-                }
-            } else {
-                Disposal::ModeReleased
-            },
+            Disposal::ModeReleased,
             "Cosigned was selected",
             Some(tell_through(account, told)),
         );
-        // Tagged: an attached registration awaits no reply, so the client admits only its own.
-        for (label, out, instance) in &others {
-            let notice = crate::envelope::delegated_released(label);
-            out(match instance {
-                Some(instance) => crate::envelope::with_instance_id(notice, instance),
-                None => notice,
-            });
-        }
+        tell_released(others);
         // A successor published meanwhile keeps its resident; this join must not replace it.
         if self.accounts.lock().unwrap().contains_key(&key) {
             return Err(CHANGED.into());
