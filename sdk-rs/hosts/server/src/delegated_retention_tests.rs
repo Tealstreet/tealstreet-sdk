@@ -2513,7 +2513,14 @@ fn park(account: &Account, id: u64) {
 
 fn auto_stop_gate(account: &Arc<Account>) -> crate::resident_auto_stop::Gate {
     *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(account));
-    resident_auto_stop_gate_when(true, false, &account.signing, &account.algo_owner).unwrap()
+    resident_auto_stop_gate_when(
+        true,
+        false,
+        &account.signing,
+        &account.algo_owner,
+        Default::default(),
+    )
+    .unwrap()
 }
 
 /// TEAL-835: the resident Auto SL gate follows the box flag, the resident key and publication,
@@ -2530,11 +2537,18 @@ async fn resident_auto_stop_gate_follows_the_flag_the_resident_key_and_publicati
                     public_only,
                     &account.signing,
                     &account.algo_owner,
+                    Default::default(),
                 )
             };
             assert!(gate(false, false).is_none(), "the flag off builds no gate");
             assert!(
-                resident_auto_stop_gate(false, &account.signing, &account.algo_owner).is_none(),
+                resident_auto_stop_gate(
+                    false,
+                    &account.signing,
+                    &account.algo_owner,
+                    Default::default()
+                )
+                .is_none(),
                 "the box flag is unset here, so the build gives a DELEGATED account no resident"
             );
             assert!(gate(true, true).is_none(), "a public-only account has none");
@@ -2552,9 +2566,14 @@ async fn resident_auto_stop_gate_follows_the_flag_the_resident_key_and_publicati
                 "held weakly"
             );
             assert!((delegated.may_write)());
-            let unpublished =
-                resident_auto_stop_gate_when(true, false, &account.signing, &Arc::default())
-                    .unwrap();
+            let unpublished = resident_auto_stop_gate_when(
+                true,
+                false,
+                &account.signing,
+                &Arc::default(),
+                Default::default(),
+            )
+            .unwrap();
             assert!(
                 !(unpublished.may_write)(),
                 "never before its account is published"
@@ -2709,9 +2728,20 @@ async fn with_the_flag_unset_a_delegated_account_runs_no_resident() {
                     Arc::strong_count(&account.signing),
                 );
                 let gate = if flag_on {
-                    resident_auto_stop_gate_when(true, false, &account.signing, &account.algo_owner)
+                    resident_auto_stop_gate_when(
+                        true,
+                        false,
+                        &account.signing,
+                        &account.algo_owner,
+                        Default::default(),
+                    )
                 } else {
-                    resident_auto_stop_gate(false, &account.signing, &account.algo_owner)
+                    resident_auto_stop_gate(
+                        false,
+                        &account.signing,
+                        &account.algo_owner,
+                        Default::default(),
+                    )
                 };
                 assert_eq!(gate.is_some(), flag_on);
                 let link = SignerLink::new(7, Arc::new(|_| true));
@@ -2747,4 +2777,50 @@ async fn with_the_flag_unset_a_delegated_account_runs_no_resident() {
             })
             .await;
     }
+}
+
+/// TEAL-873 (c): the one ingress publishes a policy's revision to the account before its algo
+/// host reads it, and the resident's gate reads it from there.
+#[tokio::test(start_paused = true)]
+async fn a_delivered_policy_publishes_its_revision_before_the_host_reads_it() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, mut inbox) = resident(&registry, "A");
+            let gate = auto_stop_gate(&account);
+            assert_eq!((gate.delivered)(), 0);
+            let delivery = |revision| crate::resident_auto_stop::Delivery {
+                revision,
+                ..Default::default()
+            };
+            assert!(account.deliver_risk_policy(delivery(3)));
+            assert!(account.deliver_risk_policy(delivery(2)));
+            assert_eq!((gate.delivered)(), 3, "the newest, not the last");
+            for revision in [3, 2] {
+                assert!(matches!(
+                    inbox.try_recv(),
+                    Ok(crate::algos::AlgoInput::RiskPolicy(delivered)) if delivered.revision == revision
+                ));
+            }
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-875 (e, same box): every account built for one identity shares its resident's holds;
+/// an entry nothing uses and that holds nothing is dropped.
+#[test]
+fn a_rebuilt_account_shares_its_residents_holds() {
+    let registry = tests::registry();
+    let first = registry.resident_holds("A", "key");
+    assert!(Arc::ptr_eq(&first, &registry.resident_holds("A", "key")));
+    assert!(!Arc::ptr_eq(&first, &registry.resident_holds("B", "key")));
+    assert!(!Arc::ptr_eq(&first, &registry.resident_holds("A", "other")));
+    drop(first);
+    let _ = registry.resident_holds("C", "key");
+    assert_eq!(
+        registry.resident_holds.lock().unwrap().len(),
+        1,
+        "only the entry just taken"
+    );
 }

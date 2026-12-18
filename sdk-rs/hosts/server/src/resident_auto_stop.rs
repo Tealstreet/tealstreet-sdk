@@ -97,7 +97,16 @@ pub struct Gate {
     /// hold lasts until the write settles, so a return to COSIGNED waits for it rather than the
     /// browser signing it. None: not admitted, and `enqueue` did not run.
     pub admit: Arc<Admit>,
+    /// The newest policy revision delivered to the account (`Account::deliver_risk_policy`),
+    /// published before the algo host reads it: a round on an older one yields to it.
+    pub delivered: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// The account's held placements, kept by the registry so a rebuilt account's resident
+    /// (new settings, a replacement) inherits them on the same box.
+    pub holds: Holds,
 }
+
+/// Placements the store has not confirmed, by `symbol\0side`: that side places nothing more.
+pub type Holds = Arc<std::sync::Mutex<BTreeMap<String, Unresolved>>>;
 
 /// Admits one write, running its `enqueue` (see `Gate::admit`).
 pub type Admit = dyn Fn(&mut dyn FnMut()) -> Option<WriteHold> + Send + Sync;
@@ -299,8 +308,10 @@ pub(crate) struct Resident {
     inputs: Option<mpsc::UnboundedReceiver<Input>>,
     /// Deliveries taken during a round, applied before the next.
     queued: Vec<Delivery>,
-    /// Placements the store has not confirmed, by `symbol\0side`: that side places nothing more.
-    unresolved: BTreeMap<String, Unresolved>,
+    /// The gate's `holds`.
+    unresolved: Holds,
+    /// The policy revision the running round maintains.
+    round_revision: u64,
 }
 
 /// A placement that is or may be resting but the store has not shown: an acknowledged one by
@@ -308,7 +319,7 @@ pub(crate) struct Resident {
 /// lapses on time, since the engine's uncertain-placement fence admits enforced reduce-only
 /// orders. With no ids nothing correlates a later row to it, so it holds until the resident is
 /// rebuilt and that side is the client's; the caller-id tag is what lets it end sooner.
-struct Unresolved {
+pub struct Unresolved {
     ids: BTreeSet<String>,
 }
 
@@ -331,6 +342,7 @@ impl Resident {
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
     ) -> Self {
+        let unresolved = gate.holds.clone();
         Resident {
             port,
             account: account.to_owned(),
@@ -347,7 +359,8 @@ impl Resident {
             writer: Writer::Client,
             inputs: None,
             queued: Vec::new(),
-            unresolved: BTreeMap::new(),
+            unresolved,
+            round_revision: 0,
         }
     }
 
@@ -501,9 +514,18 @@ impl Resident {
         if writer != Writer::Resident || !(woken || became) {
             return;
         }
+        // a newer delivery is on its way to this host: maintain on it, not on this one
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| (self.gate.delivered)() > policy.revision)
+        {
+            return;
+        }
         let Some(mut policy) = self.policy.take() else {
             return;
         };
+        self.round_revision = policy.revision;
         self.maintain(&mut policy).await;
         // the resident has no server record yet: its ownership stays in its own memory
         policy.state.take_owned_changes();
@@ -511,22 +533,29 @@ impl Resident {
         self.policy = Some(policy);
     }
 
+    fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Unresolved>> {
+        self.unresolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Drops the holds whose stop the store now shows.
-    fn settle_unresolved(&mut self) {
-        if self.unresolved.is_empty() {
+    fn settle_unresolved(&self) {
+        let mut held = self.held();
+        if held.is_empty() {
             return;
         }
         let store = self.port.store();
-        self.unresolved
-            .retain(|_, placement| !placement.shown(&store));
+        held.retain(|_, placement| !placement.shown(&store));
     }
 
     /// A fill of a held placement's order settles it too: it may fill before it ever rests.
-    fn settle_filled(&mut self, fills: &[Fill]) {
-        if self.unresolved.is_empty() || fills.is_empty() {
+    fn settle_filled(&self, fills: &[Fill]) {
+        let mut held = self.held();
+        if held.is_empty() || fills.is_empty() {
             return;
         }
-        self.unresolved.retain(|_, placement| {
+        held.retain(|_, placement| {
             !fills
                 .iter()
                 .any(|fill| placement.ids.contains(&fill.order_id))
@@ -650,14 +679,17 @@ impl Resident {
 
     async fn send(&mut self, action: Action) -> SendResult {
         // a newer delivery or a stop that arrived during this round ends it before it writes
-        if self.take_inputs() || self.writer_now() != Writer::Resident {
+        if self.take_inputs()
+            || (self.gate.delivered)() > self.round_revision
+            || self.writer_now() != Writer::Resident
+        {
             return SendResult::AccountChanged;
         }
         let placement = match &action {
             Action::PlaceStop { symbol, side, .. } => {
                 let key = format!("{symbol}\0{:?}", engine_side(*side));
                 self.settle_unresolved();
-                if self.unresolved.contains_key(&key) {
+                if self.held().contains_key(&key) {
                     crate::state::Log::warn(&format!(
                         "{}: resident auto stop: an earlier {symbol} stop may rest; not placing another",
                         self.account
@@ -736,7 +768,7 @@ impl Resident {
                 WRITE_ANSWER.as_secs()
             ));
             if let Some(key) = placement {
-                self.unresolved.insert(
+                self.held().insert(
                     key,
                     Unresolved {
                         ids: BTreeSet::new(),
@@ -780,7 +812,7 @@ impl Resident {
                 _ => None,
             };
             if let Some(ids) = ids {
-                self.unresolved.insert(key, Unresolved { ids });
+                self.held().insert(key, Unresolved { ids });
             }
         }
         result

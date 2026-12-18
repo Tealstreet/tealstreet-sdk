@@ -1694,7 +1694,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   keeps it signing, and the old host reads its `Dispose` only later), the account's disposal has
   not begun, and no client holds it live. Each send rechecks, so a client that attaches mid-round
   ends the round, as does a delivery queued during it; queued deliveries are all applied before
-  the next round. No client advertises standing down yet (TEAL-838), so a held account is the
+  the next round. `Account::deliver_risk_policy` is the one ingress (TEAL-656 wires its message
+  to it): it publishes the revision on the account (`Running::risk_revision`) before the algo
+  host reads it, so a round on an older revision yields, and stops before its next write, even
+  while the newer one still waits in the host's inbox. No client advertises standing down yet (TEAL-838), so a held account is the
   client's. It never takes the TEAL-648 lease.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders.
@@ -1708,9 +1711,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   is or may be resting holds its side (`Unresolved`): the resident places nothing more there, past
   the maintainer's 10 s frame hold too. An acknowledged one holds until the store shows one of the
   ids its answer returned, or one of them fills. An unknown one, or an empty acknowledgement,
-  has no id to correlate, so it holds until the resident is rebuilt and that side stays the
-  client's: it fails closed, never re-sent; the caller-id tag is the real fix (TEAL-871). The
-  engine's uncertain-placement fence cannot stand in, since it admits enforced reduce-only orders.
+  has no id to correlate, so it holds and that side stays the client's: it fails closed, never
+  re-sent; the caller-id tag is the real fix (TEAL-871). The holds live in the registry by
+  `(user, registry_name)` (`Registry::resident_holds`), so an account rebuilt on this box (new
+  settings, a replacement) inherits them; a box restart or move loses them (TEAL-875, with
+  TEAL-648). The engine's uncertain-placement fence cannot stand in, since it admits enforced
+  reduce-only orders.
 - **Admission and signer hold.** Each write is admitted in one step under the account's holders
   lock: still published, no client live, the resident key held (`AccountSigner::hold_resident`,
   the barrier a signature in flight uses) and the command queued. A client attaching or
@@ -1732,10 +1738,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   places its own: only the caller-id tag read through `owns_auto_stop` prevents that doubling, and
   TEAL-648's per-user record does not obviously cover it. Also before enabling: an unknown
   placement correlated through that tag (TEAL-871); a queued resident command that cannot run
-  under COSIGNED after a rejoin drops its hold (TEAL-872); each write fenced against the latest
-  delivered revision, with TEAL-656 (TEAL-873); queued writes fenced at native dispatch by account
-  incarnation, since native `begin_disposal` still permits I/O (TEAL-874); held placements kept
-  across a resident rebuild, with TEAL-648 (TEAL-875).
+  under COSIGNED after a rejoin drops its hold (TEAL-872); TEAL-656's delivery calling
+  `deliver_risk_policy`, the fence TEAL-873 asked for being in place; queued writes fenced at
+  native dispatch by account incarnation, since native `begin_disposal` still permits I/O
+  (TEAL-874); held placements kept across a box restart or move, with TEAL-648 (TEAL-875; the
+  same-box part is in place).
 - **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
   SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
   is what lets the resident keep writing beside such a client.

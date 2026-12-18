@@ -172,13 +172,21 @@ struct World {
     venue: Rc<Venue>,
     resident: Resident,
     delegated: Arc<std::sync::atomic::AtomicBool>,
+    /// The account's newest delivered revision, as `Account::deliver_risk_policy` publishes it.
+    delivered: Arc<std::sync::atomic::AtomicU64>,
     held: Rc<Cell<bool>>,
     stopped: Rc<Cell<bool>>,
     frames: Rc<RefCell<Vec<Value>>>,
 }
 
 fn world() -> World {
+    world_holding(Holds::default())
+}
+
+/// The fixture whose resident shares `holds`, as a rebuilt account's does.
+fn world_holding(holds: Holds) -> World {
     let delegated = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let delivered = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut world = world_gated(Gate {
         may_write: {
             let delegated = delegated.clone();
@@ -195,8 +203,14 @@ fn world() -> World {
                     })
             })
         },
+        delivered: {
+            let delivered = delivered.clone();
+            Arc::new(move || delivered.load(std::sync::atomic::Ordering::SeqCst))
+        },
+        holds,
     });
     world.delegated = delegated;
+    world.delivered = delivered;
     world
 }
 
@@ -229,6 +243,7 @@ fn world_gated(gate: Gate) -> World {
         venue,
         resident,
         delegated: Arc::default(),
+        delivered: Arc::default(),
         held,
         stopped,
         frames,
@@ -712,7 +727,7 @@ async fn an_unknown_placement_is_never_placed_again_until_its_stop_shows() {
         1,
         "a row that came and went ends nothing"
     );
-    assert!(!unknown.resident.unresolved.is_empty());
+    assert!(!unknown.resident.held().is_empty());
     set_current(previous);
 }
 
@@ -764,7 +779,7 @@ async fn an_acknowledged_stop_holds_its_side_until_the_store_shows_it() {
         1,
         "an empty acknowledgement holds like an unknown"
     );
-    assert!(!empty.resident.unresolved.is_empty());
+    assert!(!empty.resident.held().is_empty());
 
     // one of its ids shows: the hold ends and the maintainer reads that row as its own
     shown
@@ -774,7 +789,7 @@ async fn an_acknowledged_stop_holds_its_side_until_the_store_shows_it() {
         .orders
         .push(resting_stop("auto-1"));
     shown.resident.settle_unresolved();
-    assert!(shown.resident.unresolved.is_empty(), "its id showed");
+    assert!(shown.resident.held().is_empty(), "its id showed");
 
     // its fill settles it too
     absent.resident.settle_filled(&[Fill {
@@ -785,7 +800,7 @@ async fn an_acknowledged_stop_holds_its_side_until_the_store_shows_it() {
         price: 57_000.0,
         amount: 0.1,
     }]);
-    assert!(absent.resident.unresolved.is_empty());
+    assert!(absent.resident.held().is_empty());
     set_current(previous);
 }
 
@@ -809,6 +824,8 @@ async fn an_unanswered_write_releases_its_signer_and_keeps_its_side_held() {
             enqueue();
             Some(Box::new(Held(counted.clone())) as WriteHold)
         }),
+        delivered: Arc::new(|| 0),
+        holds: Holds::default(),
     });
     world.venue.silent.set(true);
     world.resident.deliver(&delivery(1, true));
@@ -820,7 +837,65 @@ async fn an_unanswered_write_releases_its_signer_and_keeps_its_side_held() {
         0,
         "no hold outlives it"
     );
-    assert!(!world.resident.unresolved.is_empty(), "its side stays held");
+    assert!(!world.resident.held().is_empty(), "its side stays held");
+}
+
+// TEAL-873 (c): a revision published to the account but not yet read by its host holds a round
+// on the older one back, and one published mid-round ends it before its next write.
+#[tokio::test]
+async fn a_newer_published_revision_holds_the_older_round_back() {
+    let mut idle = world();
+    idle.resident.deliver(&delivery(1, true));
+    idle.delivered.store(2, std::sync::atomic::Ordering::SeqCst);
+    idle.resident.round(true).await;
+    assert!(
+        idle.venue.sent.borrow().is_empty(),
+        "revision 2 is on its way"
+    );
+
+    let mut busy = world();
+    with_two_own_stops(&busy);
+    let delivered = busy.delivered.clone();
+    *busy.venue.after_send.borrow_mut() = Some(Box::new(move || {
+        delivered.store(2, std::sync::atomic::Ordering::SeqCst)
+    }));
+    busy.resident.deliver(&delivery(1, true));
+    busy.resident.round(true).await;
+    assert_eq!(
+        busy.venue.sent.borrow().len(),
+        1,
+        "published mid-round, before the host read it"
+    );
+}
+
+// TEAL-875 (e, same box): a rebuilt account's resident shares its predecessor's holds, so a side
+// an earlier placement may rest on is not placed again by the successor.
+#[tokio::test]
+async fn a_rebuilt_resident_keeps_its_predecessors_held_placements() {
+    let holds = Holds::default();
+    let mut first = world_holding(holds.clone());
+    *first.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[]))));
+    first.resident.deliver(&delivery(1, true));
+    first.resident.round(true).await;
+    assert_eq!(first.placed().len(), 1);
+
+    let mut successor = world_holding(holds);
+    successor.resident.deliver(&delivery(1, true));
+    successor.resident.round(true).await;
+    assert!(
+        successor.placed().is_empty(),
+        "{:?}",
+        successor.venue.sent.borrow()
+    );
+    let mut fresh = world();
+    fresh.resident.deliver(&delivery(1, true));
+    fresh.resident.round(true).await;
+    assert_eq!(
+        fresh.placed().len(),
+        1,
+        "control: an unrelated account places"
+    );
 }
 
 // Codex 3: a delivery queued while a round awaits the venue ends that round before its next

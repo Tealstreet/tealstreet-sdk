@@ -174,6 +174,9 @@ pub struct Running {
     /// Set by an explicit Cosigned choice, with its deadline, before it queues `Dispose`.
     release_marked: Mutex<Option<tokio::time::Instant>>,
     unheard_budget: &'static UnheardBudget,
+    /// The newest risk policy revision delivered to the account (TEAL-835), published before
+    /// the algo host reads it, so a resident round on an older one yields before its next write.
+    risk_revision: std::sync::atomic::AtomicU64,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
@@ -193,9 +196,18 @@ impl Running {
             released: OnceLock::new(),
             release_marked: Mutex::new(None),
             unheard_budget: &UNHEARD,
+            risk_revision: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
+    }
+
+    pub(crate) fn note_risk_revision(&self, revision: u64) {
+        self.risk_revision.fetch_max(revision, Ordering::AcqRel);
+    }
+
+    pub(crate) fn risk_revision(&self) -> u64 {
+        self.risk_revision.load(Ordering::Acquire)
     }
 
     #[cfg(test)]

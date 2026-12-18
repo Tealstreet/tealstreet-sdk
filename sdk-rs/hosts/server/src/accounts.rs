@@ -980,6 +980,18 @@ impl Account {
     }
 
     /// Sends a frame, if given, to every live socket holding this account.
+    /// TEAL-835: the one ingress for a client's risk policy; TEAL-656 wires its message here.
+    /// The revision is published to the account before the algo host reads it, so a resident
+    /// round on an older one stops before its next write. False when no algo host reads it.
+    pub fn deliver_risk_policy(&self, delivery: crate::resident_auto_stop::Delivery) -> bool {
+        self.running.note_risk_revision(delivery.revision);
+        self.algos.as_ref().is_some_and(|algos| {
+            algos
+                .send(crate::algos::AlgoInput::RiskPolicy(Box::new(delivery)))
+                .is_ok()
+        })
+    }
+
     fn reach_live(&self, text: Option<String>) -> crate::algos::Holding {
         let holders = self.holders.lock().unwrap();
         let mut holding = crate::algos::Holding::default();
@@ -1057,12 +1069,14 @@ pub(crate) fn resident_auto_stop_gate(
     public_only: bool,
     signing: &Arc<AccountSigner>,
     owner: &Arc<Mutex<Option<std::sync::Weak<Account>>>>,
+    holds: crate::resident_auto_stop::Holds,
 ) -> Option<crate::resident_auto_stop::Gate> {
     resident_auto_stop_gate_when(
         crate::resident_auto_stop::enabled(),
         public_only,
         signing,
         owner,
+        holds,
     )
 }
 
@@ -1072,6 +1086,7 @@ fn resident_auto_stop_gate_when(
     public_only: bool,
     signing: &Arc<AccountSigner>,
     owner: &Arc<Mutex<Option<std::sync::Weak<Account>>>>,
+    holds: crate::resident_auto_stop::Holds,
 ) -> Option<crate::resident_auto_stop::Gate> {
     if !enabled || public_only {
         return None;
@@ -1083,7 +1098,7 @@ fn resident_auto_stop_gate_when(
             .ok()
             .and_then(|owner| owner.as_ref().and_then(std::sync::Weak::upgrade))
     };
-    let current = account.clone();
+    let (current, delivered) = (account.clone(), account.clone());
     let admitting = signing.clone();
     Some(crate::resident_auto_stop::Gate {
         may_write: Arc::new(move || {
@@ -1106,6 +1121,10 @@ fn resident_auto_stop_gate_when(
             enqueue();
             Some(hold)
         }),
+        delivered: Arc::new(move || {
+            delivered().map_or(0, |account| account.running.risk_revision())
+        }),
+        holds,
     })
 }
 
@@ -1323,6 +1342,9 @@ pub struct Registry {
     /// Lock order: `accounts` before this.
     delegated_bars: Mutex<DelegatedBars>,
     released_twaps: ReleasedTwaps,
+    /// TEAL-835: each account's resident Auto SL held placements, by `(user, registry_name)`,
+    /// so a rebuilt account's resident inherits them; memory only, never past this box.
+    resident_holds: Mutex<HashMap<(String, String), crate::resident_auto_stop::Holds>>,
     /// Resumable sessions still open, by resume id: a resume of one whose drop
     /// the server has not seen yet (no close frame) takes it over.
     open: Mutex<HashMap<String, OpenSession>>,
@@ -1911,6 +1933,7 @@ impl Registry {
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
+            resident_holds: Mutex::default(),
             open: Mutex::default(),
             threads,
             ids: AtomicU64::new(1),
@@ -2972,7 +2995,12 @@ impl Registry {
                     held.clone(),
                 )
             });
-        let algo_auto_stop = resident_auto_stop_gate(public_only, &signing, &algo_owner);
+        let algo_auto_stop = resident_auto_stop_gate(
+            public_only,
+            &signing,
+            &algo_owner,
+            self.resident_holds(user, registry_name),
+        );
         let (algos, algo_inbox) = if public_only {
             (None, None)
         } else {
@@ -3483,6 +3511,24 @@ impl Registry {
     }
 
     /// Disposes regardless of other holders (a rebuilt init or a fatal signer).
+    /// The held placements of `(user, registry_name)`'s resident Auto SL, shared by every
+    /// account built for it on this box. An entry lives while a hold does: one with none left
+    /// is dropped when the next account for it is built.
+    pub(crate) fn resident_holds(
+        &self,
+        user: &str,
+        registry_name: &str,
+    ) -> crate::resident_auto_stop::Holds {
+        let mut holds = self.resident_holds.lock().unwrap();
+        holds.retain(|_, held| {
+            Arc::strong_count(held) > 1 || !held.lock().is_ok_and(|held| held.is_empty())
+        });
+        holds
+            .entry((user.to_owned(), registry_name.to_owned()))
+            .or_default()
+            .clone()
+    }
+
     pub fn dispose(&self, account: &Arc<Account>, disposal: Disposal) {
         self.dispose_for(account, disposal, "account disposed", None);
     }

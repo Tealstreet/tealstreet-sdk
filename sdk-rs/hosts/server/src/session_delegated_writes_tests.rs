@@ -834,6 +834,8 @@ async fn the_resident_auto_stop_ends_with_its_algo_host() {
                         false
                     }),
                     admit: Arc::new(|_| None),
+                    delivered: Arc::new(|| 0),
+                    holds: Default::default(),
                 };
                 let host = tokio::task::spawn_local(crate::algos::run_with_identity(
                     account.handle.clone(),
