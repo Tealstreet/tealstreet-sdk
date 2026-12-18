@@ -258,6 +258,11 @@ pub struct MaintainerState {
     /// A sent stop arrives only by an id its answer returned, never by its price: see
     /// [`MaintainerState::arriving_by_id`].
     arrivals_by_id: bool,
+    /// [`MaintainerState::cancelling_first`].
+    cancels_first: bool,
+    /// Stops whose cancel for a replacement was answered, by `side_entry`, until the store drops
+    /// them: nothing is placed on their side while one still shows.
+    cancelled_first: BTreeSet<String>,
 }
 
 fn entry_side(side: PositionSide) -> OrderSide {
@@ -702,7 +707,10 @@ impl MaintainerState {
     /// the old stop first and place the new one only once that cancel is answered and the store
     /// no longer shows the old stop, so two stops are never live at once.
     pub fn cancelling_first(self) -> Self {
-        self
+        MaintainerState {
+            cancels_first: true,
+            ..self
+        }
     }
 
     /// TS: settleFrameWaits. Drops the waits the store already answers; true while a side stop is
@@ -1020,6 +1028,11 @@ enum Stage {
         after: After,
     },
     ReplaceCancel {
+        stop: Rc<Order>,
+        after: After,
+    },
+    /// [`MaintainerState::cancelling_first`]: the old stop's cancel, before any replacement.
+    AwaitCancelFirst {
         stop: Rc<Order>,
         after: After,
     },
@@ -1427,6 +1440,30 @@ impl SidePass {
                     }
                 }
             }
+            Stage::AwaitCancelFirst { stop, after } => {
+                // a cancel refused because the order is already gone has done its job
+                let refused = match &result {
+                    SendResult::Failed { message, .. } => ctx
+                        .view
+                        .orders
+                        .iter()
+                        .any(|o| {
+                            o.id == stop.id && (is_working(o) || o.status == OrderStatus::Canceling)
+                        })
+                        .then(|| Param::Text(message.clone())),
+                    _ => None,
+                };
+                match refused {
+                    Some(message) => Err(PassError::Move(message)),
+                    None => {
+                        ctx.maintainer
+                            .cancelled_first
+                            .insert(side_entry(&k, &stop.id));
+                        ctx.maintainer.recheck_after(&k, WHOLE_PENDING_MS);
+                        Ok(after)
+                    }
+                }
+            }
             Stage::AwaitExtras(extras) => match result {
                 SendResult::Failed { message, .. } => {
                     // the extras still rest beside the one stop: over-covered, never uncovered
@@ -1569,6 +1606,7 @@ impl SidePass {
             maintainer.cancel_accepted.remove(&key);
         }
         maintainer.consolidate_cancelled.retain(|key| !gone(key));
+        maintainer.cancelled_first.retain(|key| !gone(key));
         let market = self
             .initial
             .as_ref()
@@ -1725,6 +1763,9 @@ impl SidePass {
         if !size.is_finite() || size < 0.0 || (size == 0.0 && !is_full_stop(&stop)) {
             return Err(PassError::Move(messages::auto_stop_size_unknown().into()));
         }
+        if ctx.maintainer.cancels_first {
+            return self.cancel_first(ctx, stop, after);
+        }
         let maintainer = &mut *ctx.maintainer;
         if let Some(uncertain) = maintainer.uncertain_replacement.get(&pending_key).cloned()
             && !maintainer.replaced_pending_cancel.contains(&pending_key)
@@ -1802,6 +1843,30 @@ impl SidePass {
         self.replace_cancel(ctx, stop, after)
     }
 
+    /// [`MaintainerState::cancelling_first`]'s replaceStop: cancel the old stop, once. The final
+    /// step places its replacement once the store no longer shows it.
+    fn cancel_first(
+        &mut self,
+        ctx: &mut PassContext<'_, '_>,
+        stop: Rc<Order>,
+        after: After,
+    ) -> Result<Option<Action>, PassError> {
+        self.replaced.insert(stop.id.clone());
+        if ctx
+            .maintainer
+            .cancelled_first
+            .contains(&side_entry(&self.k, &stop.id))
+        {
+            ctx.maintainer.recheck_after(&self.k, WHOLE_PENDING_MS);
+            return self.continue_after(after);
+        }
+        self.stage = Stage::AwaitCancelFirst {
+            stop: Rc::clone(&stop),
+            after,
+        };
+        Ok(Some(Action::Cancel { orders: vec![stop] }))
+    }
+
     /// TS replaceStop after its placement: cancel the old stop, once.
     fn replace_cancel(
         &mut self,
@@ -1861,6 +1926,15 @@ impl SidePass {
             return self.done(ctx);
         };
         if plan.open != Some(true) || !ctx.settings_current {
+            return self.done(ctx);
+        }
+        // a stop cancelled for its replacement still shows: nothing is placed beside it
+        if plan.stops.iter().any(|o| {
+            ctx.maintainer
+                .cancelled_first
+                .contains(&side_entry(&k, &o.id))
+        }) {
+            ctx.maintainer.recheck_after(&k, WHOLE_PENDING_MS);
             return self.done(ctx);
         }
         let view = ctx.view;

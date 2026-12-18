@@ -1199,7 +1199,11 @@ fn cancelling_first_never_places_beside_the_stop_it_reprices() {
         };
         let mut control = world_with(MaintainerState::default());
         control.pass();
-        assert_eq!(writes(&control), ["place", "cancel"], "control on {exchange}");
+        assert_eq!(
+            writes(&control),
+            ["place", "cancel"],
+            "control on {exchange}"
+        );
 
         let mut world = world_with(MaintainerState::arriving_by_id().cancelling_first());
         world.pass();
@@ -1208,7 +1212,11 @@ fn cancelling_first_never_places_beside_the_stop_it_reprices() {
         // still shown after its cancel was answered: nothing more until the store drops it
         world.advance(WHOLE_PENDING_MS + 1.0);
         world.pass();
-        assert_eq!(writes(&world), ["cancel"], "{exchange}: waits for the store");
+        assert_eq!(
+            writes(&world),
+            ["cancel"],
+            "{exchange}: waits for the store"
+        );
         world.set_orders(Vec::new());
         world.advance(WHOLE_PENDING_MS + 1.0);
         world.pass();

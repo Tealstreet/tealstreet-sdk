@@ -1308,7 +1308,9 @@ async fn an_acknowledged_stop_holds_its_side_until_the_store_shows_it() {
     }]);
     absent.settle_shown();
     assert!(!absent.resident.held().is_empty(), "the long is still open");
+    // TEAL-898 1: flat is `side_open`'s, zero contracts and zero notional
     absent.venue.store.borrow_mut().positions[0].contracts = 0.0;
+    absent.venue.store.borrow_mut().positions[0].notional = 0.0;
     absent
         .venue
         .store
@@ -1730,6 +1732,9 @@ async fn measure_the_idle_resident() {
     }
 }
 
+/// A change a test makes to the fixture's store.
+type StoreEdit<'a> = Box<dyn Fn(&World) + 'a>;
+
 /// A clock the maintainer reads, set back on drop.
 struct ClockGuard {
     clock: Rc<Clock>,
@@ -1739,8 +1744,7 @@ struct ClockGuard {
 impl ClockGuard {
     fn at(ms: f64) -> Self {
         let clock = Rc::new(Clock(Cell::new(ms)));
-        let previous =
-            executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+        let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
         ClockGuard { clock, previous }
     }
 
@@ -1784,7 +1788,7 @@ async fn a_fill_ends_a_hold_only_on_a_side_proven_flat() {
         price: 57_000.0,
         amount: 0.01,
     };
-    let unproven: [(&str, Box<dyn Fn(&World)>); 2] = [
+    let unproven: [(&str, StoreEdit<'_>); 2] = [
         (
             "an incomplete empty read",
             Box::new(|world: &World| {
@@ -1828,7 +1832,7 @@ async fn a_fill_ends_a_hold_only_on_a_side_proven_flat() {
 async fn a_shown_stop_turning_transitional_or_orders_unloading_places_nothing() {
     use engine::OrderStatus::{Canceling, Creating, Updating};
     let clock = ClockGuard::at(1_000_000.0);
-    let placements = async |change: Box<dyn Fn(&World)>| {
+    let placements = async |change: StoreEdit<'_>| {
         clock.set(1_000_000.0);
         let (mut world, trigger) = placed_auto_1("bybit").await;
         world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1", trigger)];
@@ -1839,7 +1843,10 @@ async fn a_shown_stop_turning_transitional_or_orders_unloading_places_nothing() 
         world.resident.round(true).await;
         world.placed().len()
     };
-    let gone = placements(Box::new(|world| world.venue.store.borrow_mut().orders.clear())).await;
+    let gone = placements(Box::new(|world| {
+        world.venue.store.borrow_mut().orders.clear()
+    }))
+    .await;
     assert_eq!(gone, 2, "control: a stop gone is placed again");
     for status in [Creating, Updating, Canceling] {
         let turned = placements(Box::new(move |world| {
@@ -1886,7 +1893,12 @@ async fn an_unknown_amend_is_never_resent() {
         clock.set(at);
         world.resident.round(true).await;
     }
-    assert_eq!(world.writes(), ["place", "amend"], "{:?}", world.venue.sent.borrow());
+    assert_eq!(
+        world.writes(),
+        ["place", "amend"],
+        "{:?}",
+        world.venue.sent.borrow()
+    );
     assert!(!world.resident.held().is_empty());
     let amended = match &world.venue.sent.borrow()[1] {
         Command::AmendOrder { price, .. } => price.unwrap(),
@@ -1913,15 +1925,29 @@ async fn an_unknown_cancel_is_never_resent() {
     world.venue.store.borrow_mut().orders = vec![full, partial];
     *world.venue.answer.borrow_mut() = Some(Box::new(unknown_but_placements));
     world.resident.deliver(&delivery(1, true));
-    for at in [1_000_000.0, 1_010_000.0, 1_030_000.0, 1_060_000.0, 1_200_000.0] {
+    for at in [
+        1_000_000.0,
+        1_010_000.0,
+        1_030_000.0,
+        1_060_000.0,
+        1_200_000.0,
+    ] {
         clock.set(at);
         world.resident.round(true).await;
     }
-    assert_eq!(world.writes(), ["cancel"], "{:?}", world.venue.sent.borrow());
+    assert_eq!(
+        world.writes(),
+        ["cancel"],
+        "{:?}",
+        world.venue.sent.borrow()
+    );
     assert!(!world.resident.held().is_empty());
     world.venue.store.borrow_mut().orders.pop();
     world.settle_shown();
-    assert!(world.resident.held().is_empty(), "control: the partial is gone");
+    assert!(
+        world.resident.held().is_empty(),
+        "control: the partial is gone"
+    );
 }
 
 // TEAL-898 3: an amend left without an answer (timed out) or cut short before one holds its side
