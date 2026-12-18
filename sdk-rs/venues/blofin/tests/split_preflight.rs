@@ -665,8 +665,8 @@ fn conditional_replacement_preserves_known_stop_reference() {
 
 #[test]
 fn a_removed_attached_take_profit_stays_removed_when_its_attachment_omits_it() {
-    // C1: null inside the attachment; C2: TP keys omitted; C3: TP trigger "". The top-level
-    // nulls beside the attachment then say the TP is gone, so the replacement is SL-only.
+    // C1: null inside the attachment; C2: TP keys omitted; C3: TP trigger "". Each reads 0,
+    // as do the top-level nulls beside it, so the replacement is SL-only.
     for removed in [
         json!({"tpTriggerPrice":null,"tpOrderPrice":null,"tpTriggerPriceType":null}),
         json!({}),

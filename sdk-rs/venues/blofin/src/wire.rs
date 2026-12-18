@@ -244,9 +244,8 @@ impl From<BooleanWire<'_>> for Boolean {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderRow<'a> {
-    /// `None` when the property is absent; an explicit null or `[]` lists no legs.
     #[serde(borrow, default, deserialize_with = "nullable_attachments")]
-    pub attach_algo_orders: Option<Vec<Attachment<'a>>>,
+    pub attach_algo_orders: Vec<Attachment<'a>>,
     #[serde(borrow)]
     pub inst_id: Str<'a>,
     #[serde(borrow, default)]
@@ -295,14 +294,14 @@ pub struct OrderRow<'a> {
     pub trigger_price: Number,
     #[serde(default, deserialize_with = "nullable_number")]
     pub order_price: Number,
-    #[serde(default, deserialize_with = "present_trigger_price")]
-    pub tp_trigger_price: Option<Number>,
-    #[serde(default, deserialize_with = "present_trigger_price")]
-    pub sl_trigger_price: Option<Number>,
-    #[serde(default, deserialize_with = "present_nullable_number")]
-    pub tp_order_price: Option<Number>,
-    #[serde(default, deserialize_with = "present_nullable_number")]
-    pub sl_order_price: Option<Number>,
+    #[serde(default, deserialize_with = "nullable_number")]
+    pub tp_trigger_price: Number,
+    #[serde(default, deserialize_with = "nullable_number")]
+    pub sl_trigger_price: Number,
+    #[serde(default, deserialize_with = "nullable_number")]
+    pub tp_order_price: Number,
+    #[serde(default, deserialize_with = "nullable_number")]
+    pub sl_order_price: Number,
     #[serde(default)]
     pub reduce_only: Option<Boolean>,
 }
@@ -315,33 +314,6 @@ impl OrderRow<'_> {
         {
             self.tpsl_id = Str::default();
         }
-    }
-
-    pub fn attachment(&self) -> Option<&Attachment<'_>> {
-        self.attach_algo_orders.as_deref().and_then(<[_]>::first)
-    }
-
-    /// The row lists its attachments and there are none (`[]` or null).
-    pub fn lists_no_attachment(&self) -> bool {
-        self.attach_algo_orders.as_ref().is_some_and(Vec::is_empty)
-    }
-}
-
-/// A leg field read from a row and its first attachment. A row listing attachments (a
-/// trigger order) sends top-level nulls beside them, so only its non-zero own value
-/// outranks the attachment; an own null still clears a leg the attachment says nothing
-/// about (omitted or malformed), and without attachments an explicit null clears the leg.
-pub fn attached_leg(
-    own: Option<Number>,
-    attachment: Option<&Attachment<'_>>,
-    field: fn(&Attachment<'_>) -> Option<Number>,
-) -> Option<Number> {
-    match attachment {
-        Some(attachment) => own
-            .filter(|value| value.0 != 0.0)
-            .or_else(|| field(attachment).filter(|value| !value.0.is_nan()))
-            .or(own),
-        None => own,
     }
 }
 
@@ -413,16 +385,14 @@ pub struct AccountRow {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment<'a> {
-    // `None` is an omitted key, null or blank reads zero (a clear), and a malformed value
-    // reads NaN, which `attached_leg` treats as saying nothing.
-    #[serde(default, deserialize_with = "attached_trigger_price")]
-    pub tp_trigger_price: Option<Number>,
-    #[serde(default, deserialize_with = "attached_trigger_price")]
-    pub sl_trigger_price: Option<Number>,
-    #[serde(default, deserialize_with = "attached_order_price")]
-    pub tp_order_price: Option<Number>,
-    #[serde(default, deserialize_with = "attached_order_price")]
-    pub sl_order_price: Option<Number>,
+    #[serde(default, deserialize_with = "nullable_number")]
+    pub tp_trigger_price: Number,
+    #[serde(default, deserialize_with = "nullable_number")]
+    pub sl_trigger_price: Number,
+    #[serde(default, deserialize_with = "nullable_number")]
+    pub tp_order_price: Number,
+    #[serde(default, deserialize_with = "nullable_number")]
+    pub sl_order_price: Number,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub tp_trigger_price_type: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
@@ -443,17 +413,12 @@ pub fn nullable_number<'de, D: Deserializer<'de>>(d: D) -> Result<Number, D::Err
     Ok(Option::<Number>::deserialize(d)?.unwrap_or_default())
 }
 
-// A missing or malformed trigger is omitted. An explicit null removes the leg.
-pub fn present_trigger_price<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Number>, D::Error> {
-    d.deserialize_any(SparseNumber::<false>)
-}
-
-struct SparseNumber<const SIGNED: bool>;
-impl<'de, const SIGNED: bool> serde::de::Visitor<'de> for SparseNumber<SIGNED> {
+struct SparseNumber;
+impl<'de> serde::de::Visitor<'de> for SparseNumber {
     type Value = Option<Number>;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a nullable trigger price")
+        f.write_str("a nullable number")
     }
 
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
@@ -461,7 +426,7 @@ impl<'de, const SIGNED: bool> serde::de::Visitor<'de> for SparseNumber<SIGNED> {
     }
 
     fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-        Ok((value.is_finite() && (SIGNED || value >= 0.0)).then_some(Number(value)))
+        Ok(value.is_finite().then_some(Number(value)))
     }
 
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
@@ -505,75 +470,9 @@ fn present_order_size<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Number>,
 pub fn present_nullable_number<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Number>, D::Error> {
-    d.deserialize_any(SparseNumber::<true>)
+    d.deserialize_any(SparseNumber)
 }
 
-fn attached_trigger_price<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Number>, D::Error> {
-    d.deserialize_any(AttachedPrice::<false>).map(Some)
-}
-
-fn attached_order_price<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Number>, D::Error> {
-    d.deserialize_any(AttachedPrice::<true>).map(Some)
-}
-
-/// An attachment price as `SparseNumber` reads it, except that blank is a clear like
-/// null and anything else unreadable is NaN.
-struct AttachedPrice<const SIGNED: bool>;
-impl<'de, const SIGNED: bool> serde::de::Visitor<'de> for AttachedPrice<SIGNED> {
-    type Value = Number;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a nullable attached price")
-    }
-
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(Number(0.0))
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-        Ok(SparseNumber::<SIGNED>
-            .visit_f64::<E>(value)?
-            .unwrap_or(Number(f64::NAN)))
-    }
-
-    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-        self.visit_f64(value as f64)
-    }
-
-    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-        self.visit_f64(value as f64)
-    }
-
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        if value.trim().is_empty() {
-            return Ok(Number(0.0));
-        }
-        Ok(SparseNumber::<SIGNED>
-            .visit_str::<E>(value)?
-            .unwrap_or(Number(f64::NAN)))
-    }
-
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(Number(f64::NAN))
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        Ok(SparseNumber::<SIGNED>
-            .visit_seq(seq)?
-            .unwrap_or(Number(f64::NAN)))
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-        Ok(SparseNumber::<SIGNED>
-            .visit_map(map)?
-            .unwrap_or(Number(f64::NAN)))
-    }
-}
-
-fn nullable_attachments<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Vec<Attachment<'de>>>, D::Error> {
-    Ok(Some(
-        Option::<Vec<Attachment<'de>>>::deserialize(d)?.unwrap_or_default(),
-    ))
+fn nullable_attachments<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Attachment<'de>>, D::Error> {
+    Ok(Option::<Vec<Attachment<'de>>>::deserialize(d)?.unwrap_or_default())
 }

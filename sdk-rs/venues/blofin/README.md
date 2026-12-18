@@ -263,26 +263,28 @@ naming 152405, are never resent, and halt a TWAP. Startup still treats it as tra
 BloFin documents no server-time endpoint; protocol time stays the host's
 synchronized clock (TEALSTREET-NEXT-E6R).
 
-## Sparse protection updates
+## Protection updates
 
 The instrument and native order family are part of the order identity. A
 conflicting census row preserves the stored order and leaves its market
 unproven for write reconciliation. A conditional amend requires conditional
 readback even when a native TP/SL row reports the same algo ID.
 
-Missing or invalid trigger and execution prices preserve known geometry for
-the same identity. An explicit trigger clear removes the linked leg across
-both the private feed and census, including the parent's synthetic projection.
-A row that lists `attachAlgoOrders` is not cleared by a top-level null: BloFin's
-documented `orders-algo` trigger push sends top-level nulls beside its attached legs,
-so its legs read from the attachment, as the amend read-back does. An attachment price
-that is null or blank clears its leg; a leg the attachment omits or sends malformed takes
-the top-level null and is cleared. A REST `orders-algo-pending` row has no top-level legs
-and lists its attachment whole, so the census clears a leg it omits, and both legs for an
-empty or null list; a malformed leg keeps its known trigger and execution price, and a
-kept leg keeps an execution price the row omits. That push also names
-the trigger's own algoId as its `tpslId`; such a row is the trigger order, never a
-native TP/SL order.
+Every row states its TP/SL legs whole, on the private feed, the census and the
+amend read-back alike. A trigger or execution price that is null, blank,
+omitted or malformed text reads 0: a trigger of 0 means no leg, and an
+execution price of 0 means market (`-1`) when the leg is placed again. A bool,
+array or object price fails its row: the feed skips it and keeps the known
+order, and the census rejects it. A top-level trigger above 0 wins; otherwise the
+first `attachAlgoOrders` entry gives it, so BloFin's `orders-algo` trigger push,
+which sends top-level nulls beside its attached legs, reads its legs from the
+attachment. An empty, null or absent list gives none. A census row clears a leg
+that reads 0, except that a working row mapping to no order at all keeps its
+stored copies and leaves its market unproven. The feed removes a native TP/SL leg
+the order held, and an ordinary entry's synthetic leg, the same way, and clears
+the linked parent's reference.
+That push also names the trigger's own algoId as its `tpslId`; such a row is the
+trigger order, never a native TP/SL order.
 An ordinary order retains its known size on a private null size. Native TP/SL
 uses null size for whole-position protection.
 

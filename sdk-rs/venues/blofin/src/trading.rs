@@ -5769,14 +5769,14 @@ fn tpsl_confirms_removal(
         algo_id: crate::wire::Str<'a>,
         #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
         order_id: crate::wire::Str<'a>,
-        #[serde(default, deserialize_with = "crate::wire::present_trigger_price")]
-        tp_trigger_price: Option<crate::wire::Number>,
-        #[serde(default, deserialize_with = "crate::wire::present_trigger_price")]
-        sl_trigger_price: Option<crate::wire::Number>,
-        #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
-        tp_order_price: Option<crate::wire::Number>,
-        #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
-        sl_order_price: Option<crate::wire::Number>,
+        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
+        tp_trigger_price: crate::wire::Number,
+        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
+        sl_trigger_price: crate::wire::Number,
+        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
+        tp_order_price: crate::wire::Number,
+        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
+        sl_order_price: crate::wire::Number,
         #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
         tp_trigger_price_type: crate::wire::Str<'a>,
         #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
@@ -5839,11 +5839,10 @@ fn tpsl_confirms_removal(
                 || row.algo_id == source.algo_id)
             && compatible_algo_alias(&source.order_id, &row.order_id)
             && expected_price > 0.0
-            && price.is_some_and(|price| price.0 == expected_price)
-            && (expected_execution == 0.0
-                || execution.is_some_and(|price| price.0 == expected_execution))
+            && price.0 == expected_price
+            && (expected_execution == 0.0 || execution.0 == expected_execution)
             && (expected_reference.is_empty() || reference.as_ref() == expected_reference.as_str())
-            && removed.is_some_and(|price| price.0 == 0.0)
+            && removed.0 == 0.0
     }
 }
 
@@ -5880,10 +5879,10 @@ struct ReadBackRow<'a> {
     algo_id: crate::wire::Str<'a>,
     #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
     state: crate::wire::Str<'a>,
-    #[serde(default, deserialize_with = "crate::wire::present_trigger_price")]
-    tp_trigger_price: Option<crate::wire::Number>,
-    #[serde(default, deserialize_with = "crate::wire::present_trigger_price")]
-    sl_trigger_price: Option<crate::wire::Number>,
+    #[serde(default, deserialize_with = "crate::wire::nullable_number")]
+    tp_trigger_price: crate::wire::Number,
+    #[serde(default, deserialize_with = "crate::wire::nullable_number")]
+    sl_trigger_price: crate::wire::Number,
     #[serde(default, deserialize_with = "crate::wire::nullable_number")]
     size: crate::wire::Number,
     #[serde(default, deserialize_with = "crate::wire::nullable_number")]
@@ -5892,10 +5891,10 @@ struct ReadBackRow<'a> {
     trigger_price: crate::wire::Number,
     #[serde(default, deserialize_with = "crate::wire::nullable_number")]
     order_price: crate::wire::Number,
-    #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
-    tp_order_price: Option<crate::wire::Number>,
-    #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
-    sl_order_price: Option<crate::wire::Number>,
+    #[serde(default, deserialize_with = "crate::wire::nullable_number")]
+    tp_order_price: crate::wire::Number,
+    #[serde(default, deserialize_with = "crate::wire::nullable_number")]
+    sl_order_price: crate::wire::Number,
     #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
     tp_trigger_price_type: crate::wire::Str<'a>,
     #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
@@ -5915,15 +5914,13 @@ impl ReadBackRow<'_> {
     fn attachment(&self) -> Option<&crate::wire::Attachment<'_>> {
         self.attach_algo_orders.as_deref().and_then(<[_]>::first)
     }
-    /// A leg field read as the census reads it (`wire::attached_leg`).
-    fn leg(
-        &self,
-        own: Option<crate::wire::Number>,
-        field: fn(&crate::wire::Attachment<'_>) -> Option<crate::wire::Number>,
-    ) -> f64 {
-        crate::wire::attached_leg(own, self.attachment(), field)
-            .unwrap_or_default()
-            .0
+    /// A leg field reads from the order first, then its first attachment (as `account::source`).
+    fn leg(&self, own: f64, attached: impl Fn(&crate::wire::Attachment<'_>) -> f64) -> f64 {
+        if own != 0.0 {
+            own
+        } else {
+            self.attachment().map_or(0.0, attached)
+        }
     }
     fn text(&self, name: &str) -> &str {
         let take_profit = name == "tpTriggerPriceType";
@@ -5940,10 +5937,10 @@ impl ReadBackRow<'_> {
     }
     fn field(&self, name: &str) -> f64 {
         match name {
-            "tpTriggerPrice" => self.leg(self.tp_trigger_price, |a| a.tp_trigger_price),
-            "slTriggerPrice" => self.leg(self.sl_trigger_price, |a| a.sl_trigger_price),
-            "tpOrderPrice" => self.leg(self.tp_order_price, |a| a.tp_order_price),
-            "slOrderPrice" => self.leg(self.sl_order_price, |a| a.sl_order_price),
+            "tpTriggerPrice" => self.leg(self.tp_trigger_price.0, |a| a.tp_trigger_price.0),
+            "slTriggerPrice" => self.leg(self.sl_trigger_price.0, |a| a.sl_trigger_price.0),
+            "tpOrderPrice" => self.leg(self.tp_order_price.0, |a| a.tp_order_price.0),
+            "slOrderPrice" => self.leg(self.sl_order_price.0, |a| a.sl_order_price.0),
             "size" => self.size.0,
             "price" => self.price.0,
             "triggerPrice" => self.trigger_price.0,

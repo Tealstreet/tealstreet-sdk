@@ -1307,16 +1307,8 @@ impl Blofin {
         }
         if !o.tpsl_id.is_empty() {
             return [
-                (
-                    OrderType::TakeProfit,
-                    o.tp_trigger_price.unwrap_or_default().0,
-                    "take_profit",
-                ),
-                (
-                    OrderType::StopLoss,
-                    o.sl_trigger_price.unwrap_or_default().0,
-                    "stop_loss",
-                ),
+                (OrderType::TakeProfit, o.tp_trigger_price.0, "take_profit"),
+                (OrderType::StopLoss, o.sl_trigger_price.0, "stop_loss"),
             ]
             .into_iter()
             .filter(|(_, p, _)| *p > 0.0)
@@ -1446,32 +1438,6 @@ impl Blofin {
             {
                 return (source, Vec::new(), cleared, true);
             }
-            let attachment = row.attachment();
-            // A REST trigger row lists its attached legs whole: a leg it omits, or an
-            // empty or null list, means the leg is gone.
-            let listed_none = row.lists_no_attachment();
-            let omitted = |field: fn(&Attachment<'_>) -> Option<Number>| {
-                (family == 2 && (listed_none || attachment.is_some_and(|leg| field(leg).is_none())))
-                    .then_some(Number(0.0))
-            };
-            let tp = attached_leg(row.tp_trigger_price, attachment, |leg| leg.tp_trigger_price)
-                .or_else(|| omitted(|leg| leg.tp_trigger_price));
-            let sl = attached_leg(row.sl_trigger_price, attachment, |leg| leg.sl_trigger_price)
-                .or_else(|| omitted(|leg| leg.sl_trigger_price));
-            source.tp = tp.map_or(prior.tp, |price| price.0);
-            source.sl = sl.map_or(prior.sl, |price| price.0);
-            // A retained leg keeps an execution price the row does not prove; a cleared
-            // leg's execution price goes with it.
-            if source.tp > 0.0
-                && attached_leg(row.tp_order_price, attachment, |leg| leg.tp_order_price).is_none()
-            {
-                source.tp_order_price = prior.tp_order_price;
-            }
-            if source.sl > 0.0
-                && attached_leg(row.sl_order_price, attachment, |leg| leg.sl_order_price).is_none()
-            {
-                source.sl_order_price = prior.sl_order_price;
-            }
             if family == 1 && row.order_id.is_empty() {
                 row.order_id = prior.order_id.clone().into();
                 source.order_id.clone_from(&prior.order_id);
@@ -1485,18 +1451,14 @@ impl Blofin {
                 }
                 Self::inherit_order_size_and_side(row, order, family == 1);
             }
+            // Each census row states its legs whole: a leg this native order held that
+            // now reads 0 is gone.
             if family == 1 {
                 cleared = [
-                    tp.is_some_and(|price| price.0 == 0.0)
-                        && (prior.tp > 0.0 || !source.order_id.is_empty()),
-                    sl.is_some_and(|price| price.0 == 0.0)
-                        && (prior.sl > 0.0 || !source.order_id.is_empty()),
+                    source.tp == 0.0 && prior.tp > 0.0,
+                    source.sl == 0.0 && prior.sl > 0.0,
                 ];
             }
-        }
-        if family == 1 {
-            row.tp_trigger_price = Some(Number(source.tp));
-            row.sl_trigger_price = Some(Number(source.sl));
         }
         if family == 1 && source.linked_parent_caller.is_none() {
             source.linked_parent_caller = cx
@@ -1537,14 +1499,18 @@ impl Blofin {
 
     #[inline(never)]
     fn source(o: &OrderRow<'_>) -> Source {
-        let attached = o.attachment();
-        let (tp_type, sl_type) = attached.map_or(("", ""), |a| {
-            (
-                a.tp_trigger_price_type.as_ref(),
-                a.sl_trigger_price_type.as_ref(),
-            )
-        });
-        let leg = |own, field| attached_leg(own, attached, field).unwrap_or_default().0;
+        let attached = o.attach_algo_orders.first();
+        let (tp, sl, tp_order_price, sl_order_price, tp_type, sl_type) =
+            attached.map_or((0.0, 0.0, 0.0, 0.0, "", ""), |a| {
+                (
+                    a.tp_trigger_price.0,
+                    a.sl_trigger_price.0,
+                    a.tp_order_price.0,
+                    a.sl_order_price.0,
+                    a.tp_trigger_price_type.as_ref(),
+                    a.sl_trigger_price_type.as_ref(),
+                )
+            });
         Source {
             linked_parent_caller: None,
             execution_baseline: (
@@ -1560,8 +1526,16 @@ impl Blofin {
             algo_id: o.algo_id.to_string(),
             trigger_price_type: o.trigger_price_type.to_string(),
             order_price: o.order_price.0,
-            tp: leg(o.tp_trigger_price, |a| a.tp_trigger_price),
-            sl: leg(o.sl_trigger_price, |a| a.sl_trigger_price),
+            tp: if o.tp_trigger_price.0 > 0.0 {
+                o.tp_trigger_price.0
+            } else {
+                tp
+            },
+            sl: if o.sl_trigger_price.0 > 0.0 {
+                o.sl_trigger_price.0
+            } else {
+                sl
+            },
             tp_type: if o.tp_trigger_price_type.is_empty() {
                 tp_type.to_owned()
             } else {
@@ -1574,8 +1548,16 @@ impl Blofin {
             },
             tp_reference_seq: 0,
             sl_reference_seq: 0,
-            tp_order_price: leg(o.tp_order_price, |a| a.tp_order_price),
-            sl_order_price: leg(o.sl_order_price, |a| a.sl_order_price),
+            tp_order_price: if o.tp_order_price.0 != 0.0 {
+                o.tp_order_price.0
+            } else {
+                tp_order_price
+            },
+            sl_order_price: if o.sl_order_price.0 != 0.0 {
+                o.sl_order_price.0
+            } else {
+                sl_order_price
+            },
         }
     }
     fn map_position(&self, cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> Option<Position> {
@@ -1836,12 +1818,7 @@ impl Blofin {
                     // A working order on this account's market that maps to nothing (an
                     // unsupported category or type) is still there: its stored copies
                     // stay, and the census proves nothing for its market.
-                    if conflict
-                        || (mapped.is_empty()
-                            && !cleared.contains(&true)
-                            && working
-                            && market.is_some())
-                    {
+                    if conflict || (mapped.is_empty() && working && market.is_some()) {
                         let mut ids = Vec::new();
                         for base in [&o.order_id, &o.tpsl_id] {
                             if !base.is_empty() {
@@ -2742,22 +2719,7 @@ impl Blofin {
                         let omitted_reduce_only = reduce_only.is_none();
                         row.reduce_only = reduce_only;
                         row.drop_trigger_tpsl_alias();
-                        let attachment = row.attachment();
-                        let tp_price = attached_leg(row.tp_trigger_price, attachment, |leg| {
-                            leg.tp_trigger_price
-                        });
-                        let sl_price = attached_leg(row.sl_trigger_price, attachment, |leg| {
-                            leg.sl_trigger_price
-                        });
-                        let tp_execution =
-                            attached_leg(row.tp_order_price, attachment, |leg| leg.tp_order_price);
-                        let sl_execution =
-                            attached_leg(row.sl_order_price, attachment, |leg| leg.sl_order_price);
                         let mut source = Self::source(&row);
-                        source.tp = tp_price.unwrap_or_default().0;
-                        source.sl = sl_price.unwrap_or_default().0;
-                        source.tp_order_price = tp_execution.unwrap_or_default().0;
-                        source.sl_order_price = sl_execution.unwrap_or_default().0;
                         let native = !row.tpsl_id.is_empty();
                         if row.size.is_some_and(|size| !size.0.is_finite()) {
                             if !native {
@@ -2822,8 +2784,6 @@ impl Blofin {
                             self.retain_terminal_amend_source(&source, None);
                             // A complete owned terminal is remembered so a delayed live frame stays closed.
                             if !row.client_order_id.is_empty() {
-                                row.tp_trigger_price = Some(Number(source.tp));
-                                row.sl_trigger_price = Some(Number(source.sl));
                                 for order in self.map_orders(cx, &row) {
                                     self.account.remember_canceled_identity(
                                         &source.inst_id,
@@ -2872,6 +2832,9 @@ impl Blofin {
                         }
                         let prior = prior.filter(|_| !new_caller);
                         let known_native = native && prior.is_some();
+                        // The legs this native order held: a live row that reads one as 0 ended it.
+                        let held =
+                            prior.map_or([false; 2], |(_, prior)| [prior.tp > 0.0, prior.sl > 0.0]);
                         let ordinary = !native && row.algo_id.is_empty();
                         if ordinary && row.size.is_some_and(|size| size.0 <= 0.0) {
                             row.size = None;
@@ -2888,20 +2851,6 @@ impl Blofin {
                                 row.order_id = prior.order_id.clone().into();
                                 source.order_id.clone_from(&prior.order_id);
                             }
-                            source.tp = tp_price.map_or(prior.tp, |price| price.0);
-                            source.sl = sl_price.map_or(prior.sl, |price| price.0);
-                            if native && terminal {
-                                source.tp = tp_price
-                                    .filter(|price| price.0 > 0.0)
-                                    .map_or(prior.tp, |price| price.0);
-                                source.sl = sl_price
-                                    .filter(|price| price.0 > 0.0)
-                                    .map_or(prior.sl, |price| price.0);
-                            }
-                            source.tp_order_price =
-                                tp_execution.map_or(prior.tp_order_price, |price| price.0);
-                            source.sl_order_price =
-                                sl_execution.map_or(prior.sl_order_price, |price| price.0);
                             if let Some(order) = cx.store.order(id) {
                                 if filled.is_none() {
                                     source.execution_baseline = prior.execution_baseline;
@@ -2992,10 +2941,6 @@ impl Blofin {
                             );
                             self.retain_terminal_amend_source(&source, None);
                         }
-                        if native {
-                            row.tp_trigger_price = Some(Number(source.tp));
-                            row.sl_trigger_price = Some(Number(source.sl));
-                        }
                         let mut orders = self.map_orders(cx, &row);
                         if native {
                             orders.retain(|order| {
@@ -3079,10 +3024,12 @@ impl Blofin {
                             continue;
                         }
                         if native && !terminal {
-                            for (suffix, price) in
-                                [("take_profit", tp_price), ("stop_loss", sl_price)]
+                            for ((suffix, price), held) in
+                                [("take_profit", source.tp), ("stop_loss", source.sl)]
+                                    .into_iter()
+                                    .zip(held)
                             {
-                                if price.is_some_and(|price| price.0 == 0.0) {
+                                if price == 0.0 && held {
                                     if known_native {
                                         self.clear_linked_protection_leg(cx, &source, suffix);
                                     }

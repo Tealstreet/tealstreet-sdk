@@ -2777,9 +2777,10 @@ fn adding_or_removing_a_whole_position_take_profit_keeps_an_unknown_source_stop_
 fn native_tp_removal_waits_for_explicit_absence_before_canceling_the_projection() {
     use safe_cex_engine::model::OrderStatus;
     for (tp, state, size, verified) in [
-        ("", "live", "null", false),
+        // As on master, an absent, malformed, null or zero trigger all read 0: removed.
+        ("", "live", "null", true),
         (r#","tpTriggerPrice":"65000""#, "live", "null", false),
-        (r#","tpTriggerPrice":"malformed""#, "live", "null", false),
+        (r#","tpTriggerPrice":"malformed""#, "live", "null", true),
         (
             r#","tpTriggerPrice":null,"algoId":"other""#,
             "live",
@@ -3818,7 +3819,7 @@ fn conflicting_cancel_caller_or_replaced_survivor_cannot_release_restore() {
         cancel_distinct_take_profits(&mut h, &[91, 92]);
         let cancel = h.take("cancel-tpsl");
         if changed_survivor {
-            h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","clientOrderId":"replacement","state":"live"}]}"#);
+            h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","clientOrderId":"replacement","side":"sell","size":"4","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
         }
         let mut row = serde_json::json!({"tpslId":"91","code":"0"});
         if !changed_survivor {
@@ -4283,7 +4284,21 @@ fn delayed_cancel_ack_cannot_cancel_a_reoccupied_projection() {
     );
     h.collect();
     let cancel = h.take("cancel-tpsl");
-    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","slTriggerPrice":null,"state":"live"}]}"#);
+    // A census that no longer lists the BTC stop clears it, as on master.
+    h.handle(10_000.0, Event::TimerFired { timer: h.tick });
+    h.collect();
+    for path in [
+        "account/positions",
+        "balances",
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        if h.pending.iter().any(|request| request.url.contains(path)) {
+            h.reply(path, r#"{"code":"0","data":[]}"#);
+        }
+    }
+    assert!(h.e.store().order("91__stop_loss").is_none());
     h.ws(&btc.replace("BTC-USDT", "ETH-USDT"));
     assert_eq!(
         h.e.store().order("91__stop_loss").unwrap().symbol,
@@ -4436,7 +4451,7 @@ fn survivor_only_restore_does_not_report_unplaced_take_profit() {
         h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
         place_full_position_tp(&mut h);
         let cancel = h.take("cancel-tpsl");
-        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","size":"5","state":"live"}]}"#);
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"5","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
         h.respond(
             cancel,
             r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
@@ -4556,7 +4571,7 @@ fn mixed_protection_cancel_restores_only_exact_confirmations() {
         seed_distinct_bracket(&mut h, 91, 55000, 4);
         seed_distinct_bracket(&mut h, 92, 54000, 5);
         cancel_distinct_take_profits(&mut h, &[91, 92]);
-        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","size":"6","slTriggerPriceType":"last"}]}"#);
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"6","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"last","state":"live"}]}"#);
         h.reply(
             "cancel-tpsl",
             &format!(r#"{{"code":"0","data":[{{"tpslId":"91","code":"0"}}{other}]}}"#),
@@ -4794,7 +4809,10 @@ fn full_position_tp_batch_restores_confirmed_chunk_before_later_veto() {
         .iter()
         .map(|row| serde_json::json!({"instId":row["instId"],"tpslId":row["tpslId"],"code":"0"}))
         .collect();
-    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"ALT0-USDT","tpslId":"100","slTriggerPriceType":"last"}]}"#);
+    h.ws(&frame(0).replace(
+        r#""slTriggerPriceType":"mark""#,
+        r#""slTriggerPriceType":"last""#,
+    ));
     h.respond(
         first,
         &serde_json::json!({"code":"0","data":ack}).to_string(),
