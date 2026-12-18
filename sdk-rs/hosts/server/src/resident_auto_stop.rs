@@ -20,7 +20,7 @@ use safe_cex_enforced_risk::host::maintainer::{
     Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
     StoreView,
 };
-use safe_cex_enforced_risk::host::state::{AutoStopState, HostPosition};
+use safe_cex_enforced_risk::host::state::{AutoStopState, HostPosition, is_loss_stop_for};
 use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade, ticker_last};
 use safe_cex_enforced_risk::settings::{
     PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
@@ -39,10 +39,9 @@ const LIFETIME: &str = "resident";
 /// leaving sends no input.
 const IDLE_CHECK: Duration = Duration::from_secs(5);
 
-/// How long a write's answer is awaited, signer held. The account answers a command it refuses
-/// before dispatch (pending limit) only with an id-bearing `error` notice the algo port does not
-/// settle, so without this bound the hold would keep a return to COSIGNED busy for good. Past it
-/// the write may still rest: its side stays held (`Unresolved`).
+/// How long a write's answer is awaited, signer held. The algo port settles the account's own
+/// pre-dispatch refusals; a write the account never answers would otherwise keep a return to
+/// COSIGNED busy for good. Past it the write may still rest: its side stays held (`Unresolved`).
 const WRITE_ANSWER: Duration = Duration::from_secs(60);
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
@@ -91,11 +90,13 @@ pub struct Gate {
     /// Whether this account may still write as the resident: it is DELEGATED now (a Cosigned
     /// choice moves it off the resident, §15.2) and not yet retired by the registry.
     pub may_write: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// Admits one write: rechecks `may_write` and that no client holds the account live, holds
-    /// the resident signer and runs `enqueue`, in one step under the account's holders lock, so a
-    /// client attaching or retirement lands wholly before the write is queued or after it. The
-    /// hold lasts until the write settles, so a return to COSIGNED waits for it rather than the
-    /// browser signing it. None: not admitted, and `enqueue` did not run.
+    /// Admits one write of the round on the given policy revision: rechecks that the account is
+    /// still the registry's published one, `may_write`, that no client holds it live and that no
+    /// newer revision was delivered, holds the resident signer and runs `enqueue`, in one step
+    /// under the account's holders lock, so a client attaching, a delivery or retirement lands
+    /// wholly before the write is queued or after it. The hold lasts until the write settles, so a
+    /// return to COSIGNED waits for it rather than the browser signing it. None: not admitted,
+    /// and `enqueue` did not run.
     pub admit: Arc<Admit>,
     /// The newest policy revision delivered to the account (`Account::deliver_risk_policy`),
     /// published before the algo host reads it: a round on an older one yields to it.
@@ -105,11 +106,12 @@ pub struct Gate {
     pub holds: Holds,
 }
 
-/// Placements the store has not confirmed, by `symbol\0side`: that side places nothing more.
+/// Placements the store has not confirmed, by `symbol\0side` (`side_key`): that side is not
+/// maintained, so nothing is placed, moved or cancelled on it.
 pub type Holds = Arc<std::sync::Mutex<BTreeMap<String, Unresolved>>>;
 
 /// Admits one write, running its `enqueue` (see `Gate::admit`).
-pub type Admit = dyn Fn(&mut dyn FnMut()) -> Option<WriteHold> + Send + Sync;
+pub type Admit = dyn Fn(u64, &mut dyn FnMut()) -> Option<WriteHold> + Send + Sync;
 
 /// Keeps the account's signer on the resident key while it lives.
 pub type WriteHold = Box<dyn std::any::Any>;
@@ -320,15 +322,76 @@ pub(crate) struct Resident {
 /// orders. With no ids nothing correlates a later row to it, so it holds until the resident is
 /// rebuilt and that side is the client's; the caller-id tag is what lets it end sooner.
 pub struct Unresolved {
+    symbol: String,
+    side: engine::OrderSide,
     ids: BTreeSet<String>,
 }
 
 impl Unresolved {
+    fn new(symbol: &str, side: engine::OrderSide, ids: BTreeSet<String>) -> Self {
+        Unresolved {
+            symbol: symbol.to_owned(),
+            side,
+            ids,
+        }
+    }
+
+    /// The store shows it: a protective stop of its symbol and side under one of its ids. An id
+    /// alone could be another symbol's order on a venue whose ids are not unique across them.
     fn shown(&self, store: &AlgoStore) -> bool {
-        store
-            .orders
-            .iter()
-            .any(|order| self.ids.contains(&order.id))
+        let guards = match self.side {
+            engine::OrderSide::Sell => PositionSide::Long,
+            engine::OrderSide::Buy => PositionSide::Short,
+        };
+        store.orders.iter().any(|order| {
+            self.ids.contains(&order.id)
+                && order.side == self.side
+                && is_loss_stop_for(&order_of(order), &self.symbol, guards)
+        })
+    }
+
+    fn filled_by(&self, fill: &Fill) -> bool {
+        self.ids.contains(&fill.order_id) && fill.symbol == self.symbol && fill.side == self.side
+    }
+}
+
+/// A side's key in `Holds`: its stops' symbol and order side.
+fn side_key(symbol: &str, side: engine::OrderSide) -> String {
+    format!("{symbol}\0{side:?}")
+}
+
+/// Drops the holds whose stop the store now shows, handing their ids to `state` as the
+/// resident's own first: a successor that inherited the hold owns the stop its predecessor
+/// placed, so it moves that stop rather than placing a second.
+fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut AutoStopState) {
+    let mut held = holds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if held.is_empty() {
+        return;
+    }
+    let now = executor::now_ms();
+    held.retain(|_, placement| {
+        if !placement.shown(store) {
+            return true;
+        }
+        for id in &placement.ids {
+            state.remember_own_auto_stop(id, account, now);
+        }
+        false
+    });
+}
+
+/// The resident-unresolved report: closed fields only. The journal line and Sentry event never
+/// carry the account name, symbol or an order id (Codex r3 7, #4417).
+fn unresolved_report<'a>(owner: &'a str, venue: &'a str) -> crate::telemetry::Report<'a> {
+    crate::telemetry::Report {
+        kind: "resident_auto_stop.unresolved",
+        summary: "resident auto stop placement unresolved; its side is held",
+        user_id: Some(owner),
+        user_tag: Some(crate::accounts::user_tag(owner)),
+        venue: Some(venue),
+        ..Default::default()
     }
 }
 
@@ -353,7 +416,7 @@ impl Resident {
             stopped,
             policy: None,
             delivered: false,
-            maintainer: MaintainerState::default(),
+            maintainer: MaintainerState::arriving_by_id(),
             rechecks: BTreeMap::new(),
             unpriced: BTreeSet::new(),
             writer: Writer::Client,
@@ -508,7 +571,14 @@ impl Resident {
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
-        self.settle_unresolved();
+        if let Some(policy) = self.policy.as_mut() {
+            settle_shown(
+                &self.unresolved,
+                &self.port.store(),
+                &self.account,
+                &mut policy.state,
+            );
+        }
         let writer = self.writer_now();
         let became = writer == Writer::Resident && self.writer != Writer::Resident;
         self.advertise(writer);
@@ -536,26 +606,20 @@ impl Resident {
 
     /// Holds `key`'s side. With no id to correlate, the side stays the client's until a box
     /// restart or move, so it is reported (throttled per box by the Sentry fingerprint).
-    fn hold(&self, key: String, ids: BTreeSet<String>) {
-        if ids.is_empty() {
+    fn hold(&self, key: String, placed: Unresolved) {
+        if placed.ids.is_empty() {
             let venue = self.port.store().venue.clone();
+            let report = unresolved_report(&self.owner, &venue);
             crate::state::Log::error(
                 &format!(
-                    "{}: resident auto stop on {} unresolved; that side is held",
-                    self.account,
-                    key.replace('\0', " "),
+                    "{} user_tag={} venue={venue}",
+                    report.summary,
+                    report.user_tag.as_deref().unwrap_or_default()
                 ),
-                &crate::telemetry::Report {
-                    kind: "resident_auto_stop.unresolved",
-                    summary: "resident auto stop placement unresolved; its side is held",
-                    user_id: Some(&self.owner),
-                    user_tag: Some(crate::accounts::user_tag(&self.owner)),
-                    venue: Some(&venue),
-                    ..Default::default()
-                },
+                &report,
             );
         }
-        self.held().insert(key, Unresolved { ids });
+        self.held().insert(key, placed);
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Unresolved>> {
@@ -564,27 +628,13 @@ impl Resident {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Drops the holds whose stop the store now shows.
-    fn settle_unresolved(&self) {
-        let mut held = self.held();
-        if held.is_empty() {
-            return;
-        }
-        let store = self.port.store();
-        held.retain(|_, placement| !placement.shown(&store));
-    }
-
     /// A fill of a held placement's order settles it too: it may fill before it ever rests.
     fn settle_filled(&self, fills: &[Fill]) {
         let mut held = self.held();
         if held.is_empty() || fills.is_empty() {
             return;
         }
-        held.retain(|_, placement| {
-            !fills
-                .iter()
-                .any(|fill| placement.ids.contains(&fill.order_id))
-        });
+        held.retain(|_, placement| !fills.iter().any(|fill| placement.filled_by(fill)));
     }
 
     fn snapshot(&self, policy: &Policy, symbol: Option<&str>, at: f64) -> Snapshot {
@@ -641,7 +691,7 @@ impl Resident {
                 None => self.step(policy, &symbol, &mut pass, |pass, ctx| pass.next(ctx)),
             };
             while let PassStep::Send(action) = step {
-                let result = self.send(action).await;
+                let result = self.send(&mut policy.state, action).await;
                 step = self.step(policy, &symbol, &mut pass, |pass, ctx| {
                     pass.resolve(ctx, result)
                 });
@@ -702,7 +752,7 @@ impl Resident {
         }
     }
 
-    async fn send(&mut self, action: Action) -> SendResult {
+    async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
         // a newer delivery or a stop that arrived during this round ends it before it writes
         if self.take_inputs()
             || (self.gate.delivered)() > self.round_revision
@@ -710,10 +760,26 @@ impl Resident {
         {
             return SendResult::AccountChanged;
         }
+        settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
+        // a placement that may rest unseen holds its side: nothing there is moved or cancelled,
+        // since a stop it cannot tell from its own may be the trader's (Codex r3 2)
+        let touched: Vec<(&str, engine::OrderSide)> = match &action {
+            Action::Amend { order, .. } => vec![(order.symbol.as_str(), engine_side(order.side))],
+            Action::Cancel { orders } => orders
+                .iter()
+                .map(|order| (order.symbol.as_str(), engine_side(order.side)))
+                .collect(),
+            Action::PlaceStop { .. } => Vec::new(),
+        };
+        if touched
+            .iter()
+            .any(|(symbol, side)| self.held().contains_key(&side_key(symbol, *side)))
+        {
+            return SendResult::AccountChanged;
+        }
         let placement = match &action {
             Action::PlaceStop { symbol, side, .. } => {
-                let key = format!("{symbol}\0{:?}", engine_side(*side));
-                self.settle_unresolved();
+                let key = side_key(symbol, engine_side(*side));
                 if self.held().contains_key(&key) {
                     crate::state::Log::warn(&format!(
                         "{}: resident auto stop: an earlier {symbol} stop may rest; not placing another",
@@ -724,7 +790,7 @@ impl Resident {
                         may_have_taken_effect: true,
                     };
                 }
-                Some(key)
+                Some((key, symbol.clone(), engine_side(*side)))
             }
             _ => None,
         };
@@ -775,9 +841,18 @@ impl Resident {
         };
         let (admit, port, account) = (self.gate.admit.clone(), self.port.clone(), &self.account);
         let (mut command, mut queued) = (Some(command), None);
-        let Some(_hold) = admit(&mut || {
+        let (holds, provisional) = (self.unresolved.clone(), placement.clone());
+        let Some(_hold) = admit(self.round_revision, &mut || {
             // the order audit line that follows is this write's: it names the account, not the writer
             crate::state::Log::info(&format!("{account}: resident auto stop {kind}"));
+            // held before it is queued: a task cut short mid-write (a same-box rebuild) leaves its
+            // side held for the next resident, never free
+            if let Some((key, symbol, side)) = &provisional {
+                holds
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key.clone(), Unresolved::new(symbol, *side, BTreeSet::new()));
+            }
             queued = command.take().map(|command| port.command(command));
         }) else {
             return SendResult::AccountChanged;
@@ -792,8 +867,8 @@ impl Resident {
                 self.account,
                 WRITE_ANSWER.as_secs()
             ));
-            if let Some(key) = placement {
-                self.hold(key, BTreeSet::new());
+            if let Some((key, symbol, side)) = placement {
+                self.hold(key, Unresolved::new(&symbol, side, BTreeSet::new()));
             }
             return SendResult::Failed {
                 message: "no answer; the write may still complete".into(),
@@ -822,7 +897,7 @@ impl Resident {
             }
         };
         // a placement that is or may be resting holds its side until the store shows it
-        if let Some(key) = placement {
+        if let Some((key, symbol, side)) = placement {
             let ids = match &result {
                 SendResult::Done { ids } => Some(ids.iter().cloned().collect()),
                 SendResult::Failed {
@@ -831,8 +906,12 @@ impl Resident {
                 } => Some(placed_ids.unwrap_or_default()),
                 _ => None,
             };
-            if let Some(ids) = ids {
-                self.hold(key, ids);
+            match ids {
+                Some(ids) => self.hold(key, Unresolved::new(&symbol, side, ids)),
+                // proven to have taken no effect: its provisional hold goes
+                None => {
+                    self.held().remove(&key);
+                }
             }
         }
         result

@@ -1328,9 +1328,14 @@ impl Port {
     }
 
     fn settle(&self, notice: &Value) {
-        if notice["type"].as_str() != Some("done") {
-            return;
-        }
+        let settled = match notice["type"].as_str() {
+            Some("done") => completion(notice),
+            Some("error") => match refused_before_dispatch(notice) {
+                Some(refusal) => Err(refusal),
+                None => return,
+            },
+            _ => return,
+        };
         let Some(id) = notice["command"]
             .as_u64()
             .and_then(|id| u32::try_from(id).ok())
@@ -1340,8 +1345,20 @@ impl Port {
         let Some(waiter) = self.pending.borrow_mut().remove(&id) else {
             return;
         };
-        let _ = waiter.send(completion(notice));
+        let _ = waiter.send(settled);
     }
+}
+
+/// The native host's refusals of a command it never queued: nothing reached the venue. "command
+/// ID already pending" is not one: it names an earlier command still in flight, whose own answer
+/// settles it.
+fn refused_before_dispatch(notice: &Value) -> Option<VenueError> {
+    let message = notice["error"].as_str()?;
+    matches!(
+        message,
+        "pending command limit reached" | "account command IDs exhausted"
+    )
+    .then(|| VenueError::new(message).outcome(Outcome::NotSent))
 }
 
 /// A rejoin batch starts from a snapshot: its fills are not reported as new.
@@ -2409,6 +2426,75 @@ fn error_kind(kind: &str) -> Option<ErrorKind> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// CodeRabbit (#4417): the native host refuses a command it never queued (its pending limit,
+    /// its command IDs exhausted) with an `error` notice naming it. The port settles it `NotSent`,
+    /// not after a 60 s wait as an unknown. A duplicate ID names an earlier command still in
+    /// flight, so it settles nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_port_settles_a_refusal_before_dispatch_as_not_sent() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = crate::accounts::testing::account_on(
+                    crate::accounts::testing::HeldLoad {
+                        placed: Arc::default(),
+                        load_after_ms: None,
+                        ticker: false,
+                    },
+                    ("A", "main", "bybit"),
+                    None,
+                    "fingerprint".into(),
+                    Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+                );
+                let port = Port {
+                    handle: account.handle.clone(),
+                    client: Cell::new(5),
+                    store: RefCell::default(),
+                    subscribers: RefCell::default(),
+                    next: Cell::new(0),
+                    pending: RefCell::default(),
+                    name: "main".into(),
+                    who: crate::audit::Who {
+                        user: "A".into(),
+                        account: "main".into(),
+                        venue: "bybit".into(),
+                    },
+                    emit: Box::new(|_| {}),
+                    broadcast: Box::new(|_| Holding::default()),
+                    placed: account.placed.clone(),
+                    unheard: RefCell::default(),
+                    devices: RefCell::default(),
+                    errors: Cell::new(0),
+                    running: account.running.clone(),
+                    tap: None,
+                };
+                let waiting = |id| {
+                    let (tx, rx) = oneshot::channel();
+                    port.pending.borrow_mut().insert(id, tx);
+                    rx
+                };
+                let refused = |id, error| json!({"type": "error", "command": id, "error": error});
+                for (id, error) in [
+                    (1, "pending command limit reached"),
+                    (2, "account command IDs exhausted"),
+                ] {
+                    let mut rx = waiting(id);
+                    port.settle(&refused(id, error));
+                    let settled = rx.try_recv().expect("settled").unwrap_err();
+                    assert_eq!(settled.outcome, Some(Outcome::NotSent), "{error}");
+                    assert_eq!(settled.message, error);
+                }
+                let mut rx = waiting(3);
+                port.settle(&refused(3, "command ID already pending"));
+                assert!(rx.try_recv().is_err(), "the earlier command settles it");
+                port.settle(&json!({"type": "error", "command": 3, "error": "invalid command"}));
+                assert!(rx.try_recv().is_err(), "an unknown error proves nothing");
+                port.settle(&json!({"type": "done", "command": 3, "result": "null"}));
+                assert_eq!(rx.try_recv().unwrap().unwrap(), "null", "control");
+                account.handle.dispose();
+            })
+            .await;
+    }
 
     #[test]
     fn only_a_start_refused_for_its_own_option_symbol_settles_not_sent() {

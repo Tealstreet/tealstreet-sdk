@@ -255,6 +255,9 @@ pub struct MaintainerState {
     near_liquidation_noticed: BTreeSet<String>,
     warned: BTreeMap<String, String>,
     events: Vec<Event>,
+    /// A sent stop arrives only by an id its answer returned, never by its price: see
+    /// [`MaintainerState::arriving_by_id`].
+    arrivals_by_id: bool,
 }
 
 fn entry_side(side: PositionSide) -> OrderSide {
@@ -444,8 +447,15 @@ pub fn plan_side(
         .collect();
     state.keep_own_auto_stops_recorded(account, &stops, now);
     let whole = state.whole_stop_of(account, &working, symbol, side, now);
-    let mut options =
-        state.auto_stop_options_of(account, orders, view.positions, symbol, side, now);
+    // TS passes `book.positions`, this symbol's rows: another symbol's liquidation price must
+    // never bound this stop
+    let positions: Vec<HostPosition> = view
+        .positions
+        .iter()
+        .filter(|row| row.position.symbol == symbol)
+        .cloned()
+        .collect();
+    let mut options = state.auto_stop_options_of(account, orders, &positions, symbol, side, now);
     options.stop_order_id = whole.as_ref().map(|o| o.id.clone());
     let priced = state.core_book_of(&book, account, symbol, side, None, now);
     let result = match candidate_legs {
@@ -677,6 +687,17 @@ impl MaintainerState {
         self.whole_pending_until.get(k).copied().unwrap_or(0.0) > now
     }
 
+    /// A host that may share a side with a trader who places stops of their own (the DELEGATED
+    /// resident): a stop the store shows at the sent price is not taken as the one it sent. TS
+    /// adopts it by price; here a sent stop arrives only by an id its answer returned, so a
+    /// trader's stop at that price is never owned and moved.
+    pub fn arriving_by_id() -> Self {
+        MaintainerState {
+            arrivals_by_id: true,
+            ..MaintainerState::default()
+        }
+    }
+
     /// TS: settleFrameWaits. Drops the waits the store already answers; true while a side stop is
     /// still on its way to a frame.
     #[allow(clippy::too_many_arguments)]
@@ -693,8 +714,27 @@ impl MaintainerState {
         now: f64,
     ) -> bool {
         let in_store: BTreeSet<&str> = view.orders.iter().map(|o| o.id.as_str()).collect();
+        let mut own_shown = false;
         if let Some(awaiting) = self.awaiting_frame.get_mut(k) {
-            awaiting.retain(|id| !in_store.contains(id.as_str()));
+            awaiting.retain(|id| {
+                let shown = in_store.contains(id.as_str());
+                own_shown |= shown;
+                !shown
+            });
+        }
+        if self.arrivals_by_id {
+            // its ids were remembered as own when its answer returned them
+            if own_shown
+                && self.stop_awaiting_frame.remove(k).is_some()
+                && !has_side_entry(self.uncertain_replacement.keys(), k)
+                && let Some(awaiting) = self.awaiting_frame.get_mut(k)
+            {
+                awaiting.remove("?");
+            }
+            if !self.whole_pending(k, now) {
+                self.stop_awaiting_frame.remove(k);
+            }
+            return self.stop_awaiting_frame.contains_key(k);
         }
         let arrived = self.stop_awaiting_frame.get(k).and_then(|sent| {
             view.orders

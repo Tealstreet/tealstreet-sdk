@@ -1708,9 +1708,16 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
   backs off); anything else, an unreadable placement answer included, may rest. A placement that
-  is or may be resting holds its side (`Unresolved`): the resident places nothing more there, past
-  the maintainer's 10 s frame hold too. An acknowledged one holds until the store shows one of the
-  ids its answer returned, or one of them fills. An unknown one, or an empty acknowledgement,
+  is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
+  the command is queued, so a task cut short mid-write leaves it held; only a proven no-effect
+  answer frees it. Nothing on a held side is maintained (no placement, amend or cancel), past the
+  maintainer's 10 s frame hold too. An acknowledged one holds until the store shows a protective
+  stop of its symbol and side under one of the ids its answer returned, or a fill of its symbol
+  and side under one (an id alone could be another symbol's order); its ids are handed to the
+  maintainer as its own before the hold goes, so a successor that inherited the hold moves that
+  stop rather than placing a second. The resident's maintainer takes a sent stop as arrived only
+  by an id (`MaintainerState::arriving_by_id`; the page adopts one by its trigger price), so a
+  trader's untagged stop at that price is never owned or moved. An unknown one, or an empty acknowledgement,
   has no id to correlate, so it holds and that side stays the client's: it fails closed, never
   re-sent; the caller-id tag is the real fix (TEAL-871). No row ends that hold, not even the stop
   landing at the price it was sent at after the plan has moved (Claude r2), since nothing tells
@@ -1718,21 +1725,27 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   client is attached, that side has no maintained stop and no time limit until the holds go (a
   box restart or move) or a client attaches. Each such hold is reported as
   `resident_auto_stop.unresolved`: an error journal line and a Sentry event, throttled per
-  fingerprint. The holds live in the registry by
+  fingerprint. Both carry only the closed fields `signer.failing` does (verified user, user tag,
+  venue name), never the account name, symbol or an order id. The holds live in the registry by
   `(user, registry_name)` (`Registry::resident_holds`), so an account rebuilt on this box (new
   settings, a replacement) inherits them; a box restart or move loses them (TEAL-875, with
   TEAL-648). The engine's uncertain-placement fence cannot stand in, since it admits enforced
   reduce-only orders.
-- **Admission and signer hold.** Each write is admitted in one step under the account's holders
-  lock: still published, no client live, the resident key held (`AccountSigner::hold_resident`,
-  the barrier a signature in flight uses) and the command queued. A client attaching or
-  retirement lands wholly before or after it. The hold lasts until the write settles, so an
-  AGT-383 return to COSIGNED in place refuses `mode_transition_busy` meanwhile rather than the
-  browser signing a resident write. Its answer is awaited at most 60 s (`WRITE_ANSWER`): a
-  command the account refuses before dispatch (pending limit) is answered only by an `error`
-  notice the algo port leaves unsettled, so the hold would otherwise keep that return busy for
-  good. Past the bound the write may still rest and its side stays held. The algo port itself
-  is unchanged, so flag off nothing differs from before.
+- **Admission and signer hold.** Each write is admitted in one step under the registry's
+  `accounts` lock, then the account's holders lock, the order `stop` takes them. It checks that
+  the account is still the registry's current entry for its key (a replacement is installed
+  before the old account's holders are disposed), that its holders are not disposed, that no
+  client is live, and that no revision newer than the round's was delivered
+  (`deliver_risk_policy` publishes under the holders lock). Then it holds the resident key
+  (`AccountSigner::hold_resident`, the barrier a signature in flight uses) and queues the command.
+  A client attaching, a replacement, retirement or a delivery lands wholly before or after it. The
+  hold lasts until the write settles, so an AGT-383 return to COSIGNED in place refuses
+  `mode_transition_busy` meanwhile rather than the browser signing a resident write. Its answer
+  is awaited at most 60 s (`WRITE_ANSWER`), so a write the account never answers cannot keep that
+  return busy for good; past the bound the write may still rest and its side stays held. The algo
+  port settles the native host's own pre-dispatch refusals (`pending command limit reached`,
+  `account command IDs exhausted`) as `notSent` at once; `command ID already pending` names an
+  earlier command still in flight and settles nothing.
 - **On by default, inert until TEAL-656.** `TEALSTREET_RESIDENT_AUTO_STOP` defaults on (Sam,
   2026-12-18: ship it switched on); `0` turns it off. Nothing sends `RiskPolicy` until TEAL-656
   wires its message to `deliver_risk_policy`, so until then no account has a delivered policy and
@@ -1754,7 +1767,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     `begin_disposal` still permits I/O, including the legacy owner-less writes of 11 venues
     (TEAL-874);
   - held placements kept across a box restart or move, with TEAL-648 (TEAL-875; the same-box
-    part is in place).
+    part is in place). Until then an unknown placement's side is free again after a full
+    restart, and its stop may be sent a second time.
 - **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
   SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
   is what lets the resident keep writing beside such a client.

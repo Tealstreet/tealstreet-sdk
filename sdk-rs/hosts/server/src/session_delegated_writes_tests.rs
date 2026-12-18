@@ -828,7 +828,7 @@ async fn an_unanswered_resident_write_lets_go_of_the_key_when_its_host_ends() {
             };
             let writes = tape.writes.clone();
             let (account, inbox) = delegated_account_with_algo_inbox(&registry, "A", "bybit", tape);
-            let gate = testing::resident_auto_stop_gate_on(&account);
+            let gate = testing::resident_auto_stop_gate_on(&registry, &account);
             let account = testing::run_algos_with(
                 account,
                 SignerLink::new(0, Arc::new(|_| false)),
@@ -904,7 +904,7 @@ async fn the_resident_auto_stop_ends_with_its_algo_host() {
                         let _resident = &alive;
                         false
                     }),
-                    admit: Arc::new(|_| None),
+                    admit: Arc::new(|_, _| None),
                     delivered: Arc::new(|| 0),
                     holds: Default::default(),
                 };

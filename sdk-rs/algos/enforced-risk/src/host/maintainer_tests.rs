@@ -1126,3 +1126,43 @@ fn forgets_the_side_triggers_once_flat() {
     world.pass();
     assert_eq!(world.amends(), vec![("auto".into(), Some(57_000.0), None)]);
 }
+
+// TEAL-835 (Codex r3 2, #4417): after an unknown placement, TS takes an untagged stop at the sent
+// price as the one it sent and owns it. A maintainer arriving by id never does, so the trader's
+// stop is not moved when the plan moves.
+#[test]
+fn arriving_by_id_never_owns_a_stop_at_the_sent_price() {
+    let moved = |maintainer: MaintainerState| {
+        let mut world = World::new();
+        world.maintainer = maintainer;
+        world.state.mark_auto_stop_ownership_fresh();
+        world.set_orders(Vec::new());
+        world.venue = Box::new(|action, _| match action {
+            Action::PlaceStop { .. } => SendResult::Failed {
+                message: "timed out".into(),
+                may_have_taken_effect: true,
+            },
+            _ => SendResult::Done { ids: Vec::new() },
+        });
+        world.pass();
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+        world.set_orders(vec![full("trader", 58_000.0)]);
+        world.pass();
+        let trader = world.orders[0].clone();
+        let owned = world
+            .state
+            .owns_auto_stop(&trader, &world.orders, ACCOUNT, world.now);
+        world.advance(60_000.0);
+        world.pricing.price.set(58_500.0);
+        world.pass();
+        (owned, placed_ids(&world))
+    };
+    assert_eq!(
+        moved(MaintainerState::default()),
+        (true, vec!["trader".to_owned()]),
+        "control: TS owns it by its price and moves it"
+    );
+    let (owned, amended) = moved(MaintainerState::arriving_by_id());
+    assert!(!owned);
+    assert!(amended.is_empty(), "{amended:?}");
+}
