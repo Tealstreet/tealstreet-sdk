@@ -1436,14 +1436,29 @@ export class OrderRows {
   }
 
   clear() {
-    this.rows = [];
+    // `kept` is what rows are reused from; callers only ever get `published`, a copy.
+    this.kept = [];
+    this.published = [];
     this.held = undefined;
+  }
+
+  /** The last array returned, or a new copy of the kept rows if a caller changed it. */
+  publish() {
+    const kept = this.kept;
+    const published = this.published;
+    if (published.length === kept.length) {
+      let i = 0;
+      while (i < kept.length && published[i] === kept[i]) i++;
+      if (i === kept.length) return published;
+    }
+    return (this.published = kept.slice());
   }
 
   /**
    * The frame's orders, or undefined without an ORDERS section. `decode(table, i, text)`
    * builds row `i`, taking its strings from `text` when given. Returns the previous array
-   * when every row is unchanged and in place. A decode that throws keeps the last table.
+   * when every row is unchanged and in place, unless the caller changed that array, which
+   * the rows it keeps never share. A decode that throws keeps the last table.
    * Revision-0 rows name their market by index: `context` is the catalogue they are read
    * against, and rows read against another are not reused.
    */
@@ -1459,7 +1474,7 @@ export class OrderRows {
     }
     const next = orderWords(frame.buffer, section, count);
     const held = this.held;
-    const previous = this.rows;
+    const previous = this.kept;
     const comparable =
       held !== undefined &&
       held.revision === next.revision &&
@@ -1471,7 +1486,7 @@ export class OrderRows {
     let rows;
     if (changed) {
       const first = changed.indexOf(1);
-      if (first < 0) return previous;
+      if (first < 0) return this.publish();
       rows = previous.slice();
       for (let i = first; i < count; i++) if (changed[i]) rows[i] = decode(table, i, previous[i]);
     } else {
@@ -1497,8 +1512,8 @@ export class OrderRows {
       // Only revision-0 rows depend on the catalogue; keep no other.
       context: next.revision === 1 ? undefined : context,
     };
-    this.rows = rows;
-    return rows;
+    this.kept = rows;
+    return (this.published = rows.slice());
   }
 }
 

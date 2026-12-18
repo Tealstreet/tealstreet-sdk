@@ -17,15 +17,11 @@ export class TwapOrderEnrichmentPostprocessor extends BasePostprocessor {
       }
     }
 
-    for (const order of store.orders) {
+    // FrameStore keeps order rows across frames (TEAL-388): replace them, never write into them.
+    store.orders = store.orders.map((order) => {
       const ownerTwap = twapByOrderId[order.id];
-      if (!ownerTwap) continue;
-
-      (order as Writable<typeof order>).extra = {
-        ...order.extra,
-        isFromTwap: true,
-        twapId: ownerTwap.id,
-      } as typeof order.extra;
-    }
+      if (!ownerTwap) return order;
+      return { ...order, extra: { ...order.extra, isFromTwap: true, twapId: ownerTwap.id } as typeof order.extra };
+    });
   }
 }

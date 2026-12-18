@@ -354,14 +354,13 @@ export class TickerState {
  * strings. Every row equals what decoding the frame afresh gives.
  */
 export class OrderRows<Row> {
-  /** The last table read, or [] after `clear()`. */
-  readonly rows: Row[];
   clear(): void;
   /**
    * Undefined without an ORDERS section. `decode` builds row `i`, taking its strings from
    * `text`, an earlier row with byte-identical text, when given. Returns the previous
-   * array when every row is unchanged and in place. Revision-0 rows name their market by
-   * index, so they are reused only against the same `context` (the market catalogue).
+   * array when every row is unchanged and in place and the caller left it as it was.
+   * Revision-0 rows name their market by index, so they are reused only against the
+   * same `context` (the market catalogue).
    */
   read(
     frame: Frame,

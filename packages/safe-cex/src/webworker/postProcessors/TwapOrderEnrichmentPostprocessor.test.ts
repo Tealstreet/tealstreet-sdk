@@ -36,9 +36,12 @@ describe('TwapOrderEnrichmentPostprocessor', () => {
 
     processor.process(store);
 
-    expect((twapOrder.extra as any)?.isFromTwap).toBe(true);
-    expect((twapOrder.extra as any)?.twapId).toBe('twap-1');
-    expect(twapOrder.extra?.remainingNative).toBe(1);
-    expect((manualOrder.extra as any)?.isFromTwap).toBeUndefined();
+    const [tagged, manual] = store.orders;
+    expect((tagged.extra as any)?.isFromTwap).toBe(true);
+    expect((tagged.extra as any)?.twapId).toBe('twap-1');
+    expect(tagged.extra?.remainingNative).toBe(1);
+    expect(manual).toBe(manualOrder);
+    // The input row is replaced, not written into.
+    expect((twapOrder.extra as any)?.isFromTwap).toBeUndefined();
   });
 });
