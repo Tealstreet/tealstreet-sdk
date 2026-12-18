@@ -1461,56 +1461,70 @@ impl Blofin {
             })
             .collect()
     }
-    /// Rows that put no held leg back go first, needing no cancel. Then each cancel
-    /// chunk, followed by the rows putting back the legs it removes, so a later chunk's
-    /// refusal leaves them restored (TEAL-868). A replaced plain order is still read back
-    /// before the first put-back. `kept` names each row's held legs, all in one chunk.
+    /// Master's cancels and placements, in master's placement order, except that a cancel
+    /// chunk whose legs a placement puts back goes just before the first such placement,
+    /// so a later chunk's refusal leaves earlier put-backs in place (TEAL-868). Chunks no
+    /// placement waits on still go first, then the read-back of a replaced plain order.
+    /// `kept` names each row's held legs; `withheld` chunks are not sent at all.
     fn add_cancels_and_restores(
         &self,
         job: &mut Job,
         targets: Vec<Target>,
         rows: Vec<(u8, Placement, Order)>,
         kept: Vec<Vec<String>>,
+        withheld: &HashSet<usize>,
     ) -> Result<(), String> {
-        let (independent, dependent): (Vec<_>, Vec<_>) = rows
-            .into_iter()
-            .zip(kept)
-            .partition(|(_, legs)| legs.is_empty());
-        Self::push_placements(job, independent.into_iter().map(|(row, _)| row).collect())?;
         let start = job.steps.len();
         Self::add_cancels(job, targets);
-        let cancels: Vec<Step> = job.steps.drain(start..).collect();
-        let mut reads = Vec::new();
-        if !dependent.is_empty() {
-            job.replacement_targets = cancels
-                .iter()
-                .filter_map(|step| match &step.effect {
-                    Effect::Cancel(targets) => Some(targets.clone()),
-                    _ => None,
+        let mut chunks: Vec<Option<Step>> = job
+            .steps
+            .drain(start..)
+            .enumerate()
+            .map(|(index, step)| (!withheld.contains(&index)).then_some(step))
+            .collect();
+        let needs: Vec<Option<usize>> = kept
+            .iter()
+            .map(|legs| {
+                let leg = legs.first()?;
+                chunks.iter().position(|step| {
+                    matches!(step, Some(Step { effect: Effect::Cancel(targets), .. })
+                        if targets.iter().any(|t| t.store_ids.contains(leg)))
                 })
-                .flatten()
-                .collect();
-            reads = Self::replaced_reads(&job.replacement_targets);
-        }
-        let mut place = |job: &mut Job, rows: Vec<(_, Vec<String>)>| {
-            job.steps.extend(reads.drain(..));
-            Self::push_placements(job, rows.into_iter().map(|(row, _)| row).collect())
-        };
-        let mut rest = dependent;
-        for step in cancels {
-            let removes = |legs: &Vec<String>| {
-                matches!(&step.effect, Effect::Cancel(targets)
-                    if legs.iter().any(|leg| targets.iter().any(|t| t.store_ids.contains(leg))))
-            };
-            let (early, later): (Vec<_>, Vec<_>) =
-                rest.into_iter().partition(|(_, legs)| removes(legs));
-            rest = later;
-            job.steps.push_back(step);
-            if !early.is_empty() {
-                place(job, early)?;
+            })
+            .collect();
+        let sent: Vec<Target> = chunks
+            .iter()
+            .flatten()
+            .filter_map(|step| match &step.effect {
+                Effect::Cancel(targets) => Some(targets.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for (index, chunk) in chunks.iter_mut().enumerate() {
+            if !needs.contains(&Some(index))
+                && let Some(step) = chunk.take()
+            {
+                job.steps.push_back(step);
             }
         }
-        place(job, rest)
+        if !rows.is_empty() {
+            job.replacement_targets = sent;
+            let reads = Self::replaced_reads(&job.replacement_targets);
+            job.steps.extend(reads);
+        }
+        let (normal, special): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .zip(needs)
+            .partition(|((family, ..), _)| *family == 0);
+        Self::push_placements(job, normal.into_iter().map(|(row, _)| row).collect())?;
+        for (row, need) in special {
+            if let Some(step) = need.and_then(|index| chunks[index].take()) {
+                job.steps.push_back(step);
+            }
+            Self::push_placements(job, vec![row])?;
+        }
+        Ok(())
     }
     fn push_placements(job: &mut Job, rows: Vec<(u8, Placement, Order)>) -> Result<(), String> {
         let mut normal = Vec::new();
@@ -2632,41 +2646,55 @@ impl Blofin {
                             kept.push(opposite.id.clone());
                         }
                     }
-                    // A merge whose held legs fall in different cancel chunks would strand
-                    // the first if a later chunk is refused (TEAL-868). That merge alone is
-                    // refused, its held legs stay, and the command's other orders still go.
-                    let mut refused = Vec::new();
-                    let targets = loop {
-                        let cancel_ids: Vec<String> = kept.iter().flatten().cloned().collect();
-                        let targets = self.cancel_targets(cx, &cancel_ids)?;
-                        let mut chunks = Job::new(command_id, intent);
-                        Self::add_cancels(&mut chunks, targets.clone());
-                        let chunk = |leg: &String| {
-                            chunks.steps.iter().position(|step| {
-                                matches!(&step.effect, Effect::Cancel(targets)
-                                    if targets.iter().any(|t| t.store_ids.contains(leg)))
+                    // A merge whose held legs fall in different cancel chunks would strand the
+                    // first if a later one is refused (TEAL-868). Master's chunks stay byte for
+                    // byte: each chunk such a merge touches is withheld whole, with every merge
+                    // that needs one of them. The command's other orders still go.
+                    let cancel_ids: Vec<String> = kept.iter().flatten().cloned().collect();
+                    let targets = self.cancel_targets(cx, &cancel_ids)?;
+                    let mut chunks = Job::new(command_id, intent);
+                    Self::add_cancels(&mut chunks, targets.clone());
+                    let touched = |legs: &Vec<String>| -> HashSet<usize> {
+                        legs.iter()
+                            .filter_map(|leg| {
+                                chunks.steps.iter().position(|step| {
+                                    matches!(&step.effect, Effect::Cancel(targets)
+                                        if targets.iter().any(|t| t.store_ids.contains(leg)))
+                                })
                             })
-                        };
-                        let Some(split) = kept
-                            .iter()
-                            .position(|legs| legs.iter().any(|leg| chunk(leg) != chunk(&legs[0])))
-                        else {
-                            break targets;
-                        };
-                        refused.push(rows.remove(split).2.symbol);
-                        kept.remove(split);
+                            .collect()
                     };
+                    let withheld: HashSet<usize> = kept
+                        .iter()
+                        .map(touched)
+                        .filter(|chunks| chunks.len() > 1)
+                        .flatten()
+                        .collect();
+                    let mut refused = Vec::new();
+                    let mut sent_rows = Vec::new();
+                    let mut sent_kept = Vec::new();
+                    for (row, legs) in rows.into_iter().zip(kept) {
+                        if touched(&legs).iter().any(|c| withheld.contains(c)) {
+                            refused.push(row.2.symbol);
+                        } else {
+                            sent_rows.push(row);
+                            sent_kept.push(legs);
+                        }
+                    }
                     if !refused.is_empty() {
+                        refused.dedup();
                         let message = format!(
-                            "BloFin shows more than one whole-position TP/SL for {}, so that order was not sent. Check Open Orders.",
+                            "BloFin shows more than one whole-position TP/SL to merge, so the orders for {} were not sent. Check Open Orders.",
                             refused.join(", ")
                         );
-                        if rows.is_empty() {
+                        if sent_rows.is_empty() {
                             return Err(message);
                         }
                         job.refused = Some(message);
                     }
-                    self.add_cancels_and_restores(&mut job, targets, rows, kept)?;
+                    self.add_cancels_and_restores(
+                        &mut job, targets, sent_rows, sent_kept, &withheld,
+                    )?;
                 }
                 Command::CancelOrders { mut ids, .. } => {
                     for (old, new, _) in &self.trading.restored {
@@ -2746,7 +2774,13 @@ impl Blofin {
                     }
                     let targets = self.cancel_targets(cx, &ids)?;
                     let amend = Self::single_leg_amend(cx, &ids, &targets, !preserved.is_empty());
-                    self.add_cancels_and_restores(&mut job, targets, preserved, kept)?;
+                    self.add_cancels_and_restores(
+                        &mut job,
+                        targets,
+                        preserved,
+                        kept,
+                        &HashSet::new(),
+                    )?;
                     // Preserve the existing native fast path and its cancel/re-place
                     // fallback for the surviving sibling.
                     if let Some((step, verify)) = amend {

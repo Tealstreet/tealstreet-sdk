@@ -170,12 +170,14 @@ the cancel is refused before it is sent (TEAL-868). A row that already ended kee
 status when the cancel is issued, so the check sees it. Each cancel chunk checks the
 legs it and the chunks still queued remove; an earlier chunk's legs already read
 cancelled. Each chunk's put-backs go right after it, before the next chunk, so a later
-chunk's refusal or failure leaves the earlier legs restored. A placement that puts no
-held leg back needs no cancel, so it goes before the first one; neither a merge's
-refusal nor its release check can then drop it. A replaced plain order is still read
-back as cancelled before the first put-back. A full-position merge whose held opposite
-legs fall in different cancel chunks is refused alone: its legs are not cancelled, the
-command's other orders still go, and the command then fails naming it.
+chunk's refusal or failure leaves the earlier legs restored. Placements keep master's
+order: a chunk goes just before the first placement that puts its legs back, and chunks
+no placement waits on still go first, followed by the read-back of a replaced plain
+order, so that read completes before any protection is removed. Cancel bodies stay
+master's byte for byte. When a full-position merge's held opposite legs fall in
+different cancel chunks, every chunk it touches is withheld whole, with each merge that
+needs one of those chunks; the command's other orders still go, and it then fails
+naming the withheld symbols.
 
 This fencing and ordering keep a two-part invariant against the master it replaced
 (TEAL-868): every request is one master plans and sends on its success path for the
