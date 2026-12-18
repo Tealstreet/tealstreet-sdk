@@ -1746,7 +1746,7 @@ impl Blofin {
         let Pending::Trade(request) = pending else {
             return Ok(());
         };
-        let Effect::Cancel(_) = &request.step.effect else {
+        let Effect::Cancel(targets) = &request.step.effect else {
             return Ok(());
         };
         let Some(active) = self
@@ -1757,13 +1757,23 @@ impl Blofin {
         else {
             return Ok(());
         };
-        // A leg the job's cancels remove and put back goes only as planned (TEAL-868).
-        if active
+        // A leg this cancel or a queued one removes and puts back goes only as planned
+        // (TEAL-868). An earlier chunk's legs already read cancelled; they are done.
+        let queued = active
             .job
-            .kept_protection
+            .steps
             .iter()
-            .any(|kept| !kept.holds(store, &self.account.sources))
-        {
+            .filter_map(|step| match &step.effect {
+                Effect::Cancel(targets) => Some(targets),
+                _ => None,
+            });
+        let removing: Vec<&Target> = targets.iter().chain(queued.flatten()).collect();
+        if active.job.kept_protection.iter().any(|kept| {
+            removing
+                .iter()
+                .any(|target| target.store_ids.contains(&kept.order.id))
+                && !kept.holds(store, &self.account.sources)
+        }) {
             return Err(VenueError::new(
                 "BloFin protection changed before cancel; check Open Orders",
             ));

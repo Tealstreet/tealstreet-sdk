@@ -166,7 +166,8 @@ A cancel that removes a TP/SL leg it puts back (a sibling of a cancelled leg, or
 the held opposite leg a full-position placement merges) is re-checked when it is
 released: the kept leg must still be open at the same trigger, size and caller,
 in the same position, with the same source and execution price. Otherwise the
-cancel is refused before it is sent (TEAL-868). Fallback steps are registered in the same journal, while unused branches remain
+cancel is refused before it is sent (TEAL-868). Each cancel chunk checks the legs it and
+the chunks still queued remove; an earlier chunk's legs already read cancelled. Fallback steps are registered in the same journal, while unused branches remain
 notSent. Master's original-order protective put-back requires a proven refusal
 and no accepted replacement IDs: protective put-back kept per Sam's decision,
 SPLIT_PLAN_INVARIANT.md exception 2.

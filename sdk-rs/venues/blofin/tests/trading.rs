@@ -2927,3 +2927,80 @@ fn adding_full_position_tp_checks_stop_at_cancel_release() {
             .contains("protection changed")
     );
 }
+
+#[test]
+fn every_cancel_chunk_goes_when_its_own_kept_legs_hold() {
+    let frame = |id, size| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"{size}","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}}]}}"#
+        )
+    };
+    // Whether the second chunk's kept stop resizes: never, before the first chunk is
+    // released, or once the first chunk is acknowledged.
+    for (case, chunks_sent) in [("unchanged", 2), ("before first", 0), ("after first", 1)] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        for id in 100..111 {
+            h.ws(&frame(id, 4));
+        }
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: (100..111).map(|id| format!("{id}__take_profit")).collect(),
+            }),
+        );
+        if case == "before first" {
+            h.ws(&frame(110, 5));
+        }
+        h.collect();
+        // The first chunk's legs read cancelled once it is acknowledged; that alone
+        // does not refuse the next chunk.
+        for (n, ids) in [100..110, 110..111]
+            .into_iter()
+            .enumerate()
+            .take(chunks_sent)
+        {
+            let request = h.take("cancel-tpsl");
+            let replies: Vec<_> = ids
+                .map(|id| serde_json::json!({"tpslId": id.to_string(), "code": "0"}))
+                .collect();
+            h.respond(
+                request,
+                &serde_json::json!({"code":"0", "data":replies}).to_string(),
+            );
+            if case == "after first" && n == 0 {
+                h.ws(&frame(110, 5));
+            }
+            resume_after(&mut h, 1000.0);
+        }
+        let cancels = h
+            .requests
+            .iter()
+            .filter(|(_, path)| path.contains("cancel-tpsl"))
+            .count();
+        assert_eq!(cancels, chunks_sent, "{case}");
+        if case == "unchanged" {
+            for id in 200..211 {
+                let request = h.take("order-tpsl");
+                h.respond(
+                    request,
+                    &serde_json::json!({"code":"0", "data":{"tpslId":id.to_string(),"code":"0"}})
+                        .to_string(),
+                );
+                if id < 210 {
+                    resume_after(&mut h, 350.0);
+                }
+            }
+            assert!(h.failures.is_empty(), "{:?}", h.failures.last());
+        } else {
+            assert!(
+                h.failures
+                    .last()
+                    .is_some_and(|e| e.message.contains("protection changed")),
+                "{case}"
+            );
+        }
+    }
+}
