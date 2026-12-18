@@ -96,6 +96,8 @@ struct Job {
     submission_request: Option<safe_cex_engine::RequestId>,
     /// A decoded reply already reported this job's Unknown.
     unknown_reported: bool,
+    /// The venue definitively refused the queue head's transaction; it cannot rest.
+    head_refused: bool,
 }
 struct UnknownJournal {
     placed: Vec<String>,
@@ -118,7 +120,7 @@ impl Job {
             .collect();
         unknown.extend(self.proof.iter().flat_map(placement::Proof::unresolved));
         // While a proof owns the acknowledged step, the queue head was never sent.
-        if !self.settled && self.proof.is_none() {
+        if !self.settled && self.proof.is_none() && !self.head_refused {
             unknown.extend(
                 self.steps
                     .front()
@@ -890,6 +892,7 @@ impl Lighter {
             handoff: None,
             submission_request: None,
             unknown_reported: false,
+            head_refused: false,
         });
         if !queued {
             self.trade_kick(cx);
@@ -1786,6 +1789,8 @@ impl Lighter {
                         });
                     } else if !self.trade_refusal(cx, &context, code.unwrap(), &error.message) {
                         return;
+                    } else {
+                        self.trading.active.as_mut().unwrap().head_refused = true;
                     }
                     if error.outcome == Some(Outcome::Unknown) {
                         self.decoded_unknown_telemetry(cx, response.status, &error);
@@ -2195,6 +2200,19 @@ impl Lighter {
 
     fn trade_finish(&mut self, cx: &mut Cx<'_, Pending>, error: impl Into<VenueError>) {
         let mut error = error.into();
+        // An acknowledged group leg the stream has not proved may rest, so any
+        // failure after it is Unknown, as `trade_group_unconfirmed` (TEAL-913).
+        if error.outcome != Some(Outcome::Unknown)
+            && let Some(job) = self.trading.active.as_ref()
+            && !job.group_proven()
+        {
+            if let Some(plan) = &job.plan {
+                let _ = cx.inherit_plan_uncertainty(plan);
+            }
+            error.outcome = Some(Outcome::Unknown);
+            self.trading.next_nonce.invalidate();
+            self.refresh_orders(cx);
+        }
         if self.protective_finish(cx, &mut error) {
             return;
         }
