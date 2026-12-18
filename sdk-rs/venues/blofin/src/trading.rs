@@ -248,6 +248,8 @@ struct Owed {
     skipped: Vec<String>,
     /// Refusals of placements sent after the command stopped.
     later: Vec<String>,
+    /// Words for an unknown ending are staged with the engine, so each call restages them.
+    staged: bool,
 }
 /// A protective leg as planned when its cancel put it back: its order row and source.
 struct KeptProtection {
@@ -987,6 +989,34 @@ impl Job {
             self.owed.later.push(error.message.clone());
         }
     }
+    /// The words for an unproven reply the engine seals itself: what stopped the command,
+    /// the withheld merges and the orders not sent, after the uncertainty (TEAL-868). None
+    /// while there is nothing to name and nothing was staged before.
+    fn unknown_words(&self) -> Option<String> {
+        let parts: Vec<String> = self
+            .owed
+            .stopped
+            .iter()
+            .map(|error| error.message.clone())
+            .chain(self.refused.clone())
+            .chain(self.unsent_note())
+            .collect();
+        if parts.is_empty() && !self.owed.staged {
+            return None;
+        }
+        let refusal = self.writes.as_ref().is_some_and(|writes| {
+            writes
+                .outcomes()
+                .iter()
+                .any(|row| matches!(row.result, ElementResult::NotSent { error: Some(_) }))
+        });
+        let base = if refusal {
+            safe_cex_engine::request_context::UNKNOWN_AFTER_REFUSAL
+        } else {
+            safe_cex_engine::UNKNOWN_HTTP_OUTCOME_TEXT
+        };
+        Some(safe_cex_engine::error::join_note(base, &parts.join("; ")))
+    }
     /// Names every order a command that owes protection did not send.
     fn unsent_note(&self) -> Option<String> {
         let mut symbols = self.owed.skipped.clone();
@@ -1117,16 +1147,6 @@ impl Blofin {
             && let Some(writes) = active.job.writes.as_ref()
         {
             evidence.write_plan(writes);
-            // The engine seals this terminal itself: it still names withheld and unsent orders.
-            for note in active
-                .job
-                .refused
-                .iter()
-                .cloned()
-                .chain(active.job.unsent_note())
-            {
-                evidence.note(&note);
-            }
         }
     }
 
@@ -3168,6 +3188,7 @@ impl Blofin {
         let slot = match at {
             At::Entry => {
                 let Some((credential, _)) = self.trade_identity(CredentialRole::Mutation) else {
+                    active.job.steps.push_front(step);
                     return self.end(
                         cx,
                         active,
@@ -3186,6 +3207,8 @@ impl Blofin {
                         slot
                     }
                     Err(reason) => {
+                        // Not sent: it stays queued, so the ending names it.
+                        active.job.steps.push_front(step);
                         let error = not_sent(reason.venue_error().message);
                         return self.end(cx, active, None, error);
                     }
@@ -3196,6 +3219,7 @@ impl Blofin {
                 match cx.continue_serial_plan(&plan, slot, context, next) {
                     Ok(slot) => slot,
                     Err(reason) => {
+                        active.job.steps.push_front(step);
                         let error = VenueError::new(reason.venue_error().message);
                         return self.end(cx, active, current, error);
                     }
@@ -3278,6 +3302,9 @@ impl Blofin {
             let words = format!(
                 "Your replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
             );
+            let _ = cx.present_plan_failure(&plan, words);
+        } else if let Some(words) = active.job.unknown_words() {
+            active.job.owed.staged = true;
             let _ = cx.present_plan_failure(&plan, words);
         }
         match &step.effect {
@@ -3408,8 +3435,16 @@ impl Blofin {
         self.cleanup_job(cx, &active.job);
         match &active.plan {
             None => {
-                if let Some(refused) = &active.job.refused {
-                    error.message = format!("{} {refused}", error.message);
+                let note: Vec<String> = active
+                    .job
+                    .refused
+                    .iter()
+                    .cloned()
+                    .chain(active.job.unsent_note())
+                    .collect();
+                if !note.is_empty() {
+                    error.message =
+                        safe_cex_engine::error::join_note(&error.message, &note.join("; "));
                 }
                 let failed = cx.fail_preflight(&active.preflight, error);
                 debug_assert!(failed.is_ok(), "Preflight terminal stranded");

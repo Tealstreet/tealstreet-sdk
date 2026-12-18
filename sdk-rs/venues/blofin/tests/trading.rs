@@ -3767,6 +3767,44 @@ fn a_veto_at_release_still_sends_the_placements_owed() {
     }
 }
 
+/// An unproven owed put-back after a release veto takes the engine's after-refusal sentence,
+/// as the engine's own terminal would, then the veto and the orders not sent (Claude r8).
+#[test]
+fn an_unproven_put_back_after_a_veto_keeps_the_after_refusal_words() {
+    let mut h = alt_markets(11);
+    for n in 0..11 {
+        held_take_profit(&mut h, n, 300 + n);
+    }
+    let mut orders: Vec<_> = (0..11).map(full_stop).collect();
+    orders.extend([full_stop(0), full_stop(1)]);
+    place_orders(&mut h, orders);
+    answer_placements(&mut h, 10);
+    let (timer, at) = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms > h.now => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    h.handle(at, Event::TimerFired { timer });
+    h.ws(&alt_change(10, 310, false));
+    let (cancels, placed) = answer_scripted(&mut h, |_, _, inst| {
+        (inst == "ALT1-USDT").then(|| (503, "Service Unavailable".to_owned()))
+    });
+    assert_eq!(
+        (cancels, placed),
+        (0, vec!["ALT0-USDT".to_owned(), "ALT1-USDT".to_owned()])
+    );
+    let failure = h.failures.last().unwrap();
+    assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(
+        failure.message,
+        "This order change wasn’t confirmed because a later request didn’t complete; BloFin protection changed before cancel; The orders for ALT10USDT were not sent. Check your open orders before trying again."
+    );
+}
+
 /// Claude r6's window: chunk 0 is acknowledged, chunk 1 is checked and issued, and ALT10's
 /// leg changes before its release. ALT0's second merge, which reuses chunk 0, still goes.
 #[test]
@@ -4079,6 +4117,426 @@ fn a_withheld_command_names_an_independent_stop_refused_after_the_stop() {
             "BloFin placement 102014: order refused; BloFin shows more than one whole-position TP/SL to merge, so the orders for {} were not sent; The orders for ALT11USDT were not sent",
             symbols.join(", ")
         )
+    );
+}
+
+/// An unconfirmed placement after a refusal ends on the engine's own terminal, whose words
+/// replace the venue's: it still names the orders not sent and any withheld merges, never
+/// the unconfirmed one (Codex r8 #1).
+#[test]
+fn an_unconfirmed_placement_after_a_refusal_still_names_what_was_not_sent() {
+    let mut h = alt_markets(3);
+    held_take_profit(&mut h, 0, 300);
+    place_orders(
+        &mut h,
+        vec![
+            full_stop(0),
+            serde_json::json!({"symbol":"ALT1USDT","type":"stop_market","side":"sell","amount":2,"price":53000}),
+            serde_json::json!({"symbol":"ALT2USDT","type":"stop_market","side":"sell","amount":2,"price":53000}),
+        ],
+    );
+    let (_, placed) = answer_scripted(&mut h, |cancel, _, inst| {
+        if cancel {
+            Some((200, CANCEL_REFUSED.to_owned()))
+        } else {
+            (inst == "ALT1-USDT").then(|| (503, "Service Unavailable".to_owned()))
+        }
+    });
+    assert_eq!(placed, ["ALT1-USDT"]);
+    let failure = h.failures.last().unwrap();
+    assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(
+        failure
+            .message
+            .contains("The orders for ALT0USDT, ALT2USDT were not sent"),
+        "{}",
+        failure.message
+    );
+
+    let mut h = alt_markets(13);
+    for n in 1..10 {
+        held_take_profit(&mut h, n, 300 + n);
+    }
+    held_take_profit(&mut h, 0, 390);
+    held_take_profit(&mut h, 0, 391);
+    let sized = |n: usize| serde_json::json!({"symbol":format!("ALT{n}USDT"),"type":"stop_market","side":"sell","amount":2,"price":53000});
+    let mut orders = vec![sized(0), sized(11), sized(12)];
+    orders.extend((1..10).map(full_stop));
+    orders.push(full_stop(0));
+    place_orders(&mut h, orders);
+    let (_, placed) = answer_scripted(&mut h, |_, n, _| match n {
+        1 => Some((200, ORDER_REFUSED.to_owned())),
+        2 => Some((503, "Service Unavailable".to_owned())),
+        _ => None,
+    });
+    assert_eq!(placed, ["ALT0-USDT", "ALT11-USDT"]);
+    let message = &h.failures.last().unwrap().message;
+    assert!(
+        message.contains("BloFin shows more than one whole-position TP/SL to merge"),
+        "{message}"
+    );
+    assert!(
+        message.contains("The orders for ALT12USDT were not sent"),
+        "{message}"
+    );
+}
+
+/// An unproven reply (HTTP 503) after an early stop ends on the engine's own terminal: the
+/// words BloFin staged still say why it stopped and name every merge it dropped (Claude r8).
+#[test]
+fn an_unproven_reply_after_a_refused_chunk_names_the_dropped_merges() {
+    let mut h = alt_markets(13);
+    for n in 0..11 {
+        held_take_profit(&mut h, n, 300 + n);
+    }
+    let mut orders: Vec<_> = (0..11).map(full_stop).collect();
+    orders.extend([full_stop(0), full_stop(1)]);
+    orders.push(serde_json::json!({"symbol":"ALT12USDT","type":"stop_market","side":"sell","amount":2,"price":53000}));
+    place_orders(&mut h, orders);
+    let (_, placed) = answer_scripted(&mut h, |cancel, n, inst| {
+        if cancel && n == 1 {
+            return Some((200, CANCEL_REFUSED.to_owned()));
+        }
+        (inst == "ALT12-USDT").then(|| (503, "Service Unavailable".to_owned()))
+    });
+    assert_eq!(placed, ["ALT12-USDT"]);
+    let failure = h.failures.last().unwrap();
+    assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    let symbols: Vec<String> = (0..11).map(|n| format!("ALT{n}USDT")).collect();
+    assert!(
+        failure.message.contains("cancel refused"),
+        "{}",
+        failure.message
+    );
+    assert!(
+        failure.message.contains(&format!(
+            "The orders for {} were not sent",
+            symbols.join(", ")
+        )),
+        "{}",
+        failure.message
+    );
+    assert!(
+        !failure.message.contains("ALT12USDT"),
+        "{}",
+        failure.message
+    );
+}
+
+/// Words staged before the cancel name the queued put-back; an unproven reply to that
+/// put-back itself must not name it as not sent (Claude r8).
+#[test]
+fn an_unproven_last_put_back_is_not_named_unsent() {
+    let mut h = alt_markets(1);
+    held_take_profit(&mut h, 0, 300);
+    place_orders(&mut h, vec![full_stop(0)]);
+    let (cancels, placed) = answer_scripted(&mut h, |cancel, _, _| {
+        (!cancel).then(|| (503, "Service Unavailable".to_owned()))
+    });
+    assert_eq!((cancels, placed.len()), (1, 1));
+    let failure = h.failures.last().unwrap();
+    assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(!failure.message.contains("not sent"), "{}", failure.message);
+}
+
+/// Chunk 0 answers envelope 0 with ALT0's row refused, then chunk 1 gets HTTP 503: ALT10's
+/// merge and ALT0's second merge were never sent, and the engine's terminal names them
+/// (Claude r8).
+#[test]
+fn an_unproven_later_chunk_after_a_row_refusal_names_the_unsent_merges() {
+    let mut h = alt_markets(11);
+    for n in 0..11 {
+        held_take_profit(&mut h, n, 300 + n);
+    }
+    let mut orders: Vec<_> = (0..11).map(full_stop).collect();
+    orders.push(full_stop(0));
+    place_orders(&mut h, orders);
+    let (cancels, placed) = answer_scripted(&mut h, |cancel, n, _| {
+        if cancel && n == 1 {
+            let rows: Vec<_> = (300..310)
+                .map(|id| {
+                    if id == 300 {
+                        serde_json::json!({"tpslId":id.to_string(),"code":"102015","msg":"cancel refused"})
+                    } else {
+                        serde_json::json!({"tpslId":id.to_string(),"code":"0"})
+                    }
+                })
+                .collect();
+            return Some((200, serde_json::json!({"code":"0","data":rows}).to_string()));
+        }
+        (cancel && n == 2).then(|| (503, "Service Unavailable".to_owned()))
+    });
+    assert_eq!((cancels, placed.len()), (2, 10));
+    let failure = h.failures.last().unwrap();
+    assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(
+        failure
+            .message
+            .contains("The orders for ALT10USDT, ALT0USDT were not sent"),
+        "{}",
+        failure.message
+    );
+}
+
+/// Like the harness's collect, but the host fails the preparation of any request `fail` picks.
+fn collect_failing(
+    h: &mut Harness,
+    now: f64,
+    fail: &mut dyn FnMut(&safe_cex_engine::HttpRequest) -> bool,
+) {
+    use safe_cex_engine::request_context::{Claim, HttpAction, Prepared};
+    h.now = now;
+    h.e.prepare_dispatch(now);
+    let mut out = Vec::new();
+    loop {
+        let actions: Vec<Action> = h.e.drain_actions().collect();
+        if actions.is_empty() {
+            break;
+        }
+        for action in actions {
+            let Action::ManagedHttp(managed) = action else {
+                out.push(action);
+                continue;
+            };
+            match *managed {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } => {
+                    if !h.e.http_preparation_pending(preparation) {
+                        continue;
+                    }
+                    if fail(&request) {
+                        // Its receipt never reaches the wire: keep the harness's strict check.
+                        if let Some(i) = out.iter().rposition(|a| {
+                            matches!(a, Action::Notice(Notice::CommandProgress { .. }))
+                        }) {
+                            out.remove(i);
+                        }
+                        h.e.http_preparation_failed(
+                            now,
+                            preparation,
+                            safe_cex_engine::request_context::Error::TimedOut,
+                            safe_cex_engine::VenueError::new("route unavailable"),
+                        );
+                    } else {
+                        h.e.http_prepared(
+                            now,
+                            preparation,
+                            Prepared {
+                                id: request.id.0,
+                                expires_at: None,
+                            },
+                        );
+                    }
+                }
+                HttpAction::Bind {
+                    permit, request, ..
+                } => {
+                    if let Ok(Claim::Released(_)) = h.e.claim_http(now, permit) {
+                        out.push(Action::Http(request));
+                    }
+                }
+                HttpAction::Cancel { .. } => {}
+                HttpAction::BindGroup { .. } => panic!("group"),
+            }
+        }
+    }
+    h.collect_actions(out);
+}
+
+/// The host fails to prepare the route of ALT0's owed second merge after chunk 1 is refused:
+/// that placement never left, and it is named with its reason (Claude r8).
+#[test]
+fn a_placement_unprepared_after_the_stop_is_named() {
+    let mut h = alt_markets(13);
+    for n in 0..11 {
+        held_take_profit(&mut h, n, 300 + n);
+    }
+    let mut orders: Vec<_> = (0..11).map(full_stop).collect();
+    orders.extend([full_stop(0), full_stop(1)]);
+    orders.push(serde_json::json!({"symbol":"ALT12USDT","type":"stop_market","side":"sell","amount":2,"price":53000}));
+    place_orders(&mut h, orders);
+    let mut cancels = 0;
+    let mut placed: Vec<String> = vec![];
+    let mut alt0 = 0;
+    let mut fail = |r: &safe_cex_engine::HttpRequest| {
+        if r.url.contains("order-tpsl")
+            && r.body.as_deref().is_some_and(|b| b.contains("ALT0-USDT"))
+        {
+            alt0 += 1;
+            return alt0 == 2;
+        }
+        false
+    };
+    for n in 0..200 {
+        let Some(index) = h.pending.iter().position(|r| r.url.contains("tpsl")) else {
+            let pause = h
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::SetTimer { timer, at_ms } if *at_ms > h.now => Some((*timer, *at_ms)),
+                    _ => None,
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            match pause {
+                Some((timer, at)) if at - h.now <= 1000.0 => {
+                    h.handle(at, Event::TimerFired { timer });
+                    collect_failing(&mut h, at, &mut fail);
+                    continue;
+                }
+                _ => break,
+            }
+        };
+        let request = h.pending.remove(index);
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let reply = if request.url.contains("cancel-tpsl") {
+            cancels += 1;
+            if cancels == 2 {
+                CANCEL_REFUSED.to_owned()
+            } else {
+                let rows: Vec<_> = body
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| serde_json::json!({"tpslId":row["tpslId"],"code":"0"}))
+                    .collect();
+                serde_json::json!({"code":"0","data":rows}).to_string()
+            }
+        } else {
+            placed.push(body["instId"].as_str().unwrap().to_owned());
+            serde_json::json!({"code":"0","data":{"tpslId":(800 + n).to_string(),"code":"0"}})
+                .to_string()
+        };
+        let now = h.now.max(h.start);
+        h.e.handle(
+            now,
+            Event::HttpResponse {
+                request: request.id,
+                response: safe_cex_engine::Response {
+                    status: 200,
+                    headers: "",
+                    body: &reply,
+                },
+            },
+        );
+        collect_failing(&mut h, now, &mut fail);
+    }
+    assert_eq!(alt0, 2, "ALT0's second merge reached preparation");
+    assert!(placed.contains(&"ALT12-USDT".to_owned()), "{placed:?}");
+    let message = &h.failures.last().unwrap().message;
+    assert!(message.contains("route unavailable"), "{message}");
+    assert!(
+        message.contains("The orders for ALT10USDT, ALT0USDT were not sent"),
+        "{message}"
+    );
+}
+
+/// A command refused at Plan admission (here a full request queue) sends nothing and names
+/// the withheld merges and every independent order (Codex r8 #2).
+#[test]
+fn a_command_refused_at_admission_names_its_withheld_and_unsent_orders() {
+    for queued in [127, 128] {
+        let mut h = alt_markets(12);
+        for n in 1..10 {
+            held_take_profit(&mut h, n, 300 + n);
+        }
+        held_take_profit(&mut h, 0, 390);
+        held_take_profit(&mut h, 0, 391);
+        for n in 0..queued {
+            h.handle(
+                1.0,
+                Event::Command(Command::Query {
+                    command: 1000 + n,
+                    query: safe_cex_engine::Query::Income {
+                        symbol: None,
+                        kind: None,
+                        from_ms: None,
+                        to_ms: None,
+                        limit: None,
+                    },
+                }),
+            );
+        }
+        h.collect();
+        let sized = |n: usize| serde_json::json!({"symbol":format!("ALT{n}USDT"),"type":"stop_market","side":"sell","amount":2,"price":53000});
+        let mut orders: Vec<_> = (1..10).map(full_stop).collect();
+        orders.push(full_stop(0));
+        orders.extend([sized(10), sized(11)]);
+        place_orders(&mut h, orders);
+        let sent = h.pending.iter().any(|r| r.url.contains("order-tpsl"));
+        if queued == 127 {
+            assert!(sent, "the control admits the first stop");
+            continue;
+        }
+        assert!(!sent);
+        let failure = h.failures.last().unwrap();
+        assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(
+            failure
+                .message
+                .contains("BloFin shows more than one whole-position TP/SL to merge"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure
+                .message
+                .contains("The orders for ALT10USDT, ALT11USDT were not sent"),
+            "{}",
+            failure.message
+        );
+    }
+}
+
+/// A placement after the stop that fails before release (its signature) is named with its
+/// reason (Codex r8 #3).
+#[test]
+fn a_placement_unsigned_after_the_stop_is_named() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let refuse = Arc::new(AtomicBool::new(false));
+    let gate = refuse.clone();
+    let mut h = Harness::with_signing_entropy(Box::new(move |bytes| {
+        if gate.load(Ordering::SeqCst) {
+            return Err("fixture entropy unavailable".into());
+        }
+        bytes.fill(7);
+        Ok(())
+    }));
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"66000","state":"live"}]}"#);
+    let orders = serde_json::from_str(
+        r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000},{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":2,"price":53000}]"#,
+    )
+    .unwrap();
+    h.handle(
+        1.0,
+        Event::Command(Command::PlaceOrders { command: 7, orders }),
+    );
+    h.collect();
+    let gate = refuse.clone();
+    let (cancels, placed) = answer_scripted(&mut h, move |cancel, _, _| {
+        (!cancel).then(|| {
+            gate.store(true, Ordering::SeqCst);
+            (200, ORDER_REFUSED.to_owned())
+        })
+    });
+    assert_eq!((cancels, placed.len()), (1, 1));
+    let message = &h.failures.last().unwrap().message;
+    assert!(message.contains("order refused"), "{message}");
+    assert!(
+        message.contains("The orders for BTCUSDT were not sent"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Signing provider is unavailable"),
+        "{message}"
     );
 }
 
