@@ -1724,6 +1724,8 @@ impl Lighter {
                     let job = self.trading.active.as_ref().unwrap();
                     // "Try again" only when this refusal is the whole command: nothing
                     // earlier in it was acknowledged, so nothing of it can have landed.
+                    // `effective` is the operative condition (every ACK sets it); the id
+                    // checks are belt-and-braces.
                     let nothing_earlier =
                         !job.effective && job.ids.is_empty() && job.group_accepted.is_empty();
                     let nonce_refused =

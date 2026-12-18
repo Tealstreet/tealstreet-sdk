@@ -2884,6 +2884,45 @@ fn every_cancel_of_a_multi_order_cancel_resyncs_its_own_stale_nonce() {
     );
 }
 
+/// An acknowledged cancel may have landed, so a later cancel of the same command
+/// that exhausts its 21104 retry keeps the plain refusal: no "try again", no cause.
+#[test]
+fn a_final_nonce_refusal_after_an_acknowledged_cancel_never_says_try_again() {
+    let (mut e, _) = ready_unattributed();
+    let mut second = e.store().order("42").unwrap().clone();
+    second.id = "43".into();
+    let first = e.store().order("42").unwrap().clone();
+    e.store_mut().set_orders(vec![first, second]);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["42".into(), "43".into()],
+        }),
+    );
+    let refused = r#"{"code":21104,"message":"invalid nonce"}"#;
+    let send = cancel_send(&mut e, NOW, 10);
+    assert_eq!(wire(&send)["Index"], 42);
+    reply(&mut e, &send, 200, r#"{"code":200,"tx_hash":"cancel-42"}"#);
+    fire_pace(&mut e, NOW + 100.0);
+    let send = cancel_send(&mut e, NOW + 100.0, 11);
+    assert_eq!(wire(&send)["Index"], 43);
+    reply_at(&mut e, NOW + 100.0, &send, 200, refused);
+    fire_pace(&mut e, NOW + 250.0);
+    let send = cancel_send(&mut e, NOW + 250.0, 12);
+    assert_eq!(wire(&send)["Index"], 43);
+    reply_at(&mut e, NOW + 250.0, &send, 200, refused);
+    let error = failed_error(&mut e, NOW + 250.0).expect("command rejection");
+    assert_eq!(error.cause_code, None, "{error:?}");
+    assert!(!error.message.contains("Try again"), "{error:?}");
+    assert!(
+        !requests_at(&mut e, NOW + 1_000.0)
+            .iter()
+            .any(|r| r.url.contains("sendTx")),
+        "never a third send"
+    );
+}
+
 /// A write queued behind an unproven placement waits for it and takes the next
 /// local nonce: one engine never signs two transactions concurrently.
 #[test]
