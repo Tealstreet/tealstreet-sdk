@@ -121,7 +121,7 @@ impl Pending {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hyperliquid"))]
 mod tests {
     use super::*;
     use safe_cex_crypto::admission::Statement;

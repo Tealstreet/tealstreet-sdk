@@ -134,6 +134,7 @@ impl Statement {
         self.current_within(now_ms, lifetime_ms, 0)
     }
     /// As `current_at`, for a clock that may trail the issuer's by up to `ahead_ms`.
+    /// `ahead_ms` must be a small fixed bound: `u64::MAX` accepts any issue time.
     pub fn current_within(&self, now_ms: u64, lifetime_ms: u64, ahead_ms: u64) -> bool {
         self.issued_at_ms <= now_ms.saturating_add(ahead_ms)
             && now_ms.saturating_sub(self.issued_at_ms) <= lifetime_ms

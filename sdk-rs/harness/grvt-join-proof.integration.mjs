@@ -68,7 +68,15 @@ test('GRVT standalone rejects malformed, foreign and expired proof requests and 
       raw.replace('"joinProof":', '"keyRef":"foreign-key","joinProof":'),
       '{"kind":"http","payload":"create_order"}',
     ]) await assert.rejects(r.host.hostedJoinProof(invalid));
-    for (const now of [999, 16001]) { r.now(now); await assert.rejects(r.host.hostedJoinProof(raw)); }
+    r.now(16001);
+    await assert.rejects(r.host.hostedJoinProof(raw));
+    // A challenge may be issued up to 5 s ahead of the device clock (TEAL-842), never more.
+    const future = request();
+    future.joinProof.statement.issuedAtMs = 10000;
+    r.now(4999);
+    await assert.rejects(r.host.hostedJoinProof(JSON.stringify(future)));
+    r.now(5000);
+    assert.equal((await r.host.hostedJoinProof(JSON.stringify(future))).joinProof.version, 1);
     const capture = JSON.parse(r.engine.prepareJoinProof(raw, 1000));
     assert.equal(JSON.parse(r.engine.localHostedSigning(capture.id, 1000)).joinProof.version, 1);
     assert.throws(() => r.engine.localHostedSigning(capture.id, 1000));
