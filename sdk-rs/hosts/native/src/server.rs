@@ -1515,6 +1515,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             // fatal callback's output was withheld. Settle every owned waiter
             // once without fabricating a NotSent result or a new engine turn.
             let pending: Vec<_> = self.pending.drain().map(|(_, pending)| pending).collect();
+            self.host.engine.clear_command_authorities();
             for pending in pending {
                 if let Some(client) = pending.client {
                     let text = encode_notice(ServerNotice::Done {
@@ -1970,7 +1971,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
         authority: Option<safe_cex_engine::CommandAuthority>,
     ) {
         // TEAL-872: taken off the queue after its authority ended: nothing was sent
-        if authority.as_ref().is_some_and(|authority| !authority()) {
+        if authority
+            .as_ref()
+            .is_some_and(|authority| authority().is_none())
+        {
             if let Some(command) = command_id(&mut command) {
                 let error = VenueError::new("The account changed before this command was sent")
                     .outcome(safe_cex_engine::Outcome::NotSent);
@@ -2098,6 +2102,26 @@ impl<V: Venue, T: Transport> Account<V, T> {
         };
         self.next_command = internal;
         *id = internal;
+        if let Some(authority) = authority {
+            let now = (self.host.clock)();
+            if !self
+                .host
+                .engine
+                .set_command_authority(now, internal, authority)
+            {
+                // Unreachable with fresh internal ids; never run a command unfenced.
+                let error = VenueError::new("This command could not be fenced; it was not sent")
+                    .outcome(safe_cex_engine::Outcome::NotSent);
+                let text = encode_notice(ServerNotice::Done {
+                    command: original,
+                    result: None,
+                    error: Some(error.legacy_text().into()),
+                    detail: Some(&error),
+                });
+                self.send(client, Outgoing::Text(self.bounded_done(original, text)));
+                return;
+            }
+        }
         let own = self.own_symbols(&command);
         let legs = match &command {
             Command::PlaceOrders { orders, .. } => orders
@@ -2181,9 +2205,6 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 leg_kinds,
             },
         );
-        if let Some(authority) = authority {
-            self.host.engine.set_command_authority(internal, authority);
-        }
         self.handle(command);
     }
 
@@ -2974,6 +2995,10 @@ mod tests {
                 );
                 return;
             }
+            if let Some(command) = text.strip_prefix("fail:") {
+                cx.fail(command.parse().expect("failed command"), "refused");
+                return;
+            }
             if let Some(command) = text.strip_prefix("error:") {
                 let command = command.parse().expect("error command");
                 cx.command_error(command, "placement rejected");
@@ -3351,7 +3376,11 @@ mod tests {
                 command: 81,
                 symbol: "BTC-USD".into(),
             },
-            Some(Arc::new(|| false)),
+            Some({
+                let revoked = safe_cex_engine::test_support::Revocable::default();
+                assert!(revoked.revoke());
+                revoked.authority()
+            }),
         );
         let done = receive_notice(&mut receivers[0]);
         assert_eq!(done["type"], "done");
@@ -3366,7 +3395,7 @@ mod tests {
                 command: 82,
                 symbol: "BTC-USD".into(),
             },
-            Some(Arc::new(|| true)),
+            Some(safe_cex_engine::test_support::Revocable::default().authority()),
         );
         assert_eq!(handled(&actor), before + 1, "control: handled");
         let internal = *actor
@@ -3379,6 +3408,62 @@ mod tests {
             actor.host.engine.has_command_authority(internal),
             "the engine checks it before each signature and IO handoff"
         );
+    }
+
+    /// TEAL-872 (Codex r1 6): a command's authority goes when it ends, done, failed, or drained
+    /// by a fatal engine fault, so no guard a finished command could still take is left behind.
+    #[test]
+    fn a_commands_authority_goes_when_it_ends() {
+        for end in ["done", "failed", "fatal"] {
+            let (mut actor, mut receivers) = event_actor(4096);
+            while receivers[0].try_recv().is_ok() {}
+            actor.command_authorized(
+                1,
+                Command::FetchLeverage {
+                    command: 84,
+                    symbol: "BTC-USD".into(),
+                },
+                Some(safe_cex_engine::test_support::Revocable::default().authority()),
+            );
+            let internal = *actor
+                .pending
+                .iter()
+                .find(|(_, pending)| pending.original == 84)
+                .unwrap()
+                .0;
+            assert!(actor.host.engine.has_command_authority(internal));
+            match end {
+                "done" => {
+                    actor.host.engine.handle(
+                        1.,
+                        Event::WsOpened {
+                            socket: SocketId(u64::from(internal)),
+                        },
+                    );
+                    actor.execute();
+                }
+                "failed" => emit_event(&mut actor, &format!("fail:{internal}")),
+                _ => {
+                    actor.command(
+                        1,
+                        Command::FetchLeverage {
+                            command: 85,
+                            symbol: "fatal".into(),
+                        },
+                    );
+                    actor.execute();
+                    assert!(actor.host.terminal.is_some(), "the engine faulted");
+                }
+            }
+            assert!(
+                !actor.pending.values().any(|pending| pending.original == 84),
+                "{end}: it ended"
+            );
+            assert!(
+                !actor.host.engine.has_command_authority(internal),
+                "{end}: its authority went with it"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4480,6 +4565,66 @@ mod tests {
                     assert_eq!(handle.disposal_cause(), Some(expected), "{mode}");
                     assert_eq!(later.disposal_cause(), Some(expected), "{mode}");
                 }
+            })
+            .await;
+    }
+
+    /// TEAL-872 (Claude r1): a command queued through the handle carries its host authority to
+    /// the actor, so one whose authority ended is answered `notSent` and never handled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_command_queued_with_an_authority_keeps_it() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let seen = Rc::<RefCell<Vec<Command>>>::default();
+                let (handle, _task) = spawn_account(
+                    Host::new(
+                        safe_cex_engine::test_support::seeded_engine(Stub(seen.clone())),
+                        NoTransport,
+                    ),
+                    ServerConfig::default(),
+                )
+                .unwrap();
+                let mut link = handle.join(5, false).await.unwrap();
+                let ended = safe_cex_engine::test_support::Revocable::default();
+                assert!(ended.revoke());
+                let leverage = |command| Command::FetchLeverage {
+                    command,
+                    symbol: "BTC-USD".into(),
+                };
+                assert!(handle.command_with_authority(5, leverage(91), ended.authority()));
+                assert!(handle.command_with_authority(
+                    5,
+                    leverage(92),
+                    safe_cex_engine::test_support::Revocable::default().authority()
+                ));
+                let refused = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let Some(Outgoing::Text(text)) = link.outgoing.recv().await else {
+                            continue;
+                        };
+                        let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if notice["type"] == "done" && notice["command"] == 91 {
+                            return notice;
+                        }
+                    }
+                })
+                .await
+                .expect("the ended one is answered");
+                assert_eq!(refused["detail"]["outcome"], "notSent");
+                let handled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while seen.borrow().is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+                assert!(handled.is_ok(), "control: the held one is handled");
+                assert_eq!(
+                    seen.borrow().len(),
+                    1,
+                    "the ended one never reaches the venue"
+                );
+                handle.dispose();
             })
             .await;
     }

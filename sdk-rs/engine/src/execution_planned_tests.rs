@@ -646,6 +646,40 @@ mod planned_execution {
         );
     }
 
+    /// TEAL-872 (Codex r1 3): a follower's host authority fences the shared write its order
+    /// rides, with or without order locks: revoked before signing, nothing is signed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_revoked_followers_authority_stops_the_shared_write_before_signing() {
+        for revoked in [false, true] {
+            let host = crate::test_support::Revocable::default();
+            let mut e = crate::test_support::seeded_engine(Shared::default());
+            e.start(0.);
+            command(&mut e, 0., FOUNDER);
+            assert!(e.set_command_authority(0., FOLLOWER, host.authority()));
+            command(&mut e, 0., FOLLOWER);
+            let tokens = prepared(&e.drain_actions().collect::<Vec<_>>());
+            assert_eq!(tokens.len(), 1);
+            if revoked {
+                assert!(host.revoke());
+            }
+            e.http_prepared(
+                1.,
+                tokens[0],
+                Prepared {
+                    id: tokens[0].attempt().request.0,
+                    expires_at: None,
+                },
+            );
+            let actions = e.drain_actions().collect::<Vec<_>>();
+            assert_eq!(
+                actions.iter().any(|a| matches!(a, Action::Sign { .. })),
+                !revoked,
+                "revoked={revoked}: {actions:?}"
+            );
+        }
+    }
+
     #[test]
     fn followers_receive_the_founders_one_write_and_single_projection() {
         let (mut e, token, _) = shared_write(&[FOLLOWER]);

@@ -1245,6 +1245,51 @@ fn a_parked_command_keeps_completion_authority_past_its_deadline() {
     assert_eq!(engine.venue.completions, [Ok(())]);
 }
 
+/// TEAL-872 (Codex r1 5, 6): a host authority binds to the command entry its command creates.
+/// A command still live cannot be given another, retiring an expired entry never takes the next
+/// command's with it, and the retired entry's own goes with the entry.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_command_authority_binds_to_its_own_entry() {
+    use crate::test_support::Revocable;
+    let mut engine = engine();
+    let old = owner(&mut engine, Scope::Command(7), 1_000, 1.);
+    assert!(
+        !engine.set_command_authority(1., 7, Revocable::default().authority()),
+        "a live command is not given another's"
+    );
+    assert!(!engine.has_command_authority(7));
+    let late = old.deadline() + 1.;
+    assert!(engine.set_command_authority(late, 7, Revocable::default().authority()));
+    assert!(
+        engine
+            .io
+            .core
+            .request_contexts
+            .prepare_command_entry(7, late)
+    );
+    assert!(
+        engine.has_command_authority(7),
+        "retiring the expired entry keeps the next command's"
+    );
+
+    let mut engine = self::engine();
+    assert!(engine.set_command_authority(1., 8, Revocable::default().authority()));
+    let bound = owner(&mut engine, Scope::Command(8), 1_000, 1.);
+    let late = bound.deadline() + 1.;
+    assert!(
+        engine
+            .io
+            .core
+            .request_contexts
+            .prepare_command_entry(8, late)
+    );
+    assert!(
+        !engine.has_command_authority(8),
+        "a retired entry's authority goes with it"
+    );
+}
+
 #[test]
 fn command_entry_cannot_reclaim_a_command_with_a_parked_waiter() {
     let mut engine = engine();

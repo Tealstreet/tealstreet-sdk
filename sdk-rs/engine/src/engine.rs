@@ -64,10 +64,16 @@ impl Default for PollTimerBounds {
 /// Correlates a [`Command`] with its [`Notice::CommandDone`].
 pub type CommandId = u32;
 
-/// A host's send authority for one command (TEAL-872): checked before every request the
-/// command owns is signed or handed to the transport. False refuses it `notSent`.
+/// A host's send authority for one command (TEAL-872). Each call is one commitment: `Some` is a
+/// guard that keeps the authority in force until it drops (the host's revocation waits for it,
+/// or fails), `None` refuses the send `notSent`. The engine holds a guard from signing
+/// activation until the signature completes, and across each transport claim.
 #[cfg(not(target_arch = "wasm32"))]
-pub type CommandAuthority = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+pub type CommandAuthority = std::sync::Arc<dyn Fn() -> Option<AuthorityGuard> + Send + Sync>;
+
+/// Keeps a `CommandAuthority` in force while it lives.
+#[cfg(not(target_arch = "wasm32"))]
+pub type AuthorityGuard = Box<dyn std::any::Any + Send>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -9001,22 +9007,36 @@ impl<V: Venue> Engine<V> {
         false
     }
 
-    /// Gives `command` a send authority before it is handled (TEAL-872). Every managed request
-    /// it owns, or a physical execution it observes, is refused `notSent` at its next send check
-    /// (signing, signing completion, transport claim) once the authority returns false.
+    /// Gives `command` a send authority before it is handled (TEAL-872). It binds to the command
+    /// entry the command's handling creates, and every managed request that entry owns, or every
+    /// physical execution the command joins, sends only under one of its guards. False when
+    /// `command` already has an authority or is still live at `now`: a duplicate never replaces
+    /// another's, and the engine refuses that command as a duplicate too.
     /// Legacy unmanaged requests carry no owner, so it cannot reach them.
+    /// `now` is the time the command will be handled at.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn set_command_authority(&mut self, command: CommandId, authority: CommandAuthority) {
+    pub fn set_command_authority(
+        &mut self,
+        now: f64,
+        command: CommandId,
+        authority: CommandAuthority,
+    ) -> bool {
         self.io
             .core
             .request_contexts
-            .set_authority(command, authority);
+            .set_authority(command, authority, now)
     }
 
-    /// Drops `command`'s authority; its owner's retirement drops it too.
+    /// Drops `command`'s authority; its entry's retirement drops it too.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_command_authority(&mut self, command: CommandId) {
         self.io.core.request_contexts.clear_authority(command);
+    }
+
+    /// Drops every command's authority, for a host draining all its commands.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_command_authorities(&mut self) {
+        self.io.core.request_contexts.clear_authorities();
     }
 
     #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]

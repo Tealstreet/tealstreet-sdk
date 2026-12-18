@@ -117,3 +117,56 @@ pub fn amend_command(
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod authority_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// A port with no authority support: it counts what it sends.
+    #[derive(Default)]
+    struct Unfenced {
+        store: RefCell<AlgoStore>,
+        sent: Cell<usize>,
+    }
+
+    impl AccountPort for Unfenced {
+        fn store(&self) -> Ref<'_, AlgoStore> {
+            self.store.borrow()
+        }
+        fn subscribe(&self) -> mpsc::UnboundedReceiver<Change> {
+            mpsc::unbounded_channel().1
+        }
+        fn next_command_id(&self) -> CommandId {
+            1
+        }
+        fn command(&self, _: Command) -> CommandFuture {
+            self.sent.set(self.sent.get() + 1);
+            Box::pin(async { Ok("null".to_owned()) })
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::BASE
+        }
+        fn emit(&self, _: &str, _: String) {}
+    }
+
+    /// TEAL-872: a port that cannot fence a command refuses it `notSent` and never sends it.
+    #[tokio::test]
+    async fn a_port_that_cannot_fence_a_command_refuses_it_unsent() {
+        let port = Unfenced::default();
+        let result = port
+            .command_with_authority(
+                Command::FetchLeverage {
+                    command: 1,
+                    symbol: "BTCUSDT".into(),
+                },
+                std::sync::Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard)),
+            )
+            .await;
+        assert_eq!(port.sent.get(), 0, "never sent");
+        assert_eq!(
+            result.unwrap_err().outcome,
+            Some(safe_cex_engine::Outcome::NotSent)
+        );
+    }
+}

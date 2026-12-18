@@ -96,8 +96,6 @@ pub use capabilities::{
 };
 pub use control_frame::ControlFrame;
 pub use credentials::{READ_CREDENTIALS_INVALID, ReadCredentials};
-#[cfg(not(target_arch = "wasm32"))]
-pub use engine::CommandAuthority;
 pub use engine::{
     AccountReadScope, Action, AuthOutcome, Command, CommandId, CommandWait, CredentialSlot, Cx,
     DEFAULT_COMMAND_WAIT_MS, Engine, EngineUnknownOutcome, Event, Fill, FillFinancials,
@@ -108,6 +106,8 @@ pub use engine::{
     UnknownOutcomeTelemetry, Venue, VenueAction, WebSocketCommit, WebSocketHandoff, WebSocketWrite,
     WebSocketWriteBinding, unsupported_venue_action,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use engine::{AuthorityGuard, CommandAuthority};
 pub use error::{
     BuilderAuthorization, BuilderAuthorizationReason, ErrorCause, ErrorKind, Outcome, Partial,
     VenueError,

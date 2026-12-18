@@ -27,8 +27,6 @@ struct State {
     provider: Option<safe_cex_engine::signing::Provider>,
     aliases: Option<Aliases>,
     active: usize,
-    /// Bumped by every change of signer, so an authority taken earlier sees the change.
-    generation: u64,
 }
 struct Lease(Arc<Mutex<State>>);
 impl Drop for Lease {
@@ -70,7 +68,6 @@ impl AccountSigner {
                 provider: provider.clone(),
                 aliases: None,
                 active: 0,
-                generation: 0,
             })),
             original: provider,
             identities,
@@ -94,8 +91,10 @@ impl AccountSigner {
     pub(super) fn clear_label_poison(&self) {
         self.resident.clear_poison();
     }
-    /// The authority a resident's command signs and sends under (TEAL-872): true only while
-    /// this resident key is still the account's signer, in the generation it was taken in.
+    /// The authority a resident's command signs and sends under (TEAL-872). Each guard is a
+    /// signing lease taken under the signer lock while the resident key can still sign. Every
+    /// change of signer (`return_to_browser`) revokes that key under the same lock and refuses
+    /// `Busy` while a lease is held, so none lands between check and use.
     #[cfg_attr(
         not(test),
         expect(
@@ -104,19 +103,17 @@ impl AccountSigner {
         )
     )]
     pub(crate) fn resident_authority(&self) -> Option<safe_cex_engine::CommandAuthority> {
-        let state = self.state.lock().unwrap();
         let resident = Arc::downgrade(self.resident.lock().unwrap().as_ref()?);
-        let generation = state.generation;
-        drop(state);
         let state = Arc::downgrade(&self.state);
         Some(Arc::new(move || {
-            state.upgrade().is_some_and(|state| {
-                state
-                    .lock()
-                    .is_ok_and(|state| state.generation == generation)
-            }) && resident
-                .upgrade()
-                .is_some_and(|resident| resident.available())
+            let state = state.upgrade()?;
+            let mut held = state.lock().ok()?;
+            if !resident.upgrade()?.available() {
+                return None;
+            }
+            held.active += 1;
+            drop(held);
+            Some(Box::new(Lease(state)) as safe_cex_engine::AuthorityGuard)
         }))
     }
     pub(super) fn resident(&self) -> Option<Arc<ResidentCopy>> {
@@ -274,7 +271,6 @@ impl AccountSigner {
         }
         state.provider = Some(provider);
         state.aliases = Some(aliases);
-        state.generation += 1;
         *owner = Some(resident);
         Ok(true)
     }
@@ -303,7 +299,6 @@ impl AccountSigner {
         }
         state.provider = Some(original);
         state.aliases = None;
-        state.generation += 1;
         if let Some(resident) = owner.take() {
             resident.revoke();
         }
