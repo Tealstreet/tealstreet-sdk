@@ -181,11 +181,14 @@ restores it for the next one. Grouped and batched submits, modifies and a protec
 put-back still never resend; a grouped or batched submit answered `21104` stays Unknown.
 Only a definitive refusal ends `Rejected` with cause `STALE_NONCE` (an expected refusal,
 dropped by the engine on any other outcome) and asks the user to try again: a lone `21104`
-with no retry left, not rate-limited (405/429), with nothing earlier in the command
-acknowledged, and not otherwise unproven. The generic rules still make it Unknown on HTTP
-5xx, an empty venue message or a protective edit answered 408. A rate-limited
-answer, or one after an earlier acknowledged write (which may have landed), keeps the plain
-wording and outcome. The journal keeps the venue's own code and text either way.
+with no retry left (a modify has none), not rate-limited (405/429), with nothing earlier in
+the command acknowledged, and not otherwise unproven. The generic rules still make it
+Unknown on HTTP 5xx, an empty venue message, or a protective edit's cancel or replacement
+answered 405, 408 or 429; an Unknown after an earlier nonce refusal in the same command
+presents the "We couldn’t confirm this change" guidance. A non-protective rate-limited
+answer keeps the plain wording with the rate-limit note and is `Rejected` (`RateLimited`);
+one after an earlier acknowledged write (which may have landed) keeps the plain wording and
+outcome. The journal keeps the venue's own code and text either way.
 
 ## Cancel ids (TEAL-303)
 
