@@ -5487,3 +5487,23 @@ rounds up to a KiB.
 | --- | ---: | ---: | ---: | ---: |
 | BloFin | 2468130 | 2478080 | 2479104 | 10974 |
 | combined | 19932296 | 19942400 | 19943424 | 11128 |
+
+## 2026-12-18 — TEAL-755 reserves after REST census fixes (#4397)
+
+Rust SDK run 50207419372 at PR head `09844b3c041b9bce60aa4ff85a19488216a7f3f2`
+measured the BloFin family at 2,477,415 B in the
+[family job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50207419372/job/154844477319),
+1,689 B under its cap, and combined at 19,941,625 B with SHA-256
+`80363bfd00d8a0a842d2ecd2a3530ffb95a7cbace4498f404a8b4af0ffff6674` in the
+[combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50207419372/job/154844476638)
+and
+[replay combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50207419372/job/154844476707)
+jobs. The growth over 9d4f229 (BloFin +9,285 B, combined +9,329 B) covers
+attachment price decoding that tells blank, omitted and malformed apart, the
+explicit empty attachment list, and retained-leg execution prices. Rule 17
+adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2477415 | 2479104 | 2488320 | 10905 |
+| combined | 19941625 | 19943424 | 19952640 | 11015 |
