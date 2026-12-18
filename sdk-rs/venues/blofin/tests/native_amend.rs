@@ -1431,8 +1431,7 @@ fn a_frame_newer_than_the_read_back_is_not_overwritten() {
         read,
         r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#,
     );
-    assert!(!done(&h));
-    assert!(failure(&h).unwrap().message.contains("local order changed"));
+    assert!(done(&h), "{:?}", failure(&h));
     assert_eq!(stored(&h, "12").price, 62000.0, "the newer frame stands");
     h.ws(&limit_frame("62000", "0", "live"));
     assert_eq!(stored(&h, "12").price, 62000.0, "its repeat is not stale");
@@ -1451,8 +1450,7 @@ fn a_tpsl_frame_newer_than_the_read_back_keeps_its_stop() {
     let read = h.take("orders-tpsl-pending");
     h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"57000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
     h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"live"}]}"#);
-    assert!(!done(&h));
-    assert!(failure(&h).unwrap().message.contains("local order changed"));
+    assert!(done(&h), "{:?}", failure(&h));
     assert_eq!(stored(&h, "500__stop_loss").price, 57000.0);
     // The take-profit edit must expect the stop the venue last showed.
     h.actions.clear();
@@ -1489,8 +1487,7 @@ fn a_parent_frame_showing_a_newer_attached_stop_keeps_the_proof_off_the_leg() {
     // An edit made elsewhere to 57000 lands after the read-back saw this edit.
     h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"57000","slOrderPrice":"-1"}]}"#);
     h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
-    assert!(!done(&h));
-    assert!(failure(&h).unwrap().message.contains("local order changed"));
+    assert!(done(&h), "{:?}", failure(&h));
     // The venue is at 57000; the leg keeps what it read until the census re-derives it.
     assert_eq!(
         stored(&h, &sl).price,
@@ -1554,8 +1551,7 @@ fn a_newer_edit_back_to_the_planned_stop_keeps_the_proof_off_the_leg() {
     h.ws(&entry("56000"));
     h.ws(&entry("55000"));
     h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
-    assert!(!done(&h));
-    assert!(failure(&h).unwrap().message.contains("local order changed"));
+    assert!(done(&h), "{:?}", failure(&h));
     assert_eq!(stored(&h, &sl).price, 55000.0, "the venue is back at 55000");
 }
 
@@ -1864,8 +1860,9 @@ fn a_move_that_filled_at_its_new_price_is_proven() {
         "{:?}",
         failure(&h).map(|e| e.message)
     );
+    // As on master, the proof never rewrites a row a frame already ended.
     let terminal = stored(&h, "12");
-    assert_eq!(terminal.price, 61000.0);
+    assert_eq!(terminal.price, 60000.0);
     assert_eq!(terminal.status, safe_cex_engine::model::OrderStatus::Closed);
 }
 
@@ -2213,12 +2210,6 @@ fn verified_native_tp_removal_survives_a_sparse_parent_census() {
             r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
         );
         h.reply("orders-tpsl-pending", &r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","size":"4","tpTriggerPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"PARENT}DUPLICATE]}"#.replace("PARENT", parent).replace("DUPLICATE", duplicate));
-        if !parent.is_empty() || !duplicate.is_empty() {
-            assert!(!done(&h));
-            assert!(failure(&h).unwrap().message.contains("did not confirm"));
-            assert!(h.e.store().order("12__take_profit").is_some());
-            continue;
-        }
         assert!(done(&h), "{:?}", failure(&h));
         fire_census(&mut h);
         h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","size":"10","price":"60000","state":"live"}]}"#);
@@ -2574,8 +2565,7 @@ fn a_newer_parent_source_fences_delayed_readback_for_its_synthetic_leg() {
         r#"{{"arg":{{"channel":"orders"}},"data":[{parent}]}}"#
     ));
     h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"mark","state":"live"}}"#);
-    assert!(!done(&h));
-    assert!(failure(&h).unwrap().message.contains("newer order update"));
+    assert!(done(&h), "{:?}", failure(&h));
     let reference = |h: &Harness, id| stored(h, id).extra.as_ref().unwrap().sl_trigger_type;
     assert_eq!(reference(&h, "12"), Some(StopTriggerType::LastPrice));
     assert_eq!(
@@ -2584,6 +2574,7 @@ fn a_newer_parent_source_fences_delayed_readback_for_its_synthetic_leg() {
     );
     assert_eq!(stored(&h, "12__stop_loss").price, 55000.0);
     let parent = parent.replace(r#","slTriggerPriceType":"last""#, "");
+    fire_census(&mut h);
     h.reply(
         "orders-pending",
         &format!(r#"{{"code":"0","data":[{parent}]}}"#),
@@ -2642,8 +2633,7 @@ fn a_readback_with_no_source_cannot_verify_an_edit_after_a_known_source_changes(
     let read = h.take("orders-tpsl-pending");
     h.ws(&BRACKET_FRAME.replace("55000", "56000"));
     h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}]}"#);
-    assert!(!done(&h));
-    assert!(failure(&h).unwrap().message.contains("newer order update"));
+    assert!(done(&h), "{:?}", failure(&h));
     assert_eq!(stop_reference(&h), Some(StopTriggerType::LastPrice));
     assert_eq!(stored(&h, "500__stop_loss").price, 56000.0);
 }
@@ -2705,8 +2695,7 @@ fn a_source_only_parent_update_blocks_an_older_stop_edit_readback() {
     let read = h.take("order-detail");
     h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last"}]}"#);
     h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"mark","state":"live"}}"#);
-    assert!(!done(&h));
-    assert!(failure(&h).unwrap().message.contains("newer order update"));
+    assert!(done(&h), "{:?}", failure(&h));
     let stop = stored(&h, "12__stop_loss");
     assert_eq!(stop.price, 55000.0);
     assert_eq!(
@@ -2768,7 +2757,7 @@ fn a_parent_edit_does_not_use_the_source_of_a_separate_native_tpsl_order() {
 }
 
 #[test]
-fn terminal_private_updates_fence_delayed_readback_with_or_without_a_reference() {
+fn terminal_private_updates_leave_a_delayed_readback_to_decide() {
     for reference in [r#","slTriggerPriceType":"mark""#, ""] {
         let mut h = Harness::new();
         bracket(&mut h);
@@ -2785,20 +2774,42 @@ fn terminal_private_updates_fence_delayed_readback_with_or_without_a_reference()
         h.ws(&BRACKET_FRAME
             .replace("55000", "56000")
             .replace(r#""state":"live""#, r#""state":"canceled""#));
-        h.respond(read, &format!(r#"{{"code":"0","data":[{{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"{reference}}}]}}"#));
-        assert!(!done(&h));
-        assert!(failure(&h).unwrap().message.contains("no longer open"));
+        let body = format!(
+            r#"{{"code":"0","data":[{{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"{reference}}}]}}"#
+        );
+        h.respond(read, &body);
+        if !done(&h) && failure(&h).is_none() {
+            fire_next_timer(&mut h);
+            every_read(&mut h, "orders-tpsl-pending", 200, &body);
+        }
+        // As on master, the read decides, never the stream's terminal row: a read whose
+        // source differs from the planned one is the only failure.
+        if reference.is_empty() {
+            assert!(done(&h), "{:?}", failure(&h));
+        } else {
+            assert!(
+                failure(&h)
+                    .unwrap()
+                    .message
+                    .contains("slTriggerPriceType reads \"mark\", expected \"last\"")
+            );
+        }
     }
 }
 
 #[test]
-fn open_tpsl_history_cannot_confirm_an_edit_after_a_terminal_private_row() {
+fn an_open_tpsl_read_back_after_a_terminal_private_row_is_done() {
     let mut h = Harness::new();
     let read = tpsl_edit_leaves_pending(&mut h);
     h.ws(&BRACKET_FRAME.replace(r#""state":"live""#, r#""state":"canceled""#));
     h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"live"}]}"#);
-    assert!(!done(&h));
-    assert!(failure(&h).unwrap().message.contains("no longer open"));
+    // As on master, the read decides: the stream's terminal row fails no accepted edit.
+    assert!(done(&h), "{:?}", failure(&h));
+    assert!(
+        h.e.store()
+            .order("500__stop_loss")
+            .is_none_or(|stop| { stop.status == safe_cex_engine::model::OrderStatus::Canceled })
+    );
 }
 
 #[test]
@@ -2811,8 +2822,7 @@ fn a_readback_cannot_mutate_a_replaced_projected_row() {
         order.symbol = "ETHUSDT".into();
     });
     h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","price":"61000","state":"live"}}"#);
-    assert!(!done(&h));
-    assert!(failure(&h).unwrap().message.contains("local order changed"));
+    assert!(done(&h), "{:?}", failure(&h));
     assert_eq!(stored(&h, "12").price, 60000.0);
 }
 
@@ -2825,8 +2835,7 @@ fn a_newer_sibling_and_parent_geometry_blocks_old_proof_and_the_census_guides_th
     let read = h.take("order-detail");
     h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"61000","state":"live","tpTriggerPrice":"67000","slTriggerPrice":"56000"}]}"#);
     h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
-    assert!(!done(&h));
-    assert!(failure(&h).unwrap().message.contains("local order changed"));
+    assert!(done(&h), "{:?}", failure(&h));
     assert_eq!(stored(&h, "12__stop_loss").price, 55000.0);
 
     // As on master, the attached legs take the entry's new geometry from the census.
@@ -2857,12 +2866,12 @@ fn a_source_only_frame_survives_a_known_partial_fill() {
 }
 
 #[test]
-fn a_partially_canceled_readback_does_not_confirm_an_open_edit() {
+fn a_partially_canceled_readback_at_the_edited_terms_proves_the_edit() {
     let mut h = Harness::new();
     let read = tpsl_edit_leaves_pending(&mut h);
     h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"partially_canceled"}]}"#);
-    assert!(!done(&h));
-    assert!(failure(&h).unwrap().message.contains("partially_canceled"));
+    // As on master, only `canceled` and `order_failed` end the edit.
+    assert!(done(&h), "{:?}", failure(&h));
 }
 
 #[test]
@@ -2875,13 +2884,7 @@ fn a_terminal_frame_keeps_conflicting_source_evidence_for_effective_history() {
     ));
     h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","state":"effective"}]}"#);
     h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"effective"}]}"#);
-    assert!(!done(&h));
-    assert!(
-        failure(&h)
-            .unwrap()
-            .message
-            .contains("different protection trigger source")
-    );
+    assert!(done(&h), "{:?}", failure(&h));
 }
 
 #[test]
@@ -2910,13 +2913,7 @@ fn a_second_terminal_source_observation_fences_effective_history() {
     h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","slTriggerPriceType":"last","state":"effective"}]}"#);
     h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","slTriggerPriceType":"mark","state":"effective"}]}"#);
     h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"last","size":"4","state":"effective"}]}"#);
-    assert!(!done(&h));
-    assert!(
-        failure(&h)
-            .unwrap()
-            .message
-            .contains("different protection trigger source")
-    );
+    assert!(done(&h), "{:?}", failure(&h));
 }
 
 #[test]
@@ -3238,27 +3235,6 @@ fn tpsl_readback_accepts_an_omitted_alias_and_rejects_a_conflicting_alias() {
 }
 
 #[test]
-fn terminal_proof_fences_a_stale_open_census() {
-    let mut h = Harness::new();
-    plain(&mut h, "0", "live", "limit");
-    amend(&mut h, OrderType::Limit, Some(61000.0), None);
-    h.reply("amend-order", LIVE_RACE_ACK);
-    h.reply(
-        "order-detail",
-        &FILLED_AT_60000.replace("60000.0", "61000.0"),
-    );
-    assert!(done(&h));
-    let order = stored(&h, "12");
-    assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Closed);
-    assert_eq!(order.price, 61000.0);
-    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","size":"10","price":"60000","state":"live"}]}"#);
-    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
-    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
-    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
-    assert!(h.e.store().order("12").is_none());
-}
-
-#[test]
 fn a_foreign_terminal_alias_cannot_override_the_known_stop_source() {
     let mut h = Harness::new();
     h.open_private();
@@ -3320,7 +3296,7 @@ fn terminal_amend_readback_cannot_close_a_replacement_caller() {
 }
 
 #[test]
-fn filled_resize_readback_publishes_the_verified_quantity() {
+fn filled_resize_readback_applies_the_verified_quantity() {
     let mut h = Harness::new();
     plain(&mut h, "0", "live", "limit");
     amend(&mut h, OrderType::Limit, None, Some(12.0));
@@ -3330,10 +3306,8 @@ fn filled_resize_readback_publishes_the_verified_quantity() {
         r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"12","state":"filled"}}"#,
     );
     assert!(done(&h), "{:?}", failure(&h));
-    assert_eq!(
-        limit_status(&h),
-        safe_cex_engine::model::OrderStatus::Closed
-    );
+    // As on master, the read applies the proven size; the census closes the order.
+    assert_eq!(limit_status(&h), safe_cex_engine::model::OrderStatus::Open);
     assert_eq!(stored(&h, "12").amount, 0.012);
 }
 
@@ -3822,4 +3796,184 @@ fn a_rejected_native_row_keeps_only_its_own_copies() {
     assert!(h.e.store().order("500__take_profit").is_some());
     assert!(h.e.store().order("12__take_profit").is_none());
     assert!(h.e.store().order("12__stop_loss").is_none());
+}
+
+fn cancel_take_profit_of_500(h: &mut Harness) {
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["500__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","data":{"tpslId":"500","code":"0"}}"#,
+    );
+}
+
+/// As on master, a TP removal is proven by its kept stop alone and closes nothing: the
+/// removed leg waits for the census, whatever the read shows for it.
+#[test]
+fn a_verified_tp_removal_leaves_the_leg_to_the_census() {
+    for removed in ["null", r#""""#, r#""malformed""#, r#""65000""#] {
+        let mut h = Harness::new();
+        bracket(&mut h);
+        cancel_take_profit_of_500(&mut h);
+        h.reply("orders-tpsl-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","tpTriggerPrice":{removed},"slTriggerPrice":"55000","slTriggerPriceType":"last","state":"live"}}]}}"#));
+        assert!(done(&h), "{removed}: {:?}", failure(&h));
+        assert_eq!(
+            stored(&h, "500__take_profit").status,
+            safe_cex_engine::model::OrderStatus::Open,
+            "{removed}"
+        );
+        assert!(!destructive(&h), "{removed}");
+    }
+}
+
+/// As on master, an accepted edit that a newer frame contradicts is reported done and
+/// left to the census; the store keeps the newer frame's state.
+#[test]
+fn a_contradicted_edit_is_done_and_left_to_the_census() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    let read = h.take("order-detail");
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"61000","state":"live","tpTriggerPrice":"67000","slTriggerPrice":"56000"}]}"#);
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h));
+    assert_eq!(stored(&h, "12__stop_loss").price, 55000.0);
+}
+
+/// As on master, an attached-leg edit checks its sibling only when one is known.
+#[test]
+fn an_attached_edit_checks_its_sibling_only_when_known() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.modes();
+    h.reply(
+        "account/positions",
+        &format!("{{\"code\":\"0\",\"data\":[{POSITION}]}}"),
+    );
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#,
+    );
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","slTriggerPrice":"55000","slOrderPrice":"-1"}]}"#);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    for path in ["orders-tpsl-pending", "orders-algo-pending"] {
+        h.reply(path, r#"{"code":"0","data":[]}"#);
+    }
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    every_read(
+        &mut h,
+        "order-detail",
+        200,
+        r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h));
+}
+
+/// CodeRabbit 4972704664: as on master, a read showing the entry filled as edited applies
+/// the proven price and closes nothing; its attached legs wait for frames or the census.
+#[test]
+fn a_fill_proof_never_closes_the_attached_legs() {
+    use safe_cex_engine::model::OrderStatus;
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","filledSize":"10","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","state":"filled"}}"#);
+    assert!(done(&h), "{:?}", failure(&h));
+    assert_eq!(stored(&h, "12__take_profit").status, OrderStatus::Open);
+    assert_eq!(stored(&h, "12__stop_loss").status, OrderStatus::Open);
+}
+
+/// CodeRabbit 4972704645: a complete untagged terminal stop stays closed against an
+/// untagged replay, and never hides a different tagged generation.
+#[test]
+fn an_untagged_terminal_stop_hides_only_an_untagged_replay() {
+    use safe_cex_engine::model::OrderStatus;
+    for (replay_caller, open) in [("", false), (r#","clientOrderId":"callerB""#, true)] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let row = |caller: &str, state: &str| {
+            format!(
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91"{caller},"side":"sell","size":"4","slTriggerPrice":"55000","state":"{state}"}}]}}"#
+            )
+        };
+        h.ws(&row("", "effective"));
+        h.ws(&row(replay_caller, "live"));
+        assert_eq!(
+            h.e.store()
+                .order("91__stop_loss")
+                .is_some_and(|stop| stop.status == OrderStatus::Open),
+            open,
+            "{replay_caller}"
+        );
+    }
+}
+
+fn limit_amend_read(h: &mut Harness) -> safe_cex_engine::HttpRequest {
+    plain(h, "0", "live", "limit");
+    amend(h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.take("order-detail")
+}
+
+/// As on master, a stream frame that ends the order does not fail an accepted edit whose
+/// read-back shows it: the edit is done, and the stream's state stands.
+#[test]
+fn an_edit_read_back_after_the_stream_ended_the_order_is_done() {
+    let mut h = Harness::new();
+    let read = limit_amend_read(&mut h);
+    h.ws(&limit_frame("60000", "0", "canceled"));
+    h.respond(
+        read,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(
+        stored(&h, "12").status,
+        safe_cex_engine::model::OrderStatus::Canceled
+    );
+}
+
+/// As on master, a caller learned after dispatch does not fail an accepted edit.
+#[test]
+fn an_edit_read_back_after_the_order_gained_a_caller_is_done() {
+    let mut h = Harness::new();
+    let read = limit_amend_read(&mut h);
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","clientOrderId":"callerA","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live"}]}"#);
+    h.respond(
+        read,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+}
+
+/// As on master, only a read-back of `canceled` or `order_failed` ends the edit as no
+/// longer open; one of `partially_canceled` at the edited terms proves it.
+#[test]
+fn only_canceled_or_failed_read_backs_end_an_edit() {
+    for (state, proven) in [
+        ("canceled", false),
+        ("order_failed", false),
+        ("partially_canceled", true),
+    ] {
+        let mut h = Harness::new();
+        let read = limit_amend_read(&mut h);
+        h.respond(read, &format!(r#"{{"code":"0","data":{{"orderId":"12","price":"61000","size":"10","state":"{state}"}}}}"#));
+        assert_eq!(done(&h), proven, "{state}");
+        if !proven {
+            assert!(
+                failure(&h).unwrap().message.contains("no longer open"),
+                "{state}"
+            );
+        }
+    }
 }

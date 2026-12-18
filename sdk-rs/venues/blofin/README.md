@@ -92,10 +92,12 @@ on the orders channel (`amendResult` -1); order-detail reads the order `filled` 
 old price (live 2026-12-16 on BTC-USDT, Sentry ETG). That read is final: it is not read
 again and reports that the order filled before the edit applied, kind Rejected, with
 the accepted write kept in the journal. An order that filled at its new price proves the
-edit. Only the edited price or size may read otherwise: an entry whose attached
+edit; as on master, the proof applies only the edited row's price or size and closes
+nothing, and the census it asks for at once closes the order and its legs. Only the edited price or size may read otherwise: an entry whose attached
 legs, execution prices or trigger references read otherwise than stored stays an
 unconfirmed edit to check, filled or not. An attached leg's edit reads its entry, and the entry filling is not the leg
-filling: that read stays an unconfirmed edit to check. The orders channel can also push a transient row showing the new price on the
+filling: that read stays an unconfirmed edit to check. As on master, it checks the other leg's
+trigger only when the stored order has one. The orders channel can also push a transient row showing the new price on the
 filled order before the `-1` row, so a frame is never taken as proof of an edit.
 
 An in-place edit whose read-back matches completes with the edited order's id, which
@@ -108,7 +110,9 @@ the edited tpsl order or entry, which the next edit's read-back compares against
 (TEAL-216). With the private socket down no frame follows and no census runs, so
 nothing else would. Only a row or source still reading what it read when the edit
 was planned moves: a frame that changed it meanwhile, such as an edit made
-elsewhere landing before the read-back is handled, is newer than the proof. BloFin frames carry no edit sequence: until a frame shows the
+elsewhere landing before the read-back is handled, is newer than the proof. As on master,
+such an edit is still reported done: only the store keeps the newer frame's state, since a
+failure would invite a retry. BloFin frames carry no edit sequence: until a frame shows the
 latest edit, a frame still reading a (price, amount) the row held before any
 unreconciled proven edit is stale. It changes no price, size or source and only
 advances fill progress. A frame showing the edit, or any other pair, clears the
@@ -135,9 +139,11 @@ cannot preserve the stop.
 Order snapshots and private stream rows publish venue-reported sources. A private
 update inherits no leg or field from an earlier row and removes no leg: only the
 census removes one (see Protection updates). A protective edit copies verified
-sources into the store. Newer conflicting observations or stale open readback after
-a terminal update leave the edit unconfirmed and refresh the census. A terminal
-readback with the edited terms can still prove the edit. See [BloFin's trading
+sources into the store; newer conflicting observations keep the proof out of the store
+but the edit is reported done. As on master, only a read-back of `canceled` or
+`order_failed` reports the order no longer open: a stream frame that ended the order,
+or named a caller after dispatch, never fails an accepted edit. A terminal readback
+with the edited terms can still prove the edit. See [BloFin's trading
 API](https://docs.blofin.com/index.html#trading).
 
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
@@ -153,7 +159,8 @@ overshoot: amount 6 with those bounds yields `[3,3,1]`.
 
 `WritePlan` reports per-element outcomes without selecting execution policy.
 The existing native amendment fast path retains its cancel/re-place fallback
-for a surviving TP/SL sibling after a definite refusal or failed verification.
+for a surviving TP/SL sibling after a definite refusal. An accepted removal its read
+cannot prove is reported unconfirmed and never releases that cancel (fail-closed).
 Fallback steps are registered in the same journal, while unused branches remain
 notSent. Master's original-order protective put-back requires a proven refusal
 and no accepted replacement IDs: protective put-back kept per Sam's decision,
@@ -293,12 +300,14 @@ follows its own row. A working census row that maps to no order keeps the stored
 copies its own ids name and leaves its market unproven. A row without its margin
 mode or position side records them as missing, so a replacement that needs them is
 refused before anything is sent. A conditional row without its order type and a
-positive trigger maps to nothing. A live ordinary row whose size reads 0 (omitted,
+positive trigger maps to nothing. A complete terminal TP/SL row seen first keeps a
+delayed live replay closed: a tagged one for its own caller, an untagged one only for
+an untagged replay, never another tagged generation. A live ordinary row whose size reads 0 (omitted,
 null, blank or malformed text) maps to nothing either, so the known order stays. A
 native TP/SL size that reads 0 is whole-position protection.
 
-Removing one leg in place requires live readback at the expected surviving
-size. A definite native refusal permits cancel-and-replace only while the
+Removing one leg in place is proven, as on master, by the kept leg still reading a
+positive trigger; nothing is closed, and the removed leg waits for the census. A definite native refusal permits cancel-and-replace only while the
 surviving leg still matches the planned size and protection source at HTTP
 release. Each explicitly confirmed cancel restores its surviving leg before the next
 chunk. A partial cancel or failed restoration drains only the remaining

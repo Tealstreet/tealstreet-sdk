@@ -68,6 +68,9 @@ struct RowIdentity<'a> {
     algo_id: Option<Str<'a>>,
 }
 
+/// The caller of a terminal seen without one: it hides only an untagged copy.
+const UNTAGGED: &str = "";
+
 #[derive(Clone, Default)]
 pub struct Source {
     execution_baseline: (f64, Option<f64>),
@@ -314,6 +317,8 @@ pub(crate) struct Account {
     pub(crate) source_written: HashMap<String, u64>,
     fills: HashMap<String, ExecutionPrefix>,
     fill_order: VecDeque<String>,
+    /// Terminal identities by caller: `None` ends every caller, and [`UNTAGGED`] only
+    /// an untagged copy.
     terminal: HashSet<(String, u8, String, Option<String>)>,
     terminal_order: VecDeque<(String, u8, String, Option<String>)>,
     tick: Option<TimerId>,
@@ -367,14 +372,20 @@ impl Account {
         {
             return;
         }
-        let key = order_execution_key(observed);
-        if self.fills.contains_key(&key) {
+        self.adopt_untagged_prefix(
+            &order_execution_key(previous),
+            &order_execution_key(observed),
+        );
+    }
+
+    /// A first caller takes the order's untagged progress, which never runs backwards.
+    fn adopt_untagged_prefix(&mut self, untagged: &str, key: &str) {
+        if self.fills.contains_key(key) {
             return;
         }
-        let untagged = order_execution_key(previous);
-        if let Some(prefix) = self.fills.remove(&untagged) {
-            self.fill_order.retain(|stored| *stored != untagged);
-            self.store_execution_record(&key, prefix);
+        if let Some(prefix) = self.fills.remove(untagged) {
+            self.fill_order.retain(|stored| stored != untagged);
+            self.store_execution_record(key, prefix);
         }
     }
 
@@ -437,10 +448,6 @@ impl Account {
     pub(crate) fn terminal_contains(&self, instrument: &str, family: u8, id: &str) -> bool {
         self.terminal
             .contains(&(instrument.to_owned(), family, id.to_owned(), None))
-    }
-
-    fn remember_terminal(&mut self, instrument: &str, family: u8, id: &str) {
-        self.remember_canceled_identity(instrument, family, id, None);
     }
 
     pub(crate) fn remember_canceled_identity(
@@ -799,9 +806,6 @@ impl Blofin {
                 let _ = cx.fail_context(read.context(), error);
             }
         }
-    }
-    pub(crate) fn remember_terminal(&mut self, instrument: &str, family: u8, id: &str) {
-        self.account.remember_terminal(instrument, family, id);
     }
 
     fn order_terminal(&self, store: &safe_cex_engine::Store, order: &Order) -> bool {
@@ -2594,9 +2598,9 @@ impl Blofin {
                                                 *instrument == source.inst_id
                                                     && *family == terminal_family(order)
                                                     && *id == order.id
-                                                    && caller
-                                                        .as_ref()
-                                                        .is_some_and(|caller| caller != current)
+                                                    && caller.as_ref().is_some_and(|caller| {
+                                                        caller != UNTAGGED && caller != current
+                                                    })
                                             },
                                         )
                                     })
@@ -2611,17 +2615,16 @@ impl Blofin {
                         if native && terminal && prior.is_none() {
                             self.account.source_writes += 1;
                             source.observe_references(None, self.account.source_writes);
-                            self.retain_terminal_amend_source(&source, None);
-                            // A complete owned terminal is remembered so a delayed live frame stays closed.
-                            if !row.client_order_id.is_empty() {
-                                for order in self.map_orders(cx, &row) {
-                                    self.account.remember_canceled_identity(
-                                        &source.inst_id,
-                                        terminal_family(&order),
-                                        &order.id,
-                                        order.client_order_id.as_deref(),
-                                    );
-                                }
+                            self.retain_terminal_amend_source(&source);
+                            // A complete terminal is remembered so a delayed live frame stays
+                            // closed; one without a caller hides only an untagged replay.
+                            for order in self.map_orders(cx, &row) {
+                                self.account.remember_canceled_identity(
+                                    &source.inst_id,
+                                    terminal_family(&order),
+                                    &order.id,
+                                    Some(order.client_order_id.as_deref().unwrap_or(UNTAGGED)),
+                                );
                             }
                             continue;
                         }
@@ -2705,7 +2708,7 @@ impl Blofin {
                                 prior.map(|(_, prior)| prior),
                                 self.account.source_writes,
                             );
-                            self.retain_terminal_amend_source(&source, None);
+                            self.retain_terminal_amend_source(&source);
                         }
                         let mut orders = self.map_orders(cx, &row);
                         if native {
@@ -2803,7 +2806,7 @@ impl Blofin {
                                     order.client_order_id.as_deref(),
                                 );
                                 if let Some(previous) = self.account.sources.remove(&order.id) {
-                                    self.retain_terminal_amend_source(&previous, Some(&order.id));
+                                    self.retain_terminal_amend_source(&previous);
                                 }
                                 self.account.source_written.remove(&order.id);
                                 // BloFin accepts a reduce-only order with nothing to reduce and then
@@ -3177,6 +3180,14 @@ impl Blofin {
         sources: &HashMap<String, Source>,
     ) {
         for order in rows {
+            if order.client_order_id.is_some()
+                && matches!(order.kind, OrderType::Limit | OrderType::Market)
+            {
+                self.account.adopt_untagged_prefix(
+                    &execution_key(&order.symbol, 0, &order.id, None),
+                    &order_execution_key(order),
+                );
+            }
             if matches!(order.kind, OrderType::Limit | OrderType::Market)
                 && let Some(source) = sources.get(&order.id)
                 && self
@@ -3228,14 +3239,15 @@ impl Blofin {
             if self.account.execution_baseline(&execution.key).is_none() {
                 // The bounded tracker may have evicted a queued order while
                 // seeding a large census. Never turn that eviction into a zero prefix.
+                // Only the census row of this order's own caller and instrument may seed it.
+                let same_order = rows.iter().any(|order| {
+                    order.id == execution.fill.order_id
+                        && order.symbol == execution.fill.symbol
+                        && order.client_order_id == execution.caller
+                        && matches!(order.kind, OrderType::Limit | OrderType::Market)
+                });
                 if let Some(source) = sources.get(&execution.fill.order_id).filter(|source| {
-                    execution.key
-                        == execution_key(
-                            &execution.fill.symbol,
-                            0,
-                            &execution.fill.order_id,
-                            execution.caller.as_deref(),
-                        )
+                    same_order
                         && cx
                             .store
                             .market(&execution.fill.symbol)

@@ -249,7 +249,6 @@ struct Job {
     /// Re-reads of an accepted native edit that did not yet read as edited.
     amend_reads: u8,
     terminal_amend_source: Option<Box<crate::account::Source>>,
-    terminal_amend_rows: Vec<String>,
     report: crate::unknown_telemetry::Report,
 }
 struct KeptProtection {
@@ -352,9 +351,6 @@ enum Effect {
         inst_id: String,
         tpsl_id: String,
         kept: OrderType,
-        survivor: Box<crate::account::Source>,
-        caller: Option<String>,
-        size: f64,
     },
     Verify(Target),
     /// A native in-place stop edit (amend-order, amend-tpsl or amend-algo): a
@@ -1052,7 +1048,6 @@ impl Job {
             verify_reads: 0,
             amend_reads: 0,
             terminal_amend_source: None,
-            terminal_amend_rows: Vec::new(),
             report: Default::default(),
         }
     }
@@ -2394,14 +2389,16 @@ impl Blofin {
                 body.new_tp_trigger_price = Some(num::format(trigger));
                 fields.push(("tpTriggerPrice", trigger));
             }
-            fields.push((
-                if sl {
-                    "tpTriggerPrice"
-                } else {
-                    "slTriggerPrice"
-                },
-                sibling(sl),
-            ));
+            if sibling(sl) > 0.0 {
+                fields.push((
+                    if sl {
+                        "tpTriggerPrice"
+                    } else {
+                        "slTriggerPrice"
+                    },
+                    sibling(sl),
+                ));
+            }
             rows.push(ProvenRow {
                 id: order.id.clone(),
                 observed: (order.price, order.amount),
@@ -2629,11 +2626,7 @@ impl Blofin {
         }
     }
 
-    pub(crate) fn retain_terminal_amend_source(
-        &mut self,
-        source: &crate::account::Source,
-        row_id: Option<&str>,
-    ) {
+    pub(crate) fn retain_terminal_amend_source(&mut self, source: &crate::account::Source) {
         if let Some(active) = self.trading.active.as_mut()
             && let Some(known) = active.job.terminal_amend_source.as_mut()
             && known.same_native_order(source)
@@ -2643,11 +2636,6 @@ impl Blofin {
                 known.algo_id.clone_from(&source.algo_id);
             }
             known.absorb_newer_references(source);
-            if let Some(id) = row_id
-                && !active.job.terminal_amend_rows.iter().any(|row| row == id)
-            {
-                active.job.terminal_amend_rows.push(id.to_owned());
-            }
         }
     }
 
@@ -2690,7 +2678,7 @@ impl Blofin {
         cx: &mut Cx<'_, Pending>,
         check: &AmendCheck,
         [tp, sl]: [Option<StopTriggerType>; 2],
-    ) -> bool {
+    ) {
         if !self
             .account
             .sources
@@ -2704,7 +2692,7 @@ impl Blofin {
                     .is_some_and(|source| check.names_source(source))
             })
         {
-            return false;
+            return;
         }
         let changed = |before: f64, after: f64| {
             (!crate::account::near(before, after)).then_some((before, after))
@@ -2714,7 +2702,7 @@ impl Blofin {
         {
             let id = &check.key.1;
             let Some(parent) = cx.store.order(id) else {
-                return false;
+                return;
             };
             let Some(source) = self
                 .account
@@ -2722,14 +2710,14 @@ impl Blofin {
                 .get(id)
                 .filter(|source| check.names_source(source))
             else {
-                return false;
+                return;
             };
             let Some(market) = cx
                 .store
                 .market(&parent.symbol)
                 .filter(|market| market.id == check.inst_id)
             else {
-                return false;
+                return;
             };
             if parent.status != OrderStatus::Open
                 || parent.filled != 0.0
@@ -2741,15 +2729,14 @@ impl Blofin {
                             .as_ref()
                             .and_then(|extra| extra.remaining_native)
                             .unwrap_or(parent.amount / market.contract_size.unwrap_or(1.0)),
-                        // A frame without the sibling leg leaves it to the census.
-                        "tpTriggerPrice" if sl && source.tp > 0.0 => source.tp,
-                        "slTriggerPrice" if !sl && source.sl > 0.0 => source.sl,
+                        "tpTriggerPrice" if sl => source.tp,
+                        "slTriggerPrice" if !sl => source.sl,
                         _ => return false,
                     };
                     changed(actual, *expected).is_some()
                 })
             {
-                return false;
+                return;
             }
         }
         // An attached leg row sees no frame of its own: its entry's frame moves only the
@@ -2764,13 +2751,11 @@ impl Blofin {
                     .source_written
                     .get(store_id)
                     .is_some_and(|&seq| seq > check.planned);
-                // A source reading the leg as 0 has not shown it: the census decides.
                 named
-                    && slot > 0.0
                     && changed(slot, trigger).is_some()
                     && (written || changed(slot, observed).is_some())
             }) {
-                return false;
+                return;
             }
         }
         if check.rows.iter().any(|row| {
@@ -2788,7 +2773,7 @@ impl Blofin {
                     ))
             })
         }) {
-            return false;
+            return;
         }
         let now = cx.now;
         for row in &check.rows {
@@ -2862,71 +2847,7 @@ impl Blofin {
             }
         }
         cx.store.invalidate_order_snapshots();
-        true
     }
-    fn publish_terminal_amend(
-        &mut self,
-        cx: &mut Cx<'_, Pending>,
-        check: &AmendCheck,
-        terminal_rows: &[String],
-    ) {
-        let ids: Vec<_> = self
-            .account
-            .sources
-            .iter()
-            .filter(|(_, source)| check.names_source(source))
-            .filter_map(|(id, _)| {
-                let order = cx.store.order(id)?;
-                (cx.store.market(&order.symbol)?.id == check.inst_id).then(|| id.clone())
-            })
-            .collect();
-        for row in &check.rows {
-            if terminal_rows.contains(&row.id)
-                && !self.account.sources.contains_key(&row.id)
-                && cx.store.order(&row.id).is_some_and(|order| {
-                    order.status == OrderStatus::Closed
-                        && cx
-                            .store
-                            .market(&order.symbol)
-                            .is_some_and(|market| market.id == check.inst_id)
-                })
-            {
-                cx.store
-                    .update_order(&row.id, |order| order.price = row.price);
-            }
-        }
-        for id in ids {
-            let family = match check.key.0 {
-                "tpslId" => 1,
-                "algoId" => 2,
-                _ => 0,
-            };
-            self.remember_terminal(&check.inst_id, family, &id);
-            self.account.amend_fences.remove(&id);
-            self.account.source_written.remove(&id);
-            self.account.sources.remove(&id);
-            cx.store.update_order(&id, |order| {
-                if !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
-                    if let Some(proven) = check.rows.iter().find(|row| row.id == id) {
-                        order.price = proven.price;
-                        if let Some((amount, total, contract)) = proven.size {
-                            order.amount = amount;
-                            order.remaining = account::clean((amount - order.filled).max(0.0));
-                            let extra = order.extra.get_or_insert_with(OrderExtra::default);
-                            let filled = extra
-                                .filled_in_placement_units
-                                .unwrap_or(order.filled / contract);
-                            extra.remaining_native =
-                                Some(account::clean((total - filled).max(0.0)));
-                        }
-                    }
-                    order.status = OrderStatus::Closed;
-                    order.last_update = cx.now;
-                }
-            });
-        }
-    }
-
     /// An amend-tpsl that removes one leg of a two-leg tpsl order, when that is the whole cancel.
     fn single_leg_amend(
         &self,
@@ -2954,19 +2875,6 @@ impl Blofin {
         }
         // BloFin: a trigger price of 0 removes that leg.
         let removing_tp = leg == OrderType::TakeProfit;
-        let suffix = if removing_tp {
-            "stop_loss"
-        } else {
-            "take_profit"
-        };
-        let survivor_id = format!("{}__{suffix}", target.id);
-        let survivor = self.account.sources.get(&survivor_id)?;
-        let size = cx
-            .store
-            .order(&survivor_id)?
-            .extra
-            .as_ref()?
-            .remaining_native?;
         let body = Amend {
             inst_id: &target.inst_id,
             tpsl_id: &target.id,
@@ -2999,9 +2907,6 @@ impl Blofin {
             effect: Effect::VerifyTpsl {
                 inst_id: target.inst_id.clone(),
                 tpsl_id: target.id.clone(),
-                survivor: Box::new(survivor.clone()),
-                caller: target.caller.clone(),
-                size,
                 kept: if removing_tp {
                     OrderType::StopLoss
                 } else {
@@ -4563,14 +4468,6 @@ impl Blofin {
             return self.end(cx, active, current, error);
         }
         if let Effect::VerifyAmend(check) = &request.step.effect {
-            let family = match check.key.0 {
-                "tpslId" => 1,
-                "algoId" => 2,
-                _ => 0,
-            };
-            let ended = |id| self.account.terminal_contains(&check.inst_id, family, id);
-            let ended_on_stream =
-                ended(&check.key.1) || check.rows.iter().any(|row| ended(&row.id));
             let algo_alias = if check.algo_alias.is_empty() && check.key.0 == "tpslId" {
                 self.account
                     .sources
@@ -4581,28 +4478,9 @@ impl Blofin {
             } else {
                 check.algo_alias.as_str()
             };
-            let caller_changed =
-                check
-                    .rows
-                    .iter()
-                    .map(|row| row.id.as_str())
-                    .chain(std::iter::once(check.order_id.as_str()))
-                    .chain(self.account.sources.iter().filter_map(|(id, source)| {
-                        check.names_source(source).then_some(id.as_str())
-                    }))
-                    .any(|id| {
-                        cx.store
-                            .order(id)
-                            .or_else(|| cx.store.lost_order(id))
-                            .is_some_and(|order| order.client_order_id != check.caller)
-                    });
-            let readback = if caller_changed {
-                Err(ReadBackFault::Differs(
-                    "the order caller changed after dispatch".into(),
-                ))
-            } else {
-                verify_amend(&response, check, ended_on_stream, algo_alias)
-            };
+            // As on master, only the read decides: a stream frame that ended the order or
+            // named a caller after dispatch never fails an accepted edit.
+            let readback = verify_amend(&response, check, algo_alias);
             // BloFin reports an amend's result on its orders channel (`amendResult`), so a
             // read straight after the ack can predate the edit (Sentry ETG): read it again.
             let again = !matches!(
@@ -4637,29 +4515,23 @@ impl Blofin {
                     }
                 };
             }
-            let readback = readback.and_then(|(references, terminal_proof)| {
-                if self.newer_amend_reference_conflict(
+            // As on master, an accepted edit a newer frame contradicts stays out of the
+            // store and is still reported done: a failure would invite a doubled retry.
+            let readback = readback.map(|(references, left_the_book)| {
+                if !self.newer_amend_reference_conflict(
                     check,
                     references,
                     active.job.terminal_amend_source.as_deref(),
                 ) {
-                    return Err(ReadBackFault::Differs(
-                        "a newer order update reports a different protection trigger source".into(),
-                    ));
+                    self.apply_proven_amend(cx, check, references);
                 }
-                if !terminal_proof && !self.apply_proven_amend(cx, check, references) {
-                    return Err(ReadBackFault::Differs(
-                        "the local order changed after the edit was sent".into(),
-                    ));
-                }
-                Ok(terminal_proof)
+                left_the_book
             });
             return match readback {
-                Ok(terminal_proof) => {
-                    if terminal_proof {
-                        self.publish_terminal_amend(cx, check, &active.job.terminal_amend_rows);
-                    }
-                    if terminal_proof || request.step.path == TPSL_HISTORY {
+                Ok(left_the_book) => {
+                    // A proof read after the order left the book (filled, triggered, or from
+                    // history) refreshes it; the census closes it and its legs.
+                    if left_the_book || request.step.path == TPSL_HISTORY {
                         self.reconcile_orders(cx);
                     }
                     // A DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215).
@@ -4698,62 +4570,10 @@ impl Blofin {
                 }
             };
         }
-        if let Effect::VerifyTpsl {
-            inst_id,
-            tpsl_id,
-            kept,
-            survivor,
-            caller,
-            size,
-        } = &request.step.effect
-        {
-            let keeping_sl = *kept == OrderType::StopLoss;
-            let (kept_suffix, removed_suffix) = if keeping_sl {
-                ("stop_loss", "take_profit")
-            } else {
-                ("take_profit", "stop_loss")
-            };
-            let kept_id = format!("{tpsl_id}__{kept_suffix}");
-            let removed = format!("{tpsl_id}__{removed_suffix}");
-            let survivor_is_live = live_tpsl_size(cx.store, &kept_id, *size, false);
-            let same_caller = |id| {
-                cx.store
-                    .order(id)
-                    .or_else(|| cx.store.lost_order(id))
-                    .is_none_or(|order| order.client_order_id == *caller)
-            };
-            let confirmed = survivor_is_live
-                && same_caller(&kept_id)
-                && same_caller(&removed)
-                && self
-                    .account
-                    .sources
-                    .get_mut(&kept_id)
-                    .is_some_and(|source| {
-                        if !source.same_native_order(survivor)
-                            || (!survivor.algo_id.is_empty() && source.algo_id != survivor.algo_id)
-                            || !tpsl_confirms_removal(
-                                &response,
-                                source,
-                                *kept,
-                                *size,
-                                caller.as_deref(),
-                            )
-                        {
-                            return false;
-                        }
-                        if keeping_sl {
-                            source.tp = 0.0;
-                            source.tp_order_price = 0.0;
-                            source.tp_type.clear();
-                        } else {
-                            source.sl = 0.0;
-                            source.sl_order_price = 0.0;
-                            source.sl_type.clear();
-                        }
-                        true
-                    });
-            if !confirmed {
+        if let Effect::VerifyTpsl { tpsl_id, kept, .. } = &request.step.effect {
+            // As on master, the kept leg proves the removal and nothing is closed: the census
+            // ends the removed leg. Unproven, an accepted edit never releases the fallback's cancel.
+            if !tpsl_keeps_leg(&response, tpsl_id, *kept) {
                 self.reconcile_orders(cx);
                 return self.end(
                     cx,
@@ -4761,17 +4581,6 @@ impl Blofin {
                     current,
                     VenueError::new("BloFin did not confirm the TP/SL edit; check Open Orders"),
                 );
-            }
-            if self
-                .account
-                .sources
-                .get(&removed)
-                .is_some_and(|source| source.inst_id == *inst_id && source.tpsl_id == *tpsl_id)
-            {
-                self.remember_terminal(inst_id, 1, &removed);
-                self.account.sources.remove(&removed);
-                self.account.source_written.remove(&removed);
-                cx.store.set_order_status(&removed, OrderStatus::Canceled);
             }
             active.job.amend_fallback.clear();
             return self.drive(cx, active, At::Data(&request.slot, &request.context));
@@ -5481,7 +5290,8 @@ impl Blofin {
                                 && order == &*row.client_order_id)
                                 .then(|| order.to_owned())
                         };
-                        for id in owned
+                        let listed = owned.len();
+                        let settled = owned
                             .into_iter()
                             .filter(|id| {
                                 let Some(order) = cx.store.order(id) else {
@@ -5501,8 +5311,13 @@ impl Blofin {
                                         }
                                     }
                             })
-                            .collect::<Vec<_>>()
-                        {
+                            .collect::<Vec<_>>();
+                        // An accepted ACK that cannot settle a copy (another caller) asks the
+                        // census at once rather than leaving it to an unrelated update.
+                        if settled.len() < listed {
+                            self.reconcile_orders(cx);
+                        }
+                        for id in settled {
                             let first = first_caller(cx.store, &id);
                             let caller = first.as_deref().or_else(|| {
                                 request
@@ -5743,101 +5558,33 @@ fn whole_position_size(size: f64) -> f64 {
 }
 
 /// Whether a tpsl read shows `tpsl_id` still holding the `kept` leg's trigger.
-fn tpsl_confirms_removal(
-    response: &Response<'_>,
-    source: &crate::account::Source,
-    kept: OrderType,
-    expected_size: f64,
-    caller: Option<&str>,
-) -> bool {
+fn tpsl_keeps_leg(response: &Response<'_>, tpsl_id: &str, kept: OrderType) -> bool {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Leg<'a> {
-        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
-        client_order_id: crate::wire::Str<'a>,
-        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
-        inst_id: crate::wire::Str<'a>,
-        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+        #[serde(borrow, default)]
         tpsl_id: crate::wire::Str<'a>,
-        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
-        algo_id: crate::wire::Str<'a>,
-        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
-        order_id: crate::wire::Str<'a>,
         #[serde(default, deserialize_with = "crate::wire::nullable_number")]
         tp_trigger_price: crate::wire::Number,
         #[serde(default, deserialize_with = "crate::wire::nullable_number")]
         sl_trigger_price: crate::wire::Number,
-        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-        tp_order_price: crate::wire::Number,
-        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-        sl_order_price: crate::wire::Number,
-        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
-        tp_trigger_price_type: crate::wire::Str<'a>,
-        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
-        sl_trigger_price_type: crate::wire::Str<'a>,
-        #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
-        state: crate::wire::Str<'a>,
-        #[serde(default, deserialize_with = "crate::wire::present_nullable_number")]
-        size: Option<crate::wire::Number>,
     }
-    let Ok(reply) = serde_json::from_str::<Data<OneOrMany<Leg<'_>>>>(response.body) else {
-        return false;
-    };
-    let rows = match &reply.data {
-        OneOrMany::One(row) => std::slice::from_ref(row),
-        OneOrMany::Many(rows) => rows,
-    };
-    let mut matching = rows.iter().filter(|row| {
-        row.tpsl_id == source.tpsl_id && (row.inst_id.is_empty() || row.inst_id == source.inst_id)
-    });
-    let Some(row) = matching.next().filter(|_| matching.next().is_none()) else {
-        return false;
-    };
-    (200..300).contains(&response.status) && check(response).is_ok() && {
-        let (
-            price,
-            execution,
-            reference,
-            removed,
-            expected_price,
-            expected_execution,
-            expected_reference,
-        ) = if kept == OrderType::StopLoss {
-            (
-                row.sl_trigger_price,
-                row.sl_order_price,
-                &row.sl_trigger_price_type,
-                row.tp_trigger_price,
-                source.sl,
-                source.sl_order_price,
-                &source.sl_type,
-            )
-        } else {
-            (
-                row.tp_trigger_price,
-                row.tp_order_price,
-                &row.tp_trigger_price_type,
-                row.sl_trigger_price,
-                source.tp,
-                source.tp_order_price,
-                &source.tp_type,
-            )
-        };
-        row.state == "live"
-            && (row.client_order_id.is_empty() || Some(row.client_order_id.as_ref()) == caller)
-            && row.size.is_some_and(|size| {
-                whole_position_size(size.0) == whole_position_size(expected_size)
+    (200..300).contains(&response.status)
+        && check(response).is_ok()
+        && serde_json::from_str::<Data<OneOrMany<Leg<'_>>>>(response.body).is_ok_and(|reply| {
+            let rows: Vec<&Leg<'_>> = match &reply.data {
+                OneOrMany::One(row) => vec![row],
+                OneOrMany::Many(rows) => rows.iter().collect(),
+            };
+            rows.iter().any(|row| {
+                &*row.tpsl_id == tpsl_id
+                    && if kept == OrderType::TakeProfit {
+                        row.tp_trigger_price.0 > 0.0
+                    } else {
+                        row.sl_trigger_price.0 > 0.0
+                    }
             })
-            && (row.algo_id.is_empty()
-                || source.algo_id.is_empty()
-                || row.algo_id == source.algo_id)
-            && compatible_algo_alias(&source.order_id, &row.order_id)
-            && expected_price > 0.0
-            && price.0 == expected_price
-            && (expected_execution == 0.0 || execution.0 == expected_execution)
-            && (expected_reference.is_empty() || reference.as_ref() == expected_reference.as_str())
-            && removed.0 == 0.0
-    }
+        })
 }
 
 /// Why an accepted native edit could not be confirmed.
@@ -5947,7 +5694,6 @@ impl ReadBackRow<'_> {
 fn verify_amend(
     response: &Response<'_>,
     expected: &AmendCheck,
-    ended_on_stream: bool,
     algo_alias: &str,
 ) -> Result<([Option<StopTriggerType>; 2], bool), ReadBackFault> {
     if !(200..300).contains(&response.status) || check(response).is_err() {
@@ -5976,18 +5722,10 @@ fn verify_amend(
     let Some(row) = row else {
         return Err(ReadBackFault::Unlisted(format!("{key} {id} is not listed")));
     };
-    if matches!(
-        &*row.state,
-        "canceled" | "partially_canceled" | "order_failed"
-    ) {
+    if matches!(&*row.state, "canceled" | "order_failed") {
         return Err(ReadBackFault::Ended(row.state.to_string()));
     }
-    let terminal_proof = matches!(&*row.state, "filled" | "effective");
-    if ended_on_stream && !terminal_proof {
-        return Err(ReadBackFault::Ended(
-            "terminal on the private stream".into(),
-        ));
-    }
+    let left_the_book = matches!(&*row.state, "filled" | "effective");
     // An order that filled as edited proves the edit. One that filled with only its edited
     // price or size reading otherwise lost to the fill; protection reading otherwise, or a leg
     // edit (it reads its entry, whose fill is not the leg's), stays a mismatch to check.
@@ -6020,7 +5758,7 @@ fn verify_amend(
             Blofin::reported_trigger(row.text("tpTriggerPriceType")),
             Blofin::reported_trigger(row.text("slTriggerPriceType")),
         ],
-        terminal_proof,
+        left_the_book,
     ))
 }
 

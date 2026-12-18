@@ -2774,29 +2774,24 @@ fn adding_or_removing_a_whole_position_take_profit_keeps_an_unknown_source_stop_
 }
 
 #[test]
-fn native_tp_removal_waits_for_explicit_absence_before_canceling_the_projection() {
+fn native_tp_removal_is_proven_by_its_kept_stop_and_closes_nothing() {
     use safe_cex_engine::model::OrderStatus;
-    for (tp, state, size, verified) in [
-        // As on master, an absent, malformed, null or zero trigger all read 0: removed.
-        ("", "live", "null", true),
-        (r#","tpTriggerPrice":"65000""#, "live", "null", false),
-        (r#","tpTriggerPrice":"malformed""#, "live", "null", true),
-        (
-            r#","tpTriggerPrice":null,"algoId":"other""#,
-            "live",
-            "null",
-            false,
-        ),
+    // As on master, whatever the read shows for the take profit, the kept stop proves the
+    // removal, and the take profit waits for the census.
+    for (tp, state, size) in [
+        ("", "live", "null"),
+        (r#","tpTriggerPrice":"65000""#, "live", "null"),
+        (r#","tpTriggerPrice":"malformed""#, "live", "null"),
+        (r#","tpTriggerPrice":null,"algoId":"other""#, "live", "null"),
         (
             r#","tpTriggerPrice":null,"clientOrderId":"foreign""#,
             "live",
             "null",
-            false,
         ),
-        (r#","tpTriggerPrice":"0""#, "live", "null", true),
-        (r#","tpTriggerPrice":null"#, "live", "null", true),
-        (r#","tpTriggerPrice":null"#, "effective", "null", false),
-        (r#","tpTriggerPrice":null"#, "live", "4", false),
+        (r#","tpTriggerPrice":"0""#, "live", "null"),
+        (r#","tpTriggerPrice":null"#, "live", "null"),
+        (r#","tpTriggerPrice":null"#, "effective", "null"),
+        (r#","tpTriggerPrice":null"#, "live", "4"),
     ] {
         let mut h = Harness::new();
         h.open_private();
@@ -2821,13 +2816,13 @@ fn native_tp_removal_waits_for_explicit_absence_before_canceling_the_projection(
         h.reply("orders-tpsl-pending", &format!(r#"{{"code":"0","data":[{{"tpslId":"91","instId":"BTC-USDT","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"{state}","size":{size}{tp}}}]}}"#));
         assert_eq!(
             h.e.store().order("91__take_profit").unwrap().status,
-            if verified {
-                OrderStatus::Canceled
-            } else {
-                OrderStatus::Open
-            }
+            OrderStatus::Open
         );
-        assert_eq!(h.failures.is_empty(), verified);
+        assert!(
+            h.failures.is_empty(),
+            "{tp} {state} {size}: {:?}",
+            h.failures
+        );
         assert!(
             h.requests
                 .iter()
@@ -3907,6 +3902,36 @@ fn listed_cancel_preserves_new_caller_from_an_untagged_old_terminal_frame() {
     let order = h.e.store().order("191").unwrap();
     assert_eq!(order.client_order_id.as_deref(), Some("callerB"));
     assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Open);
+}
+
+/// CodeRabbit 4972704670: an accepted ACK that cannot settle the newly attributed order
+/// keeps it open and asks for a census at once.
+#[test]
+fn an_accepted_ack_without_the_new_caller_reconciles_at_once() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    seed_order(&mut h, "191", "");
+    h.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["191".into()],
+        }),
+    );
+    h.collect();
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"191","clientOrderId":"callerA","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"}]}"#);
+    h.reply(
+        "cancel-batch-orders",
+        r#"{"code":"0","data":[{"orderId":"191","code":"0"}]}"#,
+    );
+    let order = h.e.store().order("191").unwrap();
+    assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Open);
+    assert!(
+        h.pending.iter().any(|r| r.url.contains("orders-pending")),
+        "{:?}",
+        h.pending.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
 }
 
 #[test]

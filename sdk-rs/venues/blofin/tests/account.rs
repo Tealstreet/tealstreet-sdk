@@ -1259,7 +1259,12 @@ fn startup_rest_partial_seeds_history_but_later_rest_cannot_consume_stream_fills
             )
         };
         if attribution == "live" {
-            h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"123","state":"live","clientOrderId":"first-attribution"}]}"#);
+            // A complete live row attributes the order before any fill names its caller.
+            h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"100","state":"live","clientOrderId":"first-attribution"}]}"#);
+            assert_eq!(
+                h.e.store().order("123").unwrap().client_order_id.as_deref(),
+                Some("first-attribution")
+            );
         } else if attribution == "rest" {
             h.handle(START + 10_000.0, Event::TimerFired { timer: h.tick });
             h.collect();
@@ -1278,7 +1283,11 @@ fn startup_rest_partial_seeds_history_but_later_rest_cannot_consume_stream_fills
         } else {
             START
         };
-        let first = attributed(event(6, 120, start + 1.0));
+        let first = if attribution == "live" {
+            event(6, 120, start + 1.0)
+        } else {
+            attributed(event(6, 120, start + 1.0))
+        };
         h.handle(
             start + 2.0,
             Event::WsMessage {
@@ -3086,4 +3095,171 @@ fn authoritative_position_size_must_be_readable_before_certifying_flat() {
             "{size:?}"
         );
     }
+}
+
+const FIRST_CALLER_START: f64 = 1_700_000_000_000.0;
+
+fn first_caller_row(
+    id: &str,
+    caller: &str,
+    qty: u32,
+    average: u32,
+    state: &str,
+    updated: f64,
+) -> String {
+    format!(
+        r#"{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"{id}"{caller},"orderType":"limit","side":"buy","size":"10","price":"100","filledSize":"{qty}","averagePrice":"{average}","state":"{state}","createTime":"{created}","updateTime":"{updated}"}}"#,
+        created = FIRST_CALLER_START + 1.0
+    )
+}
+
+fn first_caller_frame(h: &mut Harness, at: f64, row: &str) -> Vec<(f64, f64)> {
+    h.handle(
+        at,
+        Event::WsMessage {
+            socket: h.private,
+            text: &format!(r#"{{"arg":{{"channel":"orders"}},"data":[{row}]}}"#),
+        },
+    );
+    h.collect();
+    h.e.take_frame(at).map(executions).unwrap_or_default()
+}
+
+/// CodeRabbit 4972704649: the census's first caller adopts the order's untagged prefix,
+/// so a tagged replay of a fill already reported emits nothing more.
+#[test]
+fn first_caller_attribution_keeps_the_reported_fill_prefix() {
+    const START: f64 = FIRST_CALLER_START;
+    let mut h = Harness::new_at(START);
+    h.open_private();
+    h.modes();
+    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"currency":"USDT","balance":"1000","available":"1000","frozen":"0"}]}"#,
+    );
+    let mut reported = Vec::new();
+    reported.extend(first_caller_frame(
+        &mut h,
+        START + 2.0,
+        &first_caller_row("123", "", 0, 0, "live", START + 2.0),
+    ));
+    reported.extend(first_caller_frame(
+        &mut h,
+        START + 3.0,
+        &first_caller_row("123", "", 6, 120, "partially_filled", START + 3.0),
+    ));
+    let tagged = r#","clientOrderId":"A""#;
+    h.reply(
+        "orders-pending",
+        &format!(
+            r#"{{"code":"0","data":[{}]}}"#,
+            first_caller_row("123", tagged, 4, 100, "partially_filled", START + 2.5)
+        ),
+    );
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    reported.extend(
+        h.e.take_frame(START + 4.0)
+            .map(executions)
+            .unwrap_or_default(),
+    );
+    reported.extend(first_caller_frame(
+        &mut h,
+        START + 5.0,
+        &first_caller_row("123", tagged, 6, 120, "partially_filled", START + 3.0),
+    ));
+    let total: f64 = reported.iter().map(|(_, qty)| qty).sum();
+    assert!((total - 0.006).abs() < 1e-12, "{reported:?}");
+}
+
+/// CodeRabbit 4972704657: when the tracker evicted a queued caller's prefix, the census
+/// row of another caller for the same order id never seeds it.
+#[test]
+fn an_evicted_caller_prefix_is_never_seeded_from_another_callers_census_row() {
+    const START: f64 = FIRST_CALLER_START;
+    let mut h = Harness::new_at(START);
+    h.open_private();
+    h.modes();
+    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"currency":"USDT","balance":"1000","available":"1000","frozen":"0"}]}"#,
+    );
+    let caller_a = r#","clientOrderId":"A""#;
+    // Orders created before the session: their fills queue until the census.
+    let old = |row: String| {
+        row.replace(
+            r#""createTime":"1700000000001""#,
+            r#""createTime":"1600000000000""#,
+        )
+    };
+    let mut reported = Vec::new();
+    reported.extend(first_caller_frame(
+        &mut h,
+        START + 2.0,
+        &old(first_caller_row(
+            "X",
+            "",
+            2,
+            100,
+            "partially_filled",
+            START + 2.0,
+        )),
+    ));
+    reported.extend(first_caller_frame(
+        &mut h,
+        START + 3.0,
+        &old(first_caller_row(
+            "Y",
+            caller_a,
+            6,
+            120,
+            "partially_filled",
+            START + 3.0,
+        )),
+    ));
+    // A delayed live Y/A frame proves zero first, so A's key is the tracker's oldest.
+    reported.extend(first_caller_frame(
+        &mut h,
+        START + 4.0,
+        &old(first_caller_row("Y", caller_a, 0, 0, "live", START + 1.5)),
+    ));
+    let mut rows = vec![old(first_caller_row(
+        "Y",
+        r#","clientOrderId":"B""#,
+        4,
+        100,
+        "partially_filled",
+        START + 2.5,
+    ))];
+    rows.extend((1..499).map(|i| {
+        old(first_caller_row(
+            &format!("c{i}"),
+            "",
+            1,
+            100,
+            "partially_filled",
+            START + 2.5,
+        ))
+    }));
+    h.reply(
+        "orders-pending",
+        &format!(r#"{{"code":"0","data":[{}]}}"#, rows.join(",")),
+    );
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    reported.extend(
+        h.e.take_frame(START + 5.0)
+            .map(executions)
+            .unwrap_or_default(),
+    );
+    assert!(
+        !reported
+            .iter()
+            .any(|&(price, _)| (price - 160.0).abs() < 1e-9),
+        "{reported:?}"
+    );
 }

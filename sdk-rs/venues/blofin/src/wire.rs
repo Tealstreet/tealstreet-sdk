@@ -413,61 +413,6 @@ pub fn nullable_number<'de, D: Deserializer<'de>>(d: D) -> Result<Number, D::Err
     Ok(Option::<Number>::deserialize(d)?.unwrap_or_default())
 }
 
-struct SparseNumber;
-impl<'de> serde::de::Visitor<'de> for SparseNumber {
-    type Value = Option<Number>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a nullable number")
-    }
-
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(Some(Number(0.0)))
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-        Ok(value.is_finite().then_some(Number(value)))
-    }
-
-    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-        self.visit_f64(value as f64)
-    }
-
-    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-        self.visit_f64(value as f64)
-    }
-
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        match value.trim().parse::<f64>() {
-            Ok(value) => self.visit_f64(value),
-            Err(_) => Ok(None),
-        }
-    }
-
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        while map
-            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-            .is_some()
-        {}
-        Ok(None)
-    }
-}
-
-pub fn present_nullable_number<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Number>, D::Error> {
-    d.deserialize_any(SparseNumber)
-}
-
 fn nullable_attachments<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Attachment<'de>>, D::Error> {
     Ok(Option::<Vec<Attachment<'de>>>::deserialize(d)?.unwrap_or_default())
 }
