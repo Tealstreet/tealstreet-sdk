@@ -432,17 +432,12 @@ impl ContextRegistry {
     }
 
     pub(super) fn prepare_command_entry(&mut self, command: CommandId, now: f64) -> bool {
+        // a bound authority is still its command's, whether that entry is pruned or stale: a
+        // fresh command reusing the id never takes it over, nor retires it (Claude r4 1)
+        if self.holds_bound_authority(command) {
+            return false;
+        }
         let Some(owner) = self.commands.get(&command) else {
-            // a pruned command's authority is still the host's: a fresh command reusing its id
-            // never takes it over (`bind_authority` rebinds only that command's next entry)
-            #[cfg(not(target_arch = "wasm32"))]
-            if self
-                .authorities
-                .get(&command)
-                .is_some_and(|bound| bound.generation.is_some())
-            {
-                return false;
-            }
             return true;
         };
         if !now.is_finite()

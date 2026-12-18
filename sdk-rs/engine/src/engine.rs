@@ -2223,6 +2223,9 @@ struct IoCore {
     websocket_write_host: bool,
     independent_write_plans: bool,
     native_independent_write_plans: bool,
+    /// `Venue::fences_command_writes`: no command write of this venue may escape the
+    /// command's host authority, so the unguarded write paths refuse (TEAL-872).
+    fences_command_writes: bool,
     websocket_write_issuer: u64,
     write_failure_text: Option<fn(&VenueError) -> String>,
     unknown_outcome_telemetry: Option<crate::UnknownOutcomeTelemetry>,
@@ -2547,6 +2550,7 @@ impl Default for IoCore {
             websocket_write_host: false,
             independent_write_plans: false,
             native_independent_write_plans: false,
+            fences_command_writes: false,
             websocket_write_issuer: 0,
             write_failure_text: None,
             unknown_outcome_telemetry: None,
@@ -5042,6 +5046,7 @@ pub trait Venue {
     /// (or an execution it joins), so a host send authority reaches it (TEAL-872). A venue with
     /// any unmanaged command write (`Cx::request` plus a legacy signing selection) keeps false,
     /// and `Engine::set_command_authority` refuses it: a host cannot fence that venue's writes.
+    /// A venue declaring it cannot mint command repairs or admit native independent writes.
     #[inline]
     fn fences_command_writes() -> bool
     where
@@ -5847,6 +5852,7 @@ impl<V: Venue> Engine<V> {
         )?;
         core.independent_write_plans = V::independent_write_plans();
         core.native_independent_write_plans = V::native_independent_write_plans();
+        core.fences_command_writes = V::fences_command_writes();
         core.write_failure_text = V::write_failure_text();
         core.unknown_outcome_telemetry = V::unknown_outcome_telemetry();
         core.command_failure_summary = V::command_failure_summary;
@@ -9071,7 +9077,8 @@ impl<V: Venue> Engine<V> {
                 .set_authority(command, authority, now)
     }
 
-    /// Drops `command`'s authority; its entry's retirement drops it too.
+    /// Drops `command`'s authority. Its entry's retirement drops it too, but a pruned entry
+    /// keeps it: the host clears that once its command is over.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_command_authority(&mut self, command: CommandId) {
         self.io.core.request_contexts.clear_authority(command);
