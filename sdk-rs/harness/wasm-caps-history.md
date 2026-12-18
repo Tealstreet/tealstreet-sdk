@@ -7,6 +7,23 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-18 — #4391 raises the combined ceiling after merging master `b8a3960`
+
+At merge head `d4f81da631c98b59539af8f63e699d364a461ab8`, both optimized targets in
+[combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50283469933/job/155096262900)
+and [replay combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50283469933/job/155096263196)
+measured 19880321 B, SHA-256
+`4414e09c617fd0e032c302f2f8e028434ab623e7d22abf9421662800e1d2b248`.
+The earlier 19861585 B measurement already carried this PR's Bitunix growth. The
+18736 B since then came from merging master `778108a9..b8a3960`, which no Bitunix
+change in this PR touches. That range includes #4407 (the TEAL-798 shared host hook)
+and #4420 (BloFin, +634 B on its family module). Adding the 10240 B reserve gives
+19890561 B, rounded up to 19891200 B.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19880321 | 19872768 | 19891200 |
+
 ## 2026-12-17 — #4391 raises the combined and Derive ceilings from CI
 
 At `e0a6cc73fb34c941388baf2e7904d89f40a849a8`, both optimized targets in
