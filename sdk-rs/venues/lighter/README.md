@@ -178,9 +178,11 @@ was refused before the sequencer queued it, so it waits 150 ms, reads `nextNonce
 is re-signed once. That budget was spent once per command, so the second stale cancel
 of a multi-order cancel failed with `invalid nonce`; an accepted transaction now
 restores it for the next one. Grouped and batched submits, modifies and a protective
-put-back still never resend. A `21104` with no retry left is `Rejected` with cause
-`STALE_NONCE` (an expected refusal, dropped by the engine on any other outcome), the
-venue code and text kept, and asks the user to try again.
+put-back still never resend; a batch answered `21104` stays Unknown. A `21104` with no
+retry left, when nothing earlier in the command was acknowledged, is `Rejected` with cause
+`STALE_NONCE` (an expected refusal, dropped by the engine on any other outcome) and asks
+the user to try again; after an earlier acknowledged write it keeps the plain refusal, since
+that write may have landed. The journal keeps the venue's own code and text either way.
 
 ## Cancel ids (TEAL-303)
 

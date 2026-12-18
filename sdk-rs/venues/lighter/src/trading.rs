@@ -1675,7 +1675,13 @@ impl Lighter {
                     job.retried_nonce = true;
                     job.nonce_refused = true;
                     self.trading.next_nonce.invalidate();
-                    if !self.trade_refusal(cx, &context, code.unwrap(), &reply.message) {
+                    if !self.trade_refusal(
+                        cx,
+                        &context,
+                        code.unwrap(),
+                        &reply.message,
+                        &reply.message,
+                    ) {
                         return;
                     }
                     self.trading.active.as_mut().unwrap().delay_ms = 150;
@@ -1715,7 +1721,13 @@ impl Lighter {
                     }
                     let native_message = reply.message.clone();
                     let rate_limited = matches!(response.status, 405 | 429);
-                    let nonce_refused = code == Some(21104) && !unknown && !rate_limited;
+                    let job = self.trading.active.as_ref().unwrap();
+                    // "Try again" only when this refusal is the whole command: nothing
+                    // earlier in it was acknowledged, so nothing of it can have landed.
+                    let nothing_earlier =
+                        !job.effective && job.ids.is_empty() && job.group_accepted.is_empty();
+                    let nonce_refused =
+                        code == Some(21104) && !unknown && !rate_limited && nothing_earlier;
                     let mut message = match code {
                         _ if nonce_refused => format!("Lighter didn’t accept this change: {NONCE_REASON}"),
                         Some(21520) => TIER_MESSAGE.into(),
@@ -1801,7 +1813,13 @@ impl Lighter {
                                 error.venue_message.as_deref().unwrap_or(&error.message),
                             );
                         });
-                    } else if !self.trade_refusal(cx, &context, code.unwrap(), &error.message) {
+                    } else if !self.trade_refusal(
+                        cx,
+                        &context,
+                        code.unwrap(),
+                        error.venue_message.as_deref().unwrap_or(&error.message),
+                        &error.message,
+                    ) {
                         return;
                     }
                     if error.outcome == Some(Outcome::Unknown) {
@@ -2928,9 +2946,10 @@ impl Lighter {
         cx: &mut Cx<'_, Pending>,
         context: &Context,
         code: u64,
+        venue: &str,
         message: &str,
     ) -> bool {
-        match Self::record_refusal(cx, context, code, message) {
+        match Self::record_refusal(cx, context, code, venue, message) {
             Ok(()) => true,
             Err(error) => {
                 self.trade_finish(cx, error.venue_error());
@@ -2939,10 +2958,13 @@ impl Lighter {
         }
     }
 
+    /// `venue` is the venue's own text, journaled as the venue message; `message` is
+    /// what the user is shown.
     pub(crate) fn record_refusal(
         cx: &mut Cx<'_, Pending>,
         context: &Context,
         code: u64,
+        venue: &str,
         message: &str,
     ) -> Result<(), safe_cex_engine::request_context::Error> {
         let table = CodeTable {
@@ -2957,7 +2979,7 @@ impl Lighter {
         };
         let native = Native {
             code: NativeCode::Int(code as i64),
-            message,
+            message: venue,
         };
         cx.classify_write(context, &table, Some(&native), message)
             .and_then(|fact| {

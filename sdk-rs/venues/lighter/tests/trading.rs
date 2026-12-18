@@ -2921,3 +2921,83 @@ fn a_cancel_issued_during_a_placement_waits_and_takes_the_next_nonce() {
     assert_eq!(param(&cancel, "tx_type"), "15");
     assert_eq!(wire(&cancel)["Nonce"], 11);
 }
+
+/// A modify answered 21104 is never resent; its journal keeps Lighter's own words
+/// while the user sees the presented refusal.
+#[test]
+fn a_modify_nonce_refusal_keeps_the_venue_text() {
+    let (mut e, _) = ready_unattributed();
+    e.handle(
+        NOW,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: "42".into(),
+            price: Some(92.0),
+            amount: None,
+        }),
+    );
+    let nonce = http(&mut e, "nextNonce");
+    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let send = http(&mut e, "sendTx");
+    assert_eq!(param(&send, "tx_type"), "17");
+    reply(
+        &mut e,
+        &send,
+        200,
+        r#"{"code":21104,"message":"invalid nonce"}"#,
+    );
+    let error = failed_error(&mut e, NOW).expect("command rejection");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("invalid nonce"),
+        "{error:?}"
+    );
+    assert!(
+        error.message.starts_with("Lighter order not changed: "),
+        "{error:?}"
+    );
+    assert!(
+        !requests_at(&mut e, NOW + 1_000.0)
+            .iter()
+            .any(|r| r.url.contains("sendTx") || r.url.contains("nextNonce")),
+        "a modify is never resent"
+    );
+}
+
+/// A batch answered 21104 may have had some transactions accepted: Unknown, never
+/// resent, and no expected-refusal cause.
+#[test]
+fn a_batch_answered_21104_is_unknown_and_never_resent() {
+    let (mut e, _) = ready_unattributed();
+    let send = begin(&mut e, vec![limit(), limit()]);
+    assert!(send.url.contains("sendTxBatch"), "{}", send.url);
+    reply(
+        &mut e,
+        &send,
+        200,
+        r#"{"code":21104,"message":"invalid nonce"}"#,
+    );
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no terminal: {actions:?}"));
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.cause_code, None);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms < NOW + 500.0)),
+        "no resync wait"
+    );
+    assert!(
+        !requests_at(&mut e, NOW + 1_000.0)
+            .iter()
+            .any(|r| r.url.contains("sendTx") || r.url.contains("nextNonce")),
+        "a batch is never resent"
+    );
+}
