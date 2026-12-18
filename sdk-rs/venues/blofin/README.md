@@ -142,7 +142,9 @@ census removes one (see Protection updates). A protective edit copies verified
 sources into the store; newer conflicting observations keep the proof out of the store
 but the edit is reported done. As on master, only a read-back of `canceled` or
 `order_failed` reports the order no longer open: a stream frame that ended the order,
-or named a caller after dispatch, never fails an accepted edit. A terminal readback
+or named a caller after dispatch, never fails an accepted edit. A read whose only row for
+the id names another explicit caller, or a stored copy now naming another caller, is
+never applied: the edit is reported done and an immediate census reconciles the order. A terminal readback
 with the edited terms can still prove the edit. See [BloFin's trading
 API](https://docs.blofin.com/index.html#trading).
 

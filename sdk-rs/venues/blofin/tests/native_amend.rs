@@ -3274,7 +3274,7 @@ fn terminal_amend_readback_cannot_close_a_replacement_caller() {
     for replaced in [false, true] {
         let mut h = Harness::new();
         plain(&mut h, "0", "live", "limit");
-        h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","clientOrderId":"callerA","state":"live"}]}"#);
+        h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","orderCategory":"normal","orderType":"limit","side":"buy","size":"10","price":"60000","clientOrderId":"callerA","state":"live"}]}"#);
         amend(&mut h, OrderType::Limit, Some(61000.0), None);
         h.reply("amend-order", LIVE_RACE_ACK);
         if replaced {
@@ -3289,7 +3289,8 @@ fn terminal_amend_readback_cannot_close_a_replacement_caller() {
                 r#"{{"code":"0","data":{{"orderId":"12","clientOrderId":"{caller}","price":"61000","size":"10","state":"filled"}}}}"#
             ),
         );
-        assert!(failure(&h).is_some());
+        // The read is done but proves nothing for the order the store now holds.
+        assert!(done(&h), "replaced={replaced}: {:?}", failure(&h));
         assert_eq!(stored(&h, "12").price, 60000.0);
         assert_eq!(limit_status(&h), safe_cex_engine::model::OrderStatus::Open);
     }
@@ -3954,6 +3955,9 @@ fn an_edit_read_back_after_the_order_gained_a_caller_is_done() {
         r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#,
     );
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    // The proof is kept off the newly attributed order; the census reconciles it.
+    assert_eq!(stored(&h, "12").price, 60000.0);
+    assert!(h.pending.iter().any(|r| r.url.contains("orders-pending")));
 }
 
 /// As on master, only a read-back of `canceled` or `order_failed` ends the edit as no
@@ -3976,4 +3980,23 @@ fn only_canceled_or_failed_read_backs_end_an_edit() {
             );
         }
     }
+}
+
+/// A read-back whose only row for the id names another explicit caller is never taken as
+/// this order nor applied; the accepted edit is still done, and the census reconciles.
+#[test]
+fn a_read_back_of_another_callers_order_is_done_unapplied() {
+    let mut h = Harness::new();
+    let read = limit_amend_read(&mut h);
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","clientOrderId":"callerB","price":"61000","size":"10","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, "12").price, 60000.0);
+    assert!(
+        h.pending
+            .iter()
+            .all(|r| r.method == safe_cex_engine::Method::Get),
+        "{:?}",
+        h.pending.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
+    assert!(h.pending.iter().any(|r| r.url.contains("orders-pending")));
 }

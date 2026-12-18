@@ -4517,21 +4517,39 @@ impl Blofin {
             }
             // As on master, an accepted edit a newer frame contradicts stays out of the
             // store and is still reported done: a failure would invite a doubled retry.
-            let readback = readback.map(|(references, left_the_book)| {
-                if !self.newer_amend_reference_conflict(
-                    check,
-                    references,
-                    active.job.terminal_amend_source.as_deref(),
-                ) {
-                    self.apply_proven_amend(cx, check, references);
+            // A store copy that now names another caller is not the order this edit proved.
+            let caller_changed = check
+                .rows
+                .iter()
+                .map(|row| row.id.as_str())
+                .chain(std::iter::once(check.order_id.as_str()))
+                .any(|id| {
+                    cx.store
+                        .order(id)
+                        .is_some_and(|order| order.client_order_id != check.caller)
+                });
+            let readback = readback.map(|read| match read {
+                // Never applied to another caller's order; the census reconciles it.
+                ReadBack::Proven(..) if caller_changed => true,
+                ReadBack::Proven(references, left_the_book) => {
+                    if !self.newer_amend_reference_conflict(
+                        check,
+                        references,
+                        active.job.terminal_amend_source.as_deref(),
+                    ) {
+                        self.apply_proven_amend(cx, check, references);
+                    }
+                    left_the_book
                 }
-                left_the_book
+                // The id now reads as another caller's order: no proof of this edit, so
+                // nothing is applied and the census reconciles.
+                ReadBack::OtherCaller => true,
             });
             return match readback {
-                Ok(left_the_book) => {
-                    // A proof read after the order left the book (filled, triggered, or from
-                    // history) refreshes it; the census closes it and its legs.
-                    if left_the_book || request.step.path == TPSL_HISTORY {
+                Ok(refresh) => {
+                    // A read after the order left the book (filled, triggered, from history,
+                    // or now another caller's) refreshes it; the census closes it and its legs.
+                    if refresh || request.step.path == TPSL_HISTORY {
                         self.reconcile_orders(cx);
                     }
                     // A DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215).
@@ -5690,12 +5708,20 @@ impl ReadBackRow<'_> {
         }
     }
 }
+/// An accepted native edit's read that does not fail it.
+enum ReadBack {
+    /// The edit as read: the reported trigger sources, and whether the order left the book.
+    Proven([Option<StopTriggerType>; 2], bool),
+    /// The id's only row names another explicit caller: never this edit's proof.
+    OtherCaller,
+}
+
 /// What an accepted native edit's read shows that differs from `expected`, if anything.
 fn verify_amend(
     response: &Response<'_>,
     expected: &AmendCheck,
     algo_alias: &str,
-) -> Result<([Option<StopTriggerType>; 2], bool), ReadBackFault> {
+) -> Result<ReadBack, ReadBackFault> {
     if !(200..300).contains(&response.status) || check(response).is_err() {
         return Err(ReadBackFault::Unread(format!(
             "the read answered HTTP {}",
@@ -5706,20 +5732,29 @@ fn verify_amend(
         return Err(ReadBackFault::Unread("the read was not understood".into()));
     };
     let (key, id) = (&expected.key.0, &expected.key.1);
-    let matches = |row: &&ReadBackRow<'_>| {
+    let same_id = |row: &&ReadBackRow<'_>| {
         row.id(key) == id.as_str()
-            && (row.client_order_id.is_empty()
-                || Some(row.client_order_id.as_ref()) == expected.caller.as_deref())
             && (row.inst_id.is_empty() || row.inst_id == expected.inst_id.as_str())
             && (*key != "orderId" || (row.tpsl_id.is_empty() && row.algo_id.is_empty()))
             && (*key != "algoId" || row.tpsl_id.is_empty())
             && (*key != "tpslId" || compatible_algo_alias(algo_alias, &row.algo_id))
     };
-    let row = match &reply.data {
-        OneOrMany::One(row) => Some(row).filter(matches),
-        OneOrMany::Many(rows) => rows.iter().find(matches),
+    let own_caller = |row: &&ReadBackRow<'_>| {
+        row.client_order_id.is_empty()
+            || Some(row.client_order_id.as_ref()) == expected.caller.as_deref()
     };
-    let Some(row) = row else {
+    let rows: Vec<&ReadBackRow<'_>> = match &reply.data {
+        OneOrMany::One(row) => vec![row],
+        OneOrMany::Many(rows) => rows.iter().collect(),
+    };
+    let Some(row) = rows
+        .iter()
+        .copied()
+        .find(|row| same_id(row) && own_caller(row))
+    else {
+        if rows.iter().any(same_id) {
+            return Ok(ReadBack::OtherCaller);
+        }
         return Err(ReadBackFault::Unlisted(format!("{key} {id} is not listed")));
     };
     if matches!(&*row.state, "canceled" | "order_failed") {
@@ -5753,7 +5788,7 @@ fn verify_amend(
     if let Some(found) = lost {
         return Err(ReadBackFault::Filled(found));
     }
-    Ok((
+    Ok(ReadBack::Proven(
         [
             Blofin::reported_trigger(row.text("tpTriggerPriceType")),
             Blofin::reported_trigger(row.text("slTriggerPriceType")),
