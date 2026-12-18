@@ -813,3 +813,34 @@ async fn venue_declaration_controls_existing_order_admission() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn a_fee_rebuild_fence_refuses_manual_writes_on_the_retired_engine_as_not_sent() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape::default();
+            let account = delegated_account(&registry, "A", "bybit", tape.clone());
+            let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
+            account.running.fence_algo_commands();
+            for (request, method, args) in [
+                ("place", "placeOrder", json!([placement()])),
+                ("batch", "placeOrders", json!([[placement(), placement()]])),
+            ] {
+                call(&mut session, request, method, args).await;
+                let result = reply(&mut sent, request).await;
+                assert_eq!(result["success"], false, "{method}");
+                assert_eq!(result["result"]["outcome"], "notSent", "{method}: {result}");
+                assert!(
+                    result["result"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("builder fee change"),
+                    "{method}: {result}"
+                );
+            }
+            assert!(tape.writes.lock().unwrap().is_empty());
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}

@@ -231,6 +231,7 @@ const TAKEOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 /// A private account's first snapshot waits for its orders and positions, so a
 /// fresh build never shows the client an empty account; past this it goes anyway.
 /// Forced past a reconnect or a hidden tab: the user pressed an emergency control.
+const BUILDER_FEE_REBUILD_NOT_SENT: &str = "This account is being rebuilt for a builder fee change; the order was not sent. Retry once it reloads.";
 const NUKE_WAITING: &str = "Nuke is waiting for this account's positions and orders to load. It runs once they are known, and fails if they have not loaded within 30s.";
 
 pub const SNAPSHOT_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -3249,6 +3250,7 @@ impl Session {
         let (pending, out, name) = (joined.client.pending.clone(), out, name.to_owned());
         let waiter =
             after_load.then(|| (handle.clone(), pending.clone(), out.clone(), name.clone()));
+        let running = joined.account.running.clone();
         let refusal_venue = joined.account.venue.clone();
         let refusal_op = method.to_owned();
         let audit_refusal = crate::audit::ORDER_METHODS.contains(&method);
@@ -3306,11 +3308,14 @@ impl Session {
             {
                 audit.stages.queued = Some(std::time::Instant::now());
             }
-            let failure = match handle.input(client, &command.to_string()) {
-                Ok(true) => None,
+            let failure = match running
+                .unless_commands_fenced(|| handle.input(client, &command.to_string()))
+            {
+                Some(Ok(true)) => None,
                 // Not queued, so not submitted: a definite failure, never retried.
-                Ok(false) => Some("account is busy; command not sent".to_owned()),
-                Err(refused) => Some(refused.notice.to_string()),
+                Some(Ok(false)) => Some("account is busy; command not sent".to_owned()),
+                Some(Err(refused)) => Some(refused.notice.to_string()),
+                None => Some(BUILDER_FEE_REBUILD_NOT_SENT.to_owned()),
             };
             if let Some(message) = failure
                 && let Some(mut pending) = pending.lock().unwrap().remove(&id)
@@ -3333,10 +3338,12 @@ impl Session {
                     );
                 }
                 let mut detail = failure_detail("Error", &message, false);
-                if matches!(
-                    pending.reply,
-                    methods::Reply::Intent { .. } | methods::Reply::Action { .. }
-                ) {
+                if message == BUILDER_FEE_REBUILD_NOT_SENT
+                    || matches!(
+                        pending.reply,
+                        methods::Reply::Intent { .. } | methods::Reply::Action { .. }
+                    )
+                {
                     detail["outcome"] = "notSent".into();
                 }
                 settle(&out, &name, pending, Err(detail));

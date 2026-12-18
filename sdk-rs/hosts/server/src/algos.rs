@@ -344,6 +344,13 @@ impl Running {
         *self.commands_fenced.lock().unwrap()
     }
 
+    /// A builder-fee rebuild fences the retired engine: no manual write reaches it
+    /// after that, since it would carry the old fee policy.
+    pub(crate) fn unless_commands_fenced<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
+        let fenced = self.commands_fenced.lock().unwrap();
+        (!*fenced).then(send)
+    }
+
     fn send_algo_command(&self, send: impl FnOnce() -> bool) -> bool {
         let fenced = self.commands_fenced.lock().unwrap();
         !*fenced && send()

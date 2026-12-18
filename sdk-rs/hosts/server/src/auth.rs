@@ -95,8 +95,6 @@ struct Claims {
     #[serde(default, deserialize_with = "blofin_broker_claim")]
     blofin_broker_id: Option<String>,
     exp: u64,
-    #[serde(default)]
-    iat: serde_json::Value,
 }
 
 /// BloFin's payload `brokerId` as the venue accepts it: 1-32 ASCII alphanumerics.
@@ -171,21 +169,22 @@ impl Verifier {
         }
         let claims = decode::<Claims>(token, &self.key, &validation).ok()?.claims;
         let expires_at_ms = claims.exp.checked_mul(1000)?;
-        let valid_issuance = claims
-            .iat
-            .as_u64()
-            .is_some_and(|issued| issued != 0 && issued <= now_ms / 1000);
+        // The signed revision alone orders policies; `iat` is not compared with this
+        // host's clock, which a skewed box would turn into a silent fee-on.
         let revision = claims
             .builder_fee_policy_revision
             .as_str()
             .and_then(|revision| revision.parse().ok());
-        let builder_fee_policy = match (
-            valid_issuance,
-            claims.builder_fee_exempt.as_bool(),
-            revision,
-        ) {
-            (true, Some(exempt), Some(revision)) => BuilderFeePolicy::new(exempt, revision),
-            _ => BuilderFeePolicy::default(),
+        let builder_fee_policy = match (claims.builder_fee_exempt.as_bool(), revision) {
+            (Some(exempt), Some(revision)) => BuilderFeePolicy::new(exempt, revision),
+            (exempt, _) => {
+                if exempt.is_some() || !claims.builder_fee_policy_revision.is_null() {
+                    crate::state::Log::warn(
+                        "builder fee policy claim unconfirmed: exemption or revision missing or malformed; fees stay on",
+                    );
+                }
+                BuilderFeePolicy::default()
+            }
         };
         (!claims.user_id.is_empty() && Self::check_expiry(Some(expires_at_ms), now_ms).is_ok())
             .then_some(Verified {
@@ -388,12 +387,13 @@ mod tests {
     }
 
     #[test]
-    fn builder_fee_policy_requires_a_verified_issuance_time() {
+    fn builder_fee_policy_does_not_depend_on_this_hosts_clock() {
+        // Absent, malformed, or ahead of a box whose clock runs behind NX.
         for issued_at in [None, Some(json!("invalid")), Some(json!(u64::MAX))] {
             let (token, now) =
                 exempt_token_with_revision(Some(json!(true)), issued_at, Some(json!("11")));
             let verified = Verifier::unsigned().verify(&token, now).unwrap();
-            assert_eq!(verified.builder_fee_policy, BuilderFeePolicy::default());
+            assert_eq!(verified.builder_fee_policy, BuilderFeePolicy::new(true, 11));
         }
     }
 

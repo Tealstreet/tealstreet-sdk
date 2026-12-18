@@ -690,6 +690,16 @@ impl Account {
         )
     }
 
+    /// Builder-fee claims follow the registry key, not the fingerprint: a device
+    /// parked on DELEGATED may come back as COSIGNED, which fingerprints differently.
+    fn fee_notice_key(&self) -> NoticeKey {
+        (
+            self.user.clone(),
+            self.registry_name().to_owned(),
+            String::new(),
+        )
+    }
+
     pub fn delegated(&self) -> Option<Arc<ResidentCopy>> {
         self.signing.resident()
     }
@@ -1192,6 +1202,8 @@ struct InitAttempt<'a> {
     bars: &'a Mutex<DelegatedBars>,
     parked: &'a Mutex<HashMap<String, Parked>>,
     notices: &'a Notices,
+    /// The socket whose init publishes; set before `publish`.
+    joining_holder: Option<u64>,
     /// A DELEGATED claim: the bar its `ProbePermit` saw on arrival (`None`: no bar).
     /// It lifts only that bar; one set after it arrived is a newer choice and wins.
     claim: Option<Option<tokio::time::Instant>>,
@@ -1303,7 +1315,7 @@ impl InitAttempt<'_> {
                 != account.builder_fee_policy.lock().unwrap().exempt
         {
             // Before the successor is visible, so no parked session can miss it.
-            claim_fee_stop_for_parked(self.parked, self.notices, current);
+            claim_fee_stop_for_parked(self.parked, self.notices, current, self.joining_holder);
             current.handle.begin_disposal(DisposalCause::Replaced);
             current.running.fence_algo_commands();
             current
@@ -1691,7 +1703,7 @@ fn release_fee_stop_claim(notices: &Notices, account: &Account) {
         let mut notices = notices.lock().unwrap();
         fill_fee_stop(
             &mut notices,
-            &account.notice_key(),
+            &account.fee_notice_key(),
             generation,
             &crate::algos::Kept::default(),
         );
@@ -1700,10 +1712,13 @@ fn release_fee_stop_claim(notices: &Notices, account: &Account) {
 
 /// Claims a builder-fee stop for every session parked on `account`, before its
 /// successor can be published or a park can expire. Callers hold the accounts lock.
+/// `joining` is the socket causing the retirement: it is told through its joining
+/// output, so its own resumed park claims nothing.
 fn claim_fee_stop_for_parked(
     parked: &Mutex<HashMap<String, Parked>>,
     notices: &Notices,
     account: &Arc<Account>,
+    joining: Option<u64>,
 ) {
     let mut claim = account.fee_stop_claim.lock().unwrap();
     if claim.is_some() {
@@ -1716,10 +1731,11 @@ fn claim_fee_stop_for_parked(
         .unwrap()
         .iter()
         .filter(|(_, parked)| {
-            parked
-                .accounts
-                .iter()
-                .any(|(held, _)| Arc::ptr_eq(held, account))
+            joining.is_none_or(|joining| parked.resumed_by != Some(joining))
+                && parked
+                    .accounts
+                    .iter()
+                    .any(|(held, _)| Arc::ptr_eq(held, account))
         })
         .map(|(resume, _)| resume.clone())
         .collect();
@@ -1728,7 +1744,7 @@ fn claim_fee_stop_for_parked(
     }
     let mut notices = notices.lock().unwrap();
     notices.expire();
-    let record = notices.record(&account.notice_key());
+    let record = notices.record(&account.fee_notice_key());
     for owner in owners {
         record.owed.entry(owner).or_default().push(OwedStop {
             generation: Some(generation),
@@ -2696,6 +2712,7 @@ impl Registry {
             bars: &self.delegated_bars,
             parked: &self.parked,
             notices: &self.notices,
+            joining_holder: None,
             claim: None,
             key,
             authority,
@@ -3184,6 +3201,7 @@ impl Registry {
                 }
             });
         }
+        attempt.joining_holder = Some(holder);
         let replaced = match attempt.publish(&self.accounts, &account) {
             Ok(replaced) => replaced,
             Err(error) => {
@@ -3811,12 +3829,19 @@ impl Registry {
     ) -> Vec<crate::algos::Kept> {
         let mut notices = self.notices.lock().unwrap();
         notices.expire();
-        deliver_owed(
+        let mut delivered = deliver_owed(
             &mut notices,
             &account.notice_key(),
             from,
             Some((resume_id, out, label)),
-        )
+        );
+        delivered.extend(deliver_owed(
+            &mut notices,
+            &account.fee_notice_key(),
+            from,
+            Some((resume_id, out, label)),
+        ));
+        delivered
     }
 
     /// Takes what `from` is owed, or the told-once notice, as though every frame sent.
@@ -3831,7 +3856,9 @@ impl Registry {
         let mut notices = self.notices.lock().unwrap();
         notices.expire();
         let key = (user.to_owned(), name.to_owned(), fingerprint.to_owned());
-        let delivered = deliver_owed(&mut notices, &key, from, None);
+        let mut delivered = deliver_owed(&mut notices, &key, from, None);
+        let fee_key = (user.to_owned(), name.to_owned(), String::new());
+        delivered.extend(deliver_owed(&mut notices, &fee_key, from, None));
         (!delivered.is_empty()).then(|| {
             delivered
                 .into_iter()
@@ -3885,7 +3912,7 @@ impl Registry {
         live: Option<crate::algos::StopNotice>,
     ) -> crate::algos::StopNotice {
         let generation = *account.fee_stop_claim.lock().unwrap();
-        let key = account.notice_key();
+        let key = account.fee_notice_key();
         let notices = self.notices.clone();
         Box::new(move |kept| {
             if let Some(generation) = generation {
@@ -4141,6 +4168,7 @@ impl Registry {
             );
             // In the same step: no join can attach to the released account and miss the notice.
             if leave_resting_orders {
+                claim_fee_stop_for_parked(&self.parked, &self.notices, account, Some(holder));
                 account.handle.begin_disposal(DisposalCause::Removed);
                 account.running.fence_algo_commands();
             }
@@ -4415,9 +4443,6 @@ impl Registry {
             }
             holders.by_id.keys().copied().collect()
         };
-        if matches!(disposal, Disposal::BuilderFeePolicyChanged { .. }) {
-            claim_fee_stop_for_parked(&self.parked, &self.notices, account);
-        }
         Log::info(&format!(
             "dispose {}: {reason} (disposal={}, holders {holders:?})",
             account.name,
@@ -7183,7 +7208,7 @@ pub(crate) mod tests {
     /// The builder-fee claim publication takes, then the retired host's report.
     fn retire_for_fee(registry: &Registry, account: &Arc<Account>, kept: &str) {
         let _accounts = registry.accounts.lock().unwrap();
-        claim_fee_stop_for_parked(&registry.parked, &registry.notices, account);
+        claim_fee_stop_for_parked(&registry.parked, &registry.notices, account, None);
         drop(_accounts);
         (registry.keep_fee_stop_for_parked(account, None))(kept.into());
     }
@@ -7212,7 +7237,7 @@ pub(crate) mod tests {
                 registry.park("phone".into(), "u", vec![(account.clone(), 7)]);
                 registry.park("laptop".into(), "u", vec![(account.clone(), 8)]);
                 let _accounts = registry.accounts.lock().unwrap();
-                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account);
+                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, None);
                 drop(_accounts);
 
                 let (live, mut output) = mpsc::unbounded_channel();
@@ -7315,7 +7340,7 @@ pub(crate) mod tests {
                 let (account, _algos) = held_account();
                 registry.park("phone".into(), "u", vec![(account.clone(), 7)]);
                 let _accounts = registry.accounts.lock().unwrap();
-                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account);
+                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, None);
                 drop(_accounts);
                 // Its park ends before the retired host reports; the claim does not.
                 registry.parked.lock().unwrap().clear();
@@ -7351,7 +7376,7 @@ pub(crate) mod tests {
                 let (account, _algos) = held_account();
                 registry.park("phone".into(), "u", vec![(account.clone(), 7)]);
                 let _accounts = registry.accounts.lock().unwrap();
-                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account);
+                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, None);
                 drop(_accounts);
 
                 // Waiting, then its account output retires before the report.
@@ -7394,6 +7419,74 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_fee_claim_reaches_its_owner_on_a_differently_fingerprinted_successor() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                let (delegated, _algos) = held_account_with(None, "delegated-build".into());
+                registry.park("phone".into(), "u", vec![(delegated.clone(), 7)]);
+                retire_for_fee(&registry, &delegated, "stopped");
+                let (cosigned, _algos) = held_account_with(None, "cosigned-build".into());
+                assert_eq!(cosigned.registry_name(), delegated.registry_name());
+                let (out, mut rx, _) = crate::out::Out::channel(8);
+                assert_eq!(
+                    summaries(registry.deliver_notices(
+                        &cosigned,
+                        Some("phone"),
+                        "phone-2",
+                        &out.account("acct"),
+                        "acct"
+                    )),
+                    ["stopped"]
+                );
+                assert_eq!(texts(&mut rx).len(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_joining_socket_is_told_live_and_owes_its_own_park_nothing() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                let (account, _algos) = held_account();
+                account.hold(
+                    8,
+                    Live {
+                        outbox: Arc::new(|_| true),
+                        token: None,
+                    },
+                );
+                registry.park("phone".into(), "u", vec![(account.clone(), 7)]);
+                registry.park("laptop".into(), "u", vec![(account.clone(), 8)]);
+                // The phone's new socket resumed its park, then its init rebuilds.
+                registry
+                    .parked
+                    .lock()
+                    .unwrap()
+                    .get_mut("phone")
+                    .unwrap()
+                    .resumed_by = Some(9);
+                let _accounts = registry.accounts.lock().unwrap();
+                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, Some(9));
+                drop(_accounts);
+                (registry.keep_fee_stop_for_parked(&account, None))("stopped".into());
+                assert_eq!(
+                    registry.take_notice("u", "acct", &account.fingerprint, Some("phone")),
+                    None
+                );
+                assert_eq!(
+                    registry
+                        .take_notice("u", "acct", &account.fingerprint, Some("laptop"))
+                        .map(|kept| kept.summary())
+                        .as_deref(),
+                    Some("stopped")
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn an_empty_fee_stop_report_owes_nothing() {
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -7401,7 +7494,7 @@ pub(crate) mod tests {
                 let (account, _algos) = held_account();
                 registry.park("phone".into(), "u", vec![(account.clone(), 7)]);
                 let _accounts = registry.accounts.lock().unwrap();
-                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account);
+                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, None);
                 drop(_accounts);
                 (registry.keep_fee_stop_for_parked(&account, None))(Default::default());
                 assert!(registry.notices.lock().unwrap().records.is_empty());

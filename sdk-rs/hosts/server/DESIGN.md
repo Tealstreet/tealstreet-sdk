@@ -671,10 +671,11 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
   - A newer confirmed change rebuilds a private resident through normal admission
     and reports stopped algos. Resting venue orders stay at the venue. COSIGNED
     and DELEGATED resume skip residents with a changed confirmed policy.
-  - An omitted or malformed answer or an unverifiable `iat` keeps a resident's
-    current policy and defaults to fees on when there is no resident. A conflicting
-    confirmed policy requires a strictly newer signed `builderFeePolicyRevision`
-    than the running or pending policy. The revision comes from the database
+  - An omitted or malformed answer keeps a resident's current policy and defaults
+    to fees on when there is no resident, and is logged. `iat` is never compared
+    with this host's clock: a box running behind NX would silently charge an
+    opted-out user. A conflicting confirmed policy requires a strictly newer signed
+    `builderFeePolicyRevision` than the running or pending policy. The revision comes from the database
     observation, so token signing order and same-second signing cannot reorder it.
   - Optional `blofinBrokerId` (TEAL-634): the BrokerID NX resolves from the
     user's referring affiliate. Only a 1-32 ASCII-alphanumeric string is kept; any
@@ -1581,6 +1582,11 @@ Sessions and resume (same semantics as today):
   the recipient's output accepted every frame. A returning session carries what it
   could not receive under its own resume ID, and a claim still awaiting the report
   goes to that session's live output when the report arrives.
+  Claims follow the registry key, not the build fingerprint, since a device parked
+  on DELEGATED may return as COSIGNED. The socket whose own init retires the
+  account is told through its joining output, so its resumed park claims nothing.
+  From the fence until the retired engine is gone, a manual write on it is refused
+  as `notSent` rather than sent with the old fee policy.
 - **Stop notices name their algo.** Every "Chase on X stopped: …" or "TWAP on X stopped: …" (live, break-glass, SIGTERM, grace expiry, failed signer) is its own `error`, `data: [message, {forceToast: true, algo: {kind: "chase"|"twap", id}}]`, where `id` is the algo's `activeChasers`/`activeTWAPs` row id, so the page dedupes exactly. Errors the page missed still arrive joined in one notice without `algo`.
 
 ## Remote signer (claude-4yjlw0)

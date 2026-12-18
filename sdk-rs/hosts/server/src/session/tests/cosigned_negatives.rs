@@ -1057,7 +1057,6 @@ async fn join_fee_session(
     Option<crate::accounts::BuilderFeeExemptSocket>,
 ) {
     let (mut session, mut sent) = candidate(f, "alice");
-    session.identity.resume_from = resume_from.map(str::to_owned);
     let policy = exempt.map(|exempt| {
         crate::accounts::BuilderFeeExemptSocket::mark(
             &f.registry,
@@ -1065,8 +1064,18 @@ async fn join_fee_session(
             crate::auth::BuilderFeePolicy::new(exempt, 1),
         )
     });
+    if let Some(from) = resume_from {
+        session.identity.resume_from = Some(from.to_owned());
+        session.identity.resumable = true;
+        session.open().await;
+        while sent.try_recv().is_ok() {}
+    }
     let mut done = session.take_verified();
     session.init(init(Some("fee-owner"))).await.unwrap();
+    // A resumed park attaches its account again without a new proof.
+    if session.joined.contains_key("acct") {
+        return (session, sent, policy);
+    }
     let result = complete(
         &mut session,
         &mut sent,
@@ -1083,7 +1092,7 @@ async fn join_fee_session(
     (session, sent, policy)
 }
 
-/// Chase stop notices this session receives within `wait`, answering its signatures.
+/// Builder-fee stop notices this session receives within `wait`, answering its signatures.
 async fn chase_stops(
     session: &mut Session,
     sent: &mut crate::out::Receiver,
@@ -1096,7 +1105,7 @@ async fn chase_stops(
             let frame: Value = serde_json::from_str(&text).unwrap();
             if frame["t"] == "sign-req" {
                 device.answer(session, frame, Answer::Correct).await;
-            } else if frame["d"]["data"][1]["algo"]["kind"] == "chase" {
+            } else if text.contains("builder fee policy changed") {
                 stops += 1;
             }
         }
@@ -1149,6 +1158,7 @@ async fn cosigned_builder_fee_rebuild_tells_the_parked_owner_its_chase_stop_once
         1
     );
     let next = back.resume_id.clone();
+    back.close();
     for from in [Some(owner.as_str()), Some(next.as_str()), None] {
         let (mut again, mut again_sent, _) = join_fee_session(&f, &mut device, from, None).await;
         assert_eq!(
@@ -1165,6 +1175,51 @@ async fn cosigned_builder_fee_rebuild_tells_the_parked_owner_its_chase_stop_once
         again.close();
     }
     assert_eq!(f.private_writes.load(Ordering::SeqCst), 1);
-    back.close();
     rebuilt.close();
+}
+
+#[tokio::test]
+async fn cosigned_builder_fee_rebuild_by_the_parked_owner_itself_tells_it_once() {
+    let f = fixture_with_resting_orders(true, true).await;
+    let mut device = Device::default();
+    let mut old = Resident::start(&f, &mut device).await;
+    start_fee_chase(&f, &mut old, &mut device).await;
+    let mut parked = old.session.take().unwrap();
+    parked.identity.resumable = true;
+    let owner = parked.resume_id.clone();
+    parked.close();
+
+    // One device: the session that parked comes back with the changed policy and
+    // its own init retires the account. The joining output tells it; its park owes nothing.
+    let (mut rebuilt, mut sent, _exempt) =
+        join_fee_session(&f, &mut device, Some(&owner), Some(true)).await;
+    assert!(!Arc::ptr_eq(&rebuilt.joined["acct"].account, &old.account));
+    assert_eq!(
+        chase_stops(
+            &mut rebuilt,
+            &mut sent,
+            &mut device,
+            Duration::from_millis(500)
+        )
+        .await,
+        1
+    );
+    let next = rebuilt.resume_id.clone();
+    rebuilt.close();
+    for from in [owner.as_str(), next.as_str()] {
+        let (mut again, mut again_sent, _) =
+            join_fee_session(&f, &mut device, Some(from), Some(true)).await;
+        assert_eq!(
+            chase_stops(
+                &mut again,
+                &mut again_sent,
+                &mut device,
+                Duration::from_millis(200)
+            )
+            .await,
+            0,
+            "{from}"
+        );
+        again.close();
+    }
 }
