@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
+import { AUTO_STOP_MAX_ADVERSE_MOVE_BPS } from './enforcedRisk';
 import {
   DEFAULT_ENFORCED_RISK_MODE,
+  MAX_MIN_STOP_DISTANCE_PCT,
   enforcedRiskMaxLossValueError,
   enforcedRiskMaxLossValueFor,
   parseEnforcedRiskMaxLoss,
@@ -11,8 +13,16 @@ import {
 } from './enforcedRiskSettings';
 
 describe('enforced risk settings', () => {
-  it.each([undefined, null, 0, -1, 100, Infinity, NaN, '1'])('defaults an invalid stop distance (%s)', (value) => {
-    expect(withEnforcedRiskDefaults({ minStopDistancePct: value }).minStopDistancePct).toBe(0.5);
+  it.each([undefined, null, 0, -1, 75, 80, 100, Infinity, NaN, '1'])(
+    'defaults an invalid stop distance (%s)',
+    (value) => {
+      expect(withEnforcedRiskDefaults({ minStopDistancePct: value }).minStopDistancePct).toBe(0.5);
+    },
+  );
+
+  it('accepts floors up to just below the auto stop band (TEAL-844)', () => {
+    expect(MAX_MIN_STOP_DISTANCE_PCT * 100).toBe(AUTO_STOP_MAX_ADVERSE_MOVE_BPS);
+    expect(withEnforcedRiskDefaults({ minStopDistancePct: 74.99 }).minStopDistancePct).toBe(74.99);
   });
 
   it('resolves valid account floors and inherits the global floor for other governed accounts', () => {
@@ -22,7 +32,7 @@ describe('enforced risk settings', () => {
       minStopDistancePct: 0.75,
       accountOverrides: {
         custom: { maxLoss, minStopDistancePct: 2 },
-        invalid: { maxLoss, minStopDistancePct: 100 },
+        invalid: { maxLoss, minStopDistancePct: 75 },
         exempt: { exempt: true, minStopDistancePct: 3 },
       },
     });

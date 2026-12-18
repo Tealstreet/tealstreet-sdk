@@ -615,6 +615,7 @@ const httpTransport = (
   onHttpTiming?: (event: EngineEvent) => void,
 ): {
   mode: 'direct' | 'how';
+  backgroundReadAdmission: NonNullable<Transport['backgroundReadAdmission']>;
   invalidateCatalogue(): void;
   connectionDiagnostic(): ConnectionCloseDiagnostic | undefined;
   hiddenTimerLateness(): TimerLatenessBucket;
@@ -1524,6 +1525,21 @@ const httpTransport = (
   const request: Transport['request'] = async (request) => (await prepare(request)).bind(request).dispatch();
   return {
     mode: adapter ? 'how' : 'direct',
+    backgroundReadAdmission: async (url, weight, core, signal) => {
+      if (!infoBudget) throw new HttpPreparationError('unsupported');
+      const request = { url, method: 'POST', headers: {}, body: undefined };
+      const route =
+        publicPrefix === undefined
+          ? restRoute(provider, exchange, restOptions, restRouting, request, transport.serverHeaders, 'public')
+          : { baseURL: publicPrefix ? `${publicPrefix}/${url}` : url, proxied: false };
+      const target = route.baseURL ?? url;
+      const key = hyperliquidInfoBudgetKey(
+        new URL(url).origin,
+        adapter ? tunnelEgressUrl(routing.howEgress) : target === url ? undefined : target.slice(0, -url.length),
+        Boolean(adapter),
+      );
+      return infoBudget.backgroundIssuance(key, weight, core, signal);
+    },
     invalidateCatalogue: () => {
       for (const origin of catalogueOrigins) void sharedHyperliquidCatalogue.invalidateOrigin(origin);
     },
@@ -1752,6 +1768,7 @@ export const createEngineTransport = (
       readHttp?.invalidateCatalogue();
       publicReadHttp?.invalidateCatalogue();
     },
+    ...(DIRECT_PUBLIC_READS.has(exchange) ? { backgroundReadAdmission: directHttp.backgroundReadAdmission } : {}),
     httpMode: http.mode,
     reconnectDiagnostics,
     engineOptions: {

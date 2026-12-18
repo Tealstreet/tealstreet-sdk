@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 pub(crate) mod bounds;
 mod history_completeness;
 mod order_actions;
-mod order_frames;
+pub(crate) mod order_frames;
 mod settings;
 #[cfg(test)]
 use bounds::EARLY_TOPICS;

@@ -3332,7 +3332,12 @@
         "45.76.52.241",
         "108.61.247.61"
       ],
-      "supportedTPSLTriggerTypes": [],
+      "supportedTPSLTriggerTypes": [
+        "last_price",
+        "mark_price"
+      ],
+      "defaultTPTriggerType": "last_price",
+      "defaultSLTriggerType": "mark_price",
       "orderPendingUpdateDelay": 250,
       "stopOrderPendingUpdateDelay": 250,
       "requiresCors": true,

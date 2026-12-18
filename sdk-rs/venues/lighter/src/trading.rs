@@ -908,7 +908,7 @@ impl Lighter {
     /// None for a builder-fee exempt account: no integrator attributes, and the
     /// fee gate's tier check and approval read are skipped with them.
     fn builder(&self) -> Option<sign::Builder> {
-        if self.options.builder_fee_exempt {
+        if self.options.skip_builder_fee {
             return None;
         }
         self.options

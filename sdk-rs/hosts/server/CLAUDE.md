@@ -788,6 +788,56 @@ field, and never log the token. Contract, env vars and delivery semantics:
 `DELEGATED_RETENTION.md` "Host notification lane".
 
 
+## Realtime events link (TEAL-653)
+
+`src/event_link.rs` is the box's end of REALTIME_EVENTS_v1 §7/§8: one WebSocket to
+the hub at the host-notify host's `/internal/events`, with the host-notify bearer and
+`X-Tealstreet-Box`. `TEALSTREET_EVENT_LINK_URL` may override the path or scheme but
+must name the host-notify host, since the bearer belongs to it; `off` turns the link
+off, and no host notify means no link.
+
+- The session task alone owns the socket and reads and writes it from one poll loop
+  (`Session::wait`): a hub frame is applied as soon as it is read (at most
+  `MAX_READS_PER_POLL` per poll, so pings and writes are never starved), and a frame
+  is decided synchronously right before `start_send`, after the socket has flushed
+  and is ready. Never split the socket or queue hub frames: that reopens the window
+  in which a frame is decided under terms a later withdrawal, T1 downgrade or `slow`
+  changed.
+- Interest leases (§8) outlive a reconnect and lapse 2 minutes after their last
+  renewal; renewing a lapsed key is a new watch. Send history is kept per account's
+  watch (`Leases::watch`) and keeps pacing while that watch only shrinks (`paces`), at
+  record and at every due check; a new lease generation (an added key, or one renewed
+  after it lapsed) gets its first frame at once. A new
+  watch reads stores at once; it and a changed `slow` re-arm the idle wake; a renewal
+  does neither, so continuous renewals never hold back pings or polls.
+- It publishes only DELEGATED residents still running (§22) whose own router grant is
+  the owner's current one, enforced or shadowed (`Running::lease_current`,
+  `Permit::current`); frames carry that grant's `ownerEpoch`, and custody, signing
+  generation and epoch are checked again at the write; the last check runs under the
+  resident's router-grant lock in the same step as `start_send`
+  (`Observation::commit`, `Permit::while_current`). A frame is prepared, then
+  rechecked (leases, silence, deadline; a state frame with no known lease coverage is
+  refused at the hand-over), then committed. The socket is never polled at or past
+  silence or a write's deadline. A frame is decided only once all
+  readable hub input is applied (up to `CATCH_UP_LIMIT`, then that frame is skipped;
+  pings, gaps and store polls never wait for input). A store read answered past
+  `READ_TIMEOUT` is dropped. Once input is busy, the rest of that poll's state frames
+  are skipped without waiting again. Accepted limitation (lead, 2026-12-18): a signer
+  return, native disposal or registry release/removal/replacement racing the
+  hand-over can let one more read-only frame out under the ending epoch; the hub's
+  custody admission and Phase 3 epoch frames are authoritative. Rationale at `observe`'s `commit` in `event_link.rs`.
+- `positions` goes at the lease's cadence (never under `slow`) and at once on a change
+  of side, size or `loaded`, a new epoch or T1 turning on; T1 only under a lease with
+  `t1`. `observedAt` is stamped in the engine turn that reads the rows. `loaded` is
+  `positions_complete()`, false while any leg's size is unreadable (such a leg is a row
+  with an unknown size). Epochs are `box:boot:n`, `n` raised per account object and
+  signing generation (`Epochs`).
+- Silence is inclusive at 45 s after the last hub frame was read; pings go every 15 s,
+  also during store reads and between writes; every write has `SEND_TIMEOUT`.
+- Gaps (`EventLink::report_gap`, for Phase 3's outbox) are validated before the ledger
+  keeps them, kept one per epoch with ledger-wide revisions, and resent each link
+  until acked. Frames are only the events crate's types.
+
 ## DELEGATED reconnect resume
 
 AGT-54: a reconnect inside the 60-second resume grace re-attaches a parked
@@ -896,3 +946,20 @@ leaves the signer, jobs and existing latch intact. Missing purpose, explicit
 `recovery` and unprotected operator starts retain their existing behavior.
 These guards do not export or migrate keys and do not advertise
 `residentTransferV1`; the planned-roll transfer protocol is still pending.
+
+Rebalance starts carrying `rebalanceAttempt` are create-only (TEAL-818): the
+inventory's `rebalanceStartToken` is consumed under the same lock, every other
+latch creation clears it, and replays must match boot, attempt, cap and mode.
+Contract: `DESIGN.md` "Create-only rebalance starts".
+
+## Resident Auto SL (TEAL-835)
+
+`src/resident_auto_stop.rs` runs the enforced-risk crate's Auto SL maintainer natively for a
+DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP` (on by default since Sam's 2026-12-18
+ship decision; `0` off), a delivered policy and no live holder. Contract and what is still missing:
+`DESIGN.md` "Resident Auto SL". Its decisions are the crate's; change policy in the crate (TS
+parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
+before the auto stop caller-id tag, TEAL-838 (client stand-down), TEAL-648 recording of resident
+stops, TEAL-871..875 and TEAL-898 (hold and uncertainty gaps) land; #4425, which delivers it, is
+gated on them. Until then the resident and a page can both act on one side (DESIGN lists what
+each fences).

@@ -82,6 +82,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_DIAGNOSTIC_BUILD`                                                   | `0`            | `1` enables `diagnostic:server-health` frames for verbose clients                                                                                                                                      |
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup              |
+| `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `1`            | Startup switch for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): on by default, `0` off; other nonempty values refuse startup. Inert until TEAL-656 delivers a risk policy |
 | `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                            |
 
 The production image compiles the `delegated-order-frames` feature but keeps its
@@ -265,13 +266,13 @@ no forwarded headers. JSON bodies are bounded to 2 KiB. Never send them through
 the public router. Only the on-box inventory response contains raw user IDs;
 new drain logs contain `user_tag` only.
 
-| Path                       | JSON body           | Result                                                                                                                                                                                                                                                                                                     |
-| -------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/admin/user-drain/start`  | `{userId, capMs?}`  | Install an admission latch and return the summary below. Default cap 1,800,000 ms; accepted range 1–86,400,000 ms. Repeating start returns the same drainId and original cap.                                                                                                                              |
-| `/admin/user-drain/status` | `{userId}`          | Current summary, including users with no socket and parked algos. Does not start a drain.                                                                                                                                                                                                                  |
-| `/admin/user-drain/cancel` | `{userId, drainId}` | Remove that exact latch and return status. Stale/missing ID, an in-progress force, or sockets already committed to close returns 409.                                                                                                                                                                      |
-| `/admin/user-drain/force`  | `{userId, drainId}` | Explicit break-glass for that user only; return summary plus `settled`. Stale/missing ID or another force in progress returns 409.                                                                                                                                                                         |
-| `/admin/users`             | none                | `{users:[{userId,userTag,liveSockets,hasRunningAlgo,runningJobs,drain}]}` sorted by userTag. `drain` is the same summary as status, or null. Includes idle parked accounts, parked jobs, live sockets and installed latches. More than 4096 inventory entries returns 503, never a partial roll inventory. |
+| Path                       | JSON body                                                | Result                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| -------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/admin/user-drain/start`  | `{userId, capMs?, protectResidents?, rebalanceAttempt?}` | Install an admission latch and return the summary below. Default cap 1,800,000 ms; accepted range 1–86,400,000 ms. Repeating start returns the same drainId and original cap. `protectResidents` is described under Resident movement guards; `rebalanceAttempt` selects the create-only start below.                                                                                                                                 |
+| `/admin/user-drain/status` | `{userId}`                                               | Current summary, including users with no socket and parked algos. Does not start a drain.                                                                                                                                                                                                                                                                                                                                             |
+| `/admin/user-drain/cancel` | `{userId, drainId}`                                      | Remove that exact latch and return status. Stale/missing ID, an in-progress force, or sockets already committed to close returns 409.                                                                                                                                                                                                                                                                                                 |
+| `/admin/user-drain/force`  | `{userId, drainId}`                                      | Explicit break-glass for that user only; return summary plus `settled`. Stale/missing ID or another force in progress returns 409.                                                                                                                                                                                                                                                                                                    |
+| `/admin/users`             | none                                                     | `{users:[{userId,userTag,liveSockets,hasRunningAlgo,runningJobs,rebalanceStartToken,drain}],rebalanceStartV1,bootId}` sorted by userTag. `rebalanceStartToken` is null while a latch exists (create-only starts below). `drain` is the same summary as status, or null. Includes idle parked accounts, parked jobs, live sockets and installed latches. More than 4096 inventory entries returns 503, never a partial roll inventory. |
 
 The summary is `{userTag,drainId,state,capMs,elapsedMs,hasRunningAlgo,algosDone,
 pendingStarts,runningJobs,liveSockets,released,closeCode:4100}`. `drainId` and
@@ -1695,6 +1696,126 @@ a socket uses, as one more in-process client:
   - Algos are owned by the account entry in `accounts.rs` and die on dispose. Chases and TWAPs keep running while the account is parked.
 - **Wire:** algo ops (`chaser:*`, `twap:*`, `exec`) reach the algo through a registry in `accounts.rs`: `fn algo(op) -> Option<&dyn AlgoFactory>`. Replies use the existing op names.
 
+### Resident Auto SL (TEAL-835)
+
+`src/resident_auto_stop.rs` runs `safe-cex-enforced-risk`'s Auto SL maintainer (`host::maintainer`,
+the policy the web page runs) on a DELEGATED account's algo thread, over the same account port.
+Its book is the CLI gate's (`cli_gate::read_store_book`): the store alone, every resting opening
+reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
+
+- **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP` on (the default; read
+  once per process), a client delivered the account's policy (`AlgoInput::RiskPolicy`, highest revision
+  kept; a newer one also replaces the trader's exclusions and merges its ownership record), the
+  resident key can still sign (`ResidentCopy::available`, false on a poisoned lock), the account
+  is still the published one (its holders not disposed: a settings successor sharing the key
+  keeps it signing, and the old host reads its `Dispose` only later), the account's disposal has
+  not begun, and no client holds it live. Each send rechecks, so a client that attaches mid-round
+  ends the round, as does a delivery queued during it; queued deliveries are all applied before
+  the next round. `Account::deliver_risk_policy` is the one ingress (TEAL-656 wires its message
+  to it): it publishes the revision on the account (`Running::risk_revision`) before the algo
+  host reads it, so a round on an older revision yields, and stops before its next write, even
+  while the newer one still waits in the host's inbox. No client advertises standing down yet (TEAL-838), so a held account is the
+  client's. It never takes the TEAL-648 lease.
+- **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
+  `{autoStopWriter: "resident" | "client"}` to live holders.
+- **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
+  of attached legs, against writers it cannot see (a LOCAL page).
+- **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
+  amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. A journal
+  line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
+  `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
+  backs off); anything else, an unreadable placement answer included, may rest. A placement that
+  is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
+  the command is queued, so a task cut short mid-write leaves it held; only a proven no-effect
+  answer frees it. Nothing on a held side is maintained (no placement, amend or cancel), past the
+  maintainer's 10 s frame hold too. An acknowledged one holds until an authoritative read of the
+  orders (`loaded.orders`) shows a working (`Open`) protective stop of its symbol and side under
+  one of the ids its answer returned (an id alone could be another symbol's order; a row still
+  creating, updating or cancelling keeps it held), or shows such a row closed or cancelled, or
+  one of its ids filled with no row of it live and its position side flat (a partial fill keeps
+  it held). Its ids are handed to the maintainer as its own before the hold goes, so a successor
+  that inherited the hold moves that stop rather than placing a second. The resident's maintainer takes a sent stop as arrived only
+  by an id (`MaintainerState::arriving_by_id`; the page adopts one by its trigger price), so a
+  trader's untagged stop at that price is never owned or moved. An unknown one, or an empty acknowledgement,
+  has no id to correlate, so it holds and that side stays the client's: it fails closed, never
+  re-sent; the caller-id tag is the real fix (TEAL-871). No row ends that hold, not even the stop
+  landing at the price it was sent at after the plan has moved (Claude r2), since nothing tells
+  it from a trader's stop there; adopting it by price is not done. **The concession:** while no
+  client is attached, that side has no maintained stop and no time limit until the holds go (a
+  box restart or move) or a client attaches. Each such hold is reported as
+  `resident_auto_stop.unresolved`: an error journal line and a Sentry event, throttled per
+  fingerprint. Both carry only the closed fields `signer.failing` does (verified user, user tag,
+  venue name), never the account name, symbol or an order id. The holds live in the registry by
+  `(user, registry_name)` (`Registry::resident_holds`), so an account rebuilt on this box (new
+  settings, a replacement) inherits the holds still open; a box restart or move loses them
+  (TEAL-875, with TEAL-648). A rebuild does not carry confirmed ownership: once a predecessor saw
+  its stop and dropped the hold, its successor reads that stop as the trader's (TEAL-871).
+  A placement cut short before its answer (its task ended mid-write) is reported as unresolved
+  too. The algo port settles the account's pre-dispatch refusals and keeps partial-effect
+  evidence only for the resident's own commands; other algos' answers are unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
+  reduce-only orders.
+- **Admission and signer hold.** Each write is admitted in one step under the registry's
+  `accounts` lock, then the account's holders lock, the order `stop` takes them. It checks that
+  the account is still the registry's current entry for its key (a replacement is installed
+  before the old account's holders are disposed), that its holders are not disposed, that no
+  client is live, and that no revision newer than the round's was delivered
+  (`deliver_risk_policy` publishes under the holders lock). Then it holds the resident key
+  (`AccountSigner::hold_resident`, the barrier a signature in flight uses) and queues the command.
+  A client attaching, a replacement, retirement or a delivery lands wholly before or after it. The
+  hold lasts until the write settles, so an AGT-383 return to COSIGNED in place refuses
+  `mode_transition_busy` meanwhile rather than the browser signing a resident write. Its answer
+  is awaited at most 60 s (`WRITE_ANSWER`), so a write the account never answers cannot keep that
+  return busy for good; past the bound the write may still rest and its side stays held. The algo
+  port settles the native host's own pre-dispatch refusals (`pending command limit reached`,
+  `account command IDs exhausted`) as `notSent` at once; `command ID already pending` names an
+  earlier command still in flight and settles nothing.
+- **On by default, inert until TEAL-656.** `TEALSTREET_RESIDENT_AUTO_STOP` defaults on (Sam,
+  2026-12-18: ship it switched on); `0` turns it off. Nothing sends `RiskPolicy` until TEAL-656
+  wires its message to `deliver_risk_policy` (#4425), so until then no account has a delivered
+  policy and the maintainer writes nothing; it only wakes every 5 s. This merges as inert
+  infrastructure (lead, 2026-12-18): #4425 must not deliver a policy until every gate below
+  closes. They must land before TEAL-656 ships, because once a policy arrives two writers can act
+  on one side, and the resident's own hold can still let a second stop through (TEAL-898):
+  - the auto stop caller-id tag. The crate's `owns_auto_stop` claims every auto-stop-tagged order,
+    so the resident may amend, cancel or consolidate a LOCAL page's or a parked tab's tagged
+    stops, while that page reads the resident's untagged stop as the trader's. Two Tealstreet
+    users who register one venue key as DELEGATED get a resident each, and each reads the other's
+    untagged stop as the trader's and places its own; only the tag prevents that doubling;
+  - clients standing down (TEAL-838), and the resident's stops recorded in the TEAL-648
+    ownership record;
+  - an unknown placement correlated through that tag (TEAL-871);
+  - the engine send authority (TEAL-872, #4426): a queued resident write that outlives its
+    signer hold (an AGT-383 return landing after `WRITE_ANSWER`) could otherwise be signed by the
+    browser, and a retired incarnation's queued write could still dispatch;
+  - TEAL-656's delivery calling `deliver_risk_policy`, the fence TEAL-873 asked for (in place);
+  - queued writes fenced at native dispatch by account incarnation, since native
+    `begin_disposal` still permits I/O, including the legacy owner-less writes of 11 venues
+    (TEAL-874);
+  - held placements kept across a box restart or move, with TEAL-648 (TEAL-875; the same-box
+    part is in place). Until then an unknown placement's side is free again after a full
+    **box restart**, and its stop may be sent a second time;
+  - the resident's confirmed ownership kept across an **account rebuild** (TEAL-871): once the
+    predecessor has seen its stop and dropped the hold, a successor reads it as the trader's and,
+    on a plan move, places beside it (Codex r4 1);
+  - ownership records scoped by symbol, side and id (`recorded_ownership` keys account and id
+    alone, so the resident can move another symbol's stop sharing an id; Codex r4 3), and the
+    crate's other price-based adoption paths (the Bybit Full-slot legacy match, HyroTrader
+    `is_own_leg_after_fill`) turned off for the resident (Codex r4 4), both TEAL-871;
+  - the hold and uncertainty gaps Codex r5 found (TEAL-898): a partial fill or an incomplete
+    positions read releases a hold; a confirmed stop turning Updating or Canceling, or the orders
+    going unloaded, lets a second placement through; an unknown amend or cancel is resent; and
+    the Hyperliquid/Bitrue place-then-cancel repricing.
+- **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
+  SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
+  is what lets the resident keep writing beside such a client.
+- **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
+  chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
+  `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
+  read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
+  thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
+  arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per
+  minute.
+
 ## Multi-node (fe7lgm; post-cutover design, not implemented)
 
 Today `connect-tyo` is one Cloudflare tunnel to exchange-01. exchange-02 is a
@@ -1967,3 +2088,30 @@ latch decision. Refusal does not revoke a provider, stop a job or change a latch
 The guards add no export path or transfer capability advertisement. Planned-roll
 resident migration still requires the reviewed box-to-box protocol and router
 coordinator; these prerequisites alone do not make a resident survive a restart.
+
+### Create-only rebalance starts (TEAL-818)
+
+The local admin inventory advertises `rebalanceStartV1: true` and `bootId`.
+Each candidate without a drain returns a `rebalanceStartToken`. The token
+proves only that no latch has existed for that user since it was minted: every
+latch creation (operator, protected, idle release or rebalance) clears it, and a
+later inventory mints a new one. Users absent from the inventory have none. For this path, callers persist the selected
+mode, cap and `rebalanceAttempt: {bootId, startToken, attemptId}` before posting
+to `/admin/user-drain/start`. The attempt ID is caller generated. Use the same
+request on an uncertain response. Only omission of `rebalanceAttempt` selects
+the legacy start. An explicit null or malformed attempt returns HTTP 400.
+
+Under the user admission lock, the start consumes the inventory token and
+creates a latch. A matching attempt replays the same latch with its current
+status. A different latch returns HTTP 409 `already-draining`, including an
+idle release latch. The original requested cap and protection mode are bound to the attempt.
+A retry with different values returns `attempt-mismatch`, even if a legacy
+operator request has strengthened the latch's effective protection. A token the box no longer holds
+(consumed, cleared by another latch, or never issued) returns
+`stale-start-token` if no latch can be replayed. A protected start refused with
+`delegated-resident` or `live-socket` installs no latch and spends the token
+under the user lock. Any delayed or retried start with that token is stale.
+The admin inventory advertises `rebalanceRefusalSpendsToken:true` for callers
+that require this behavior before sending protected starts. A different boot returns
+`source-restarted`. Losing the original latch or source incarnation requires
+reconciling the pending move before starting a new attempt.

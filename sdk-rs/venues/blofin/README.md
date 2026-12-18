@@ -125,7 +125,29 @@ Trading validation and compensating writes follow the legacy TS adapter.
 Normal split lots and grouped rows do not gain a whole-plan native min/max gate;
 legacy partial-placement cases remain known issues. Existing zero-size and
 trigger shape/provenance checks remain in the venue driver. Unknown
-stored protection references normalize to the TS default `last`.
+stored protection references normalize to the TS default `last`, which is
+BloFin's own default for a row that reports none, so an edit never moves an
+existing stop off its real source.
+
+A fresh standalone or conditional attached stop loss defaults to mark when the
+caller omits a trigger source (TEAL-755); take-profits keep last. A standalone
+stop or take-profit takes its leg source, then its own `triggerType`, which names
+only its own leg. Explicit TP/SL sources are sent for entry brackets; an entry
+bracket with no chosen source sends none. A replacement, with or without a stored
+source, keeps master's `last` for a source it cannot carry over.
+Order snapshots and private stream rows publish the venue-reported sources,
+including on an entry's attached legs, so an edit carries a reported mark. A
+TP/SL leg's source is only its per-leg field: live (2026-12-18, DOGE-USDT), the
+`orders-algo` push for a mark stop read `slTriggerPriceType` `mark` beside a
+generic `triggerPriceType` `last`. A later stream or snapshot row that omits an
+unchanged leg's source keeps the one that leg's own latest row reported; a
+carried source is not read-back proof for an edit. A guarded replacement's cancel
+must clear every one of master's own reference for the leg (a carried copy reads
+as last), the reference the replacement sends, and last when the entry's source
+was carried, at planning and at the final send. A merged leg sends
+`last` for an unrecognised source. See
+[BloFin's trading API](https://docs.blofin.com/index.html#trading).
+
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
 on order-algo with the documented string `reduceOnly: "true"` and lists reduce-only
 trigger rows as reduce-only Conditionals. Close-only and non-GTC triggers stay refused.
