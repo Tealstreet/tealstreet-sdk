@@ -66,6 +66,10 @@ export class WasmEngine implements WasmEngineLike {
   signFailed(attempt: number, code: 'refused' | 'timedOut' | 'invalidResult' | 'unavailable', now: number): string;
   prepareDispatch(now: number): string;
   timer(timer: number, now: number): string;
+  /** `algos` builds (every family): JSON of `EnforcedRiskOpeningRequest` → `EnforcedRiskOpeningAnswer` (`host.d.mts`). */
+  enforcedRiskOpening(requestJson: string): string;
+  /** `algos` builds (every family): JSON of `EnforcedRiskAutoStopRequest` → `EnforcedRiskAutoStopAnswer` (`host.d.mts`). */
+  enforcedRiskAutoStop(requestJson: string): string;
   free(): void;
 }
 

@@ -231,3 +231,22 @@ fn auto_sl_prices_an_opening_and_the_held_side_from_the_store() {
     assert!(at.price > 0.0 && at.price < 60_000.0, "{at:?}");
     assert!(frozen["main"][SYMBOL]["long"].is_object(), "{frozen}");
 }
+
+#[test]
+fn another_symbols_liquidation_never_bounds_the_stop() {
+    let alone = plan_auto_stop(
+        &store(Some(long(0.1))),
+        &StoreExtras::default(),
+        &auto_stop(enforced(true)),
+    );
+    // an ETH long listed first, liquidating just under the market
+    let mut both = store(Some(long(0.1)));
+    let mut eth = long(1.0);
+    eth.id = "ETHUSDT:long".into();
+    eth.symbol = "ETHUSDT".into();
+    eth.liquidation_price = 59_990.0;
+    both.positions.insert(0, eth);
+    let with_eth = plan_auto_stop(&both, &StoreExtras::default(), &auto_stop(enforced(true)));
+    assert!(matches!(alone, AutoStopAnswer::Plan { .. }), "{alone:?}");
+    assert_eq!(with_eth, alone);
+}

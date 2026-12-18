@@ -129,12 +129,15 @@ pub enum AutoStopAnswer {
     },
 }
 
-/// Every position row with its liquidation price, which the crate's `Position` does not carry.
-fn host_positions(store: &AlgoStore, extras: &StoreExtras) -> Vec<HostPosition> {
+/// `symbol`'s position rows with their liquidation price, which the crate's `Position` does not
+/// carry: TS reads the book's own rows (`book.positions`), so another symbol's liquidation never
+/// bounds this one's stop.
+fn host_positions(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Vec<HostPosition> {
     store
         .positions
         .iter()
         .enumerate()
+        .filter(|(_, p)| p.symbol == symbol)
         .map(|(i, p)| HostPosition {
             position: position_of(p, extras.contracts_native.get(i).copied().flatten()),
             liquidation_price: (p.liquidation_price.is_finite() && p.liquidation_price > 0.0)
@@ -174,10 +177,7 @@ pub fn decide_opening(
     let exchange = store.venue.as_str();
     let auto_stop_loss = state.auto_stop_active(account, Some(&trade.market), exchange);
     let book = store_book(&trade, &state, account, &request.policy, request.now);
-    let positions: Vec<HostPosition> = host_positions(store, extras)
-        .into_iter()
-        .filter(|row| row.position.symbol == request.symbol)
-        .collect();
+    let positions = host_positions(store, extras, &request.symbol);
     let options = OpeningOptions {
         preview: request.preview,
         account,
@@ -223,7 +223,7 @@ pub fn plan_auto_stop(
     let account = request.account.as_str();
     let book = store_book(&trade, &state, account, &request.policy, request.now);
     let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
-    let positions = host_positions(store, extras);
+    let positions = host_positions(store, extras, &request.symbol);
     let native: HashMap<&str, f64> = store
         .orders
         .iter()

@@ -813,6 +813,12 @@ fn enforced_risk_reads_the_account_through_the_algo_port() {
     assert_eq!(answer(&engine, "ETHUSDT")["kind"], "noMarket");
     engine.algo_start("acct", 0.0, WALL).unwrap();
     assert_eq!(answer(&engine, "BTCUSDT"), before);
+    // a frame the running port has not taken yet is already read
+    engine.ws_message(1.0, "ticker 101", 1200.0).unwrap();
+    let bid = engine
+        .algos
+        .read_store(&*engine.inner, |store| store.tickers["BTCUSDT"].bid);
+    assert_eq!(bid, Some(101.0));
 
     let auto_stop = serde_json::json!({
         "account": "acct", "symbol": "BTCUSDT", "side": "long",

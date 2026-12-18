@@ -563,16 +563,14 @@ impl AlgoHost {
         self.running.is_some()
     }
 
-    /// The account as the algos' port reads it: the running port's store, else the same
-    /// projection of the engine's store. `None` for an engine without a store.
+    /// The account as the algos' port reads it, projected fresh from the engine store: the port
+    /// itself catches up only when algo work runs, so it can be behind a frame the engine took.
+    /// `None` for an engine without a store.
     pub(crate) fn read_store<R>(
         &self,
         engine: &dyn AnyEngine,
         read: impl FnOnce(&AlgoStore) -> R,
     ) -> Option<R> {
-        if let Some(algos) = &self.running {
-            return Some(read(&algos.port.store.borrow()));
-        }
         let store = engine.store()?;
         let mut projected = AlgoStore {
             venue: self.venue.clone(),
