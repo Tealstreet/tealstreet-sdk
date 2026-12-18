@@ -5407,3 +5407,38 @@ reserve with KiB rounding.
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | bybit | 154074092342 / 154074092538 | 2944058 | 2942976 | 2955264 | 11206 | `f05577e463d660d3c4ff625d68e18a2dcb42507270055f58516f2eb7dd979dd1` |
 | hyperliquid | 154074092419 / 154074092688 / 154074092602 | 2647243 | 2647040 | 2658304 | 11061 | `5eb9e3d16ebabb03970e83fb9bf4f69eb04be3e67cba1691f9bb987a9942035b` |
+
+## 2026-12-17 — TEAL-798 background issuance host hook (#4407)
+
+Rust SDK run 50108228850, derive job 154499279560, measured optimized web
+and Node modules at PR head `3a0e79e7dcf99aa5fd4633e0f19cf424be4e43f7`
+(CI merge `916d9cc428c208138ca25d7264fc013f33db0da7`). The shared WASM
+host hook adds the background-issuance callback/export to family packages.
+The sealed artifacts 17141956370 (derive) and 17142221088 (orderly,
+job 154499279352) passed `update-wasm-caps.mjs` validation
+against the measured build inputs, run and source; Rule 17 restores the
+10 KiB reserve with KiB rounding. Growth requires independent CLEARs.
+
+| module | measured B | cap before | cap after | reserve B | web and Node SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| derive | 2178004 | 2177024 | 2188288 | 10284 | `07ee7864ad0763df0f8da45e91fe6b5bef3f20b4b2e349765ef759b2225b3701` |
+| orderly | 2024388 | 2023424 | 2034688 | 10300 | `0dee65e5df86af31a735dfc62ccee3bce4ae7e0e443a63536b205b73bf1d8ab6` |
+
+Replay measurement jobs 154499280443 (derive) and 154499280454 (orderly)
+reported the same module sizes and hashes, failing on the same byte ceilings.
+
+## 2026-12-18 — TEAL-755 BloFin mark default and reported sources (#4420)
+
+Rust SDK run 50231284955 at PR head `beffec27b621fe50cb255635f6473084cc56643a`
+measured the BloFin family web module at 2,376,314 B (SHA-256
+`2488c50022c277a7a832c4f31a749b580a846fbf13db374eb87d26bd1b5788bf`) in the
+[family job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50231284955/job/154922390953)
+and the
+[replay measurement job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50231284955/job/154922391263),
+634 B over its 2,375,680 B cap. The growth is the stop-loss mark default and the
+reported tp/sl trigger types published by `map_orders`. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2376314 | 2375680 | 2386944 | 10630 |

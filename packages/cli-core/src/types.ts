@@ -46,6 +46,7 @@ export interface WebSocketLike {
  */
 export interface ExchangeLike {
   name: string;
+  readonly bitgetAccountMode?: 'classic' | 'uta';
   /** Synchronize native private state before making a store-based decision. */
   syncAccountState?: () => void;
   store?: {

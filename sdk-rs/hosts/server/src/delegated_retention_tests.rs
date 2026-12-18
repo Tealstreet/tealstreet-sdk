@@ -5,6 +5,27 @@ use safe_cex_engine::signing::{Algorithm, Capability, KeyRef};
 
 const RETAIN: Duration = Duration::from_secs(48 * 60 * 60);
 
+#[tokio::test]
+async fn rebalance_start_rejects_a_retry_bound_to_another_source_boot() {
+    let registry = tests::registry();
+    let socket = registry.user_drains.reserve_socket("fixture").unwrap();
+    let list = registry.user_drains.list().unwrap();
+    let token = list["users"][0]["rebalanceStartToken"].as_str().unwrap();
+    drop(socket);
+    let result = registry.start_rebalance_user_drain(
+        "fixture",
+        1000,
+        false,
+        crate::user_drain::RebalanceAttempt {
+            boot_id: "00000000-0000-4000-8000-000000000000".into(),
+            start_token: token.into(),
+            attempt_id: "0123456789abcdef".into(),
+        },
+    );
+    assert_eq!(result, Err("source-restarted"));
+    assert!(registry.user_drains.status("fixture")["drainId"].is_null());
+}
+
 #[tokio::test(start_paused = true)]
 async fn resident_transfer_movement_guards_preserve_retained_signing_and_install_no_latch() {
     tokio::task::LocalSet::new().run_until(async {

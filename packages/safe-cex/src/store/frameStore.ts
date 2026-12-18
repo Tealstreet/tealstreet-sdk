@@ -14,7 +14,7 @@ import { readCandleFrame } from './candleFrames';
 import { readFillFrame } from './fillFrames';
 import { readMarketFrame } from './marketFrames';
 import { readNativeDerivedSections } from './nativeDerivedFrames';
-import { readManagedOrderFrame, readOrderFrame } from './orderFrames';
+import { OrderFrameReader } from './orderFrames';
 import { readPositionFrame } from './positionFrames';
 import { readStoreSettings, readStoreStatus } from './storeFrames';
 import { readTickerDeltaFrame, readTickerFrame, readTickerObservationFrame } from './tickerFrames';
@@ -212,6 +212,8 @@ export class FrameStore {
   private appliedSections = 0;
   private statusLoaded = initialStoreData.loaded;
   private managedOrders: NonNullable<ReturnType<Frame['managedOrders']>> = {};
+  /** Decoded order rows kept across frames; unchanged rows keep their identity (TEAL-388). */
+  private readonly orderRows = new OrderFrameReader();
   /** What revision-2 native-section patches apply to (TEAL-406); every snapshot resets it. */
   private readonly nativeSections = new NativeSectionState();
   /** The source's ORDERS_READ covers, committed with the ORDERS rows beside them. */
@@ -490,6 +492,7 @@ export class FrameStore {
     this.appliedSections = 0;
     this.statusLoaded = initialStoreData.loaded;
     this.managedOrders = {};
+    this.orderRows.clear();
     this.marketSymbols = [];
     this.marketIds = [];
     this.marketsNeedSnapshot = false;
@@ -683,9 +686,9 @@ export class FrameStore {
       const ownership = frame.managedOrders?.(this.nativeSections);
       if (ownership !== undefined) this.managedOrders = ownership;
       if (marketsFailed) return;
-      const rows = readOrderFrame(frame, this.data, update.markets);
+      const rows = this.orderRows.read(frame, this.data, update.markets);
       if (rows || ownership !== undefined) {
-        update.orders = readManagedOrderFrame(rows ?? this.orders, this.managedOrders);
+        update.orders = this.orderRows.tag(rows ?? this.orders, this.managedOrders);
         if (rows) {
           accepted |= LOADED_FLAG.ORDERS;
           ordersRead = frame.ordersRead?.();

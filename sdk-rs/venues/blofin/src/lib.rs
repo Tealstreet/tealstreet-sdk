@@ -29,6 +29,9 @@ pub struct Options {
     pub testnet: bool,
     /// TS enables payload attribution in production builds or with tealstreetProxy.
     pub broker_attribution: bool,
+    /// The account's affiliate BrokerID for the payload `brokerId` (TEAL-634); one that is
+    /// not 1-32 ASCII alphanumerics sends the default. Never the client order ID prefix.
+    pub broker_id: Option<String>,
     pub public_data_only: bool,
     /// Opaque refs from trusted setup; the provider holds the key material.
     pub identities: safe_cex_engine::signing::Identities,

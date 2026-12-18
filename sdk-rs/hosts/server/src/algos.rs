@@ -266,6 +266,16 @@ impl Running {
     pub(crate) fn attach_lease(&self, permit: crate::router_lease::Permit) {
         let _ = self.lease.set(permit);
     }
+    /// Registered under a router grant that is still the owner's current one
+    /// (`Permit::current`); false with no grant at all.
+    pub(crate) fn lease_current(&self) -> bool {
+        self.lease.get().is_some_and(|lease| lease.current())
+    }
+    /// Runs `f` under this resident's router grant (`Permit::while_current`);
+    /// `None` when there is no grant or it is no longer current.
+    pub(crate) fn while_lease_current<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.lease.get()?.while_current(f)
+    }
     pub(crate) fn io_allowed(&self) -> bool {
         self.lease.get().is_none_or(|lease| lease.allowed())
     }

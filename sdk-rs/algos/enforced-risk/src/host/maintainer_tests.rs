@@ -849,6 +849,7 @@ fn names_an_own_stop_limit_the_core_cannot_price() {
         }) {
             AutoStopOrRefused::None(crate::types::AutoStopNone {
                 reason: AutoStopNoneReason::Unknown,
+                min_stop_distance_percent: None,
             })
         } else {
             AutoStopOrRefused::Price(AutoStopAt {
@@ -883,7 +884,10 @@ fn never_names_the_stop_limit_of_a_trade_past_its_max_loss() {
         } else {
             AutoStopNoneReason::PastMaxLoss
         };
-        AutoStopOrRefused::None(crate::types::AutoStopNone { reason })
+        AutoStopOrRefused::None(crate::types::AutoStopNone {
+            reason,
+            min_stop_distance_percent: None,
+        })
     }));
     world.pass();
     // TS: "auto stop loss wording when no stop fits (TEAL-600)": the side has a stop, so it is kept
@@ -905,6 +909,7 @@ fn no_fit_wording_without_a_stop() {
     *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
         AutoStopOrRefused::None(crate::types::AutoStopNone {
             reason: AutoStopNoneReason::NoFit,
+            min_stop_distance_percent: None,
         })
     }));
     world.pass();
@@ -1113,6 +1118,7 @@ fn forgets_the_side_triggers_once_flat() {
     *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
         AutoStopOrRefused::None(crate::types::AutoStopNone {
             reason: AutoStopNoneReason::Flat,
+            min_stop_distance_percent: None,
         })
     }));
     world.pass();
