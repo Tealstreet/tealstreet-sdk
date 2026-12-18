@@ -27,7 +27,7 @@ mod settings;
 use bounds::EARLY_TOPICS;
 use bounds::{SESSION_LABELS, SESSION_NAME_BYTES};
 use history_completeness::HistoryCompleteness;
-pub(crate) use order_frames::strip_roles;
+pub(crate) use order_frames::{delegated_intent_receipt, strip_roles};
 
 #[cfg(test)]
 mod history_completeness_tests;
