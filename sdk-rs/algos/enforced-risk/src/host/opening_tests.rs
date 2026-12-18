@@ -898,16 +898,69 @@ fn the_probe_cap_does_not_blame_the_floor() {
     );
 }
 
-// Codex review of #4414 (CX-F2): a binding floor that rounds to no price still names itself
-#[test]
-fn a_floor_that_rounds_to_no_price_names_itself() {
+/// A long 0.05 @ 60,000 whose 74% floor rounds to no price: 26% of 60,000 is 15,600, below one
+/// 20,000 tick.
+fn rounds_away_book() -> Book {
     let mut book = with_floor(add_book(PositionSide::Long), 74.0);
-    // 26% of 60,000 is 15,600, below one 20,000 tick
     book.ctx.market.precision.price = 20_000.0;
     let AccountPolicy::Enforced(policy) = &mut book.policy else {
         panic!("expected an enforced policy");
     };
     policy.max_loss = MaxLoss::Amount { value: 10_000.0 };
+    book
+}
+
+// Review of #4414 at 7480589: the floor that rounds to no price gives the search no tick, so no
+// caller can refuse at price 0
+#[test]
+fn a_floor_that_rounds_to_no_price_gives_no_nearest_tick() {
+    let book = rounds_away_book();
+    assert_eq!(
+        crate::core::auto_stop::search_auto_stop(
+            &book,
+            PositionSide::Long,
+            &AutoStopOptions {
+                candidate_legs: Some(market_buy(60_000.0, 0.8).legs),
+                ..AutoStopOptions::default()
+            },
+            false,
+            false,
+            true,
+        ),
+        crate::core::auto_stop::SearchedAutoStop::None {
+            reason: AutoStopNoneReason::NoFit,
+            nearest: None,
+            min_stop_distance_percent: Some(74.0),
+        }
+    );
+    // a direct caller whose order closes part of the side first: its close-only answer has no tick
+    let result = auto_stop_opening(
+        &book,
+        PositionSide::Long,
+        &market_buy(60_000.0, 0.8).legs,
+        &AutoStopOpeningOptions {
+            candidate: Some(CandidateHead {
+                side: OrderSide::Sell,
+                reduce_only: None,
+                closes_position: None,
+                position_side: None,
+            }),
+            ..AutoStopOpeningOptions::default()
+        },
+    );
+    assert_eq!(
+        result,
+        AutoStopOpening::None(AutoStopNone {
+            reason: AutoStopNoneReason::NoFit,
+            min_stop_distance_percent: None,
+        })
+    );
+}
+
+// Codex review of #4414 (CX-F2): a binding floor that rounds to no price still names itself
+#[test]
+fn a_floor_that_rounds_to_no_price_names_itself() {
+    let book = rounds_away_book();
     assert_eq!(
         price_add(&book, PositionSide::Long, 0.8),
         AutoStopOpening::None(AutoStopNone {

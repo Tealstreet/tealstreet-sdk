@@ -950,6 +950,12 @@ it('names a floor that rounds to no price', () => {
     reason: 'noFit',
     minStopDistancePct: 74,
   });
+  // review of #4414 at 7480589: with no tick to stand at, an order that closes part first is never refused at price 0
+  expect(
+    autoStopOpening(floored, Long, [{ price: 3, nativeSize: 3, marketFilled: true }], {
+      candidate: { side: OrderSide.Sell },
+    }),
+  ).toEqual({ kind: 'none', reason: 'noFit' });
 });
 
 it.each([
