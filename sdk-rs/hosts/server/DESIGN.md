@@ -82,7 +82,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_DIAGNOSTIC_BUILD`                                                   | `0`            | `1` enables `diagnostic:server-health` frames for verbose clients                                                                                                                                      |
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup              |
-| `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `0`            | Startup opt-in for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): `0` off, `1` on; other nonempty values refuse startup                                             |
+| `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `1`            | Startup switch for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): on by default, `0` off; other nonempty values refuse startup. Inert until TEAL-656 delivers a risk policy |
 | `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                            |
 
 The production image compiles the `delegated-order-frames` feature but keeps its
@@ -1686,8 +1686,8 @@ the policy the web page runs) on a DELEGATED account's algo thread, over the sam
 Its book is the CLI gate's (`cli_gate::read_store_book`): the store alone, every resting opening
 reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
 
-- **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP=1` (read once per
-  process), a client delivered the account's policy (`AlgoInput::RiskPolicy`, highest revision
+- **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP` on (the default; read
+  once per process), a client delivered the account's policy (`AlgoInput::RiskPolicy`, highest revision
   kept; a newer one also replaces the trader's exclusions and merges its ownership record), the
   resident key can still sign (`ResidentCopy::available`, false on a poisoned lock), the account
   is still the published one (its holders not disposed: a settings successor sharing the key
@@ -1712,7 +1712,13 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   the maintainer's 10 s frame hold too. An acknowledged one holds until the store shows one of the
   ids its answer returned, or one of them fills. An unknown one, or an empty acknowledgement,
   has no id to correlate, so it holds and that side stays the client's: it fails closed, never
-  re-sent; the caller-id tag is the real fix (TEAL-871). The holds live in the registry by
+  re-sent; the caller-id tag is the real fix (TEAL-871). No row ends that hold, not even the stop
+  landing at the price it was sent at after the plan has moved (Claude r2), since nothing tells
+  it from a trader's stop there; adopting it by price is not done. **The concession:** while no
+  client is attached, that side has no maintained stop and no time limit until the holds go (a
+  box restart or move) or a client attaches. Each such hold is reported as
+  `resident_auto_stop.unresolved`: an error journal line and a Sentry event, throttled per
+  fingerprint. The holds live in the registry by
   `(user, registry_name)` (`Registry::resident_holds`), so an account rebuilt on this box (new
   settings, a replacement) inherits them; a box restart or move loses them (TEAL-875, with
   TEAL-648). The engine's uncertain-placement fence cannot stand in, since it admits enforced
@@ -1727,22 +1733,28 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   notice the algo port leaves unsettled, so the hold would otherwise keep that return busy for
   good. Past the bound the write may still rest and its side stays held. The algo port itself
   is unchanged, so flag off nothing differs from before.
-- **Off until its prerequisites land.** Never set `TEALSTREET_RESIDENT_AUTO_STOP=1` before all of:
-  the policy delivery (TEAL-656; until then nothing sends `RiskPolicy` and the maintainer is
-  inert), the auto stop caller-id tag, clients standing down (TEAL-838) and the
-  resident's stops recorded in the TEAL-648 ownership record. Until then two writers can act on
-  one side: the crate's `owns_auto_stop` claims every auto-stop-tagged order, so the resident may
-  amend, cancel or consolidate a LOCAL page's or a parked tab's tagged stops, while that page reads
-  the resident's untagged stop as the trader's. Two Tealstreet users who register one venue key
-  as DELEGATED get a resident each, and each reads the other's untagged stop as the trader's and
-  places its own: only the caller-id tag read through `owns_auto_stop` prevents that doubling, and
-  TEAL-648's per-user record does not obviously cover it. Also before enabling: an unknown
-  placement correlated through that tag (TEAL-871); a queued resident command that cannot run
-  under COSIGNED after a rejoin drops its hold (TEAL-872); TEAL-656's delivery calling
-  `deliver_risk_policy`, the fence TEAL-873 asked for being in place; queued writes fenced at
-  native dispatch by account incarnation, since native `begin_disposal` still permits I/O
-  (TEAL-874); held placements kept across a box restart or move, with TEAL-648 (TEAL-875; the
-  same-box part is in place).
+- **On by default, inert until TEAL-656.** `TEALSTREET_RESIDENT_AUTO_STOP` defaults on (Sam,
+  2026-12-18: ship it switched on); `0` turns it off. Nothing sends `RiskPolicy` until TEAL-656
+  wires its message to `deliver_risk_policy`, so until then no account has a delivered policy and
+  the maintainer writes nothing; it only wakes every 5 s. These must land before TEAL-656 ships,
+  because once a policy arrives two writers can act on one side:
+  - the auto stop caller-id tag. The crate's `owns_auto_stop` claims every auto-stop-tagged order,
+    so the resident may amend, cancel or consolidate a LOCAL page's or a parked tab's tagged
+    stops, while that page reads the resident's untagged stop as the trader's. Two Tealstreet
+    users who register one venue key as DELEGATED get a resident each, and each reads the other's
+    untagged stop as the trader's and places its own; only the tag prevents that doubling;
+  - clients standing down (TEAL-838), and the resident's stops recorded in the TEAL-648
+    ownership record;
+  - an unknown placement correlated through that tag (TEAL-871);
+  - the engine send authority (TEAL-872, #4426): a queued resident write that outlives its
+    signer hold (an AGT-383 return landing after `WRITE_ANSWER`) could otherwise be signed by the
+    browser, and a retired incarnation's queued write could still dispatch;
+  - TEAL-656's delivery calling `deliver_risk_policy`, the fence TEAL-873 asked for (in place);
+  - queued writes fenced at native dispatch by account incarnation, since native
+    `begin_disposal` still permits I/O, including the legacy owner-less writes of 11 venues
+    (TEAL-874);
+  - held placements kept across a box restart or move, with TEAL-648 (TEAL-875; the same-box
+    part is in place).
 - **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
   SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
   is what lets the resident keep writing beside such a client.
@@ -1750,8 +1762,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
   `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
   read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
-  thread, and with the flag on every DELEGATED account runs a task that wakes every 5 s, before
-  any policy arrives too; both costs are unmeasured.
+  thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
+  arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per
+  minute.
 
 ## Multi-node (fe7lgm; post-cutover design, not implemented)
 

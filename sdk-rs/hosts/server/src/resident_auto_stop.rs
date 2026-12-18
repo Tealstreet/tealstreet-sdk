@@ -4,7 +4,7 @@
 //! (`cli_gate::read_store_book`, the CLI gate's).
 //!
 //! It is the account's writer only while every gate holds: the box runs with
-//! `TEALSTREET_RESIDENT_AUTO_STOP=1`, a client delivered the account's policy, the account is
+//! `TEALSTREET_RESIDENT_AUTO_STOP` on (the default), a client delivered the account's policy, the account is
 //! DELEGATED, and no client holds it live. No client stands down yet (TEAL-838), so an attached
 //! client stays the writer and the resident yields the moment one attaches (§15.1).
 
@@ -534,6 +534,30 @@ impl Resident {
         self.policy = Some(policy);
     }
 
+    /// Holds `key`'s side. With no id to correlate, the side stays the client's until a box
+    /// restart or move, so it is reported (throttled per box by the Sentry fingerprint).
+    fn hold(&self, key: String, ids: BTreeSet<String>) {
+        if ids.is_empty() {
+            let venue = self.port.store().venue.clone();
+            crate::state::Log::error(
+                &format!(
+                    "{}: resident auto stop on {} unresolved; that side is held",
+                    self.account,
+                    key.replace('\0', " "),
+                ),
+                &crate::telemetry::Report {
+                    kind: "resident_auto_stop.unresolved",
+                    summary: "resident auto stop placement unresolved; its side is held",
+                    user_id: Some(&self.owner),
+                    user_tag: Some(crate::accounts::user_tag(&self.owner)),
+                    venue: Some(&venue),
+                    ..Default::default()
+                },
+            );
+        }
+        self.held().insert(key, Unresolved { ids });
+    }
+
     fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Unresolved>> {
         self.unresolved
             .lock()
@@ -769,12 +793,7 @@ impl Resident {
                 WRITE_ANSWER.as_secs()
             ));
             if let Some(key) = placement {
-                self.held().insert(
-                    key,
-                    Unresolved {
-                        ids: BTreeSet::new(),
-                    },
-                );
+                self.hold(key, BTreeSet::new());
             }
             return SendResult::Failed {
                 message: "no answer; the write may still complete".into(),
@@ -813,7 +832,7 @@ impl Resident {
                 _ => None,
             };
             if let Some(ids) = ids {
-                self.held().insert(key, Unresolved { ids });
+                self.hold(key, ids);
             }
         }
         result

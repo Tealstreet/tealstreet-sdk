@@ -5262,6 +5262,30 @@ pub mod testing {
         run_algos_with(account, link, inbox, notify, None)
     }
 
+    /// Whether a signature or resident write in flight holds the account's signer, which refuses
+    /// a return to the browser `Busy`.
+    #[cfg(test)]
+    pub(crate) fn signer_busy(account: &Account) -> bool {
+        matches!(
+            account.signing.return_to_browser(0, Arc::new(|_| true)),
+            Err(crate::envelope::ModeTransitionRefusal::Busy)
+        )
+    }
+
+    /// The resident Auto SL gate a flag of `1` gives `account` (TEAL-835).
+    #[cfg(test)]
+    pub(crate) fn resident_auto_stop_gate_on(
+        account: &Arc<Account>,
+    ) -> Option<crate::resident_auto_stop::Gate> {
+        super::resident_auto_stop_gate_when(
+            true,
+            account.public_only,
+            &account.signing,
+            &account.algo_owner,
+            Default::default(),
+        )
+    }
+
     /// `run_algos_notifying` with the resident Auto SL gate the build would give (TEAL-835).
     pub(crate) fn run_algos_with(
         account: Arc<Account>,

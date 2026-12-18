@@ -2548,8 +2548,8 @@ async fn resident_auto_stop_gate_follows_the_flag_the_resident_key_and_publicati
                     &account.algo_owner,
                     Default::default()
                 )
-                .is_none(),
-                "the box flag is unset here, so the build gives a DELEGATED account no resident"
+                .is_some(),
+                "the box flag is unset here, and on by default: the build gives a resident"
             );
             assert!(gate(true, true).is_none(), "a public-only account has none");
             let (signers, accounts) = (
@@ -2711,12 +2711,11 @@ async fn a_resident_write_is_queued_only_while_no_client_holds_the_account_live(
         .await;
 }
 
-/// TEAL-835: flag off is master. With `TEALSTREET_RESIDENT_AUTO_STOP` unset (as in tests) the
-/// gate the build computes is none, so a DELEGATED account's algo host runs no resident: no task
-/// holding the account, no signer reference, and a delivered policy reaches nothing. The control
-/// gives the same host the gate a flag of `1` would.
+/// TEAL-835: with `TEALSTREET_RESIDENT_AUTO_STOP=0` a DELEGATED account's algo host runs no
+/// resident: no task holding the account, no signer reference, and a delivered policy reaches
+/// nothing. The control is the default (unset, as in tests), which is on (Sam, 2026-12-18).
 #[tokio::test(start_paused = true)]
-async fn with_the_flag_unset_a_delegated_account_runs_no_resident() {
+async fn with_the_flag_off_a_delegated_account_runs_no_resident() {
     for flag_on in [false, true] {
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -2728,15 +2727,15 @@ async fn with_the_flag_unset_a_delegated_account_runs_no_resident() {
                     Arc::strong_count(&account.signing),
                 );
                 let gate = if flag_on {
-                    resident_auto_stop_gate_when(
-                        true,
+                    resident_auto_stop_gate(
                         false,
                         &account.signing,
                         &account.algo_owner,
                         Default::default(),
                     )
                 } else {
-                    resident_auto_stop_gate(
+                    resident_auto_stop_gate_when(
+                        false,
                         false,
                         &account.signing,
                         &account.algo_owner,

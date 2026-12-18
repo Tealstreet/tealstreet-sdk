@@ -363,6 +363,10 @@ async fn writes_nothing_once_the_account_leaves_delegated() {
     world.resident.deliver(&delivery(1, true));
     world.resident.round(true).await;
     assert!(world.venue.sent.borrow().is_empty());
+    assert!(
+        !world.writers().contains(&json!("resident")),
+        "Claude r2 R1: it never says it writes"
+    );
 }
 
 #[tokio::test]
@@ -450,6 +454,9 @@ async fn a_rejected_stop_backs_off_instead_of_retrying_every_round() {
 
 #[tokio::test]
 async fn an_unreadable_placement_answer_is_not_a_placement_with_no_ids() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
     let mut world = world();
     *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok("not json".to_owned())));
     world.resident.deliver(&delivery(1, true));
@@ -460,6 +467,11 @@ async fn an_unreadable_placement_answer_is_not_a_placement_with_no_ids() {
         1,
         "it may rest, so it is not placed again at once"
     );
+    // Claude r2 R7: nor past a refusal's backoff
+    clock.0.set(1_200_000.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1, "it holds its side");
+    set_current(previous);
 }
 
 // B-F2: a newer revision carries the trader's TEAL-600 exclusion.
@@ -735,6 +747,63 @@ async fn an_unknown_placement_is_never_placed_again_until_its_stop_shows() {
     set_current(previous);
 }
 
+// Claude r2: the plan moving after an unknown placement opens no second one. Its stop landing
+// later at the old price is still not the resident's to correlate, so the side stays held.
+#[tokio::test]
+async fn an_unknown_placement_holds_its_side_through_a_plan_that_drifts() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let answered = |outcome| {
+        let mut world = world();
+        *world.venue.answer.borrow_mut() =
+            Some(Box::new(move |_| Err(refusal(Some(outcome), &[]))));
+        world.resident.deliver(&delivery(1, true));
+        world
+    };
+    let mut refused = answered(Outcome::Rejected);
+    let mut unknown = answered(Outcome::Unknown);
+    let log = crate::state::log_capture::capture();
+    refused.resident.round(true).await;
+    unknown.resident.round(true).await;
+    let reported: Vec<_> = log
+        .finish()
+        .into_iter()
+        .filter(|line| line.contains(r#""kind":"resident_auto_stop.unresolved""#))
+        .collect();
+    assert_eq!(
+        reported.len(),
+        1,
+        "the unresolved side is reported, the refusal is not"
+    );
+    assert!(reported[0].contains(r#""level":"error""#), "{reported:?}");
+    let first = unknown.placed()[0].trigger_price.unwrap();
+    for world in [&refused, &unknown] {
+        world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+    }
+    clock.0.set(1_200_000.0);
+    refused.resident.round(true).await;
+    unknown.resident.round(true).await;
+    let moved = refused.placed()[1].trigger_price.unwrap();
+    assert!(
+        moved < first,
+        "control: the plan moved ({first} -> {moved})"
+    );
+    assert_eq!(unknown.placed().len(), 1, "nothing placed at the new price");
+
+    let mut landed = resting_stop("late");
+    landed.price = first;
+    unknown.venue.store.borrow_mut().orders.push(landed);
+    clock.0.set(1_400_000.0);
+    unknown.resident.round(true).await;
+    assert_eq!(unknown.placed().len(), 1, "its stop landing adds none");
+    assert!(
+        !unknown.resident.held().is_empty(),
+        "that side stays the client's"
+    );
+    set_current(previous);
+}
+
 fn resting_stop(id: &str) -> engine::Order {
     let mut stop = CancelOrderRef {
         id: id.into(),
@@ -795,6 +864,19 @@ async fn an_acknowledged_stop_holds_its_side_until_the_store_shows_it() {
     shown.resident.settle_unresolved();
     assert!(shown.resident.held().is_empty(), "its id showed");
 
+    // Claude r2 N4/N5: a stop the store shows under another id (the trader's, either side) is
+    // not the one it placed
+    for side in [engine::OrderSide::Sell, engine::OrderSide::Buy] {
+        let mut trader = resting_stop("trader-1");
+        trader.side = side;
+        absent.venue.store.borrow_mut().orders.push(trader);
+    }
+    absent.resident.settle_unresolved();
+    assert!(
+        !absent.resident.held().is_empty(),
+        "another id ends nothing"
+    );
+
     // its fill settles it too
     absent.resident.settle_filled(&[Fill {
         id: None,
@@ -833,8 +915,19 @@ async fn an_unanswered_write_releases_its_signer_and_keeps_its_side_held() {
     });
     world.venue.silent.set(true);
     world.resident.deliver(&delivery(1, true));
-    let round = tokio::time::timeout(Duration::from_secs(600), world.resident.round(true)).await;
-    assert!(round.is_ok(), "the round ends without an answer");
+    {
+        let round = world.resident.round(true);
+        tokio::pin!(round);
+        let waiting = tokio::time::timeout(Duration::from_secs(30), &mut round).await;
+        assert!(waiting.is_err(), "still waiting for its answer");
+        assert_eq!(
+            holds.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "Claude r2 N8/N9: the write holds the signer while it waits"
+        );
+        let round = tokio::time::timeout(Duration::from_secs(600), round).await;
+        assert!(round.is_ok(), "the round ends without an answer");
+    }
     assert_eq!(world.placed().len(), 1);
     assert_eq!(
         holds.load(std::sync::atomic::Ordering::SeqCst),

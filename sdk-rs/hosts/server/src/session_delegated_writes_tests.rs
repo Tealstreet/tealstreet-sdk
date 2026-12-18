@@ -814,6 +814,77 @@ async fn venue_declaration_controls_existing_order_admission() {
         .await;
 }
 
+/// Claude r2 N17: the resident Auto SL task lives in the algo host's scope, so a write the venue
+/// never answers lets go of the resident key when the host ends, not `WRITE_ANSWER` later: a
+/// return to COSIGNED is never held busy past the account's algo host.
+#[tokio::test]
+async fn an_unanswered_resident_write_lets_go_of_the_key_when_its_host_ends() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                ..Tape::default()
+            };
+            let writes = tape.writes.clone();
+            let (account, inbox) = delegated_account_with_algo_inbox(&registry, "A", "bybit", tape);
+            let gate = testing::resident_auto_stop_gate_on(&account);
+            let account = testing::run_algos_with(
+                account,
+                SignerLink::new(0, Arc::new(|_| false)),
+                inbox,
+                None,
+                gate,
+            );
+            let busy = testing::signer_busy;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                account.deliver_risk_policy(crate::resident_auto_stop::Delivery {
+                    revision: 1,
+                    mode: json!({
+                        "enabled": true,
+                        "maxLoss": {"kind": "amount", "value": 1},
+                        "bufferBps": 5,
+                        "accountOverrides": {},
+                        "autoStopLoss": true,
+                    }),
+                    ..Default::default()
+                })
+            );
+            let written = tokio::time::timeout(Duration::from_secs(10), async {
+                while writes.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(written.is_ok(), "the resident places its stop");
+            assert!(
+                busy(&account),
+                "control: the unanswered write holds the key"
+            );
+
+            let algos = account.algos.clone().unwrap();
+            assert!(
+                algos
+                    .send(crate::algos::AlgoInput::Dispose {
+                        reason: "test".into(),
+                        stopped: None,
+                        server_stopped: None,
+                    })
+                    .is_ok()
+            );
+            let released = tokio::time::timeout(Duration::from_secs(5), async {
+                while busy(&account) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(released.is_ok(), "the write's hold outlived its host");
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 /// TEAL-835: the resident Auto SL gate follows the box flag and the resident key, and holds the
 /// signer weakly.
 /// TEAL-835: the resident Auto SL task lives in the algo host's scope and ends with it, on a
