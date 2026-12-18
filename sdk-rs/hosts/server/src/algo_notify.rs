@@ -1,9 +1,10 @@
-//! AGT-37 notifications raised by a DELEGATED account's algo host: fills,
-//! algo-child order rejections and algo stops. Each is built through
-//! `host_notify`'s typed fields; see `DELEGATED_RETENTION.md`.
-use crate::host_notify::{
-    Algo, Cause, Draft, Fields, HostNotification, HostNotifier, Kind, Scope, Severity, Side, Verb,
-};
+//! Transitions raised by a DELEGATED account's algo host (AGT-37,
+//! REALTIME_EVENTS_v1 §6.3, §7): fills, algo-child order rejections, algo
+//! stops and the resident's `epoch` frames (its running jobs and its end).
+//! Each is a typed v1 body built through `host_notify::Draft`; see
+//! `DELEGATED_RETENTION.md`.
+use crate::event_link::Outbox;
+use crate::host_notify::{Draft, Scope, plain_symbol};
 use safe_cex_algos::{AccountPort, AlgoStore, Change, CommandFuture};
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::Outcome;
@@ -16,6 +17,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tealstreet_events::v1::{
+    AccountBody, AlgoStopCause, AlgoStoppedT0, AlgoType, EpochEnd, EpochJob, FillPush, FillT0,
+    FillT1, FillVerb, OrderRejectedT0, OrderSide as Side, OrderT1, Source, StepSide, T1,
+};
 use tokio::time::Instant;
 
 /// Fills of one order within this quiet window become one notification.
@@ -38,37 +43,82 @@ const CLIENT_CHASE_STOPS: [&str; 4] = [
 ];
 const FINISHED_CHASE_STOPS: [&str; 2] = ["Completed", "Terminated by length condition"];
 
-/// Where one account's notifications go; built only when the lane is on.
+/// The account's current epoch (with jobs: start one listing them if its
+/// resident has none; without: only look it up); `None` off the account plane
+/// (§22) or with no epoch to name (`event_link::resident_epoch`).
+pub type Epochs = Arc<dyn Fn(Option<Vec<EpochJob>>) -> Option<String> + Send + Sync>;
+
+/// Where one account's transitions go; built only when the link is on.
 #[derive(Clone)]
 pub struct AlgoNotify {
-    notifier: HostNotifier,
+    outbox: Arc<Outbox>,
     scope: Scope,
     /// Rechecked per event: a COSIGNED resident can become DELEGATED.
     delegated: Arc<dyn Fn() -> bool + Send + Sync>,
     held: Arc<AtomicBool>,
+    epochs: Option<Epochs>,
+    /// The last epoch named, for an end after the account object is gone.
+    last_epoch: Arc<std::sync::Mutex<Option<String>>>,
     #[cfg(test)]
     wall_clock: Option<(u64, Instant)>,
 }
 
 impl AlgoNotify {
     pub fn new(
-        notifier: HostNotifier,
+        outbox: Arc<Outbox>,
         scope: Scope,
         delegated: Arc<dyn Fn() -> bool + Send + Sync>,
         held: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            notifier,
+            outbox,
             scope,
             delegated,
             held,
+            epochs: None,
+            last_epoch: Arc::default(),
             #[cfg(test)]
             wall_clock: None,
         }
     }
 
+    /// Names the account's epochs; without it transitions carry no stream.
+    pub fn with_epochs(mut self, epochs: Epochs) -> Self {
+        self.epochs = Some(epochs);
+        self
+    }
+
+    fn epoch(&self, start: Option<Vec<EpochJob>>) -> Option<String> {
+        let starting = start.is_some();
+        let epoch = self.epochs.as_ref().and_then(|epochs| epochs(start));
+        let mut last = self.last_epoch.lock().unwrap();
+        match epoch {
+            Some(epoch) => {
+                *last = Some(epoch.clone());
+                Some(epoch)
+            }
+            None if !starting => last.clone(),
+            None => None,
+        }
+    }
+
     fn emit(&self, draft: Draft) {
-        self.notifier.push(self.build(draft));
+        let epoch = self.epoch(Some(Vec::new()));
+        self.outbox.push(self.build(draft), epoch.as_deref());
+    }
+
+    /// The running jobs, as `epoch` lists them; unchanged lists send nothing.
+    fn list(&self, jobs: Vec<EpochJob>) {
+        if let Some(epoch) = self.epoch(Some(jobs.clone())) {
+            self.outbox.list(&epoch, jobs);
+        }
+    }
+
+    /// The resident's end, after its last transitions (§7).
+    fn end(&self, end: EpochEnd, jobs: Vec<EpochJob>) {
+        if let Some(epoch) = self.epoch(None) {
+            self.outbox.end(&epoch, end, jobs, self.now_ms());
+        }
     }
 
     fn now_ms(&self) -> u64 {
@@ -79,31 +129,12 @@ impl AlgoNotify {
         crate::accounts::now_ms()
     }
 
-    fn build(&self, draft: Draft) -> HostNotification {
-        HostNotification::build(
+    fn build(&self, draft: Draft) -> tealstreet_events::v1::AccountEventV1 {
+        draft.build(
             &self.scope,
-            draft,
             self.held.load(Ordering::Relaxed),
             self.now_ms(),
         )
-    }
-
-    /// A fill carries its claim: the user-independent order key and whether
-    /// this account placed the order (AGT-196, decided by the gateway).
-    /// `key_id` is the venue's own order id.
-    fn emit_fill(
-        &self,
-        draft: Draft,
-        symbol: &str,
-        key_id: &str,
-        placed_here: bool,
-        tokens: Option<Vec<String>>,
-    ) {
-        let mut notification = self.build(draft);
-        notification.fill_key = Some(crate::host_notify::fill_key(&self.scope, symbol, key_id));
-        notification.placed_here = Some(placed_here);
-        notification.fill_tokens = tokens;
-        self.notifier.push(notification);
     }
 }
 
@@ -116,6 +147,10 @@ struct PendingFill {
     loose: bool,
     side: OrderSide,
     filled: f64,
+    /// Price times amount over the merged fills, for T1's average price.
+    notional: f64,
+    /// The venue's update time of the order row after its latest fill (ms).
+    occurred_at: Option<u64>,
     /// The order row (amount, filled) right after its latest fill applied, if
     /// the store still held it. Only the order's own fields share a unit.
     row: Option<(f64, f64)>,
@@ -164,7 +199,7 @@ pub(crate) struct Tap {
     twaps: RefCell<HashMap<String, TwapSeen>>,
     /// TWAPs a client stop was dispatched for; removed when it is refused.
     client_stopped: RefCell<HashSet<String>>,
-    rejected: RefCell<HashMap<(Algo, String, Side), Instant>>,
+    rejected: RefCell<HashMap<(&'static str, String, bool), Instant>>,
     /// A TWAP slice chase reports through its TWAP, and its rejections as `twap`.
     chases: RefCell<Option<ActiveChases>>,
 }
@@ -203,6 +238,51 @@ fn side(side: OrderSide) -> Side {
     }
 }
 
+/// The venue's update time of the order row, when it holds a real one.
+fn row_time(store: &AlgoStore, symbol: &str, order_id: &str) -> Option<u64> {
+    store
+        .orders
+        .iter()
+        .find(|order| order.symbol == symbol && order.id == order_id)
+        .map(|order| order.last_update)
+        .filter(|at| at.is_finite() && *at >= 1.0)
+        .map(|at| at as u64)
+}
+
+/// What an `epoch` frame lists (§7): each running TWAP once, by its own id,
+/// and each chase that is neither stopping nor a TWAP's slice. A paused TWAP
+/// is not running; an exec is never listed. The outbox adds the venue.
+pub(crate) fn epoch_jobs(
+    chases: &[safe_cex_chaser::ActiveChaser],
+    twaps: &[Value],
+) -> Vec<EpochJob> {
+    let chases = chases
+        .iter()
+        .filter(|chase| !chase.is_stopped && chase.twap_id.is_none())
+        .map(|chase| EpochJob {
+            job_id: chase.id.clone(),
+            venue: String::new(),
+            symbol: plain_symbol(&chase.symbol),
+            side: Some(side(chase.side)),
+            algo: AlgoType::Chase,
+        });
+    let twaps = twaps
+        .iter()
+        .filter(|twap| twap["status"] != "paused")
+        .filter_map(|twap| {
+            Some(EpochJob {
+                job_id: twap["id"].as_str()?.to_owned(),
+                venue: String::new(),
+                symbol: twap["activeMarket"]["symbol"]
+                    .as_str()
+                    .and_then(plain_symbol),
+                side: side_of(&twap["side"]),
+                algo: AlgoType::Twap,
+            })
+        });
+    chases.chain(twaps).collect()
+}
+
 fn side_of(value: &Value) -> Option<Side> {
     match value.as_str()? {
         "buy" => Some(Side::Buy),
@@ -211,34 +291,42 @@ fn side_of(value: &Value) -> Option<Side> {
     }
 }
 
-fn algo_name(algo: Algo) -> &'static str {
+fn algo_name(algo: AlgoType) -> &'static str {
     match algo {
-        Algo::Chase => "chase",
-        Algo::Twap => "twap",
-        Algo::Exec => "exec",
+        AlgoType::Chase => "chase",
+        AlgoType::Twap => "twap",
+        AlgoType::Exec => "exec",
     }
 }
 
-/// How an algo ended, as its `algoStopped` verb, cause and severity.
-#[derive(Clone, Copy)]
+/// How an algo ended, as its `algo.stopped` cause.
+#[derive(Clone, Copy, PartialEq)]
 enum End {
     Finished,
     Errored,
     /// The box itself stopped it: a drain, SIGTERM or a forced user drain.
     ServerStopped,
+    /// Its algo feed failed; the account runs on (`algos.rs`).
+    FeedFailed,
 }
 
-fn stopped(algo: Algo, symbol: &str, side: Option<Side>, end: End) -> (Fields, Severity) {
-    let mut fields = Fields::default().symbol(symbol).algo(algo);
-    if let Some(side) = side {
-        fields = fields.side(side);
+fn stopped(algo: AlgoType, symbol: &str, side: Option<Side>, end: End) -> AccountBody {
+    AccountBody::AlgoStopped {
+        t0: AlgoStoppedT0 {
+            algo,
+            cause: match end {
+                End::Finished => AlgoStopCause::Finished,
+                End::Errored | End::FeedFailed => AlgoStopCause::Error,
+                End::ServerStopped => AlgoStopCause::ServerRestart,
+            },
+            symbol: plain_symbol(symbol),
+            side: side.map(|side| match side {
+                Side::Buy => StepSide::Buy,
+                Side::Sell => StepSide::Sell,
+            }),
+        },
+        t1: T1::Absent,
     }
-    let (verb, cause, severity) = match end {
-        End::Finished => (Verb::Finished, Cause::AlgoFinished, Severity::Info),
-        End::Errored => (Verb::Stopped, Cause::AlgoError, Severity::Warning),
-        End::ServerStopped => (Verb::Stopped, Cause::ServerRestart, Severity::Warning),
-    };
-    (fields.verb(verb).cause(cause), severity)
 }
 
 impl Tap {
@@ -316,6 +404,8 @@ impl Tap {
                     loose,
                     side: fill.side,
                     filled: 0.0,
+                    notional: 0.0,
+                    occurred_at: None,
                     row: None,
                     identities: Identities::default(),
                     tokens: Some(Vec::new()),
@@ -340,8 +430,14 @@ impl Tap {
             }
             if fill.amount.is_finite() && fill.amount > 0.0 {
                 entry.filled += fill.amount;
+                if fill.price.is_finite() && fill.price > 0.0 {
+                    entry.notional += fill.price * fill.amount;
+                }
             }
             entry.row = row(store, &fill.symbol, &fill.order_id);
+            if let Some(at) = row_time(store, &fill.symbol, &fill.order_id) {
+                entry.occurred_at = Some(at);
+            }
             if let Some(identities) = identities(store, &fill.symbol, &fill.order_id) {
                 entry.identities = identities;
             }
@@ -395,36 +491,52 @@ impl Tap {
             // USDⓈ-M) and two orders under one client id never share a
             // notification.
             let (verb, natural_key) = match row(store, &symbol, &order_id).or(fill.row) {
-                Some(row) if size_met(row) => (Verb::Filled, format!("{symbol}\0{key_id}\0filled")),
+                Some(row) if size_met(row) => {
+                    (FillVerb::Filled, format!("{symbol}\0{key_id}\0filled"))
+                }
                 Some((_, filled)) => (
-                    Verb::PartiallyFilled,
+                    FillVerb::PartiallyFilled,
                     format!("{symbol}\0{key_id}\0partiallyFilled\0{filled}"),
                 ),
                 None => (
-                    Verb::PartiallyFilled,
+                    FillVerb::PartiallyFilled,
                     format!("{symbol}\0{key_id}\0partiallyFilled\0{}", fill.filled),
                 ),
             };
-            self.notify.emit_fill(
-                Draft {
-                    kind: Kind::Fill,
-                    severity: Severity::Info,
-                    natural_key,
-                    fields: Fields::default()
-                        .symbol(&fill.symbol)
-                        .side(side(fill.side))
-                        .verb(verb),
-                    deadline: None,
-                    collapse: Some(crate::host_notify::opaque_key(
-                        &self.notify.scope.account_digest,
-                        &format!("{symbol}\0{key_id}"),
-                    )),
+            let quantity = (fill.filled > 0.0).then_some(fill.filled);
+            // The claim: the user-independent order key and whether this account
+            // placed the order (AGT-196, decided by the gateway).
+            let body = AccountBody::Fill {
+                t0: FillT0 {
+                    symbol: fill.symbol.clone(),
+                    side: side(fill.side),
+                    verb,
+                    algo: None,
+                    fill_key: crate::host_notify::fill_key(&self.notify.scope, &symbol, &key_id),
+                    placed_here,
                 },
-                &fill.symbol,
-                &key_id,
-                placed_here,
-                fill.tokens.take().filter(|tokens| !tokens.is_empty()),
-            );
+                t1: T1::Present(FillT1 {
+                    quantity,
+                    average_price: quantity
+                        .filter(|_| fill.notional > 0.0)
+                        .map(|quantity| fill.notional / quantity),
+                    fee: None,
+                    realized_pnl: None,
+                }),
+            };
+            self.notify.emit(Draft {
+                collapse: Some(crate::host_notify::opaque_key(
+                    &self.notify.scope.account_digest,
+                    &format!("{symbol}\0{key_id}"),
+                )),
+                occurred_at: fill.occurred_at,
+                push: fill
+                    .tokens
+                    .take()
+                    .filter(|tokens| !tokens.is_empty())
+                    .map(|fill_tokens| FillPush { fill_tokens }),
+                ..Draft::new(body, natural_key, Source::Venue)
+            });
         }
     }
 
@@ -451,27 +563,37 @@ impl Tap {
     }
 
     /// A server-initiated placement the venue refused outright.
-    fn rejected(&self, algo: Algo, symbol: &str, order_side: OrderSide) {
+    fn rejected(
+        &self,
+        algo: AlgoType,
+        symbol: &str,
+        order_side: OrderSide,
+        amounts: (f64, Option<f64>),
+    ) {
         if self.ended.get() || !self.delegated() {
             return;
         }
         // A chase placement on a market whose live chases are all TWAP slices is the TWAP's.
-        let algo = if algo == Algo::Chase {
+        let algo = if algo == AlgoType::Chase {
             let matching: Vec<_> = self
                 .active_chases()
                 .into_iter()
                 .filter(|chase| chase.symbol == symbol && chase.side == order_side)
                 .collect();
             if !matching.is_empty() && matching.iter().all(|chase| chase.twap_id.is_some()) {
-                Algo::Twap
+                AlgoType::Twap
             } else {
-                Algo::Chase
+                AlgoType::Chase
             }
         } else {
             algo
         };
         let now = Instant::now();
-        let key = (algo, symbol.to_owned(), side(order_side));
+        let key = (
+            algo_name(algo),
+            symbol.to_owned(),
+            order_side == OrderSide::Buy,
+        );
         {
             let mut rejected = self.rejected.borrow_mut();
             rejected.retain(|_, at| now.duration_since(*at) < REJECT_REPEAT);
@@ -480,24 +602,28 @@ impl Tap {
             }
             rejected.insert(key, now);
         }
-        self.notify.emit(Draft {
-            kind: Kind::OrderRejected,
-            severity: Severity::Warning,
-            natural_key: format!(
-                "{}\0{symbol}\0{:?}\0{}",
-                algo_name(algo),
-                order_side,
-                self.notify.now_ms()
-            ),
-            fields: Fields::default()
-                .symbol(symbol)
-                .side(side(order_side))
-                .algo(algo)
-                .verb(Verb::Rejected)
-                .cause(Cause::VenueRejected),
-            deadline: None,
-            collapse: None,
-        });
+        let (amount, price) = amounts;
+        let body = AccountBody::OrderRejected {
+            t0: OrderRejectedT0 {
+                symbol: symbol.to_owned(),
+                side: side(order_side),
+                reason: "venueRejected".into(),
+                algo: Some(algo),
+            },
+            t1: T1::Present(OrderT1 {
+                quantity: (amount.is_finite() && amount > 0.0).then_some(amount),
+                price: price.filter(|price| price.is_finite() && *price > 0.0),
+                trigger: None,
+            }),
+        };
+        let natural_key = format!(
+            "{}\0{symbol}\0{:?}\0{}",
+            algo_name(algo),
+            order_side,
+            self.notify.now_ms()
+        );
+        self.notify
+            .emit(Draft::new(body, natural_key, Source::Algo));
     }
 
     /// Sees every algo reply before it reaches the page.
@@ -537,38 +663,68 @@ impl Tap {
         } else {
             End::Errored
         };
-        self.algo_stopped(Algo::Chase, id, symbol, side_of(&end["side"]), how);
+        self.algo_stopped(AlgoType::Chase, id, symbol, side_of(&end["side"]), how);
     }
 
-    /// One `algoStopped`, keyed per algo end. A TWAP's box stop gets its own key:
-    /// the TWAP is restored under its id, and sharing the key would make the
-    /// gateway drop its later real end as a duplicate (it keys rows by id).
-    fn algo_stopped(&self, algo: Algo, id: &str, symbol: &str, side: Option<Side>, end: End) {
-        let (fields, severity) = stopped(algo, symbol, side, end);
+    /// One `algo.stopped`, keyed per algo end. A TWAP stopped by a box stop or
+    /// a failed feed gets an id minted once per stop (§6.4): the TWAP is
+    /// restored under its id, and sharing the key would make the gateway drop
+    /// its later real end as a duplicate (it keys rows by id).
+    fn algo_stopped(&self, algo: AlgoType, id: &str, symbol: &str, side: Option<Side>, end: End) {
         let name = algo_name(algo);
         let natural_key = match (algo, end) {
-            (Algo::Twap, End::ServerStopped) => {
+            (AlgoType::Twap, End::ServerStopped) => {
                 format!("{name}\0{id}\0serverRestart\0{}", self.notify.now_ms())
+            }
+            (AlgoType::Twap, End::FeedFailed) => {
+                format!("{name}\0{id}\0feedFailed\0{}", self.notify.now_ms())
             }
             _ => format!("{name}\0{id}"),
         };
         self.notify.emit(Draft {
-            kind: Kind::AlgoStopped,
-            severity,
-            natural_key,
-            fields,
-            deadline: None,
             collapse: Some(crate::host_notify::opaque_key(
                 &self.notify.scope.account_digest,
                 &format!("{name}:{id}"),
             )),
+            job: Some(id.to_owned()),
+            ..Draft::new(stopped(algo, symbol, side, end), natural_key, Source::Algo)
         });
+    }
+
+    /// The running jobs changed (or the resident is new): an `epoch` list.
+    /// Nothing once the Tap ended: a stop sends its own end.
+    pub(crate) fn list(&self, jobs: Vec<EpochJob>) {
+        if self.ended.get() || !self.delegated() {
+            return;
+        }
+        self.notify.list(jobs);
+    }
+
+    /// The epoch's end, after the stop's final flush, with the list the host
+    /// read where it took the stop (§7).
+    pub(crate) fn epoch_end(&self, end: EpochEnd, jobs: Vec<EpochJob>) {
+        self.notify.end(end, jobs);
     }
 
     /// A box stop (drain, SIGTERM, forced user drain): one `serverRestart` stop per
     /// chase and TWAP still running, as chases are never restored. Stopping chases,
     /// slices, paused TWAPs and TWAPs with a client stop in flight are skipped.
     pub(crate) fn server_stopped(&self, chases: &[safe_cex_chaser::ActiveChaser], twaps: &[Value]) {
+        self.cut_short(chases, twaps, End::ServerStopped);
+    }
+
+    /// A failed algo feed ends the algos and leaves the account running: one
+    /// `algo.stopped {error}` per listed job, then the emptied list (§7). It
+    /// reports after the Tap ended, as `server_stopped` does.
+    pub(crate) fn feed_failed(&self, chases: &[safe_cex_chaser::ActiveChaser], twaps: &[Value]) {
+        if !self.delegated() {
+            return;
+        }
+        self.cut_short(chases, twaps, End::FeedFailed);
+        self.notify.list(Vec::new());
+    }
+
+    fn cut_short(&self, chases: &[safe_cex_chaser::ActiveChaser], twaps: &[Value], end: End) {
         if !self.delegated() {
             return;
         }
@@ -577,11 +733,11 @@ impl Tap {
             .filter(|chase| !chase.is_stopped && chase.twap_id.is_none())
         {
             self.algo_stopped(
-                Algo::Chase,
+                AlgoType::Chase,
                 &chase.id,
                 &chase.symbol,
                 Some(side(chase.side)),
-                End::ServerStopped,
+                end,
             );
         }
         let client_stopped = self.client_stopped.borrow();
@@ -593,11 +749,11 @@ impl Tap {
                 continue;
             }
             self.algo_stopped(
-                Algo::Twap,
+                AlgoType::Twap,
                 id,
                 twap["activeMarket"]["symbol"].as_str().unwrap_or_default(),
                 side_of(&twap["side"]),
-                End::ServerStopped,
+                end,
             );
         }
     }
@@ -667,17 +823,17 @@ impl Tap {
             } else {
                 End::Finished
             };
-            self.algo_stopped(Algo::Twap, &id, &seen.symbol, seen.side, end);
+            self.algo_stopped(AlgoType::Twap, &id, &seen.symbol, seen.side, end);
         }
     }
 }
 
 /// Chase and TWAP contexts: placements they send are server-initiated, so a
-/// venue refusal becomes `orderRejected`. Exec and nuke use the untapped port.
+/// venue refusal becomes `order.rejected`. Exec and nuke use the untapped port.
 pub(crate) struct RejectTap<P> {
     pub port: Rc<P>,
     pub tap: Rc<Tap>,
-    pub algo: Algo,
+    pub algo: AlgoType,
 }
 
 impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
@@ -692,13 +848,17 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
     }
     fn command(&self, command: Command) -> CommandFuture {
         let target = match &command {
-            Command::PlaceOrders { orders, .. } => orders
-                .first()
-                .map(|order| (order.symbol.clone(), order.side)),
+            Command::PlaceOrders { orders, .. } => orders.first().map(|order| {
+                (
+                    order.symbol.clone(),
+                    order.side,
+                    (order.amount, order.price),
+                )
+            }),
             _ => None,
         };
         let result = self.port.command(command);
-        let Some((symbol, order_side)) = target else {
+        let Some((symbol, order_side, amounts)) = target else {
             return result;
         };
         let (tap, algo) = (self.tap.clone(), self.algo);
@@ -707,7 +867,7 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
             if let Err(error) = &result
                 && error.outcome == Some(Outcome::Rejected)
             {
-                tap.rejected(algo, &symbol, order_side);
+                tap.rejected(algo, &symbol, order_side, amounts);
             }
             result
         })

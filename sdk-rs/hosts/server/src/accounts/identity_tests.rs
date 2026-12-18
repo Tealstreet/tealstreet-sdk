@@ -1706,6 +1706,7 @@ async fn fixround_fatal_signer_notices_reach_each_live_alias() {
                 registry.signer_failed(&account);
                 let crate::algos::AlgoInput::Dispose {
                     stopped: Some(stopped),
+                    signer_failed: true,
                     ..
                 } = algos.recv().await.unwrap()
                 else {
