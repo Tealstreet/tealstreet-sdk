@@ -246,10 +246,17 @@ struct Owed {
     stopped: Option<VenueError>,
     /// Symbols of put-backs dropped when the command stopped.
     skipped: Vec<String>,
-    /// Refusals of placements sent after the command stopped.
-    later: Vec<String>,
+    /// Every step that definitely failed, before or after the stop, in order.
+    failed: Vec<Failed>,
     /// Words for an unknown ending are staged with the engine, so each call restages them.
     staged: bool,
+}
+/// A step that definitely failed: why, and for a placement its symbols and whether
+/// BloFin saw it (refused) or it never left (refused at release, unprepared, unsigned).
+struct Failed {
+    reason: String,
+    symbols: Vec<String>,
+    sent: bool,
 }
 /// A protective leg as planned when its cancel put it back: its order row and source.
 struct KeptProtection {
@@ -978,29 +985,109 @@ impl Job {
         self.owed.stopped.get_or_insert_with(|| error.clone());
         true
     }
-    /// A placement sent after the command stopped and then definitely refused: its orders are
-    /// named with the rest, and its refusal rides beside the first stop's (TEAL-868).
-    fn refused_after_stop(&mut self, step: &Step, error: &VenueError) {
-        if self.owed.stopped.is_none() || !step.is_place() || !definite_refusal(error) {
+    /// Records a step that definitely failed, whether or not the command stops on it, so
+    /// every terminal names it with its reason (TEAL-868). An Unknown is never recorded.
+    fn record_failure(&mut self, step: &Step, error: &VenueError, sent: bool) {
+        if !definite_refusal(error) {
             return;
         }
-        self.skip(step);
-        if !self.owed.later.contains(&error.message) {
-            self.owed.later.push(error.message.clone());
+        // Only placements carry receipts: a cancel's failure is named by its reason alone.
+        let mut symbols: Vec<String> = Vec::new();
+        for receipt in &step.receipts {
+            if !symbols.contains(&receipt.symbol) {
+                symbols.push(receipt.symbol.clone());
+            }
+        }
+        match self
+            .owed
+            .failed
+            .iter_mut()
+            .find(|failed| failed.reason == error.message)
+        {
+            Some(failed) => {
+                for symbol in symbols {
+                    if !failed.symbols.contains(&symbol) {
+                        failed.symbols.push(symbol);
+                    }
+                }
+            }
+            None => self.owed.failed.push(Failed {
+                reason: error.message.clone(),
+                symbols,
+                sent,
+            }),
         }
     }
-    /// The words for an unproven reply the engine seals itself: what stopped the command,
-    /// the withheld merges and the orders not sent, after the uncertainty (TEAL-868). None
-    /// while there is nothing to name and nothing was staged before.
-    fn unknown_words(&self) -> Option<String> {
-        let parts: Vec<String> = self
-            .owed
-            .stopped
-            .iter()
-            .map(|error| error.message.clone())
-            .chain(self.refused.clone())
-            .chain(self.unsent_note())
-            .collect();
+    /// The one account every terminal of a command that owes protection gives, from its
+    /// own record as it ends (TEAL-868): the withheld merges, each definite failure with
+    /// its reason and orders, then every order never sent. Empty for any other command.
+    fn account(&self) -> Vec<String> {
+        if !self.owes() {
+            return Vec::new();
+        }
+        let mut parts: Vec<String> = self.refused.iter().cloned().collect();
+        for failed in &self.owed.failed {
+            let reason = failed.reason.trim_end_matches('.');
+            parts.push(match (failed.symbols.is_empty(), failed.sent) {
+                (true, _) => reason.to_owned(),
+                (false, true) => format!(
+                    "BloFin refused the orders for {}: {reason}",
+                    failed.symbols.join(", ")
+                ),
+                (false, false) => format!(
+                    "The orders for {} were not sent: {reason}",
+                    failed.symbols.join(", ")
+                ),
+            });
+        }
+        let mut unsent = self.owed.skipped.clone();
+        for receipt in self.steps.iter().flat_map(|step| &step.receipts) {
+            if !unsent.contains(&receipt.symbol) {
+                unsent.push(receipt.symbol.clone());
+            }
+        }
+        if !unsent.is_empty() {
+            parts.push(format!(
+                "The orders for {} were not sent.",
+                unsent.join(", ")
+            ));
+        }
+        parts
+    }
+    /// A definite terminal's words: the journal's first refusal, which the engine would
+    /// lead with, and the ending error, each unless the account already names it, then the
+    /// account. None when there is nothing to name.
+    fn definite_words(&self, ending: &str) -> Option<String> {
+        let parts = self.account();
+        if parts.is_empty() {
+            return None;
+        }
+        let first = self.writes.as_ref().and_then(|writes| {
+            writes.outcomes().iter().find_map(|row| match &row.result {
+                ElementResult::NotSent { error: Some(error) } => Some(error.message.clone()),
+                _ => None,
+            })
+        });
+        let lead = first
+            .into_iter()
+            .chain([ending.to_owned()])
+            .filter(|message| {
+                !self
+                    .owed
+                    .failed
+                    .iter()
+                    .any(|failed| &failed.reason == message)
+            })
+            .fold(String::new(), |lead, message| {
+                safe_cex_engine::error::join_note(&lead, &message)
+            });
+        Some(safe_cex_engine::error::join_note(&lead, &parts.join("; ")))
+    }
+    /// An unknown terminal's words after `base`, the venue's own sentence or, for a reply
+    /// the engine seals itself (staged before each call), the engine's. None while there is
+    /// nothing to name and nothing was staged before.
+    fn unknown_words(&self, base: Option<&str>) -> Option<String> {
+        let parts = self.account();
         if parts.is_empty() && !self.owed.staged {
             return None;
         }
@@ -1010,27 +1097,12 @@ impl Job {
                 .iter()
                 .any(|row| matches!(row.result, ElementResult::NotSent { error: Some(_) }))
         });
-        let base = if refusal {
+        let base = base.unwrap_or(if refusal {
             safe_cex_engine::request_context::UNKNOWN_AFTER_REFUSAL
         } else {
             safe_cex_engine::UNKNOWN_HTTP_OUTCOME_TEXT
-        };
+        });
         Some(safe_cex_engine::error::join_note(base, &parts.join("; ")))
-    }
-    /// Names every order a command that owes protection did not send.
-    fn unsent_note(&self) -> Option<String> {
-        let mut symbols = self.owed.skipped.clone();
-        if self.owes() {
-            for receipt in self.steps.iter().flat_map(|step| &step.receipts) {
-                if !symbols.contains(&receipt.symbol) {
-                    symbols.push(receipt.symbol.clone());
-                }
-            }
-        }
-        let unsent = (!symbols.is_empty())
-            .then(|| format!("The orders for {} were not sent.", symbols.join(", ")));
-        let parts: Vec<String> = self.owed.later.iter().cloned().chain(unsent).collect();
-        (!parts.is_empty()).then(|| parts.join("; "))
     }
     /// Names an unsent placement's symbol once, in a command that owes protection.
     fn skip(&mut self, step: &Step) {
@@ -3303,7 +3375,7 @@ impl Blofin {
                 "Your replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
             );
             let _ = cx.present_plan_failure(&plan, words);
-        } else if let Some(words) = active.job.unknown_words() {
+        } else if let Some(words) = active.job.unknown_words(None) {
             active.job.owed.staged = true;
             let _ = cx.present_plan_failure(&plan, words);
         }
@@ -3431,20 +3503,19 @@ impl Blofin {
                 (!unknown).then_some(safe_cex_engine::error::Protection::Unprotected);
             error.presents = true;
         }
+        let recorded = error.message.clone();
         let mut error = active.job.failure(cx, error);
         self.cleanup_job(cx, &active.job);
+        // Every terminal of a command that owes protection gives the job's own account.
+        let words = if error.outcome == Some(Outcome::Unknown) {
+            active.job.unknown_words(Some(&error.message))
+        } else {
+            active.job.definite_words(&recorded)
+        };
         match &active.plan {
             None => {
-                let note: Vec<String> = active
-                    .job
-                    .refused
-                    .iter()
-                    .cloned()
-                    .chain(active.job.unsent_note())
-                    .collect();
-                if !note.is_empty() {
-                    error.message =
-                        safe_cex_engine::error::join_note(&error.message, &note.join("; "));
+                if let Some(words) = words {
+                    error.message = words;
                 }
                 let failed = cx.fail_preflight(&active.preflight, error);
                 debug_assert!(failed.is_ok(), "Preflight terminal stranded");
@@ -3482,31 +3553,17 @@ impl Blofin {
                         safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, unknown)
                     })
                     .or(order_gone);
-                // A journal failure replaces the venue's words: withheld merges and unsent
-                // orders then ride the note, as on every other terminal.
-                let projected = active.job.writes.as_ref().is_some_and(|writes| {
-                    writes.outcomes().iter().any(|row| {
-                        matches!(
-                            row.result,
-                            ElementResult::NotSent { error: Some(_) }
-                                | ElementResult::Unknown { .. }
-                        )
-                    })
-                });
-                let refused = active
-                    .job
-                    .refused
-                    .clone()
-                    .filter(|refused| projected || !error.message.contains(refused.as_str()));
-                let note: Vec<String> = stop_gone
-                    .into_iter()
-                    .chain(refused)
-                    .chain(active.job.unsent_note())
-                    .collect();
-                let failed = if note.is_empty() {
-                    cx.fail_plan(plan, error)
-                } else {
-                    cx.fail_plan_noted(plan, error, &note.join("; "))
+                match words {
+                    // BloFin presents its own Unknown; a definite one replaces the journal's.
+                    Some(words) if error.outcome == Some(Outcome::Unknown) => error.message = words,
+                    Some(words) => {
+                        let _ = cx.override_plan_failure_message(plan, words);
+                    }
+                    None => {}
+                }
+                let failed = match stop_gone {
+                    Some(note) => cx.fail_plan_noted(plan, error, &note),
+                    None => cx.fail_plan(plan, error),
                 };
                 debug_assert!(failed.is_ok(), "Plan terminal stranded");
                 if active.job.join {
@@ -3790,7 +3847,7 @@ impl Blofin {
         if !request.step.read() {
             if !released {
                 error.outcome = Some(Outcome::NotSent);
-                active.job.refused_after_stop(&request.step, &error);
+                active.job.record_failure(&request.step, &error, false);
                 // Refused before release (the release check): the Plan still carries the
                 // placements owed, on this call's slot (TEAL-868).
                 if active.job.salvage(&error) {
@@ -3999,7 +4056,7 @@ impl Blofin {
             // A definite refusal still lets the acknowledged chunks' put-backs go (TEAL-868).
             // An Unknown never salvages: the engine also seals its write first, so this guard
             // is defence in depth.
-            active.job.refused_after_stop(&request.step, &error);
+            active.job.record_failure(&request.step, &error, true);
             if !(definite_refusal(&error) && active.job.salvage(&error)) {
                 active.job.report.answered(response.status);
                 return self.end(cx, active, current, error);

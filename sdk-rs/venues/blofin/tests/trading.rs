@@ -3316,6 +3316,9 @@ fn a_merge_over_two_held_legs_in_one_chunk_goes_as_master_sends_it() {
 
 /// ALT markets 0..n, and a held whole-position take-profit on one of them.
 fn alt_markets(n: usize) -> Harness {
+    alt_markets_with(n, None)
+}
+fn alt_markets_with(n: usize, fill: Option<safe_cex_engine::entropy::Fill>) -> Harness {
     let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
     let template = instruments["data"][0].clone();
     for n in 0..n {
@@ -3324,7 +3327,10 @@ fn alt_markets(n: usize) -> Harness {
         market["baseCurrency"] = serde_json::json!(format!("ALT{n}"));
         instruments["data"].as_array_mut().unwrap().push(market);
     }
-    let mut h = Harness::with_instruments(&instruments.to_string());
+    let mut h = match fill {
+        Some(fill) => Harness::with_instruments_and_signing_entropy(&instruments.to_string(), fill),
+        None => Harness::with_instruments(&instruments.to_string()),
+    };
     h.open_private();
     h.seed();
     h
@@ -3572,7 +3578,7 @@ fn a_refused_later_chunk_still_sends_put_backs_of_acknowledged_chunks() {
         );
         assert_eq!(
             h.failures.last().unwrap().message,
-            "BloFin protection changed before cancel; check Open Orders; The orders for ALT10USDT were not sent",
+            "BloFin protection changed before cancel; The orders for ALT10USDT were not sent. Check Open Orders.",
             "ended {ended}"
         );
         // The refused chunk's own row carries why it was not sent.
@@ -3761,7 +3767,7 @@ fn a_veto_at_release_still_sends_the_placements_owed() {
         let failure = h.failures.last().unwrap();
         assert_eq!(
             failure.message,
-            "BloFin protection changed before cancel; check Open Orders; The orders for ALT10USDT were not sent",
+            "BloFin protection changed before cancel; The orders for ALT10USDT were not sent. Check Open Orders.",
             "ended {ended}"
         );
     }
@@ -3837,7 +3843,7 @@ fn a_veto_at_release_still_sends_a_merge_of_an_acknowledged_chunk() {
         assert_eq!(placed, expected, "ended {ended}");
         assert_eq!(
             h.failures.last().unwrap().message,
-            "BloFin protection changed before cancel; check Open Orders; The orders for ALT10USDT were not sent",
+            "BloFin protection changed before cancel; The orders for ALT10USDT were not sent. Check Open Orders.",
             "ended {ended}"
         );
     }
@@ -4028,8 +4034,12 @@ fn a_placement_refused_after_the_stop_is_named() {
     assert_eq!((cancels, placed), (1, vec!["ALT12-USDT".to_owned()]));
     let message = &h.failures.last().unwrap().message;
     assert!(message.contains("cancel refused"), "{message}");
-    assert!(message.contains("order refused"), "{message}");
-    assert!(message.contains("ALT12USDT were not sent"), "{message}");
+    assert!(
+        message.contains(
+            "BloFin refused the orders for ALT12USDT: BloFin placement 102014: order refused"
+        ),
+        "{message}"
+    );
 
     let mut h = alt_markets(11);
     for n in 0..11 {
@@ -4048,11 +4058,9 @@ fn a_placement_refused_after_the_stop_is_named() {
     assert_eq!(cancels, 2);
     assert_eq!(placed.len(), 11);
     assert_eq!(placed[10], "ALT0-USDT");
-    let message = &h.failures.last().unwrap().message;
-    assert!(message.contains("order refused"), "{message}");
-    assert!(
-        message.contains("The orders for ALT10USDT, ALT0USDT were not sent"),
-        "{message}"
+    assert_eq!(
+        h.failures.last().unwrap().message,
+        "BloFin cancellation rejected: cancel refused; BloFin refused the orders for ALT0USDT: BloFin placement 102014: order refused; The orders for ALT10USDT were not sent"
     );
 }
 
@@ -4085,7 +4093,7 @@ fn an_unknown_placement_after_the_stop_is_not_named_unsent() {
     assert_eq!(
         failure.message,
         format!(
-            "We couldn’t confirm this change; The orders for {} were not sent. Check your open orders before trying again.",
+            "We couldn’t confirm this change; BloFin cancellation rejected: cancel refused; The orders for {} were not sent. Check your open orders before trying again.",
             symbols.join(", ")
         )
     );
@@ -4114,7 +4122,7 @@ fn a_withheld_command_names_an_independent_stop_refused_after_the_stop() {
     assert_eq!(
         h.failures.last().unwrap().message,
         format!(
-            "BloFin placement 102014: order refused; BloFin shows more than one whole-position TP/SL to merge, so the orders for {} were not sent; The orders for ALT11USDT were not sent",
+            "BloFin shows more than one whole-position TP/SL to merge, so the orders for {} were not sent; BloFin refused the orders for ALT0USDT, ALT11USDT: BloFin placement 102014: order refused",
             symbols.join(", ")
         )
     );
@@ -4278,11 +4286,19 @@ fn an_unproven_later_chunk_after_a_row_refusal_names_the_unsent_merges() {
     );
 }
 
-/// Like the harness's collect, but the host fails the preparation of any request `fail` picks.
+/// What the host does with a request's route preparation.
+enum Prep {
+    Ready,
+    Fail,
+    /// Ready, then this private-stream message lands before the call is released.
+    ReadyAfter(String),
+}
+
+/// Like the harness's collect, but the host prepares each route as `prep` says.
 fn collect_failing(
     h: &mut Harness,
     now: f64,
-    fail: &mut dyn FnMut(&safe_cex_engine::HttpRequest) -> bool,
+    prep: &mut dyn FnMut(&safe_cex_engine::HttpRequest) -> Prep,
 ) {
     use safe_cex_engine::request_context::{Claim, HttpAction, Prepared};
     h.now = now;
@@ -4307,26 +4323,33 @@ fn collect_failing(
                     if !h.e.http_preparation_pending(preparation) {
                         continue;
                     }
-                    if fail(&request) {
-                        // Its receipt never reaches the wire: keep the harness's strict check.
-                        if let Some(i) = out.iter().rposition(|a| {
-                            matches!(a, Action::Notice(Notice::CommandProgress { .. }))
-                        }) {
-                            out.remove(i);
+                    let change = match prep(&request) {
+                        Prep::Fail => {
+                            h.e.http_preparation_failed(
+                                now,
+                                preparation,
+                                safe_cex_engine::request_context::Error::TimedOut,
+                                safe_cex_engine::VenueError::new("route unavailable"),
+                            );
+                            continue;
                         }
-                        h.e.http_preparation_failed(
+                        Prep::Ready => None,
+                        Prep::ReadyAfter(text) => Some(text),
+                    };
+                    h.e.http_prepared(
+                        now,
+                        preparation,
+                        Prepared {
+                            id: request.id.0,
+                            expires_at: None,
+                        },
+                    );
+                    if let Some(text) = change {
+                        h.e.handle(
                             now,
-                            preparation,
-                            safe_cex_engine::request_context::Error::TimedOut,
-                            safe_cex_engine::VenueError::new("route unavailable"),
-                        );
-                    } else {
-                        h.e.http_prepared(
-                            now,
-                            preparation,
-                            Prepared {
-                                id: request.id.0,
-                                expires_at: None,
+                            Event::WsMessage {
+                                socket: h.private,
+                                text: &text,
                             },
                         );
                     }
@@ -4343,7 +4366,36 @@ fn collect_failing(
             }
         }
     }
-    h.collect_actions(out);
+    // A receipt with no request after it before the next receipt belongs to a request that
+    // never reached the wire: drop it to keep the harness's strict receipt check.
+    let mut kept: Vec<Action> = Vec::with_capacity(out.len());
+    for action in out {
+        let receipt = matches!(action, Action::Notice(Notice::CommandProgress { .. }));
+        if receipt || matches!(action, Action::Http(_)) {
+            let superseded = kept.iter().rposition(|a| {
+                matches!(
+                    a,
+                    Action::Http(_) | Action::Notice(Notice::CommandProgress { .. })
+                )
+            });
+            if let Some(i) = superseded.filter(|i| {
+                receipt && matches!(kept[*i], Action::Notice(Notice::CommandProgress { .. }))
+            }) {
+                kept.remove(i);
+            }
+        }
+        kept.push(action);
+    }
+    if let Some(i) = kept.iter().rposition(|a| {
+        matches!(
+            a,
+            Action::Http(_) | Action::Notice(Notice::CommandProgress { .. })
+        )
+    }) && matches!(kept[i], Action::Notice(Notice::CommandProgress { .. }))
+    {
+        kept.remove(i);
+    }
+    h.collect_actions(kept);
 }
 
 /// The host fails to prepare the route of ALT0's owed second merge after chunk 1 is refused:
@@ -4366,9 +4418,11 @@ fn a_placement_unprepared_after_the_stop_is_named() {
             && r.body.as_deref().is_some_and(|b| b.contains("ALT0-USDT"))
         {
             alt0 += 1;
-            return alt0 == 2;
+            if alt0 == 2 {
+                return Prep::Fail;
+            }
         }
-        false
+        Prep::Ready
     };
     for n in 0..200 {
         let Some(index) = h.pending.iter().position(|r| r.url.contains("tpsl")) else {
@@ -4427,11 +4481,338 @@ fn a_placement_unprepared_after_the_stop_is_named() {
     assert_eq!(alt0, 2, "ALT0's second merge reached preparation");
     assert!(placed.contains(&"ALT12-USDT".to_owned()), "{placed:?}");
     let message = &h.failures.last().unwrap().message;
-    assert!(message.contains("route unavailable"), "{message}");
     assert!(
-        message.contains("The orders for ALT10USDT, ALT0USDT were not sent"),
+        message.contains("The orders for ALT0USDT were not sent: route unavailable"),
         "{message}"
     );
+    assert!(
+        message.contains("The orders for ALT10USDT were not sent"),
+        "{message}"
+    );
+}
+
+/// A fault the matrix injects into one request attempt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    /// BloFin answers with a refusal.
+    Refused,
+    /// The host cannot prepare the route.
+    Unprepared,
+    /// Signing fails at release.
+    Unsigned,
+    /// A held leg the cancel puts back changes before release.
+    Veto,
+    /// HTTP 503: the engine seals the outcome Unknown.
+    Unavailable,
+    /// HTTP 200 with an unknown BloFin code: BloFin ends Unknown.
+    InBand,
+}
+
+/// One request attempt of a matrix run: its kind, legs or symbol, fault, and whether it
+/// reached the wire.
+struct Attempt {
+    cancel: bool,
+    symbol: Option<String>,
+    fault: Option<Fault>,
+    wire: bool,
+}
+
+/// Held legs and orders of each matrix layout; every order has its own symbol.
+/// 0: Codex's pair, one chunk. 1: the pair with two independent stops. 2: two chunks and an
+/// independent stop. 3: a split withheld beside independents. 4: Codex's in-band shape.
+fn fault_layout(layout: usize) -> (Vec<(usize, usize)>, Vec<serde_json::Value>) {
+    let sized = |n: usize| serde_json::json!({"symbol":format!("ALT{n}USDT"),"type":"stop_market","side":"sell","amount":2,"price":53000});
+    match layout {
+        0 => (vec![(0, 300), (1, 301)], vec![full_stop(0), full_stop(1)]),
+        1 => (
+            vec![(0, 300), (1, 301)],
+            vec![full_stop(0), full_stop(1), sized(2), sized(3)],
+        ),
+        2 => (
+            (0..11).map(|n| (n, 300 + n)).collect(),
+            (0..11).map(full_stop).chain([sized(11)]).collect(),
+        ),
+        3 => (
+            (1..10)
+                .map(|n| (n, 300 + n))
+                .chain([(0, 390), (0, 391)])
+                .collect(),
+            (1..10)
+                .map(full_stop)
+                .chain([full_stop(0), sized(10), sized(11)])
+                .collect(),
+        ),
+        _ => (vec![(0, 300)], vec![full_stop(0), sized(1), sized(2)]),
+    }
+}
+
+/// Runs one layout with `faults` at the given request attempts, answering every other
+/// request with success.
+fn run_faults(layout: usize, faults: &[(usize, Fault)]) -> (Vec<Attempt>, Harness) {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    let armed = std::sync::Arc::new(AtomicBool::new(false));
+    let gate = armed.clone();
+    let draws = AtomicU8::new(0);
+    let mut h = alt_markets_with(
+        12,
+        Some(Box::new(move |bytes: &mut [u8]| {
+            if gate.swap(false, Ordering::SeqCst) {
+                return Err("fixture entropy unavailable".into());
+            }
+            let draw = draws.fetch_add(1, Ordering::SeqCst);
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = draw ^ (i as u8).wrapping_mul(29) ^ 0x5a;
+            }
+            Ok(())
+        })),
+    );
+    let (held, orders) = fault_layout(layout);
+    for (alt, id) in held {
+        held_take_profit(&mut h, alt, id);
+    }
+    let attempts = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Attempt>::new()));
+    let by_request = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+    let (seen, ids) = (attempts.clone(), by_request.clone());
+    let mut prep = move |r: &safe_cex_engine::HttpRequest| {
+        if !r.url.contains("cancel-tpsl") && !r.url.contains("order-tpsl") {
+            return Prep::Ready;
+        }
+        let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+        let cancel = r.url.contains("cancel-tpsl");
+        let mut seen = seen.borrow_mut();
+        let index = seen.len();
+        let fault = faults
+            .iter()
+            .find(|(at, _)| *at == index)
+            .map(|(_, fault)| *fault)
+            .filter(|fault| *fault != Fault::Veto || cancel);
+        seen.push(Attempt {
+            cancel,
+            symbol: (!cancel).then(|| body["instId"].as_str().unwrap().replace('-', "")),
+            fault,
+            wire: false,
+        });
+        ids.borrow_mut().insert(r.id.0, index);
+        match fault {
+            Some(Fault::Unprepared) => Prep::Fail,
+            Some(Fault::Unsigned) => {
+                armed.store(true, Ordering::SeqCst);
+                Prep::Ready
+            }
+            Some(Fault::Veto) => {
+                let leg: usize = body[0]["tpslId"].as_str().unwrap().parse().unwrap();
+                let alt = if leg >= 390 { 0 } else { leg - 300 };
+                Prep::ReadyAfter(alt_change(alt, leg, false))
+            }
+            _ => Prep::Ready,
+        }
+    };
+    h.handle(
+        1.0,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: serde_json::from_value(orders.into()).unwrap(),
+        }),
+    );
+    collect_failing(&mut h, 1.0, &mut prep);
+    for n in 0..200 {
+        let Some(index) = h.pending.iter().position(|r| r.url.contains("tpsl")) else {
+            let pause = h
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::SetTimer { timer, at_ms } if *at_ms > h.now => Some((*timer, *at_ms)),
+                    _ => None,
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            match pause {
+                Some((timer, at)) if at - h.now <= 1000.0 => {
+                    h.handle(at, Event::TimerFired { timer });
+                    collect_failing(&mut h, at, &mut prep);
+                    continue;
+                }
+                _ => break,
+            }
+        };
+        let request = h.pending.remove(index);
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let attempt = by_request.borrow()[&request.id.0];
+        let (cancel, fault) = {
+            let mut attempts = attempts.borrow_mut();
+            attempts[attempt].wire = true;
+            (attempts[attempt].cancel, attempts[attempt].fault)
+        };
+        let (status, reply) = match fault {
+            None if cancel => {
+                let rows: Vec<_> = body
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| serde_json::json!({"tpslId":row["tpslId"],"code":"0"}))
+                    .collect();
+                (200, serde_json::json!({"code":"0","data":rows}).to_string())
+            }
+            None => (
+                200,
+                serde_json::json!({"code":"0","data":{"tpslId":(800 + n).to_string(),"code":"0"}})
+                    .to_string(),
+            ),
+            Some(Fault::Refused) if cancel => (200, CANCEL_REFUSED.to_owned()),
+            Some(Fault::Refused) => (200, ORDER_REFUSED.to_owned()),
+            Some(Fault::Unavailable) => (503, "Service Unavailable".to_owned()),
+            Some(Fault::InBand) => (
+                200,
+                r#"{"code":"599999","msg":"system busy","data":null}"#.to_owned(),
+            ),
+            Some(fault) => {
+                panic!("layout {layout} {faults:?}: a {fault:?} attempt reached the wire")
+            }
+        };
+        let now = h.now.max(h.start);
+        h.e.handle(
+            now,
+            Event::HttpResponse {
+                request: request.id,
+                response: safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: &reply,
+                },
+            },
+        );
+        collect_failing(&mut h, now, &mut prep);
+    }
+    drop(prep);
+    let attempts = std::rc::Rc::try_unwrap(attempts)
+        .ok()
+        .expect("the run is over")
+        .into_inner();
+    (attempts, h)
+}
+
+/// The one terminal a faulted run ends on names every order that was not placed and never
+/// one whose outcome is Unknown or that BloFin accepted, and carries each definite
+/// failure's reason, first stop included.
+fn check_terminal(layout: usize, faults: &[(usize, Fault)], attempts: &[Attempt], h: &Harness) {
+    let label = format!("layout {layout} faults {faults:?}");
+    assert_eq!(h.failures.len(), 1, "{label}");
+    let message = &h.failures[0].message;
+    for order in fault_layout(layout).1 {
+        let symbol = order["symbol"].as_str().unwrap();
+        let settled = attempts.iter().any(|attempt| {
+            attempt.symbol.as_deref() == Some(symbol)
+                && attempt.wire
+                && matches!(
+                    attempt.fault,
+                    None | Some(Fault::Unavailable | Fault::InBand)
+                )
+        });
+        assert_eq!(
+            message.contains(symbol),
+            !settled,
+            "{label}: {symbol} in {message}"
+        );
+    }
+    for attempt in attempts {
+        let reason = match (attempt.fault, attempt.cancel) {
+            (Some(Fault::Refused), true) => "cancel refused",
+            (Some(Fault::Refused), false) => "order refused",
+            (Some(Fault::Unprepared), _) => "route unavailable",
+            (Some(Fault::Unsigned), _) => "Signing provider is unavailable",
+            (Some(Fault::Veto), _) => "BloFin protection changed before cancel",
+            _ => continue,
+        };
+        assert!(message.contains(reason), "{label}: {reason} in {message}");
+    }
+}
+
+/// Every terminal names each failed and unsent order with its reason, whatever fails and
+/// wherever (Codex r9): each request attempt of five layouts meets each fault, and every
+/// definite fault is followed by each fault at later attempts. This replaces chasing shapes.
+#[test]
+fn every_terminal_names_each_failed_and_unsent_order() {
+    use Fault::*;
+    for layout in 0..5 {
+        let (clean, h) = run_faults(layout, &[]);
+        // Layout 3 withholds its split merges, so even its clean run ends on a terminal.
+        if layout == 3 {
+            check_terminal(layout, &[], &clean, &h);
+        } else {
+            assert!(h.failures.is_empty(), "layout {layout}: {:?}", h.failures);
+        }
+        assert!(clean.iter().all(|attempt| attempt.wire));
+        for first in 0..clean.len() {
+            for kind in [Refused, Unprepared, Unsigned, Veto, Unavailable, InBand] {
+                if kind == Veto && !clean[first].cancel {
+                    continue;
+                }
+                let faults = [(first, kind)];
+                let (attempts, h) = run_faults(layout, &faults);
+                check_terminal(layout, &faults, &attempts, &h);
+                if matches!(kind, Unavailable | InBand) {
+                    continue;
+                }
+                // The two big layouts take the next attempt only; the rest every later one.
+                let last = if matches!(layout, 2 | 3) {
+                    first + 1
+                } else {
+                    clean.len() - 1
+                };
+                for second in first + 1..=last {
+                    for then in [Refused, Unprepared, Unsigned, Unavailable, InBand] {
+                        let faults = [(first, kind), (second, then)];
+                        let (attempts, h) = run_faults(layout, &faults);
+                        check_terminal(layout, &faults, &attempts, &h);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Codex r9 #1: the first placement failing before the wire or at BloFin is named with its
+/// reason, and the reversed route names the other symbol instead.
+#[test]
+fn a_failed_first_placement_is_named_and_its_reverse_differs() {
+    for kind in [Fault::Unprepared, Fault::Refused, Fault::Unsigned] {
+        let words: Vec<String> = [(1, "ALT0USDT", "ALT1USDT"), (2, "ALT1USDT", "ALT0USDT")]
+            .into_iter()
+            .map(|(at, failed, placed)| {
+                let (attempts, h) = run_faults(0, &[(at, kind)]);
+                assert_eq!(attempts[at].symbol.as_deref(), Some(failed));
+                let message = h.failures.last().unwrap().message.clone();
+                assert!(message.contains(failed), "{kind:?}: {message}");
+                assert!(!message.contains(placed), "{kind:?}: {message}");
+                message
+            })
+            .collect();
+        assert_ne!(words[0], words[1], "{kind:?}");
+    }
+}
+
+/// Codex r9 #2: a refused cancel, then an in-band Unknown on the independent ALT1 with ALT2
+/// still queued, keeps the first reason and names ALT0 and ALT2, as the HTTP 503 control does.
+#[test]
+fn an_in_band_unknown_keeps_the_first_reason() {
+    for then in [Fault::InBand, Fault::Unavailable] {
+        let (attempts, h) = run_faults(4, &[(0, Fault::Refused), (1, then)]);
+        assert_eq!(attempts[1].symbol.as_deref(), Some("ALT1USDT"));
+        let failure = h.failures.last().unwrap();
+        assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
+        for part in ["cancel refused", "ALT0USDT", "ALT2USDT"] {
+            assert!(
+                failure.message.contains(part),
+                "{then:?}: {}",
+                failure.message
+            );
+        }
+        assert!(
+            !failure.message.contains("ALT1USDT"),
+            "{then:?}: {}",
+            failure.message
+        );
+    }
 }
 
 /// A command refused at Plan admission (here a full request queue) sends nothing and names
@@ -4599,7 +4980,7 @@ fn an_early_stop_still_sends_independent_placements() {
     assert_eq!(placed, expected);
     assert_eq!(
         h.failures.last().unwrap().message,
-        "BloFin protection changed before cancel; check Open Orders; The orders for ALT10USDT were not sent"
+        "BloFin protection changed before cancel; The orders for ALT10USDT were not sent. Check Open Orders."
     );
 }
 
@@ -4715,7 +5096,7 @@ fn a_veto_of_the_first_chunk_names_every_order() {
     assert!(h.pending.is_empty());
     assert_eq!(
         h.failures.last().unwrap().message,
-        "BloFin protection changed before cancel; check Open Orders; The orders for ALT0USDT, ALT1USDT, ALT2USDT were not sent"
+        "BloFin protection changed before cancel; The orders for ALT0USDT, ALT1USDT, ALT2USDT were not sent. Check Open Orders."
     );
 }
 
