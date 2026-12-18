@@ -3974,7 +3974,7 @@ const searchAutoStop = (
   const failed = (at: number): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused => {
     const decision = decisions.get(at);
     if (decision?.kind === 'refuse' && decision.reason !== 'exceedsMaxLoss') {
-      // the binding floor rides inside the core, for `autoStopOpening` to name (TEAL-844)
+      // the binding floor rides inside the core (TEAL-844), only at its own price: a clamped price may fail too
       return {
         kind: 'refused',
         price: at,

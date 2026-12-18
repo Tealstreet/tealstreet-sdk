@@ -394,7 +394,8 @@ pub(crate) fn search_auto_stop(
         if let Some(Decision::Refuse(refuse)) = decision
             && refuse.reason != Refusal::ExceedsMaxLoss
         {
-            // the binding floor rides inside the core, for `autoStopOpening` to name (TEAL-844)
+            // the binding floor rides inside the core (TEAL-844), only at its own price: a clamped
+            // price may fail too
             return SearchedAutoStop::Refused(AutoStopRefused {
                 price: at,
                 reason: refuse.reason,
