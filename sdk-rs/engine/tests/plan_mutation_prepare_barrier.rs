@@ -1772,3 +1772,65 @@ fn a_group_signing_lease_outlives_its_siblings_failure() {
         assert!(host.revoke(), "taken={taken}");
     }
 }
+
+/// TEAL-872 (#4426 Claude r5): a signed group waiting for pacing takes its members' guards only
+/// when it activates, so a revocation during the wait leaves nothing signed or sent and fails
+/// the command once `notSent`; the control activates and signs both members.
+#[test]
+fn a_group_revoked_during_its_pacing_wait_signs_nothing() {
+    for revoked in [true, false] {
+        let host = Revocable::default();
+        let mut engine = support::seeded_engine(Consumer {
+            pair: true,
+            warmup: true,
+            ..Default::default()
+        });
+        engine.set_signer(Some(Arc::new(Provider))).unwrap();
+        assert!(engine.set_command_authority(0., 7, host.authority()));
+        engine.start(0.);
+        assert_eq!(http(&prepared_actions(&mut engine, 0.)).len(), 1, "warmup");
+        engine.handle(
+            1.,
+            Event::Command(Command::SetLeverage {
+                command: 7,
+                symbol: "BTC-USDT".into(),
+                leverage: 5.,
+                side: None,
+            }),
+        );
+        let waiting = prepared_actions(&mut engine, 1.);
+        assert!(
+            !waiting
+                .iter()
+                .any(|action| matches!(action, Action::Sign { .. } | Action::Http(_))),
+            "the group waits for pacing"
+        );
+        assert_eq!(host.held(), 0, "nothing held while it waits");
+        let timer = waiting
+            .iter()
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms == 100. => Some(*timer),
+                _ => None,
+            })
+            .expect("the pacing wake");
+        if revoked {
+            assert!(host.revoke());
+        }
+        engine.handle(100., Event::TimerFired { timer });
+        let woken = prepared_actions(&mut engine, 100.);
+        let signing = woken
+            .iter()
+            .filter(|action| matches!(action, Action::Sign { .. }))
+            .count();
+        if revoked {
+            assert_eq!(signing, 0, "{woken:?}");
+            assert!(http(&woken).is_empty(), "{woken:?}");
+            let failed = failures(&woken);
+            assert_eq!(failed.len(), 1, "{woken:?}");
+            assert_eq!(failed[0].outcome, Some(safe_cex_engine::Outcome::NotSent));
+        } else {
+            assert_eq!(signing, 2, "control: both members sign");
+            assert_eq!(host.held(), 2);
+        }
+    }
+}

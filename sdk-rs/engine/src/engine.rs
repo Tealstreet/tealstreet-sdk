@@ -65,8 +65,8 @@ impl Default for PollTimerBounds {
 pub type CommandId = u32;
 
 /// A host's send authority for one command (TEAL-872). Each call is one commitment: `Some` is a
-/// guard that keeps the authority in force until it drops (the host's revocation waits for it,
-/// or fails), `None` refuses the send `notSent`. The engine holds a guard from signing
+/// guard that keeps the authority in force until it drops (the host's revocation refuses `Busy`
+/// meanwhile, never waits), `None` refuses the send `notSent`. The engine holds a guard from signing
 /// activation until the signature completes, and across each transport claim.
 #[cfg(not(target_arch = "wasm32"))]
 pub type CommandAuthority = std::sync::Arc<dyn Fn() -> Option<AuthorityGuard> + Send + Sync>;
@@ -9061,7 +9061,10 @@ impl<V: Venue> Engine<V> {
     /// A pruned entry's command keeps its authority for its own later contexts. A fresh command
     /// with that id is refused at receipt as a duplicate, before the venue sees it, until the
     /// binding is cleared: a direct engine consumer clears (`clear_command_authority`) a
-    /// command's binding itself once that command is over, or its id stays refused.
+    /// command's binding itself once that command is over, or its id stays refused. Nor may it
+    /// reuse an id before that command's `CommandDone`/`CommandFailed`: a command the engine
+    /// still holds unbound (a cancel held for a placement's acknowledgement) would take the
+    /// authority set for the reuse.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_command_authority(
         &mut self,

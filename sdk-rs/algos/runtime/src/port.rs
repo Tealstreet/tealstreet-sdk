@@ -10,6 +10,15 @@ use tokio::sync::mpsc;
 
 use crate::AlgoStore;
 
+/// The engine's `CommandAuthority` (TEAL-872), named in the port's own vocabulary so the algos
+/// never reach into the engine; `tests/port_boundary.rs` pins it to the engine's type.
+#[cfg(not(target_arch = "wasm32"))]
+pub type CommandAuthority = std::sync::Arc<dyn Fn() -> Option<AuthorityGuard> + Send + Sync>;
+
+/// Keeps a [`CommandAuthority`] in force while it lives (the engine's `AuthorityGuard`).
+#[cfg(not(target_arch = "wasm32"))]
+pub type AuthorityGuard = Box<dyn std::any::Any + Send>;
+
 /// A command's completion: the `CommandDone` result JSON, or the venue error.
 pub type CommandFuture = Pin<Box<dyn Future<Output = Result<String, VenueError>>>>;
 
@@ -45,13 +54,13 @@ pub trait AccountPort {
     fn command_with_authority(
         &self,
         command: Command,
-        authority: safe_cex_engine::CommandAuthority,
+        authority: CommandAuthority,
     ) -> CommandFuture {
         let _ = (command, authority);
         Box::pin(async {
             Err(
                 VenueError::new("This account cannot fence the command; it was not sent")
-                    .outcome(safe_cex_engine::Outcome::NotSent),
+                    .outcome(safe_cex_engine::error::Outcome::NotSent),
             )
         })
     }
@@ -160,13 +169,13 @@ mod authority_tests {
                     command: 1,
                     symbol: "BTCUSDT".into(),
                 },
-                std::sync::Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard)),
+                std::sync::Arc::new(|| Some(Box::new(()) as AuthorityGuard)),
             )
             .await;
         assert_eq!(port.sent.get(), 0, "never sent");
         assert_eq!(
             result.unwrap_err().outcome,
-            Some(safe_cex_engine::Outcome::NotSent)
+            Some(safe_cex_engine::error::Outcome::NotSent)
         );
     }
 }

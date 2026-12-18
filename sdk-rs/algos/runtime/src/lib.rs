@@ -16,6 +16,8 @@ mod store;
 pub use port::{
     AccountPort, Change, CommandFuture, amend_command, base_quantity_units, cancel_command,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use port::{AuthorityGuard, CommandAuthority};
 pub use registry::{AlgoFactory, Registry};
 pub use scope::{AlgoCx, Scope};
 #[cfg(feature = "product-semantics")]

@@ -218,6 +218,9 @@ impl ContextRegistry {
                 self.commands.remove(&id);
                 #[cfg(not(target_arch = "wasm32"))]
                 self.retire_authority(id, generation);
+                // wasm32 hosts give no authority to retire
+                #[cfg(target_arch = "wasm32")]
+                let _ = generation;
             }
             Owner::Execution { generation } => {
                 self.physical.remove(&generation);
