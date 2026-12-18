@@ -1434,19 +1434,74 @@ impl Blofin {
                 })
                 .flatten()
                 .collect();
-            for target in job.replacement_targets.iter().filter(|t| t.family == 0) {
-                job.steps.push_back(Step {
-                    write_index: None,
-                    placement: None,
-                    receipts: Vec::new(),
-                    orders: Vec::new(),
-                    path: "/api/v1/trade/order-detail",
-                    body: String::new(),
-                    effect: Effect::Verify(target.clone()),
-                    delay: 0.0,
-                });
+            let reads = Self::replaced_reads(&job.replacement_targets);
+            job.steps.extend(reads);
+        }
+        Self::push_placements(job, rows)
+    }
+    /// The read that must show each replaced plain order cancelled before a placement.
+    fn replaced_reads(targets: &[Target]) -> Vec<Step> {
+        targets
+            .iter()
+            .filter(|t| t.family == 0)
+            .map(|target| Step {
+                write_index: None,
+                placement: None,
+                receipts: Vec::new(),
+                orders: Vec::new(),
+                path: "/api/v1/trade/order-detail",
+                body: String::new(),
+                effect: Effect::Verify(target.clone()),
+                delay: 0.0,
+            })
+            .collect()
+    }
+    /// Each cancel chunk, then the rows putting back legs that chunk alone removes, so a
+    /// later chunk's refusal leaves them restored (TEAL-868); then every other row. A
+    /// replaced plain order is still read back before the first. `kept` names row legs.
+    fn add_cancels_and_restores(
+        &self,
+        job: &mut Job,
+        targets: Vec<Target>,
+        rows: Vec<(u8, Placement, Order)>,
+        kept: Vec<Vec<String>>,
+    ) -> Result<(), String> {
+        let start = job.steps.len();
+        Self::add_cancels(job, targets);
+        let cancels: Vec<Step> = job.steps.drain(start..).collect();
+        let mut reads = Vec::new();
+        if !rows.is_empty() {
+            job.replacement_targets = cancels
+                .iter()
+                .filter_map(|step| match &step.effect {
+                    Effect::Cancel(targets) => Some(targets.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            reads = Self::replaced_reads(&job.replacement_targets);
+        }
+        let mut place = |job: &mut Job, rows: Vec<(_, Vec<String>)>| {
+            job.steps.extend(reads.drain(..));
+            Self::push_placements(job, rows.into_iter().map(|(row, _)| row).collect())
+        };
+        let mut rest: Vec<_> = rows.into_iter().zip(kept).collect();
+        for step in cancels {
+            let removes = |legs: &Vec<String>| {
+                matches!(&step.effect, Effect::Cancel(targets) if !legs.is_empty()
+                    && legs.iter().all(|leg| targets.iter().any(|t| t.store_ids.contains(leg))))
+            };
+            let (early, later): (Vec<_>, Vec<_>) =
+                rest.into_iter().partition(|(_, legs)| removes(legs));
+            rest = later;
+            job.steps.push_back(step);
+            if !early.is_empty() {
+                place(job, early)?;
             }
         }
+        place(job, rest)
+    }
+    fn push_placements(job: &mut Job, rows: Vec<(u8, Placement, Order)>) -> Result<(), String> {
         let mut normal = Vec::new();
         let mut normal_receipts = Vec::new();
         let mut normal_orders = Vec::new();
@@ -2532,7 +2587,8 @@ impl Blofin {
                     }
                     // Combine an existing opposite full-position leg before writing.
                     let mut cancel_ids = Vec::new();
-                    for (family, p, order) in &mut rows {
+                    let mut kept = vec![Vec::new(); rows.len()];
+                    for ((family, p, order), kept) in rows.iter_mut().zip(&mut kept) {
                         if *family != 1 || order.amount != 0.0 {
                             continue;
                         }
@@ -2564,10 +2620,11 @@ impl Blofin {
                                 self.account.sources.get(&opposite.id),
                             ));
                             cancel_ids.push(opposite.id.clone());
+                            kept.push(opposite.id.clone());
                         }
                     }
-                    Self::add_cancels(&mut job, self.cancel_targets(cx, &cancel_ids)?);
-                    self.add_placements(&mut job, rows)?;
+                    let targets = self.cancel_targets(cx, &cancel_ids)?;
+                    self.add_cancels_and_restores(&mut job, targets, rows, kept)?;
                 }
                 Command::CancelOrders { mut ids, .. } => {
                     for (old, new, _) in &self.trading.restored {
@@ -2600,6 +2657,7 @@ impl Blofin {
                         ));
                     }
                     let mut preserved = Vec::new();
+                    let mut kept = Vec::new();
                     let mut seen = HashSet::new();
                     for id in &ids {
                         let real = id.split("__").next().unwrap_or(id);
@@ -2638,6 +2696,7 @@ impl Blofin {
                                         p.protection.retain_leg(sibling.kind);
                                         p.attach_algo_orders.clear();
                                     }
+                                    kept.extend(rows.iter().map(|_| vec![sibling.id.clone()]));
                                     preserved.extend(rows);
                                 }
                             }
@@ -2645,8 +2704,7 @@ impl Blofin {
                     }
                     let targets = self.cancel_targets(cx, &ids)?;
                     let amend = Self::single_leg_amend(cx, &ids, &targets, !preserved.is_empty());
-                    Self::add_cancels(&mut job, targets);
-                    self.add_placements(&mut job, preserved)?;
+                    self.add_cancels_and_restores(&mut job, targets, preserved, kept)?;
                     // Preserve the existing native fast path and its cancel/re-place
                     // fallback for the surviving sibling.
                     if let Some((step, verify)) = amend {

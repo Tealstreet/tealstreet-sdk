@@ -2956,12 +2956,14 @@ fn every_cancel_chunk_goes_when_its_own_kept_legs_hold() {
         }
         h.collect();
         // The first chunk's legs read cancelled once it is acknowledged; that alone
-        // does not refuse the next chunk.
+        // does not refuse the next chunk. Each chunk's put-backs go before the next.
+        let mut restore = 200;
         for (n, ids) in [100..110, 110..111]
             .into_iter()
             .enumerate()
             .take(chunks_sent)
         {
+            let count = ids.len();
             let request = h.take("cancel-tpsl");
             let replies: Vec<_> = ids
                 .map(|id| serde_json::json!({"tpslId": id.to_string(), "code": "0"}))
@@ -2974,6 +2976,18 @@ fn every_cancel_chunk_goes_when_its_own_kept_legs_hold() {
                 h.ws(&frame(110, 5));
             }
             resume_after(&mut h, 1000.0);
+            for _ in 0..count {
+                let request = h.take("order-tpsl");
+                h.respond(
+                    request,
+                    &serde_json::json!({"code":"0", "data":{"tpslId":restore.to_string(),"code":"0"}})
+                        .to_string(),
+                );
+                restore += 1;
+                if restore < 211 {
+                    resume_after(&mut h, 350.0);
+                }
+            }
         }
         let cancels = h
             .requests
@@ -2982,17 +2996,7 @@ fn every_cancel_chunk_goes_when_its_own_kept_legs_hold() {
             .count();
         assert_eq!(cancels, chunks_sent, "{case}");
         if case == "unchanged" {
-            for id in 200..211 {
-                let request = h.take("order-tpsl");
-                h.respond(
-                    request,
-                    &serde_json::json!({"code":"0", "data":{"tpslId":id.to_string(),"code":"0"}})
-                        .to_string(),
-                );
-                if id < 210 {
-                    resume_after(&mut h, 350.0);
-                }
-            }
+            assert_eq!(restore, 211);
             assert!(h.failures.is_empty(), "{:?}", h.failures.last());
         } else {
             assert!(
@@ -3003,4 +3007,303 @@ fn every_cancel_chunk_goes_when_its_own_kept_legs_hold() {
             );
         }
     }
+}
+
+#[test]
+fn later_cancel_failure_preserves_stops_from_confirmed_earlier_chunk() {
+    for veto in [true, false] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let frame = |id, size| {
+            format!(
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"{size}","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}}]}}"#
+            )
+        };
+        for id in 100..111 {
+            h.ws(&frame(id, 4));
+        }
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: (100..111).map(|id| format!("{id}__take_profit")).collect(),
+            }),
+        );
+        h.collect();
+        let first = h.take("cancel-tpsl");
+        let canceled: Vec<serde_json::Value> =
+            serde_json::from_str(first.body.as_deref().unwrap()).unwrap();
+        assert_eq!(canceled.len(), 10);
+        assert_eq!(canceled[0]["tpslId"], "100");
+        assert_eq!(canceled[9]["tpslId"], "109");
+        let replies: Vec<_> = (100..110)
+            .map(|id| serde_json::json!({"tpslId": id.to_string(), "code": "0"}))
+            .collect();
+        h.respond(
+            first,
+            &serde_json::json!({"code":"0", "data":replies}).to_string(),
+        );
+        if veto {
+            h.ws(&frame(110, 5));
+        }
+        resume_after(&mut h, 1000.0);
+        for id in 200..210 {
+            let request = h.take("order-tpsl");
+            let placement: serde_json::Value =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            assert_eq!(placement["slTriggerPrice"], "55000");
+            assert_eq!(placement["slTriggerPriceType"], "mark");
+            assert!(placement.get("tpTriggerPrice").is_none());
+            h.respond(
+                request,
+                &serde_json::json!({"code":"0", "data":{"tpslId":id.to_string(),"code":"0"}})
+                    .to_string(),
+            );
+            resume_after(&mut h, 350.0);
+        }
+        if !veto {
+            h.reply("cancel-tpsl", r#"{"code":"0","data":[]}"#);
+        }
+        assert_eq!(
+            h.requests
+                .iter()
+                .filter(|(_, path)| path.contains("cancel-tpsl"))
+                .count(),
+            if veto { 1 } else { 2 }
+        );
+        assert!(
+            !h.pending
+                .iter()
+                .any(|request| request.method == safe_cex_engine::Method::Post)
+        );
+        let stop = h.e.store().order("110__stop_loss").unwrap();
+        assert_eq!(stop.amount, if veto { 0.005 } else { 0.004 });
+        if veto {
+            assert!(
+                h.failures
+                    .last()
+                    .unwrap()
+                    .message
+                    .contains("protection changed")
+            );
+        } else {
+            assert_eq!(
+                h.failures.last().unwrap().outcome,
+                Some(safe_cex_engine::Outcome::Unknown)
+            );
+        }
+    }
+}
+
+#[test]
+fn full_position_tp_batch_restores_confirmed_chunk_before_later_veto() {
+    let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+    let template = instruments["data"][0].clone();
+    let mut orders = Vec::new();
+    for n in 0..11 {
+        let mut market = template.clone();
+        market["instId"] = serde_json::json!(format!("ALT{n}-USDT"));
+        market["baseCurrency"] = serde_json::json!(format!("ALT{n}"));
+        instruments["data"].as_array_mut().unwrap().push(market);
+        orders.push(serde_json::json!({"symbol":format!("ALT{n}USDT"),"type":"take_profit_market","side":"sell","amount":0,"price":65000}));
+    }
+    // A plain order in the batch puts nothing back: it still goes only after every cancel.
+    orders.push(serde_json::json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":60000}));
+    let mut h = Harness::with_instruments(&instruments.to_string());
+    h.open_private();
+    h.seed();
+    let frame = |n| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"ALT{n}-USDT","tpslId":"{}","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"{}","slTriggerPriceType":"mark","state":"live"}}]}}"#,
+            100 + n,
+            55000 - n * 100
+        )
+    };
+    for n in 0..11 {
+        h.ws(&frame(n));
+    }
+    h.handle(
+        1.0,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: serde_json::from_value(orders.into()).unwrap(),
+        }),
+    );
+    h.collect();
+    let first = h.take("cancel-tpsl");
+    let requests: Vec<serde_json::Value> =
+        serde_json::from_str(first.body.as_deref().unwrap()).unwrap();
+    assert_eq!(requests.len(), 10);
+    let ack: Vec<_> = requests
+        .iter()
+        .map(|row| serde_json::json!({"instId":row["instId"],"tpslId":row["tpslId"],"code":"0"}))
+        .collect();
+    h.respond(
+        first,
+        &serde_json::json!({"code":"0","data":ack}).to_string(),
+    );
+    h.ws(&frame(10).replace("54000", "53000"));
+    resume_after(&mut h, 1000.0);
+    for (n, row) in requests.iter().enumerate() {
+        let restore = h.take("order-tpsl");
+        let body: serde_json::Value =
+            serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+        let id = row["tpslId"].as_str().unwrap().parse::<u32>().unwrap();
+        assert_eq!(body["instId"], row["instId"]);
+        assert_eq!(
+            body["slTriggerPrice"],
+            (55000 - (id - 100) * 100).to_string()
+        );
+        assert_eq!(body["tpTriggerPrice"], "65000");
+        assert_eq!(body["slTriggerPriceType"], "mark");
+        h.respond(
+            restore,
+            &serde_json::json!({"code":"0","data":{"tpslId":(200+n).to_string(),"code":"0"}})
+                .to_string(),
+        );
+        resume_after(&mut h, 350.0);
+    }
+    assert_eq!(
+        h.requests
+            .iter()
+            .filter(|(_, path)| path.contains("cancel-tpsl"))
+            .count(),
+        1
+    );
+    assert!(
+        !h.requests
+            .iter()
+            .any(|(_, path)| path.ends_with("/trade/batch-orders"))
+    );
+    assert_eq!(h.e.store().order("110__stop_loss").unwrap().price, 53000.0);
+    assert!(
+        h.failures
+            .last()
+            .unwrap()
+            .message
+            .contains("protection changed")
+    );
+}
+
+#[test]
+fn a_cancelled_plain_order_is_read_back_before_any_put_back() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"}]}"#);
+    for id in 100..111 {
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}}]}}"#
+        ));
+    }
+    let mut ids: Vec<String> = (100..111).map(|id| format!("{id}__take_profit")).collect();
+    ids.push("12".into());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders { command: 7, ids }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-batch-orders",
+        r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
+    );
+    resume_after(&mut h, 350.0);
+    let replies: Vec<_> = (100..110)
+        .map(|id| serde_json::json!({"tpslId": id.to_string(), "code": "0"}))
+        .collect();
+    h.reply(
+        "cancel-tpsl",
+        &serde_json::json!({"code":"0", "data":replies}).to_string(),
+    );
+    resume_after(&mut h, 1000.0);
+    // Master reads the plain order as cancelled before it puts anything back.
+    assert!(
+        !h.requests
+            .iter()
+            .any(|(_, path)| path.contains("order-tpsl"))
+    );
+    h.reply(
+        "order-detail",
+        r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#,
+    );
+    let restore = h.take("order-tpsl");
+    let body: serde_json::Value = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["slTriggerPrice"], "55000");
+}
+
+#[test]
+fn a_merge_whose_legs_span_two_chunks_waits_for_both() {
+    let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+    let template = instruments["data"][0].clone();
+    let mut orders = Vec::new();
+    for n in 0..10 {
+        let mut market = template.clone();
+        market["instId"] = serde_json::json!(format!("ALT{n}-USDT"));
+        market["baseCurrency"] = serde_json::json!(format!("ALT{n}"));
+        instruments["data"].as_array_mut().unwrap().push(market);
+        orders.push(serde_json::json!({"symbol":format!("ALT{n}USDT"),"type":"take_profit_market","side":"sell","amount":0,"price":65000}));
+    }
+    let mut h = Harness::with_instruments(&instruments.to_string());
+    h.open_private();
+    h.seed();
+    let frame = |n: u32, id: u32| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"ALT{n}-USDT","tpslId":"{id}","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}}]}}"#
+        )
+    };
+    for n in 0..10 {
+        h.ws(&frame(n, 100 + n));
+    }
+    // ALT9 holds two full-position stops: its merge cancels 109 in the first chunk and
+    // 119 in the second, so its row goes only once both are acknowledged.
+    h.ws(&frame(9, 119));
+    h.handle(
+        1.0,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: serde_json::from_value(orders.into()).unwrap(),
+        }),
+    );
+    h.collect();
+    let mut restore = 200;
+    for chunk in [9, 1] {
+        let request = h.take("cancel-tpsl");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let ack: Vec<_> = rows
+            .iter()
+            .map(
+                |row| serde_json::json!({"instId":row["instId"],"tpslId":row["tpslId"],"code":"0"}),
+            )
+            .collect();
+        h.respond(
+            request,
+            &serde_json::json!({"code":"0","data":ack}).to_string(),
+        );
+        resume_after(&mut h, 1000.0);
+        for n in 0..chunk {
+            let request = h.take("order-tpsl");
+            let body: serde_json::Value =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                body["instId"],
+                if chunk == 9 {
+                    format!("ALT{n}-USDT")
+                } else {
+                    "ALT9-USDT".into()
+                }
+            );
+            h.respond(
+                request,
+                &serde_json::json!({"code":"0","data":{"tpslId":restore.to_string(),"code":"0"}})
+                    .to_string(),
+            );
+            restore += 1;
+            if restore < 210 {
+                resume_after(&mut h, 350.0);
+            }
+        }
+    }
+    assert!(h.failures.is_empty(), "{:?}", h.failures.last());
 }
