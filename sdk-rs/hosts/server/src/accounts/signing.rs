@@ -95,13 +95,14 @@ impl AccountSigner {
     /// signing lease taken under the signer lock while the resident key can still sign. Every
     /// change of signer (`return_to_browser`) revokes that key under the same lock and refuses
     /// `Busy` while a lease is held, so none lands between check and use. Once it returns,
-    /// nothing of the command is signed or claimed; a request claimed before may still reach
-    /// the wire, as its transport runs after the claim with no lease.
+    /// nothing of the command is claimed or still signing (the native sign task keeps its
+    /// attempt's lease); a request claimed before may still reach the wire, as its transport
+    /// runs after the claim with no lease.
     #[cfg_attr(
         not(test),
         expect(
             dead_code,
-            reason = "the TEAL-835 resident (#4417) is its first caller"
+            reason = "#4417 merged on `hold_resident`; moving its writes to `command_with_authority` is the follow-up"
         )
     )]
     pub(crate) fn resident_authority(&self) -> Option<safe_cex_engine::CommandAuthority> {
@@ -120,6 +121,31 @@ impl AccountSigner {
     }
     pub(super) fn resident(&self) -> Option<Arc<ResidentCopy>> {
         self.resident.lock().unwrap().clone()
+    }
+    /// A resident key that can still sign: false once revoked or wiped, and on a poisoned lock.
+    pub(super) fn resident_available(&self) -> bool {
+        self.resident
+            .lock()
+            .ok()
+            .and_then(|resident| resident.clone())
+            .is_some_and(|resident| resident.available())
+    }
+    /// TEAL-835: holds the resident key for one resident Auto SL write, from before it is queued
+    /// until it settles. `return_to_browser` refuses Busy meanwhile, as for a signature in flight,
+    /// so the browser never signs it. None once the resident key cannot sign.
+    pub(super) fn hold_resident(&self) -> Option<Box<dyn std::any::Any>> {
+        let mut state = self.state.lock().ok()?;
+        let signs = self
+            .resident
+            .lock()
+            .ok()?
+            .as_ref()
+            .is_some_and(|resident| resident.available());
+        if !signs {
+            return None;
+        }
+        state.active += 1;
+        Some(Box::new(Lease(self.state.clone())))
     }
     #[cfg(test)]
     pub(crate) fn set_test_resident(&self, resident: Arc<ResidentCopy>) {

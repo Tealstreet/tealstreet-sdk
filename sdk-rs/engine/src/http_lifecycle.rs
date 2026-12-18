@@ -561,6 +561,15 @@ fn validate_nonce_recipe(
 }
 
 impl<P> Cx<'_, P> {
+    /// Whether the host has admitted this in-flight HTTP attempt for release.
+    pub fn http_was_released(&self, request: RequestId) -> bool {
+        self.io
+            .core
+            .managed_http
+            .get(&request)
+            .is_some_and(|managed| managed.lifecycle.release().is_some())
+    }
+
     /// Queue semantic, unsigned HTTP work. Private recipes use the signed
     /// entry point; a missing signing recipe must never send an unsigned account
     /// request. Failure preserves the caller's continuation. With `bearer`, a

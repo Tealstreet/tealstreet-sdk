@@ -52,6 +52,7 @@ pub use safe_cex_venue_kraken::sign::dispatch::Selected as kraken_selected;
 pub use safe_cex_venue_kraken::sign::hosted as kraken_hosted;
 #[cfg(feature = "asterdex")]
 mod asterdex_setup;
+pub mod builder_fee;
 #[cfg(feature = "coinbase")]
 mod coinbase_setup;
 mod construction;
@@ -1853,14 +1854,21 @@ pub fn build_with_signer_in_context<T: Visit>(
             return Err(invalid("frameFed needs an account that can sign"));
         }
     }
-    // The only reader of `builderFeeExempt`; the fee venues' arms below take it.
     #[cfg(any(
         feature = "asterdex",
         feature = "grvt",
         feature = "hyperliquid",
         feature = "lighter"
     ))]
-    let builder_fee_exempt = options.builder_fee_exempt;
+    let skip_builder_fee = builder_fee::builder_fee_decision(
+        venue,
+        if options.public_data_only {
+            builder_fee::AccountMode::Public
+        } else {
+            builder_fee::AccountMode::Trading
+        },
+        options.builder_fee_exempt,
+    ) == builder_fee::BuilderFeeKind::None;
     let startup = Startup {
         account: options.account_startup && !options.frame_fed,
         frame_fed: options.frame_fed,
@@ -1954,7 +1962,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                         trading_account_id: options.grvt_trading_account_id.take(),
                         signer_address,
                         session_proxy: options.grvt_session_proxy,
-                        builder_fee_exempt,
+                        skip_builder_fee,
                         ..Default::default()
                     },
                     identity,
@@ -2213,7 +2221,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     builder_address: options.asterdex.builder_address.take(),
                     builder_fee_rate_maker: options.asterdex.builder_fee_rate_maker.take(),
                     builder_fee_rate_taker: options.asterdex.builder_fee_rate_taker.take(),
-                    builder_fee_exempt,
+                    skip_builder_fee,
                 }),
                 entropy,
             )?;
@@ -2291,7 +2299,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     application_id: options.application_id.take(),
                     api_key_index: options.api_key_index.take(),
                     integrator_account_index: options.lighter_integrator_account_index.take(),
-                    builder_fee_exempt,
+                    skip_builder_fee,
                     stop_slippage_pct: options.lighter_stop_slippage_pct.take().unwrap_or(1.0),
                     ws_routed: options.lighter_ws_route,
                 }),
@@ -2821,7 +2829,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     b: b.address,
                     f: b.fee_tenths_bps,
                 }),
-                builder_fee_exempt,
+                skip_builder_fee,
                 enable_spot_markets: venue == "hyperliquid" && options.enable_spot_markets,
                 fast_book: venue == "hyperliquid" && options.hyperliquid_fast_book,
             };

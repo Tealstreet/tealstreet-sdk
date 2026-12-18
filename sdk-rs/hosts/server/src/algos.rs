@@ -53,6 +53,8 @@ pub enum AlgoInput {
     },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
+    /// A client delivered the account's risk policy (TEAL-835, §14), for the resident's Auto SL.
+    RiskPolicy(Box<crate::resident_auto_stop::Delivery>),
     /// The account is going away: settle algos, then dispose the engine.
     /// The reason reaches the order audit log and the client. With no browser
     /// to tell, `stopped` keeps the notice for the account's next init.
@@ -172,6 +174,9 @@ pub struct Running {
     /// Set by an explicit Cosigned choice, with its deadline, before it queues `Dispose`.
     release_marked: Mutex<Option<tokio::time::Instant>>,
     unheard_budget: &'static UnheardBudget,
+    /// The newest risk policy revision delivered to the account (TEAL-835), published before
+    /// the algo host reads it, so a resident round on an older one yields before its next write.
+    risk_revision: std::sync::atomic::AtomicU64,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
@@ -191,9 +196,18 @@ impl Running {
             released: OnceLock::new(),
             release_marked: Mutex::new(None),
             unheard_budget: &UNHEARD,
+            risk_revision: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
+    }
+
+    pub(crate) fn note_risk_revision(&self, revision: u64) {
+        self.risk_revision.fetch_max(revision, Ordering::AcqRel);
+    }
+
+    pub(crate) fn risk_revision(&self) -> u64 {
+        self.risk_revision.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -869,6 +883,8 @@ struct Port {
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     next: Cell<CommandId>,
     pending: RefCell<HashMap<CommandId, oneshot::Sender<Result<String, VenueError>>>>,
+    /// The resident Auto SL's queued commands (`resident_completion`, `refused_before_dispatch`).
+    resident_commands: RefCell<std::collections::HashSet<CommandId>>,
     name: String,
     who: crate::audit::Who,
     emit: Emit,
@@ -1338,20 +1354,68 @@ impl Port {
     }
 
     fn settle(&self, notice: &Value) {
-        if notice["type"].as_str() != Some("done") {
-            return;
-        }
         let Some(id) = notice["command"]
             .as_u64()
             .and_then(|id| u32::try_from(id).ok())
         else {
             return;
         };
+        // TEAL-835: only the resident's own writes read the account's pre-dispatch refusals and
+        // partial-effect evidence; every other algo keeps the answers it always had
+        let resident = self.resident_commands.borrow().contains(&id);
+        let settled = match notice["type"].as_str() {
+            Some("done") if resident => resident_completion(notice),
+            Some("done") => completion(notice),
+            Some("error") if resident => match refused_before_dispatch(notice) {
+                Some(refusal) => Err(refusal),
+                None => return,
+            },
+            _ => return,
+        };
         let Some(waiter) = self.pending.borrow_mut().remove(&id) else {
             return;
         };
-        let _ = waiter.send(completion(notice));
+        self.resident_commands.borrow_mut().remove(&id);
+        let _ = waiter.send(settled);
     }
+}
+
+/// `completion` for a resident write, keeping the native evidence that part of it took effect
+/// (`partial_effects`, as a DELEGATED receipt reads it): a rejection that kept an order must not
+/// read as no effect, so it carries the kept ids and is unknown.
+fn resident_completion(notice: &Value) -> Result<String, VenueError> {
+    completion(notice).map_err(|mut error| {
+        let detail = &notice["detail"];
+        if crate::session::order_frames::partial_effects(detail) {
+            let ids = detail["partial"]["orderIds"]
+                .as_array()
+                .or(detail["partialOrderIds"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            error.partial = Some(Box::new(safe_cex_engine::error::Partial {
+                order_ids: ids,
+                total: None,
+                failed_index: None,
+            }));
+            error.outcome = Some(Outcome::Unknown);
+        }
+        error
+    })
+}
+
+/// The native host's refusals of a command it never queued: nothing reached the venue. "command
+/// ID already pending" is not one: it names an earlier command still in flight, whose own answer
+/// settles it.
+fn refused_before_dispatch(notice: &Value) -> Option<VenueError> {
+    let message = notice["error"].as_str()?;
+    matches!(
+        message,
+        "pending command limit reached" | "account command IDs exhausted"
+    )
+    .then(|| VenueError::new(message).outcome(Outcome::NotSent))
 }
 
 /// A rejoin batch starts from a snapshot: its fills are not reported as new.
@@ -1573,6 +1637,7 @@ pub async fn run(
         twap_owner,
         None,
         None,
+        None,
         inbox,
     )
     .await;
@@ -1592,6 +1657,7 @@ pub(crate) async fn run_with_identity(
     twap_owner: Arc<crate::twap_owner::Binding>,
     identity: Option<String>,
     notify: Option<crate::algo_notify::AlgoNotify>,
+    auto_stop: Option<crate::resident_auto_stop::Gate>,
     mut inbox: mpsc::UnboundedReceiver<AlgoInput>,
 ) {
     // An algo host that cannot run never takes the account with it: the account's
@@ -1617,6 +1683,7 @@ pub(crate) async fn run_with_identity(
         subscribers: RefCell::default(),
         next: Cell::new(0),
         pending: RefCell::default(),
+        resident_commands: RefCell::default(),
         name: name.clone(),
         who: who.clone(),
         emit,
@@ -1722,6 +1789,32 @@ pub(crate) async fn run_with_identity(
             }
         });
     }
+    // TEAL-835: the resident's Auto SL maintainer, on its own task like the recount. It stops
+    // writing the moment disposal begins, not when the scope ends after the shutdown pump.
+    let resident_stopped = Rc::new(Cell::new(false));
+    let resident_auto_stop = auto_stop.map(|gate| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (held, reach) = (port.clone(), port.clone());
+        let resident = crate::resident_auto_stop::Resident::new(
+            port.clone(),
+            &name,
+            &who.user,
+            gate,
+            Box::new(move || !(held.broadcast)(None).live.is_empty()),
+            Box::new(move |frame| {
+                (reach.broadcast)(Some(frame));
+            }),
+            resident_stopped.clone(),
+            resident_marker(&port),
+        );
+        cx.spawn(resident.run(rx));
+        tx
+    });
+    let tell_resident = |input: crate::resident_auto_stop::Input| {
+        if let Some(tx) = &resident_auto_stop {
+            let _ = tx.send(input);
+        }
+    };
     // A device foregrounded for longer than the TTL is still owed what ends after it leaves.
     {
         let port = port.clone();
@@ -2133,7 +2226,11 @@ pub(crate) async fn run_with_identity(
                 }
                 // Chases and TWAPs run on through a socket drop, until the
                 // resume window expires (Dispose) or the browser is back.
+                Some(AlgoInput::RiskPolicy(delivery)) => {
+                    tell_resident(crate::resident_auto_stop::Input::Deliver(delivery));
+                }
                 Some(AlgoInput::Joined { socket, device, replaces, outbox, delivery }) => {
+                    tell_resident(crate::resident_auto_stop::Input::Joined);
                     publish();
                     let execs = running.algo_snapshots.lock().unwrap().active_execs();
                     for row in execs {
@@ -2151,6 +2248,8 @@ pub(crate) async fn run_with_identity(
             },
         }
     };
+    resident_stopped.set(true);
+    tell_resident(crate::resident_auto_stop::Input::Stop);
     if let Some(tap) = &tap {
         tap.end();
     }
@@ -2358,6 +2457,15 @@ fn owed_on_rejoin(op: &str) -> bool {
     op == "warning" || is_algo_end(op)
 }
 
+/// Marks a command as the resident's own on `port` (TEAL-835): `Port::settle` then reads the
+/// account's pre-dispatch refusal of it and keeps its partial-effect evidence.
+fn resident_marker(port: &Rc<Port>) -> Box<dyn Fn(CommandId)> {
+    let port = port.clone();
+    Box::new(move |id| {
+        port.resident_commands.borrow_mut().insert(id);
+    })
+}
+
 /// A chase's or TWAP's own end: without it a page reads the vanished row as lost.
 fn is_algo_end(op: &str) -> bool {
     matches!(op, "chaser:complete" | "twap:complete")
@@ -2387,6 +2495,193 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn test_account() -> (
+        Arc<crate::accounts::Account>,
+        mpsc::UnboundedReceiver<AlgoInput>,
+    ) {
+        crate::accounts::testing::account_on(
+            crate::accounts::testing::HeldLoad {
+                placed: Arc::default(),
+                load_after_ms: None,
+                ticker: false,
+            },
+            ("A", "main", "bybit"),
+            None,
+            "fingerprint".into(),
+            Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+        )
+    }
+
+    /// The algo host's port on `account`, as `run` builds it, with no tab attached.
+    fn test_port(account: &crate::accounts::Account) -> Port {
+        Port {
+            handle: account.handle.clone(),
+            client: Cell::new(5),
+            store: RefCell::default(),
+            subscribers: RefCell::default(),
+            next: Cell::new(0),
+            pending: RefCell::default(),
+            resident_commands: RefCell::default(),
+            name: "main".into(),
+            who: crate::audit::Who {
+                user: "A".into(),
+                account: "main".into(),
+                venue: "bybit".into(),
+            },
+            emit: Box::new(|_| {}),
+            broadcast: Box::new(|_| Holding::default()),
+            placed: account.placed.clone(),
+            unheard: RefCell::default(),
+            devices: RefCell::default(),
+            errors: Cell::new(0),
+            running: account.running.clone(),
+            tap: None,
+        }
+    }
+
+    /// Codex r5 5, Claude r5 (#4417): a resident write goes through the marker the algo host
+    /// gives the resident, so the real port reads the account's answer as the resident's. A
+    /// pre-dispatch refusal (its pending limit) settles it `notSent` and its side is free at once;
+    /// a rejection that kept an order keeps its side held under the kept id. Unmarked, the port
+    /// leaves the refusal to the 60 s answer timeout and drops the kept-order evidence.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_resident_write_is_answered_as_the_residents_through_the_port() {
+        use crate::resident_auto_stop::{Gate, Holds, Input, Resident, WriteHold};
+        let refused = |id: CommandId| json!({"type": "error", "command": id, "error": "pending command limit reached"});
+        let kept = |id: CommandId| {
+            json!({"type": "done", "command": id, "error": "refused", "detail": {
+                "outcome": "rejected", "partial": {"orderIds": ["kept-1"]}}})
+        };
+        for (answer, held) in [
+            (&refused as &dyn Fn(CommandId) -> Value, None),
+            (&kept, Some(["kept-1".to_owned()].into())),
+        ] {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (account, _inbox) = test_account();
+                    let port = Rc::new(test_port(&account));
+                    *port.store.borrow_mut() = crate::resident_auto_stop::tests::long_store();
+                    let holds = Holds::default();
+                    let gate = Gate {
+                        may_write: Arc::new(|| true),
+                        admit: Arc::new(|_, enqueue| {
+                            enqueue();
+                            Some(Box::new(()) as WriteHold)
+                        }),
+                        delivered: Arc::new(|| 0),
+                        holds: holds.clone(),
+                    };
+                    let resident = Resident::new(
+                        port.clone(),
+                        "main",
+                        "A",
+                        gate,
+                        Box::new(|| false),
+                        Box::new(|_| {}),
+                        Rc::new(Cell::new(false)),
+                        resident_marker(&port),
+                    );
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    tokio::task::spawn_local(resident.run(rx));
+                    tx.send(Input::Deliver(Box::new(
+                        crate::resident_auto_stop::tests::delivery(1, true),
+                    )))
+                    .unwrap();
+                    let id = loop {
+                        tokio::task::yield_now().await;
+                        if let Some(id) = port.pending.borrow().keys().next().copied() {
+                            break id;
+                        }
+                    };
+                    assert_eq!(holds.lock().unwrap().len(), 1, "held while it is queued");
+                    port.settle(&answer(id));
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                    let ids: Vec<Option<std::collections::BTreeSet<String>>> = holds
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .map(|hold| Some(hold.ids().clone()))
+                        .collect();
+                    match &held {
+                        None => assert!(ids.is_empty(), "refused before dispatch: side free"),
+                        Some(_) => {
+                            assert_eq!(ids, std::slice::from_ref(&held), "held under the kept id")
+                        }
+                    }
+                })
+                .await;
+        }
+    }
+
+    /// CodeRabbit (#4417): the native host refuses a command it never queued (its pending limit,
+    /// its command IDs exhausted) with an `error` notice naming it. The port settles a resident
+    /// write's `NotSent`, not after a 60 s wait as an unknown. A duplicate ID names an earlier
+    /// command still in flight, so it settles nothing. Codex r4 7, 6: only the resident's own
+    /// writes read these, and a resident write's rejection that kept an order carries the kept
+    /// ids through the decoder and is unknown; every other algo's answers are unchanged.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_port_settles_a_refusal_before_dispatch_as_not_sent() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let port = test_port(&account);
+                let waiting = |id, resident: bool| {
+                    let (tx, rx) = oneshot::channel();
+                    port.pending.borrow_mut().insert(id, tx);
+                    if resident {
+                        port.resident_commands.borrow_mut().insert(id);
+                    }
+                    rx
+                };
+                let refused = |id, error| json!({"type": "error", "command": id, "error": error});
+                let mut other = waiting(1, false);
+                port.settle(&refused(1, "pending command limit reached"));
+                assert!(
+                    other.try_recv().is_err(),
+                    "another algo's command keeps the account's existing answers"
+                );
+                for (id, error) in [
+                    (2, "pending command limit reached"),
+                    (3, "account command IDs exhausted"),
+                ] {
+                    let mut rx = waiting(id, true);
+                    port.settle(&refused(id, error));
+                    let settled = rx.try_recv().expect("settled").unwrap_err();
+                    assert_eq!(settled.outcome, Some(Outcome::NotSent), "{error}");
+                    assert_eq!(settled.message, error);
+                }
+                let mut rx = waiting(4, true);
+                port.settle(&refused(4, "command ID already pending"));
+                assert!(rx.try_recv().is_err(), "the earlier command settles it");
+                port.settle(&json!({"type": "error", "command": 4, "error": "invalid command"}));
+                assert!(rx.try_recv().is_err(), "an unknown error proves nothing");
+                port.settle(&json!({"type": "done", "command": 4, "result": "null"}));
+                assert_eq!(rx.try_recv().unwrap().unwrap(), "null", "control");
+
+                let kept = |id| {
+                    json!({"type": "done", "command": id, "error": "refused", "detail": {
+                        "outcome": "rejected", "partial": {"orderIds": ["kept-1"]}}})
+                };
+                let mut resident = waiting(5, true);
+                port.settle(&kept(5));
+                let settled = resident.try_recv().unwrap().unwrap_err();
+                assert_eq!(settled.outcome, Some(Outcome::Unknown));
+                assert_eq!(settled.partial.unwrap().order_ids, ["kept-1"]);
+                let mut other = waiting(6, false);
+                port.settle(&kept(6));
+                let settled = other.try_recv().unwrap().unwrap_err();
+                assert_eq!(
+                    (settled.outcome, settled.partial.is_none()),
+                    (Some(Outcome::Rejected), true),
+                    "another algo's decoding is unchanged"
+                );
+                account.handle.dispose();
+            })
+            .await;
+    }
+
     /// TEAL-872 (Claude r1): the algo port hands a command's host authority to the account with
     /// it, so a placement whose authority already ended is never handled; its control is.
     #[tokio::test(flavor = "current_thread")]
@@ -2414,6 +2709,7 @@ mod tests {
                     subscribers: RefCell::default(),
                     next: Cell::new(0),
                     pending: RefCell::default(),
+                    resident_commands: RefCell::default(),
                     name: "main".into(),
                     who: crate::audit::Who {
                         user: "A".into(),

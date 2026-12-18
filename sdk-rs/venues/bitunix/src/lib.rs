@@ -1043,8 +1043,9 @@ impl Venue for BitunixFutures {
         response: Response<'_>,
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
     ) {
-        if matches!(pending, Pending::Trade(_)) {
+        if let Pending::Trade(request) = pending {
             error::unproven_evidence(response, evidence);
+            self.capture_cancel_prefix(request, evidence);
         }
     }
     /// A provider refusal never released the request: a write is NotSent,

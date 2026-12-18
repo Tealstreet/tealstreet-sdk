@@ -1434,3 +1434,24 @@ async fn a_held_resident_guard_holds_a_return_to_the_browser_off() {
         })
         .await;
 }
+
+// Claude r2 N11: a return to COSIGNED in place erases the resident key, so nothing can hold it
+// for a resident write afterwards, though the account stays published.
+#[tokio::test]
+async fn nothing_holds_the_resident_key_after_a_cosigned_return() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            assert!(
+                f.account.signing.hold_resident().is_some(),
+                "control: the resident key is held for a write"
+            );
+            let (joined, _browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(Arc::ptr_eq(&joined, &f.account), "returned in place");
+            assert!(f.account.signing.hold_resident().is_none());
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
