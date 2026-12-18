@@ -266,13 +266,13 @@ no forwarded headers. JSON bodies are bounded to 2 KiB. Never send them through
 the public router. Only the on-box inventory response contains raw user IDs;
 new drain logs contain `user_tag` only.
 
-| Path                       | JSON body           | Result                                                                                                                                                                                                                                                                                                     |
-| -------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/admin/user-drain/start`  | `{userId, capMs?}`  | Install an admission latch and return the summary below. Default cap 1,800,000 ms; accepted range 1–86,400,000 ms. Repeating start returns the same drainId and original cap.                                                                                                                              |
-| `/admin/user-drain/status` | `{userId}`          | Current summary, including users with no socket and parked algos. Does not start a drain.                                                                                                                                                                                                                  |
-| `/admin/user-drain/cancel` | `{userId, drainId}` | Remove that exact latch and return status. Stale/missing ID, an in-progress force, or sockets already committed to close returns 409.                                                                                                                                                                      |
-| `/admin/user-drain/force`  | `{userId, drainId}` | Explicit break-glass for that user only; return summary plus `settled`. Stale/missing ID or another force in progress returns 409.                                                                                                                                                                         |
-| `/admin/users`             | none                | `{users:[{userId,userTag,liveSockets,hasRunningAlgo,runningJobs,drain}]}` sorted by userTag. `drain` is the same summary as status, or null. Includes idle parked accounts, parked jobs, live sockets and installed latches. More than 4096 inventory entries returns 503, never a partial roll inventory. |
+| Path                       | JSON body                                                | Result                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| -------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/admin/user-drain/start`  | `{userId, capMs?, protectResidents?, rebalanceAttempt?}` | Install an admission latch and return the summary below. Default cap 1,800,000 ms; accepted range 1–86,400,000 ms. Repeating start returns the same drainId and original cap. `protectResidents` is described under Resident movement guards; `rebalanceAttempt` selects the create-only start below.                                                                                                                                 |
+| `/admin/user-drain/status` | `{userId}`                                               | Current summary, including users with no socket and parked algos. Does not start a drain.                                                                                                                                                                                                                                                                                                                                             |
+| `/admin/user-drain/cancel` | `{userId, drainId}`                                      | Remove that exact latch and return status. Stale/missing ID, an in-progress force, or sockets already committed to close returns 409.                                                                                                                                                                                                                                                                                                 |
+| `/admin/user-drain/force`  | `{userId, drainId}`                                      | Explicit break-glass for that user only; return summary plus `settled`. Stale/missing ID or another force in progress returns 409.                                                                                                                                                                                                                                                                                                    |
+| `/admin/users`             | none                                                     | `{users:[{userId,userTag,liveSockets,hasRunningAlgo,runningJobs,rebalanceStartToken,drain}],rebalanceStartV1,bootId}` sorted by userTag. `rebalanceStartToken` is null while a latch exists (create-only starts below). `drain` is the same summary as status, or null. Includes idle parked accounts, parked jobs, live sockets and installed latches. More than 4096 inventory entries returns 503, never a partial roll inventory. |
 
 The summary is `{userTag,drainId,state,capMs,elapsedMs,hasRunningAlgo,algosDone,
 pendingStarts,runningJobs,liveSockets,released,closeCode:4100}`. `drainId` and
@@ -1973,3 +1973,28 @@ latch decision. Refusal does not revoke a provider, stop a job or change a latch
 The guards add no export path or transfer capability advertisement. Planned-roll
 resident migration still requires the reviewed box-to-box protocol and router
 coordinator; these prerequisites alone do not make a resident survive a restart.
+
+### Create-only rebalance starts (TEAL-818)
+
+The local admin inventory advertises `rebalanceStartV1: true` and `bootId`.
+Each candidate without a drain returns a `rebalanceStartToken`. The token
+proves only that no latch has existed for that user since it was minted: every
+latch creation (operator, protected, idle release or rebalance) clears it, and a
+later inventory mints a new one. Users absent from the inventory have none. For this path, callers persist the selected
+mode, cap and `rebalanceAttempt: {bootId, startToken, attemptId}` before posting
+to `/admin/user-drain/start`. The attempt ID is caller generated. Use the same
+request on an uncertain response. Only omission of `rebalanceAttempt` selects
+the legacy start. An explicit null or malformed attempt returns HTTP 400.
+
+Under the user admission lock, the start consumes the inventory token and
+creates a latch. A matching attempt replays the same latch with its current
+status. A different latch returns HTTP 409 `already-draining`, including an
+idle release latch. The original requested cap and protection mode are bound to the attempt.
+A retry with different values returns `attempt-mismatch`, even if a legacy
+operator request has strengthened the latch's effective protection. A token the box no longer holds
+(consumed, cleared by another latch, or never issued) returns
+`stale-start-token` if no latch can be replayed. A protected start refused with
+`delegated-resident` or `live-socket` installs nothing and keeps the token for a
+retry. A different boot returns
+`source-restarted`. Losing the original latch or source incarnation requires
+reconciling the pending move before starting a new attempt.

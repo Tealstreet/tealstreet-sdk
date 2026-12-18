@@ -938,6 +938,11 @@ leaves the signer, jobs and existing latch intact. Missing purpose, explicit
 These guards do not export or migrate keys and do not advertise
 `residentTransferV1`; the planned-roll transfer protocol is still pending.
 
+Rebalance starts carrying `rebalanceAttempt` are create-only (TEAL-818): the
+inventory's `rebalanceStartToken` is consumed under the same lock, every other
+latch creation clears it, and replays must match boot, attempt, cap and mode.
+Contract: `DESIGN.md` "Create-only rebalance starts".
+
 ## Resident Auto SL (TEAL-835)
 
 `src/resident_auto_stop.rs` runs the enforced-risk crate's Auto SL maintainer natively for a
