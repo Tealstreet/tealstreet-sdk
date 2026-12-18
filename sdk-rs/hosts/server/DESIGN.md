@@ -1705,14 +1705,22 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
   backs off); anything else, an unreadable placement answer included, may rest. A placement that
-  may rest holds its side: the resident places nothing more there, past the maintainer's 10 s frame
-  hold too, until the store shows a reduce-only stop of that side that was not there when it was
-  sent. The engine's uncertain-placement fence cannot stand in, since it admits enforced
-  reduce-only orders; with no caller id, a stop that never shows leaves that side to the client.
-- **Signer hold.** Each write holds the resident key from before it is queued until it settles
-  (`AccountSigner::hold_resident`, the barrier a signature in flight uses), so an AGT-383 return
-  to COSIGNED in place refuses `mode_transition_busy` for that long rather than the browser
-  signing a resident write.
+  is or may be resting holds its side (`Unresolved`): the resident places nothing more there, past
+  the maintainer's 10 s frame hold too. An acknowledged one holds until the store shows one of the
+  ids its answer returned, or one of them fills. An unknown one, or an empty acknowledgement,
+  has no id to correlate, so it holds until the resident is rebuilt and that side stays the
+  client's: it fails closed, never re-sent; the caller-id tag is the real fix (TEAL-871). The
+  engine's uncertain-placement fence cannot stand in, since it admits enforced reduce-only orders.
+- **Admission and signer hold.** Each write is admitted in one step under the account's holders
+  lock: still published, no client live, the resident key held (`AccountSigner::hold_resident`,
+  the barrier a signature in flight uses) and the command queued. A client attaching or
+  retirement lands wholly before or after it. The hold lasts until the write settles, so an
+  AGT-383 return to COSIGNED in place refuses `mode_transition_busy` meanwhile rather than the
+  browser signing a resident write. Its answer is awaited at most 60 s (`WRITE_ANSWER`): a
+  command the account refuses before dispatch (pending limit) is answered only by an `error`
+  notice the algo port leaves unsettled, so the hold would otherwise keep that return busy for
+  good. Past the bound the write may still rest and its side stays held. The algo port itself
+  is unchanged, so flag off nothing differs from before.
 - **Off until its prerequisites land.** Never set `TEALSTREET_RESIDENT_AUTO_STOP=1` before all of:
   the policy delivery (TEAL-656; until then nothing sends `RiskPolicy` and the maintainer is
   inert), the auto stop caller-id tag, clients standing down (TEAL-838) and the
@@ -1722,7 +1730,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   the resident's untagged stop as the trader's. Two Tealstreet users who register one venue key
   as DELEGATED get a resident each, and each reads the other's untagged stop as the trader's and
   places its own: only the caller-id tag read through `owns_auto_stop` prevents that doubling, and
-  TEAL-648's per-user record does not obviously cover it.
+  TEAL-648's per-user record does not obviously cover it. Also before enabling: an unknown
+  placement correlated through that tag (TEAL-871); a queued resident command that cannot run
+  under COSIGNED after a rejoin drops its hold (TEAL-872); each write fenced against the latest
+  delivered revision, with TEAL-656 (TEAL-873); queued writes fenced at native dispatch by account
+  incarnation, since native `begin_disposal` still permits I/O (TEAL-874); held placements kept
+  across a resident rebuild, with TEAL-648 (TEAL-875).
 - **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
   SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
   is what lets the resident keep writing beside such a client.

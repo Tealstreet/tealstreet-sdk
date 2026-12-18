@@ -26,7 +26,7 @@ use safe_cex_enforced_risk::settings::{
     PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
-use safe_cex_engine::engine::Command;
+use safe_cex_engine::engine::{Command, Fill};
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,12 @@ const LIFETIME: &str = "resident";
 /// How often the writer is looked at again with nothing else to wake the maintainer: a client
 /// leaving sends no input.
 const IDLE_CHECK: Duration = Duration::from_secs(5);
+
+/// How long a write's answer is awaited, signer held. The account answers a command it refuses
+/// before dispatch (pending limit) only with an id-bearing `error` notice the algo port does not
+/// settle, so without this bound the hold would keep a return to COSIGNED busy for good. Past it
+/// the write may still rest: its side stays held (`Unresolved`).
+const WRITE_ANSWER: Duration = Duration::from_secs(60);
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
 /// the stored settings value.
@@ -85,10 +91,16 @@ pub struct Gate {
     /// Whether this account may still write as the resident: it is DELEGATED now (a Cosigned
     /// choice moves it off the resident, §15.2) and not yet retired by the registry.
     pub may_write: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// Holds the resident signer for one write, from before it is queued until it settles, so a
-    /// return to COSIGNED waits for it rather than the browser signing it. None: may not write.
-    pub hold: Arc<dyn Fn() -> Option<WriteHold> + Send + Sync>,
+    /// Admits one write: rechecks `may_write` and that no client holds the account live, holds
+    /// the resident signer and runs `enqueue`, in one step under the account's holders lock, so a
+    /// client attaching or retirement lands wholly before the write is queued or after it. The
+    /// hold lasts until the write settles, so a return to COSIGNED waits for it rather than the
+    /// browser signing it. None: not admitted, and `enqueue` did not run.
+    pub admit: Arc<Admit>,
 }
+
+/// Admits one write, running its `enqueue` (see `Gate::admit`).
+pub type Admit = dyn Fn(&mut dyn FnMut()) -> Option<WriteHold> + Send + Sync;
 
 /// Keeps the account's signer on the resident key while it lives.
 pub type WriteHold = Box<dyn std::any::Any>;
@@ -287,28 +299,25 @@ pub(crate) struct Resident {
     inputs: Option<mpsc::UnboundedReceiver<Input>>,
     /// Deliveries taken during a round, applied before the next.
     queued: Vec<Delivery>,
-    /// Placements whose answer left them possibly resting, by `symbol\0side`.
+    /// Placements the store has not confirmed, by `symbol\0side`: that side places nothing more.
     unresolved: BTreeMap<String, Unresolved>,
 }
 
-/// A placement that may rest: its side places nothing more until the store shows a stop of that
-/// side that was not there when it was sent. Its hold never lapses on time: the engine's own
-/// uncertain-placement fence admits enforced reduce-only orders, so it cannot stand in.
+/// A placement that is or may be resting but the store has not shown: an acknowledged one by
+/// the ids its answer returned, an unknown one (or an empty acknowledgement) by none. It never
+/// lapses on time, since the engine's uncertain-placement fence admits enforced reduce-only
+/// orders. With no ids nothing correlates a later row to it, so it holds until the resident is
+/// rebuilt and that side is the client's; the caller-id tag is what lets it end sooner.
 struct Unresolved {
-    symbol: String,
-    side: engine::OrderSide,
-    before: BTreeSet<String>,
+    ids: BTreeSet<String>,
 }
 
 impl Unresolved {
     fn shown(&self, store: &AlgoStore) -> bool {
-        store.orders.iter().any(|order| {
-            order.symbol == self.symbol
-                && order.side == self.side
-                && order.reduce_only
-                && order.kind == engine::OrderType::StopLoss
-                && !self.before.contains(&order.id)
-        })
+        store
+            .orders
+            .iter()
+            .any(|order| self.ids.contains(&order.id))
     }
 }
 
@@ -396,6 +405,7 @@ impl Resident {
             let mut woken = tokio::select! {
                 change = changes.recv() => {
                     let Some(change) = change else { return };
+                    self.settle_filled(&change.fills);
                     self.wakes(&change)
                 }
                 input = inputs.recv() => match input {
@@ -412,6 +422,7 @@ impl Resident {
             self.inputs = Some(inputs);
             // one round for everything already queued: it reads the store as it is now
             while let Ok(change) = changes.try_recv() {
+                self.settle_filled(&change.fills);
                 woken |= self.wakes(&change);
             }
             woken |= self.take_inputs();
@@ -508,6 +519,18 @@ impl Resident {
         let store = self.port.store();
         self.unresolved
             .retain(|_, placement| !placement.shown(&store));
+    }
+
+    /// A fill of a held placement's order settles it too: it may fill before it ever rests.
+    fn settle_filled(&mut self, fills: &[Fill]) {
+        if self.unresolved.is_empty() || fills.is_empty() {
+            return;
+        }
+        self.unresolved.retain(|_, placement| {
+            !fills
+                .iter()
+                .any(|fill| placement.ids.contains(&fill.order_id))
+        });
     }
 
     fn snapshot(&self, policy: &Policy, symbol: Option<&str>, at: f64) -> Snapshot {
@@ -630,13 +653,9 @@ impl Resident {
         if self.take_inputs() || self.writer_now() != Writer::Resident {
             return SendResult::AccountChanged;
         }
-        let Some(_hold) = (self.gate.hold)() else {
-            return SendResult::AccountChanged;
-        };
         let placement = match &action {
             Action::PlaceStop { symbol, side, .. } => {
-                let side = engine_side(*side);
-                let key = format!("{symbol}\0{side:?}");
+                let key = format!("{symbol}\0{:?}", engine_side(*side));
                 self.settle_unresolved();
                 if self.unresolved.contains_key(&key) {
                     crate::state::Log::warn(&format!(
@@ -648,22 +667,7 @@ impl Resident {
                         may_have_taken_effect: true,
                     };
                 }
-                let before = self
-                    .port
-                    .store()
-                    .orders
-                    .iter()
-                    .filter(|order| order.symbol == *symbol)
-                    .map(|order| order.id.clone())
-                    .collect();
-                Some((
-                    key,
-                    Unresolved {
-                        symbol: symbol.clone(),
-                        side,
-                        before,
-                    },
-                ))
+                Some(key)
             }
             _ => None,
         };
@@ -712,9 +716,39 @@ impl Resident {
                 ),
             ),
         };
-        // the order audit line that follows is this write's: it names the account, not the writer
-        crate::state::Log::info(&format!("{}: resident auto stop {kind}", self.account));
-        let result = match self.port.command(command).await {
+        let (admit, port, account) = (self.gate.admit.clone(), self.port.clone(), &self.account);
+        let (mut command, mut queued) = (Some(command), None);
+        let Some(_hold) = admit(&mut || {
+            // the order audit line that follows is this write's: it names the account, not the writer
+            crate::state::Log::info(&format!("{account}: resident auto stop {kind}"));
+            queued = command.take().map(|command| port.command(command));
+        }) else {
+            return SendResult::AccountChanged;
+        };
+        let Some(queued) = queued else {
+            return SendResult::AccountChanged;
+        };
+        let mut placed_ids: Option<BTreeSet<String>> = None;
+        let Ok(answer) = tokio::time::timeout(WRITE_ANSWER, queued).await else {
+            crate::state::Log::warn(&format!(
+                "{}: resident auto stop {kind}: no answer in {}s; it may still complete",
+                self.account,
+                WRITE_ANSWER.as_secs()
+            ));
+            if let Some(key) = placement {
+                self.unresolved.insert(
+                    key,
+                    Unresolved {
+                        ids: BTreeSet::new(),
+                    },
+                );
+            }
+            return SendResult::Failed {
+                message: "no answer; the write may still complete".into(),
+                may_have_taken_effect: true,
+            };
+        };
+        let result = match answer {
             Ok(reply) if placement.is_some() => match serde_json::from_str::<Vec<String>>(&reply) {
                 Ok(ids) => SendResult::Done { ids },
                 // a placement whose ids cannot be read may rest
@@ -724,20 +758,30 @@ impl Resident {
                 },
             },
             Ok(_) => SendResult::Done { ids: Vec::new() },
-            Err(error) => SendResult::Failed {
-                may_have_taken_effect: may_have_taken_effect(&error),
-                message: error.message,
-            },
+            Err(error) => {
+                placed_ids = error
+                    .partial
+                    .as_ref()
+                    .map(|partial| partial.order_ids.iter().cloned().collect());
+                SendResult::Failed {
+                    may_have_taken_effect: may_have_taken_effect(&error),
+                    message: error.message,
+                }
+            }
         };
-        if let (
-            Some((key, unresolved)),
-            SendResult::Failed {
-                may_have_taken_effect: true,
-                ..
-            },
-        ) = (placement, &result)
-        {
-            self.unresolved.insert(key, unresolved);
+        // a placement that is or may be resting holds its side until the store shows it
+        if let Some(key) = placement {
+            let ids = match &result {
+                SendResult::Done { ids } => Some(ids.iter().cloned().collect()),
+                SendResult::Failed {
+                    may_have_taken_effect: true,
+                    ..
+                } => Some(placed_ids.unwrap_or_default()),
+                _ => None,
+            };
+            if let Some(ids) = ids {
+                self.unresolved.insert(key, Unresolved { ids });
+            }
         }
         result
     }

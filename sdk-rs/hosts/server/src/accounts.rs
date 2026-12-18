@@ -1077,25 +1077,35 @@ fn resident_auto_stop_gate_when(
         return None;
     }
     let (signing, owner) = (Arc::downgrade(signing), owner.clone());
-    let published = Arc::new(move || {
-        let current = owner
+    let account = move || {
+        owner
             .lock()
             .ok()
             .and_then(|owner| owner.as_ref().and_then(std::sync::Weak::upgrade))
-            .is_some_and(|account| {
+    };
+    let current = account.clone();
+    let admitting = signing.clone();
+    Some(crate::resident_auto_stop::Gate {
+        may_write: Arc::new(move || {
+            current().is_some_and(|account| {
                 account
                     .holders
                     .lock()
                     .is_ok_and(|holders| !holders.disposed)
-            });
-        current.then(|| signing.upgrade()).flatten()
-    });
-    let held = published.clone();
-    Some(crate::resident_auto_stop::Gate {
-        may_write: Arc::new(move || {
-            published().is_some_and(|signing| signing.resident_available())
+            }) && signing
+                .upgrade()
+                .is_some_and(|signing| signing.resident_available())
         }),
-        hold: Arc::new(move || held().and_then(|signing| signing.hold_resident())),
+        admit: Arc::new(move |enqueue| {
+            let account = account()?;
+            let holders = account.holders.lock().ok()?;
+            if holders.disposed || holders.by_id.values().any(Option::is_some) {
+                return None;
+            }
+            let hold = admitting.upgrade()?.hold_resident()?;
+            enqueue();
+            Some(hold)
+        }),
     })
 }
 
@@ -5203,6 +5213,17 @@ pub mod testing {
         inbox: mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
         notify: Option<crate::algo_notify::AlgoNotify>,
     ) -> Arc<Account> {
+        run_algos_with(account, link, inbox, notify, None)
+    }
+
+    /// `run_algos_notifying` with the resident Auto SL gate the build would give (TEAL-835).
+    pub(crate) fn run_algos_with(
+        account: Arc<Account>,
+        link: Arc<SignerLink>,
+        inbox: mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+        notify: Option<crate::algo_notify::AlgoNotify>,
+        auto_stop: Option<crate::resident_auto_stop::Gate>,
+    ) -> Arc<Account> {
         *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(&account));
         let owner = account.algo_owner.clone();
         let (emit, broadcast) = algo_reach(owner);
@@ -5223,7 +5244,7 @@ pub mod testing {
             account.twap_owner.clone(),
             account.identity.clone(),
             notify,
-            None,
+            auto_stop,
             inbox,
         ));
         account

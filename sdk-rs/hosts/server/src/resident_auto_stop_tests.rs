@@ -19,6 +19,8 @@ struct Venue {
     answer: RefCell<Option<Answer>>,
     /// Runs after each command is recorded (a client attaching mid-round).
     after_send: RefCell<Option<Box<dyn Fn()>>>,
+    /// Never answers: a command the account refused before dispatch, as the algo port sees it.
+    silent: Cell<bool>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
 }
 
@@ -46,6 +48,9 @@ impl AccountPort for Venue {
         self.sent.borrow_mut().push(command);
         if let Some(after) = self.after_send.borrow().as_ref() {
             after();
+        }
+        if self.silent.get() {
+            return Box::pin(std::future::pending());
         }
         Box::pin(async move { reply })
     }
@@ -144,6 +149,7 @@ fn venue() -> Rc<Venue> {
         next: Cell::new(0),
         answer: RefCell::default(),
         after_send: RefCell::default(),
+        silent: Cell::new(false),
         subscribers: RefCell::default(),
     })
 }
@@ -178,12 +184,15 @@ fn world() -> World {
             let delegated = delegated.clone();
             Arc::new(move || delegated.load(std::sync::atomic::Ordering::SeqCst))
         },
-        hold: {
+        admit: {
             let delegated = delegated.clone();
-            Arc::new(move || {
+            Arc::new(move |enqueue| {
                 delegated
                     .load(std::sync::atomic::Ordering::SeqCst)
-                    .then(|| Box::new(()) as WriteHold)
+                    .then(|| {
+                        enqueue();
+                        Box::new(()) as WriteHold
+                    })
             })
         },
     });
@@ -686,21 +695,132 @@ async fn an_unknown_placement_is_never_placed_again_until_its_stop_shows() {
         "an unknown placement is never re-sent"
     );
 
-    // the stop it may have placed shows: the hold ends and the maintainer reads that row
-    unknown.venue.store.borrow_mut().orders.push({
-        let mut stop = CancelOrderRef {
-            id: "late".into(),
-            symbol: SYMBOL.into(),
-        }
-        .limit_stand_in();
-        stop.kind = engine::OrderType::StopLoss;
-        stop.side = engine::OrderSide::Sell;
-        stop.reduce_only = true;
-        stop
-    });
+    // Codex r2 1: nothing ties a new same-side stop to it (the trader's own, an optimistic
+    // row), so no row ends the hold: that side stays the client's
+    unknown
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(resting_stop("late"));
     unknown.resident.round(true).await;
-    assert!(unknown.resident.unresolved.is_empty());
+    unknown.venue.store.borrow_mut().orders.clear();
+    clock.0.set(1_400_000.0);
+    unknown.resident.round(true).await;
+    assert_eq!(
+        unknown.placed().len(),
+        1,
+        "a row that came and went ends nothing"
+    );
+    assert!(!unknown.resident.unresolved.is_empty());
     set_current(previous);
+}
+
+fn resting_stop(id: &str) -> engine::Order {
+    let mut stop = CancelOrderRef {
+        id: id.into(),
+        symbol: SYMBOL.into(),
+    }
+    .limit_stand_in();
+    stop.kind = engine::OrderType::StopLoss;
+    stop.side = engine::OrderSide::Sell;
+    stop.price = 57_000.0;
+    stop.amount = 0.1;
+    stop.remaining = 0.1;
+    stop.reduce_only = true;
+    stop
+}
+
+// Codex r2 2: an acknowledged stop the store has not shown holds its side past the crate's 10 s
+// frame hold, as an empty acknowledgement does, until the store shows one of its ids or it fills.
+#[tokio::test]
+async fn an_acknowledged_stop_holds_its_side_until_the_store_shows_it() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let acked = |reply: &'static str| {
+        let mut world = world();
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |_| Ok(reply.to_owned())));
+        world.resident.deliver(&delivery(1, true));
+        world
+    };
+    let mut shown = acked(r#"["auto-1"]"#);
+    let mut absent = acked(r#"["auto-1"]"#);
+    let mut empty = acked("[]");
+    for world in [&mut shown, &mut absent, &mut empty] {
+        world.resident.round(true).await;
+    }
+    clock.0.set(1_200_000.0);
+    for world in [&mut absent, &mut empty] {
+        world.resident.round(true).await;
+    }
+    assert_eq!(
+        absent.placed().len(),
+        1,
+        "an absent acknowledged stop is not doubled"
+    );
+    assert_eq!(
+        empty.placed().len(),
+        1,
+        "an empty acknowledgement holds like an unknown"
+    );
+    assert!(!empty.resident.unresolved.is_empty());
+
+    // one of its ids shows: the hold ends and the maintainer reads that row as its own
+    shown
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(resting_stop("auto-1"));
+    shown.resident.settle_unresolved();
+    assert!(shown.resident.unresolved.is_empty(), "its id showed");
+
+    // its fill settles it too
+    absent.resident.settle_filled(&[Fill {
+        id: None,
+        order_id: "auto-1".into(),
+        symbol: SYMBOL.into(),
+        side: engine::OrderSide::Sell,
+        price: 57_000.0,
+        amount: 0.1,
+    }]);
+    assert!(absent.resident.unresolved.is_empty());
+    set_current(previous);
+}
+
+// The account answers a command it refused before dispatch only with an `error` notice the algo
+// port does not settle: the write's signer hold must not outlive a bounded wait, or a return to
+// COSIGNED stays busy for good. The placement may still rest, so its side stays held.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_write_releases_its_signer_and_keeps_its_side_held() {
+    let holds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct Held(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let counted = holds.clone();
+    let mut world = world_gated(Gate {
+        may_write: Arc::new(|| true),
+        admit: Arc::new(move |enqueue| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            enqueue();
+            Some(Box::new(Held(counted.clone())) as WriteHold)
+        }),
+    });
+    world.venue.silent.set(true);
+    world.resident.deliver(&delivery(1, true));
+    let round = tokio::time::timeout(Duration::from_secs(600), world.resident.round(true)).await;
+    assert!(round.is_ok(), "the round ends without an answer");
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(
+        holds.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no hold outlives it"
+    );
+    assert!(!world.resident.unresolved.is_empty(), "its side stays held");
 }
 
 // Codex 3: a delivery queued while a round awaits the venue ends that round before its next

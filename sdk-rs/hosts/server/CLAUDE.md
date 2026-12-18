@@ -951,3 +951,4 @@ holder. Contract and what is still missing: `DESIGN.md` "Resident Auto SL". Its 
 crate's; change policy in the crate (TS parity), never here. **Never set the flag to `1`** before
 TEAL-656 (policy delivery), the auto stop caller-id tag, TEAL-838 (client stand-down) and TEAL-648
 recording of resident stops all land: until then the resident and a page can both act on one side.
+Its enablement blockers TEAL-871..875 must land too (DESIGN lists what each fences).

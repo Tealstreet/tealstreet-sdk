@@ -2506,6 +2506,11 @@ async fn delegated_resident_capacity_refuses_publication_without_evicting_live_a
         .await;
 }
 
+/// The holder `resident` adds, parked: the account is held, but by no live client.
+fn park(account: &Account, id: u64) {
+    account.holders.lock().unwrap().by_id.insert(id, None);
+}
+
 fn auto_stop_gate(account: &Arc<Account>) -> crate::resident_auto_stop::Gate {
     *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(account));
     resident_auto_stop_gate_when(true, false, &account.signing, &account.algo_owner).unwrap()
@@ -2583,6 +2588,7 @@ async fn a_retired_resident_writes_nothing_before_its_dispose_arrives() {
         .run_until(async {
             let registry = tests::registry();
             let (account, mut inbox) = resident(&registry, "A");
+            park(&account, 7);
             let resident = account.delegated().as_ref().unwrap().clone();
             let provider = resident.provider();
             let gate = auto_stop_gate(&account);
@@ -2640,8 +2646,9 @@ async fn a_return_to_cosigned_waits_for_a_resident_auto_stop_write() {
         .run_until(async {
             let registry = tests::registry();
             let (account, _inbox) = resident(&registry, "A");
+            park(&account, 7);
             let gate = auto_stop_gate(&account);
-            let write = (gate.hold)().expect("the resident may write");
+            let write = (gate.admit)(&mut || {}).expect("the resident may write");
             assert!(matches!(
                 account.signing.return_to_browser(7, Arc::new(|_| true)),
                 Err(crate::envelope::ModeTransitionRefusal::Busy)
@@ -2652,7 +2659,92 @@ async fn a_return_to_cosigned_waits_for_a_resident_auto_stop_write() {
                 Err(crate::envelope::ModeTransitionRefusal::Busy)
             ));
             registry.dispose(&account, Disposal::PageDisposed);
-            assert!((gate.hold)().is_none(), "no write once the key is gone");
+            assert!(
+                (gate.admit)(&mut || {}).is_none(),
+                "no write once the key is gone"
+            );
         })
         .await;
+}
+
+/// TEAL-835 (Codex r2 5): a write is admitted, its signer held and the command queued in one
+/// step under the holders lock: with a client live nothing is queued, and parked it is.
+#[tokio::test(start_paused = true)]
+async fn a_resident_write_is_queued_only_while_no_client_holds_the_account_live() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            let gate = auto_stop_gate(&account);
+            let mut queued = 0;
+            assert!(
+                (gate.admit)(&mut || queued += 1).is_none(),
+                "holder 7 is live"
+            );
+            assert_eq!(queued, 0, "a refused write queues nothing");
+            park(&account, 7);
+            let write = (gate.admit)(&mut || queued += 1);
+            assert!(write.is_some());
+            assert_eq!(queued, 1);
+            drop(write);
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-835: flag off is master. With `TEALSTREET_RESIDENT_AUTO_STOP` unset (as in tests) the
+/// gate the build computes is none, so a DELEGATED account's algo host runs no resident: no task
+/// holding the account, no signer reference, and a delivered policy reaches nothing. The control
+/// gives the same host the gate a flag of `1` would.
+#[tokio::test(start_paused = true)]
+async fn with_the_flag_unset_a_delegated_account_runs_no_resident() {
+    for flag_on in [false, true] {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = tests::registry();
+                let (account, inbox) = resident(&registry, "A");
+                park(&account, 7);
+                let (owners, signers) = (
+                    Arc::strong_count(&account.algo_owner),
+                    Arc::strong_count(&account.signing),
+                );
+                let gate = if flag_on {
+                    resident_auto_stop_gate_when(true, false, &account.signing, &account.algo_owner)
+                } else {
+                    resident_auto_stop_gate(false, &account.signing, &account.algo_owner)
+                };
+                assert_eq!(gate.is_some(), flag_on);
+                let link = SignerLink::new(7, Arc::new(|_| true));
+                let account = testing::run_algos_with(account, link, inbox, None, gate);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(
+                    account
+                        .algos
+                        .as_ref()
+                        .unwrap()
+                        .send(crate::algos::AlgoInput::RiskPolicy(Box::new(
+                            crate::resident_auto_stop::Delivery {
+                                revision: 1,
+                                ..Default::default()
+                            }
+                        )))
+                        .is_ok()
+                );
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                assert_eq!(
+                    Arc::strong_count(&account.signing),
+                    signers,
+                    "flag_on={flag_on}: never a signer reference"
+                );
+                // the host's reach holds the owner slot twice; a resident's gate holds it too
+                assert_eq!(
+                    Arc::strong_count(&account.algo_owner) > owners + 2,
+                    flag_on,
+                    "flag_on={flag_on}: {} owners against {owners}",
+                    Arc::strong_count(&account.algo_owner)
+                );
+                registry.dispose(&account, Disposal::PageDisposed);
+            })
+            .await;
+    }
 }
