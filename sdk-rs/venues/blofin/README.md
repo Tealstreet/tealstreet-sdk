@@ -187,13 +187,15 @@ whose held legs BloFin acknowledged cancelling: every row of an envelope-0 answe
 master's success path reads it, and the accepted rows of a partly refused chunk. Only
 placements needing an unsent or refused cancel are dropped. An unknown outcome sends
 nothing more. Every ending of a command that cancels held legs or withheld merges gives
-one account, composed from the job's own record as it ends (`Job::account`): the withheld
-merges, each step that definitely failed with its reason (a placement BloFin refused, or
-one refused at release, unprepared or unsigned, named by its symbols; each refused row of
-a failed batch with its own reason), then every order never sent. A step whose outcome is unknown is never named. The engine-sealed unknown
-terminal (staged through `present_plan_failure`), BloFin's own unknown and definite
-terminals and the preflight terminal all use it; `every_terminal_names_each_failed_and_unsent_order`
-checks it over each fault at each request attempt.
+one account, composed from the job's own journal as it ends (`Job::account`): the withheld
+merges, each definite refusal the journal settled with its reason, then every order never
+sent. A placement row is named by its symbol (BloFin refused it, or it never left: refused
+at release, unprepared or unsigned); a cancel row by its reason alone. An accepted or
+unknown row is never named, and an amend's refusal is left to its fallback. The
+engine-sealed unknown terminal (staged through `present_plan_failure`), BloFin's own
+unknown and definite terminals and the preflight terminal all use it;
+`every_terminal_names_each_failed_and_unsent_order` checks it over each fault at each
+request attempt, against the terminal's journal.
 
 This fencing and ordering keep a two-part invariant against the master it replaced
 (TEAL-868): every request is one master plans and sends on its success path for the

@@ -4367,8 +4367,9 @@ fn collect_failing(
         }
     }
     // A receipt with no request after it before the next receipt belongs to a request that
-    // never reached the wire: drop it to keep the harness's strict receipt check.
+    // never reached the wire: it skips the harness's strict receipt check, but stays logged.
     let mut kept: Vec<Action> = Vec::with_capacity(out.len());
+    let mut unsent = Vec::new();
     for action in out {
         let receipt = matches!(action, Action::Notice(Notice::CommandProgress { .. }));
         if receipt || matches!(action, Action::Http(_)) {
@@ -4381,7 +4382,7 @@ fn collect_failing(
             if let Some(i) = superseded.filter(|i| {
                 receipt && matches!(kept[*i], Action::Notice(Notice::CommandProgress { .. }))
             }) {
-                kept.remove(i);
+                unsent.push(kept.remove(i));
             }
         }
         kept.push(action);
@@ -4393,9 +4394,10 @@ fn collect_failing(
         )
     }) && matches!(kept[i], Action::Notice(Notice::CommandProgress { .. }))
     {
-        kept.remove(i);
+        unsent.push(kept.remove(i));
     }
     h.collect_actions(kept);
+    h.actions.extend(unsent);
 }
 
 /// The host fails to prepare the route of ALT0's owed second merge after chunk 1 is refused:
@@ -4735,6 +4737,61 @@ fn run_faults(layout: usize, faults: &[(usize, Fault)]) -> (Vec<Attempt>, Harnes
     (attempts, h)
 }
 
+/// The symbols a terminal names as failed: refused by BloFin, or not sent with a reason.
+/// The bare "were not sent." of an order never attempted is not a failure.
+fn named_as_failed(message: &str) -> std::collections::BTreeSet<String> {
+    let mut named = std::collections::BTreeSet::new();
+    let mut add = |list: &str| named.extend(list.split(", ").map(str::to_owned));
+    for (at, lead) in message.match_indices("BloFin refused the orders for ") {
+        let rest = &message[at + lead.len()..];
+        add(&rest[..rest.find(':').expect("a reason")]);
+    }
+    for (at, lead) in message.match_indices("The orders for ") {
+        let rest = &message[at + lead.len()..];
+        if let Some(end) = rest.find(" were not sent")
+            && rest[end + " were not sent".len()..].starts_with(':')
+        {
+            add(&rest[..end]);
+        }
+    }
+    named
+}
+
+/// The symbols of the terminal journal's definite refusals, by each row's caller identity.
+fn journal_failed(h: &Harness) -> std::collections::BTreeSet<String> {
+    let symbols: std::collections::HashMap<String, String> = h
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::CommandProgress { receipts, .. }) => Some(receipts),
+            _ => None,
+        })
+        .flatten()
+        .map(|receipt| (receipt.identity.clone(), receipt.symbol.clone()))
+        .collect();
+    let failure = h.failures.last().expect("a terminal");
+    failure
+        .elements
+        .as_ref()
+        .expect("the journal survives the terminal")
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.result,
+                safe_cex_engine::write_plan::ElementResult::NotSent { error: Some(_) }
+            )
+        })
+        .filter_map(|row| row.element.client_order_id.as_ref())
+        .filter_map(|identity| symbols.get(identity).cloned())
+        .collect()
+}
+
+/// What the terminal names as failed is exactly what its journal settled refused (Codex r11).
+fn assert_named_failures_match_the_journal(h: &Harness) {
+    let message = &h.failures.last().expect("a terminal").message;
+    assert_eq!(named_as_failed(message), journal_failed(h), "{message}");
+}
+
 /// The one terminal a faulted run ends on names every order that was not placed and never
 /// one whose outcome is Unknown or that BloFin accepted, and carries each definite
 /// failure's reason, first stop included.
@@ -4742,6 +4799,11 @@ fn check_terminal(layout: usize, faults: &[(usize, Fault)], attempts: &[Attempt]
     let label = format!("layout {layout} faults {faults:?}");
     assert_eq!(h.failures.len(), 1, "{label}");
     let message = &h.failures[0].message;
+    assert_eq!(
+        named_as_failed(message),
+        journal_failed(h),
+        "{label}: {message}"
+    );
     for order in fault_layout(layout).1 {
         let symbol = order["symbol"].as_str().unwrap();
         let settled = attempts.iter().any(|attempt| {
@@ -4891,7 +4953,7 @@ fn a_refused_placement_batch_keeps_each_row_reason() {
     assert!(h.pending.is_empty());
     assert_eq!(
         h.failures.last().unwrap().message,
-        "BloFin refused the orders for ALT1USDT: BloFin placement rejected: first reason; BloFin refused the orders for ALT1USDT: BloFin placement rejected: second reason; The orders for ALT0USDT were not sent"
+        "BloFin refused the orders for ALT1USDT: first reason; BloFin refused the orders for ALT1USDT: second reason; The orders for ALT0USDT were not sent"
     );
 
     // A refused row beside an Unknown one: only the refusal is named.
@@ -4906,17 +4968,104 @@ fn a_refused_placement_batch_keeps_each_row_reason() {
     let failure = h.failures.last().unwrap();
     assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert!(
-        failure.message.contains(
-            "BloFin refused the orders for ALT1USDT: BloFin placement rejected: first reason"
-        ),
+        failure
+            .message
+            .contains("BloFin refused the orders for ALT1USDT: first reason"),
         "{}",
         failure.message
     );
+    assert_named_failures_match_the_journal(&h);
     assert!(
         !failure.message.contains("system busy"),
         "{}",
         failure.message
     );
+
+    // A batch whose route the host cannot prepare never left: its rows are named not sent.
+    let mut h = alt_markets(2);
+    held_take_profit(&mut h, 0, 300);
+    let limit = serde_json::json!({"symbol":"ALT1USDT","type":"limit","side":"buy","amount":1,"price":50000});
+    h.handle(
+        1.0,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: serde_json::from_value(vec![full_stop(0), limit.clone(), limit].into())
+                .unwrap(),
+        }),
+    );
+    collect_failing(&mut h, 1.0, &mut |r: &safe_cex_engine::HttpRequest| {
+        if r.url.contains("batch-orders") {
+            Prep::Fail
+        } else {
+            Prep::Ready
+        }
+    });
+    assert!(h.pending.is_empty());
+    let message = &h.failures.last().unwrap().message;
+    assert!(
+        message.contains("The orders for ALT1USDT were not sent: route unavailable"),
+        "{message}"
+    );
+    assert!(!message.contains("BloFin refused"), "{message}");
+    assert_named_failures_match_the_journal(&h);
+}
+
+/// A refused batch row whose caller identity is duplicated, unrelated or missing is Unknown
+/// in the journal, so it is never named refused; nor is the accepted row (Codex r11 #1).
+#[test]
+fn an_unaligned_refused_row_is_never_named_refused() {
+    for variant in ["duplicate", "unrelated", "missing"] {
+        let mut h = alt_markets(2);
+        held_take_profit(&mut h, 0, 300);
+        let limit = serde_json::json!({"symbol":"ALT1USDT","type":"limit","side":"buy","amount":1,"price":50000});
+        place_orders(&mut h, vec![full_stop(0), limit.clone(), limit]);
+        let batch = h.take("batch-orders");
+        let body: serde_json::Value = serde_json::from_str(batch.body.as_deref().unwrap()).unwrap();
+        let first = body[0]["clientOrderId"].as_str().unwrap();
+        let identity = match variant {
+            "duplicate" => first,
+            "unrelated" => "ts0000000000000000000000000000ff",
+            _ => "",
+        };
+        let reply = serde_json::json!({"code":"2","msg":"partially succeeded","data":[
+            {"orderId":"901","clientOrderId":first,"code":"0","msg":"success"},
+            {"orderId":"","clientOrderId":identity,"code":"102014","msg":"refused"},
+        ]});
+        h.respond(batch, &reply.to_string());
+        let message = &h.failures.last().expect(variant).message;
+        assert!(
+            !message.contains("refused the orders for ALT1USDT"),
+            "{variant}: {message}"
+        );
+        assert_named_failures_match_the_journal(&h);
+    }
+}
+
+/// A placement row BloFin accepted (code 0, an order ID) is never named refused, whatever
+/// its text; the "success" control goes on to ALT0's merge (Codex r11 #2).
+#[test]
+fn an_accepted_placement_is_never_named_refused() {
+    for msg in ["", "Order placed successfully", "success"] {
+        let mut h = alt_markets(2);
+        held_take_profit(&mut h, 0, 300);
+        let limit = serde_json::json!({"symbol":"ALT1USDT","type":"limit","side":"buy","amount":1,"price":50000});
+        place_orders(&mut h, vec![full_stop(0), limit]);
+        h.reply(
+            "batch-orders",
+            &serde_json::json!({"code":"0","data":[{"orderId":"999","code":"0","msg":msg}]})
+                .to_string(),
+        );
+        if msg == "success" {
+            assert!(h.failures.is_empty(), "{:?}", h.failures);
+            continue;
+        }
+        let message = &h.failures.last().expect(msg).message;
+        assert!(
+            !message.contains("refused the orders for ALT1USDT"),
+            "{msg:?}: {message}"
+        );
+        assert_named_failures_match_the_journal(&h);
+    }
 }
 
 /// A command refused at Plan admission (here a full request queue) sends nothing and names
