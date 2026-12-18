@@ -250,26 +250,49 @@ fn native_tpsl_legs_and_entries_publish_their_reported_sources() {
     );
 }
 
-/// BloFin's documented standalone TP/SL `orders-algo` row names its source once, in
-/// `triggerPriceType`, with no per-leg field: that is the leg's source.
+/// A TP/SL leg's source is only its per-leg field. Live 2026-12-18 (DOGE-USDT, tpslId
+/// 10032773774): the orders-algo push for a mark stop read `"slTriggerPriceType":"mark"`
+/// beside a generic `"triggerPriceType":"last"`, and orders-tpsl-pending had no generic key.
 #[test]
-fn a_standalone_tpsl_row_reads_its_single_trigger_price_type() {
+fn a_tpsl_legs_source_is_only_its_per_leg_field() {
     use safe_cex_engine::model::StopTriggerType::MarkPrice;
 
-    let mut h = Harness::new();
-    h.open_private();
-    h.seed();
-    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instType":"SWAP","instId":"BTC-USDT","tpslId":"92","algoId":"92","orderType":"conditional","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","triggerPriceType":"mark","state":"live"}]}"#);
-    let extra =
+    let live = |sl: &str, generic: &str| {
+        let row = LIVE_TPSL_ROW.replace("SL", sl).replace("GENERIC", generic);
+        format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{row}]}}"#)
+    };
+    let sl_source = |h: &Harness| {
         h.e.store()
             .order("92__stop_loss")
             .and_then(|o| o.extra.clone())
-            .unwrap();
-    assert_eq!(extra.sl_trigger_type, Some(MarkPrice));
+            .unwrap()
+            .sl_trigger_type
+    };
+    // The live frame publishes its per-leg mark, whatever the generic field says.
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(&live(r#""mark""#, r#""last""#));
+    assert_eq!(sl_source(&h), Some(MarkPrice));
+    // A later row with only the generic "last", or with neither field, keeps the stored mark.
+    for generic in [r#""last""#, "null"] {
+        h.ws(&live("null", generic));
+        assert_eq!(sl_source(&h), Some(MarkPrice), "generic {generic}");
+    }
+    // A first row naming only the generic field leaves the leg's source unknown.
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(&live("null", r#""mark""#));
+    assert_eq!(sl_source(&h), None);
 }
 
+/// The live orders-algo push for a mark stop (2026-12-18), with its leg source and generic
+/// `triggerPriceType` left as `SL` and `GENERIC`, and moved to BTC-USDT.
+const LIVE_TPSL_ROW: &str = r#"{"instType":"SWAP","instId":"BTC-USDT","tpslId":"92","algoId":"92","clientOrderId":null,"positionId":"","sourceOrderId":"","size":null,"orderType":"conditional","side":"sell","positionSide":"net","marginMode":"cross","leverage":"10","state":"live","tpTriggerPrice":null,"tpTriggerPriceType":null,"tpOrderPrice":null,"slTriggerPrice":"55000.000000000000000000","slTriggerPriceType":SL,"slOrderPrice":"-1","triggerPrice":null,"triggerPriceType":GENERIC,"orderPrice":null,"actualSize":"","actualSide":"","reduceOnly":"true","cancelType":"not_canceled","amendResult":null,"createTime":"1797583859662","updateTime":"1797583859662","brokerId":"b3cdedc0a20880ba"}"#;
+
 /// A snapshot read maps native TP/SL rows without the stream's carried sources, so each leg's
-/// source is the one its row reports: per leg, or once in a standalone row's `triggerPriceType`.
+/// source is the one its per-leg field reports; a generic `triggerPriceType` names none.
 #[test]
 fn snapshot_tpsl_rows_publish_their_reported_sources() {
     use safe_cex_engine::model::StopTriggerType::{IndexPrice, MarkPrice};
@@ -288,7 +311,7 @@ fn snapshot_tpsl_rows_publish_their_reported_sources() {
     let extra = |id: &str| h.e.store().order(id).and_then(|o| o.extra.clone()).unwrap();
     assert_eq!(extra("93__take_profit").tp_trigger_type, Some(IndexPrice));
     assert_eq!(extra("93__stop_loss").sl_trigger_type, Some(MarkPrice));
-    assert_eq!(extra("94__stop_loss").sl_trigger_type, Some(MarkPrice));
+    assert_eq!(extra("94__stop_loss").sl_trigger_type, None);
 }
 
 /// Each leg of a row that omits its source resolves against its own latest stored row:

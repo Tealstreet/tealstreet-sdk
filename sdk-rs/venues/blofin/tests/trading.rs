@@ -1287,8 +1287,12 @@ fn cancel_one_combined_leg_recreates_only_its_sibling() {
         let sources = format!(r#""tpTriggerPriceType":"index","slTriggerPriceType":"{reported}""#);
         cancel_one_combined_leg_recreates_its_sibling_on(&sources, expected);
     }
-    // A standalone row naming its source once, in `triggerPriceType`, keeps it.
-    cancel_one_combined_leg_recreates_its_sibling_on(r#""triggerPriceType":"mark""#, "mark");
+    // The live push's generic `triggerPriceType` is not the leg's source (2026-12-18).
+    cancel_one_combined_leg_recreates_its_sibling_on(
+        r#""slTriggerPriceType":"mark","triggerPriceType":"last""#,
+        "mark",
+    );
+    cancel_one_combined_leg_recreates_its_sibling_on(r#""triggerPriceType":"mark""#, "last");
 }
 
 fn cancel_one_combined_leg_recreates_its_sibling_on(sources: &str, expected: &str) {

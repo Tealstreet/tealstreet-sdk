@@ -137,8 +137,9 @@ bracket with no chosen source sends none. A replacement, with or without a store
 source, keeps master's `last` for a source it cannot carry over.
 Order snapshots and private stream rows publish the venue-reported sources,
 including on an entry's attached legs, so an edit carries a reported mark. A
-standalone TP/SL row with no per-leg source reads its `triggerPriceType`, stored
-as `last` when unrecognised. A later stream or snapshot row that omits an
+TP/SL leg's source is only its per-leg field: live (2026-12-18, DOGE-USDT), the
+`orders-algo` push for a mark stop read `slTriggerPriceType` `mark` beside a
+generic `triggerPriceType` `last`. A later stream or snapshot row that omits an
 unchanged leg's source keeps the one that leg's own latest row reported; a
 carried source is not read-back proof for an edit. A merged leg sends
 `last` for an unrecognised source. See

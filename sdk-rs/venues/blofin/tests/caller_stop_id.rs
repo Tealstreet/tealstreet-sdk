@@ -368,15 +368,21 @@ fn a_stop_replaced_without_a_stored_source_stays_on_last() {
     assert_eq!(body["slTriggerPriceType"], "last", "{body}");
 }
 
-/// A held full leg whose row names an unrecognised `triggerPriceType` merges on last, as
-/// master did for an absent source, never sending the venue's word back verbatim.
+/// A held full leg merges on its per-leg source; the row's generic `triggerPriceType` is not
+/// one (live, 2026-12-18), so a row naming only that merges on master's last.
 #[test]
-fn a_merged_full_leg_sends_only_a_recognised_source() {
-    for (reported, expected) in [("market", "last"), ("mark", "mark")] {
+fn a_merged_full_leg_reads_only_its_per_leg_source() {
+    for (reported, expected) in [
+        (r#""triggerPriceType":"mark""#, "last"),
+        (
+            r#""tpTriggerPriceType":"mark","triggerPriceType":"last""#,
+            "mark",
+        ),
+    ] {
         let mut h = Harness::new();
         h.open_private();
         h.seed();
-        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","triggerPriceType":"{reported}","state":"live"}}]}}"#));
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1",{reported},"state":"live"}}]}}"#));
         h.requests.clear();
         place(
             &mut h,
