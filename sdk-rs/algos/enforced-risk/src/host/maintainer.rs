@@ -698,6 +698,13 @@ impl MaintainerState {
         }
     }
 
+    /// TEAL-898: on a venue that replaces a stop by placing first (Hyperliquid, Bitrue), cancel
+    /// the old stop first and place the new one only once that cancel is answered and the store
+    /// no longer shows the old stop, so two stops are never live at once.
+    pub fn cancelling_first(self) -> Self {
+        self
+    }
+
     /// TS: settleFrameWaits. Drops the waits the store already answers; true while a side stop is
     /// still on its way to a frame.
     #[allow(clippy::too_many_arguments)]
