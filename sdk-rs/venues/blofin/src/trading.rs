@@ -223,14 +223,9 @@ struct Job {
     /// Merges withheld at planning while the command's other orders go: every
     /// terminal of the command leads with it.
     refused: Option<String>,
-    /// Put-backs by client order id, with the held legs whose cancel they follow.
-    put_backs: HashMap<String, Vec<String>>,
-    /// Held legs whose cancel BloFin acknowledged.
-    acked: HashSet<String>,
-    /// Why the command stopped while acknowledged put-backs still go (TEAL-868).
-    stopped: Option<VenueError>,
-    /// Symbols of put-backs dropped when the command stopped.
-    skipped: Vec<String>,
+    /// What an early stop still owes (TEAL-868), boxed: every hosted probe's stack
+    /// holds the largest venue engine, and the server suite runs near its limit.
+    owed: Box<Owed>,
     /// The original placed again, unchanged, once its replacement is refused.
     restore: VecDeque<Step>,
     /// The put-back is under way: the replacement was refused.
@@ -240,6 +235,17 @@ struct Job {
     /// Re-reads of an accepted native edit that did not yet read as edited.
     amend_reads: u8,
     report: crate::unknown_telemetry::Report,
+}
+#[derive(Default)]
+struct Owed {
+    /// Put-backs by client order id, with the held legs whose cancel they follow.
+    put_backs: HashMap<String, Vec<String>>,
+    /// Held legs whose cancel BloFin acknowledged.
+    acked: HashSet<String>,
+    /// Why the command stopped while acknowledged put-backs still go.
+    stopped: Option<VenueError>,
+    /// Symbols of put-backs dropped when the command stopped.
+    skipped: Vec<String>,
 }
 /// A protective leg as planned when its cancel put it back: its order row and source.
 struct KeptProtection {
@@ -927,38 +933,64 @@ impl Job {
         })
     }
     /// A queued put-back every one of whose held legs BloFin acknowledged cancelling.
-    fn put_back_due(&self, step: &Step) -> bool {
-        step.is_place()
-            && !step.receipts.is_empty()
-            && step.receipts.iter().all(|receipt| {
-                self.put_backs
+    /// A queued placement that needs no unsent chunk: an independent order, or a put-back
+    /// every one of whose held legs BloFin acknowledged cancelling. Plain read-backs end
+    /// before any TP/SL chunk, so none is still queued when a put-back is due.
+    fn still_due(&self, step: &Step) -> bool {
+        match &step.effect {
+            Effect::Place { .. } => step.receipts.iter().all(|receipt| {
+                self.owed
+                    .put_backs
                     .get(&receipt.identity)
-                    .is_some_and(|legs| legs.iter().all(|leg| self.acked.contains(leg)))
-            })
+                    .is_none_or(|legs| legs.iter().all(|leg| self.owed.acked.contains(leg)))
+            }),
+            _ => false,
+        }
     }
-    /// Stops the command but still sends each put-back whose cancel BloFin acknowledged,
-    /// as master would; the rest are dropped and named (TEAL-868). False when none is due.
+    /// Stops a command that cancels held legs but still sends, in master's order, each
+    /// queued placement needing no unsent chunk; the rest are dropped and named (TEAL-868).
+    /// False when nothing is due.
     fn salvage(&mut self, error: &VenueError) -> bool {
-        if self.restoring || !self.steps.iter().any(|step| self.put_back_due(step)) {
+        if self.restoring
+            || self.owed.put_backs.is_empty()
+            || !self
+                .steps
+                .iter()
+                .any(|step| step.is_place() && self.still_due(step))
+        {
             return false;
         }
         let (due, dropped): (VecDeque<Step>, VecDeque<Step>) = std::mem::take(&mut self.steps)
             .into_iter()
-            .partition(|step| self.put_back_due(step));
+            .partition(|step| self.still_due(step));
         for step in &dropped {
             self.skip(step);
         }
         self.steps = due;
-        self.stopped.get_or_insert_with(|| error.clone());
+        self.owed.stopped.get_or_insert_with(|| error.clone());
         true
     }
-    /// Names an unsent put-back's symbol once.
+    /// Names every order of a command that cancels held legs that it did not send.
+    fn unsent_note(&self) -> Option<String> {
+        let mut symbols = self.owed.skipped.clone();
+        if !self.owed.put_backs.is_empty() {
+            for receipt in self.steps.iter().flat_map(|step| &step.receipts) {
+                if !symbols.contains(&receipt.symbol) {
+                    symbols.push(receipt.symbol.clone());
+                }
+            }
+        }
+        (!symbols.is_empty())
+            .then(|| format!("The orders for {} were not sent.", symbols.join(", ")))
+    }
+    /// Names an unsent placement's symbol once, in a command that cancels held legs.
     fn skip(&mut self, step: &Step) {
+        if self.owed.put_backs.is_empty() {
+            return;
+        }
         for receipt in &step.receipts {
-            if self.put_backs.contains_key(&receipt.identity)
-                && !self.skipped.contains(&receipt.symbol)
-            {
-                self.skipped.push(receipt.symbol.clone());
+            if !self.owed.skipped.contains(&receipt.symbol) {
+                self.owed.skipped.push(receipt.symbol.clone());
             }
         }
     }
@@ -984,10 +1016,7 @@ impl Job {
             guard: None,
             kept_protection: Vec::new(),
             refused: None,
-            put_backs: HashMap::new(),
-            acked: HashSet::new(),
-            stopped: None,
-            skipped: Vec::new(),
+            owed: Box::default(),
             restore: VecDeque::new(),
             restoring: false,
             verify_reads: 0,
@@ -1069,6 +1098,16 @@ impl Blofin {
             && let Some(writes) = active.job.writes.as_ref()
         {
             evidence.write_plan(writes);
+            // The engine seals this terminal itself: it still names withheld and unsent orders.
+            for note in active
+                .job
+                .refused
+                .iter()
+                .cloned()
+                .chain(active.job.unsent_note())
+            {
+                evidence.note(&note);
+            }
         }
     }
 
@@ -1548,6 +1587,7 @@ impl Blofin {
     ) -> Result<(), String> {
         let start = job.steps.len();
         Self::add_cancels(job, targets);
+        let pauses: Vec<f64> = job.steps.range(start..).map(|step| step.delay).collect();
         let mut chunks: VecDeque<(usize, Step)> = job
             .steps
             .drain(start..)
@@ -1589,13 +1629,18 @@ impl Blofin {
                 .collect();
             if let Some(plain) = plain {
                 send_through(job, &mut chunks, plain);
+                // The read-back waits as long as on master, after every later chunk's pause.
+                if let Some(step) = job.steps.back_mut() {
+                    step.delay = pauses[plain..].iter().sum();
+                }
             }
             let reads = Self::replaced_reads(&job.replacement_targets);
             job.steps.extend(reads);
         }
         for ((_, placement, _), legs) in rows.iter().zip(&kept) {
             if !legs.is_empty() {
-                job.put_backs
+                job.owed
+                    .put_backs
                     .insert(placement.client_order_id.clone(), legs.clone());
             }
         }
@@ -3086,31 +3131,9 @@ impl Blofin {
             At::Data(slot, context) => Some((*slot, *context)),
             _ => None,
         };
-        let Some(mut step) = active.job.steps.pop_front() else {
+        let Some(step) = active.job.steps.pop_front() else {
             return self.finish(cx, active, current);
         };
-        // A later chunk whose held legs changed is refused here, while the acknowledged
-        // chunks' put-backs can still go on this Plan; the release check backs it up.
-        if let Effect::Cancel(targets) = &step.effect
-            && !matches!(at, At::Entry)
-            && active
-                .job
-                .protection_changed(targets, cx.store, &self.account.sources)
-        {
-            let error = not_sent(PROTECTION_CHANGED);
-            if active.job.salvage(&error) {
-                active.job.settle_write(
-                    step.write_index,
-                    vec![
-                        ElementResult::NotSent {
-                            error: Some(Box::new(error)),
-                        };
-                        step.element_count()
-                    ],
-                );
-                step = active.job.steps.pop_front().expect("a due put-back");
-            }
-        }
         if matches!(step.effect, Effect::Place { .. } | Effect::Verify(_))
             && active.job.replacement_targets.iter().any(|target| {
                 self.filled_native(&target.id) > target.filled_native
@@ -3405,23 +3428,26 @@ impl Blofin {
                         safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, unknown)
                     })
                     .or(order_gone);
-                // A put-back whose cancel never went is named once anything was cancelled.
-                let unsent: Vec<Step> = active.job.steps.drain(..).collect();
-                for step in &unsent {
-                    active.job.skip(step);
-                }
-                let skipped = (!active.job.acked.is_empty() && !active.job.skipped.is_empty())
-                    .then(|| {
-                        format!(
-                            "The orders for {} were not sent.",
-                            active.job.skipped.join(", ")
+                // A journal failure replaces the venue's words: withheld merges and unsent
+                // orders then ride the note, as on every other terminal.
+                let projected = active.job.writes.as_ref().is_some_and(|writes| {
+                    writes.outcomes().iter().any(|row| {
+                        matches!(
+                            row.result,
+                            ElementResult::NotSent { error: Some(_) }
+                                | ElementResult::Unknown { .. }
                         )
-                    });
-                // The terminal is projected from the journal: withheld merges ride its note.
+                    })
+                });
+                let refused = active
+                    .job
+                    .refused
+                    .clone()
+                    .filter(|refused| projected || !error.message.contains(refused.as_str()));
                 let note: Vec<String> = stop_gone
                     .into_iter()
-                    .chain(active.job.refused.clone())
-                    .chain(skipped)
+                    .chain(refused)
+                    .chain(active.job.unsent_note())
                     .collect();
                 let failed = if note.is_empty() {
                     cx.fail_plan(plan, error)
@@ -3442,7 +3468,7 @@ impl Blofin {
         mut active: Active,
         current: Option<(&Slot, &Context)>,
     ) {
-        if let Some(error) = active.job.stopped.take() {
+        if let Some(error) = active.job.owed.stopped.take() {
             return self.end(cx, active, current, error);
         }
         // A final Unknown needs the venue's indexed failure terminal; done_plan
@@ -3455,7 +3481,7 @@ impl Blofin {
                 unknown("BloFin job ended without its call"),
             );
         }
-        if let Some(refused) = active.job.refused.take() {
+        if let Some(refused) = &active.job.refused {
             let error = VenueError::new(format!("{refused} Check Open Orders."));
             return self.end(cx, active, current, error);
         }
@@ -3710,6 +3736,21 @@ impl Blofin {
         if !request.step.read() {
             if !released {
                 error.outcome = Some(Outcome::NotSent);
+                // Refused before release (the release check): the Plan still carries the
+                // placements owed, on this call's slot (TEAL-868).
+                if active.job.salvage(&error) {
+                    active.job.settle_pending(&error);
+                    let step = active.job.steps.pop_front().expect("a due placement");
+                    match cx.continue_serial_plan(
+                        &plan,
+                        &request.slot,
+                        &request.context,
+                        serial(&step),
+                    ) {
+                        Ok(slot) => return self.issue(cx, active, slot, step),
+                        Err(_) => active.job.steps.push_front(step),
+                    }
+                }
             }
             if released {
                 // The engine seals and reports this released call's loss.
@@ -3901,16 +3942,13 @@ impl Blofin {
                 return self.drive(cx, active, At::Data(&request.slot, &request.context));
             }
             // A definite refusal still lets the acknowledged chunks' put-backs go (TEAL-868).
+            // An Unknown never salvages: the engine also seals its write first, so this guard
+            // is defence in depth.
             if !(definite_refusal(&error) && active.job.salvage(&error)) {
                 active.job.report.answered(response.status);
                 return self.end(cx, active, current, error);
             }
             active.job.settle_pending(&error);
-        } else if let Effect::Cancel(targets) = &request.step.effect {
-            let legs = targets
-                .iter()
-                .flat_map(|target| target.store_ids.iter().cloned());
-            active.job.acked.extend(legs);
         }
         if active.job.has_unknown() {
             // An ignored native row: the journal's Unknown terminal reports this answer.
@@ -4291,6 +4329,10 @@ impl Blofin {
                         items.push(BatchItem::Accepted(&target.id));
                     } else {
                         items.push(BatchItem::Native(native(&row.code, row.message())));
+                    }
+                    // An accepted row's held legs are cancelled even if the chunk is refused.
+                    if accepted {
+                        job.owed.acked.extend(target.store_ids.iter().cloned());
                     }
                     if gone || accepted {
                         self.trading.acknowledged.remove(&target.id);

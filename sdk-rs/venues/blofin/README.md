@@ -174,18 +174,19 @@ chunk's refusal or failure leaves the earlier legs restored. Cancel chunks go in
 master's order and placements in master's order, interleaved: a placement goes once
 every chunk up to the one whose legs it puts back has gone, and a chunk never overtakes
 an earlier one. A replaced plain order's read-back follows its cancel, before any
-put-back. Cancel bodies stay master's byte for byte. When a full-position merge's held
+put-back, after the same pause master leaves it: every later chunk's pause. Cancel bodies stay master's byte for byte. When a full-position merge's held
 opposite legs fall in different cancel chunks, its first chunk is treated like a chunk
 that failed in master's order: the chunks before it go as master sends them, it and
 every later chunk are withheld whole, with each merge that needs one of them, and
 placements that put no held leg back still go. Every ending of the command then names
 the withheld symbols, beside any venue error; when only withheld work remains, nothing
-is sent. When the command stops early (a later chunk's kept leg changed, or BloFin
-refuses a chunk or a placement outright), every queued put-back whose held legs BloFin
-already acknowledged cancelling still goes, as master sends it; only put-backs needing
-an unsent chunk are dropped, and the failure names their symbols. A changed leg is
-caught before a later chunk is issued, while the Plan can still carry those put-backs;
-the release check stays as the backstop.
+is sent. When the command stops early (a later chunk's kept leg changed, at issue or at
+release, or BloFin refuses a chunk or a placement outright), every queued placement that
+needs no unsent chunk still goes, in master's order: independent orders, and put-backs
+whose held legs BloFin acknowledged cancelling, row by row, so the accepted rows of a
+partly refused chunk count. Only placements needing an unsent or refused cancel are
+dropped. An unknown outcome sends nothing more. Every ending of such a command names
+the orders it did not send, and the withheld ones, on the engine's own terminals too.
 
 This fencing and ordering keep a two-part invariant against the master it replaced
 (TEAL-868): every request is one master plans and sends on its success path for the
