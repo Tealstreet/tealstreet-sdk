@@ -818,9 +818,10 @@ fn trigger(value: Option<StopTriggerType>) -> &'static str {
         _ => "last",
     }
 }
-/// A native message as a reason, the one way BloFin's text enters an error or the journal
-/// (TEAL-868): spaces and trailing stops trimmed, and its code when nothing is left. Policy
-/// checks (dispatch, classification) still read the text as BloFin sent it.
+/// A refusal's text as a reason, the one way BloFin's text (or a host's refusal before
+/// release) enters an error or the journal (TEAL-868): spaces and trailing stops trimmed,
+/// and its code when nothing is left. Policy checks (dispatch, classification) still read
+/// the text as BloFin sent it.
 fn venue_reason(message: &str, code: &str) -> String {
     let text = message.trim().trim_end_matches(|c: char| {
         c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?')
@@ -3909,6 +3910,10 @@ impl Blofin {
         if !request.step.read() {
             if !released {
                 error.outcome = Some(Outcome::NotSent);
+                error.message = venue_reason(
+                    &error.message,
+                    error.venue_code.as_deref().unwrap_or_default(),
+                );
                 active.job.settle_unreleased(&error);
                 // Refused before release (the release check): the Plan still carries the
                 // placements owed, on this call's slot (TEAL-868).
@@ -4502,7 +4507,7 @@ impl Blofin {
                             cx,
                             context,
                             native(&row.code, row.message()),
-                            &row.reason(),
+                            &format!("BloFin cancellation rejected: {}", row.reason()),
                         ));
                     }
                     if accepted || (gone_text && !replacing) {

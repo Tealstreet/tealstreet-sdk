@@ -5140,6 +5140,8 @@ fn every_refusal_reason_is_its_text_or_its_code() {
         Some("..."),
         Some(" . "),
         Some("ok text"),
+        // Native text that reads like the engine's own guidance sentence (Codex r14).
+        Some("Check your leverage before trying again!"),
     ];
     for msg in texts {
         let with = |mut row: serde_json::Value| {
@@ -5148,13 +5150,14 @@ fn every_refusal_reason_is_its_text_or_its_code() {
             }
             row
         };
-        let empty = msg.is_none_or(|msg| msg.trim().trim_matches('.').trim().is_empty());
+        let text = msg.map_or("", |msg| msg.trim().trim_end_matches(['.', '!', ' ']));
+        let empty = text.is_empty();
         let check = |h: &Harness, code: &str, shape: &str| {
             let message = &h.failures.last().expect(shape).message;
             let label = format!("{shape} {msg:?}: {message}");
             let fallback = format!("code {code}");
             assert_eq!(message.contains(&fallback), empty, "{label}");
-            assert!(empty || message.contains("ok text"), "{label}");
+            assert!(empty || message.contains(text), "{label}");
             for part in message.split("; ") {
                 let part = part.trim().trim_end_matches('.');
                 assert!(!part.is_empty() && !part.ends_with(':'), "{label}");
@@ -5190,6 +5193,26 @@ fn every_refusal_reason_is_its_text_or_its_code() {
         let (_, placed) = answer_scripted(&mut h, |_, _, _| None);
         assert_eq!(placed, ["ALT1-USDT"]);
         check(&h, "102015", "partial cancel row");
+
+        // The same row, then HTTP 503 on ALT1's put-back: the reason survives the Unknown
+        // terminal's composition (Codex r14).
+        let mut h = alt_markets(2);
+        held_take_profit(&mut h, 0, 300);
+        held_take_profit(&mut h, 1, 301);
+        place_orders(&mut h, vec![full_stop(0), full_stop(1)]);
+        h.reply(
+            "cancel-tpsl",
+            &serde_json::json!({"code":"2","msg":"partially succeeded","data":rows}).to_string(),
+        );
+        let (_, placed) = answer_scripted(&mut h, |_, _, _| {
+            Some((503, "Service Unavailable".to_owned()))
+        });
+        assert_eq!(placed, ["ALT1-USDT"]);
+        assert_eq!(
+            h.failures.last().unwrap().outcome,
+            Some(safe_cex_engine::Outcome::Unknown)
+        );
+        check(&h, "102015", "partial cancel row, then 503");
 
         // A whole-call cancel refusal: the independent ALT1 stop still goes.
         let mut h = alt_markets(2);
@@ -5254,6 +5277,28 @@ fn every_refusal_reason_is_its_text_or_its_code() {
         let (_, placed) = answer_scripted(&mut h, |_, _, _| None);
         assert_eq!(placed, ["ALT0-USDT", "ALT1-USDT"]);
         check(&h, "2", "contradicted cancel envelope");
+    }
+}
+
+/// A host refusal before release names its order with a reason even when its text is
+/// empty or only stops: a cancel and a placement (Codex r14).
+#[test]
+fn an_unreleased_refusal_always_has_a_reason() {
+    for text in ["", " ", ".", "...", "route busy."] {
+        for (at, shape) in [(0, "cancel"), (3, "placement")] {
+            let faults = [(at, Fault::PrepRefused(text))];
+            let (attempts, h) = run_faults(1, &faults);
+            check_terminal(1, &faults, &attempts, &h);
+            let message = &h.failures.last().unwrap().message;
+            let label = format!("{shape} {text:?}: {message}");
+            let blank = text.trim().trim_matches('.').is_empty();
+            assert_eq!(message.contains("no reason given"), blank, "{label}");
+            assert!(blank || message.contains("route busy"), "{label}");
+            for part in message.split("; ") {
+                let part = part.trim().trim_end_matches('.');
+                assert!(!part.is_empty() && !part.ends_with(':'), "{label}");
+            }
+        }
     }
 }
 
