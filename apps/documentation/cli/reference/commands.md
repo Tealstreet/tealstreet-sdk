@@ -844,7 +844,7 @@ quirks.
 ## Listener subsystem &nbsp; _(standalone-only)_
 
 Detailed in [Operations → Listener](../operations/listener.md) and
-[Hooks & webhooks](../operations/hooks-and-webhooks.md). Listed here:
+[Local hooks](../operations/hooks-and-webhooks.md). Listed here:
 
 - `hook` / `hooks` / `hook create` / `hook revoke` / `hook rotate` / `hook show`
 - `clients` / `clients list` / `clients revoke`
