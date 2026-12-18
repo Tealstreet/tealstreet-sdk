@@ -5476,3 +5476,18 @@ a KiB.
 | module | measured B | cap before | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: |
 | BloFin | 2387889 | 2386944 | 2398208 | 10319 |
+
+## 2026-12-18 — TEAL-868 combined cap after merging master (#4432)
+
+Rust SDK run 50306872299 at PR head `5d47461b99f0f46ff4df1ff2c6cd0cdbc4c8175b`
+(the TEAL-868 BloFin fencing merged with master `c00327e7`) measured the combined web and
+Node modules at 19,893,210 B (SHA-256
+`bf640cc89365512a60ce80e40ae8b552b018cb59908a08a65b7327231fb37dc8`) in the
+[replay combined consumers job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50306872299/job/155175924978),
+2,010 B over its 19,891,200 B cap. The growth is the BloFin kept-leg release check,
+per-chunk put-back ordering and split-merge refusal, which the BloFin family entry above
+already covers. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19893210 | 19891200 | 19903488 | 10278 |
