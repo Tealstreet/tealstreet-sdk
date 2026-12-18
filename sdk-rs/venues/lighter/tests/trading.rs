@@ -1490,6 +1490,15 @@ fn rate_limits_do_not_enter_nonce_retry_and_failed_prerequisites_are_not_sent() 
             .any(|a| matches!(a,Action::SetTimer {at_ms,..} if *at_ms < NOW+500.0))
     );
     assert!(out.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed {error,..}) if error.kind==Some(ErrorKind::Rejected)&&error.outcome==Some(Outcome::Rejected))), "{out:?}");
+    // A rate-limited 21104 is no stale-nonce refusal: it never says "try again" (FC5).
+    assert!(
+        out.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+        if error.cause_code != Some(safe_cex_engine::ErrorCause::StaleNonce)
+            && !error.message.contains("Try again"))
+        ),
+        "{out:?}"
+    );
     for status in [405, 429] {
         let (mut e, _) = ready_unattributed();
         place(&mut e, vec![limit()]);
