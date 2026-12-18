@@ -4290,6 +4290,9 @@ fn an_unproven_later_chunk_after_a_row_refusal_names_the_unsent_merges() {
 enum Prep {
     Ready,
     Fail,
+    /// The host refuses the route with this error, as the native host refuses one over its
+    /// request budget.
+    Refuse(safe_cex_engine::VenueError),
     /// Ready, then this private-stream message lands before the call is released.
     ReadyAfter(String),
 }
@@ -4330,6 +4333,15 @@ fn collect_failing(
                                 preparation,
                                 safe_cex_engine::request_context::Error::TimedOut,
                                 safe_cex_engine::VenueError::new("route unavailable"),
+                            );
+                            continue;
+                        }
+                        Prep::Refuse(error) => {
+                            h.e.http_preparation_failed(
+                                now,
+                                preparation,
+                                safe_cex_engine::request_context::Error::Invalid,
+                                error,
                             );
                             continue;
                         }
@@ -4512,6 +4524,10 @@ enum Fault {
     RowsRefused(usize),
     /// A cancel batch answered envelope 2: its first row refused, its second Unknown.
     RowsMixed,
+    /// The host refuses the route over its request budget (NotSent, RateLimited).
+    Budget,
+    /// The host refuses the route with this text, which a BloFin refusal may share.
+    PrepRefused(&'static str),
 }
 impl Fault {
     fn cancel_only(self) -> bool {
@@ -4622,6 +4638,11 @@ fn run_faults(layout: usize, faults: &[(usize, Fault)]) -> (Vec<Attempt>, Harnes
         ids.borrow_mut().insert(r.id.0, index);
         match fault {
             Some(Fault::Unprepared) => Prep::Fail,
+            Some(Fault::Budget) => Prep::Refuse(
+                safe_cex_engine::VenueError::new("request budget refused")
+                    .kind(safe_cex_engine::ErrorKind::RateLimited),
+            ),
+            Some(Fault::PrepRefused(text)) => Prep::Refuse(safe_cex_engine::VenueError::new(text)),
             Some(Fault::Unsigned) => {
                 armed.store(true, Ordering::SeqCst);
                 Prep::Ready
@@ -4831,6 +4852,7 @@ fn check_terminal(layout: usize, faults: &[(usize, Fault)], attempts: &[Attempt]
             (Some(Fault::Refused), true) => "cancel refused",
             (Some(Fault::Refused), false) => "order refused",
             (Some(Fault::Unprepared), _) => "route unavailable",
+            (Some(Fault::Budget), _) => "request budget refused",
             (Some(Fault::Unsigned), _) => "Signing provider is unavailable",
             (Some(Fault::Veto), _) => "BloFin protection changed before cancel",
             _ => continue,
@@ -4860,6 +4882,7 @@ fn every_terminal_names_each_failed_and_unsent_order() {
                 Refused,
                 Unprepared,
                 Unsigned,
+                Budget,
                 Veto,
                 Unavailable,
                 InBand,
@@ -4883,7 +4906,7 @@ fn every_terminal_names_each_failed_and_unsent_order() {
                     clean.len() - 1
                 };
                 for second in first + 1..=last {
-                    for then in [Refused, Unprepared, Unsigned, Unavailable, InBand] {
+                    for then in [Refused, Unprepared, Unsigned, Budget, Unavailable, InBand] {
                         let faults = [(first, kind), (second, then)];
                         let (attempts, h) = run_faults(layout, &faults);
                         check_terminal(layout, &faults, &attempts, &h);
@@ -5065,6 +5088,91 @@ fn an_accepted_placement_is_never_named_refused() {
             "{msg:?}: {message}"
         );
         assert_named_failures_match_the_journal(&h);
+    }
+}
+
+/// A refusal BloFin gives and a route refused before release that share their text stay
+/// apart, in either order: the sent one reads refused, the other not sent (Codex r12).
+#[test]
+fn a_shared_reason_keeps_refused_and_unsent_apart() {
+    const SHARED: &str = "BloFin placement 102014: order refused";
+    for (refused, unsent, faults) in [
+        (
+            "ALT2USDT",
+            "ALT3USDT",
+            [(3, Fault::Refused), (4, Fault::PrepRefused(SHARED))],
+        ),
+        (
+            "ALT3USDT",
+            "ALT2USDT",
+            [(3, Fault::PrepRefused(SHARED)), (4, Fault::Refused)],
+        ),
+    ] {
+        let (attempts, h) = run_faults(1, &faults);
+        assert_eq!(attempts[3].symbol.as_deref(), Some("ALT2USDT"));
+        let message = &h.failures.last().unwrap().message;
+        assert!(
+            message.contains(&format!(
+                "BloFin refused the orders for {refused}: {SHARED}"
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("The orders for {unsent} were not sent: {SHARED}")),
+            "{message}"
+        );
+        assert_named_failures_match_the_journal(&h);
+    }
+}
+
+/// A refused row with no native text, or only spaces, is named by its code, never by an
+/// empty reason: a placement row and a cancel row (Codex r12).
+#[test]
+fn an_empty_refusal_message_is_named_by_its_code() {
+    for msg in [None, Some(""), Some("   ")] {
+        let with = |mut row: serde_json::Value| {
+            if let Some(msg) = msg {
+                row["msg"] = serde_json::json!(msg);
+            }
+            row
+        };
+        let mut h = alt_markets(2);
+        held_take_profit(&mut h, 0, 300);
+        let limit = serde_json::json!({"symbol":"ALT1USDT","type":"limit","side":"buy","amount":1,"price":50000});
+        place_orders(&mut h, vec![full_stop(0), limit]);
+        let row = with(serde_json::json!({"orderId":"","code":"102014"}));
+        h.reply(
+            "batch-orders",
+            &serde_json::json!({"code":"1","msg":"all failed","data":[row]}).to_string(),
+        );
+        let message = &h.failures.last().unwrap().message;
+        assert!(
+            message.contains("BloFin refused the orders for ALT1USDT: code 102014"),
+            "{msg:?}: {message}"
+        );
+        assert!(
+            !message.contains(":;") && !message.ends_with(':'),
+            "{message}"
+        );
+
+        let mut h = alt_markets(2);
+        held_take_profit(&mut h, 0, 300);
+        held_take_profit(&mut h, 1, 301);
+        place_orders(&mut h, vec![full_stop(0), full_stop(1)]);
+        let rows = [
+            with(serde_json::json!({"tpslId":"300","code":"102015"})),
+            serde_json::json!({"tpslId":"301","code":"0"}),
+        ];
+        h.reply(
+            "cancel-tpsl",
+            &serde_json::json!({"code":"2","msg":"partially succeeded","data":rows}).to_string(),
+        );
+        answer_scripted(&mut h, |_, _, _| None);
+        let message = &h.failures.last().unwrap().message;
+        assert!(message.contains("code 102015"), "{msg:?}: {message}");
+        assert!(!message.contains(":;"), "{msg:?}: {message}");
+        assert!(message.contains("ALT0USDT"), "{msg:?}: {message}");
+        assert!(!message.contains("ALT1USDT"), "{msg:?}: {message}");
     }
 }
 

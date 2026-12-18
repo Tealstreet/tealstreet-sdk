@@ -190,8 +190,9 @@ nothing more. Every ending of a command that cancels held legs or withheld merge
 one account, composed from the job's own journal as it ends (`Job::account`): the withheld
 merges, each definite refusal the journal settled with its reason, then every order never
 sent. A placement row is named by its symbol (BloFin refused it, or it never left: refused
-at release, unprepared or unsigned); a cancel row by its reason alone. An accepted or
-unknown row is never named, and an amend's refusal is left to its fallback. The
+at release, unprepared, unsigned or over the host's request budget, which always settles
+`NotSent`); a cancel row by its reason alone, and a refusal with no text by its code. An
+accepted or unknown row is never named, and an amend's refusal is left to its fallback. The
 engine-sealed unknown terminal (staged through `present_plan_failure`), BloFin's own
 unknown and definite terminals and the preflight terminal all use it;
 `every_terminal_names_each_failed_and_unsent_order` checks it over each fault at each

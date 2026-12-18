@@ -246,9 +246,9 @@ struct Owed {
     stopped: Option<VenueError>,
     /// Symbols of put-backs dropped when the command stopped.
     skipped: Vec<String>,
-    /// Why calls were refused before release (vetoed, unprepared, unsigned): every journal
-    /// row a call settles carries its reason, so those rows never left.
-    unreleased: HashSet<String>,
+    /// Journal rows of calls refused before release (vetoed, unprepared, unsigned, over
+    /// budget): they never left.
+    unreleased: HashSet<usize>,
     /// What each journal row is, by its step at planning.
     rows: Vec<Named>,
     /// Words for an unknown ending are staged with the engine, so each call restages them.
@@ -263,8 +263,7 @@ enum Named {
     Other,
 }
 /// The journal's definite refusals under one reason: the placement symbols it names and
-/// whether BloFin saw them (refused) or they never left. A refusal's text and a reason a
-/// call never left for do not coincide, so the reason alone merges.
+/// whether BloFin saw them (refused) or they never left.
 struct Failed {
     reason: String,
     symbols: Vec<String>,
@@ -583,6 +582,13 @@ struct ResultRow<'a> {
 impl ResultRow<'_> {
     fn message(&self) -> &str {
         self.msg.as_deref().unwrap_or_default()
+    }
+    /// A refused row's reason: its text, or its code when BloFin gave none (TEAL-868).
+    fn reason(&self) -> String {
+        match self.message().trim() {
+            "" => format!("code {}", self.code),
+            text => text.to_owned(),
+        }
     }
     fn normal_dispatch_failed(&self) -> bool {
         self.msg.as_deref().is_some_and(|message| {
@@ -927,6 +933,17 @@ impl Job {
             self.settle_write(Some(index), vec![result; count]);
         }
     }
+    /// Settles a call refused before release `NotSent` whatever its error's kind (a budget
+    /// refusal is RateLimited): it never reached the wire, so it is never Unknown (TEAL-868).
+    fn settle_unreleased(&mut self, error: &VenueError) {
+        if let Some((index, count)) = self.pending_write {
+            self.owed.unreleased.extend(index..index + count);
+            let result = ElementResult::NotSent {
+                error: Some(Box::new(error.clone())),
+            };
+            self.settle_write(Some(index), vec![result; count]);
+        }
+    }
     fn failure(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) -> VenueError {
         self.settle_pending(&error);
         let mut error = self
@@ -1028,15 +1045,23 @@ impl Job {
                 Some(Named::Cancel) => None,
                 _ => continue,
             };
-            let sent = !self.owed.unreleased.contains(&error.message);
+            let sent = !self.owed.unreleased.contains(&row.element.index);
+            // A refusal with no native text is named by its code.
+            let reason = match error.message.trim() {
+                "" => error.venue_code.map_or_else(
+                    || "no reason given".to_owned(),
+                    |code| format!("code {code}"),
+                ),
+                text => text.to_owned(),
+            };
             let failed = match failures
                 .iter()
-                .position(|failed| failed.reason == error.message)
+                .position(|failed| failed.reason == reason && failed.sent == sent)
             {
                 Some(index) => &mut failures[index],
                 None => {
                     failures.push(Failed {
-                        reason: error.message,
+                        reason,
                         symbols: Vec::new(),
                         sent,
                     });
@@ -3882,11 +3907,10 @@ impl Blofin {
         if !request.step.read() {
             if !released {
                 error.outcome = Some(Outcome::NotSent);
-                active.job.owed.unreleased.insert(error.message.clone());
+                active.job.settle_unreleased(&error);
                 // Refused before release (the release check): the Plan still carries the
                 // placements owed, on this call's slot (TEAL-868).
                 if active.job.salvage(&error) {
-                    active.job.settle_pending(&error);
                     let step = active.job.steps.pop_front().expect("a due placement");
                     match cx.continue_serial_plan(
                         &plan,
@@ -4248,7 +4272,7 @@ impl Blofin {
                             row.message(),
                         ));
                         maybe_live |= outcome_unknown(&row.code, row.message());
-                        error = Some(format!("BloFin placement rejected: {}", row.message()));
+                        error = Some(format!("BloFin placement rejected: {}", row.reason()));
                     } else if refused
                         || id.is_empty()
                         || id == "0"
@@ -4517,7 +4541,7 @@ impl Blofin {
                             CODES.verdict(&native(&row.code, row.message()), Intent::Cancel),
                             Verdict::Unknown(_)
                         );
-                        error = Some(format!("BloFin cancellation rejected: {}", row.message()));
+                        error = Some(format!("BloFin cancellation rejected: {}", row.reason()));
                     }
                 }
                 if unproven || maybe_live {
