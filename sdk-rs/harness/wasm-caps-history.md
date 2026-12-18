@@ -5491,3 +5491,23 @@ already covers. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
 | module | measured B | cap before | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: |
 | combined | 19893210 | 19891200 | 19903488 | 10278 |
+
+## 2026-12-18 — TEAL-868 owed put-backs on an early stop (#4432)
+
+Commit `2e2ab52bd1` (TEAL-868 Codex r5 and Claude r5 fixes) measured locally with the
+pinned binaryen 132 `wasm-opt` and `sdk-rs/harness/build.sh`. The BloFin family web and
+Node modules measured 2,404,055 B (SHA-256
+`c0f6253df03e2fdc1bd10783b0ee013108e3403d558474bb32fd460c65784970`), 5,847 B over its
+2,398,208 B cap. The combined web and Node modules measured 19,903,971 B (SHA-256
+`dc1dd37641808a28d1b8bddfc9a5b7ddf3ed6ffb131b2b1766579c8430ddac43`), 483 B over its
+19,903,488 B cap. The same local build of the previous head `c2f5636455` measured
+2,394,847 B and 19,895,834 B, so the growth is 9,208 B and 8,137 B. It comes from
+master-order chunk interleaving, split-prefix withholding, the withheld-symbol journal note
+and the put-backs still sent when the command stops early. Rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. The PR's CI family and combined jobs give the
+authoritative measurement.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2404055 | 2398208 | 2414592 | 10537 |
+| combined | 19903971 | 19903488 | 19914752 | 10781 |
