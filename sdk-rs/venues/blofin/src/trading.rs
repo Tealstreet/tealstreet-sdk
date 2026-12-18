@@ -1075,19 +1075,32 @@ impl Blofin {
         for p in [tp, sl].into_iter().flatten() {
             positive(p, "trigger price")?;
         }
+        // A standalone stop's own trigger type names its source when no leg source is
+        // chosen. The stop-loss mark default (TEAL-755) is for fresh placements only: a
+        // replacement keeps master's last for a source it cannot carry over.
+        let leg_source = |kind: Option<StopTriggerType>| {
+            kind.or(if protective { opts.trigger_type } else { None })
+        };
+        let default_source = |fresh: StopTriggerType| {
+            (conditional || protective).then_some(if source.is_some() {
+                StopTriggerType::LastPrice
+            } else {
+                fresh
+            })
+        };
         let protection = Protection {
             tp_trigger_price: tp.map(num::format),
             tp_order_price: tp.map(|_| "-1".into()),
             tp_trigger_price_type: tp.and_then(|_| {
-                opts.tp_trigger_type
-                    .or_else(|| (conditional || protective).then_some(StopTriggerType::LastPrice))
+                leg_source(opts.tp_trigger_type)
+                    .or_else(|| default_source(StopTriggerType::LastPrice))
                     .map(|kind| trigger(Some(kind)).into())
             }),
             sl_trigger_price: sl.map(num::format),
             sl_order_price: sl.map(|_| "-1".into()),
             sl_trigger_price_type: sl.and_then(|_| {
-                opts.sl_trigger_type
-                    .or_else(|| (conditional || protective).then_some(StopTriggerType::MarkPrice))
+                leg_source(opts.sl_trigger_type)
+                    .or_else(|| default_source(StopTriggerType::MarkPrice))
                     .map(|kind| trigger(Some(kind)).into())
             }),
         };

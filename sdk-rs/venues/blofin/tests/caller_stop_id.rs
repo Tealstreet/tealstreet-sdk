@@ -216,6 +216,46 @@ fn stop_loss_defaults_to_mark_and_honors_explicit_last() {
     }
 }
 
+/// A standalone stop or take-profit takes its leg source, then its own `triggerType`,
+/// then the default (mark for a stop, last for a take-profit).
+#[test]
+fn standalone_protection_honors_its_trigger_type() {
+    for (kind, trigger_field, field, expected) in [
+        (
+            "stop_market",
+            r#","triggerType":"last_price""#,
+            "slTriggerPriceType",
+            "last",
+        ),
+        (
+            "stop_market",
+            r#","triggerType":"index_price","slTriggerType":"last_price""#,
+            "slTriggerPriceType",
+            "last",
+        ),
+        ("take_profit_market", "", "tpTriggerPriceType", "last"),
+        (
+            "take_profit_market",
+            r#","triggerType":"mark_price""#,
+            "tpTriggerPriceType",
+            "mark",
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.seed();
+        let price = if kind == "stop_market" { 55000 } else { 65000 };
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"{kind}","side":"sell","amount":0.1,"price":{price}{trigger_field}}}]"#
+            ),
+        );
+        let request = h.take("order-tpsl");
+        let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body[field], expected, "{kind}{trigger_field}: {body}");
+    }
+}
+
 #[test]
 fn conditional_entry_stop_loss_defaults_to_mark_and_honors_explicit_last() {
     for (trigger_field, expected) in [("", "mark"), (r#","slTriggerType":"last_price""#, "last")] {

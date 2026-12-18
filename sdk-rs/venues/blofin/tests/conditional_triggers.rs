@@ -207,3 +207,23 @@ fn conditional_attachment_sources_are_published_from_rest_and_websocket() {
     ));
     assert_eq!(sources(&h), (Some(MarkPrice), Some(LastPrice)));
 }
+
+#[test]
+fn snapshot_attached_legs_publish_their_reported_sources() {
+    use safe_cex_engine::model::StopTriggerType::{LastPrice, MarkPrice};
+
+    let mut h = Harness::new();
+    h.modes();
+    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"balance":"1000","available":"1000","frozen":"0"}]}"#,
+    );
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpTriggerPriceType":"last","slTriggerPrice":"55000","slTriggerPriceType":"mark"}]}"#);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    let extra = |id: &str| h.e.store().order(id).and_then(|o| o.extra.clone()).unwrap();
+    assert_eq!(extra("12__stop_loss").sl_trigger_type, Some(MarkPrice));
+    assert_eq!(extra("12__take_profit").tp_trigger_type, Some(LastPrice));
+}

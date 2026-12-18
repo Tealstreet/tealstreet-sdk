@@ -1999,6 +1999,13 @@ impl Blofin {
                                         .extra
                                         .as_ref()
                                         .and_then(|e| e.remaining_native),
+                                    // Each leg keeps the source its entry reported (TEAL-755).
+                                    tp_trigger_type: (kind == OrderType::TakeProfit)
+                                        .then(|| order.extra.as_ref()?.tp_trigger_type)
+                                        .flatten(),
+                                    sl_trigger_type: (kind == OrderType::StopLoss)
+                                        .then(|| order.extra.as_ref()?.sl_trigger_type)
+                                        .flatten(),
                                     ..OrderExtra::default()
                                 }),
                                 ..order.clone()
@@ -2232,7 +2239,7 @@ impl Blofin {
                         if let Some(qty) = filled {
                             row.filled_size = qty;
                         }
-                        let orders = self.map_orders(cx, &row);
+                        let mut orders = self.map_orders(cx, &row);
                         if filled.is_some_and(|qty| qty.0 == 0.0)
                             && let Some(order) = orders.first()
                             && matches!(order.kind, OrderType::Limit | OrderType::Market)
@@ -2245,7 +2252,35 @@ impl Blofin {
                         {
                             self.execution(cx, &row, &orders[0], updated.0, created.0);
                         }
-                        let source = Self::source(&row);
+                        let mut source = Self::source(&row);
+                        // A row that omits an unchanged leg's source keeps the one reported
+                        // before (TEAL-755); a genuinely untyped leg stays on BloFin's last.
+                        if let Some(prior) = orders
+                            .iter()
+                            .find_map(|order| self.account.sources.get(&order.id))
+                        {
+                            for (price, kind, prior_price, prior_kind) in [
+                                (source.tp, &mut source.tp_type, prior.tp, &prior.tp_type),
+                                (source.sl, &mut source.sl_type, prior.sl, &prior.sl_type),
+                            ] {
+                                if kind.is_empty() && price > 0.0 && near(price, prior_price) {
+                                    kind.clone_from(prior_kind);
+                                }
+                            }
+                        }
+                        let kept = |kind: &str| Self::reported_trigger(kind, None);
+                        for order in &mut orders {
+                            let extra = order.extra.get_or_insert_with(OrderExtra::default);
+                            if order.kind != OrderType::StopLoss && extra.tp_trigger_type.is_none()
+                            {
+                                extra.tp_trigger_type = kept(&source.tp_type);
+                            }
+                            if order.kind != OrderType::TakeProfit
+                                && extra.sl_trigger_type.is_none()
+                            {
+                                extra.sl_trigger_type = kept(&source.sl_type);
+                            }
+                        }
                         // A row sent before a proven edit keeps no price, size or source;
                         // only its fill progress, which never runs backwards, is taken.
                         if orders.iter().any(|order| {

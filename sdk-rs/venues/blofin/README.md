@@ -129,11 +129,14 @@ stored protection references normalize to the TS default `last`, which is
 BloFin's own default for a row that reports none, so an edit never moves an
 existing stop off its real source.
 
-Standalone and conditional attached stop losses default to mark when the caller
-omits a trigger source (TEAL-755); take-profits keep last. Explicit TP/SL sources
-are sent for standalone stops and entry brackets; an entry bracket with no chosen
-source sends none. Order snapshots and private stream rows publish the
-venue-reported sources, so an edit carries a reported mark. See
+A fresh standalone or conditional attached stop loss defaults to mark when the
+caller omits a trigger source (TEAL-755); take-profits keep last. A standalone
+stop or take-profit takes its leg source, then its own `triggerType`. Explicit
+TP/SL sources are sent for entry brackets; an entry bracket with no chosen source
+sends none. A replacement keeps master's `last` for a source it cannot carry over.
+Order snapshots and private stream rows publish the venue-reported sources,
+including on an entry's attached legs, so an edit carries a reported mark. A
+later row that omits an unchanged leg's source keeps the one reported before. See
 [BloFin's trading API](https://docs.blofin.com/index.html#trading).
 
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
