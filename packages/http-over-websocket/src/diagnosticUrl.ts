@@ -1,5 +1,14 @@
+// A webhook URL's last segment is its secret (REALTIME_EVENTS_v1 §13.3, TEAL-656): plain,
+// JSON-escaped or percent-encoded slashes, any case. The webhook id before it is kept.
+const HOOK_SECRET = /((?:\/|\\\/|%2F)hooks(?:\/|\\\/|%2F)v1(?:\/|\\\/|%2F)[^/\\%\s?#"'<>`]+(?:\/|\\\/|%2F))[^/\\%\s?#&"'<>`]+/gi;
+
+/** Replaces a webhook URL's secret segment; every diagnostic sink applies it. */
+export const redactHookSecrets = (text: string): string => text.replace(HOOK_SECRET, '$1[REDACTED]');
+
 /** Diagnostic context only: the original signed URL must remain unchanged on the wire. */
-export const diagnosticUrl = (url: string): string => {
+export const diagnosticUrl = (url: string): string => redactHookSecrets(projectDiagnosticUrl(url));
+
+const projectDiagnosticUrl = (url: string): string => {
   if (typeof url !== 'string') return '[invalid URL]';
   try {
     const parsed = new URL(url);
@@ -271,4 +280,4 @@ const redactBase64Tokens = (message: string, depth = 0, budget = { remaining: MA
   });
 
 export const redactDiagnosticSecrets = (message: string): string =>
-  redactBase64Tokens(redactDiagnosticParameters(message));
+  redactBase64Tokens(redactDiagnosticParameters(redactHookSecrets(message)));
