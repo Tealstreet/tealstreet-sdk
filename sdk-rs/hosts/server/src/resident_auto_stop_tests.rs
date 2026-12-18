@@ -1,17 +1,25 @@
 use super::*;
 use safe_cex_algos::{Change, CommandFuture};
 use safe_cex_engine::engine::CommandId;
+use safe_cex_engine::error::{Partial, VenueError};
 use safe_cex_engine::model::{Loaded, Ticker};
-use std::cell::{Cell, Ref, RefCell};
+use std::cell::{Ref, RefCell};
 
 const ACCOUNT: &str = "main";
 const SYMBOL: &str = "BTCUSDT";
 
-/// An account that records every command and answers each placement with one id.
+/// How the venue answers a command.
+type Answer = Box<dyn Fn(&Command) -> Result<String, VenueError>>;
+
+/// An account that records every command; a placement gets one id unless `answer` says otherwise.
 struct Venue {
     store: RefCell<AlgoStore>,
     sent: RefCell<Vec<Command>>,
     next: Cell<CommandId>,
+    answer: RefCell<Option<Answer>>,
+    /// Runs after each command is recorded (a client attaching mid-round).
+    after_send: RefCell<Option<Box<dyn Fn()>>>,
+    subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
 }
 
 impl AccountPort for Venue {
@@ -19,19 +27,27 @@ impl AccountPort for Venue {
         self.store.borrow()
     }
     fn subscribe(&self) -> mpsc::UnboundedReceiver<Change> {
-        mpsc::unbounded_channel().1
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.subscribers.borrow_mut().push(tx);
+        rx
     }
     fn next_command_id(&self) -> CommandId {
         self.next.set(self.next.get() + 1);
         self.next.get()
     }
     fn command(&self, command: Command) -> CommandFuture {
-        let reply = match &command {
-            Command::PlaceOrders { .. } => r#"["auto-1"]"#,
-            _ => "null",
+        let reply = match self.answer.borrow().as_ref() {
+            Some(answer) => answer(&command),
+            None => Ok(match &command {
+                Command::PlaceOrders { .. } => r#"["auto-1"]"#.to_owned(),
+                _ => "null".to_owned(),
+            }),
         };
         self.sent.borrow_mut().push(command);
-        Box::pin(async move { Ok(reply.to_owned()) })
+        if let Some(after) = self.after_send.borrow().as_ref() {
+            after();
+        }
+        Box::pin(async move { reply })
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities::BASE
@@ -126,6 +142,9 @@ fn venue() -> Rc<Venue> {
         store: RefCell::new(store),
         sent: RefCell::default(),
         next: Cell::new(0),
+        answer: RefCell::default(),
+        after_send: RefCell::default(),
+        subscribers: RefCell::default(),
     })
 }
 
@@ -148,6 +167,7 @@ struct World {
     resident: Resident,
     delegated: Arc<std::sync::atomic::AtomicBool>,
     held: Rc<Cell<bool>>,
+    stopped: Rc<Cell<bool>>,
     frames: Rc<RefCell<Vec<Value>>>,
 }
 
@@ -156,6 +176,7 @@ fn world() -> World {
     let delegated = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let held = Rc::new(Cell::new(false));
     let frames = Rc::new(RefCell::new(Vec::new()));
+    let stopped = Rc::new(Cell::new(false));
     let resident = Resident::new(
         venue.clone(),
         ACCOUNT,
@@ -178,12 +199,14 @@ fn world() -> World {
                     .push(serde_json::from_str(&frame).unwrap())
             })
         },
+        stopped.clone(),
     );
     World {
         venue,
         resident,
         delegated,
         held,
+        stopped,
         frames,
     }
 }
@@ -232,6 +255,7 @@ async fn places_the_missing_auto_stop_once_the_policy_arrives_and_no_client_hold
     assert_eq!(stop.kind, engine::OrderType::StopLoss);
     assert_eq!(stop.side, engine::OrderSide::Sell);
     assert_eq!(stop.reduce_only, Some(true));
+    assert_eq!(stop.amount, 0.0, "Bybit keeps a Full stop");
     let trigger = stop.trigger_price.unwrap();
     assert!(trigger < 60_000.0 && trigger > 58_000.0, "{trigger}");
     assert_eq!(stop.price, Some(trigger));
@@ -315,4 +339,234 @@ fn a_delivery_reads_the_settings_members_it_names() {
     assert_eq!(parsed.revision, 7);
     assert_eq!(parsed.planned_stops["main"]["BTCUSDT"].long, Some(59_000.0));
     assert!(parsed.frozen.is_null() && parsed.owned.is_null());
+}
+
+fn refusal(outcome: Option<Outcome>, ids: &[&str]) -> VenueError {
+    let mut error = VenueError::new("refused");
+    error.outcome = outcome;
+    if !ids.is_empty() {
+        error.partial = Some(Box::new(Partial {
+            order_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            total: None,
+            failed_index: None,
+        }));
+    }
+    error
+}
+
+// B-F1: TS mayHaveTakenEffect. Only a proven refusal with no kept order did nothing.
+#[test]
+fn only_a_proven_refusal_with_no_kept_order_took_no_effect() {
+    assert!(!may_have_taken_effect(&refusal(
+        Some(Outcome::NotSent),
+        &[]
+    )));
+    assert!(!may_have_taken_effect(&refusal(
+        Some(Outcome::Rejected),
+        &[]
+    )));
+    assert!(may_have_taken_effect(&refusal(Some(Outcome::Unknown), &[])));
+    assert!(may_have_taken_effect(&refusal(None, &[])));
+    assert!(may_have_taken_effect(&refusal(
+        Some(Outcome::Rejected),
+        &["leg-1"]
+    )));
+    assert!(may_have_taken_effect(&refusal(
+        Some(Outcome::NotSent),
+        &["leg-1"]
+    )));
+}
+
+#[tokio::test]
+async fn a_rejected_stop_backs_off_instead_of_retrying_every_round() {
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    world.resident.round(true).await;
+    assert_eq!(
+        world.placed().len(),
+        1,
+        "a venue refusal waits out its backoff"
+    );
+    assert!(
+        !world.resident.rechecks.is_empty(),
+        "and schedules its retry"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_placement_answer_is_not_a_placement_with_no_ids() {
+    let mut world = world();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok("not json".to_owned())));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    world.resident.round(true).await;
+    assert_eq!(
+        world.placed().len(),
+        1,
+        "it may rest, so it is not placed again at once"
+    );
+}
+
+// B-F2: a newer revision carries the trader's TEAL-600 exclusion.
+#[tokio::test]
+async fn a_newer_delivery_applies_the_traders_exclusion() {
+    let mut world = world();
+    let mut excluded = delivery(2, true);
+    excluded.excluded = json!({ ACCOUNT: { SYMBOL: { "long": true } } });
+    world.resident.deliver(&delivery(1, true));
+    world.resident.deliver(&excluded);
+    world.resident.round(true).await;
+    assert!(
+        world.venue.sent.borrow().is_empty(),
+        "{:?}",
+        world.venue.sent.borrow()
+    );
+}
+
+// B-F3: disposal stops writes at once, mid-round included.
+#[tokio::test]
+async fn writes_nothing_once_disposal_begins() {
+    let mut world = world();
+    world.resident.deliver(&delivery(1, true));
+    world.stopped.set(true);
+    world.resident.round(true).await;
+    assert!(world.venue.sent.borrow().is_empty());
+}
+
+/// Two own (tagged) partial stops past the auto price: a round writes more than once.
+fn with_two_own_stops(world: &World) {
+    let mut store = world.venue.store.borrow_mut();
+    for id in ["a", "b"] {
+        let mut stop = CancelOrderRef {
+            id: id.into(),
+            symbol: SYMBOL.into(),
+        }
+        .limit_stand_in();
+        stop.kind = engine::OrderType::StopLoss;
+        stop.side = engine::OrderSide::Sell;
+        stop.price = 57_000.0;
+        stop.amount = 0.05;
+        stop.remaining = 0.05;
+        stop.reduce_only = true;
+        stop.client_order_id = Some(format!("tsasl{id}aaaaaaaaaaaaaaa"));
+        store.orders.push(stop);
+    }
+}
+
+#[tokio::test]
+async fn a_client_attaching_mid_round_stops_the_rest_of_it() {
+    let mut control = world();
+    with_two_own_stops(&control);
+    control.resident.deliver(&delivery(1, true));
+    control.resident.round(true).await;
+    let unattached = control.venue.sent.borrow().len();
+    assert!(
+        unattached > 1,
+        "the control round writes more than once: {unattached}"
+    );
+
+    let mut world = world();
+    with_two_own_stops(&world);
+    let held = world.held.clone();
+    *world.venue.after_send.borrow_mut() = Some(Box::new(move || held.set(true)));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(
+        world.venue.sent.borrow().len(),
+        1,
+        "the attach after the first write ends the round"
+    );
+}
+
+// B-F4: the task itself, fed through its input channel as the algo host feeds it.
+#[tokio::test]
+async fn run_maintains_on_a_delivery_and_ends_on_stop() {
+    let world = world();
+    let venue = world.venue.clone();
+    let sent = world.venue.clone();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let task = tokio::task::spawn_local(world.resident.run(rx));
+            tx.send(Input::Deliver(Box::new(delivery(1, true))))
+                .unwrap();
+            while venue.sent.borrow().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            tx.send(Input::Stop).unwrap();
+            task.await.unwrap();
+        })
+        .await;
+    assert_eq!(sent.sent.borrow().len(), 1);
+}
+
+// CodeRabbit: a trade the resident did not see start uses the freeze the client delivered for it.
+#[test]
+fn a_newer_delivery_replaces_the_frozen_max_loss() {
+    let mut world = world();
+    let mut first = delivery(1, true);
+    first.frozen = json!({ ACCOUNT: { SYMBOL: { "long": { "kind": "amount", "value": 100 } } } });
+    let mut second = delivery(2, true);
+    second.frozen = json!({ ACCOUNT: { SYMBOL: { "long": { "kind": "amount", "value": 50 } } } });
+    world.resident.deliver(&first);
+    world.resident.deliver(&second);
+    let frozen = world
+        .resident
+        .policy
+        .as_ref()
+        .unwrap()
+        .state
+        .frozen()
+        .clone();
+    assert_eq!(frozen, second.frozen);
+}
+
+fn tickers_only() -> Change {
+    Change {
+        orders: false,
+        positions: false,
+        tickers: true,
+        fills: Vec::new(),
+        resync: false,
+    }
+}
+
+// CodeRabbit: a position seen before its symbol's first price is maintained once the price comes.
+#[tokio::test]
+async fn the_ticker_that_first_prices_a_held_symbol_wakes_the_maintainer() {
+    let mut world = world();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .tickers
+        .get_mut(SYMBOL)
+        .unwrap()
+        .last = 0.0;
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert!(world.placed().is_empty(), "no price, no stop");
+    assert!(
+        !world.resident.wakes(&tickers_only()),
+        "a ticker without a price does not wake"
+    );
+
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .tickers
+        .get_mut(SYMBOL)
+        .unwrap()
+        .last = 60_000.0;
+    assert!(world.resident.wakes(&tickers_only()));
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    assert!(
+        !world.resident.wakes(&tickers_only()),
+        "once priced, tickers stop waking it"
+    );
 }

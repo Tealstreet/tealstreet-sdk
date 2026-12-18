@@ -1686,20 +1686,32 @@ the policy the web page runs) on a DELEGATED account's algo thread, over the sam
 Its book is the CLI gate's (`cli_gate::read_store_book`): the store alone, every resting opening
 reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
 
-- **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP=1`, a client delivered
-  the account's policy (`AlgoInput::RiskPolicy`, highest revision kept), the account is DELEGATED
-  now, and no client holds it live. Each send rechecks, so a client that attaches mid-round stops
-  the round. No client advertises standing down yet (TEAL-838), so a held account is the client's.
+- **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP=1` (read once per
+  process), a client delivered the account's policy (`AlgoInput::RiskPolicy`, highest revision
+  kept; a newer one also replaces the trader's exclusions and merges its ownership record), the
+  resident key can still sign (`ResidentCopy::available`, false on a poisoned lock), the account's
+  disposal has not begun, and no client holds it live. Each send rechecks, so a client that
+  attaches mid-round ends the round. No client advertises standing down yet (TEAL-838), so a held
+  account is the client's. It never takes the TEAL-648 lease.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
-  amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed.
-- **Not yet.** Nothing on the socket sends `RiskPolicy` (its client message is TEAL-656), so the
-  maintainer is inert in production. Also pending: `risk.*` events (warnings go to the journal),
-  sizing automated openings, the auto stop caller-id tag, writing ownership back to the TEAL-648
-  record, and running chases/TWAPs in the book.
+  amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. A journal
+  line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
+  `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
+  backs off); anything else, an unreadable placement answer included, may rest.
+- **Off until its prerequisites land.** Never set `TEALSTREET_RESIDENT_AUTO_STOP=1` before all of:
+  the policy delivery (TEAL-656; until then nothing sends `RiskPolicy` and the maintainer is
+  inert), the auto stop caller-id tag (without an idempotence key, a store frame more than 10 s
+  behind an unknown placement makes a duplicate stop), clients standing down (TEAL-838) and the
+  resident's stops recorded in the TEAL-648 ownership record.
+- **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
+  chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
+  `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
+  read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
+  thread; that cost is unmeasured.
 
 ## Multi-node (fe7lgm; post-cutover design, not implemented)
 

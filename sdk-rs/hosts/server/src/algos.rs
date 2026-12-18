@@ -1702,7 +1702,9 @@ pub(crate) async fn run_with_identity(
             }
         });
     }
-    // TEAL-835: the resident's Auto SL maintainer, on its own task like the recount.
+    // TEAL-835: the resident's Auto SL maintainer, on its own task like the recount. It stops
+    // writing the moment disposal begins, not when the scope ends after the shutdown pump.
+    let resident_stopped = Rc::new(Cell::new(false));
     let resident_auto_stop = auto_stop.map(|gate| {
         let (tx, rx) = mpsc::unbounded_channel();
         let (held, reach) = (port.clone(), port.clone());
@@ -1715,6 +1717,7 @@ pub(crate) async fn run_with_identity(
             Box::new(move |frame| {
                 (reach.broadcast)(Some(frame));
             }),
+            resident_stopped.clone(),
         );
         cx.spawn(resident.run(rx));
         tx
@@ -2157,6 +2160,8 @@ pub(crate) async fn run_with_identity(
             },
         }
     };
+    resident_stopped.set(true);
+    tell_resident(crate::resident_auto_stop::Input::Stop);
     if let Some(tap) = &tap {
         tap.end();
     }

@@ -2910,14 +2910,14 @@ impl Registry {
                     held.clone(),
                 )
             });
-        // A weak signer here too: whether the account is still DELEGATED, read at each write.
+        // A weak signer here too: whether the resident key can still sign, read at each write.
         let algo_auto_stop = (!public_only && crate::resident_auto_stop::enabled()).then(|| {
             let signing = Arc::downgrade(&signing);
             crate::resident_auto_stop::Gate {
                 delegated: Arc::new(move || {
                     signing
                         .upgrade()
-                        .is_some_and(|signing| signing.resident().is_some())
+                        .is_some_and(|signing| signing.resident_available())
                 }),
             }
         });

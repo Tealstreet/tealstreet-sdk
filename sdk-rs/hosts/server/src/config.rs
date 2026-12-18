@@ -163,7 +163,7 @@ fn release_label(value: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResidentLimits, parse_delegated_order_frames, release_label};
+    use super::{ResidentLimits, parse_delegated_order_frames, parse_switch, release_label};
 
     #[test]
     fn resident_limits_use_defaults_or_strict_positive_overrides() {
@@ -211,6 +211,25 @@ mod tests {
         }
         for value in ["true", "false", "on", "off", " 1", "1 ", "2"] {
             assert!(parse_delegated_order_frames(Some(value)).is_err());
+        }
+    }
+
+    #[test]
+    fn resident_auto_stop_is_default_off_and_strict() {
+        const NAME: &str = "TEALSTREET_RESIDENT_AUTO_STOP";
+        for (value, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("1"), true),
+        ] {
+            assert_eq!(parse_switch(NAME, value), Ok(expected), "{value:?}");
+        }
+        for value in ["true", "on", " 1", "2"] {
+            assert_eq!(
+                parse_switch(NAME, Some(value)),
+                Err(format!("{NAME} must be 0 or 1"))
+            );
         }
     }
 

@@ -8,25 +8,26 @@
 //! DELEGATED, and no client holds it live. No client stands down yet (TEAL-838), so an attached
 //! client stays the writer and the resident yields the moment one attaches (§15.1).
 
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use safe_cex_algos::{AccountPort, AlgoStore, amend_command, cancel_command, executor};
+use safe_cex_algos::{AccountPort, AlgoStore, Change, amend_command, cancel_command, executor};
 use safe_cex_enforced_risk::cli_gate::read_store_book;
 use safe_cex_enforced_risk::host::maintainer::{
     Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
     StoreView,
 };
 use safe_cex_enforced_risk::host::state::{AutoStopState, HostPosition};
-use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade};
+use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade, ticker_last};
 use safe_cex_enforced_risk::settings::{
     PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
 use safe_cex_engine::engine::Command;
-use safe_cex_engine::error::Outcome;
+use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -74,6 +75,8 @@ pub enum Input {
     Deliver(Box<Delivery>),
     /// A socket joined: holders changed.
     Joined,
+    /// The account is being disposed: write nothing more.
+    Stop,
 }
 
 /// What the account lends its maintainer.
@@ -83,9 +86,23 @@ pub struct Gate {
     pub delegated: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-/// The box flag, read once per account.
+/// The box flag, read once per process (`Config::from_env` refuses a malformed value at startup).
 pub fn enabled() -> bool {
-    crate::config::resident_auto_stop_from_env().unwrap_or(false)
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::config::resident_auto_stop_from_env().unwrap_or(false))
+}
+
+/// TS mayHaveTakenEffect: a refusal the venue or the engine proved, with no order it kept, did
+/// nothing; anything else may rest.
+fn may_have_taken_effect(error: &VenueError) -> bool {
+    if error
+        .partial
+        .as_ref()
+        .is_some_and(|partial| !partial.order_ids.is_empty())
+    {
+        return true;
+    }
+    !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected))
 }
 
 /// The policy copy the resident keeps: the highest revision delivered.
@@ -109,14 +126,19 @@ impl Policy {
         }
     }
 
-    /// A newer delivery replaces the policy and the planned stops. The per-side state the
-    /// resident writes as it trades (frozen max loss, ownership) stays its own.
+    /// A newer delivery replaces the policy, the planned stops, the trader's exclusions and the
+    /// frozen max loss, and its ownership record merges under the resident's own. Only a client
+    /// that holds the account delivers, and while one does it is the writer: its freeze is the
+    /// one for the trade now open, which the resident may not have seen start.
     fn take(&mut self, delivery: &Delivery) -> bool {
         if delivery.revision <= self.revision {
             return false;
         }
         self.revision = delivery.revision;
         self.state.mode = with_enforced_risk_defaults(&delivery.mode);
+        self.state.set_frozen_max_loss(&delivery.frozen);
+        self.state.set_auto_stop_excluded(&delivery.excluded);
+        self.state.set_stored_owned(&delivery.owned);
         self.planned = delivery.planned_stops.clone();
         true
     }
@@ -237,6 +259,8 @@ pub(crate) struct Resident {
     held_live: Box<dyn Fn() -> bool>,
     /// Sends a frame to every live holder.
     broadcast: Box<dyn Fn(String)>,
+    /// Set by the algo host when the account's disposal begins.
+    stopped: Rc<Cell<bool>>,
     /// Taken out for the length of a round; see `delivered`.
     policy: Option<Policy>,
     /// A client delivered the policy: the writer gate, read while a round holds `policy`.
@@ -244,6 +268,9 @@ pub(crate) struct Resident {
     maintainer: MaintainerState,
     /// Venue key `k` -> when its recheck is due (epoch ms).
     rechecks: BTreeMap<String, f64>,
+    /// Symbols holding a position that had no positive price at the last round: the ticker that
+    /// first prices one wakes the maintainer, which otherwise ignores tickers.
+    unpriced: BTreeSet<String>,
     writer: Writer,
 }
 
@@ -255,6 +282,7 @@ impl Resident {
         gate: Gate,
         held_live: Box<dyn Fn() -> bool>,
         broadcast: Box<dyn Fn(String)>,
+        stopped: Rc<Cell<bool>>,
     ) -> Self {
         Resident {
             port,
@@ -263,17 +291,19 @@ impl Resident {
             gate,
             held_live,
             broadcast,
+            stopped,
             policy: None,
             delivered: false,
             maintainer: MaintainerState::default(),
             rechecks: BTreeMap::new(),
+            unpriced: BTreeSet::new(),
             writer: Writer::Client,
         }
     }
 
     /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
     fn writer_now(&self) -> Writer {
-        if self.delivered && (self.gate.delegated)() && !(self.held_live)() {
+        if !self.stopped.get() && self.delivered && (self.gate.delegated)() && !(self.held_live)() {
             Writer::Resident
         } else {
             Writer::Client
@@ -321,8 +351,7 @@ impl Resident {
             let mut woken = tokio::select! {
                 change = changes.recv() => {
                     let Some(change) = change else { return };
-                    // tickers alone move no stop
-                    change.orders || change.positions || change.resync
+                    self.wakes(&change)
                 }
                 input = inputs.recv() => match input {
                     None => return,
@@ -331,6 +360,7 @@ impl Resident {
                         true
                     }
                     Some(Input::Joined) => false,
+                    Some(Input::Stop) => return,
                 },
                 () = tokio::time::sleep(wait) => {
                     let now = executor::now_ms();
@@ -341,9 +371,22 @@ impl Resident {
             };
             // one round for everything already queued: it reads the store as it is now
             while let Ok(change) = changes.try_recv() {
-                woken |= change.orders || change.positions || change.resync;
+                woken |= self.wakes(&change);
             }
             self.round(woken).await;
+        }
+    }
+
+    /// Rows wake the maintainer; tickers only once they first price a held symbol.
+    fn wakes(&self, change: &Change) -> bool {
+        if change.orders || change.positions || change.resync {
+            return true;
+        }
+        change.tickers && {
+            let store = self.port.store();
+            self.unpriced
+                .iter()
+                .any(|symbol| ticker_last(&store, symbol).is_some())
         }
     }
 
@@ -374,6 +417,15 @@ impl Resident {
     /// applies, one venue write at a time.
     async fn maintain(&mut self, policy: &mut Policy) {
         let now = executor::now_ms();
+        self.unpriced = {
+            let store = self.port.store();
+            store
+                .positions
+                .iter()
+                .filter(|p| p.contracts != 0.0 && ticker_last(&store, &p.symbol).is_none())
+                .map(|p| p.symbol.clone())
+                .collect()
+        };
         let all = self.snapshot(policy, None, now);
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
@@ -478,46 +530,64 @@ impl Resident {
         }
         let capabilities = self.port.capabilities();
         let id = self.port.next_command_id();
-        let command = match action {
+        let placement = matches!(action, Action::PlaceStop { .. });
+        let (kind, command) = match action {
             Action::Amend {
                 order,
                 price,
                 amount,
-            } => amend_command(
-                &capabilities,
-                id,
-                order.id.clone(),
-                order.symbol.clone(),
-                price,
-                amount,
+            } => (
+                "amend",
+                amend_command(
+                    &capabilities,
+                    id,
+                    order.id.clone(),
+                    order.symbol.clone(),
+                    price,
+                    amount,
+                ),
             ),
             Action::PlaceStop {
                 symbol,
                 side,
                 price,
                 amount,
-            } => Command::PlaceOrders {
-                command: id,
-                orders: vec![stop_order(&symbol, side, price, amount)],
-            },
-            Action::Cancel { orders } => cancel_command(
-                &capabilities,
-                id,
-                orders
-                    .iter()
-                    .map(|order| CancelOrderRef {
-                        id: order.id.clone(),
-                        symbol: order.symbol.clone(),
-                    })
-                    .collect(),
+            } => (
+                "place",
+                Command::PlaceOrders {
+                    command: id,
+                    orders: vec![stop_order(&symbol, side, price, amount)],
+                },
+            ),
+            Action::Cancel { orders } => (
+                "cancel",
+                cancel_command(
+                    &capabilities,
+                    id,
+                    orders
+                        .iter()
+                        .map(|order| CancelOrderRef {
+                            id: order.id.clone(),
+                            symbol: order.symbol.clone(),
+                        })
+                        .collect(),
+                ),
             ),
         };
+        // the order audit line that follows is this write's: it names the account, not the writer
+        crate::state::Log::info(&format!("{}: resident auto stop {kind}", self.account));
         match self.port.command(command).await {
-            Ok(reply) => SendResult::Done {
-                ids: serde_json::from_str::<Vec<String>>(&reply).unwrap_or_default(),
+            Ok(reply) if placement => match serde_json::from_str::<Vec<String>>(&reply) {
+                Ok(ids) => SendResult::Done { ids },
+                // a placement whose ids cannot be read may rest
+                Err(_) => SendResult::Failed {
+                    message: "the placement's answer could not be read".into(),
+                    may_have_taken_effect: true,
+                },
             },
+            Ok(_) => SendResult::Done { ids: Vec::new() },
             Err(error) => SendResult::Failed {
-                may_have_taken_effect: error.outcome != Some(Outcome::NotSent),
+                may_have_taken_effect: may_have_taken_effect(&error),
                 message: error.message,
             },
         }
