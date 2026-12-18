@@ -82,9 +82,16 @@ pub enum Input {
 /// What the account lends its maintainer.
 #[derive(Clone)]
 pub struct Gate {
-    /// Whether the account is DELEGATED now: a Cosigned choice moves it off the resident (§15.2).
-    pub delegated: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether this account may still write as the resident: it is DELEGATED now (a Cosigned
+    /// choice moves it off the resident, §15.2) and not yet retired by the registry.
+    pub may_write: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Holds the resident signer for one write, from before it is queued until it settles, so a
+    /// return to COSIGNED waits for it rather than the browser signing it. None: may not write.
+    pub hold: Arc<dyn Fn() -> Option<WriteHold> + Send + Sync>,
 }
+
+/// Keeps the account's signer on the resident key while it lives.
+pub type WriteHold = Box<dyn std::any::Any>;
 
 /// The box flag, read once per process (`Config::from_env` refuses a malformed value at startup).
 pub fn enabled() -> bool {
@@ -220,14 +227,18 @@ fn side_name(side: PositionSide) -> &'static str {
 
 /// TS createStopLossOrder for an auto stop: reduce-only, triggered at `price`, good till
 /// cancelled; `amount` 0 is a Full stop.
+fn engine_side(side: OrderSide) -> engine::OrderSide {
+    match side {
+        OrderSide::Buy => engine::OrderSide::Buy,
+        OrderSide::Sell => engine::OrderSide::Sell,
+    }
+}
+
 fn stop_order(symbol: &str, side: OrderSide, price: f64, amount: f64) -> PlaceOrderOpts {
     PlaceOrderOpts {
         symbol: symbol.to_owned(),
         kind: engine::OrderType::StopLoss,
-        side: match side {
-            OrderSide::Buy => engine::OrderSide::Buy,
-            OrderSide::Sell => engine::OrderSide::Sell,
-        },
+        side: engine_side(side),
         amount,
         price: Some(price),
         trigger_price: Some(price),
@@ -272,6 +283,33 @@ pub(crate) struct Resident {
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
     writer: Writer,
+    /// Read by `run`, and by `send` so a delivery queued during a round ends that round.
+    inputs: Option<mpsc::UnboundedReceiver<Input>>,
+    /// Deliveries taken during a round, applied before the next.
+    queued: Vec<Delivery>,
+    /// Placements whose answer left them possibly resting, by `symbol\0side`.
+    unresolved: BTreeMap<String, Unresolved>,
+}
+
+/// A placement that may rest: its side places nothing more until the store shows a stop of that
+/// side that was not there when it was sent. Its hold never lapses on time: the engine's own
+/// uncertain-placement fence admits enforced reduce-only orders, so it cannot stand in.
+struct Unresolved {
+    symbol: String,
+    side: engine::OrderSide,
+    before: BTreeSet<String>,
+}
+
+impl Unresolved {
+    fn shown(&self, store: &AlgoStore) -> bool {
+        store.orders.iter().any(|order| {
+            order.symbol == self.symbol
+                && order.side == self.side
+                && order.reduce_only
+                && order.kind == engine::OrderType::StopLoss
+                && !self.before.contains(&order.id)
+        })
+    }
 }
 
 impl Resident {
@@ -298,12 +336,15 @@ impl Resident {
             rechecks: BTreeMap::new(),
             unpriced: BTreeSet::new(),
             writer: Writer::Client,
+            inputs: None,
+            queued: Vec::new(),
+            unresolved: BTreeMap::new(),
         }
     }
 
     /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
     fn writer_now(&self) -> Writer {
-        if !self.stopped.get() && self.delivered && (self.gate.delegated)() && !(self.held_live)() {
+        if !self.stopped.get() && self.delivered && (self.gate.may_write)() && !(self.held_live)() {
             Writer::Resident
         } else {
             Writer::Client
@@ -333,8 +374,9 @@ impl Resident {
         ));
     }
 
-    pub(crate) async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input>) {
+    pub(crate) async fn run(mut self, inputs: mpsc::UnboundedReceiver<Input>) {
         let mut changes = self.port.subscribe();
+        self.inputs = Some(inputs);
         loop {
             let now = executor::now_ms();
             let due = self
@@ -347,6 +389,9 @@ impl Resident {
             } else {
                 IDLE_CHECK
             };
+            let Some(mut inputs) = self.inputs.take() else {
+                return;
+            };
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
                 change = changes.recv() => {
@@ -355,12 +400,7 @@ impl Resident {
                 }
                 input = inputs.recv() => match input {
                     None => return,
-                    Some(Input::Deliver(delivery)) => {
-                        self.deliver(&delivery);
-                        true
-                    }
-                    Some(Input::Joined) => false,
-                    Some(Input::Stop) => return,
+                    Some(input) => self.take_input(input),
                 },
                 () = tokio::time::sleep(wait) => {
                     let now = executor::now_ms();
@@ -369,12 +409,62 @@ impl Resident {
                     self.rechecks.len() < before
                 }
             };
+            self.inputs = Some(inputs);
             // one round for everything already queued: it reads the store as it is now
             while let Ok(change) = changes.try_recv() {
                 woken |= self.wakes(&change);
             }
-            self.round(woken).await;
+            woken |= self.take_inputs();
+            // a delivery taken mid-round ended that round: maintain again on the newest policy
+            loop {
+                if self.stopped.get() {
+                    return;
+                }
+                let delivered = self.apply_queued();
+                self.round(woken || delivered).await;
+                if self.queued.is_empty() {
+                    break;
+                }
+                woken = true;
+            }
         }
+    }
+
+    /// Queues a delivery (true) or ends writes on a stop.
+    fn take_input(&mut self, input: Input) -> bool {
+        match input {
+            Input::Deliver(delivery) => {
+                self.queued.push(*delivery);
+                true
+            }
+            Input::Joined => false,
+            Input::Stop => {
+                self.stopped.set(true);
+                false
+            }
+        }
+    }
+
+    /// Takes every input already waiting; true while a delivery is queued.
+    fn take_inputs(&mut self) -> bool {
+        let mut taken = Vec::new();
+        if let Some(inputs) = &mut self.inputs {
+            while let Ok(input) = inputs.try_recv() {
+                taken.push(input);
+            }
+        }
+        for input in taken {
+            self.take_input(input);
+        }
+        !self.queued.is_empty()
+    }
+
+    fn apply_queued(&mut self) -> bool {
+        let queued = std::mem::take(&mut self.queued);
+        for delivery in &queued {
+            self.deliver(delivery);
+        }
+        !queued.is_empty()
     }
 
     /// Rows wake the maintainer; tickers only once they first price a held symbol.
@@ -393,6 +483,7 @@ impl Resident {
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
+        self.settle_unresolved();
         let writer = self.writer_now();
         let became = writer == Writer::Resident && self.writer != Writer::Resident;
         self.advertise(writer);
@@ -407,6 +498,16 @@ impl Resident {
         policy.state.take_owned_changes();
         policy.state.take_ownership_reads();
         self.policy = Some(policy);
+    }
+
+    /// Drops the holds whose stop the store now shows.
+    fn settle_unresolved(&mut self) {
+        if self.unresolved.is_empty() {
+            return;
+        }
+        let store = self.port.store();
+        self.unresolved
+            .retain(|_, placement| !placement.shown(&store));
     }
 
     fn snapshot(&self, policy: &Policy, symbol: Option<&str>, at: f64) -> Snapshot {
@@ -524,13 +625,50 @@ impl Resident {
         }
     }
 
-    async fn send(&self, action: Action) -> SendResult {
-        if self.writer_now() != Writer::Resident {
+    async fn send(&mut self, action: Action) -> SendResult {
+        // a newer delivery or a stop that arrived during this round ends it before it writes
+        if self.take_inputs() || self.writer_now() != Writer::Resident {
             return SendResult::AccountChanged;
         }
+        let Some(_hold) = (self.gate.hold)() else {
+            return SendResult::AccountChanged;
+        };
+        let placement = match &action {
+            Action::PlaceStop { symbol, side, .. } => {
+                let side = engine_side(*side);
+                let key = format!("{symbol}\0{side:?}");
+                self.settle_unresolved();
+                if self.unresolved.contains_key(&key) {
+                    crate::state::Log::warn(&format!(
+                        "{}: resident auto stop: an earlier {symbol} stop may rest; not placing another",
+                        self.account
+                    ));
+                    return SendResult::Failed {
+                        message: "an earlier stop on this side may rest".into(),
+                        may_have_taken_effect: true,
+                    };
+                }
+                let before = self
+                    .port
+                    .store()
+                    .orders
+                    .iter()
+                    .filter(|order| order.symbol == *symbol)
+                    .map(|order| order.id.clone())
+                    .collect();
+                Some((
+                    key,
+                    Unresolved {
+                        symbol: symbol.clone(),
+                        side,
+                        before,
+                    },
+                ))
+            }
+            _ => None,
+        };
         let capabilities = self.port.capabilities();
         let id = self.port.next_command_id();
-        let placement = matches!(action, Action::PlaceStop { .. });
         let (kind, command) = match action {
             Action::Amend {
                 order,
@@ -576,8 +714,8 @@ impl Resident {
         };
         // the order audit line that follows is this write's: it names the account, not the writer
         crate::state::Log::info(&format!("{}: resident auto stop {kind}", self.account));
-        match self.port.command(command).await {
-            Ok(reply) if placement => match serde_json::from_str::<Vec<String>>(&reply) {
+        let result = match self.port.command(command).await {
+            Ok(reply) if placement.is_some() => match serde_json::from_str::<Vec<String>>(&reply) {
                 Ok(ids) => SendResult::Done { ids },
                 // a placement whose ids cannot be read may rest
                 Err(_) => SendResult::Failed {
@@ -590,10 +728,21 @@ impl Resident {
                 may_have_taken_effect: may_have_taken_effect(&error),
                 message: error.message,
             },
+        };
+        if let (
+            Some((key, unresolved)),
+            SendResult::Failed {
+                may_have_taken_effect: true,
+                ..
+            },
+        ) = (placement, &result)
+        {
+            self.unresolved.insert(key, unresolved);
         }
+        result
     }
 }
 
 #[cfg(test)]
 #[path = "resident_auto_stop_tests.rs"]
-mod tests;
+pub(crate) mod tests;

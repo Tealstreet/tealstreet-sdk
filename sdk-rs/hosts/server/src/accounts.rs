@@ -1048,23 +1048,40 @@ impl Account {
 
 /// How an account's algo host reaches its sockets, without a cycle back to it.
 /// TEAL-835: the resident Auto SL gate a private account's algo host gets while the box flag is
-/// on. It holds the signer weakly, so it never extends the key owner's life, and reads at each
-/// write whether the resident key can still sign: false once COSIGNED, revoked or wiped.
+/// on. It holds the signer and account weakly, so it never extends either's life, and reads at
+/// each write whether this account is still published (its holders not yet disposed) and the
+/// resident key can still sign: false once retired, COSIGNED, revoked or wiped. Retirement is
+/// read from the holders, not the algo host's `Dispose`, which arrives later; a settings
+/// successor sharing the key keeps it signing, so the key alone cannot fence the old account.
 pub(crate) fn resident_auto_stop_gate(
     enabled: bool,
     public_only: bool,
     signing: &Arc<AccountSigner>,
+    owner: &Arc<Mutex<Option<std::sync::Weak<Account>>>>,
 ) -> Option<crate::resident_auto_stop::Gate> {
     if !enabled || public_only {
         return None;
     }
-    let signing = Arc::downgrade(signing);
+    let (signing, owner) = (Arc::downgrade(signing), owner.clone());
+    let published = Arc::new(move || {
+        let current = owner
+            .lock()
+            .ok()
+            .and_then(|owner| owner.as_ref().and_then(std::sync::Weak::upgrade))
+            .is_some_and(|account| {
+                account
+                    .holders
+                    .lock()
+                    .is_ok_and(|holders| !holders.disposed)
+            });
+        current.then(|| signing.upgrade()).flatten()
+    });
+    let held = published.clone();
     Some(crate::resident_auto_stop::Gate {
-        delegated: Arc::new(move || {
-            signing
-                .upgrade()
-                .is_some_and(|signing| signing.resident_available())
+        may_write: Arc::new(move || {
+            published().is_some_and(|signing| signing.resident_available())
         }),
+        hold: Arc::new(move || held().and_then(|signing| signing.hold_resident())),
     })
 }
 
@@ -2931,8 +2948,12 @@ impl Registry {
                     held.clone(),
                 )
             });
-        let algo_auto_stop =
-            resident_auto_stop_gate(crate::resident_auto_stop::enabled(), public_only, &signing);
+        let algo_auto_stop = resident_auto_stop_gate(
+            crate::resident_auto_stop::enabled(),
+            public_only,
+            &signing,
+            &algo_owner,
+        );
         let (algos, algo_inbox) = if public_only {
             (None, None)
         } else {

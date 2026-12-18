@@ -172,8 +172,28 @@ struct World {
 }
 
 fn world() -> World {
-    let venue = venue();
     let delegated = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut world = world_gated(Gate {
+        may_write: {
+            let delegated = delegated.clone();
+            Arc::new(move || delegated.load(std::sync::atomic::Ordering::SeqCst))
+        },
+        hold: {
+            let delegated = delegated.clone();
+            Arc::new(move || {
+                delegated
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .then(|| Box::new(()) as WriteHold)
+            })
+        },
+    });
+    world.delegated = delegated;
+    world
+}
+
+/// The fixture under a caller's gate, so registry tests can drive a real account's gate.
+fn world_gated(gate: Gate) -> World {
+    let venue = venue();
     let held = Rc::new(Cell::new(false));
     let frames = Rc::new(RefCell::new(Vec::new()));
     let stopped = Rc::new(Cell::new(false));
@@ -181,12 +201,7 @@ fn world() -> World {
         venue.clone(),
         ACCOUNT,
         "user-1",
-        Gate {
-            delegated: {
-                let delegated = delegated.clone();
-                Arc::new(move || delegated.load(std::sync::atomic::Ordering::SeqCst))
-            },
-        },
+        gate,
         {
             let held = held.clone();
             Box::new(move || held.get())
@@ -204,11 +219,20 @@ fn world() -> World {
     World {
         venue,
         resident,
-        delegated,
+        delegated: Arc::default(),
         held,
         stopped,
         frames,
     }
+}
+
+/// How many stops a resident under `gate` places for the fixture's long once a policy arrives
+/// and no client holds the account.
+pub(crate) async fn placements_under(gate: Gate) -> usize {
+    let mut world = world_gated(gate);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    world.venue.sent.borrow().len()
 }
 
 impl World {
@@ -426,6 +450,34 @@ async fn a_newer_delivery_applies_the_traders_exclusion() {
     );
 }
 
+// CodeRabbit r4972462420: the exclusion arrives in a newer revision while a client holds the
+// account; once the hold ends the resident still places nothing. Without the exclusion the same
+// release places the stop (`yields_while_a_client_holds_the_account`).
+#[tokio::test]
+async fn an_exclusion_delivered_while_a_client_holds_survives_the_release() {
+    let mut world = world();
+    let mut excluded = delivery(2, true);
+    excluded.excluded = json!({ ACCOUNT: { SYMBOL: { "long": true } } });
+    world.held.set(true);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    world.resident.deliver(&excluded);
+    world.resident.round(true).await;
+    world.held.set(false);
+    world.resident.round(false).await;
+    world.resident.round(true).await;
+    assert!(
+        world.venue.sent.borrow().is_empty(),
+        "{:?}",
+        world.venue.sent.borrow()
+    );
+    assert_eq!(
+        world.writers(),
+        vec![json!("resident")],
+        "it did become the writer"
+    );
+}
+
 // B-F3: disposal stops writes at once, mid-round included.
 #[tokio::test]
 async fn writes_nothing_once_disposal_begins() {
@@ -503,25 +555,39 @@ async fn run_maintains_on_a_delivery_and_ends_on_stop() {
     assert_eq!(sent.sent.borrow().len(), 1);
 }
 
-// CodeRabbit: a trade the resident did not see start uses the freeze the client delivered for it.
-#[test]
-fn a_newer_delivery_replaces_the_frozen_max_loss() {
-    let mut world = world();
-    let mut first = delivery(1, true);
-    first.frozen = json!({ ACCOUNT: { SYMBOL: { "long": { "kind": "amount", "value": 100 } } } });
-    let mut second = delivery(2, true);
-    second.frozen = json!({ ACCOUNT: { SYMBOL: { "long": { "kind": "amount", "value": 50 } } } });
-    world.resident.deliver(&first);
-    world.resident.deliver(&second);
-    let frozen = world
-        .resident
-        .policy
-        .as_ref()
-        .unwrap()
-        .state
-        .frozen()
-        .clone();
-    assert_eq!(frozen, second.frozen);
+// CodeRabbit, Codex: a trade the resident did not see start is priced with the freeze the client
+// delivered for it, not the one an earlier revision carried.
+#[tokio::test]
+async fn a_newer_delivery_replaces_the_frozen_max_loss() {
+    let frozen = |revision, value: f64| {
+        let mut delivery = delivery(revision, true);
+        delivery.frozen = json!({ ACCOUNT: { SYMBOL: { "long": {
+            "value": value,
+            "from": { "kind": "amount", "value": 100 },
+        } } } });
+        delivery
+    };
+    async fn stop_price(deliveries: &[Delivery]) -> f64 {
+        let mut world = world();
+        for delivery in deliveries {
+            world.resident.deliver(delivery);
+        }
+        world.resident.round(true).await;
+        let placed = world.placed();
+        assert_eq!(placed.len(), 1, "{:?}", world.venue.sent.borrow());
+        placed[0].price.unwrap()
+    }
+    let unfrozen = stop_price(&[delivery(1, true)]).await;
+    let first = stop_price(&[frozen(1, 25.0)]).await;
+    let replaced = stop_price(&[frozen(1, 25.0), frozen(2, 60.0)]).await;
+    assert!(
+        first > unfrozen,
+        "a 25 freeze stops closer than the 100 max loss"
+    );
+    assert!(
+        unfrozen < replaced && replaced < first,
+        "{unfrozen} < {replaced} < {first}: the newer freeze prices the stop"
+    );
 }
 
 fn tickers_only() -> Change {
@@ -571,24 +637,121 @@ async fn the_ticker_that_first_prices_a_held_symbol_wakes_the_maintainer() {
     );
 }
 
-// review A (e): an unknown placement may rest, so the crate holds the side for its frame (a
-// recheck when the hold ends) and the next round does not place it again. The Unknown-vs-refusal
-// mapping itself is pinned by `only_a_proven_refusal_with_no_kept_order_took_no_effect`.
+/// The algo clock the test moves; tasks and sleeps stay tokio's.
+struct Clock(Cell<f64>);
+
+impl executor::Executor for Clock {
+    fn spawn(&self, task: executor::LocalFuture<()>) -> executor::TaskHandle {
+        executor::TaskHandle::new(tokio::task::spawn_local(task).abort_handle())
+    }
+    fn sleep(&self, ms: f64) -> executor::LocalFuture<()> {
+        Box::pin(tokio::time::sleep(Duration::from_secs_f64(
+            ms.max(0.0) / 1000.0,
+        )))
+    }
+    fn monotonic_ms(&self) -> f64 {
+        self.0.get()
+    }
+    fn now_ms(&self) -> f64 {
+        self.0.get()
+    }
+}
+
+// review A (e), Codex 1: an unknown placement may rest, so its side never places again, past
+// the crate's 10 s frame hold too, until the store shows the stop. A refusal's backoff, run over
+// the same clock, does place again: the control that the clock moved past the hold.
 #[tokio::test]
-async fn an_unknown_placement_is_held_for_its_frame_not_resent() {
-    let mut world = world();
-    *world.venue.answer.borrow_mut() =
-        Some(Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[]))));
-    world.resident.deliver(&delivery(1, true));
-    world.resident.round(true).await;
-    world.resident.round(true).await;
+async fn an_unknown_placement_is_never_placed_again_until_its_stop_shows() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let answered = |outcome| {
+        let mut world = world();
+        *world.venue.answer.borrow_mut() =
+            Some(Box::new(move |_| Err(refusal(Some(outcome), &[]))));
+        world.resident.deliver(&delivery(1, true));
+        world
+    };
+    let mut refused = answered(Outcome::Rejected);
+    let mut unknown = answered(Outcome::Unknown);
+    refused.resident.round(true).await;
+    unknown.resident.round(true).await;
+    clock.0.set(1_200_000.0);
+    refused.resident.round(true).await;
+    unknown.resident.round(true).await;
+    assert_eq!(refused.placed().len(), 2, "control: past its backoff");
     assert_eq!(
-        world.placed().len(),
+        unknown.placed().len(),
         1,
         "an unknown placement is never re-sent"
     );
-    assert!(
-        !world.resident.rechecks.is_empty(),
-        "the frame wait ends in a recheck"
+
+    // the stop it may have placed shows: the hold ends and the maintainer reads that row
+    unknown.venue.store.borrow_mut().orders.push({
+        let mut stop = CancelOrderRef {
+            id: "late".into(),
+            symbol: SYMBOL.into(),
+        }
+        .limit_stand_in();
+        stop.kind = engine::OrderType::StopLoss;
+        stop.side = engine::OrderSide::Sell;
+        stop.reduce_only = true;
+        stop
+    });
+    unknown.resident.round(true).await;
+    assert!(unknown.resident.unresolved.is_empty());
+    set_current(previous);
+}
+
+// Codex 3: a delivery queued while a round awaits the venue ends that round before its next
+// write, and the next round runs on it.
+#[tokio::test]
+async fn a_delivery_queued_mid_round_ends_the_round_before_its_next_write() {
+    let mut world = world();
+    with_two_own_stops(&world);
+    let (tx, rx) = mpsc::unbounded_channel();
+    world.resident.inputs = Some(rx);
+    let mut excluded = delivery(2, true);
+    excluded.excluded = json!({ ACCOUNT: { SYMBOL: { "long": true } } });
+    let newer = std::cell::Cell::new(Some(excluded));
+    *world.venue.after_send.borrow_mut() = Some(Box::new(move || {
+        if let Some(delivery) = newer.take() {
+            tx.send(Input::Deliver(Box::new(delivery))).unwrap();
+        }
+    }));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(
+        world.venue.sent.borrow().len(),
+        1,
+        "the round that saw a newer delivery stops"
     );
+    assert!(world.resident.apply_queued());
+    assert_eq!(world.resident.policy.as_ref().unwrap().revision, 2);
+}
+
+// Codex 3: an idle resident takes every queued delivery before it maintains, so an exclusion
+// queued behind the first delivery is in force for the first round.
+#[tokio::test]
+async fn run_takes_every_queued_delivery_before_it_maintains() {
+    let world = world();
+    let venue = world.venue.clone();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut excluded = delivery(2, true);
+    excluded.excluded = json!({ ACCOUNT: { SYMBOL: { "long": true } } });
+    tx.send(Input::Deliver(Box::new(delivery(1, true))))
+        .unwrap();
+    tx.send(Input::Deliver(Box::new(excluded))).unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let task = tokio::task::spawn_local(world.resident.run(rx));
+            // a single delivery is maintained within a few polls (`run_maintains_on_a_delivery_and_ends_on_stop`)
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            tx.send(Input::Stop).unwrap();
+            task.await.unwrap();
+        })
+        .await;
+    assert!(venue.sent.borrow().is_empty(), "{:?}", venue.sent.borrow());
 }

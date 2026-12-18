@@ -2505,3 +2505,144 @@ async fn delegated_resident_capacity_refuses_publication_without_evicting_live_a
         })
         .await;
 }
+
+fn auto_stop_gate(account: &Arc<Account>) -> crate::resident_auto_stop::Gate {
+    *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(account));
+    resident_auto_stop_gate(true, false, &account.signing, &account.algo_owner).unwrap()
+}
+
+/// TEAL-835: the resident Auto SL gate follows the box flag, the resident key and publication,
+/// and holds the signer and account weakly.
+#[tokio::test(start_paused = true)]
+async fn resident_auto_stop_gate_follows_the_flag_the_resident_key_and_publication() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            let gate = |enabled, public_only| {
+                resident_auto_stop_gate(enabled, public_only, &account.signing, &account.algo_owner)
+            };
+            assert!(gate(false, false).is_none(), "the flag off builds no gate");
+            assert!(gate(true, true).is_none(), "a public-only account has none");
+            let (signers, accounts) = (
+                Arc::strong_count(&account.signing),
+                Arc::strong_count(&account),
+            );
+            let delegated = auto_stop_gate(&account);
+            assert_eq!(
+                (
+                    Arc::strong_count(&account.signing),
+                    Arc::strong_count(&account)
+                ),
+                (signers, accounts),
+                "held weakly"
+            );
+            assert!((delegated.may_write)());
+            let unpublished =
+                resident_auto_stop_gate(true, false, &account.signing, &Arc::default()).unwrap();
+            assert!(
+                !(unpublished.may_write)(),
+                "never before its account is published"
+            );
+
+            // a COSIGNED account has no resident key
+            let (cosigned, _inbox) = testing::account_on(
+                testing::HeldLoad {
+                    placed: Arc::default(),
+                    load_after_ms: None,
+                    ticker: false,
+                },
+                ("B", "synthetic-main", "bybit"),
+                Some(SignerLink::new(0, Arc::new(|_| false))),
+                "fingerprint".into(),
+                Arc::new(crate::algos::Running::new(registry.algos_ended.clone())),
+            );
+            assert!(!(auto_stop_gate(&cosigned).may_write)());
+            registry.dispose(&account, Disposal::PageDisposed);
+            assert!(!(delegated.may_write)());
+        })
+        .await;
+}
+
+/// TEAL-835 (CodeRabbit r4972466793): a settings rebuild retires the old account while its
+/// successor keeps the shared resident key signing. The old algo host reads its `Dispose` only
+/// later; until then its resident must write nothing, so the fence is the retirement itself.
+#[tokio::test(start_paused = true)]
+async fn a_retired_resident_writes_nothing_before_its_dispose_arrives() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, mut inbox) = resident(&registry, "A");
+            let resident = account.delegated().as_ref().unwrap().clone();
+            let provider = resident.provider();
+            let gate = auto_stop_gate(&account);
+            assert_eq!(
+                crate::resident_auto_stop::tests::placements_under(gate.clone()).await,
+                1,
+                "control: the published resident places its stop"
+            );
+
+            let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
+            let (mut successor, _successor_inbox) = testing::account_on(
+                testing::HeldLoad {
+                    placed: Arc::default(),
+                    load_after_ms: Some(0.),
+                    ticker: true,
+                },
+                ("A", &account.name, &account.venue),
+                None,
+                "changed-settings".into(),
+                running,
+            );
+            let inner = Arc::get_mut(&mut successor).unwrap();
+            inner.identity = account.identity.clone();
+            inner.public_only = false;
+            inner.signing.set_test_resident(resident);
+            testing::register(&registry, &successor);
+            registry.stop_for_new_settings(&account, Arc::new(|_| true), Disposal::SettingsChanged);
+
+            assert!(
+                inbox.try_recv().is_ok(),
+                "its Dispose is queued, not yet read"
+            );
+            assert_eq!(
+                provider.can_sign(&KeyRef("primary.signing".into()), Algorithm::HmacSha256),
+                Capability::Supported,
+                "the successor keeps the shared key signing"
+            );
+            assert_eq!(
+                crate::resident_auto_stop::tests::placements_under(gate).await,
+                0,
+                "the retired resident writes nothing"
+            );
+            assert!((auto_stop_gate(&successor).may_write)());
+            registry.dispose(&successor, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-835 (Codex 2): a resident Auto SL write holds the resident key from before it is queued
+/// until it settles, so a return to COSIGNED in place refuses Busy rather than the browser
+/// signing it; once the write settles the return is no longer held back.
+#[tokio::test(start_paused = true)]
+async fn a_return_to_cosigned_waits_for_a_resident_auto_stop_write() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            let gate = auto_stop_gate(&account);
+            let write = (gate.hold)().expect("the resident may write");
+            assert!(matches!(
+                account.signing.return_to_browser(7, Arc::new(|_| true)),
+                Err(crate::envelope::ModeTransitionRefusal::Busy)
+            ));
+            drop(write);
+            assert!(!matches!(
+                account.signing.return_to_browser(7, Arc::new(|_| true)),
+                Err(crate::envelope::ModeTransitionRefusal::Busy)
+            ));
+            registry.dispose(&account, Disposal::PageDisposed);
+            assert!((gate.hold)().is_none(), "no write once the key is gone");
+        })
+        .await;
+}

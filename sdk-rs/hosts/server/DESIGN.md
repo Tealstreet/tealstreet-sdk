@@ -1689,10 +1689,13 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP=1` (read once per
   process), a client delivered the account's policy (`AlgoInput::RiskPolicy`, highest revision
   kept; a newer one also replaces the trader's exclusions and merges its ownership record), the
-  resident key can still sign (`ResidentCopy::available`, false on a poisoned lock), the account's
-  disposal has not begun, and no client holds it live. Each send rechecks, so a client that
-  attaches mid-round ends the round. No client advertises standing down yet (TEAL-838), so a held
-  account is the client's. It never takes the TEAL-648 lease.
+  resident key can still sign (`ResidentCopy::available`, false on a poisoned lock), the account
+  is still the published one (its holders not disposed: a settings successor sharing the key
+  keeps it signing, and the old host reads its `Dispose` only later), the account's disposal has
+  not begun, and no client holds it live. Each send rechecks, so a client that attaches mid-round
+  ends the round, as does a delivery queued during it; queued deliveries are all applied before
+  the next round. No client advertises standing down yet (TEAL-838), so a held account is the
+  client's. It never takes the TEAL-648 lease.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
@@ -1701,11 +1704,18 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
-  backs off); anything else, an unreadable placement answer included, may rest.
+  backs off); anything else, an unreadable placement answer included, may rest. A placement that
+  may rest holds its side: the resident places nothing more there, past the maintainer's 10 s frame
+  hold too, until the store shows a reduce-only stop of that side that was not there when it was
+  sent. The engine's uncertain-placement fence cannot stand in, since it admits enforced
+  reduce-only orders; with no caller id, a stop that never shows leaves that side to the client.
+- **Signer hold.** Each write holds the resident key from before it is queued until it settles
+  (`AccountSigner::hold_resident`, the barrier a signature in flight uses), so an AGT-383 return
+  to COSIGNED in place refuses `mode_transition_busy` for that long rather than the browser
+  signing a resident write.
 - **Off until its prerequisites land.** Never set `TEALSTREET_RESIDENT_AUTO_STOP=1` before all of:
   the policy delivery (TEAL-656; until then nothing sends `RiskPolicy` and the maintainer is
-  inert), the auto stop caller-id tag (without an idempotence key, a store frame more than 10 s
-  behind an unknown placement makes a duplicate stop), clients standing down (TEAL-838) and the
+  inert), the auto stop caller-id tag, clients standing down (TEAL-838) and the
   resident's stops recorded in the TEAL-648 ownership record. Until then two writers can act on
   one side: the crate's `owns_auto_stop` claims every auto-stop-tagged order, so the resident may
   amend, cancel or consolidate a LOCAL page's or a parked tab's tagged stops, while that page reads
