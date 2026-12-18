@@ -783,6 +783,14 @@ pub enum AutoStopNoneReason {
 #[serde(rename_all = "camelCase")]
 pub struct AutoStopNone {
     pub reason: AutoStopNoneReason,
+    /// TS `minStopDistancePct`, from `autoStopOpening` on `noFit` only: the add floor alone kept
+    /// every whole lot out, as more fit without it (TEAL-844).
+    #[serde(
+        default,
+        rename = "minStopDistancePct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_stop_distance_percent: Option<f64>,
 }
 
 /// TS: EnforcedRiskAutoStopRefused, without the tag.
@@ -791,6 +799,15 @@ pub struct AutoStopNone {
 pub struct AutoStopRefused {
     pub price: f64,
     pub reason: Refusal,
+    /// TS `minStopDistancePct`, from `autoStopOpening` only: the trade is over its max loss at the
+    /// add floor's own price, and the smallest size fits without the floor (TEAL-844). The host
+    /// still decides the order at `price` on the real book; only a refusal there is the floor's.
+    #[serde(
+        default,
+        rename = "minStopDistancePct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_stop_distance_percent: Option<f64>,
 }
 
 /// TS: EnforcedRiskAutoStop.

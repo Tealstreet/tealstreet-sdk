@@ -150,17 +150,10 @@ mod tests {
         let (account, raw) = challenge();
         // TEAL-842: a page clock 600 ms behind refused every fresh challenge.
         assert!(account.prepare(&raw, NOW - 600, &[9; 32]).is_ok());
-        assert!(account.prepare(&raw, NOW - MAX_AHEAD_MS, &[9; 32]).is_ok());
-        assert!(
-            account
-                .prepare(&raw, NOW - MAX_AHEAD_MS - 1, &[9; 32])
-                .is_err()
-        );
-        assert!(account.prepare(&raw, NOW + MAX_AGE_MS, &[9; 32]).is_ok());
-        assert!(
-            account
-                .prepare(&raw, NOW + MAX_AGE_MS + 1, &[9; 32])
-                .is_err()
-        );
+        // Literal bounds, so a change to either constant has to change this test.
+        assert!(account.prepare(&raw, NOW - 5_000, &[9; 32]).is_ok());
+        assert!(account.prepare(&raw, NOW - 5_001, &[9; 32]).is_err());
+        assert!(account.prepare(&raw, NOW + 15_000, &[9; 32]).is_ok());
+        assert!(account.prepare(&raw, NOW + 15_001, &[9; 32]).is_err());
     }
 }

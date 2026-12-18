@@ -1347,3 +1347,245 @@ export class TickerState {
     }
   }
 }
+
+/** An ORDERS table's raw words, for comparing rows across frames; the section must already read. */
+function orderWords(buffer, section, count) {
+  const data = align8(section.offset + 4 + count * 20);
+  const native = data + count * ORDER_COLUMNS.length * 8;
+  const end = section.offset + section.length;
+  const revised = section.revision === 1;
+  // The native-unit tails `Frame.orders` reads: all four on revision 1, else as length allows.
+  const tails = revised ? 4 : count && native + count * 16 <= end ? 2 : count && native + count * 8 <= end ? 1 : 0;
+  return {
+    count,
+    revision: section.revision,
+    tails,
+    refs: new Uint32Array(buffer, section.offset + 4, count * 3),
+    // Market indexes, then enum words.
+    words: new Uint32Array(buffer, section.offset + 4 + count * 12, count * 2),
+    // Every number column as two words, so NaN payloads and -0 compare exactly.
+    numbers: new Uint32Array(buffer, data, count * (ORDER_COLUMNS.length + tails) * 2),
+    brackets: revised ? new Uint32Array(buffer, native + count * 32, count) : undefined,
+    symbols: revised ? new Uint32Array(buffer, native + count * 36, count) : undefined,
+  };
+}
+
+/** Whether two references name byte-identical text; any reference the reader would refuse is not. */
+function sameText(strings, index, held, heldIndex) {
+  if (index === NONE || heldIndex === NONE) return index === heldIndex;
+  if (!strings || !held || index + 1 >= strings.offsets.length) return false;
+  let at = strings.offsets[index];
+  const end = strings.offsets[index + 1];
+  let heldAt = held.offsets[heldIndex];
+  if (end - at !== held.offsets[heldIndex + 1] - heldAt) return false;
+  const bytes = strings.bytes;
+  const heldBytes = held.bytes;
+  for (; at < end; at++, heldAt++) if (bytes[at] !== heldBytes[heldAt]) return false;
+  return true;
+}
+
+/**
+ * How many leading strings two STRINGS tables share byte for byte: a reference below it
+ * names the same text in both. An engine frame interns ORDERS text before every later
+ * section's, so those sections' strings do not disturb it.
+ */
+function sharedStrings(strings, held) {
+  if (!strings || !held) return 0;
+  const offsets = strings.offsets;
+  const heldOffsets = held.offsets;
+  let count = Math.min(offsets.length, heldOffsets.length) - 1;
+  for (let t = 1; t <= count; t++) {
+    if (offsets[t] !== heldOffsets[t]) {
+      count = t - 1;
+      break;
+    }
+  }
+  const bytes = strings.bytes;
+  const heldBytes = held.bytes;
+  const end = offsets[count];
+  // Bytes before `at` are equal. Four a step where both tables allow it: Hermes pays per step.
+  let at = 0;
+  if (bytes.byteOffset % 4 === 0 && heldBytes.byteOffset % 4 === 0) {
+    const words = new Uint32Array(bytes.buffer, bytes.byteOffset, end >>> 2);
+    const heldWords = new Uint32Array(heldBytes.buffer, heldBytes.byteOffset, words.length);
+    while (at < words.length && words[at] === heldWords[at]) at++;
+    at *= 4;
+  }
+  while (at < end && bytes[at] === heldBytes[at]) at++;
+  // The strings that end by `at`: the most `t` with offsets[t] <= at.
+  let low = 0;
+  let high = count;
+  while (low < high) {
+    const middle = (low + high + 1) >>> 1;
+    if (offsets[middle] <= at) low = middle;
+    else high = middle - 1;
+  }
+  return low;
+}
+
+/**
+ * Decoded ORDERS rows kept across one stream's frames (TEAL-388). A row whose bytes and
+ * text equal a row of the last table read keeps that decoded row; one whose text alone
+ * is equal is decoded again with that row's text, so its strings are not. Equality is
+ * exact bytes, so every row is what decoding the frame afresh would give. Copies what it
+ * keeps, so source frames may be transferred.
+ */
+export class OrderRows {
+  constructor() {
+    this.clear();
+  }
+
+  clear() {
+    // `kept` is what rows are reused from; callers only ever get `published`, a copy.
+    this.kept = [];
+    this.published = [];
+    this.held = undefined;
+  }
+
+  /** The last array returned, or a new copy of the kept rows if a caller changed it. */
+  publish() {
+    const kept = this.kept;
+    const published = this.published;
+    if (published.length === kept.length) {
+      let i = 0;
+      while (i < kept.length && published[i] === kept[i]) i++;
+      if (i === kept.length) return published;
+    }
+    return (this.published = kept.slice());
+  }
+
+  /**
+   * The frame's orders, or undefined without an ORDERS section. `decode(table, i, text)`
+   * builds row `i`, taking its strings from `text` when given. Returns the previous array
+   * when every row is unchanged and in place, unless the caller changed that array, which
+   * the rows it keeps never share. A decode that throws keeps the last table.
+   * Revision-0 rows name their market by index: `context` is the catalogue they are read
+   * against, and rows read against another are not reused.
+   */
+  read(frame, decode, context) {
+    const table = frame.orders();
+    if (!table) return undefined;
+    const count = table.count;
+    // A table without section bytes (a structural test frame) reads whole and is not kept.
+    const section = frame.first?.(SECTION.ORDERS);
+    if (!section || frame.buffer === undefined) {
+      this.clear();
+      return Array.from({ length: count }, (_, i) => decode(table, i, undefined));
+    }
+    const next = orderWords(frame.buffer, section, count);
+    const held = this.held;
+    const previous = this.kept;
+    const comparable =
+      held !== undefined &&
+      held.revision === next.revision &&
+      held.tails === next.tails &&
+      (next.revision === 1 || held.context === context);
+    const shared = comparable ? sharedStrings(frame.strings, held.strings) : 0;
+    // Usually every order is where it was: compare whole columns, then decode only changed rows.
+    const changed = comparable && held.count === count ? changedInPlace(next, shared, held) : undefined;
+    let rows;
+    if (changed) {
+      const first = changed.indexOf(1);
+      if (first < 0) return this.publish();
+      rows = previous.slice();
+      for (let i = first; i < count; i++) if (changed[i]) rows[i] = decode(table, i, previous[i]);
+    } else {
+      rows = [];
+      const used = comparable ? new Uint8Array(held.count) : undefined;
+      let shift = 0;
+      for (let i = 0; i < count; i++) {
+        const j = comparable ? matchRow(next, frame.strings, shared, i, held, used, shift) : -1;
+        if (j >= 0) {
+          used[j] = 1;
+          shift = j - i;
+        }
+        rows.push(j >= 0 && sameRow(next, i, held, j) ? previous[j] : decode(table, i, j >= 0 ? previous[j] : undefined));
+      }
+    }
+    // Same alignment as the source, so the copy's columns sit where `orderWords` expects them.
+    const pad = section.offset % 8;
+    const copy = new ArrayBuffer(pad + section.length);
+    new Uint8Array(copy, pad).set(new Uint8Array(frame.buffer, section.offset, section.length));
+    this.held = {
+      ...orderWords(copy, { ...section, offset: pad }, count),
+      strings: frame.strings?.copy(),
+      // Only revision-0 rows depend on the catalogue; keep no other.
+      context: next.revision === 1 ? undefined : context,
+    };
+    this.kept = rows;
+    return (this.published = rows.slice());
+  }
+}
+
+/**
+ * Per row, whether its words or numbers changed, when every row keeps its place and its
+ * text by reference below `shared`; undefined otherwise.
+ */
+function changedInPlace(next, shared, held) {
+  const { count, refs, symbols } = next;
+  for (let k = 0; k < refs.length; k++) {
+    const index = refs[k];
+    if (index !== held.refs[k] || (index >= shared && index !== NONE)) return undefined;
+  }
+  if (symbols) {
+    for (let i = 0; i < count; i++) if (symbols[i] !== held.symbols[i] || symbols[i] >= shared) return undefined;
+  }
+  const changed = new Uint8Array(count);
+  const { words, numbers, brackets } = next;
+  const heldWords = held.words;
+  const heldNumbers = held.numbers;
+  for (let k = 0; k < count; k++) if (words[k] !== heldWords[k]) changed[k] = 1;
+  for (let k = count; k < words.length; k++) if (words[k] !== heldWords[k]) changed[k - count] = 1;
+  if (brackets) for (let k = 0; k < count; k++) if (brackets[k] !== held.brackets[k]) changed[k] = 1;
+  // Column-major: two words a number, `count` numbers a column.
+  for (let base = 0; base < numbers.length; base += count * 2) {
+    for (let k = 0; k < count * 2; k += 2) {
+      if (numbers[base + k] !== heldNumbers[base + k] || numbers[base + k + 1] !== heldNumbers[base + k + 1])
+        changed[k >>> 1] = 1;
+    }
+  }
+  return changed;
+}
+
+/** Whether row `i` has held row `j`'s words and numbers. */
+function sameRow(next, i, held, j) {
+  const n = next.count;
+  const m = held.count;
+  if (next.words[i] !== held.words[j] || next.words[n + i] !== held.words[m + j]) return false;
+  if (next.brackets && next.brackets[i] !== held.brackets[j]) return false;
+  const columns = ORDER_COLUMNS.length + next.tails;
+  for (let c = 0; c < columns; c++) {
+    const a = (c * n + i) * 2;
+    const b = (c * m + j) * 2;
+    if (next.numbers[a] !== held.numbers[b] || next.numbers[a + 1] !== held.numbers[b + 1]) return false;
+  }
+  return true;
+}
+
+// One inserted or removed order shifts every later row by one; a match re-centres the search.
+const MATCH_STEPS = [0, 1, -1, 2, -2];
+
+/**
+ * The unused held row whose text row `i` repeats, near where the last match was; -1 if
+ * none. An equal reference below `shared` names the same text in both tables.
+ */
+function matchRow(next, strings, shared, i, held, used, shift) {
+  const refs = next.refs;
+  const heldRefs = held.refs;
+  const symbols = next.symbols;
+  const heldSymbols = held.symbols;
+  const heldStrings = held.strings;
+  for (let s = 0; s < MATCH_STEPS.length; s++) {
+    const j = i + shift + MATCH_STEPS[s];
+    if (j < 0 || j >= held.count || used[j]) continue;
+    let k = 0;
+    for (; k < 4; k++) {
+      const index = k < 3 ? refs[i * 3 + k] : symbols ? symbols[i] : NONE;
+      const heldIndex = k < 3 ? heldRefs[j * 3 + k] : symbols ? heldSymbols[j] : NONE;
+      if (index === heldIndex && (index < shared || index === NONE)) continue;
+      if (!sameText(strings, index, heldStrings, heldIndex)) break;
+    }
+    if (k === 4) return j;
+  }
+  return -1;
+}

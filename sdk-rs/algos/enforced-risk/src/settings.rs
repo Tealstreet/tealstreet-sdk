@@ -7,6 +7,7 @@ use safe_cex_num::math_round;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::core::auto_stop::AUTO_STOP_MAX_ADVERSE_MOVE_BPS;
 use crate::types::{Literal, PerSide, PositionSide, is_positive_finite};
 
 /// TS: EnforcedRiskMaxLoss.
@@ -193,8 +194,11 @@ pub const DEFAULT_ENFORCED_RISK_MAX_LOSS: MaxLoss =
 pub const DEFAULT_ENFORCED_RISK_AMOUNT_PERCENT: f64 = 1.0;
 pub const DEFAULT_MIN_STOP_DISTANCE_PERCENT: f64 = 0.5;
 
+/// TS: MAX_MIN_STOP_DISTANCE_PCT. A floor must be below Auto SL's 75% band (TEAL-844).
+pub const MAX_MIN_STOP_DISTANCE_PERCENT: f64 = AUTO_STOP_MAX_ADVERSE_MOVE_BPS / 100.0;
+
 fn valid_min_stop_distance(percent: &f64) -> bool {
-    *percent > 0.0 && *percent < 100.0
+    *percent > 0.0 && *percent < MAX_MIN_STOP_DISTANCE_PERCENT
 }
 
 impl EnforcedPolicy {
@@ -470,7 +474,9 @@ mod tests {
             "minStopDistancePct": 0.75,
             "accountOverrides": {
                 "custom": {"maxLoss": {"kind": "amount", "value": 100}, "minStopDistancePct": 1.5},
-                "invalid": {"maxLoss": {"kind": "amount", "value": 100}, "minStopDistancePct": 0}
+                "invalid": {"maxLoss": {"kind": "amount", "value": 100}, "minStopDistancePct": 0},
+                "band": {"maxLoss": {"kind": "amount", "value": 100}, "minStopDistancePct": 75},
+                "nearBand": {"maxLoss": {"kind": "amount", "value": 100}, "minStopDistancePct": 74.99}
             }
         }));
         assert_eq!(percent(&configured, "default"), 0.75);
@@ -480,5 +486,9 @@ mod tests {
             json!(1.5)
         );
         assert_eq!(percent(&configured, "invalid"), 0.75);
+        // TEAL-844: a floor must sit inside Auto SL's 75% band
+        assert_eq!(percent(&configured, "band"), 0.75);
+        assert_eq!(percent(&configured, "nearBand"), 74.99);
+        assert_eq!(MAX_MIN_STOP_DISTANCE_PERCENT, 75.0);
     }
 }

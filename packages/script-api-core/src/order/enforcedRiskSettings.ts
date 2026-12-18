@@ -74,6 +74,11 @@ export const DEFAULT_ENFORCED_RISK_BUFFER_BPS = 5;
 export const MAX_ENFORCED_RISK_BUFFER_BPS = 1_000;
 
 export const DEFAULT_MIN_STOP_DISTANCE_PCT = 0.5;
+/**
+ * A floor must be below this percent (TEAL-844): Auto SL's band (`AUTO_STOP_MAX_ADVERSE_MOVE_BPS`) keeps every stop
+ * within 75% of price, so a floor at or past it can never be honoured.
+ */
+export const MAX_MIN_STOP_DISTANCE_PCT = 75;
 
 export const DEFAULT_ENFORCED_RISK_MODE: EnforcedRiskModeSettings = {
   enabled: false,
@@ -90,7 +95,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isPositiveFinite = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
-export const isValidMinStopDistancePct = (value: unknown): value is number => isPositiveFinite(value) && value < 100;
+export const isValidMinStopDistancePct = (value: unknown): value is number =>
+  isPositiveFinite(value) && value < MAX_MIN_STOP_DISTANCE_PCT;
 
 export type EnforcedRiskMaxLossValueError = 'required' | 'notPositive' | 'overHundredPercent';
 
