@@ -233,10 +233,10 @@ struct StopGuard {
     order: Order,
     parent: Option<Order>,
     trigger: f64,
-    reference: StopTriggerType,
-    /// The reference was carried over a row that omitted it (TEAL-755): the move must
-    /// also clear last, so the cancel never goes where master's last would refuse it.
-    carried: bool,
+    /// Every reference the move must clear: master's original for the leg, the one the
+    /// replacement sends, and last for a source carried over a row that omitted it
+    /// (TEAL-755). The cancel goes only where master's guard would also let it go.
+    references: Vec<StopTriggerType>,
     /// The side a live protective trigger must stay on; None when nothing can
     /// fire at once (an untriggered entry or the leg of an unfilled entry).
     below: Option<bool>,
@@ -262,8 +262,7 @@ impl StopGuard {
                 unchanged()
             ))));
         }
-        let carried = self.carried.then_some(StopTriggerType::LastPrice);
-        for reference in std::iter::once(self.reference).chain(carried) {
+        for &reference in &self.references {
             let label = match reference {
                 StopTriggerType::MarkPrice => "mark",
                 StopTriggerType::IndexPrice => "index",
@@ -1614,18 +1613,41 @@ impl Blofin {
             .market(&order.symbol)
             .ok_or("Unknown replacement market")?;
         let trigger = num::adjust(price.unwrap_or(order.price), m.precision.price);
-        // Either the leg's own copy or its entry's, which the replacement is built from.
-        let entry_source = parent
+        let slot = match order.kind {
+            OrderType::TakeProfit => Some(0),
+            OrderType::StopLoss => Some(1),
+            _ => None,
+        };
+        let carried_in = |s: &account::Source| slot.is_some_and(|i| s.carried[i]);
+        // Master's original: the leg's own stored source, where a carried one reads as the
+        // last master stored for the row that omitted it.
+        let kind = match (order.kind, source) {
+            (_, Some(s)) if carried_in(s) => "",
+            (OrderType::StopLoss, Some(s)) => s.sl_type.as_str(),
+            (OrderType::TakeProfit, Some(s)) => s.tp_type.as_str(),
+            (_, Some(s)) => s.trigger_price_type.as_str(),
+            (_, None) => "",
+        };
+        let original_reference = match kind {
+            "mark" => StopTriggerType::MarkPrice,
+            "index" => StopTriggerType::IndexPrice,
+            _ => StopTriggerType::LastPrice,
+        };
+        // The entry's source the replacement is built from: a carried one adds master's last.
+        let entry_carried = parent
             .as_ref()
-            .and_then(|p| self.account.sources.get(&p.id));
-        let carried = [source, entry_source]
+            .and_then(|p| self.account.sources.get(&p.id))
+            .is_some_and(carried_in);
+        let mut references = Vec::new();
+        for candidate in [Some(original_reference), Some(reference)]
             .into_iter()
+            .chain([entry_carried.then_some(StopTriggerType::LastPrice)])
             .flatten()
-            .any(|s| match order.kind {
-                OrderType::TakeProfit => s.carried[0],
-                OrderType::StopLoss => s.carried[1],
-                _ => false,
-            });
+        {
+            if !references.contains(&candidate) {
+                references.push(candidate);
+            }
+        }
         // A leg acts only once its entry has filled; a standalone stop acts at once.
         let live = leg && parent.as_ref().is_none_or(|p| p.filled > 0.0);
         let below =
@@ -1634,8 +1656,7 @@ impl Blofin {
             order: order.clone(),
             parent: parent.clone(),
             trigger,
-            reference,
-            carried,
+            references,
             below,
         };
         guard
@@ -1655,9 +1676,11 @@ impl Blofin {
             OrderType::TakeProfit => protection.tp_trigger_price_type.clone(),
             _ => None,
         };
+        // A guarded leg's replacement is its entry or standalone order, whose top-level
+        // protection holds the leg; a conditional's legs are not orders of their own.
         let sent = rows.iter().find_map(|(_, p, _)| match kind {
             OrderType::Conditional => p.trigger_price_type.clone(),
-            _ => leg(&p.protection).or_else(|| p.attach_algo_orders.first().and_then(leg)),
+            _ => leg(&p.protection),
         });
         match sent.as_deref() {
             Some("mark") => StopTriggerType::MarkPrice,

@@ -424,14 +424,14 @@ fn the_guard_checks_the_reference_the_replacement_sends() {
     assert!(error.message.contains("mark price"), "{}", error.message);
 }
 
-/// A mark the entry carried over a row that omitted it keeps master's veto for the leg the
-/// replacement builds from it, even when the leg's own copy was never carried.
+/// A mark the entry carried over a row that omitted it also clears last for the leg the
+/// replacement builds from it, though the leg's own copy is a reported, uncarried mark.
 #[test]
 fn an_entry_carried_mark_keeps_masters_veto_for_its_leg() {
     let mut h = Harness::new();
     partly_filled_with(
         &mut h,
-        r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1""#,
+        r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark""#,
     );
     h.open_private();
     let entry = |sl_type: &str| {
@@ -448,6 +448,99 @@ fn an_entry_carried_mark_keeps_masters_veto_for_its_leg() {
     nothing_cancelled(&h);
     let error = failure(&h).expect("the move is refused");
     assert!(error.message.contains("last price"), "{}", error.message);
+}
+
+/// The entry's stream row for a partly filled entry; `legs` are its TP/SL fields.
+fn entry_frame(legs: &str) -> String {
+    format!(
+        r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","state":"partially_filled",{legs}}}]}}"#
+    )
+}
+const LEGS: &str =
+    r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1""#;
+fn refused_against(h: &Harness, label: &str) {
+    nothing_cancelled(h);
+    let error = failure(h).expect("the move is refused");
+    assert!(error.message.contains(label), "{}", error.message);
+}
+
+/// The guard keeps master's own reference beside the sent one (Codex r6): an untyped leg
+/// whose entry later reported mark still refuses where its own last has crossed.
+#[test]
+fn an_untyped_leg_keeps_masters_last_veto_beside_the_sent_mark() {
+    let mut h = Harness::new();
+    partly_filled_with(&mut h, LEGS);
+    h.open_private();
+    h.ws(&entry_frame(&format!(
+        r#"{LEGS},"slTriggerPriceType":"mark""#
+    )));
+    h.requests.clear();
+    set_prices(&mut h, 56010.0, 55990.0);
+    move_stop_without_send(&mut h, 1.0);
+    h.collect();
+    refused_against(&h, "last price");
+}
+
+/// A reported mark stop whose entry's next frame omits the leg is replaced on last, yet
+/// master's mark veto still holds (Codex r6).
+#[test]
+fn a_leg_its_entry_omits_keeps_masters_mark_veto() {
+    let mut h = Harness::new();
+    partly_filled_with(&mut h, &format!(r#"{LEGS},"slTriggerPriceType":"mark""#));
+    h.open_private();
+    h.ws(&entry_frame(
+        r#""tpTriggerPrice":"65000","tpOrderPrice":"-1""#,
+    ));
+    assert!(
+        h.e.store().order("12__stop_loss").is_some(),
+        "the leg is still held"
+    );
+    h.requests.clear();
+    set_prices(&mut h, 55990.0, 56010.0);
+    move_stop_without_send(&mut h, 1.0);
+    h.collect();
+    refused_against(&h, "mark price");
+}
+
+/// A reported mark stop whose entry then reports last and omits it again is replaced on
+/// the carried last, yet master's mark veto still holds (Codex r6).
+#[test]
+fn a_leg_whose_entry_carries_last_keeps_masters_mark_veto() {
+    let mut h = Harness::new();
+    partly_filled_with(&mut h, &format!(r#"{LEGS},"slTriggerPriceType":"mark""#));
+    h.open_private();
+    h.ws(&entry_frame(&format!(
+        r#"{LEGS},"slTriggerPriceType":"last""#
+    )));
+    h.ws(&entry_frame(LEGS));
+    h.requests.clear();
+    set_prices(&mut h, 55990.0, 56010.0);
+    move_stop_without_send(&mut h, 1.0);
+    h.collect();
+    refused_against(&h, "mark price");
+}
+
+/// A leg whose own copy was carried reads as master's last, not as the carried mark: once
+/// its entry reports last, a crossed mark does not refuse a move last clears.
+#[test]
+fn a_carried_leg_copy_reads_as_masters_last() {
+    let mut h = Harness::new();
+    let at = carried_mark_stop(&mut h);
+    h.ws(&entry_frame(&format!(
+        r#"{LEGS},"slTriggerPriceType":"last""#
+    )));
+    h.requests.clear();
+    set_prices(&mut h, 55990.0, 56010.0);
+    move_stop_without_send(&mut h, at);
+    h.collect();
+    assert!(
+        h.pending
+            .iter()
+            .any(|r| r.url.contains("cancel-batch-orders")),
+        "{:?} {:?}",
+        h.pending.iter().map(|r| &r.url).collect::<Vec<_>>(),
+        failure(&h).map(|e| e.message)
+    );
 }
 
 #[test]

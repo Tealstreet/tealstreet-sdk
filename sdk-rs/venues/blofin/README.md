@@ -142,7 +142,8 @@ TP/SL leg's source is only its per-leg field: live (2026-12-18, DOGE-USDT), the
 generic `triggerPriceType` `last`. A later stream or snapshot row that omits an
 unchanged leg's source keeps the one that leg's own latest row reported; a
 carried source is not read-back proof for an edit. A guarded replacement's cancel
-checks the reference the replacement sends, and also last when that leg's source
+must clear every one of master's own reference for the leg (a carried copy reads
+as last), the reference the replacement sends, and last when the entry's source
 was carried, at planning and at the final send. A merged leg sends
 `last` for an unrecognised source. See
 [BloFin's trading API](https://docs.blofin.com/index.html#trading).
