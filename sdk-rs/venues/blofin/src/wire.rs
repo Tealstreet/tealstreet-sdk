@@ -319,7 +319,8 @@ impl OrderRow<'_> {
 
 /// A leg field read from a row and its first attachment. A row listing attachments (a
 /// trigger order) sends top-level nulls beside them, so only its non-zero own value
-/// outranks the attachment; without attachments an explicit null clears the leg.
+/// outranks the attachment; an own null still clears a leg the attachment says nothing
+/// about (omitted or malformed), and without attachments an explicit null clears the leg.
 pub fn attached_leg(
     own: Option<Number>,
     attachment: Option<&Attachment<'_>>,
@@ -328,7 +329,8 @@ pub fn attached_leg(
     match attachment {
         Some(attachment) => own
             .filter(|value| value.0 != 0.0)
-            .or_else(|| field(attachment)),
+            .or_else(|| field(attachment).filter(|value| !value.0.is_nan()))
+            .or(own),
         None => own,
     }
 }
@@ -401,13 +403,14 @@ pub struct AccountRow {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment<'a> {
-    #[serde(default, deserialize_with = "present_trigger_price")]
+    // `None` is an omitted key; a malformed value reads NaN (see `attached_leg`).
+    #[serde(default, deserialize_with = "attached_trigger_price")]
     pub tp_trigger_price: Option<Number>,
-    #[serde(default, deserialize_with = "present_trigger_price")]
+    #[serde(default, deserialize_with = "attached_trigger_price")]
     pub sl_trigger_price: Option<Number>,
-    #[serde(default, deserialize_with = "present_nullable_number")]
+    #[serde(default, deserialize_with = "attached_order_price")]
     pub tp_order_price: Option<Number>,
-    #[serde(default, deserialize_with = "present_nullable_number")]
+    #[serde(default, deserialize_with = "attached_order_price")]
     pub sl_order_price: Option<Number>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub tp_trigger_price_type: Str<'a>,
@@ -492,6 +495,14 @@ pub fn present_nullable_number<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Number>, D::Error> {
     d.deserialize_any(SparseNumber::<true>)
+}
+
+fn attached_trigger_price<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Number>, D::Error> {
+    present_trigger_price(d).map(|price| Some(price.unwrap_or(Number(f64::NAN))))
+}
+
+fn attached_order_price<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Number>, D::Error> {
+    present_nullable_number(d).map(|price| Some(price.unwrap_or(Number(f64::NAN))))
 }
 
 fn nullable_attachments<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Attachment<'de>>, D::Error> {

@@ -1447,14 +1447,27 @@ impl Blofin {
                 return (source, Vec::new(), cleared, true);
             }
             let attachment = row.attach_algo_orders.first();
-            let tp = attached_leg(row.tp_trigger_price, attachment, |leg| leg.tp_trigger_price);
-            let sl = attached_leg(row.sl_trigger_price, attachment, |leg| leg.sl_trigger_price);
+            // A REST trigger row lists its attached legs whole: a leg it omits is gone.
+            let omitted = |field: fn(&Attachment<'_>) -> Option<Number>| {
+                (family == 2 && attachment.is_some_and(|leg| field(leg).is_none()))
+                    .then_some(Number(0.0))
+            };
+            let tp = attached_leg(row.tp_trigger_price, attachment, |leg| leg.tp_trigger_price)
+                .or_else(|| omitted(|leg| leg.tp_trigger_price));
+            let sl = attached_leg(row.sl_trigger_price, attachment, |leg| leg.sl_trigger_price)
+                .or_else(|| omitted(|leg| leg.sl_trigger_price));
             source.tp = tp.map_or(prior.tp, |price| price.0);
             source.sl = sl.map_or(prior.sl, |price| price.0);
-            if attached_leg(row.tp_order_price, attachment, |leg| leg.tp_order_price).is_none() {
+            if attached_leg(row.tp_order_price, attachment, |leg| leg.tp_order_price)
+                .or_else(|| omitted(|leg| leg.tp_order_price))
+                .is_none()
+            {
                 source.tp_order_price = prior.tp_order_price;
             }
-            if attached_leg(row.sl_order_price, attachment, |leg| leg.sl_order_price).is_none() {
+            if attached_leg(row.sl_order_price, attachment, |leg| leg.sl_order_price)
+                .or_else(|| omitted(|leg| leg.sl_order_price))
+                .is_none()
+            {
                 source.sl_order_price = prior.sl_order_price;
             }
             if family == 1 && row.order_id.is_empty() {

@@ -615,8 +615,13 @@ fn amend(h: &mut Harness, amount: f64) {
 fn conditional_replacement_preserves_known_stop_reference() {
     // TS:1292-1293/1959-1968/2006-2019 cancels then places with normalized references.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | nested-trigger-reference refusal
-    for field in ["tpTriggerPriceType", "slTriggerPriceType"] {
-        let mut h = amend_conditional_with_reference("garbage", field);
+    // A known take-profit reference is kept; an unknown one normalizes to last.
+    for (field, reference, take_profit) in [
+        ("tpTriggerPriceType", "garbage", "last"),
+        ("tpTriggerPriceType", "mark", "mark"),
+        ("slTriggerPriceType", "garbage", ""),
+    ] {
+        let mut h = amend_conditional_with_reference(reference, field);
         if field == "slTriggerPriceType" {
             assert!(
                 h.failures
@@ -638,7 +643,10 @@ fn conditional_replacement_preserves_known_stop_reference() {
         next_batch(&mut h);
         let request = h.take("order-algo");
         let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-        assert_eq!(body["attachAlgoOrders"][0][field], "last");
+        assert_eq!(
+            body["attachAlgoOrders"][0]["tpTriggerPriceType"],
+            take_profit
+        );
         assert_eq!(body["attachAlgoOrders"][0]["slTriggerPriceType"], "index");
         h.respond(
             request,
@@ -652,6 +660,60 @@ fn conditional_replacement_preserves_known_stop_reference() {
                 .count(),
             2
         );
+    }
+}
+
+#[test]
+fn a_removed_attached_take_profit_stays_removed_when_its_attachment_omits_it() {
+    // C1: null inside the attachment; C2: TP keys omitted; C3: TP trigger "". The top-level
+    // nulls beside the attachment then say the TP is gone, so the replacement is SL-only.
+    for removed in [
+        json!({"tpTriggerPrice":null,"tpOrderPrice":null,"tpTriggerPriceType":null}),
+        json!({}),
+        json!({"tpTriggerPrice":"","tpOrderPrice":"","tpTriggerPriceType":""}),
+    ] {
+        let mut h = harness(1.0, 20.0, 1.0);
+        let row = |attachment: Value| {
+            json!({"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","algoId":"500","orderType":"trigger","side":"buy","marginMode":"cross","positionSide":"net","size":"4","orderPrice":"-1","triggerPrice":"61000","triggerPriceType":"last","state":"live","tpTriggerPrice":null,"tpOrderPrice":null,"slTriggerPrice":null,"slOrderPrice":null,"attachAlgoOrders":[attachment]}]}).to_string()
+        };
+        let stop =
+            json!({"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark"});
+        let mut both = stop.clone();
+        both["tpTriggerPrice"] = json!("65000");
+        both["tpOrderPrice"] = json!("-1");
+        both["tpTriggerPriceType"] = json!("mark");
+        h.ws(&row(both));
+        let mut stop_only = stop.clone();
+        for (key, value) in removed.as_object().unwrap() {
+            stop_only[key] = value.clone();
+        }
+        h.ws(&row(stop_only));
+        h.e.store_mut().update_ticker("BTCUSDT", |ticker| {
+            ticker.mark = 60000.0;
+            ticker.index = 60000.0;
+            ticker.last = 60000.0;
+        });
+        h.handle(
+            1.0,
+            Event::Command(Command::AmendOrder {
+                command: 7,
+                id: "500".into(),
+                price: Some(62000.0),
+                amount: None,
+            }),
+        );
+        h.collect();
+        assert!(h.failures.is_empty(), "{removed}: {:?}", h.failures);
+        h.reply(
+            "cancel-algo",
+            r#"{"code":"0","data":[{"algoId":"500","code":"0"}]}"#,
+        );
+        next_batch(&mut h);
+        let request = h.take("order-algo");
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let legs = &body["attachAlgoOrders"][0];
+        assert!(legs.get("tpTriggerPrice").is_none(), "{removed}: {body}");
+        assert_eq!(legs["slTriggerPrice"], "55000", "{removed}: {body}");
     }
 }
 

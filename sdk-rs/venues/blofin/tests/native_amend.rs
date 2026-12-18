@@ -2418,6 +2418,50 @@ fn malformed_conditional_census_stop_retains_the_replacement_guard() {
     assert!(!destructive(&h));
 }
 
+/// BloFin's documented REST trigger row lists its attached legs whole: a removed leg reads
+/// null, or would be left out. Either way the census clears it, and the next replacement
+/// leaves it off; a malformed leg still keeps its known price.
+#[test]
+fn rest_trigger_census_clears_a_leg_listed_as_null_or_omitted() {
+    let take_profit =
+        r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","#;
+    for removed in [
+        r#""tpTriggerPrice":null,"tpOrderPrice":null,"tpTriggerPriceType":null,"#,
+        "",
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let row = |tp: &str| {
+            format!(
+                r#"{{"algoId":"78","clientOrderId":"","instId":"BTC-USDT","marginMode":"cross","positionSide":"net","side":"buy","orderType":"trigger","size":"3","leverage":"3","state":"live","triggerPrice":"61000","triggerPriceType":"last","orderPrice":"-1","brokerId":"","attachAlgoOrders":[{{{tp}"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark"}}]}}"#
+            )
+        };
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{}]}}"#,
+            row(take_profit)
+        ));
+        fire_census(&mut h);
+        h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+        h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+        h.reply(
+            "orders-algo-pending",
+            &format!(r#"{{"code":"0","data":[{}]}}"#, row(removed)),
+        );
+        h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+        amend(&mut h, OrderType::Conditional, Some(61500.0), None);
+        h.reply(
+            "cancel-algo",
+            r#"{"code":"0","data":[{"algoId":"78","code":"0"}]}"#,
+        );
+        fire_next_timer(&mut h);
+        let replacement = h.take("order-algo");
+        let legs = &body(&replacement)["attachAlgoOrders"][0];
+        assert!(legs.get("tpTriggerPrice").is_none(), "{removed:?}: {legs}");
+        assert_eq!(legs["slTriggerPrice"], "55000");
+    }
+}
+
 #[test]
 fn a_census_publishes_the_sources_on_synthetic_attached_legs() {
     let mut h = Harness::new();
