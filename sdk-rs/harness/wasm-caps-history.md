@@ -5467,3 +5467,23 @@ and rounds up to a KiB.
 | --- | ---: | ---: | ---: | ---: |
 | BloFin | 2466871 | 2473984 | 2478080 | 11209 |
 | combined | 19931149 | 19931136 | 19942400 | 11251 |
+
+## 2026-12-18 — TEAL-755 reserves after review A fixes (#4397)
+
+Rust SDK run 50193339491 at PR head `9d4f22958c9fd6a58faf96398b4df874a353bdf0`
+measured the BloFin family at 2,468,130 B for web and Node in the
+[family job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50193339491/job/154796831237),
+9,950 B under its cap, and combined at 19,932,296 B with SHA-256
+`f92dca7edd24c235ca901fb8d01636405eeb2018df4e53d60b6600ed8dabae90` in the
+[combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50193339491/job/154796829959)
+and
+[replay combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50193339491/job/154796830003)
+jobs, 10,104 B under its cap. The growth over f1ceda6 (BloFin +1,259 B,
+combined +1,147 B) covers first-caller attribution, documented trigger-push
+reading and unrestored-stop reporting. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2468130 | 2478080 | 2479104 | 10974 |
+| combined | 19932296 | 19942400 | 19943424 | 11128 |
