@@ -5125,17 +5125,44 @@ fn a_shared_reason_keeps_refused_and_unsent_apart() {
     }
 }
 
-/// A refused row with no native text, or only spaces, is named by its code, never by an
-/// empty reason: a placement row and a cancel row (Codex r12).
+/// Every refusal reaches its terminal with a reason (Codex r12 #2, r13): whatever BloFin's
+/// text (missing, empty, spaces, stops only, or real) and wherever it enters (a placement
+/// row or whole call, a partial cancel's row or whole call, an accepted row whose text is
+/// no success, an envelope contradicting accepted cancel rows), the reason is BloFin's
+/// text without its trailing stops, or "code N" exactly when nothing else is left.
 #[test]
-fn an_empty_refusal_message_is_named_by_its_code() {
-    for msg in [None, Some(""), Some("   ")] {
+fn every_refusal_reason_is_its_text_or_its_code() {
+    let texts = [
+        None,
+        Some(""),
+        Some(" "),
+        Some("."),
+        Some("..."),
+        Some(" . "),
+        Some("ok text"),
+    ];
+    for msg in texts {
         let with = |mut row: serde_json::Value| {
             if let Some(msg) = msg {
                 row["msg"] = serde_json::json!(msg);
             }
             row
         };
+        let empty = msg.is_none_or(|msg| msg.trim().trim_matches('.').trim().is_empty());
+        let check = |h: &Harness, code: &str, shape: &str| {
+            let message = &h.failures.last().expect(shape).message;
+            let label = format!("{shape} {msg:?}: {message}");
+            let fallback = format!("code {code}");
+            assert_eq!(message.contains(&fallback), empty, "{label}");
+            assert!(empty || message.contains("ok text"), "{label}");
+            for part in message.split("; ") {
+                let part = part.trim().trim_end_matches('.');
+                assert!(!part.is_empty() && !part.ends_with(':'), "{label}");
+            }
+            assert_named_failures_match_the_journal(h);
+        };
+
+        // A placement row.
         let mut h = alt_markets(2);
         held_take_profit(&mut h, 0, 300);
         let limit = serde_json::json!({"symbol":"ALT1USDT","type":"limit","side":"buy","amount":1,"price":50000});
@@ -5145,16 +5172,9 @@ fn an_empty_refusal_message_is_named_by_its_code() {
             "batch-orders",
             &serde_json::json!({"code":"1","msg":"all failed","data":[row]}).to_string(),
         );
-        let message = &h.failures.last().unwrap().message;
-        assert!(
-            message.contains("BloFin refused the orders for ALT1USDT: code 102014"),
-            "{msg:?}: {message}"
-        );
-        assert!(
-            !message.contains(":;") && !message.ends_with(':'),
-            "{message}"
-        );
+        check(&h, "102014", "placement row");
 
+        // A partial cancel's row: ALT1's put-back still goes.
         let mut h = alt_markets(2);
         held_take_profit(&mut h, 0, 300);
         held_take_profit(&mut h, 1, 301);
@@ -5167,12 +5187,73 @@ fn an_empty_refusal_message_is_named_by_its_code() {
             "cancel-tpsl",
             &serde_json::json!({"code":"2","msg":"partially succeeded","data":rows}).to_string(),
         );
-        answer_scripted(&mut h, |_, _, _| None);
-        let message = &h.failures.last().unwrap().message;
-        assert!(message.contains("code 102015"), "{msg:?}: {message}");
-        assert!(!message.contains(":;"), "{msg:?}: {message}");
-        assert!(message.contains("ALT0USDT"), "{msg:?}: {message}");
-        assert!(!message.contains("ALT1USDT"), "{msg:?}: {message}");
+        let (_, placed) = answer_scripted(&mut h, |_, _, _| None);
+        assert_eq!(placed, ["ALT1-USDT"]);
+        check(&h, "102015", "partial cancel row");
+
+        // A whole-call cancel refusal: the independent ALT1 stop still goes.
+        let mut h = alt_markets(2);
+        held_take_profit(&mut h, 0, 300);
+        place_orders(
+            &mut h,
+            vec![
+                full_stop(0),
+                serde_json::json!({"symbol":"ALT1USDT","type":"stop_market","side":"sell","amount":2,"price":53000}),
+            ],
+        );
+        let reply = with(serde_json::json!({"code":"102015","data":null}));
+        h.reply("cancel-tpsl", &reply.to_string());
+        let (_, placed) = answer_scripted(&mut h, |_, _, _| None);
+        assert_eq!(placed, ["ALT1-USDT"]);
+        check(&h, "102015", "whole-call cancel refusal");
+
+        // A whole-call placement refusal: the independent ALT1 stop, after ALT0's merge.
+        let mut h = alt_markets(2);
+        held_take_profit(&mut h, 0, 300);
+        place_orders(
+            &mut h,
+            vec![
+                full_stop(0),
+                serde_json::json!({"symbol":"ALT1USDT","type":"stop_market","side":"sell","amount":2,"price":53000}),
+            ],
+        );
+        let reply = with(serde_json::json!({"code":"102014","data":null})).to_string();
+        let (_, placed) = answer_scripted(&mut h, |_, _, inst| {
+            (inst == "ALT1-USDT").then(|| (200, reply.clone()))
+        });
+        assert_eq!(placed, ["ALT0-USDT", "ALT1-USDT"]);
+        check(&h, "102014", "whole-call placement refusal");
+
+        // An accepted row whose text is no success: master's dispatch policy fails the call,
+        // and the row stays placed. A row with no text is a success.
+        let mut h = alt_markets(2);
+        held_take_profit(&mut h, 0, 300);
+        let limit = serde_json::json!({"symbol":"ALT1USDT","type":"limit","side":"buy","amount":1,"price":50000});
+        place_orders(&mut h, vec![full_stop(0), limit]);
+        let row = with(serde_json::json!({"orderId":"999","code":"0"}));
+        h.reply(
+            "batch-orders",
+            &serde_json::json!({"code":"0","data":[row]}).to_string(),
+        );
+        if msg.is_some() {
+            check(&h, "0", "accepted row");
+        } else {
+            assert!(h.failures.is_empty(), "{:?}", h.failures);
+        }
+
+        // An envelope contradicting cancel rows that all read accepted: both put-backs go.
+        let mut h = alt_markets(2);
+        held_take_profit(&mut h, 0, 300);
+        held_take_profit(&mut h, 1, 301);
+        place_orders(&mut h, vec![full_stop(0), full_stop(1)]);
+        let reply = with(serde_json::json!({"code":"2","data":[
+            {"tpslId":"300","code":"0"},
+            {"tpslId":"301","code":"0"},
+        ]}));
+        h.reply("cancel-tpsl", &reply.to_string());
+        let (_, placed) = answer_scripted(&mut h, |_, _, _| None);
+        assert_eq!(placed, ["ALT0-USDT", "ALT1-USDT"]);
+        check(&h, "2", "contradicted cancel envelope");
     }
 }
 

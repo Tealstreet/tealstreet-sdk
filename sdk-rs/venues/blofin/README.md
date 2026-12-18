@@ -191,7 +191,8 @@ one account, composed from the job's own journal as it ends (`Job::account`): th
 merges, each definite refusal the journal settled with its reason, then every order never
 sent. A placement row is named by its symbol (BloFin refused it, or it never left: refused
 at release, unprepared, unsigned or over the host's request budget, which always settles
-`NotSent`); a cancel row by its reason alone, and a refusal with no text by its code. An
+`NotSent`); a cancel row by its reason alone. BloFin's text enters every reason through
+`venue_reason`: spaces and trailing stops trimmed, and "code N" when nothing is left. An
 accepted or unknown row is never named, and an amend's refusal is left to its fallback. The
 engine-sealed unknown terminal (staged through `present_plan_failure`), BloFin's own
 unknown and definite terminals and the preflight terminal all use it;

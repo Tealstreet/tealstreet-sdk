@@ -583,12 +583,8 @@ impl ResultRow<'_> {
     fn message(&self) -> &str {
         self.msg.as_deref().unwrap_or_default()
     }
-    /// A refused row's reason: its text, or its code when BloFin gave none (TEAL-868).
     fn reason(&self) -> String {
-        match self.message().trim() {
-            "" => format!("code {}", self.code),
-            text => text.to_owned(),
-        }
+        venue_reason(self.message(), &self.code)
     }
     fn normal_dispatch_failed(&self) -> bool {
         self.msg.as_deref().is_some_and(|message| {
@@ -822,6 +818,19 @@ fn trigger(value: Option<StopTriggerType>) -> &'static str {
         _ => "last",
     }
 }
+/// A native message as a reason, the one way BloFin's text enters an error or the journal
+/// (TEAL-868): spaces and trailing stops trimmed, and its code when nothing is left. Policy
+/// checks (dispatch, classification) still read the text as BloFin sent it.
+fn venue_reason(message: &str, code: &str) -> String {
+    let text = message.trim().trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?')
+    });
+    match (text, code.trim()) {
+        ("", "") => "no reason given".to_owned(),
+        ("", code) => format!("code {code}"),
+        (text, _) => text.to_owned(),
+    }
+}
 /// A code the table cannot call a refusal (busy, internal, unlisted): the write may be live.
 fn outcome_unknown(code: &str, message: &str) -> bool {
     matches!(
@@ -1046,14 +1055,7 @@ impl Job {
                 _ => continue,
             };
             let sent = !self.owed.unreleased.contains(&row.element.index);
-            // A refusal with no native text is named by its code.
-            let reason = match error.message.trim() {
-                "" => error.venue_code.map_or_else(
-                    || "no reason given".to_owned(),
-                    |code| format!("code {code}"),
-                ),
-                text => text.to_owned(),
-            };
+            let reason = error.message;
             let failed = match failures
                 .iter()
                 .position(|failed| failed.reason == reason && failed.sent == sent)
@@ -4229,7 +4231,11 @@ impl Blofin {
                 let message = if multi_position {
                     MULTI_POSITION_MESSAGE.to_owned()
                 } else {
-                    format!("BloFin placement {}: {}", reply.code, reply.msg)
+                    format!(
+                        "BloFin placement {}: {}",
+                        reply.code,
+                        venue_reason(&reply.msg, &reply.code)
+                    )
                 };
                 if rows.len() != *count {
                     if reply.code != "0" && rows.is_empty() {
@@ -4269,7 +4275,7 @@ impl Blofin {
                             cx,
                             context,
                             native(&row.code, row.message()),
-                            row.message(),
+                            &row.reason(),
                         ));
                         maybe_live |= outcome_unknown(&row.code, row.message());
                         error = Some(format!("BloFin placement rejected: {}", row.reason()));
@@ -4283,10 +4289,10 @@ impl Blofin {
                         results.push(ElementResult::Unknown {
                             error: Box::new(unknown(format!(
                                 "BloFin placement acknowledgement is unproven: {}",
-                                row.message()
+                                row.reason()
                             ))),
                         });
-                        error = Some(format!("BloFin placement rejected: {}", row.message()));
+                        error = Some(format!("BloFin placement rejected: {}", row.reason()));
                     } else {
                         items.push(BatchItem::Accepted(id));
                         results.push(ElementResult::Placed {
@@ -4396,7 +4402,7 @@ impl Blofin {
                     rows.iter()
                         .find(|row| *family == 0 && row.normal_dispatch_failed())
                         .map_or(message, |row| {
-                            format!("BloFin placement rejected: {}", row.message())
+                            format!("BloFin placement rejected: {}", row.reason())
                         })
                 });
                 Err(if unproven || maybe_live {
@@ -4407,7 +4413,10 @@ impl Blofin {
             }
             Effect::Cancel(targets) => {
                 if reply.code != "0" && rows.is_empty() {
-                    let message = format!("BloFin cancellation rejected: {}", reply.msg);
+                    let message = format!(
+                        "BloFin cancellation rejected: {}",
+                        venue_reason(&reply.msg, &reply.code)
+                    );
                     let mut error = VenueError::new(message);
                     self.record_failed(
                         cx,
@@ -4493,7 +4502,7 @@ impl Blofin {
                             cx,
                             context,
                             native(&row.code, row.message()),
-                            row.message(),
+                            &row.reason(),
                         ));
                     }
                     if accepted || (gone_text && !replacing) {
@@ -4586,7 +4595,10 @@ impl Blofin {
                                 .contains("filled, triggered, canceled or does not exist")
                     })
                 {
-                    error = Some(format!("BloFin cancellation rejected: {}", reply.msg));
+                    error = Some(format!(
+                        "BloFin cancellation rejected: {}",
+                        venue_reason(&reply.msg, &reply.code)
+                    ));
                 }
                 match error {
                     Some(error) if unproven || maybe_live => Err(unknown(error)),
@@ -5143,6 +5155,14 @@ fn margin_on_flat_symbols(cx: &mut Cx<'_, Pending>, mode: MarginType) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_venue_reason_is_its_text_or_its_code() {
+        assert_eq!(venue_reason("  Order refused. ", "102014"), "Order refused");
+        assert_eq!(venue_reason("Failed (busy)!?", "1"), "Failed (busy)");
+        assert_eq!(venue_reason(" .;: ", "102014"), "code 102014");
+        assert_eq!(venue_reason("", " "), "no reason given");
+    }
 
     fn verdict(code: &str, intent: Intent) -> Verdict {
         CODES.verdict(&native(code, ""), intent)
