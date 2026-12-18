@@ -1054,6 +1054,20 @@ impl Account {
 /// read from the holders, not the algo host's `Dispose`, which arrives later; a settings
 /// successor sharing the key keeps it signing, so the key alone cannot fence the old account.
 pub(crate) fn resident_auto_stop_gate(
+    public_only: bool,
+    signing: &Arc<AccountSigner>,
+    owner: &Arc<Mutex<Option<std::sync::Weak<Account>>>>,
+) -> Option<crate::resident_auto_stop::Gate> {
+    resident_auto_stop_gate_when(
+        crate::resident_auto_stop::enabled(),
+        public_only,
+        signing,
+        owner,
+    )
+}
+
+/// `resident_auto_stop_gate` with the box flag given, so tests can turn it on.
+fn resident_auto_stop_gate_when(
     enabled: bool,
     public_only: bool,
     signing: &Arc<AccountSigner>,
@@ -2948,12 +2962,7 @@ impl Registry {
                     held.clone(),
                 )
             });
-        let algo_auto_stop = resident_auto_stop_gate(
-            crate::resident_auto_stop::enabled(),
-            public_only,
-            &signing,
-            &algo_owner,
-        );
+        let algo_auto_stop = resident_auto_stop_gate(public_only, &signing, &algo_owner);
         let (algos, algo_inbox) = if public_only {
             (None, None)
         } else {

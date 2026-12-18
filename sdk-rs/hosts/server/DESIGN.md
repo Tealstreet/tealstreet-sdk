@@ -1719,7 +1719,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   resident's stops recorded in the TEAL-648 ownership record. Until then two writers can act on
   one side: the crate's `owns_auto_stop` claims every auto-stop-tagged order, so the resident may
   amend, cancel or consolidate a LOCAL page's or a parked tab's tagged stops, while that page reads
-  the resident's untagged stop as the trader's.
+  the resident's untagged stop as the trader's. Two Tealstreet users who register one venue key
+  as DELEGATED get a resident each, and each reads the other's untagged stop as the trader's and
+  places its own: only the caller-id tag read through `owns_auto_stop` prevents that doubling, and
+  TEAL-648's per-user record does not obviously cover it.
 - **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
   SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
   is what lets the resident keep writing beside such a client.
@@ -1727,7 +1730,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
   `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
   read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
-  thread; that cost is unmeasured.
+  thread, and with the flag on every DELEGATED account runs a task that wakes every 5 s, before
+  any policy arrives too; both costs are unmeasured.
 
 ## Multi-node (fe7lgm; post-cutover design, not implemented)
 

@@ -2508,7 +2508,7 @@ async fn delegated_resident_capacity_refuses_publication_without_evicting_live_a
 
 fn auto_stop_gate(account: &Arc<Account>) -> crate::resident_auto_stop::Gate {
     *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(account));
-    resident_auto_stop_gate(true, false, &account.signing, &account.algo_owner).unwrap()
+    resident_auto_stop_gate_when(true, false, &account.signing, &account.algo_owner).unwrap()
 }
 
 /// TEAL-835: the resident Auto SL gate follows the box flag, the resident key and publication,
@@ -2520,9 +2520,18 @@ async fn resident_auto_stop_gate_follows_the_flag_the_resident_key_and_publicati
             let registry = tests::registry();
             let (account, _inbox) = resident(&registry, "A");
             let gate = |enabled, public_only| {
-                resident_auto_stop_gate(enabled, public_only, &account.signing, &account.algo_owner)
+                resident_auto_stop_gate_when(
+                    enabled,
+                    public_only,
+                    &account.signing,
+                    &account.algo_owner,
+                )
             };
             assert!(gate(false, false).is_none(), "the flag off builds no gate");
+            assert!(
+                resident_auto_stop_gate(false, &account.signing, &account.algo_owner).is_none(),
+                "the box flag is unset here, so the build gives a DELEGATED account no resident"
+            );
             assert!(gate(true, true).is_none(), "a public-only account has none");
             let (signers, accounts) = (
                 Arc::strong_count(&account.signing),
@@ -2539,7 +2548,8 @@ async fn resident_auto_stop_gate_follows_the_flag_the_resident_key_and_publicati
             );
             assert!((delegated.may_write)());
             let unpublished =
-                resident_auto_stop_gate(true, false, &account.signing, &Arc::default()).unwrap();
+                resident_auto_stop_gate_when(true, false, &account.signing, &Arc::default())
+                    .unwrap();
             assert!(
                 !(unpublished.may_write)(),
                 "never before its account is published"
