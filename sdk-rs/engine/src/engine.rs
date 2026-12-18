@@ -64,6 +64,11 @@ impl Default for PollTimerBounds {
 /// Correlates a [`Command`] with its [`Notice::CommandDone`].
 pub type CommandId = u32;
 
+/// A host's send authority for one command (TEAL-872): checked before every request the
+/// command owns is signed or handed to the transport. False refuses it `notSent`.
+#[cfg(not(target_arch = "wasm32"))]
+pub type CommandAuthority = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -8994,6 +8999,29 @@ impl<V: Venue> Engine<V> {
     #[cfg(not(feature = "managed-sockets"))]
     fn has_socket_work(&self) -> bool {
         false
+    }
+
+    /// Gives `command` a send authority before it is handled (TEAL-872). Every managed request
+    /// it owns, or a physical execution it observes, is refused `notSent` at its next send check
+    /// (signing, signing completion, transport claim) once the authority returns false.
+    /// Legacy unmanaged requests carry no owner, so it cannot reach them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_command_authority(&mut self, command: CommandId, authority: CommandAuthority) {
+        self.io
+            .core
+            .request_contexts
+            .set_authority(command, authority);
+    }
+
+    /// Drops `command`'s authority; its owner's retirement drops it too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_command_authority(&mut self, command: CommandId) {
+        self.io.core.request_contexts.clear_authority(command);
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+    pub fn has_command_authority(&self, command: CommandId) -> bool {
+        self.io.core.request_contexts.has_authority(command)
     }
 
     /// Actions produced since the previous drain, in order.

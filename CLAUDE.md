@@ -87,6 +87,10 @@ callers' existing Market literals stay valid; absent reads false. Read it per ma
 `reduceOnlyMarket(market)`, not from a host venue table. Venue/API evidence and
 conservative defaults are documented in `docs/reduce-only-market.md`.
 
+A native host may give a command a send authority (`Engine::set_command_authority`, TEAL-872):
+the engine refuses its managed requests `notSent` at signing, signing completion and transport
+claim once it reads false. Legacy owner-less `Cx::request` writes are fenced only at admission.
+
 `builderFeeExempt` is the one engine switch that drops every venue's builder/integrator fee
 and its approval reads (TEAL-571); contract in `sdk-rs/README.md` "Builder-fee exemption".
 

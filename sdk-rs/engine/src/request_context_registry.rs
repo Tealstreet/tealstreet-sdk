@@ -264,6 +264,9 @@ pub(super) struct ContextRegistry {
     keyless_scan_visits: std::cell::Cell<usize>,
     contexts: crate::IdMap<u64, Context>,
     commands: std::collections::HashMap<CommandId, CommandOwner>,
+    /// Host send authorities by command (`Engine::set_command_authority`).
+    #[cfg(not(target_arch = "wasm32"))]
+    authorities: std::collections::HashMap<CommandId, super::CommandAuthority>,
     sessions: session::Sessions,
     /// (leg, Session generation) for each Bearer-bound leg; same-leg retries
     /// and resends inherit it. Leg identities are never reused. Bounded by
@@ -431,6 +434,8 @@ impl ContextRegistry {
             generation: owner.generation,
         };
         self.commands.remove(&command);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.authorities.remove(&command);
         self.contexts.retain(|_, context| context.owner() != old);
         self.forget_read_mark(old);
         true
@@ -944,7 +949,45 @@ impl ContextRegistry {
     pub(super) fn validate_send(&self, context: &Context, now: f64) -> Result<(), Error> {
         self.validate(context, now)?;
         self.validate_independent_deadline(context.owner(), now)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.authorized(context.owner())?;
         self.egress_live(context)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_authority(&mut self, command: CommandId, authority: super::CommandAuthority) {
+        self.authorities.insert(command, authority);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn clear_authority(&mut self, command: CommandId) {
+        self.authorities.remove(&command);
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+    pub(super) fn has_authority(&self, command: CommandId) -> bool {
+        self.authorities.contains_key(&command)
+    }
+
+    /// The host's send authority for `owner`: its command's, or for a physical execution every
+    /// observing command's, since one refused observer's write rides in the shared request.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn authorized(&self, owner: Owner) -> Result<(), Error> {
+        if self.authorities.is_empty() {
+            return Ok(());
+        }
+        let allows = |command: CommandId| {
+            self.authorities
+                .get(&command)
+                .is_none_or(|authority| authority())
+        };
+        let allowed = match owner {
+            Owner::Command { id, .. } => allows(id),
+            #[cfg(all(feature = "http-plans", feature = "order-locks"))]
+            Owner::Execution { .. } => self.physical_observers(owner).into_iter().all(allows),
+            _ => true,
+        };
+        if allowed { Ok(()) } else { Err(Error::Revoked) }
     }
 
     /// The session-egress retirement fence alone.
@@ -1733,6 +1776,8 @@ impl ContextRegistry {
             }
         }
         self.forget_observer(command);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.authorities.remove(&command);
         if let Some(owner) = self.commands.remove(&command) {
             let retired = Owner::Command {
                 id: command,

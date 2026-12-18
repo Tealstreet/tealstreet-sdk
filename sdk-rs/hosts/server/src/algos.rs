@@ -919,21 +919,13 @@ impl AccountPort for ActionNukePort {
     }
 }
 
-impl AccountPort for Port {
-    fn store(&self) -> Ref<'_, AlgoStore> {
-        self.store.borrow()
-    }
-    fn subscribe(&self) -> mpsc::UnboundedReceiver<Change> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.subscribers.borrow_mut().push(tx);
-        rx
-    }
-    fn next_command_id(&self) -> CommandId {
-        let id = self.next.get().wrapping_add(1).max(1);
-        self.next.set(id);
-        id
-    }
-    fn command(&self, command: Command) -> CommandFuture {
+impl Port {
+    /// A command over the account handle; `authority` fences every request it owns (TEAL-872).
+    fn dispatch(
+        &self,
+        command: Command,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+    ) -> CommandFuture {
         if !self.running.io_allowed() {
             return Box::pin(async {
                 Err(
@@ -957,7 +949,13 @@ impl AccountPort for Port {
         if let Some(id) = id {
             self.pending.borrow_mut().insert(id, tx);
         }
-        let sent = self.handle.command(self.client.get(), command);
+        let sent = match authority {
+            Some(authority) => {
+                self.handle
+                    .command_with_authority(self.client.get(), command, authority)
+            }
+            None => self.handle.command(self.client.get(), command),
+        };
         if !sent && let Some(id) = id {
             self.pending.borrow_mut().remove(&id);
         }
@@ -981,6 +979,32 @@ impl AccountPort for Port {
             }
             result
         })
+    }
+}
+
+impl AccountPort for Port {
+    fn store(&self) -> Ref<'_, AlgoStore> {
+        self.store.borrow()
+    }
+    fn subscribe(&self) -> mpsc::UnboundedReceiver<Change> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.subscribers.borrow_mut().push(tx);
+        rx
+    }
+    fn next_command_id(&self) -> CommandId {
+        let id = self.next.get().wrapping_add(1).max(1);
+        self.next.set(id);
+        id
+    }
+    fn command(&self, command: Command) -> CommandFuture {
+        self.dispatch(command, None)
+    }
+    fn command_with_authority(
+        &self,
+        command: Command,
+        authority: safe_cex_engine::CommandAuthority,
+    ) -> CommandFuture {
+        self.dispatch(command, Some(authority))
     }
     fn emit(&self, op: &str, data: String) {
         self.running

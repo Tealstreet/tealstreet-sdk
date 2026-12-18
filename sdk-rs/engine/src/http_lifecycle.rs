@@ -5219,6 +5219,72 @@ mod tests {
         ));
     }
 
+    /// TEAL-872: a command's send authority revoked while its request waits to be signed, after
+    /// it is signed, or after it is bound, stops it before anything leaves: no signature, no
+    /// bind, no release. The control keeps it and the request goes out.
+    #[test]
+    fn a_revoked_command_authority_stops_its_request_before_anything_leaves() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        for stage in ["sign", "bind", "claim", "control"] {
+            let allowed = std::sync::Arc::new(AtomicBool::new(true));
+            let (mut engine, tokens) = start(Probe {
+                count: 1,
+                signed: true,
+                command: Some(7),
+                ..Probe::default()
+            });
+            let authority = allowed.clone();
+            engine.set_command_authority(7, std::sync::Arc::new(move || authority.load(SeqCst)));
+            let revoke_at = |at: &str| {
+                if stage == at {
+                    allowed.store(false, SeqCst);
+                }
+            };
+            revoke_at("sign");
+            let routed = route(&mut engine, tokens[0], 10.);
+            let signing = routed.iter().find_map(|action| match action {
+                Action::Sign { attempt, work, .. } => Some((*attempt, work.clone())),
+                _ => None,
+            });
+            if stage == "sign" {
+                assert!(signing.is_none(), "never signed: {routed:?}");
+                assert_eq!(
+                    engine.venue().failures,
+                    [(Error::Revoked, Some(crate::Outcome::NotSent))]
+                );
+                continue;
+            }
+            let (attempt, input) = signing.expect("signing work while the authority holds");
+            revoke_at("bind");
+            let actions = signed(&mut engine, 11., attempt, input);
+            let permit = actions.iter().find_map(|action| match action {
+                Action::ManagedHttp(action) => match action.as_ref() {
+                    HttpAction::Bind { permit, .. } => Some(*permit),
+                    _ => None,
+                },
+                _ => None,
+            });
+            if stage == "bind" {
+                assert!(permit.is_none(), "never bound: {actions:?}");
+                assert_eq!(
+                    engine.venue().failures,
+                    [(Error::Revoked, Some(crate::Outcome::NotSent))]
+                );
+                continue;
+            }
+            revoke_at("claim");
+            let claim = engine.claim_http(12., permit.expect("bound while the authority holds"));
+            if stage == "claim" {
+                assert!(!matches!(claim, Ok(Claim::Released(_))), "{claim:?}");
+                assert_eq!(engine.venue().receipts, 0, "nothing left");
+                continue;
+            }
+            assert!(matches!(claim, Ok(Claim::Released(_))));
+            assert_eq!(engine.venue().receipts, 1);
+            assert!(engine.venue().failures.is_empty());
+        }
+    }
+
     #[test]
     fn cancelled_hung_signed_read_emits_provider_cancellation_and_late_success_cannot_escape() {
         let (mut engine, tokens) = start(Probe {

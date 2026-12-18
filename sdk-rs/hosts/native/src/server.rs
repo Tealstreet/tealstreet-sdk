@@ -689,7 +689,11 @@ impl AccountHandle {
                     }),
                 });
             }
-            Ok(HostInput::Command { command, .. }) => Control::Command { client, command },
+            Ok(HostInput::Command { command, .. }) => Control::Command {
+                client,
+                command,
+                authority: None,
+            },
             Ok(HostInput::PollScaleChanged { scale, ceiling_ms }) => Control::PollScaleChanged {
                 client,
                 scale,
@@ -743,7 +747,29 @@ impl AccountHandle {
     /// the account's queue is full or it stopped: the command was not sent.
     pub fn command(&self, client: u64, command: Command) -> bool {
         self.commands
-            .try_send(Control::Command { client, command })
+            .try_send(Control::Command {
+                client,
+                command,
+                authority: None,
+            })
+            .is_ok()
+    }
+
+    /// `command` carrying a send authority (TEAL-872). It is refused `notSent` if the authority
+    /// is already false when the account takes it, and every request it owns is refused before
+    /// signing or the transport once it turns false (`Engine::set_command_authority`).
+    pub fn command_with_authority(
+        &self,
+        client: u64,
+        command: Command,
+        authority: safe_cex_engine::CommandAuthority,
+    ) -> bool {
+        self.commands
+            .try_send(Control::Command {
+                client,
+                command,
+                authority: Some(authority),
+            })
             .is_ok()
     }
 
@@ -821,6 +847,8 @@ enum Control {
     Command {
         client: u64,
         command: Command,
+        /// TEAL-872: the host's send authority for this command, if any.
+        authority: Option<safe_cex_engine::CommandAuthority>,
     },
     NetworkRestored,
     PollScaleChanged {
@@ -1051,8 +1079,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             if unstarted && self.host.address_setup_settled() {
                 unstarted = false;
                 self.host.turn(|host| host.engine.start((host.clock)()));
-                for (client, command) in held_commands.drain(..) {
-                    self.command(client, command);
+                for (client, command, authority) in held_commands.drain(..) {
+                    self.command_authorized(client, command, authority);
                 }
                 self.execute();
             }
@@ -1062,10 +1090,12 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     Some(Control::Join { client, outgoing, cancel, account_auth, ready }) => {
                         let _ = ready.send(self.join(client, outgoing, cancel, account_auth));
                     }
-                    Some(Control::Command { client, command }) if unstarted => {
-                        held_commands.push((client, command));
+                    Some(Control::Command { client, command, authority }) if unstarted => {
+                        held_commands.push((client, command, authority));
                     }
-                    Some(Control::Command { client, command }) => self.command(client, command),
+                    Some(Control::Command { client, command, authority }) => {
+                        self.command_authorized(client, command, authority);
+                    }
                     Some(Control::NetworkRestored) => {
                         self.host.turn(|host| {
                             let now = (host.clock)();
@@ -1185,6 +1215,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         for notice in notices {
             match notice {
                 Notice::CommandDone { command, result } => {
+                    self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
                     if let Some(pending) = &pending
                         && let Some(symbols) = &pending.own
@@ -1221,6 +1252,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     }
                 }
                 Notice::CommandFailed { command, error } => {
+                    self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
                     if let Some(pending) = &pending
                         && pending.own.is_some()
@@ -1926,7 +1958,32 @@ impl<V: Venue, T: Transport> Account<V, T> {
             .turn(|host| host.engine.handle((host.clock)(), Event::Command(command)));
     }
 
-    fn command(&mut self, client: u64, mut command: Command) {
+    #[cfg(test)]
+    fn command(&mut self, client: u64, command: Command) {
+        self.command_authorized(client, command, None);
+    }
+
+    fn command_authorized(
+        &mut self,
+        client: u64,
+        mut command: Command,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+    ) {
+        // TEAL-872: taken off the queue after its authority ended: nothing was sent
+        if authority.as_ref().is_some_and(|authority| !authority()) {
+            if let Some(command) = command_id(&mut command) {
+                let error = VenueError::new("The account changed before this command was sent")
+                    .outcome(safe_cex_engine::Outcome::NotSent);
+                let text = encode_notice(ServerNotice::Done {
+                    command: *command,
+                    result: None,
+                    error: Some(error.legacy_text().into()),
+                    detail: Some(&error),
+                });
+                self.send(client, Outgoing::Text(self.bounded_done(*command, text)));
+            }
+            return;
+        }
         if let Some(error) = self.host.terminal.clone() {
             if let Some(command) = command_id(&mut command) {
                 let text = encode_notice(ServerNotice::Done {
@@ -2124,6 +2181,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 leg_kinds,
             },
         );
+        if let Some(authority) = authority {
+            self.host.engine.set_command_authority(internal, authority);
+        }
         self.handle(command);
     }
 
@@ -2599,7 +2659,7 @@ async fn connection(
                         Ok(input) => {
                             let control = match input {
                                 HostInput::PublicFeedUpdate(_) => unreachable!("provider controls are rejected before command dispatch"),
-                                HostInput::Command { command, .. } => Control::Command { client, command },
+                                HostInput::Command { command, .. } => Control::Command { client, command, authority: None },
                                 HostInput::PollScaleChanged { scale, ceiling_ms } => {
                                     Control::PollScaleChanged { client, scale, ceiling_ms }
                                 }
@@ -3273,6 +3333,52 @@ mod tests {
         assert_eq!(done["detail"]["outcome"], "unknown");
         assert!(actor.pending.is_empty());
         assert_eq!(*sent.borrow(), [safe_cex_engine::Method::Post]);
+    }
+
+    // TEAL-872: a command taken off the account's queue after its authority ended is answered
+    // notSent under its own id and never reaches the engine; one whose authority holds is
+    // handled, its authority registered for the requests it owns.
+    #[test]
+    fn a_command_taken_after_its_authority_ended_is_not_sent() {
+        let (mut actor, mut receivers) = event_actor(4096);
+        while receivers[0].try_recv().is_ok() {}
+        let handled =
+            |actor: &Account<Stub, NoTransport>| actor.host.engine.venue().0.borrow().len();
+        let (before, waiting) = (handled(&actor), actor.pending.len());
+        actor.command_authorized(
+            1,
+            Command::FetchLeverage {
+                command: 81,
+                symbol: "BTC-USD".into(),
+            },
+            Some(Arc::new(|| false)),
+        );
+        let done = receive_notice(&mut receivers[0]);
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["command"], 81);
+        assert_eq!(done["detail"]["outcome"], "notSent");
+        assert_eq!(handled(&actor), before, "never handled");
+        assert_eq!(actor.pending.len(), waiting, "nothing waits on it");
+
+        actor.command_authorized(
+            1,
+            Command::FetchLeverage {
+                command: 82,
+                symbol: "BTC-USD".into(),
+            },
+            Some(Arc::new(|| true)),
+        );
+        assert_eq!(handled(&actor), before + 1, "control: handled");
+        let internal = *actor
+            .pending
+            .iter()
+            .find(|(_, pending)| pending.original == 82)
+            .unwrap()
+            .0;
+        assert!(
+            actor.host.engine.has_command_authority(internal),
+            "the engine checks it before each signature and IO handoff"
+        );
     }
 
     #[tokio::test]

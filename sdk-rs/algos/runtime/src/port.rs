@@ -38,6 +38,23 @@ pub trait AccountPort {
     fn subscribe(&self) -> mpsc::UnboundedReceiver<Change>;
     fn next_command_id(&self) -> CommandId;
     fn command(&self, command: Command) -> CommandFuture;
+    /// `command` under a host send authority (TEAL-872): nothing it owns is signed or handed to
+    /// the transport once `authority` is false. A port that cannot fence it refuses it
+    /// `notSent` rather than send it unfenced.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn command_with_authority(
+        &self,
+        command: Command,
+        authority: safe_cex_engine::CommandAuthority,
+    ) -> CommandFuture {
+        let _ = (command, authority);
+        Box::pin(async {
+            Err(
+                VenueError::new("This account cannot fence the command; it was not sent")
+                    .outcome(safe_cex_engine::Outcome::NotSent),
+            )
+        })
+    }
     /// The venue's capability record: which cancel and amend forms it accepts.
     fn capabilities(&self) -> Capabilities;
     /// A wire reply to the client that started the algo, under an existing op

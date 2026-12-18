@@ -1360,3 +1360,44 @@ async fn an_in_place_only_release_still_returns_an_upgraded_account_in_place() {
         })
         .await;
 }
+
+// TEAL-872: a resident's command signs and sends only under the authority it was admitted
+// with, which the engine reads before each signature and IO handoff.
+#[tokio::test]
+async fn a_resident_authority_ends_when_the_account_returns_to_the_browser() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let authority = f.account.signing.resident_authority().unwrap();
+            assert!(authority(), "the resident key signs for the account");
+
+            let (joined, _browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+
+            assert!(
+                !authority(),
+                "a command admitted before the switch signs nothing"
+            );
+            assert!(
+                joined.signing.resident_authority().is_none(),
+                "no resident authority is issued once the browser signs"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_resident_authority_ends_when_the_resident_key_is_erased() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let authority = f.account.signing.resident_authority().unwrap();
+            f.account.delegated().unwrap().revoke();
+            assert!(!authority(), "an erased key authorizes nothing");
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}

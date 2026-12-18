@@ -712,6 +712,13 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
             result
         })
     }
+    fn command_with_authority(
+        &self,
+        command: Command,
+        authority: safe_cex_engine::CommandAuthority,
+    ) -> CommandFuture {
+        self.port.command_with_authority(command, authority)
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()
     }
