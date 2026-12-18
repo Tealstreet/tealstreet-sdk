@@ -346,7 +346,8 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
   assertAboveMinimum(sizing, market, exchange.name);
 
-  // Native Bitget refuses an Index TP/SL on every product and account mode; refuse it before Mark replaces it.
+  // Native Bitget refuses an Index trigger on every product and account mode. Refuse an Index stop here, before
+  // Mark replaces it; an Index take-profit is passed through for the native refusal.
   if (
     BITGET_VENUES.includes(exchange.name) &&
     stopLoss !== undefined &&
