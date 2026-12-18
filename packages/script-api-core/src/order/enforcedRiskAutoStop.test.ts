@@ -908,9 +908,14 @@ it.each([
       policy: { ...book.policy, ...(floor !== undefined && { minStopDistancePct: floor }) },
       ctx: { ...book.ctx, market: { ...book.ctx.market, takerFee: 0 } },
     };
-    const result = autoStopOpening(zeroFeeBook, Long, [{ price: 101, nativeSize: 100, marketFilled: true }]);
+    const legs = [{ price: 101, nativeSize: 100, marketFilled: true }];
+    const result = autoStopOpening(zeroFeeBook, Long, legs);
     expect(result).toMatchObject(expected);
     if (!('minStopDistancePct' in expected)) expect(result).not.toHaveProperty('minStopDistancePct');
+    // only the opening names the floor: where it sizes nothing, autoStopPrice answers the same kind without it
+    const priced = autoStopPrice(zeroFeeBook, Long, { candidateLegs: legs });
+    if (result.kind !== 'price') expect(priced.kind).toBe(result.kind);
+    expect(priced).not.toHaveProperty('minStopDistancePct');
   },
 );
 

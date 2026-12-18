@@ -8,8 +8,8 @@ use crate::currency::RiskCurrencyContext;
 use crate::host::fixtures::{ACCOUNT, T0, state};
 use crate::settings::{AccountPolicy, EnforcedPolicy, MaxLoss};
 use crate::types::{
-    AutoStopNone, Leg, Market, Order, OrderExtra, OrderStatus, OrderType, PerSide, Position,
-    PositionExtra, PositionMode, Precision, RefuseDecision, UnknownBracketEntry, Warning,
+    AutoStopNone, CapDecision, Leg, Market, Order, OrderExtra, OrderStatus, OrderType, PerSide,
+    Position, PositionExtra, PositionMode, Precision, RefuseDecision, UnknownBracketEntry, Warning,
 };
 
 /// TS: LINEAR_BTCUSDT.
@@ -708,6 +708,38 @@ fn host_names_the_distance_only_where_the_gate_refuses_at_it() {
     assert_eq!(
         message.text,
         "Not sent. Even the smallest size of this order would put the stop closer than 0.5% from price."
+    );
+}
+
+// Review B of #4414: a refuse-mode cap found a size that fits, and the gate's own reasons keep
+// their wording; only a plain refusal at the floor is worded as the floor's
+#[test]
+fn a_floor_refusal_is_worded_as_the_floors_only_where_the_gate_refuses() {
+    let cap = Outcome::NotSent(NotSentOutcome {
+        send: Literal,
+        decision: Decision::Cap(CapDecision {
+            reducing_size: 0.0,
+            opening_size: 0.1,
+            available_size: 0.05,
+            committed_loss: 90.0,
+            max_loss: 100.0,
+        }),
+        message: "core".into(),
+        message_info: None,
+    });
+    assert_eq!(refused_wording(&cap, Some(0.5)), None);
+    assert_eq!(
+        refused_wording(&refused(Refusal::NoStop, None), Some(0.5)),
+        auto_stop_wording(&refused(Refusal::NoStop, None))
+    );
+    assert!(auto_stop_wording(&refused(Refusal::NoStop, None)).is_some());
+    assert_eq!(
+        refused_wording(&refused(Refusal::ExceedsMaxLoss, None), Some(0.5)),
+        Some(messages::auto_no_fit_distance(0.5))
+    );
+    assert_eq!(
+        refused_wording(&refused(Refusal::ExceedsMaxLoss, None), None),
+        None
     );
 }
 

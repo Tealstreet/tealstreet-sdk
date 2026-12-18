@@ -271,9 +271,7 @@ pub fn decide_enforced_risk_opening(
                 .then_some(percent)
             })
             .map(messages::auto_stop_distance_cap),
-        Outcome::NotSent(_) if auto_stop_loss => refused_floor
-            .map(messages::auto_no_fit_distance)
-            .or_else(|| auto_stop_wording(&decided)),
+        Outcome::NotSent(_) if auto_stop_loss => refused_wording(&decided, refused_floor),
         Outcome::NotSent(_) => None,
     };
     let outcome = match &worded {
@@ -290,6 +288,23 @@ pub fn decide_enforced_risk_opening(
         auto_stop,
         auto_sized,
     }
+}
+
+/// Auto stop loss's wording for an order not sent. A refusal at the add floor the core named is the
+/// floor's (TEAL-844) only where the gate refuses there, and after `auto_stop_wording`'s own
+/// reasons: a cap in refuse mode found a size that fits, so it keeps the gate's message.
+pub(crate) fn refused_wording(
+    outcome: &Outcome,
+    refused_floor: Option<f64>,
+) -> Option<RuntimeMessage> {
+    auto_stop_wording(outcome).or_else(|| match (outcome, refused_floor) {
+        (Outcome::NotSent(not_sent), Some(percent))
+            if matches!(not_sent.decision, Decision::Refuse(_)) =>
+        {
+            Some(messages::auto_no_fit_distance(percent))
+        }
+        _ => None,
+    })
 }
 
 /// TS: pastMaxLossAlone. The position alone, without its entries and stops, is past its max loss

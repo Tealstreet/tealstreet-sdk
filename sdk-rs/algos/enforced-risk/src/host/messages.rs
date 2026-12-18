@@ -129,7 +129,8 @@ pub const AUTO_STOP_LIMIT_CANCEL_KEY: &str = "trade.enforced-risk-auto-stop-limi
 pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{symbol}} {{side}}; auto stop loss then places a market stop at your max loss.";
 
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
-/// `riskText` default (no `en/trade.json` entry exists); other locales translate these keys.
+/// `riskText` default; `en/trade.json` holds it only for keys the SDK wrote (the Auto SL distance
+/// copy, TEAL-737 and TEAL-844). Other locales translate these keys.
 pub const RUNTIME_MESSAGES: [(&str, &str); 34] = [
     AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
