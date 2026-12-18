@@ -23,6 +23,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 mod interest;
 mod positions;
+#[allow(dead_code)] // wired once the outbox lands
+pub(crate) mod replay;
 #[cfg(test)]
 mod tests;
 
@@ -857,6 +859,7 @@ fn receive(text: &str, received: Instant, leases: &mut Leases, gaps: &Mutex<Gaps
                 .unwrap()
                 .ack(ids.iter().chain(refused.iter().map(|r| &r.id)));
         }
+        HubFrame::Replay(_) => {}
         HubFrame::Unknown => {}
     }
     Change::default()

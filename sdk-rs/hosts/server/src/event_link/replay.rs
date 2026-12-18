@@ -1,0 +1,283 @@
+//! Fill re-derivation after an abnormal end (REALTIME_EVENTS_v1 §10.4). The hub
+//! sends `replay` for a window an ended epoch could not report; the account's
+//! algo host reads the venue's fills for it through the same typed read as
+//! `fetchHistoricalFills`, and each execution becomes one `fill` marked
+//! `replayed`, keyed by order and execution under the replay prefix (§6.4).
+use safe_cex_engine::engine::{Command, CommandId, Query};
+use serde::Deserialize;
+use tealstreet_events::v1::{
+    AccountBody, FillT0, FillT1, FillVerb, OrderSide, T1, replayed_fill_key,
+};
+
+/// Venues whose one account-wide fills read covers every symbol in a bounded
+/// window (§10.4's list). The rest answer a no-symbol read with `[]` (OKX,
+/// Binance, BloFin, Paradex, BingX, AsterDEX, ApeX, Bitunix, KuCoin spot) or
+/// refuse it (MEXC, Phemex, Bitrue, Binance options), so a replay reads nothing.
+/// Bybit's read leaves spot out, Lighter covers perps only, and Kraken and
+/// Lighter walk back from now, so a busy account can hit their page caps.
+pub(crate) const REPLAY_VENUES: &[&str] = &[
+    "backpack",
+    "bitget",
+    "bitgetinverse",
+    "bitgetusdc",
+    "bybit",
+    "bybitdemo",
+    "bybitinverse",
+    "bybitspot",
+    "coinbase",
+    "coinbasespot",
+    "cryptocom",
+    "derive",
+    "grvt",
+    "hyperliquid",
+    "hyrotrader",
+    "kraken",
+    "kucoin",
+    "lighter",
+    "lighter-robinhood",
+    "woo",
+];
+
+/// Replayed fills one window sends, oldest first; the rest are dropped and logged.
+pub(crate) const MAX_REPLAYED_FILLS: usize = 100;
+
+pub(crate) fn replays(venue: &str) -> bool {
+    REPLAY_VENUES.contains(&venue)
+}
+
+/// The typed read `fetchHistoricalFills({from, to})` sends, in milliseconds:
+/// every `FillHistoryTime` keeps a millisecond bound as it is.
+pub(crate) fn query(command: CommandId, from_ms: u64, to_ms: u64) -> Command {
+    Command::Query {
+        command,
+        query: Query::Fills {
+            symbol: None,
+            order_id: None,
+            from_ms: Some(from_ms as f64),
+            to_ms: Some(to_ms as f64),
+            limit: None,
+        },
+    }
+}
+
+/// One execution, as the fills read answers (`Execution`, timestamp in seconds).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Execution {
+    id: Option<String>,
+    timestamp: f64,
+    symbol: String,
+    order_id: Option<String>,
+    price: f64,
+    qty: f64,
+    side: OrderSide,
+    commission: Option<f64>,
+    realized_pnl: Option<f64>,
+}
+
+/// A venue execution inside the replay window.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReplayedFill {
+    pub symbol: String,
+    /// The venue's order id: the live fill's order key (AGT-196's `fillKey`).
+    pub order_id: String,
+    pub execution_id: String,
+    /// The venue's time (ms), the event's `occurredAt`.
+    pub occurred_at: u64,
+    pub side: OrderSide,
+    pub qty: f64,
+    pub price: f64,
+    pub fee: Option<f64>,
+    pub realized_pnl: Option<f64>,
+}
+
+/// The executions in `from_ms..=to_ms`, oldest first, at most
+/// `MAX_REPLAYED_FILLS`, and how many past that were dropped. A venue may
+/// ignore a bound, so the window is applied here too. An execution without
+/// its order id cannot carry the AGT-196 claim, so it is not replayed.
+pub(crate) fn parse(
+    result: &str,
+    from_ms: u64,
+    to_ms: u64,
+) -> Result<(Vec<ReplayedFill>, usize), serde_json::Error> {
+    let rows: Vec<Execution> = serde_json::from_str(result)?;
+    let mut fills: Vec<ReplayedFill> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let at = row.timestamp * 1000.0;
+            if !at.is_finite() || at < from_ms as f64 || at > to_ms as f64 {
+                return None;
+            }
+            let order_id = row.order_id.filter(|id| !id.is_empty())?;
+            let occurred_at = at.round() as u64;
+            let execution_id = row
+                .id
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| format!("{occurred_at}:{}:{}", row.price, row.qty));
+            Some(ReplayedFill {
+                symbol: row.symbol,
+                order_id,
+                execution_id,
+                occurred_at,
+                side: row.side,
+                qty: row.qty,
+                price: row.price,
+                fee: row.commission,
+                realized_pnl: row.realized_pnl,
+            })
+        })
+        .collect();
+    fills.sort_by(|a, b| {
+        (a.occurred_at, &a.order_id, &a.execution_id).cmp(&(
+            b.occurred_at,
+            &b.order_id,
+            &b.execution_id,
+        ))
+    });
+    fills.dedup_by(|a, b| a.order_id == b.order_id && a.execution_id == b.execution_id);
+    let dropped = fills.len().saturating_sub(MAX_REPLAYED_FILLS);
+    fills.truncate(MAX_REPLAYED_FILLS);
+    Ok((fills, dropped))
+}
+
+impl ReplayedFill {
+    /// The event's `event_id` key (§6.4).
+    pub(crate) fn natural_key(&self) -> String {
+        replayed_fill_key(&self.symbol, &self.order_id, &self.execution_id)
+    }
+
+    /// One execution is never proof its order is done, so a replayed fill
+    /// reads `partiallyFilled`, as a live fill without that proof does.
+    pub(crate) fn body(&self, symbol: String, fill_key: String, placed_here: bool) -> AccountBody {
+        AccountBody::Fill {
+            t0: FillT0 {
+                symbol,
+                side: self.side,
+                verb: FillVerb::PartiallyFilled,
+                algo: None,
+                fill_key,
+                placed_here,
+            },
+            t1: T1::Present(FillT1 {
+                quantity: Some(self.qty),
+                average_price: Some(self.price),
+                fee: self.fee,
+                realized_pnl: self.realized_pnl,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FROM: u64 = 1_700_000_000_000;
+    const TO: u64 = 1_700_000_600_000;
+
+    fn row(id: &str, order: &str, seconds: f64) -> serde_json::Value {
+        serde_json::json!({"id":id,"timestamp":seconds,"symbol":"BTCUSDT","orderId":order,
+            "price":100.5,"qty":0.25,"side":"buy","commission":0.01,"realizedPnl":-1.5,
+            "maker":false})
+    }
+
+    #[test]
+    fn replay_venues_are_the_account_wide_fill_readers() {
+        assert!(replays("bybit") && replays("hyperliquid") && replays("lighter-robinhood"));
+        assert!(!replays("okx") && !replays("binance") && !replays("mexc"));
+        let mut sorted = REPLAY_VENUES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, REPLAY_VENUES, "sorted, no duplicates");
+    }
+
+    #[test]
+    fn replay_query_is_one_account_wide_bounded_fills_read() {
+        let Command::Query { command, query } = query(7, FROM, TO) else {
+            panic!("a fills query");
+        };
+        assert_eq!(command, 7);
+        assert_eq!(
+            query,
+            Query::Fills {
+                symbol: None,
+                order_id: None,
+                from_ms: Some(FROM as f64),
+                to_ms: Some(TO as f64),
+                limit: None,
+            }
+        );
+    }
+
+    #[test]
+    fn replay_parse_keeps_the_window_oldest_first_once() {
+        let at = |ms: u64| ms as f64 / 1000.0;
+        let rows = serde_json::json!([
+            row("e3", "o2", at(FROM + 3_000)),
+            row("e1", "o1", at(FROM)),
+            row("late", "o1", at(TO + 1)),
+            row("early", "o1", at(FROM - 1)),
+            row("e2", "o1", at(TO)),
+            row("e1", "o1", at(FROM)),
+            {"id":"orphan","timestamp":at(FROM + 1),"symbol":"BTCUSDT","price":1.0,"qty":1.0,"side":"sell"},
+        ]);
+        let (fills, dropped) = parse(&rows.to_string(), FROM, TO).unwrap();
+        assert_eq!(dropped, 0);
+        let ids: Vec<_> = fills.iter().map(|f| f.execution_id.as_str()).collect();
+        assert_eq!(ids, ["e1", "e3", "e2"]);
+        assert_eq!(fills[0].occurred_at, FROM);
+        assert_eq!(fills[0].side, OrderSide::Buy);
+        assert_eq!(fills[0].fee, Some(0.01));
+        assert_eq!(fills[0].realized_pnl, Some(-1.5));
+    }
+
+    #[test]
+    fn replay_parse_names_an_execution_without_its_own_id() {
+        let rows = serde_json::json!([
+            {"timestamp":FROM as f64 / 1000.0,"symbol":"ETHUSDT","orderId":"o9","price":2.0,"qty":3.0,"side":"sell"},
+        ]);
+        let (fills, _) = parse(&rows.to_string(), FROM, TO).unwrap();
+        assert_eq!(fills[0].execution_id, format!("{FROM}:2:3"));
+        assert_eq!(fills[0].fee, None);
+    }
+
+    #[test]
+    fn replay_parse_caps_a_window_and_counts_the_rest() {
+        let rows: Vec<_> = (0..MAX_REPLAYED_FILLS as u64 + 5)
+            .map(|n| row(&format!("e{n:03}"), "o1", (FROM + n) as f64 / 1000.0))
+            .collect();
+        let (fills, dropped) = parse(&serde_json::Value::from(rows).to_string(), FROM, TO).unwrap();
+        assert_eq!(fills.len(), MAX_REPLAYED_FILLS);
+        assert_eq!(dropped, 5);
+        assert_eq!(fills[0].execution_id, "e000");
+    }
+
+    #[test]
+    fn replay_parse_refuses_a_result_that_is_not_a_fill_list() {
+        assert!(parse(r#"{"rows":[]}"#, FROM, TO).is_err());
+    }
+
+    #[test]
+    fn replayed_fill_body_is_a_partial_fill_with_its_amounts() {
+        let (fills, _) = parse(
+            &serde_json::json!([row("e1", "o1", FROM as f64 / 1000.0)]).to_string(),
+            FROM,
+            TO,
+        )
+        .unwrap();
+        let fill = &fills[0];
+        assert_eq!(fill.natural_key(), replayed_fill_key("BTCUSDT", "o1", "e1"));
+        let AccountBody::Fill { t0, t1 } = fill.body("BTCUSDT".into(), "k".repeat(64), true)
+        else {
+            panic!("a fill");
+        };
+        assert_eq!(t0.verb, FillVerb::PartiallyFilled);
+        assert!(t0.placed_here);
+        assert_eq!(t0.fill_key, "k".repeat(64));
+        let T1::Present(t1) = t1 else {
+            panic!("amounts captured");
+        };
+        assert_eq!(t1.quantity, Some(0.25));
+        assert_eq!(t1.average_price, Some(100.5));
+    }
+}
