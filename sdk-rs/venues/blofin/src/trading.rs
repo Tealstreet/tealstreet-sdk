@@ -5914,7 +5914,8 @@ impl ReadBackRow<'_> {
     fn attachment(&self) -> Option<&crate::wire::Attachment<'_>> {
         self.attach_algo_orders.as_deref().and_then(<[_]>::first)
     }
-    /// A leg field reads from the order first, then its first attachment (as `account::source`).
+    /// A leg field reads any non-zero order value, else its first attachment, as on master;
+    /// `account::source` takes a trigger from the order only when it is above 0.
     fn leg(&self, own: f64, attached: impl Fn(&crate::wire::Attachment<'_>) -> f64) -> f64 {
         if own != 0.0 {
             own

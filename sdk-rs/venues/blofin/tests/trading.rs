@@ -3156,7 +3156,9 @@ fn place_full_position_tp(h: &mut Harness) {
 }
 
 #[test]
-fn first_seen_unknown_size_cannot_release_a_protective_cancel() {
+fn a_native_size_that_reads_0_is_whole_position_protection() {
+    // As on master, an omitted, malformed or null size reads 0: whole-position protection,
+    // so its protective cancel goes out as any whole-position order's does.
     for adding in [false, true] {
         for size in ["", r#","size":"malformed""#, r#","size":null"#] {
             let mut h = Harness::new();
@@ -3174,23 +3176,18 @@ fn first_seen_unknown_size_cannot_release_a_protective_cancel() {
                 seed_distinct_bracket(&mut h, 92, 54000, 5);
                 cancel_distinct_take_profits(&mut h, &[91, 92]);
             }
-            if size.ends_with("null") {
-                let cancel = h.take("cancel-tpsl");
-                let sent: serde_json::Value =
-                    serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
-                let mut ids: Vec<_> = sent
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|row| row["tpslId"].as_str().unwrap().to_owned())
-                    .collect();
-                ids.sort();
-                let expected: &[&str] = if adding { &["91"] } else { &["91", "92"] };
-                assert_eq!(ids, expected, "{:?}", cancel.body);
-            } else {
-                assert!(h.requests.iter().all(|(method, _)| *method == Method::Get));
-                assert!(!h.failures.is_empty());
-            }
+            let cancel = h.take("cancel-tpsl");
+            let sent: serde_json::Value =
+                serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
+            let mut ids: Vec<_> = sent
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["tpslId"].as_str().unwrap().to_owned())
+                .collect();
+            ids.sort();
+            let expected: &[&str] = if adding { &["91"] } else { &["91", "92"] };
+            assert_eq!(ids, expected, "{size}: {:?}", cancel.body);
         }
     }
 }
@@ -3210,12 +3207,18 @@ fn private_cancel_before_exact_ack_retains_owed_stop() {
             cancel_distinct_take_profits(&mut h, &[91, 92]);
         }
         let cancel = h.take("cancel-tpsl");
-        let terminal = if explicit {
-            r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","state":"canceled","slTriggerPriceType":"last","slTriggerPrice":"54900"}]}"#
+        // A complete terminal row; the explicit one reports a stop moved in flight.
+        let size = if adding {
+            "-1"
         } else {
-            r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","state":"canceled"}]}"#
+            r#"4","tpTriggerPrice":"65000"#
         };
-        h.ws(terminal);
+        let stop = if explicit {
+            r#""slTriggerPrice":"54900","slTriggerPriceType":"last""#
+        } else {
+            r#""slTriggerPrice":"55000","slTriggerPriceType":"mark""#
+        };
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"{size}","marginMode":"cross","positionSide":"net",{stop},"state":"canceled"}}]}}"#));
         let reply = if adding {
             r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#
         } else {
@@ -3627,7 +3630,7 @@ fn conditional_can_reuse_a_terminal_ordinary_display_id() {
     h.open_private();
     h.seed();
     seed_order(&mut h, "91", "");
-    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"91","state":"canceled"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"91","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"canceled"}]}"#);
     h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"91","orderType":"trigger","side":"buy","size":"4","triggerPrice":"55000","state":"live"}]}"#);
     let order = h.e.store().order("91").unwrap();
     assert_eq!(order.kind, safe_cex_engine::model::OrderType::Conditional);
@@ -3715,7 +3718,7 @@ fn foreign_terminal_fill_prefix_does_not_hide_a_new_order_in_either_feed() {
         h.open_private();
         h.seed();
         seed_order(&mut h, "91", "");
-        h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"91","filledSize":"4","averagePrice":"60000","state":"filled"}]}"#);
+        h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"91","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","filledSize":"4","averagePrice":"60000","state":"filled"}]}"#);
         assert_eq!(
             h.e.store().order("91").unwrap().status,
             safe_cex_engine::model::OrderStatus::Closed
@@ -3900,7 +3903,7 @@ fn listed_cancel_preserves_new_caller_from_an_untagged_old_terminal_frame() {
         r#"{"code":"0","data":[{"orderId":"191","code":"0"}]}"#,
     );
     seed_order(&mut h, "191", r#","clientOrderId":"callerB""#);
-    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"191","state":"canceled"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"191","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"canceled"}]}"#);
     let order = h.e.store().order("191").unwrap();
     assert_eq!(order.client_order_id.as_deref(), Some("callerB"));
     assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Open);
@@ -3921,7 +3924,7 @@ fn cancel_ack_confirms_the_first_caller_but_not_another() {
             }),
         );
         h.collect();
-        h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"191","clientOrderId":"callerA","state":"live"}]}"#);
+        h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"191","clientOrderId":"callerA","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"}]}"#);
         h.reply(
             "cancel-batch-orders",
             &format!(

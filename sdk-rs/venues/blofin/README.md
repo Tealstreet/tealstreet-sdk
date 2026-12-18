@@ -132,8 +132,8 @@ and entry brackets. Cancel-and-replace that preserves a conditional entry’s
 attached stop or a whole-position stop requires its known trigger source.
 The in-place TP removal can still run when its cancel-and-replace fallback
 cannot preserve the stop.
-Order snapshots and private stream rows publish venue-reported sources. Partial
-private updates inherit the known leg fields for the same native order. A
+Order snapshots and private stream rows publish venue-reported sources. A private
+update inherits no leg or field from an earlier row (see Protection updates). A
 protective edit copies verified sources into the store. Newer conflicting
 observations or stale open readback after a terminal update leave the edit
 unconfirmed and refresh the census. A terminal readback with the edited terms
@@ -270,23 +270,26 @@ conflicting census row preserves the stored order and leaves its market
 unproven for write reconciliation. A conditional amend requires conditional
 readback even when a native TP/SL row reports the same algo ID.
 
-Every row states its TP/SL legs whole, on the private feed, the census and the
-amend read-back alike. A trigger or execution price that is null, blank,
-omitted or malformed text reads 0: a trigger of 0 means no leg, and an
-execution price of 0 means market (`-1`) when the leg is placed again. A bool,
-array or object price fails its row: the feed skips it and keeps the known
-order, and the census rejects it. A top-level trigger above 0 wins; otherwise the
-first `attachAlgoOrders` entry gives it, so BloFin's `orders-algo` trigger push,
-which sends top-level nulls beside its attached legs, reads its legs from the
-attachment. An empty, null or absent list gives none. A census row clears a leg
-that reads 0, except that a working row mapping to no order at all keeps its
-stored copies and leaves its market unproven. The feed removes a native TP/SL leg
-the order held, and an ordinary entry's synthetic leg, the same way, and clears
-the linked parent's reference.
-That push also names the trigger's own algoId as its `tpslId`; such a row is the
-trigger order, never a native TP/SL order.
-An ordinary order retains its known size on a private null size. Native TP/SL
-uses null size for whole-position protection.
+Every row is read as sent, as on master: nothing is inherited from an earlier row.
+A trigger or execution price that is null, blank, omitted or malformed text reads
+0: a trigger of 0 means no leg, and an execution price of 0 means market (`-1`)
+when the leg is placed again. A bool, array or object price or size fails its row:
+the feed skips it and keeps the known order, and the census rejects it. The feed
+and the census take a trigger from the row when it is above 0, otherwise from the
+first `attachAlgoOrders` entry; the amend read-back takes any non-zero row value
+first. BloFin's `orders-algo` trigger push, which sends top-level nulls beside its
+attached legs, therefore reads its legs from the attachment. An empty, null or
+absent list gives none. That push also names the trigger's own algoId as its
+`tpslId`; such a row is the trigger order, never a native TP/SL order.
+
+A private row adds or updates only the orders and legs it maps. A leg it no longer
+shows stays until the next census, which clears a leg that reads 0 and, for a
+linked native TP/SL order, the parent's matching reference. A working census row
+that maps to no order keeps its stored copies and leaves its market unproven; a
+rejected row clears nothing on its parent. A conditional row without its order
+type and a positive trigger maps to nothing. A live ordinary row whose size reads
+0 (omitted, null, blank or malformed text) maps to nothing either, so the known
+order stays. A native TP/SL size that reads 0 is whole-position protection.
 
 Removing one leg in place requires live readback at the expected surviving
 size. A definite native refusal permits cancel-and-replace only while the

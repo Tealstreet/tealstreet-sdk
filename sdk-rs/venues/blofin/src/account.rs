@@ -1246,7 +1246,7 @@ impl Blofin {
         } else {
             OrderSide::Buy
         };
-        let amount = clean(o.size.unwrap_or_default().0 * m.contract_size.unwrap_or(1.0));
+        let amount = clean(o.size.0 * m.contract_size.unwrap_or(1.0));
         let filled = clean(o.filled_size.0 * m.contract_size.unwrap_or(1.0));
         let status = match o.state.as_ref() {
             "filled" | "effective" => OrderStatus::Closed,
@@ -1264,7 +1264,7 @@ impl Blofin {
             amount,
             filled,
             remaining: clean(amount - filled),
-            reduce_only: o.reduce_only.is_some_and(|value| value.0),
+            reduce_only: o.reduce_only.0,
             close: None,
             client_order_id: (!o.client_order_id.is_empty()).then(|| o.client_order_id.to_string()),
             time_in_force: Some(if o.order_type == "post_only" {
@@ -1277,7 +1277,7 @@ impl Blofin {
             take_profit: None,
             stop_loss: None,
             extra: Some(OrderExtra {
-                remaining_native: o.size.map(|size| clean(size.0 - o.filled_size.0)),
+                remaining_native: Some(clean(o.size.0 - o.filled_size.0)),
                 filled_in_placement_units: Some(o.filled_size.0),
                 // BloFin's cancel names no cause, and positions cannot prove one (its
                 // streams are unordered), so no reject reason is inferred.
@@ -1291,7 +1291,7 @@ impl Blofin {
             && !o.algo_id.is_empty()
             && o.trigger_price.0 > 0.0
         {
-            let whole_position = o.size.unwrap_or_default().0 == -1.0;
+            let whole_position = o.size.0 == -1.0;
             let amount = if whole_position { 0.0 } else { amount };
             return vec![Order {
                 id: o.algo_id.to_string(),
@@ -1369,12 +1369,6 @@ impl Blofin {
         row: &mut OrderRow<'_>,
         family: u8,
     ) -> (Source, Vec<Order>, [bool; 2], bool) {
-        if row.size.is_some_and(|size| !size.0.is_finite()) {
-            if family != 1 {
-                return (Self::source(row), Vec::new(), [false; 2], true);
-            }
-            row.size = None;
-        }
         let mut source = Self::source(row);
         let prior = match family {
             0 => self.account.sources.get_key_value(row.order_id.as_ref()),
@@ -1409,7 +1403,7 @@ impl Blofin {
             row.client_order_id = caller.clone().into();
         }
         let prior = prior.filter(|_| !new_caller);
-        if family == 0 && row.size.is_none_or(|size| size.0 <= 0.0) {
+        if family == 0 && row.size.0 <= 0.0 {
             return (source, Vec::new(), [false; 2], false);
         }
         let mut cleared = [false; 2];
@@ -1425,7 +1419,7 @@ impl Blofin {
         if prior.is_some_and(|(_, prior)| !source.same_native_order(prior)) {
             return (source, Vec::new(), cleared, true);
         }
-        if let Some((id, prior)) = prior.filter(|(_, prior)| source.same_native_order(prior)) {
+        if let Some((_, prior)) = prior.filter(|(_, prior)| source.same_native_order(prior)) {
             if source.algo_id.is_empty() {
                 source.algo_id.clone_from(&prior.algo_id);
             } else if !prior.algo_id.is_empty() && source.algo_id != prior.algo_id {
@@ -1445,12 +1439,6 @@ impl Blofin {
             source
                 .linked_parent_caller
                 .clone_from(&prior.linked_parent_caller);
-            if let Some(order) = cx.store.order(id) {
-                if row.reduce_only.is_none() {
-                    row.reduce_only = Some(crate::wire::Boolean(order.reduce_only));
-                }
-                Self::inherit_order_size_and_side(row, order, family == 1);
-            }
             // Each census row states its legs whole: a leg this native order held that
             // now reads 0 is gone.
             if family == 1 {
@@ -1472,29 +1460,6 @@ impl Blofin {
                 .map(|parent| parent.client_order_id.clone());
         }
         (source, self.map_orders(cx, row), cleared, false)
-    }
-
-    fn inherit_order_size_and_side(row: &mut OrderRow<'_>, order: &Order, native: bool) {
-        if row.size.is_none() {
-            row.size = order.extra.as_ref().and_then(|extra| {
-                extra.remaining_native.map(|remaining| {
-                    Number(remaining + extra.filled_in_placement_units.unwrap_or_default())
-                })
-            });
-        }
-        if row.side.is_empty() {
-            let side = if native && !row.order_id.is_empty() {
-                order.side.opposite()
-            } else {
-                order.side
-            };
-            row.side = if side == OrderSide::Sell {
-                "sell"
-            } else {
-                "buy"
-            }
-            .into();
-        }
     }
 
     #[inline(never)]
@@ -1818,7 +1783,8 @@ impl Blofin {
                     // A working order on this account's market that maps to nothing (an
                     // unsupported category or type) is still there: its stored copies
                     // stay, and the census proves nothing for its market.
-                    if conflict || (mapped.is_empty() && working && market.is_some()) {
+                    let rejected = conflict || (mapped.is_empty() && working && market.is_some());
+                    if rejected {
                         let mut ids = Vec::new();
                         for base in [&o.order_id, &o.tpsl_id] {
                             if !base.is_empty() {
@@ -1852,7 +1818,8 @@ impl Blofin {
                             format!("BloFin working order {last_cursor} maps to no supported order; its stored copies stay"),
                         );
                     }
-                    if !source.order_id.is_empty() && cleared.contains(&true) {
+                    // A rejected row proves nothing, so it clears no linked parent's leg.
+                    if !rejected && !source.order_id.is_empty() && cleared.contains(&true) {
                         let mut clear = source.clone();
                         clear.tp = 0.0;
                         clear.sl = 0.0;
@@ -2682,8 +2649,6 @@ impl Blofin {
                     row: OrderRow<'a>,
                     #[serde(rename = "updateTime", default)]
                     updated: Number,
-                    #[serde(rename = "reduceOnly", default)]
-                    reduce_only: Option<crate::wire::Boolean>,
                     #[serde(rename = "createTime", default)]
                     created: Number,
                     #[serde(
@@ -2703,7 +2668,6 @@ impl Blofin {
                             updated,
                             created,
                             filled,
-                            reduce_only,
                         }) = serde_json::from_str::<StreamOrder<'_>>(raw.get())
                         else {
                             cx.notice(
@@ -2716,17 +2680,9 @@ impl Blofin {
                         if let Some(qty) = filled {
                             row.filled_size = qty;
                         }
-                        let omitted_reduce_only = reduce_only.is_none();
-                        row.reduce_only = reduce_only;
                         row.drop_trigger_tpsl_alias();
                         let mut source = Self::source(&row);
                         let native = !row.tpsl_id.is_empty();
-                        if row.size.is_some_and(|size| !size.0.is_finite()) {
-                            if !native {
-                                continue;
-                            }
-                            row.size = None;
-                        }
                         let terminal = matches!(
                             row.state.as_ref(),
                             "filled"
@@ -2831,14 +2787,7 @@ impl Blofin {
                             continue;
                         }
                         let prior = prior.filter(|_| !new_caller);
-                        let known_native = native && prior.is_some();
-                        // The legs this native order held: a live row that reads one as 0 ended it.
-                        let held =
-                            prior.map_or([false; 2], |(_, prior)| [prior.tp > 0.0, prior.sl > 0.0]);
                         let ordinary = !native && row.algo_id.is_empty();
-                        if ordinary && row.size.is_some_and(|size| size.0 <= 0.0) {
-                            row.size = None;
-                        }
                         if let Some((id, prior)) = prior.filter(|(_, prior)| {
                             prior.inst_id == source.inst_id
                                 && prior.tpsl_id == source.tpsl_id
@@ -2870,39 +2819,6 @@ impl Blofin {
                                         ),
                                     );
                                 }
-                                Self::inherit_order_size_and_side(&mut row, order, native);
-                                if order.kind == OrderType::Conditional {
-                                    row.order_type = "trigger".into();
-                                    if row.trigger_price.0 == 0.0 {
-                                        row.trigger_price = Number(order.price);
-                                    }
-                                    if source.trigger_price_type.is_empty() {
-                                        source
-                                            .trigger_price_type
-                                            .clone_from(&prior.trigger_price_type);
-                                    }
-                                    if source.order_price == 0.0 {
-                                        source.order_price = prior.order_price;
-                                    }
-                                }
-                                if !native && row.price.0 == 0.0 {
-                                    row.price = Number(order.price);
-                                }
-                                if omitted_reduce_only {
-                                    row.reduce_only = Some(crate::wire::Boolean(order.reduce_only));
-                                }
-                                if !native {
-                                    if row.order_category.is_empty() {
-                                        row.order_category = "normal".into();
-                                    }
-                                    if row.order_type.is_empty() {
-                                        if order.time_in_force == Some(TimeInForce::PostOnly) {
-                                            row.order_type = "post_only".into();
-                                        } else if order.kind == OrderType::Market {
-                                            row.order_type = "market".into();
-                                        }
-                                    }
-                                }
                                 if row.client_order_id.is_empty()
                                     && let Some(client_id) = &order.client_order_id
                                 {
@@ -2930,7 +2846,7 @@ impl Blofin {
                                     .map(|parent| parent.client_order_id.clone()),
                             );
                         }
-                        if ordinary && row.size.is_none() && !terminal {
+                        if ordinary && row.size.0 <= 0.0 && !terminal {
                             continue;
                         }
                         if terminal {
@@ -3022,37 +2938,6 @@ impl Blofin {
                         });
                         if mapped && orders.is_empty() {
                             continue;
-                        }
-                        if native && !terminal {
-                            for ((suffix, price), held) in
-                                [("take_profit", source.tp), ("stop_loss", source.sl)]
-                                    .into_iter()
-                                    .zip(held)
-                            {
-                                if price == 0.0 && held {
-                                    if known_native {
-                                        self.clear_linked_protection_leg(cx, &source, suffix);
-                                    }
-                                    let id = format!("{}__{suffix}", source.tpsl_id);
-                                    if self.account.sources.get(&id).is_some_and(|known| {
-                                        known.same_native_order(&source)
-                                            && cx.store.order(&id).is_none_or(|order| {
-                                                row.client_order_id.is_empty()
-                                                    || order.client_order_id.is_none()
-                                                    || order.client_order_id.as_deref()
-                                                        == Some(row.client_order_id.as_ref())
-                                            })
-                                            && (source.algo_id.is_empty()
-                                                || known.algo_id.is_empty()
-                                                || known.algo_id == source.algo_id)
-                                    }) {
-                                        self.account.amend_fences.remove(&id);
-                                        self.account.sources.remove(&id);
-                                        self.account.source_written.remove(&id);
-                                        cx.store.remove_orders(&[&id]);
-                                    }
-                                }
-                            }
                         }
                         for mut order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
@@ -3346,19 +3231,6 @@ impl Blofin {
                 || leg.tpsl_id != source.tpsl_id
                 || (!native && (leg.order_id != order_id || !leg.algo_id.is_empty()))
             {
-                continue;
-            }
-            if !native
-                && (if suffix == "take_profit" {
-                    source.tp
-                } else {
-                    source.sl
-                }) == 0.0
-            {
-                self.account.amend_fences.remove(&leg_id);
-                self.account.sources.remove(&leg_id);
-                self.account.source_written.remove(&leg_id);
-                cx.store.remove_orders(&[&leg_id]);
                 continue;
             }
             leg.absorb_newer_references(source);
