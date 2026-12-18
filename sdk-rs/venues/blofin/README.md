@@ -174,7 +174,14 @@ chunk's refusal or failure leaves the earlier legs restored. Every placement tha
 nothing back still waits for every cancel, and a replaced plain order is still read
 back as cancelled before the first put-back. A full-position placement that would merge
 more than one held opposite leg is refused before anything is sent: the two could fall
-in different chunks. Fallback steps are registered in the same journal, while unused branches remain
+in different chunks.
+
+This fencing and ordering keep a two-part invariant against the master it replaced
+(TEAL-868): every request is one master plans and sends on its success path for the
+same plan, with the same body; and the position is never left with fewer protective
+orders than master would leave.
+
+Fallback steps are registered in the same journal, while unused branches remain
 notSent. Master's original-order protective put-back requires a proven refusal
 and no accepted replacement IDs: protective put-back kept per Sam's decision,
 SPLIT_PLAN_INVARIANT.md exception 2.
