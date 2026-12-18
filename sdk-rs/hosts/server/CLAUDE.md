@@ -224,8 +224,8 @@ through `return_delegated` under the `accounts`, holders and signer locks.
 A confirmed fee change requires a rebuild. If the request requires an in-place
 return, the host refuses the transition. Otherwise the rebuild reports stopped
 algos and leaves resting orders at the venue.
-- Phase 1 accepts a gap in hosted control before the successor is ready because fee changes are rare. The fence stops new enqueues, notices reach holders, and resting orders stay at the venue.
-- Parked sessions' fee-stop claims are taken in `InitAttempt::publish` (or `dispose_unless` for a Cosigned choice) before the successor is visible. Do not move the claim to stop time: a session back on the successor first, or a park expiring, would lose it. `DESIGN.md` -> "Builder-fee stops owe each parked session separately".
+- A fee-changing Cosigned choice builds its COSIGNED successor first (TEAL-831). Until `InitAttempt::publish` swaps it in, the DELEGATED resident stays current, signs and runs its algos; a failed build leaves it untouched. The swap sets the bar, fences the resident (`Removed`) and claims parked stops in one locked step, so no moment has no owner. Then the resident's key is revoked, algos stop with notices, DELEGATED registrations hear `mode_released`, and resting orders stay at the venue.
+- Parked sessions' fee-stop claims are taken in `InitAttempt::publish` before the successor is visible. Do not move the claim to stop time: a session back on the successor first, or a park expiring, would lose it. `DESIGN.md` -> "Builder-fee stops owe each parked session separately".
 - A proved fee rebuild that keeps delegation retains the hosted signer. Later COSIGNED return uses the normal rebuild path because that successor has no browser signer link.
 
 On an in-place return:
