@@ -2817,7 +2817,7 @@ fn a_readback_cannot_mutate_a_replaced_projected_row() {
 }
 
 #[test]
-fn a_newer_sibling_and_parent_geometry_blocks_old_proof_and_guides_the_next_edit() {
+fn a_newer_sibling_and_parent_geometry_blocks_old_proof_and_the_census_guides_the_next_edit() {
     let mut h = Harness::new();
     attached(&mut h, "0", "live");
     amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
@@ -2829,6 +2829,12 @@ fn a_newer_sibling_and_parent_geometry_blocks_old_proof_and_guides_the_next_edit
     assert!(failure(&h).unwrap().message.contains("local order changed"));
     assert_eq!(stored(&h, "12__stop_loss").price, 55000.0);
 
+    // As on master, the attached legs take the entry's new geometry from the census.
+    fire_census(&mut h);
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"61000","state":"live","tpTriggerPrice":"67000","tpOrderPrice":"-1","slTriggerPrice":"56000","slOrderPrice":"-1"}]}"#);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
     h.actions.clear();
     amend(&mut h, OrderType::StopLoss, Some(56500.0), None);
     h.reply("amend-order", LIVE_RACE_ACK);
@@ -3097,7 +3103,7 @@ fn linked_clear_does_not_clear_a_replacement_parent_generation() {
 }
 
 #[test]
-fn linked_clear_follows_the_parents_first_caller() {
+fn a_linked_native_clear_leaves_a_tagged_entrys_stop() {
     for rest in [false, true] {
         let mut h = Harness::new();
         attached(&mut h, "0", "live");
@@ -3129,12 +3135,17 @@ fn linked_clear_follows_the_parents_first_caller() {
             h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
         }
         assert_eq!(stored(&h, "12").client_order_id.as_deref(), Some("callerA"));
-        assert_eq!(h.e.store().order("12__stop_loss").is_none(), rest);
+        // As on master, ending the linked native stop leaves the entry's own stop, which
+        // takes the entry's newer price from the census.
+        let stop = if rest { 56000.0 } else { 55000.0 };
+        assert_eq!(stored(&h, "12__stop_loss").price, stop, "rest={rest}");
     }
 }
 
 #[test]
-fn linked_clear_drops_the_parents_stop_reference_and_keeps_its_take_profit() {
+fn linked_native_clear_leaves_the_entry_to_its_own_row() {
+    // As on master, the entry follows its own census row: a row without its stop drops
+    // the stop and its reference; the linked native clear changes nothing on it.
     use safe_cex_engine::model::StopTriggerType;
     for rest in [false, true] {
         let mut h = Harness::new();
@@ -3580,6 +3591,26 @@ fn an_entry_fill_frame_without_legs_leaves_them_to_the_census() {
         take_profit.extra.unwrap().tp_trigger_type,
         Some(StopTriggerType::LastPrice)
     );
+    // CX-F15: a live frame without leg keys keeps both sources, so the next stop edit
+    // still reads back the take profit it left alone, and a read-back without it fails.
+    for (take_profit, verified) in [(r#""tpTriggerPrice":"65000","#, true), ("", false)] {
+        let mut h = Harness::new();
+        attached_with_sources(&mut h, "0", "live", sources);
+        h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live"}]}"#);
+        amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+        h.reply(
+            "amend-order",
+            r#"{"code":"0","data":{"orderId":"12","code":"0"}}"#,
+        );
+        let read = h.take("order-detail");
+        h.respond(read, &format!(r#"{{"code":"0","data":{{"orderId":"12","price":"60000","size":"10",{take_profit}"tpTriggerPriceType":"last","slTriggerPrice":"56000","slTriggerPriceType":"mark","state":"live"}}}}"#));
+        assert_eq!(
+            done(&h),
+            verified,
+            "{take_profit}: {:?}",
+            failure(&h).map(|e| e.message)
+        );
+    }
 }
 
 /// CX-F9: as on master, a conditional update without its order type and trigger maps to
@@ -3632,4 +3663,163 @@ fn native_tpsl_pushes_without_legs_change_nothing() {
     h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","algoId":"A1","size":null,"tpTriggerPrice":null}]}"#);
     assert_eq!(stored(&h, "500__stop_loss").amount, 0.004);
     assert_eq!(stored(&h, "500__take_profit").price, 65000.0);
+}
+
+/// CX-F12: as on master, an update without its margin mode or position side records
+/// them as missing, so the next replacement is refused before anything is sent.
+#[test]
+fn an_update_without_margin_mode_or_position_side_refuses_the_replacement() {
+    for missing in [r#""marginMode":"cross","#, r#""positionSide":"net","#] {
+        let mut h = Harness::new();
+        conditional_with(&mut h, BOTH_LEGS);
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{}]}}"#,
+            conditional_row(&format!(r#","attachAlgoOrders":{BOTH_LEGS}"#)).replace(missing, "")
+        ));
+        amend(&mut h, OrderType::Conditional, Some(61500.0), None);
+        assert!(failure(&h).is_some(), "{missing}");
+        assert!(
+            h.pending
+                .iter()
+                .all(|r| r.method == safe_cex_engine::Method::Get),
+            "{missing}: {:?}",
+            h.pending.iter().map(|r| &r.url).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// CX-F13: as on master, a census that ends a linked native stop leaves the entry alone,
+/// even after the entry gained a caller and was replaced by another.
+#[test]
+fn a_linked_native_clear_never_touches_a_replaced_entry() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"orders-algo"}},"data":[{LINKED_BOTH}]}}"#
+    ));
+    let entry = |caller: &str, stop: &str| {
+        format!(
+            r#"{{"instId":"BTC-USDT","orderId":"12","clientOrderId":"{caller}","orderCategory":"pre_tp_sl","orderType":"limit","side":"buy","size":"10","price":"60000","slTriggerPrice":"{stop}","slTriggerPriceType":"mark","state":"live"}}"#
+        )
+    };
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"orders"}},"data":[{}]}}"#,
+        entry("callerA", "55000")
+    ));
+    let replacement = entry("callerB", "56000");
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"orders"}},"data":[{replacement}]}}"#
+    ));
+    fire_census(&mut h);
+    h.reply(
+        "orders-pending",
+        &format!(r#"{{"code":"0","data":[{replacement}]}}"#),
+    );
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "orders-tpsl-pending",
+        &format!(r#"{{"code":"0","data":[{LINKED_CLEARED}]}}"#),
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    assert!(h.e.store().order("500__stop_loss").is_none());
+    assert_eq!(stored(&h, "12").client_order_id.as_deref(), Some("callerB"));
+    assert_eq!(
+        stored(&h, "12").extra.unwrap().sl_trigger_type,
+        Some(StopTriggerType::MarkPrice)
+    );
+    assert_eq!(stored(&h, "12__stop_loss").price, 56000.0);
+}
+
+/// CX-F16: as on master, a census row on another instrument type maps nothing and
+/// changes nothing on the entry its id names.
+#[test]
+fn a_foreign_native_census_row_leaves_the_entry_alone() {
+    let mut h = Harness::new();
+    attached_with_sources(&mut h, "0", "live", r#","slTriggerPriceType":"mark""#);
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"orders-algo"}},"data":[{LINKED_BOTH}]}}"#
+    ));
+    fire_census(&mut h);
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark"}]}"#);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "orders-tpsl-pending",
+        &format!(
+            r#"{{"code":"0","data":[{}]}}"#,
+            LINKED_CLEARED.replace(r#"{"instId""#, r#"{"instType":"SPOT","instId""#)
+        ),
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    assert_eq!(
+        stored(&h, "12").extra.unwrap().sl_trigger_type,
+        Some(StopTriggerType::MarkPrice)
+    );
+}
+
+/// CX-F14: as on master, the census alone ends the linked take profit, whether or not a
+/// stop-only push came first; the entry's own legs then follow the entry's row alone.
+#[test]
+fn a_stop_only_census_follows_master_with_or_without_a_push() {
+    for (push, entry_take_profit) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut h = Harness::new();
+        attached(&mut h, "0", "live");
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{LINKED_BOTH}]}}"#
+        ));
+        let stop_only = LINKED_BOTH.replace(r#""tpTriggerPrice":"65000","#, "");
+        if push {
+            h.ws(&format!(
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{stop_only}]}}"#
+            ));
+            assert_eq!(stored(&h, "500__take_profit").price, 65000.0);
+        }
+        fire_census(&mut h);
+        let take_profit = if entry_take_profit {
+            r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","#
+        } else {
+            ""
+        };
+        h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live",{take_profit}"slTriggerPrice":"55000","slOrderPrice":"-1"}}]}}"#));
+        h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+        h.reply(
+            "orders-tpsl-pending",
+            &format!(r#"{{"code":"0","data":[{stop_only}]}}"#),
+        );
+        h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+        h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+        assert!(h.e.store().order("500__take_profit").is_none());
+        assert_eq!(stored(&h, "500__stop_loss").price, 55000.0);
+        assert_eq!(
+            h.e.store().order("12__take_profit").is_some(),
+            entry_take_profit,
+            "push={push}"
+        );
+    }
+}
+
+/// As on master, a native census row that maps nothing keeps only the copies its own ids
+/// name: an entry it no longer names follows the entry's own row.
+#[test]
+fn a_rejected_native_row_keeps_only_its_own_copies() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    h.ws(&BRACKET_FRAME.replace(
+        r#""tpslId":"500","side":"sell""#,
+        r#""tpslId":"500","orderId":"12","side":"buy""#,
+    ));
+    fire_census(&mut h);
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","size":"10","price":"60000","state":"live"}]}"#);
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "orders-tpsl-pending",
+        r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"500","state":"live"}]}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    assert!(h.e.store().order("500__stop_loss").is_some());
+    assert!(h.e.store().order("500__take_profit").is_some());
+    assert!(h.e.store().order("12__take_profit").is_none());
+    assert!(h.e.store().order("12__stop_loss").is_none());
 }

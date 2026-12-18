@@ -2741,8 +2741,9 @@ impl Blofin {
                             .as_ref()
                             .and_then(|extra| extra.remaining_native)
                             .unwrap_or(parent.amount / market.contract_size.unwrap_or(1.0)),
-                        "tpTriggerPrice" if sl => source.tp,
-                        "slTriggerPrice" if !sl => source.sl,
+                        // A frame without the sibling leg leaves it to the census.
+                        "tpTriggerPrice" if sl && source.tp > 0.0 => source.tp,
+                        "slTriggerPrice" if !sl && source.sl > 0.0 => source.sl,
                         _ => return false,
                     };
                     changed(actual, *expected).is_some()
@@ -2763,7 +2764,9 @@ impl Blofin {
                     .source_written
                     .get(store_id)
                     .is_some_and(|&seq| seq > check.planned);
+                // A source reading the leg as 0 has not shown it: the census decides.
                 named
+                    && slot > 0.0
                     && changed(slot, trigger).is_some()
                     && (written || changed(slot, observed).is_some())
             }) {
@@ -4758,15 +4761,6 @@ impl Blofin {
                     current,
                     VenueError::new("BloFin did not confirm the TP/SL edit; check Open Orders"),
                 );
-            }
-            if let Some(source) = self
-                .account
-                .sources
-                .get(&kept_id)
-                .filter(|source| !source.order_id.is_empty())
-                .cloned()
-            {
-                self.clear_linked_protection_leg(cx, &source, removed_suffix);
             }
             if self
                 .account

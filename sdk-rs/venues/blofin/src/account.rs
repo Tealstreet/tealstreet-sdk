@@ -75,7 +75,6 @@ pub struct Source {
     pub margin_mode: String,
     pub position_side: String,
     pub order_id: String,
-    linked_parent_caller: Option<Option<String>>,
     pub tpsl_id: String,
     pub algo_id: String,
     pub trigger_price_type: String,
@@ -125,24 +124,6 @@ impl Source {
             }
     }
 
-    /// Links the parent's caller once; an untagged link takes the parent's first caller.
-    fn link_parent(&mut self, parent: Option<Option<String>>) {
-        if self.linked_parent_caller.is_none()
-            || (self.linked_parent_caller == Some(None)
-                && parent.as_ref().is_some_and(Option::is_some))
-        {
-            self.linked_parent_caller = parent;
-        }
-    }
-
-    /// Whether the parent now carries a caller other than the explicit linked one.
-    fn linked_to_other_caller(linked: Option<&Option<String>>, parent: Option<&Order>) -> bool {
-        match (linked.and_then(Option::as_ref), parent) {
-            (Some(linked), Some(parent)) => parent.client_order_id.as_ref() != Some(linked),
-            _ => false,
-        }
-    }
-
     fn observe_references(&mut self, previous: Option<&Self>, seq: u64) {
         let previous = previous.filter(|prior| self.same_native_order(prior));
         for (price, kind, revision, prior) in [
@@ -169,20 +150,6 @@ impl Source {
                 kind.clone_from(known);
                 *revision = known_seq;
             }
-        }
-    }
-
-    fn clear_protection(&mut self, stop: bool) {
-        if stop {
-            self.sl = 0.0;
-            self.sl_order_price = 0.0;
-            self.sl_type.clear();
-            self.sl_reference_seq = 0;
-        } else {
-            self.tp = 0.0;
-            self.tp_order_price = 0.0;
-            self.tp_type.clear();
-            self.tp_reference_seq = 0;
         }
     }
 
@@ -1368,7 +1335,7 @@ impl Blofin {
         cx: &Cx<'_, Pending>,
         row: &mut OrderRow<'_>,
         family: u8,
-    ) -> (Source, Vec<Order>, [bool; 2], bool) {
+    ) -> (Source, Vec<Order>, bool) {
         let mut source = Self::source(row);
         let prior = match family {
             0 => self.account.sources.get_key_value(row.order_id.as_ref()),
@@ -1395,7 +1362,7 @@ impl Blofin {
                 "filled" | "effective" | "canceled" | "partially_canceled" | "order_failed"
             )
         {
-            return (source, Vec::new(), [false; 2], true);
+            return (source, Vec::new(), true);
         }
         if row.client_order_id.is_empty()
             && let Some(caller) = stored.and_then(|order| order.client_order_id.as_ref())
@@ -1404,9 +1371,8 @@ impl Blofin {
         }
         let prior = prior.filter(|_| !new_caller);
         if family == 0 && row.size.0 <= 0.0 {
-            return (source, Vec::new(), [false; 2], false);
+            return (source, Vec::new(), false);
         }
-        let mut cleared = [false; 2];
         if family == 1
             && prior.is_none()
             && matches!(
@@ -1414,52 +1380,26 @@ impl Blofin {
                 "filled" | "effective" | "canceled" | "partially_canceled" | "order_failed"
             )
         {
-            return (source, Vec::new(), cleared, false);
+            return (source, Vec::new(), false);
         }
         if prior.is_some_and(|(_, prior)| !source.same_native_order(prior)) {
-            return (source, Vec::new(), cleared, true);
+            return (source, Vec::new(), true);
         }
         if let Some((_, prior)) = prior.filter(|(_, prior)| source.same_native_order(prior)) {
             if source.algo_id.is_empty() {
                 source.algo_id.clone_from(&prior.algo_id);
             } else if !prior.algo_id.is_empty() && source.algo_id != prior.algo_id {
-                return (source, Vec::new(), cleared, true);
+                return (source, Vec::new(), true);
             }
             if family == 1
                 && !source.order_id.is_empty()
                 && !prior.order_id.is_empty()
                 && source.order_id != prior.order_id
             {
-                return (source, Vec::new(), cleared, true);
-            }
-            if family == 1 && row.order_id.is_empty() {
-                row.order_id = prior.order_id.clone().into();
-                source.order_id.clone_from(&prior.order_id);
-            }
-            source
-                .linked_parent_caller
-                .clone_from(&prior.linked_parent_caller);
-            // Each census row states its legs whole: a leg this native order held that
-            // now reads 0 is gone.
-            if family == 1 {
-                cleared = [
-                    source.tp == 0.0 && prior.tp > 0.0,
-                    source.sl == 0.0 && prior.sl > 0.0,
-                ];
+                return (source, Vec::new(), true);
             }
         }
-        if family == 1 && source.linked_parent_caller.is_none() {
-            source.linked_parent_caller = cx
-                .store
-                .order(&source.order_id)
-                .filter(|parent| {
-                    cx.store
-                        .market(&parent.symbol)
-                        .is_some_and(|market| market.id == source.inst_id)
-                })
-                .map(|parent| parent.client_order_id.clone());
-        }
-        (source, self.map_orders(cx, row), cleared, false)
+        (source, self.map_orders(cx, row), false)
     }
 
     #[inline(never)]
@@ -1477,7 +1417,6 @@ impl Blofin {
                 )
             });
         Source {
-            linked_parent_caller: None,
             execution_baseline: (
                 o.filled_size.0,
                 (o.average_price.0 > 0.0 || o.filled_size.0 == 0.0)
@@ -1770,8 +1709,7 @@ impl Blofin {
                     if last_cursor.is_empty() {
                         *failed = true;
                     }
-                    let (source, mapped, cleared, conflict) =
-                        self.census_order(cx, &mut o, *family);
+                    let (source, mapped, conflict) = self.census_order(cx, &mut o, *family);
                     let working = !matches!(
                         o.state.as_ref(),
                         "filled" | "effective" | "canceled" | "partially_canceled" | "order_failed"
@@ -1783,8 +1721,7 @@ impl Blofin {
                     // A working order on this account's market that maps to nothing (an
                     // unsupported category or type) is still there: its stored copies
                     // stay, and the census proves nothing for its market.
-                    let rejected = conflict || (mapped.is_empty() && working && market.is_some());
-                    if rejected {
+                    if conflict || (mapped.is_empty() && working && market.is_some()) {
                         let mut ids = Vec::new();
                         for base in [&o.order_id, &o.tpsl_id] {
                             if !base.is_empty() {
@@ -1817,19 +1754,6 @@ impl Blofin {
                             code::ROW_SKIPPED,
                             format!("BloFin working order {last_cursor} maps to no supported order; its stored copies stay"),
                         );
-                    }
-                    // A rejected row proves nothing, so it clears no linked parent's leg.
-                    if !rejected && !source.order_id.is_empty() && cleared.contains(&true) {
-                        let mut clear = source.clone();
-                        clear.tp = 0.0;
-                        clear.sl = 0.0;
-                        for (suffix, removed) in
-                            ["take_profit", "stop_loss"].into_iter().zip(cleared)
-                        {
-                            if removed {
-                                sources.insert(format!("{}__{suffix}", o.tpsl_id), clear.clone());
-                            }
-                        }
                     }
                     for order in mapped {
                         sources.insert(order.id.clone(), source.clone());
@@ -2292,23 +2216,6 @@ impl Blofin {
                                 }))
                     });
                     let retained: HashSet<_> = rows.iter().map(|order| order.id.clone()).collect();
-                    let cleared: Vec<_> = sources
-                        .iter()
-                        .filter(|(id, source)| {
-                            !retained.contains(*id)
-                                && !source.tpsl_id.is_empty()
-                                && source.tp == 0.0
-                                && source.sl == 0.0
-                        })
-                        .map(|(id, source)| {
-                            (
-                                source.order_id.clone(),
-                                source.inst_id.clone(),
-                                source.linked_parent_caller.clone(),
-                                id.ends_with("__stop_loss"),
-                            )
-                        })
-                        .collect();
                     sources.retain(|id, _| retained.contains(id));
                     for order in &mut rows {
                         if let Some(existing) = current
@@ -2325,39 +2232,6 @@ impl Blofin {
                             if let Some(source) = self.account.sources.get(&order.id) {
                                 sources.insert(order.id.clone(), source.clone());
                             }
-                        }
-                    }
-                    for source in sources
-                        .values_mut()
-                        .filter(|source| !source.tpsl_id.is_empty())
-                    {
-                        let parent = rows
-                            .iter()
-                            .find(|parent| {
-                                parent.id == source.order_id
-                                    && cx
-                                        .store
-                                        .market(&parent.symbol)
-                                        .is_some_and(|market| market.id == source.inst_id)
-                            })
-                            .map(|parent| parent.client_order_id.clone());
-                        source.link_parent(parent);
-                    }
-                    for (parent, instrument, linked_caller, stop) in cleared {
-                        if Source::linked_to_other_caller(
-                            linked_caller.as_ref(),
-                            rows.iter()
-                                .find(|row| row.id == parent)
-                                .or_else(|| cx.store.order(&parent)),
-                        ) {
-                            continue;
-                        }
-                        if let Some(source) = sources.get_mut(&parent).filter(|source| {
-                            source.inst_id == instrument
-                                && source.tpsl_id.is_empty()
-                                && source.algo_id.is_empty()
-                        }) {
-                            source.clear_protection(stop);
                         }
                     }
                     kept.retain(|order| !self.order_terminal(cx.store, order));
@@ -2796,10 +2670,6 @@ impl Blofin {
                             if source.algo_id.is_empty() {
                                 source.algo_id.clone_from(&prior.algo_id);
                             }
-                            if native && row.order_id.is_empty() {
-                                row.order_id = prior.order_id.clone().into();
-                                source.order_id.clone_from(&prior.order_id);
-                            }
                             if let Some(order) = cx.store.order(id) {
                                 if filled.is_none() {
                                     source.execution_baseline = prior.execution_baseline;
@@ -2825,26 +2695,6 @@ impl Blofin {
                                     row.client_order_id = client_id.clone().into();
                                 }
                             }
-                            if source.margin_mode.is_empty() {
-                                source.margin_mode.clone_from(&prior.margin_mode);
-                            }
-                            if source.position_side.is_empty() {
-                                source.position_side.clone_from(&prior.position_side);
-                            }
-                        }
-                        if native {
-                            source.linked_parent_caller = prior
-                                .and_then(|(_, previous)| previous.linked_parent_caller.clone());
-                            source.link_parent(
-                                cx.store
-                                    .order(&source.order_id)
-                                    .filter(|parent| {
-                                        cx.store
-                                            .market(&parent.symbol)
-                                            .is_some_and(|market| market.id == source.inst_id)
-                                    })
-                                    .map(|parent| parent.client_order_id.clone()),
-                            );
                         }
                         if ordinary && row.size.0 <= 0.0 && !terminal {
                             continue;
@@ -3160,43 +3010,6 @@ impl Blofin {
             _ => {}
         }
     }
-    pub(crate) fn clear_linked_protection_leg(
-        &mut self,
-        cx: &mut Cx<'_, Pending>,
-        native: &Source,
-        suffix: &str,
-    ) {
-        let parent_id = &native.order_id;
-        if Source::linked_to_other_caller(
-            native.linked_parent_caller.as_ref(),
-            cx.store.order(parent_id),
-        ) {
-            return;
-        }
-        let Some(parent) = self.account.sources.get_mut(parent_id).filter(|parent| {
-            parent.inst_id == native.inst_id
-                && parent.tpsl_id.is_empty()
-                && parent.algo_id.is_empty()
-        }) else {
-            return;
-        };
-        parent.clear_protection(suffix == "stop_loss");
-        parent.publish_stored_references(cx.store, parent_id);
-        let synthetic = format!("{parent_id}__{suffix}");
-        if !self.account.sources.get(&synthetic).is_some_and(|leg| {
-            leg.inst_id == native.inst_id
-                && leg.order_id == *parent_id
-                && leg.tpsl_id.is_empty()
-                && leg.algo_id.is_empty()
-        }) {
-            return;
-        }
-        self.account.amend_fences.remove(&synthetic);
-        self.account.source_written.remove(&synthetic);
-        self.account.sources.remove(&synthetic);
-        cx.store.remove_orders(&[&synthetic]);
-    }
-
     fn sync_private_protection_group(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -3236,9 +3049,6 @@ impl Blofin {
             leg.absorb_newer_references(source);
             if native {
                 source.absorb_newer_references(leg);
-            } else {
-                leg.tp = source.tp;
-                leg.sl = source.sl;
             }
             leg.publish_stored_references(cx.store, &leg_id);
         }

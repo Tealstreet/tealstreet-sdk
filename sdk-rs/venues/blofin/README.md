@@ -134,10 +134,11 @@ The in-place TP removal can still run when its cancel-and-replace fallback
 cannot preserve the stop.
 Order snapshots and private stream rows publish venue-reported sources. A private
 update inherits no leg or field from an earlier row and removes no leg: only the
-census removes one (see Protection updates). A protective edit copies verified sources into the store. Newer conflicting
-observations or stale open readback after a terminal update leave the edit
-unconfirmed and refresh the census. A terminal readback with the edited terms
-can still prove the edit. See [BloFin's trading API](https://docs.blofin.com/index.html#trading).
+census removes one (see Protection updates). A protective edit copies verified
+sources into the store. Newer conflicting observations or stale open readback after
+a terminal update leave the edit unconfirmed and refresh the census. A terminal
+readback with the edited terms can still prove the edit. See [BloFin's trading
+API](https://docs.blofin.com/index.html#trading).
 
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
 on order-algo with the documented string `reduceOnly: "true"` and lists reduce-only
@@ -285,15 +286,16 @@ absent list gives none. That push also names the trigger's own algoId as its
 
 The private feed never removes a leg, as on master: a row adds or updates only the
 orders and legs it maps, and a leg it no longer shows stays, with its price and
-trigger type, until the next census. Only the census clears a leg that reads 0.
-For a linked native TP/SL order it also clears the same leg's reference on the
-parent, unless the parent now carries a different caller (a newer generation);
-the other leg's reference stays. A working census row that maps to no order keeps
-its stored copies and leaves its market unproven; a rejected row clears nothing on
-its parent. A conditional row without its order
-type and a positive trigger maps to nothing. A live ordinary row whose size reads
-0 (omitted, null, blank or malformed text) maps to nothing either, so the known
-order stays. A native TP/SL size that reads 0 is whole-position protection.
+trigger type, until the next census. A frame never rewrites an entry's attached leg
+sources: those, like the legs, change only in the census, which clears a leg that
+reads 0. A native TP/SL order's census row never changes its entry: the entry
+follows its own row. A working census row that maps to no order keeps the stored
+copies its own ids name and leaves its market unproven. A row without its margin
+mode or position side records them as missing, so a replacement that needs them is
+refused before anything is sent. A conditional row without its order type and a
+positive trigger maps to nothing. A live ordinary row whose size reads 0 (omitted,
+null, blank or malformed text) maps to nothing either, so the known order stays. A
+native TP/SL size that reads 0 is whole-position protection.
 
 Removing one leg in place requires live readback at the expected surviving
 size. A definite native refusal permits cancel-and-replace only while the
