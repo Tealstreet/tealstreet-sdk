@@ -242,8 +242,8 @@ impl KeptProtection {
             source: source.cloned(),
         }
     }
-    /// Still the leg that was planned: open at the same trigger, size and caller, in the
-    /// same position, with the same source and execution price as the put-back sends.
+    /// Still the leg that was planned: open on the same side at the same trigger, size and
+    /// caller, in the same position, with the same source and execution price.
     fn holds(
         &self,
         store: &safe_cex_engine::Store,
@@ -252,6 +252,7 @@ impl KeptProtection {
         let planned = &self.order;
         let order_holds = store.order(&planned.id).is_some_and(|current| {
             matches!(current.status, OrderStatus::Open | OrderStatus::Canceling)
+                && current.side == planned.side
                 && current.price == planned.price
                 && current.amount == planned.amount
                 && current.client_order_id == planned.client_order_id
@@ -1456,15 +1457,15 @@ impl Blofin {
             })
             .collect()
     }
-    /// Each cancel chunk, then the rows putting back legs that chunk alone removes, so a
-    /// later chunk's refusal leaves them restored (TEAL-868); then every other row. A
-    /// replaced plain order is still read back before the first. `kept` names row legs.
+    /// Each cancel chunk, then the rows putting back the legs it removes, so a later
+    /// chunk's refusal leaves them restored (TEAL-868); then every other row. A replaced
+    /// plain order is still read back before the first. `kept` names each row's leg.
     fn add_cancels_and_restores(
         &self,
         job: &mut Job,
         targets: Vec<Target>,
         rows: Vec<(u8, Placement, Order)>,
-        kept: Vec<Vec<String>>,
+        kept: Vec<Option<String>>,
     ) -> Result<(), String> {
         let start = job.steps.len();
         Self::add_cancels(job, targets);
@@ -1481,18 +1482,18 @@ impl Blofin {
                 .collect();
             reads = Self::replaced_reads(&job.replacement_targets);
         }
-        let mut place = |job: &mut Job, rows: Vec<(_, Vec<String>)>| {
+        let mut place = |job: &mut Job, rows: Vec<(_, Option<String>)>| {
             job.steps.extend(reads.drain(..));
             Self::push_placements(job, rows.into_iter().map(|(row, _)| row).collect())
         };
         let mut rest: Vec<_> = rows.into_iter().zip(kept).collect();
         for step in cancels {
-            let removes = |legs: &Vec<String>| {
-                matches!(&step.effect, Effect::Cancel(targets) if !legs.is_empty()
-                    && legs.iter().all(|leg| targets.iter().any(|t| t.store_ids.contains(leg))))
+            let removes = |leg: &Option<String>| {
+                matches!((&step.effect, leg), (Effect::Cancel(targets), Some(leg))
+                    if targets.iter().any(|t| t.store_ids.contains(leg)))
             };
             let (early, later): (Vec<_>, Vec<_>) =
-                rest.into_iter().partition(|(_, legs)| removes(legs));
+                rest.into_iter().partition(|(_, leg)| removes(leg));
             rest = later;
             job.steps.push_back(step);
             if !early.is_empty() {
@@ -2587,7 +2588,7 @@ impl Blofin {
                     }
                     // Combine an existing opposite full-position leg before writing.
                     let mut cancel_ids = Vec::new();
-                    let mut kept = vec![Vec::new(); rows.len()];
+                    let mut kept = vec![None; rows.len()];
                     for ((family, p, order), kept) in rows.iter_mut().zip(&mut kept) {
                         if *family != 1 || order.amount != 0.0 {
                             continue;
@@ -2620,7 +2621,14 @@ impl Blofin {
                                 self.account.sources.get(&opposite.id),
                             ));
                             cancel_ids.push(opposite.id.clone());
-                            kept.push(opposite.id.clone());
+                            // Two whole-position legs could fall in different cancel chunks,
+                            // and a later chunk's refusal would strand the first (TEAL-868).
+                            if kept.replace(opposite.id.clone()).is_some() {
+                                return Err(format!(
+                                    "BloFin shows more than one whole-position TP/SL for {}, so nothing was sent. Check Open Orders.",
+                                    order.symbol
+                                ));
+                            }
                         }
                     }
                     let targets = self.cancel_targets(cx, &cancel_ids)?;
@@ -2696,7 +2704,7 @@ impl Blofin {
                                         p.protection.retain_leg(sibling.kind);
                                         p.attach_algo_orders.clear();
                                     }
-                                    kept.extend(rows.iter().map(|_| vec![sibling.id.clone()]));
+                                    kept.extend(rows.iter().map(|_| Some(sibling.id.clone())));
                                     preserved.extend(rows);
                                 }
                             }
@@ -3075,8 +3083,13 @@ impl Blofin {
             Effect::Cancel(targets) => {
                 cx.store.invalidate_order_snapshots();
                 for id in targets.iter().flat_map(|t| &t.store_ids) {
-                    cx.store.set_order_status(id, OrderStatus::Canceling);
-                    active.job.canceling.push(id.clone());
+                    // A row that already ended stays ended, so the release check sees it.
+                    if cx.store.order(id).is_some_and(|o| {
+                        !matches!(o.status, OrderStatus::Closed | OrderStatus::Canceled)
+                    }) {
+                        cx.store.set_order_status(id, OrderStatus::Canceling);
+                        active.job.canceling.push(id.clone());
+                    }
                 }
             }
             Effect::AmendTpsl(_)

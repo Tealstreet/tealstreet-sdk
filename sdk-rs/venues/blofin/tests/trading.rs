@@ -2739,7 +2739,8 @@ fn opening_triggers_still_validate_their_shape() {
 // TEAL-868 PR 1: protection is re-checked when the cancel is released.
 #[test]
 fn tp_removal_fallback_rechecks_size_at_http_release() {
-    for changed in [true, false] {
+    // Whether the kept stop resizes after the amend refusal, or ends while it is outstanding.
+    for (changed, ended) in [(true, false), (false, false), (true, true)] {
         let mut h = Harness::new();
         h.open_private();
         h.seed();
@@ -2754,6 +2755,9 @@ fn tp_removal_fallback_rechecks_size_at_http_release() {
         );
         h.collect();
         let amend = h.take("amend-tpsl");
+        if ended {
+            h.ws(&bracket.replace(r#""state":"live""#, r#""state":"canceled""#));
+        }
         h.handle(
             h.now,
             Event::HttpResponse {
@@ -2765,7 +2769,9 @@ fn tp_removal_fallback_rechecks_size_at_http_release() {
                 },
             },
         );
-        if changed {
+        if ended {
+            h.collect();
+        } else if changed {
             h.ws(&bracket.replace(r#""size":"4""#, r#""size":"5""#));
         } else {
             h.ws(bracket);
@@ -2777,8 +2783,16 @@ fn tp_removal_fallback_rechecks_size_at_http_release() {
                 .any(|(_, path)| path.contains("cancel-tpsl")),
             !changed
         );
-        if changed {
+        assert!(
+            !h.requests
+                .iter()
+                .any(|(_, path)| path.contains("order-tpsl"))
+                || !changed
+        );
+        if changed && !ended {
             assert_eq!(h.e.store().order("91__stop_loss").unwrap().amount, 0.005);
+        }
+        if changed {
             let error = h.failures.last().expect("command 7 ends");
             assert!(error.message.contains("amend refused"), "{}", error.message);
             assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
@@ -2808,6 +2822,7 @@ fn multi_id_cancel_rechecks_survivor_size_and_position_at_release() {
             r#""slTriggerPrice":"55000","slOrderPrice":"54900""#,
         ),
         (r#""state":"live""#, r#""state":"canceled""#),
+        (r#""side":"sell""#, r#""side":"buy""#),
         ("", ""),
     ] {
         let mut h = Harness::new();
@@ -2936,8 +2951,13 @@ fn every_cancel_chunk_goes_when_its_own_kept_legs_hold() {
         )
     };
     // Whether the second chunk's kept stop resizes: never, before the first chunk is
-    // released, or once the first chunk is acknowledged.
-    for (case, chunks_sent) in [("unchanged", 2), ("before first", 0), ("after first", 1)] {
+    // released, or once the first chunk is acknowledged; or it ends then.
+    for (case, chunks_sent) in [
+        ("unchanged", 2),
+        ("before first", 0),
+        ("after first", 1),
+        ("ended after first", 1),
+    ] {
         let mut h = Harness::new();
         h.open_private();
         h.seed();
@@ -2975,6 +2995,9 @@ fn every_cancel_chunk_goes_when_its_own_kept_legs_hold() {
             if case == "after first" && n == 0 {
                 h.ws(&frame(110, 5));
             }
+            if case == "ended after first" && n == 0 {
+                h.ws(&frame(110, 4).replace(r#""state":"live""#, r#""state":"canceled""#));
+            }
             resume_after(&mut h, 1000.0);
             for _ in 0..count {
                 let request = h.take("order-tpsl");
@@ -2995,6 +3018,13 @@ fn every_cancel_chunk_goes_when_its_own_kept_legs_hold() {
             .filter(|(_, path)| path.contains("cancel-tpsl"))
             .count();
         assert_eq!(cancels, chunks_sent, "{case}");
+        // A refused later chunk leaves the first chunk's ten stops put back, and none for 110.
+        let restores = h
+            .requests
+            .iter()
+            .filter(|(_, path)| path.contains("order-tpsl"))
+            .count();
+        assert_eq!(restores, [0, 10, 11][chunks_sent], "{case}");
         if case == "unchanged" {
             assert_eq!(restore, 211);
             assert!(h.failures.is_empty(), "{:?}", h.failures.last());
@@ -3233,77 +3263,30 @@ fn a_cancelled_plain_order_is_read_back_before_any_put_back() {
 }
 
 #[test]
-fn a_merge_whose_legs_span_two_chunks_waits_for_both() {
-    let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
-    let template = instruments["data"][0].clone();
-    let mut orders = Vec::new();
-    for n in 0..10 {
-        let mut market = template.clone();
-        market["instId"] = serde_json::json!(format!("ALT{n}-USDT"));
-        market["baseCurrency"] = serde_json::json!(format!("ALT{n}"));
-        instruments["data"].as_array_mut().unwrap().push(market);
-        orders.push(serde_json::json!({"symbol":format!("ALT{n}USDT"),"type":"take_profit_market","side":"sell","amount":0,"price":65000}));
-    }
-    let mut h = Harness::with_instruments(&instruments.to_string());
+fn a_merge_over_two_whole_position_legs_is_refused() {
+    let mut h = Harness::new();
     h.open_private();
     h.seed();
-    let frame = |n: u32, id: u32| {
-        format!(
-            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"ALT{n}-USDT","tpslId":"{id}","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}}]}}"#
-        )
-    };
-    for n in 0..10 {
-        h.ws(&frame(n, 100 + n));
-    }
-    // ALT9 holds two full-position stops: its merge cancels 109 in the first chunk and
-    // 119 in the second, so its row goes only once both are acknowledged.
-    h.ws(&frame(9, 119));
+    let stop = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#;
+    h.ws(stop);
+    h.ws(&stop.replace("91", "92"));
+    let orders = serde_json::from_str(r#"[{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":65000}]"#).unwrap();
     h.handle(
         1.0,
-        Event::Command(Command::PlaceOrders {
-            command: 7,
-            orders: serde_json::from_value(orders.into()).unwrap(),
-        }),
+        Event::Command(Command::PlaceOrders { command: 7, orders }),
     );
     h.collect();
-    let mut restore = 200;
-    for chunk in [9, 1] {
-        let request = h.take("cancel-tpsl");
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-        let ack: Vec<_> = rows
+    // The two could fall in different cancel chunks; a later refusal would strand the first.
+    assert!(
+        h.requests
             .iter()
-            .map(
-                |row| serde_json::json!({"instId":row["instId"],"tpslId":row["tpslId"],"code":"0"}),
-            )
-            .collect();
-        h.respond(
-            request,
-            &serde_json::json!({"code":"0","data":ack}).to_string(),
-        );
-        resume_after(&mut h, 1000.0);
-        for n in 0..chunk {
-            let request = h.take("order-tpsl");
-            let body: serde_json::Value =
-                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            assert_eq!(
-                body["instId"],
-                if chunk == 9 {
-                    format!("ALT{n}-USDT")
-                } else {
-                    "ALT9-USDT".into()
-                }
-            );
-            h.respond(
-                request,
-                &serde_json::json!({"code":"0","data":{"tpslId":restore.to_string(),"code":"0"}})
-                    .to_string(),
-            );
-            restore += 1;
-            if restore < 210 {
-                resume_after(&mut h, 350.0);
-            }
-        }
-    }
-    assert!(h.failures.is_empty(), "{:?}", h.failures.last());
+            .all(|(method, _)| *method == safe_cex_engine::Method::Get)
+    );
+    let error = h.failures.last().unwrap();
+    assert!(
+        error.message.contains("more than one whole-position TP/SL"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }

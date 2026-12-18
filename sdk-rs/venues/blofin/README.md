@@ -164,14 +164,17 @@ The existing native amendment fast path retains its cancel/re-place fallback
 for a surviving TP/SL sibling after a definite refusal or failed verification.
 A cancel that removes a TP/SL leg it puts back (a sibling of a cancelled leg, or
 the held opposite leg a full-position placement merges) is re-checked when it is
-released: the kept leg must still be open at the same trigger, size and caller,
-in the same position, with the same source and execution price. Otherwise the
-cancel is refused before it is sent (TEAL-868). Each cancel chunk checks the legs it and
-the chunks still queued remove; an earlier chunk's legs already read cancelled. Each
-chunk's put-backs go right after it, before the next chunk, so a later chunk's refusal
-or failure leaves the earlier legs restored. A put-back merging legs from two chunks,
-and every placement that puts nothing back, still waits for every cancel; a replaced
-plain order is still read back as cancelled before the first put-back. Fallback steps are registered in the same journal, while unused branches remain
+released: the kept leg must still be open on the same side at the same trigger, size
+and caller, in the same position, with the same source and execution price. Otherwise
+the cancel is refused before it is sent (TEAL-868). A row that already ended keeps its
+status when the cancel is issued, so the check sees it. Each cancel chunk checks the
+legs it and the chunks still queued remove; an earlier chunk's legs already read
+cancelled. Each chunk's put-backs go right after it, before the next chunk, so a later
+chunk's refusal or failure leaves the earlier legs restored. Every placement that puts
+nothing back still waits for every cancel, and a replaced plain order is still read
+back as cancelled before the first put-back. A full-position placement that would merge
+more than one held opposite leg is refused before anything is sent: the two could fall
+in different chunks. Fallback steps are registered in the same journal, while unused branches remain
 notSent. Master's original-order protective put-back requires a proven refusal
 and no accepted replacement IDs: protective put-back kept per Sam's decision,
 SPLIT_PLAN_INVARIANT.md exception 2.
