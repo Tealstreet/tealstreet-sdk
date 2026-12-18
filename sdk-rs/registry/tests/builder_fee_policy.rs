@@ -18,6 +18,7 @@ fn builder_fee_policy_by_venue_and_account_mode() {
         ("what", None),
         ("woofi", None),
         ("paradex", None),
+        ("apexomni", None),
         ("derive", None),
         ("txflow", None),
         ("polymarket", None),
