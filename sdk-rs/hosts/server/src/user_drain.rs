@@ -1816,7 +1816,7 @@ mod resident_movement_guard_tests {
     }
 
     #[tokio::test]
-    async fn a_protected_refusal_installs_nothing_and_keeps_the_token_for_a_later_retry() {
+    async fn a_protected_refusal_requires_a_fresh_token_for_a_later_start() {
         for refusal in ["live-socket", "delegated-resident"] {
             let users = Users::default();
             let mut socket = Some(users.reserve_socket("fixture").unwrap());
@@ -1825,24 +1825,25 @@ mod resident_movement_guard_tests {
             if resident {
                 socket = None;
             }
-            let start = |resident| {
+            let start = |token: &str, resident| {
                 users.start_rebalance(
                     "fixture",
                     DEFAULT_CAP_MS,
                     true,
-                    rebalance_attempt(&token),
+                    rebalance_attempt(token),
                     move || resident,
                 )
             };
-            assert_eq!(start(resident), Err(refusal));
+            assert_eq!(start(&token, resident), Err(refusal));
             assert!(users.status("fixture")["drainId"].is_null());
-            if socket.is_some() {
-                assert_eq!(inventory_token(&users, "fixture"), token);
-            }
+            let socket = socket.unwrap_or_else(|| users.reserve_socket("fixture").unwrap());
+            let fresh = inventory_token(&users, "fixture");
+            assert_ne!(fresh, token);
             drop(socket);
+            assert_eq!(start(&token, false), Err("stale-start-token"));
             assert!(
-                start(false).is_ok(),
-                "{refusal}: the same token succeeds once clear"
+                start(&fresh, false).is_ok(),
+                "{refusal}: a fresh token succeeds once clear"
             );
         }
     }
