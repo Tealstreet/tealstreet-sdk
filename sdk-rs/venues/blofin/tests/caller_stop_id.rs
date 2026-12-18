@@ -249,3 +249,31 @@ fn entry_carries_the_selected_bracket_triggers() {
     assert_eq!(body[0]["slTriggerPriceType"], "mark");
     assert_eq!(body[0]["tpTriggerPriceType"], "mark");
 }
+
+/// Only conditional entries and standalone stops default to mark (tests above); a limit
+/// or market entry bracket with no chosen source sends none, leaving BloFin's own default.
+#[test]
+fn entry_brackets_without_a_chosen_source_send_no_trigger_type() {
+    for shape in [
+        r#""type":"limit","side":"buy","amount":0.1,"price":60000"#,
+        r#""type":"market","side":"buy","amount":0.1"#,
+    ] {
+        let mut h = Harness::new();
+        h.seed();
+        place(
+            &mut h,
+            &format!(r#"[{{"symbol":"BTCUSDT",{shape},"stopLoss":55000,"takeProfit":65000}}]"#),
+        );
+        let request = h.take("batch-orders");
+        let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body[0]["slTriggerPrice"], "55000", "{body}");
+        assert!(
+            body[0].get("slTriggerPriceType").is_none(),
+            "{shape}: {body}"
+        );
+        assert!(
+            body[0].get("tpTriggerPriceType").is_none(),
+            "{shape}: {body}"
+        );
+    }
+}

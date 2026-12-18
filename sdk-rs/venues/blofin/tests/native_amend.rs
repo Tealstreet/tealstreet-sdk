@@ -2278,14 +2278,24 @@ fn ordinary_null_size_on_the_stream_preserves_known_quantity() {
 
 #[test]
 fn ordinary_malformed_size_on_the_stream_is_rejected() {
-    let mut h = Harness::new();
-    plain(&mut h, "0", "live", "limit");
-    let prior = stored(&h, "12");
-    h.ws(
-        r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderId":"12","price":"61000","size":["bad"]}]}"#,
-    );
-    assert_eq!(stored(&h, "12").price, prior.price);
-    assert_eq!(stored(&h, "12").amount, prior.amount);
+    // As on master, an unreadable size fails the row with master's diagnostic.
+    for size in ["[\"bad\"]", "true", "{}"] {
+        let mut h = Harness::new();
+        plain(&mut h, "0", "live", "limit");
+        let prior = stored(&h, "12");
+        h.actions.clear();
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","price":"61000","size":{size},"state":"live"}}]}}"#));
+        assert_eq!(stored(&h, "12").price, prior.price, "{size}");
+        assert_eq!(stored(&h, "12").amount, prior.amount);
+        assert!(
+            h.actions.iter().any(|a| matches!(a,
+                Action::Notice(Notice::Event(event))
+                    if event.code == safe_cex_engine::log::code::ROW_SKIPPED
+                        && event.message == "Malformed BloFin order row; retaining known order"
+            )),
+            "{size}"
+        );
+    }
 }
 
 #[test]
@@ -3528,9 +3538,15 @@ fn a_complete_row_without_legs_clears_both() {
 #[test]
 fn a_push_without_the_stop_leaves_it_to_the_census() {
     let mut h = Harness::new();
-    bracket(&mut h);
+    h.open_private();
+    h.seed();
+    h.ws(&BRACKET_FRAME.replace(
+        r#""slTriggerPriceType":"last""#,
+        r#""slTriggerPriceType":"mark""#,
+    ));
     h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","tpTriggerPrice":"66000","state":"live"}]}"#);
     assert_eq!(stored(&h, "500__stop_loss").price, 55000.0);
+    assert_eq!(stop_reference(&h), Some(StopTriggerType::MarkPrice));
     h.handle(
         1.0,
         Event::Command(Command::CancelOrders {
@@ -3541,6 +3557,29 @@ fn a_push_without_the_stop_leaves_it_to_the_census() {
     h.collect();
     assert!(!destructive(&h), "{:?}", failure(&h));
     assert_eq!(body(&h.take("amend-tpsl"))["newTpTriggerPrice"], "0");
+}
+
+/// As on master, an entry's fill frame without leg keys leaves both attached legs, with
+/// their trigger types, to the census.
+#[test]
+fn an_entry_fill_frame_without_legs_leaves_them_to_the_census() {
+    let mut h = Harness::new();
+    let sources = r#","slTriggerPriceType":"mark","tpTriggerPriceType":"last""#;
+    attached_with_sources(&mut h, "0", "live", sources);
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"2","averagePrice":"60000","price":"60000","state":"partially_filled"}]}"#);
+    assert_eq!(stored(&h, "12").filled, 0.002);
+    let stop = stored(&h, "12__stop_loss");
+    assert_eq!(stop.price, 55000.0);
+    assert_eq!(
+        stop.extra.unwrap().sl_trigger_type,
+        Some(StopTriggerType::MarkPrice)
+    );
+    let take_profit = stored(&h, "12__take_profit");
+    assert_eq!(take_profit.price, 65000.0);
+    assert_eq!(
+        take_profit.extra.unwrap().tp_trigger_type,
+        Some(StopTriggerType::LastPrice)
+    );
 }
 
 /// CX-F9: as on master, a conditional update without its order type and trigger maps to
