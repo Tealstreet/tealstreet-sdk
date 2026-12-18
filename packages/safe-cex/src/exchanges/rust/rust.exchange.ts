@@ -701,6 +701,12 @@ export class RustEngineExchange extends BaseExchange {
   /** Why a start that never finishes has not: a venue answer is not a slow connection. */
   lastReadFailure?: string;
   lastFailedPrivateReadKind?: FailedPrivateReadKind;
+  private detectedBitgetAccountMode?: 'classic' | 'uta';
+
+  get bitgetAccountMode() {
+    return this.detectedBitgetAccountMode;
+  }
+
   private nativeStartupTags: Record<string, string> = {};
   private nativeStartupSampleAt?: number;
   private httpStartupDiagnostics?: () => Record<string, string>;
@@ -3272,6 +3278,10 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   private receiveEvent = (event: EngineEvent) => {
+    if (event.code === 'bitget.account.mode') {
+      const mode = event.fields?.accountMode;
+      if (mode === 'classic' || mode === 'uta') this.detectedBitgetAccountMode = mode;
+    }
     if (event.code === 'http.request_failed') event = { ...event, fields: { ...event.fields, venue: this.name } };
 
     if (event.code === 'startup.incomplete') {

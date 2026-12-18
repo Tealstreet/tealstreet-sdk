@@ -7,6 +7,114 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-18 — #4391 raises the combined ceiling after merging master `b8a3960`
+
+At merge head `d4f81da631c98b59539af8f63e699d364a461ab8`, both optimized targets in
+[combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50283469933/job/155096262900)
+and [replay combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50283469933/job/155096263196)
+measured 19880321 B, SHA-256
+`4414e09c617fd0e032c302f2f8e028434ab623e7d22abf9421662800e1d2b248`.
+The earlier 19861585 B measurement already carried this PR's Bitunix growth. The
+18736 B since then came from merging master `778108a9..b8a3960`, which no Bitunix
+change in this PR touches. That range includes #4407 (the TEAL-798 shared host hook)
+and #4420 (BloFin, +634 B on its family module). Adding the 10240 B reserve gives
+19890561 B, rounded up to 19891200 B.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19880321 | 19872768 | 19891200 |
+
+## 2026-12-17 — #4391 raises the combined and Derive ceilings from CI
+
+At `e0a6cc73fb34c941388baf2e7904d89f40a849a8`, both optimized targets in
+[combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50057929516/job/154321795411)
+and [replay combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50057929516/job/154321795402)
+measured 19861585 B, SHA-256
+`5f8bdd609ebf0191b886b3ada875e355d32528f4ef5b3f2648698321134febe3`.
+The CI measurement plus the 10240 B reserve is 19871825 B, rounded up to 19872768 B.
+
+The [Derive family](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50057929516/job/154321796755)
+and [Derive replay](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50057929516/job/154321797235)
+measured 2177438 B with SHA-256
+`651af1f4c1fa7e01debce42044daa234761ce6cca2c60bde4afb9cb4cfc2acd9`.
+The pinned pre-merge build at `e415acee1d9b` measured 2172461 B and
+[master replay at 778108a9](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50053549811/job/154306774826)
+measured 2176931 B. The merged build adds 507 B over master. Adding the
+10240 B reserve gives 2187678 B, rounded up to 2188288 B.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19861585 | 19856384 | 19872768 |
+| derive | 2177438 | 2177024 | 2188288 |
+
+## 2026-12-17 — #4391 measures the Bitunix cap after merging #4386
+
+Bitunix web and Node both measured 2265226 B on the former SDK base
+`ae381c35e3c6` ([CI job 154014398308](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49966376765/job/154014398308))
+and 2274686 B on master `778108a91c4e`
+([CI job 154306774078](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50053549811/job/154306774078)).
+Both targets measured 2300802 B at pre-merge repair `e415acee1d9b` and 2310262 B
+at merged repair `7ad99abbee98fc1f9ed74016ea030934379bf1a4` using pinned Rust
+1.99.0, wasm-bindgen 0.2.129 and Binaryen 132. The master and PR merge deltas
+are both 9460 B. Rule 17 adds 10240 B of reserve and rounds up to KiB.
+
+| module | measured B | cap before | cap after | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| bitunix | 2310262 | 2304000 | 2321408 | `f73cc5f13c9ffb7490225255ac44c7598a18f5fefac5657748c5f5fd5612ccc1` |
+
+## 2026-12-17 — #4391 measures Hyperliquid after the SDK base merge
+
+The repaired merged tree at `bb33b2c87bfe5a9aeba5b02d2082bb7a3adefb81`
+built identical optimized web and Node Hyperliquid modules with pinned Rust
+1.99.0, wasm-bindgen 0.2.129 and Binaryen 132. The merged engine and the
+closed Unknown cause classification are shared by the family build. The
+measurement exceeded the previous ceiling by 1758 B. Rule 17 adds 10240 B
+and rounds up to KiB.
+
+| module | measured B | cap before | cap after | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| hyperliquid | 2634462 | 2632704 | 2644992 | `9c6fd8469fcc7c6ae50a3e2c3f23a48144821a0e120ad33a0544ed040f5204a1` |
+
+## 2026-12-17 — #4391 remeasures both caps after the readback proof fixes
+
+Pinned Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132 built identical web and
+Node bytes for each profile at `74815fa1f99d3ef81bbb2e6bb4d5458a8a028ef5`.
+The cap in each row adds 10240 B of Rule 17 reserve and rounds up to KiB.
+
+| module | measured B | cap before | cap after | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| bitunix | 2293662 | 2300928 | 2304000 | `db1d89b63df66a5c948d530306882fd69d0961b0f2cc13f68e6df00c83c9a649` |
+| combined | 19810170 | 19818496 | 19820544 | `ae2ac46b35625dfbb329bd5dd8ea167d3f806f0eb5c0a5fd0b7491a37723d83c` |
+
+## 2026-12-17 — #4391 raises the combined cap
+
+Both [combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49957072649/job/153983675501)
+and [replay combined consumers](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49957072649/job/153983675447)
+exceeded the previous cap at the initial head. The pinned build at repaired head
+`328391da0ca20d309a6ee3756c9b74d243387fd4` measured 19807651 B for both web
+and Node (identical SHA-256
+`cafc8eacf79101a4d1e91f933922f26a4fa17bbbd17d3c48a67fad3e3b76d62c`).
+It used Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132. The cap below adds
+the Rule 17 reserve of 10240 B and rounds up to KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19807651 | 19781632 | 19818496 |
+
+## 2026-12-17 — #4391 raises the Bitunix family cap
+
+The position TP/SL null-ID acknowledgement reconciliation (TEAL-808) links a
+bounded serial read and position-protection matching into the Bitunix family.
+At `58a628d3377aa33a90c324a19cc8962ba92667e5`, Rust SDK run 49957072649
+[measured 2275676 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49957072649/job/153983676307).
+The [replay measurement job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/49957072649/job/153983676616)
+reported the same size for web and Node. The local build of the review fixes at `b51e9f33d11871f03117576b5d40c7f126b90653`
+measured 2290500 B for both targets using the pinned build, wasm-bindgen 0.2.129 and
+Binaryen 132. Rule 17 adds 10240 B of reserve and rounds up to KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | 2290500 (local review fixes) | 2271232 | 2300928 |
 ## 2026-12-17 — #4387 raises the combined cap
 
 The closed trigger codes for Unknown writes (TEAL-808) link into the combined WASM module.
@@ -5335,3 +5443,19 @@ against the measured build inputs, run and source; Rule 17 restores the
 
 Replay measurement jobs 154499280443 (derive) and 154499280454 (orderly)
 reported the same module sizes and hashes, failing on the same byte ceilings.
+
+## 2026-12-18 — TEAL-755 BloFin mark default and reported sources (#4420)
+
+Rust SDK run 50231284955 at PR head `beffec27b621fe50cb255635f6473084cc56643a`
+measured the BloFin family web module at 2,376,314 B (SHA-256
+`2488c50022c277a7a832c4f31a749b580a846fbf13db374eb87d26bd1b5788bf`) in the
+[family job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50231284955/job/154922390953)
+and the
+[replay measurement job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50231284955/job/154922391263),
+634 B over its 2,375,680 B cap. The growth is the stop-loss mark default and the
+reported tp/sl trigger types published by `map_orders`. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2376314 | 2375680 | 2386944 | 10630 |
