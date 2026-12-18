@@ -222,7 +222,8 @@ pub const FLOOR_SHAPES: &[&str] = &[
     "floorPastLiquidation",
 ];
 
-/// Which `FLOOR_SHAPES` one oracle case is, read from the TypeScript's own answer.
+/// Which `FLOOR_SHAPES` one oracle case is: read from the TypeScript's own answer, and for
+/// `floorPastBand` from the draw's forced `edge`, which set the learned band nearer than the floor.
 pub fn floor_shapes(family: &str, input: &Wire, expected: &Wire) -> Vec<&'static str> {
     let floor = expected.get("floor");
     let opening = expected.get("opening");
