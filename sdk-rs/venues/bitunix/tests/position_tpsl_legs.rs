@@ -1204,3 +1204,136 @@ fn attributable_single_protection_cancel_failure_stays_rejected() {
         OrderStatus::Open
     );
 }
+
+fn unknown(actions: &[Action], command: u32) -> bool {
+    actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: id, error }) if *id == command && error.outcome == Some(safe_cex_engine::Outcome::Unknown)))
+}
+
+fn mark_stop(price: f64) -> PlaceOrderOpts {
+    let mut stop = protection(OrderType::StopLoss, price);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    stop
+}
+
+#[test]
+fn null_id_readback_rejects_a_row_differing_in_one_identity_field() {
+    for (from, to) in [
+        (
+            r#""positionId":"position-1""#,
+            r#""positionId":"position-2""#,
+        ),
+        (r#""side":"BUY""#, r#""side":"SELL""#),
+        (r#""symbol":"BTCUSDT""#, r#""symbol":"ETHUSDT""#),
+        (
+            r#""slStopType":"MARK_PRICE""#,
+            r#""slStopType":"LAST_PRICE""#,
+        ),
+    ] {
+        let (mut e, _) = startup();
+        let write = place(&mut e, 130, mark_stop(100000.0), NO_TPSL);
+        let pending = PROVEN_PENDING.replace(from, to);
+        assert_ne!(pending, PROVEN_PENDING);
+        let actions = settle_null_id(&mut e, write, 130, &pending);
+        assert!(unknown(&actions, 130), "{to}: {actions:?}");
+        assert!(e.store().order("pos-tpsl").is_none(), "{to}");
+    }
+}
+
+#[test]
+fn null_id_readback_picks_its_own_side_when_both_hedge_sides_are_protected() {
+    let (mut e, _) = startup();
+    let write = place(&mut e, 131, mark_stop(100000.0), NO_TPSL);
+    let mut pending: serde_json::Value = serde_json::from_str(PROVEN_PENDING).unwrap();
+    let mut other = pending["data"][0].clone();
+    other["id"] = "other-side".into();
+    other["positionId"] = "position-2".into();
+    other["side"] = "SELL".into();
+    pending["data"].as_array_mut().unwrap().insert(0, other);
+    let actions = settle_null_id(&mut e, write, 131, &pending.to_string());
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 131, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+}
+
+#[test]
+fn null_id_edit_never_adopts_another_id_at_the_new_trigger() {
+    let (mut e, socket) = startup();
+    let write = place(&mut e, 132, mark_stop(43400.0), NO_TPSL);
+    let pending = PROVEN_PENDING.replace("100000", "43400");
+    settle_null_id(&mut e, write, 132, &pending);
+    event(&mut e, socket, &WS_SL.replace("100000", "43400"));
+    let actions = prepared_now(&mut e);
+    drive(&mut e, actions, &pending);
+    e.store_mut()
+        .update_ticker("BTCUSDT", |ticker| ticker.mark = 42000.0);
+    e.handle(
+        101.,
+        Event::Command(Command::AmendOrder {
+            command: 133,
+            id: "pos-tpsl".into(),
+            price: Some(43300.0),
+            amount: None,
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let write = drive(&mut e, actions, &pending)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+        .expect("position TP/SL amend");
+    let moved = pending
+        .replace("43400", "43300")
+        .replace("pos-tpsl", "other-id");
+    let actions = settle_null_id(&mut e, write, 133, &moved);
+    assert!(unknown(&actions, 133), "{actions:?}");
+    assert!(
+        !e.store()
+            .orders()
+            .iter()
+            .any(|row| row.id.starts_with("other-id")),
+        "{:?}",
+        e.store().orders()
+    );
+}
+
+#[test]
+fn null_id_readback_is_one_bounded_read_and_its_failure_stays_unknown() {
+    for failure in ["transport", "503", "non-json"] {
+        let (mut e, _) = startup();
+        let write = place(&mut e, 134, mark_stop(100000.0), NO_TPSL);
+        reply(&mut e, write.id, NULL_ID_ACK);
+        let read = prepared_now(&mut e)
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.contains("/tpsl/get_pending_orders?") => Some(r),
+                _ => None,
+            })
+            .expect("pending TP/SL read after null ID");
+        assert_eq!(read.timeout_ms, Some(5000), "{failure}");
+        match failure {
+            "transport" => e.handle(
+                0.0,
+                Event::HttpFailed {
+                    request: read.id,
+                    error: "timed out",
+                },
+            ),
+            "503" => e.handle(
+                0.0,
+                Event::HttpResponse {
+                    request: read.id,
+                    response: safe_cex_engine::Response {
+                        status: 503,
+                        headers: "",
+                        body: r#"{"code":503,"msg":"Service Unavailable"}"#,
+                    },
+                },
+            ),
+            _ => reply(&mut e, read.id, "<html>Bad gateway</html>"),
+        }
+        let actions = prepared_now(&mut e);
+        assert!(unknown(&actions, 134), "{failure}: {actions:?}");
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Http(r)
+                if r.method == Method::Post || r.url.contains("/tpsl/get_pending_orders?"))),
+            "{failure}: {actions:?}"
+        );
+    }
+}
