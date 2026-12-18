@@ -768,3 +768,29 @@ fn a_detached_observers_authority_stays_with_its_execution() {
         "gone with the execution"
     );
 }
+
+/// TEAL-872 (Claude r2 3, E8): an observer that expires while its write may still ride the
+/// issued leg keeps its host authority on the execution, as a detached one does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_expired_observers_authority_stays_with_its_execution() {
+    let host = crate::test_support::Revocable::default();
+    let authority = HostAuthority(host.authority());
+    let mut groups = Groups::default();
+    let (execution, _) = read(&mut groups, member(1, 10, 900., "a"), 1_000);
+    groups
+        .join(
+            execution,
+            Member {
+                authority: Some(authority.clone()),
+                ..member(2, 20, 80., "b")
+            },
+            1.,
+        )
+        .unwrap();
+    groups.leg_issued(execution).unwrap();
+    assert_eq!(owners(&groups.expire(execution, 80.)), [(2, 20)]);
+    let kept = groups.authorities(execution);
+    assert_eq!(kept.len(), 1, "its write is still in the issued leg");
+    assert!(std::sync::Arc::ptr_eq(&kept[0], &authority.0));
+}

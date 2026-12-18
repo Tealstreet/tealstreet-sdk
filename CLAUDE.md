@@ -89,9 +89,12 @@ conservative defaults are documented in `docs/reduce-only-market.md`.
 
 A native host may give a command a send authority (`Engine::set_command_authority`, TEAL-872),
 bound to the command entry it creates and kept by any execution it joins. Each call returns a
-guard the host's revocation waits for: the engine holds one from signing activation to the
-signature's completion and across each claim, and refuses the send `notSent` when none is
-given. Legacy owner-less `Cx::request` writes are fenced only at admission.
+guard that makes the host's revocation refuse (`Busy`), never wait: the engine holds one from
+signing activation to the signature's completion and across each claim, and refuses the send
+`notSent` when none is given. A pruned entry keeps its command's authority for the next entry.
+Only a venue declaring `Venue::fences_command_writes` (every command write managed) takes one;
+any other refuses it, so the host answers `notSent`. Set it only after auditing the venue for
+owner-less `Cx::request` or legacy-signed writes.
 
 `builderFeeExempt` is the one engine switch that drops every venue's builder/integrator fee
 and its approval reads (TEAL-571); contract in `sdk-rs/README.md` "Builder-fee exemption".

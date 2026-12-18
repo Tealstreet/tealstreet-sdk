@@ -269,6 +269,9 @@ mod planned_execution {
     }
 
     impl Venue for Shared {
+        fn fences_command_writes() -> bool {
+            true
+        }
         type Pending = Context;
         fn start(&mut self, _: &mut Cx<'_, Context>) {}
         fn on_command(&mut self, _: &mut Cx<'_, Context>, _: Command) {}

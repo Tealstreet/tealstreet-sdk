@@ -422,8 +422,8 @@ impl ContextRegistry {
                 || old.deliveries > 0
                 || old.waits > 0
         });
-        #[cfg(not(target_arch = "wasm32"))]
-        self.sweep_authorities();
+        // an authority outlives its pruned entry: the host command is the same until the host
+        // clears it, and its next entry rebinds it (`bind_authority`)
         #[cfg(feature = "order-locks")]
         self.forget_dead_read_marks();
     }
@@ -1020,17 +1020,25 @@ impl ContextRegistry {
         self.authorities.contains_key(&command)
     }
 
-    /// `command`'s authority, bound to the entry `generation` its handling created.
+    /// `command`'s authority, bound to the entry `generation` its handling created, or rebound
+    /// to it when the entry it was bound to was pruned: an expired entry's command is still the
+    /// host's same pending command, and still fenced by it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn bind_authority(&mut self, command: CommandId, generation: u64) {
+        let commands = &self.commands;
         if let Some(bound) = self.authorities.get_mut(&command)
-            && bound.generation.is_none()
+            && bound.generation.is_none_or(|old| {
+                commands
+                    .get(&command)
+                    .is_none_or(|live| live.generation != old)
+            })
         {
             bound.generation = Some(generation);
         }
     }
 
-    /// Drops the authorities bound to an entry that is gone or was replaced.
+    /// Drops the authorities bound to an entry that retired or was replaced by a new command
+    /// under the same id. A pruned entry keeps its authority (see `bind_authority`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn sweep_authorities(&mut self) {
         let commands = &self.commands;

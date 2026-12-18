@@ -5025,6 +5025,18 @@ pub trait Venue {
         false
     }
 
+    /// Whether every write a command makes is a managed request owned by that command's entry
+    /// (or an execution it joins), so a host send authority reaches it (TEAL-872). A venue with
+    /// any unmanaged command write (`Cx::request` plus a legacy signing selection) keeps false,
+    /// and `Engine::set_command_authority` refuses it: a host cannot fence that venue's writes.
+    #[inline]
+    fn fences_command_writes() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Whether this venue may open HTTP Preflights (and so Plans). Engine<V> reads
     /// it statically: a venue declaring false compiles the per-event Plan sweeps
     /// out and cannot open a Preflight. Plan adopters keep the default.
@@ -9012,7 +9024,8 @@ impl<V: Venue> Engine<V> {
     /// physical execution the command joins, sends only under one of its guards. False when
     /// `command` already has an authority or is still live at `now`: a duplicate never replaces
     /// another's, and the engine refuses that command as a duplicate too.
-    /// Legacy unmanaged requests carry no owner, so it cannot reach them.
+    /// Legacy unmanaged requests carry no owner, so it cannot reach them: false on a venue that
+    /// does not declare `Venue::fences_command_writes`, and the host refuses that command.
     /// `now` is the time the command will be handled at.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_command_authority(
@@ -9021,10 +9034,12 @@ impl<V: Venue> Engine<V> {
         command: CommandId,
         authority: CommandAuthority,
     ) -> bool {
-        self.io
-            .core
-            .request_contexts
-            .set_authority(command, authority, now)
+        V::fences_command_writes()
+            && self
+                .io
+                .core
+                .request_contexts
+                .set_authority(command, authority, now)
     }
 
     /// Drops `command`'s authority; its entry's retirement drops it too.

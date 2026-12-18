@@ -3907,6 +3907,9 @@ mod tests {
         minimum_gap_ms: 450.,
     };
     impl Venue for Probe {
+        fn fences_command_writes() -> bool {
+            true
+        }
         #[cfg(feature = "session-bearer")]
         fn session_bearer_revision(&self, generation: u64) -> Option<u64> {
             self.session_fixture

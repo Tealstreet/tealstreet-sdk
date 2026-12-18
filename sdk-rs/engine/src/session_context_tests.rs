@@ -64,6 +64,9 @@ impl Default for Probe {
 }
 
 impl Venue for Probe {
+    fn fences_command_writes() -> bool {
+        true
+    }
     type Pending = Pending;
     fn capture_http_reconciliation(
         &self,
@@ -1287,6 +1290,79 @@ fn a_command_authority_binds_to_its_own_entry() {
     assert!(
         !engine.has_command_authority(8),
         "a retired entry's authority goes with it"
+    );
+}
+
+/// TEAL-872 (Claude r2 2, #4426): pruning a command's expired entry keeps its authority, and the
+/// command's next entry rebinds it: revoked, that entry's send is refused; still held, it is
+/// authorized, never refused for the pruned generation.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_pruned_commands_next_entry_keeps_its_authority() {
+    use crate::test_support::Revocable;
+    for revoked in [true, false] {
+        let mut engine = engine();
+        let host = Revocable::default();
+        assert!(engine.set_command_authority(1., 7, host.authority()));
+        let first = owner(&mut engine, Scope::Command(7), 1_000, 1.);
+        let late = first.deadline() + 1.;
+        engine.io.core.request_contexts.prune(late);
+        assert!(
+            engine.has_command_authority(7),
+            "the host command is still pending"
+        );
+        if revoked {
+            assert!(host.revoke());
+        }
+        let next = owner(&mut engine, Scope::Command(7), 1_000, late);
+        assert_ne!(next.owner(), first.owner(), "a fresh generation");
+        let authorized = engine.io.core.request_contexts.authorize(next.owner());
+        if revoked {
+            assert!(
+                matches!(authorized, Err(Error::Revoked)),
+                "{:?}",
+                authorized.map(|_| ())
+            );
+        } else {
+            assert!(authorized.is_ok(), "{:?}", authorized.map(|_| ()));
+        }
+    }
+}
+
+/// A venue keeping the default: one of its command writes may be unmanaged.
+struct Unfenced;
+
+impl Venue for Unfenced {
+    type Pending = ();
+    fn start(&mut self, _: &mut Cx<'_, ()>) {}
+    fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+    fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+    fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+    fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+    fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+    fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: crate::TimerId) {}
+    fn on_command(&mut self, _: &mut Cx<'_, ()>, _: crate::Command) {}
+    fn book(&self, _: &str) -> Option<&crate::book::Book> {
+        None
+    }
+    fn books(&self) -> Box<dyn Iterator<Item = (&str, &crate::book::Book)> + '_> {
+        Box::new(std::iter::empty())
+    }
+}
+
+/// TEAL-872 (Claude r2 1, #4426): a host cannot fence a venue with unmanaged command writes, so
+/// it is never given an authority there and refuses the command `notSent` instead.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_unfenced_venue_takes_no_command_authority() {
+    use crate::test_support::Revocable;
+    let mut unfenced = crate::test_support::seeded_engine(Unfenced);
+    assert!(!unfenced.set_command_authority(1., 7, Revocable::default().authority()));
+    assert!(!unfenced.has_command_authority(7));
+    let mut fenced = engine();
+    assert!(
+        fenced.set_command_authority(1., 7, Revocable::default().authority()),
+        "control: a fenced venue takes it"
     );
 }
 

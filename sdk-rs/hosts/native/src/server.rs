@@ -2948,6 +2948,9 @@ mod tests {
 
     struct Stub(Rc<RefCell<Vec<Command>>>);
     impl Venue for Stub {
+        fn fences_command_writes() -> bool {
+            true
+        }
         type Pending = ();
         fn start(&mut self, _: &mut Cx<'_, ()>) {}
         fn on_open(&mut self, cx: &mut Cx<'_, ()>, socket: SocketId) {
