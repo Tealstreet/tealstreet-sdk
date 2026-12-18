@@ -217,6 +217,26 @@ fn stop_loss_defaults_to_mark_and_honors_explicit_last() {
 }
 
 #[test]
+fn conditional_entry_stop_loss_defaults_to_mark_and_honors_explicit_last() {
+    for (trigger_field, expected) in [("", "mark"), (r#","slTriggerType":"last_price""#, "last")] {
+        let mut h = Harness::new();
+        h.seed();
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"conditional","side":"buy","amount":0.1,"triggerPrice":61000,"stopLoss":55000{trigger_field}}}]"#
+            ),
+        );
+        let request = h.take("order-algo");
+        let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            body["attachAlgoOrders"][0]["slTriggerPriceType"], expected,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn entry_carries_the_selected_bracket_triggers() {
     let mut h = Harness::new();
     h.seed();

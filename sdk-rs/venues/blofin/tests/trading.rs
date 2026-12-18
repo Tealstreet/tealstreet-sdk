@@ -3238,6 +3238,100 @@ fn private_cancel_before_exact_ack_retains_owed_stop() {
 }
 
 #[test]
+fn owed_stop_that_fails_its_ack_recheck_is_not_restored() {
+    for (field, value, reason) in [
+        (
+            "slTriggerPriceType",
+            "unreadable",
+            "trigger source needs to load",
+        ),
+        ("side", "buy", "no longer matches its native identity"),
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let mut row = serde_json::json!({"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"});
+        let frame = |row: &serde_json::Value| {
+            serde_json::json!({"arg":{"channel":"orders-algo"},"data":[row]}).to_string()
+        };
+        h.ws(&frame(&row));
+        place_full_position_tp(&mut h);
+        let cancel = h.take("cancel-tpsl");
+        // The stop changes after the cancel left and before BloFin acknowledges it.
+        row[field] = value.into();
+        h.ws(&frame(&row));
+        h.respond(
+            cancel,
+            r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
+        );
+        if h.actions.iter().any(
+            |action| matches!(action, Action::SetTimer { at_ms, .. } if *at_ms == h.now + 1000.0),
+        ) {
+            resume_after(&mut h, 1000.0);
+        }
+        assert!(
+            h.requests
+                .iter()
+                .all(|(_, path)| !path.ends_with("/order-tpsl")),
+            "{field}: {:?}",
+            h.requests
+        );
+        let error = h.failures.last().expect("the command ends");
+        assert!(error.message.contains(reason), "{field}: {}", error.message);
+    }
+}
+
+#[test]
+fn uncertain_restore_answer_is_named_unconfirmed_and_never_resent() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
+    place_full_position_tp(&mut h);
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#,
+    );
+    resume_after(&mut h, 1000.0);
+    h.reply(
+        "order-tpsl",
+        r#"{"code":"","msg":"internal failure","data":null}"#,
+    );
+    for pause in [350.0, 1000.0] {
+        if h.actions.iter().any(
+            |action| matches!(action, Action::SetTimer { at_ms, .. } if *at_ms == h.now + pause),
+        ) {
+            resume_after(&mut h, pause);
+        }
+    }
+    assert_eq!(
+        h.requests
+            .iter()
+            .filter(|(_, path)| path.ends_with("/order-tpsl"))
+            .count(),
+        1
+    );
+    let error = h.failures.last().expect("the command ends");
+    assert!(
+        error.message.contains("BTC-USDT 91 (unconfirmed)"),
+        "{}",
+        error.message
+    );
+    // The named stops are detail; the one action sentence stays last.
+    assert!(
+        !error.message.contains("..")
+            && error.message.rfind("BTC-USDT 91") < error.message.rfind("Check"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        error.protection,
+        Some(safe_cex_engine::error::Protection::Unprotected)
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+}
+
+#[test]
 fn restore_ack_with_cross_market_id_needs_market_or_caller_evidence() {
     for (identified, listed, retained) in [
         (false, true, false),

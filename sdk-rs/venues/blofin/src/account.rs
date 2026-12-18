@@ -1447,22 +1447,14 @@ impl Blofin {
                 return (source, Vec::new(), cleared, true);
             }
             let attachment = row.attach_algo_orders.first();
-            let tp = row
-                .tp_trigger_price
-                .or_else(|| attachment.and_then(|leg| leg.tp_trigger_price));
-            let sl = row
-                .sl_trigger_price
-                .or_else(|| attachment.and_then(|leg| leg.sl_trigger_price));
+            let tp = attached_leg(row.tp_trigger_price, attachment, |leg| leg.tp_trigger_price);
+            let sl = attached_leg(row.sl_trigger_price, attachment, |leg| leg.sl_trigger_price);
             source.tp = tp.map_or(prior.tp, |price| price.0);
             source.sl = sl.map_or(prior.sl, |price| price.0);
-            if row.tp_order_price.is_none()
-                && attachment.and_then(|leg| leg.tp_order_price).is_none()
-            {
+            if attached_leg(row.tp_order_price, attachment, |leg| leg.tp_order_price).is_none() {
                 source.tp_order_price = prior.tp_order_price;
             }
-            if row.sl_order_price.is_none()
-                && attachment.and_then(|leg| leg.sl_order_price).is_none()
-            {
+            if attached_leg(row.sl_order_price, attachment, |leg| leg.sl_order_price).is_none() {
                 source.sl_order_price = prior.sl_order_price;
             }
             if family == 1 && row.order_id.is_empty() {
@@ -1531,17 +1523,13 @@ impl Blofin {
     #[inline(never)]
     fn source(o: &OrderRow<'_>) -> Source {
         let attached = o.attach_algo_orders.first();
-        let (tp, sl, tp_order_price, sl_order_price, tp_type, sl_type) =
-            attached.map_or((0.0, 0.0, 0.0, 0.0, "", ""), |a| {
-                (
-                    a.tp_trigger_price.unwrap_or_default().0,
-                    a.sl_trigger_price.unwrap_or_default().0,
-                    a.tp_order_price.unwrap_or_default().0,
-                    a.sl_order_price.unwrap_or_default().0,
-                    a.tp_trigger_price_type.as_ref(),
-                    a.sl_trigger_price_type.as_ref(),
-                )
-            });
+        let (tp_type, sl_type) = attached.map_or(("", ""), |a| {
+            (
+                a.tp_trigger_price_type.as_ref(),
+                a.sl_trigger_price_type.as_ref(),
+            )
+        });
+        let leg = |own, field| attached_leg(own, attached, field).unwrap_or_default().0;
         Source {
             linked_parent_caller: None,
             execution_baseline: (
@@ -1557,8 +1545,8 @@ impl Blofin {
             algo_id: o.algo_id.to_string(),
             trigger_price_type: o.trigger_price_type.to_string(),
             order_price: o.order_price.0,
-            tp: o.tp_trigger_price.map_or(tp, |price| price.0),
-            sl: o.sl_trigger_price.map_or(sl, |price| price.0),
+            tp: leg(o.tp_trigger_price, |a| a.tp_trigger_price),
+            sl: leg(o.sl_trigger_price, |a| a.sl_trigger_price),
             tp_type: if o.tp_trigger_price_type.is_empty() {
                 tp_type.to_owned()
             } else {
@@ -1571,8 +1559,8 @@ impl Blofin {
             },
             tp_reference_seq: 0,
             sl_reference_seq: 0,
-            tp_order_price: o.tp_order_price.map_or(tp_order_price, |price| price.0),
-            sl_order_price: o.sl_order_price.map_or(sl_order_price, |price| price.0),
+            tp_order_price: leg(o.tp_order_price, |a| a.tp_order_price),
+            sl_order_price: leg(o.sl_order_price, |a| a.sl_order_price),
         }
     }
     fn map_position(&self, cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> Option<Position> {
@@ -1784,6 +1772,7 @@ impl Blofin {
                 ..
             } => match serde_json::from_str::<OrderRow<'_>>(item) {
                 Ok(mut o) => {
+                    o.drop_trigger_tpsl_alias();
                     for id in [&o.order_id, &o.tpsl_id, &o.algo_id] {
                         self.account.order_skips.forget(id.as_ref());
                     }
@@ -2737,19 +2726,18 @@ impl Blofin {
                         }
                         let omitted_reduce_only = reduce_only.is_none();
                         row.reduce_only = reduce_only;
+                        row.drop_trigger_tpsl_alias();
                         let attachment = row.attach_algo_orders.first();
-                        let tp_price = row
-                            .tp_trigger_price
-                            .or_else(|| attachment.and_then(|leg| leg.tp_trigger_price));
-                        let sl_price = row
-                            .sl_trigger_price
-                            .or_else(|| attachment.and_then(|leg| leg.sl_trigger_price));
-                        let tp_execution = row
-                            .tp_order_price
-                            .or_else(|| attachment.and_then(|leg| leg.tp_order_price));
-                        let sl_execution = row
-                            .sl_order_price
-                            .or_else(|| attachment.and_then(|leg| leg.sl_order_price));
+                        let tp_price = attached_leg(row.tp_trigger_price, attachment, |leg| {
+                            leg.tp_trigger_price
+                        });
+                        let sl_price = attached_leg(row.sl_trigger_price, attachment, |leg| {
+                            leg.sl_trigger_price
+                        });
+                        let tp_execution =
+                            attached_leg(row.tp_order_price, attachment, |leg| leg.tp_order_price);
+                        let sl_execution =
+                            attached_leg(row.sl_order_price, attachment, |leg| leg.sl_order_price);
                         let mut source = Self::source(&row);
                         source.tp = tp_price.unwrap_or_default().0;
                         source.sl = sl_price.unwrap_or_default().0;

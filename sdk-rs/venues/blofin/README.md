@@ -273,6 +273,11 @@ readback even when a native TP/SL row reports the same algo ID.
 Missing or invalid trigger and execution prices preserve known geometry for
 the same identity. An explicit trigger clear removes the linked leg across
 both the private feed and census, including the parent's synthetic projection.
+A row that lists `attachAlgoOrders` is not cleared by a top-level null: BloFin's
+documented `orders-algo` trigger push sends top-level nulls beside its attached legs,
+so its legs read from the attachment, as the amend read-back does. That push also names
+the trigger's own algoId as its `tpslId`; such a row is the trigger order, never a
+native TP/SL order.
 An ordinary order retains its known size on a private null size. Native TP/SL
 uses null size for whole-position protection.
 

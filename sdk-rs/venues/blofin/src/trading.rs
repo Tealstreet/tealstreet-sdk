@@ -939,10 +939,9 @@ impl Job {
         if targets.is_empty() {
             return error;
         }
-        error.message = format!(
-            "{}. Protective orders still to restore: {}",
-            error.message,
-            targets.join(", ")
+        error.message = safe_cex_engine::error::with_detail(
+            &error.message,
+            &format!("protective orders still to restore: {}", targets.join(", ")),
         );
         error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
         if self
@@ -5916,14 +5915,13 @@ impl ReadBackRow<'_> {
     fn attachment(&self) -> Option<&crate::wire::Attachment<'_>> {
         self.attach_algo_orders.as_deref().and_then(<[_]>::first)
     }
-    /// A leg field present on the order, explicit null included, outranks its first
-    /// attachment, as the census reads it.
+    /// A leg field read as the census reads it (`wire::attached_leg`).
     fn leg(
         &self,
         own: Option<crate::wire::Number>,
-        attached: impl Fn(&crate::wire::Attachment<'_>) -> Option<crate::wire::Number>,
+        field: fn(&crate::wire::Attachment<'_>) -> Option<crate::wire::Number>,
     ) -> f64 {
-        own.or_else(|| self.attachment().and_then(attached))
+        crate::wire::attached_leg(own, self.attachment(), field)
             .unwrap_or_default()
             .0
     }

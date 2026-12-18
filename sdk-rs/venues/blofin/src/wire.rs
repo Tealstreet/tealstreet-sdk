@@ -306,6 +306,33 @@ pub struct OrderRow<'a> {
     pub reduce_only: Option<Boolean>,
 }
 
+impl OrderRow<'_> {
+    /// BloFin's documented `orders-algo` push names a trigger order's own algoId as its
+    /// `tpslId`; that row is the trigger order, not a native TP/SL order.
+    pub fn drop_trigger_tpsl_alias(&mut self) {
+        if self.order_type == "trigger" && !self.algo_id.is_empty() && self.tpsl_id == self.algo_id
+        {
+            self.tpsl_id = Str::default();
+        }
+    }
+}
+
+/// A leg field read from a row and its first attachment. A row listing attachments (a
+/// trigger order) sends top-level nulls beside them, so only its non-zero own value
+/// outranks the attachment; without attachments an explicit null clears the leg.
+pub fn attached_leg(
+    own: Option<Number>,
+    attachment: Option<&Attachment<'_>>,
+    field: fn(&Attachment<'_>) -> Option<Number>,
+) -> Option<Number> {
+    match attachment {
+        Some(attachment) => own
+            .filter(|value| value.0 != 0.0)
+            .or_else(|| field(attachment)),
+        None => own,
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PositionRow<'a> {

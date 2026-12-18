@@ -788,19 +788,48 @@ fn an_attached_entry_move_reads_legs_listed_as_attachments() {
     assert!(legs_rest(&h));
 }
 
-/// An explicit top-level null clear outranks a stale attachment, as the census reads it.
+/// A row listing its legs under `attachAlgoOrders` sends top-level nulls beside them, as
+/// BloFin's documented trigger push does: those nulls are no clear, so the legs read from
+/// the attachment.
 #[test]
-fn an_attached_entry_move_reads_an_explicit_null_clear_over_its_attachment() {
+fn an_attached_entry_move_reads_attachment_legs_beside_top_level_nulls() {
     let mut h = Harness::new();
-    h.open_private();
-    h.seed();
-    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","slTriggerPrice":"55000","slOrderPrice":"-1"}]}"#);
+    attached(&mut h, "0", "live");
     attached_move_reads(
         &mut h,
-        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live","tpTriggerPrice":null,"tpOrderPrice":null,"attachAlgoOrders":[{"tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}}"#,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live","tpTriggerPrice":null,"tpOrderPrice":null,"slTriggerPrice":null,"slOrderPrice":null,"attachAlgoOrders":[{"tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}}"#,
     );
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
     assert_eq!(stored(&h, "12").price, 61000.0);
+    assert!(legs_rest(&h));
+}
+
+/// A leg's own non-zero value outranks its attachment, on both legs, in the read-back
+/// and on the stream.
+#[test]
+fn own_leg_values_outrank_a_stale_attachment_on_both_legs() {
+    let stale = r#""attachAlgoOrders":[{"tpTriggerPrice":"64000","tpOrderPrice":"63900","slTriggerPrice":"54000","slOrderPrice":"53900"}]"#;
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    attached_move_reads(
+        &mut h,
+        &format!(
+            r#"{{"code":"0","data":{{"orderId":"12","price":"61000","size":"10","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1",{stale}}}}}"#
+        ),
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+
+    // The stream keeps the row's own legs, so the next read-back expects them.
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"66000","tpOrderPrice":"-1","slTriggerPrice":"56000","slOrderPrice":"-1",{stale}}}]}}"#
+    ));
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live","tpTriggerPrice":"66000","tpOrderPrice":"-1","slTriggerPrice":"56000","slOrderPrice":"-1"}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
 }
 
 /// A partly filled entry's price move is in place too: only `newPrice` is sent.
@@ -3149,4 +3178,50 @@ fn filled_resize_readback_publishes_the_verified_quantity() {
         safe_cex_engine::model::OrderStatus::Closed
     );
     assert_eq!(stored(&h, "12").amount, 0.012);
+}
+
+/// BloFin's documented `orders-algo` push: a trigger order names its algoId as its
+/// `tpslId`, and its attached legs ride `attachAlgoOrders` beside top-level nulls.
+const DOCUMENTED_TRIGGER: &str = r#"{"instType":"SWAP","instId":"BTC-USDT","tpslId":"11779984","algoId":"11779984","clientOrderId":"","size":"100","orderType":"trigger","side":"buy","positionSide":"long","marginMode":"cross","leverage":"10","state":"live","tpTriggerPrice":null,"tpOrderPrice":null,"slTriggerPrice":null,"slOrderPrice":null,"triggerPrice":"73000.000000000000000000","triggerPriceType":"last","orderPrice":"-1","actualSize":"","actualSide":null,"reduceOnly":"false","cancelType":"not_canceled","createTime":"1731057086771","updateTime":"1731057086771","brokerId":"","attachAlgoOrders":[{"tpTriggerPrice":"75000","tpTriggerPriceType":"market","tpOrderPrice":"-1","slTriggerPriceType":null,"slTriggerPrice":null,"slOrderPrice":null}]}"#;
+
+fn documented_trigger(h: &mut Harness, state: &str) {
+    h.ws(&format!(
+        r#"{{"action":"snapshot","arg":{{"channel":"orders-algo"}},"data":[{}]}}"#,
+        DOCUMENTED_TRIGGER.replace(r#""state":"live""#, &format!(r#""state":"{state}""#))
+    ));
+}
+
+#[test]
+fn documented_trigger_push_is_a_conditional_through_its_terminal_states() {
+    use safe_cex_engine::model::OrderStatus;
+    for (state, status) in [
+        ("canceled", OrderStatus::Canceled),
+        ("effective", OrderStatus::Closed),
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        documented_trigger(&mut h, "live");
+        let live = stored(&h, "11779984");
+        assert_eq!(live.kind, OrderType::Conditional);
+        assert_eq!(live.status, OrderStatus::Open);
+        assert_eq!(live.price, 73000.0);
+        documented_trigger(&mut h, state);
+        assert_eq!(stored(&h, "11779984").status, status, "{state}");
+    }
+}
+
+#[test]
+fn documented_trigger_reads_its_attached_leg_beside_top_level_nulls() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    documented_trigger(&mut h, "live");
+    amend(&mut h, OrderType::Conditional, Some(73500.0), None);
+    // An attached leg means the move cannot ride amend-algo alone.
+    assert!(
+        !h.pending.iter().any(|r| r.url.contains("amend-algo")),
+        "{:?}",
+        h.pending.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
 }
