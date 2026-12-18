@@ -75,6 +75,24 @@ fn a_stop_with_a_redundant_trigger_price_keeps_the_caller_id() {
     assert_eq!(p["clientOrderId"], CALLER, "{p}");
 }
 
+#[test]
+fn a_stop_loss_sends_the_selected_native_trigger_source() {
+    for (source, native) in [("mark_price", "mark"), ("last_price", "last")] {
+        let mut h = Harness::new();
+        h.seed();
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.1,"price":55000,"triggerPrice":55000,"slTriggerType":"{source}","clientOrderId":"{CALLER}"}}]"#
+            ),
+        );
+        let request = h.take("order-tpsl");
+        let payload: serde_json::Value =
+            serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(payload["slTriggerPriceType"], native, "{payload}");
+    }
+}
+
 /// The full-position merge cancels the held leg and re-places both on one TP/SL
 /// order, whose single `clientOrderId` would then also tag the other leg.
 #[test]

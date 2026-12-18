@@ -1248,6 +1248,9 @@ const BlofinMetadata: ExchangeMetadata = {
   supportsChaser: true,
   supportsPositionMargin: false,
   supportsPartialStops: true,
+  supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice, OrderStopTriggerType.MarkPrice],
+  defaultTPTriggerType: OrderStopTriggerType.MarkPrice,
+  defaultSLTriggerType: OrderStopTriggerType.MarkPrice,
   alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.blofin,
   fetchLeverageOnMarginSymbolChange: true,
   latencyDomain: 'openapi.blofin.com',
@@ -2427,6 +2430,17 @@ export const getExchangeMetadata = (exchange: ExchangeName, opts: Record<string,
     }
   }
   return metadata;
+};
+
+/** Trigger source for a new stop supplied by enforced risk or Auto SL. */
+export const resolveAutoStopTriggerType = (
+  exchange: ExchangeName,
+  tpslOrderPath: 'entry' | 'position',
+): OrderStopTriggerType | undefined => {
+  const { supportedTPSLTriggerTypes, defaultSLTriggerType } = getExchangeMetadata(exchange, { tpslOrderPath });
+  return supportedTPSLTriggerTypes.includes(OrderStopTriggerType.MarkPrice)
+    ? OrderStopTriggerType.MarkPrice
+    : defaultSLTriggerType;
 };
 
 export const isExchangeSupportedOnMobile = (exchange: string): boolean => {
