@@ -1764,7 +1764,7 @@ impl Lighter {
                         error = error.venue_code(code.to_string());
                     }
                     if nonce_refused {
-                        error = error.cause_code(safe_cex_engine::ErrorCause::NonceRefused);
+                        error = error.cause_code(safe_cex_engine::ErrorCause::StaleNonce);
                     }
                     if !native_message.is_empty() {
                         error = error.venue_message(native_message);

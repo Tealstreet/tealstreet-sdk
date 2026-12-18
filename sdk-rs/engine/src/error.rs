@@ -120,7 +120,8 @@ pub enum ErrorCause {
     OrderGone,
     /// The venue refused the signed transaction's sequence number (nonce) even after a
     /// fresh resync, so it was not accepted: an expected refusal, never on an Unknown.
-    NonceRefused,
+    /// A tag on an ordinary refusal, not `classify::Verdict::NonceRefused` (NotSent, no resend).
+    StaleNonce,
     ProtectiveAmendRefused,
     #[serde(rename = "WRITE_HTTP_4XX")]
     WriteHttp4xx,
@@ -169,7 +170,7 @@ impl ErrorCause {
     }
 
     pub(crate) fn expected_refusal(self) -> bool {
-        matches!(self, Self::OrderGone | Self::NonceRefused) || self.order_refusal_str().is_some()
+        matches!(self, Self::OrderGone | Self::StaleNonce) || self.order_refusal_str().is_some()
     }
 }
 

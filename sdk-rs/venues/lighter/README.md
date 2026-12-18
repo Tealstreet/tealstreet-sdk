@@ -179,7 +179,7 @@ is re-signed once. That budget was spent once per command, so the second stale c
 of a multi-order cancel failed with `invalid nonce`; an accepted transaction now
 restores it for the next one. Grouped and batched submits, modifies and a protective
 put-back still never resend. A `21104` with no retry left is `Rejected` with cause
-`NONCE_REFUSED` (an expected refusal, dropped by the engine on any other outcome), the
+`STALE_NONCE` (an expected refusal, dropped by the engine on any other outcome), the
 venue code and text kept, and asks the user to try again.
 
 ## Cancel ids (TEAL-303)

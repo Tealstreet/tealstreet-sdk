@@ -455,7 +455,7 @@ fn known_invalid_nonce_rejection_allows_only_one_fresh_nonce_retry() {
     assert_eq!(error.outcome, Some(Outcome::Rejected));
     assert_eq!(
         error.cause_code,
-        Some(safe_cex_engine::ErrorCause::NonceRefused)
+        Some(safe_cex_engine::ErrorCause::StaleNonce)
     );
     assert_eq!(error.venue_code.as_deref(), Some("21104"));
     assert!(error.message.ends_with("Try again."), "{error:?}");

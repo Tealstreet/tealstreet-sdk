@@ -1537,15 +1537,15 @@ fn order_gone_marks_only_a_proven_refusal() {
 }
 /// TEALSTREET-NEXT-FC5: a refused nonce is an expected refusal under the same rule.
 #[test]
-fn nonce_refusal_is_an_expected_refusal_with_a_closed_wire_name() {
-    let cause = crate::error::ErrorCause::NonceRefused;
+fn stale_nonce_is_an_expected_refusal_with_a_closed_wire_name() {
+    let cause = crate::error::ErrorCause::StaleNonce;
     assert!(cause.expected_refusal());
     assert_eq!(
         cause.order_refusal_str(),
         None,
         "not an order.rejected reason"
     );
-    assert_eq!(serde_json::to_value(cause).unwrap(), "NONCE_REFUSED");
+    assert_eq!(serde_json::to_value(cause).unwrap(), "STALE_NONCE");
 }
 #[test]
 fn post_only_refusal_has_a_typed_cause_without_changing_legacy_text() {
