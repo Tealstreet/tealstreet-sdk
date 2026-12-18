@@ -1059,6 +1059,10 @@ pub struct ShutdownT0 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub cause: Option<ShutdownCause>,
+    /// `delegated.shutdownWarning` only: when retention will stop the resident (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub deadline: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1779,7 +1783,7 @@ pub const MAX_STATE_CADENCE_MS: u64 = 3_600_000;
 pub const MAX_ACK_IDS: usize = 512;
 
 /// Box to hub (§7's table). A frame type this build does not know fails to
-/// parse and is dropped by the hub; `epoch` frames come in Phase 3.
+/// parse and is dropped by the hub.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum BoxFrame {
@@ -1798,6 +1802,139 @@ pub enum BoxFrame {
     State { envelope: Box<AccountEventV1> },
     /// Transitions the outbox evicted, named rather than silently lost.
     Gap(LinkGap),
+    /// A resident's start, a change of its running jobs, or its end (§7).
+    Epoch(LinkEpoch),
+}
+
+/// Jobs one `epoch` frame lists; `jobCount` stays the true count.
+pub const MAX_EPOCH_JOBS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EpochStatus {
+    Running,
+    Ended,
+}
+
+/// How a resident ended (§7's table): `stop` and `serverStop` are clean ends
+/// from the algo host or a stop site, `fence` and `signerFailure` list the jobs
+/// they found before acting, `returned` is an AGT-383 in-place return whose jobs
+/// run on under COSIGNED.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EpochEnd {
+    Stop,
+    ServerStop,
+    Fence,
+    SignerFailure,
+    Returned,
+}
+
+/// One running job an `epoch` frame lists: each TWAP once, and each chase that
+/// is not a TWAP's slice. `symbol` and `side` are absent when the box cannot
+/// read them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpochJob {
+    pub job_id: String,
+    pub venue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<OrderSide>,
+    #[serde(rename = "type")]
+    pub algo: AlgoType,
+}
+
+/// `epoch {id, owner, account, epoch, ownerEpoch, revision, started, status,
+/// endedAt, end, clean, jobs, jobCount}` (§7). `id` hashes owner, account,
+/// epoch and the per-epoch `revision`, which every frame of the epoch raises;
+/// `ack` names it. `endedAt`, `end` and `clean` are present exactly when ended.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkEpoch {
+    pub id: String,
+    pub owner: String,
+    pub account: AccountRef,
+    pub epoch: String,
+    pub owner_epoch: Option<u64>,
+    pub revision: u64,
+    /// When the resident started, on the box's clock (ms).
+    pub started: u64,
+    pub status: EpochStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<EpochEnd>,
+    /// False only when the end's `jobs` names a running job (§7's table).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean: Option<bool>,
+    pub jobs: Vec<EpochJob>,
+    pub job_count: u32,
+}
+
+impl LinkEpoch {
+    /// `sha256(owner \0 digest \0 "epoch" \0 epoch \0 revision)`.
+    pub fn frame_id(owner: &str, digest: &str, epoch: &str, revision: u64) -> String {
+        use sha2::Digest;
+        let key = format!("epoch\0{epoch}\0{revision}");
+        let input = [owner, digest, key.as_str()].join("\0");
+        sha2::Sha256::digest(input.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// A running list, capped at `MAX_EPOCH_JOBS` with the true count kept.
+    pub fn running(
+        owner: &str,
+        account: AccountRef,
+        epoch: &str,
+        owner_epoch: Option<u64>,
+        revision: u64,
+        started: u64,
+        mut jobs: Vec<EpochJob>,
+    ) -> Self {
+        let job_count = u32::try_from(jobs.len()).unwrap_or(u32::MAX);
+        jobs.truncate(MAX_EPOCH_JOBS);
+        Self {
+            id: Self::frame_id(owner, &account.digest, epoch, revision),
+            owner: owner.to_owned(),
+            account,
+            epoch: epoch.to_owned(),
+            owner_epoch,
+            revision,
+            started,
+            status: EpochStatus::Running,
+            ended_at: None,
+            end: None,
+            clean: None,
+            jobs,
+            job_count,
+        }
+    }
+
+    /// This epoch's end at `revision`, listing `jobs` (read before the stop
+    /// acted, for a fence or a signer failure).
+    pub fn ended(self, revision: u64, ended_at: u64, end: EpochEnd, jobs: Vec<EpochJob>) -> Self {
+        let mut frame = Self::running(
+            &self.owner,
+            self.account,
+            &self.epoch,
+            self.owner_epoch,
+            revision,
+            self.started,
+            jobs,
+        );
+        frame.status = EpochStatus::Ended;
+        frame.ended_at = Some(ended_at);
+        frame.end = Some(end);
+        // §7's table: only an end that found running jobs before it acted is unclean.
+        frame.clean = Some(
+            !(matches!(end, EpochEnd::Fence | EpochEnd::SignerFailure) && frame.job_count > 0),
+        );
+        frame
+    }
 }
 
 /// `gap {id, owner, account, epoch, fromSeq, toSeq, reason}` (§7, §10.3): a span
@@ -2003,6 +2140,7 @@ impl std::fmt::Debug for BoxFrame {
                 f.debug_struct("State").field("envelope", envelope).finish()
             }
             Self::Gap(gap) => f.debug_tuple("Gap").field(gap).finish(),
+            Self::Epoch(epoch) => f.debug_tuple("Epoch").field(epoch).finish(),
         }
     }
 }
@@ -2014,6 +2152,19 @@ impl std::fmt::Debug for LinkGap {
             .field("from_seq", &self.from_seq)
             .field("to_seq", &self.to_seq)
             .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for LinkEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkEpoch")
+            .field("id", &self.id)
+            .field("epoch", &self.epoch)
+            .field("revision", &self.revision)
+            .field("status", &self.status)
+            .field("end", &self.end)
+            .field("job_count", &self.job_count)
             .finish_non_exhaustive()
     }
 }
@@ -2106,6 +2257,39 @@ impl BoxFrame {
                     Invalid::Stream,
                 )?;
                 check(valid_reason(&gap.reason), Invalid::Reason)
+            }
+            Self::Epoch(epoch) => {
+                check(hex(&epoch.id, 64), Invalid::Id)?;
+                check(valid_owner(&epoch.owner), Invalid::Owner)?;
+                check(valid_digest(&epoch.account.digest), Invalid::Account)?;
+                check(valid_venue(&epoch.account.venue), Invalid::Venue)?;
+                let ended = epoch.status == EpochStatus::Ended;
+                check(
+                    valid_epoch(&epoch.epoch)
+                        && epoch.revision >= 1
+                        && [
+                            epoch.ended_at.is_some(),
+                            epoch.end.is_some(),
+                            epoch.clean.is_some(),
+                        ]
+                        .iter()
+                        .all(|present| *present == ended),
+                    Invalid::Stream,
+                )?;
+                check(
+                    epoch.jobs.len() <= MAX_EPOCH_JOBS
+                        && epoch.jobs.len() as u64 <= u64::from(epoch.job_count),
+                    Invalid::Bounds,
+                )?;
+                for job in &epoch.jobs {
+                    check(valid_id(&job.job_id), Invalid::Id)?;
+                    check(valid_venue(&job.venue), Invalid::Venue)?;
+                    check(
+                        job.symbol.as_deref().is_none_or(valid_symbol),
+                        Invalid::Symbol,
+                    )?;
+                }
+                Ok(())
             }
         }
     }
@@ -2469,6 +2653,7 @@ mod tests {
         let restart = AccountBody::Shutdown {
             t0: ShutdownT0 {
                 cause: Some(ShutdownCause::ServerRestart),
+                deadline: None,
             },
         };
         assert!(!restart.is_stored(), "serverRestart stays a diagnostic");
