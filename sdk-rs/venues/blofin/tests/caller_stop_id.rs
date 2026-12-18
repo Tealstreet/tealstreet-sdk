@@ -256,6 +256,22 @@ fn standalone_protection_honors_its_trigger_type() {
     }
 }
 
+/// TEAL-755 moves only stops to mark: a conditional entry's take-profit stays on last.
+#[test]
+fn conditional_entry_take_profit_stays_on_last() {
+    let mut h = Harness::new();
+    h.seed();
+    place(
+        &mut h,
+        r#"[{"symbol":"BTCUSDT","type":"conditional","side":"buy","amount":0.1,"triggerPrice":61000,"stopLoss":55000,"takeProfit":65000}]"#,
+    );
+    let request = h.take("order-algo");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+    let legs = &body["attachAlgoOrders"][0];
+    assert_eq!(legs["tpTriggerPriceType"], "last", "{body}");
+    assert_eq!(legs["slTriggerPriceType"], "mark", "{body}");
+}
+
 #[test]
 fn conditional_entry_stop_loss_defaults_to_mark_and_honors_explicit_last() {
     for (trigger_field, expected) in [("", "mark"), (r#","slTriggerType":"last_price""#, "last")] {

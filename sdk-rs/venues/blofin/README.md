@@ -136,6 +136,7 @@ TP/SL sources are sent for entry brackets; an entry bracket with no chosen sourc
 sends none. A replacement keeps master's `last` for a source it cannot carry over.
 Order snapshots and private stream rows publish the venue-reported sources,
 including on an entry's attached legs, so an edit carries a reported mark. A
+standalone TP/SL row with no per-leg source reads its `triggerPriceType`. A
 later row that omits an unchanged leg's source keeps the one reported before. See
 [BloFin's trading API](https://docs.blofin.com/index.html#trading).
 

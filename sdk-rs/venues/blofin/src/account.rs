@@ -1007,6 +1007,11 @@ impl Blofin {
         }
         self.private_read(cx, &path, request, true);
     }
+    /// A standalone TP/SL row may name its one source only in `triggerPriceType`.
+    fn standalone_tpsl_type<'r>(o: &'r OrderRow<'_>) -> Option<&'r str> {
+        (!o.tpsl_id.is_empty() && o.order_id.is_empty() && o.order_type != "trigger")
+            .then_some(o.trigger_price_type.as_ref())
+    }
     fn reported_trigger(primary: &str, attached: Option<&str>) -> Option<StopTriggerType> {
         match if primary.is_empty() {
             attached.unwrap_or_default()
@@ -1040,13 +1045,18 @@ impl Blofin {
             _ => OrderStatus::Open,
         };
         let attached = o.attach_algo_orders.first();
+        let standalone = Self::standalone_tpsl_type(o);
         let tp_trigger_type = Self::reported_trigger(
             &o.tp_trigger_price_type,
-            attached.map(|leg| leg.tp_trigger_price_type.as_ref()),
+            attached
+                .map(|leg| leg.tp_trigger_price_type.as_ref())
+                .or(standalone),
         );
         let sl_trigger_type = Self::reported_trigger(
             &o.sl_trigger_price_type,
-            attached.map(|leg| leg.sl_trigger_price_type.as_ref()),
+            attached
+                .map(|leg| leg.sl_trigger_price_type.as_ref())
+                .or(standalone),
         );
         let base = Order {
             id: o.order_id.to_string(),
@@ -1154,8 +1164,9 @@ impl Blofin {
     }
     fn source(o: &OrderRow<'_>) -> Source {
         let attached = o.attach_algo_orders.first();
+        let standalone = Self::standalone_tpsl_type(o).unwrap_or_default();
         let (tp, sl, tp_order_price, sl_order_price, tp_type, sl_type) =
-            attached.map_or((0.0, 0.0, 0.0, 0.0, "", ""), |a| {
+            attached.map_or((0.0, 0.0, 0.0, 0.0, standalone, standalone), |a| {
                 (
                     a.tp_trigger_price.0,
                     a.sl_trigger_price.0,

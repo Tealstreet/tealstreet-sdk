@@ -227,3 +227,63 @@ fn snapshot_attached_legs_publish_their_reported_sources() {
     assert_eq!(extra("12__stop_loss").sl_trigger_type, Some(MarkPrice));
     assert_eq!(extra("12__take_profit").tp_trigger_type, Some(LastPrice));
 }
+
+#[test]
+fn native_tpsl_legs_and_entries_publish_their_reported_sources() {
+    use safe_cex_engine::model::StopTriggerType::{IndexPrice, LastPrice, MarkPrice};
+
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"index","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark"}]}"#);
+    let extra = |id: &str| h.e.store().order(id).and_then(|o| o.extra.clone()).unwrap();
+    assert_eq!(extra("91__take_profit").tp_trigger_type, Some(IndexPrice));
+    assert_eq!(extra("91__stop_loss").sl_trigger_type, Some(MarkPrice));
+    let entry = extra("12");
+    assert_eq!(
+        (entry.tp_trigger_type, entry.sl_trigger_type),
+        (Some(LastPrice), Some(MarkPrice))
+    );
+}
+
+/// BloFin's documented standalone TP/SL `orders-algo` row names its source once, in
+/// `triggerPriceType`, with no per-leg field: that is the leg's source.
+#[test]
+fn a_standalone_tpsl_row_reads_its_single_trigger_price_type() {
+    use safe_cex_engine::model::StopTriggerType::MarkPrice;
+
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instType":"SWAP","instId":"BTC-USDT","tpslId":"92","algoId":"92","orderType":"conditional","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","triggerPriceType":"mark","state":"live"}]}"#);
+    let extra =
+        h.e.store()
+            .order("92__stop_loss")
+            .and_then(|o| o.extra.clone())
+            .unwrap();
+    assert_eq!(extra.sl_trigger_type, Some(MarkPrice));
+}
+
+/// A snapshot read maps native TP/SL rows without the stream's carried sources, so each leg's
+/// source is the one its row reports: per leg, or once in a standalone row's `triggerPriceType`.
+#[test]
+fn snapshot_tpsl_rows_publish_their_reported_sources() {
+    use safe_cex_engine::model::StopTriggerType::{IndexPrice, MarkPrice};
+
+    let mut h = Harness::new();
+    h.modes();
+    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"balance":"1000","available":"1000","frozen":"0"}]}"#,
+    );
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"instType":"SWAP","instId":"BTC-USDT","tpslId":"93","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"index","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"},{"instType":"SWAP","instId":"BTC-USDT","tpslId":"94","orderType":"conditional","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"54000","slOrderPrice":"-1","triggerPriceType":"mark","state":"live"}]}"#);
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[]}"#);
+    let extra = |id: &str| h.e.store().order(id).and_then(|o| o.extra.clone()).unwrap();
+    assert_eq!(extra("93__take_profit").tp_trigger_type, Some(IndexPrice));
+    assert_eq!(extra("93__stop_loss").sl_trigger_type, Some(MarkPrice));
+    assert_eq!(extra("94__stop_loss").sl_trigger_type, Some(MarkPrice));
+}

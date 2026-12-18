@@ -250,6 +250,19 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
     });
   });
 
+  it.each([undefined, 62_000])(
+    'keeps the caller stop source of a Binance buy that only reduces a short (TP %s)',
+    (takeProfit) => {
+      const exchange = exchangeWith({ positions: [openPosition(PositionSide.Short, 0.05, 60_000)] });
+      const sent = prepareCliOrder(
+        exchange,
+        marketBuy(0.01, { stopLoss: 59_000, slTriggerType: OrderStopTriggerType.LastPrice, takeProfit }),
+      );
+
+      expect(sent).toMatchObject({ reduceOnly: true, slTriggerType: OrderStopTriggerType.LastPrice });
+    },
+  );
+
   it('overrides an explicit Last stop for a governed opening and preserves it outside enforced risk', () => {
     const order = marketBuy(0.01, { stopLoss: 59_000, slTriggerType: OrderStopTriggerType.LastPrice });
     expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
