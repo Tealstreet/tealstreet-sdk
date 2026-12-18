@@ -237,6 +237,8 @@ pub struct Outbox {
     pub(crate) wake: tokio::sync::Notify,
     /// Something was retired.
     settled: tokio::sync::Notify,
+    /// §10.4 replay windows the hub asked for, for the router.
+    pub(crate) replays: super::replay::Requests,
 }
 
 impl Outbox {
@@ -246,6 +248,7 @@ impl Outbox {
             state: Mutex::default(),
             wake: tokio::sync::Notify::new(),
             settled: tokio::sync::Notify::new(),
+            replays: Default::default(),
         })
     }
 

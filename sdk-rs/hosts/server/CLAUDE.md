@@ -846,6 +846,16 @@ off, and no host notify means no link.
   whose algo host is gone sends an empty end itself; `return_delegated` sends its own
   `Returned`, empty. A failed algo feed sends `algo.stopped {error}` per listed job
   (`Tap::feed_failed`) and then the emptied list; the epoch runs on.
+- **Fill replay (§10.4).** The hub's `replay {owner, account, fromMs, toMs}` is queued
+  on the outbox (`replay::Requests`, deduped, at most 256) and routed to the algo host of
+  the DELEGATED resident it names under the owner's current lease (`AlgoInput::ReplayFills`),
+  else dropped. The host reads the window once through the typed fills read
+  `fetchHistoricalFills` uses (`Query::Fills`, no symbol, ms bounds, the account's venue
+  budget), only on `replay::REPLAY_VENUES`, whose no-symbol read covers the whole account.
+  The Tap sends each execution as a `fill` with `replayed: true`, no `clientPresent` and
+  no push section, `occurredAt` the venue time, keyed `replayed_fill_key` (order and
+  execution), with the live fill's AGT-196 `fillKey` and `placedHere`; `partiallyFilled`,
+  since one execution never proves the order done. A window keeps its oldest 100 fills.
 
 ## DELEGATED reconnect resume
 

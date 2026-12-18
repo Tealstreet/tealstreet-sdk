@@ -3,10 +3,13 @@
 //! algo host reads the venue's fills for it through the same typed read as
 //! `fetchHistoricalFills`, and each execution becomes one `fill` marked
 //! `replayed`, keyed by order and execution under the replay prefix (§6.4).
+use crate::accounts::Registry;
+use crate::state::Log;
 use safe_cex_engine::engine::{Command, CommandId, Query};
 use serde::Deserialize;
+use std::sync::{Arc, Mutex};
 use tealstreet_events::v1::{
-    AccountBody, FillT0, FillT1, FillVerb, OrderSide, T1, replayed_fill_key,
+    AccountBody, FillT0, FillT1, FillVerb, LinkReplay, OrderSide, T1, replayed_fill_key,
 };
 
 /// Venues whose one account-wide fills read covers every symbol in a bounded
@@ -37,6 +40,70 @@ pub(crate) const REPLAY_VENUES: &[&str] = &[
     "lighter-robinhood",
     "woo",
 ];
+
+/// Replay requests waiting for the router; the hub sends one per abnormal end.
+pub(crate) const MAX_PENDING_REPLAYS: usize = 256;
+
+/// Replays the link read and the router has not delivered yet.
+#[derive(Default)]
+pub(crate) struct Requests {
+    pending: Mutex<Vec<LinkReplay>>,
+    wake: tokio::sync::Notify,
+}
+
+impl Requests {
+    /// Queued for the router; a repeat of a waiting one, or one past the cap, is dropped.
+    pub(crate) fn request(&self, replay: LinkReplay) {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.contains(&replay) {
+            return;
+        }
+        if pending.len() >= MAX_PENDING_REPLAYS {
+            Log::warn("event link: replay dropped, too many waiting");
+            return;
+        }
+        pending.push(replay);
+        drop(pending);
+        self.wake.notify_one();
+    }
+
+    fn take(&self) -> Vec<LinkReplay> {
+        std::mem::take(&mut *self.pending.lock().unwrap())
+    }
+}
+
+/// Hands each replay to the algo host of the DELEGATED resident it names, if
+/// this box still runs one under the owner's lease; otherwise it is dropped.
+pub(crate) async fn route(registry: Arc<Registry>, requests: Arc<super::Outbox>) {
+    loop {
+        requests.replays.wake.notified().await;
+        for replay in requests.replays.take() {
+            if !deliver(&registry, &replay) {
+                Log::info("event link: replay for an account this box does not run dropped");
+            }
+        }
+    }
+}
+
+fn deliver(registry: &Registry, replay: &LinkReplay) -> bool {
+    if super::lease_custody(&registry.router_leases, &replay.owner).is_none() {
+        return false;
+    }
+    registry
+        .event_link_accounts(&replay.owner)
+        .into_iter()
+        .filter(|account| super::delegated_resident(account))
+        .find(|account| account.notify_scope().account_digest == replay.account)
+        .and_then(|account| account.algos.clone())
+        .is_some_and(|algos| {
+            algos
+                .send(crate::algos::AlgoInput::ReplayFills {
+                    from_ms: replay.from_ms,
+                    to_ms: replay.to_ms,
+                })
+                .is_ok()
+        })
+}
 
 /// Replayed fills one window sends, oldest first; the rest are dropped and logged.
 pub(crate) const MAX_REPLAYED_FILLS: usize = 100;
@@ -181,6 +248,56 @@ mod tests {
             "maker":false})
     }
 
+    fn request(from_ms: u64) -> LinkReplay {
+        LinkReplay {
+            owner: "disrupt:auth0|u1".into(),
+            account: "a".repeat(64),
+            from_ms,
+            to_ms: from_ms + 1,
+        }
+    }
+
+    #[test]
+    fn replay_requests_wait_once_each_up_to_the_cap() {
+        let requests = Requests::default();
+        requests.request(request(1));
+        requests.request(request(1));
+        requests.request(request(2));
+        assert!(requests.take() == [request(1), request(2)]);
+        assert!(requests.take().is_empty());
+        for n in 0..MAX_PENDING_REPLAYS as u64 + 3 {
+            requests.request(request(n));
+        }
+        assert_eq!(requests.take().len(), MAX_PENDING_REPLAYS);
+    }
+
+    #[test]
+    fn a_replay_frame_read_off_the_link_waits_for_the_router() {
+        let outbox = super::super::Outbox::new("exchange-01");
+        let frame = serde_json::json!({"type":"replay","owner":"disrupt:auth0|u1",
+            "account":"a".repeat(64),"fromMs":5,"toMs":6});
+        let mut leases = super::super::Leases::default();
+        super::super::receive(
+            &frame.to_string(),
+            tokio::time::Instant::now(),
+            &mut leases,
+            &outbox,
+        );
+        assert!(outbox.replays.take() == [request(5)]);
+        let invalid = serde_json::json!({"type":"replay","owner":"disrupt:auth0|u1",
+            "account":"a".repeat(64),"fromMs":6,"toMs":6});
+        super::super::receive(
+            &invalid.to_string(),
+            tokio::time::Instant::now(),
+            &mut leases,
+            &outbox,
+        );
+        assert!(
+            outbox.replays.take().is_empty(),
+            "an empty window is dropped at receipt"
+        );
+    }
+
     #[test]
     fn replay_venues_are_the_account_wide_fill_readers() {
         assert!(replays("bybit") && replays("hyperliquid") && replays("lighter-robinhood"));
@@ -267,8 +384,7 @@ mod tests {
         .unwrap();
         let fill = &fills[0];
         assert_eq!(fill.natural_key(), replayed_fill_key("BTCUSDT", "o1", "e1"));
-        let AccountBody::Fill { t0, t1 } = fill.body("BTCUSDT".into(), "k".repeat(64), true)
-        else {
+        let AccountBody::Fill { t0, t1 } = fill.body("BTCUSDT".into(), "k".repeat(64), true) else {
             panic!("a fill");
         };
         assert_eq!(t0.verb, FillVerb::PartiallyFilled);
