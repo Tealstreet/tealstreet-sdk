@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use safe_cex_num::{
-    math_max, math_min, math_round, round_down_to_multiple, round_to_nearest_multiple,
-    round_to_nearest_multiple_down, round_up_to_multiple,
+    math_max, math_min, math_round, round_down_to_multiple, round_to_nearest_multiple_down,
+    round_up_to_multiple,
 };
 
 use super::budget::{first_tick_past, search_stop_tick, ungoverned_market};
@@ -47,15 +47,14 @@ pub(crate) const TRADE_ROOM_REFUSALS: [Refusal; 4] = [
     Refusal::NeedsAttachedStop,
 ];
 
-/// `searchAutoStop`'s result: a `none` may carry the search's `nearest` tick and the add floor
-/// that set it (TS: NoFitAt), which stay inside the core.
+/// `searchAutoStop`'s result: a `none` may carry the search's `nearest` tick (TS: NoFitAt), which
+/// stays inside the core.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SearchedAutoStop {
     Price(AutoStopAt),
     None {
         reason: AutoStopNoneReason,
         nearest: Option<f64>,
-        min_stop_distance_percent: Option<f64>,
     },
     Refused(AutoStopRefused),
 }
@@ -65,7 +64,6 @@ impl SearchedAutoStop {
         SearchedAutoStop::None {
             reason,
             nearest: None,
-            min_stop_distance_percent: None,
         }
     }
 }
@@ -118,7 +116,7 @@ pub fn auto_stop_price(
         book,
         side,
         options,
-        search_auto_stop(book, side, options, false, false, true),
+        search_auto_stop(book, side, options, false, false),
     )
 }
 
@@ -155,7 +153,7 @@ pub(crate) fn with_no_fit_reason(
         candidate_legs: None,
         ..options.clone()
     };
-    match search_auto_stop(book, side, &alone_options, true, false, true) {
+    match search_auto_stop(book, side, &alone_options, true, false) {
         SearchedAutoStop::None {
             reason: AutoStopNoneReason::NoFit,
             ..
@@ -182,26 +180,17 @@ pub(crate) fn add_stop_floor(book: &Book, side: PositionSide) -> Option<(f64, f6
     }
     let percent = policy.min_stop_distance_percent();
     let distance = reference * (percent / 100.0);
-    let is_long = side == PositionSide::Long;
-    let bound = if is_long {
-        reference - distance
-    } else {
-        reference + distance
-    };
-    let nearest = round_to_nearest_multiple(bound, tick);
-    let tolerance = math_min(tick / 8.0, 2.0 * f64::EPSILON * math_max(reference, bound));
-    // A decimal floor on the grid can land a couple of floating-point steps off it.
-    let rounded = if is_long {
-        round_down_to_multiple(bound, tick)
-    } else {
-        round_up_to_multiple(bound, tick)
-    };
-    let price = if (nearest - bound).abs() <= tolerance {
-        nearest
-    } else if is_long && rounded > bound {
-        first_tick_past(rounded, tick, true)
-    } else {
-        rounded
+    let price = match side {
+        PositionSide::Long => {
+            let bound = reference - distance;
+            let rounded = round_down_to_multiple(bound, tick);
+            if rounded > bound {
+                first_tick_past(rounded, tick, true)
+            } else {
+                rounded
+            }
+        }
+        PositionSide::Short => round_up_to_multiple(reference + distance, tick),
     };
     let market_tick = first_tick_past(reference, tick, side == PositionSide::Long);
     let binds = match side {
@@ -220,7 +209,6 @@ pub(crate) fn search_auto_stop(
     options: &AutoStopOptions,
     nearest_only: bool,
     from_near: bool,
-    apply_add_floor: bool,
 ) -> SearchedAutoStop {
     use AutoStopNoneReason as Reason;
     let ctx = &book.ctx;
@@ -364,14 +352,6 @@ pub(crate) fn search_auto_stop(
             && model.committed_loss.is_finite()
             && model.committed_loss <= model.max_loss + LOSS_EPSILON
     };
-    let entry_bound = first_tick_past(deepest, tick, is_long);
-    let past = |at: f64, bound: f64| if is_long { at < bound } else { at > bound };
-    let binding_floor = candidate
-        .as_ref()
-        .filter(|_| apply_add_floor)
-        .and_then(|_| add_stop_floor(book, side))
-        .filter(|(floor, _)| past(*floor, entry_bound));
-    let near = binding_floor.map_or(entry_bound, |(floor, _)| floor);
     // Only the price that decides the answer names why nothing fit; a gate refusal no size changes
     // is returned as the gate's, so the host shows the gate's own message and actions.
     let failed = |at: f64| -> SearchedAutoStop {
@@ -394,12 +374,23 @@ pub(crate) fn search_auto_stop(
         SearchedAutoStop::None {
             reason: Reason::NoFit,
             nearest: Some(at),
-            min_stop_distance_percent: binding_floor.map(|(_, percent)| percent),
         }
     };
-    if binding_floor.is_some() && !valid_price(Some(near)) {
-        return SearchedAutoStop::none(Reason::NoFit);
-    }
+    let entry_bound = first_tick_past(deepest, tick, is_long);
+    let past = |at: f64, bound: f64| if is_long { at < bound } else { at > bound };
+    let floor = candidate
+        .is_some()
+        .then(|| add_stop_floor(book, side))
+        .flatten();
+    let near = match floor {
+        Some((floor, _)) if past(floor, entry_bound) => {
+            if !valid_price(Some(floor)) {
+                return SearchedAutoStop::none(Reason::NoFit);
+            }
+            floor
+        }
+        _ => entry_bound,
+    };
     let liquidation = match (&candidate, options.liquidation_price) {
         (Some(candidate), Some(liquidation)) if open && valid_price(Some(liquidation)) => Some(
             liquidation_after(book, candidate, &position, liquidation, is_long),
@@ -427,7 +418,25 @@ pub(crate) fn search_auto_stop(
         .auto_stop_max_adverse_move_bps
         .and_then(|bps| if is_long { bps.long } else { bps.short });
     let band = auto_stop_venue_band(reference, tick, is_long, learned);
-    let band_bound = if past(near, band) { near } else { band };
+    let band_bound = if past(entry_bound, band) {
+        entry_bound
+    } else {
+        band
+    };
+    let at_floor = floor.is_some_and(|(price, _)| price == near);
+    if at_floor {
+        if past(near, band_bound) {
+            return SearchedAutoStop::none(Reason::NoFit);
+        }
+        if let Some(bound) = liquidation_bound
+            && past(near, bound)
+        {
+            return SearchedAutoStop::None {
+                reason: Reason::Liquidation,
+                nearest: (!past(entry_bound, bound)).then_some(near),
+            };
+        }
+    }
     // rounded toward the market, so the far bound is itself a tick
     let far = if is_long {
         tick
@@ -442,7 +451,11 @@ pub(crate) fn search_auto_stop(
     let Some(found) = found else {
         return failed(near);
     };
-    let mut price = found;
+    let mut price = if at_floor && past(near, found) {
+        near
+    } else {
+        found
+    };
     let mut clamped_by_liquidation = false;
     if let Some(bound) = liquidation_bound
         && past(price, bound)
@@ -776,18 +789,16 @@ pub fn auto_stop_opening(
 ) -> AutoStopOpening {
     let requested_size = legs.iter().fold(0.0, |total, leg| total + leg.native_size);
     // the probes only ask whether a size fits; why the whole order did not is named once, below
-    let at =
-        |candidate_legs: &[Leg], nearest_only: bool, from_near: bool, apply_add_floor: bool| {
-            search_auto_stop(
-                book,
-                side,
-                &with_legs(options, Some(candidate_legs.to_vec())),
-                nearest_only,
-                from_near,
-                apply_add_floor,
-            )
-        };
-    let raw = at(legs, false, false, true);
+    let at = |candidate_legs: &[Leg], nearest_only: bool, from_near: bool| {
+        search_auto_stop(
+            book,
+            side,
+            &with_legs(options, Some(candidate_legs.to_vec())),
+            nearest_only,
+            from_near,
+        )
+    };
+    let raw = at(legs, false, false);
     let whole = with_no_fit_reason(
         book,
         side,
@@ -832,7 +843,6 @@ pub fn auto_stop_opening(
             SearchedAutoStop::None {
                 reason: AutoStopNoneReason::NoFit,
                 nearest: Some(nearest),
-                ..
             } => AutoStopOpening::Refused(AutoStopRefused {
                 price: *nearest,
                 reason: Refusal::ExceedsMaxLoss,
@@ -847,8 +857,15 @@ pub fn auto_stop_opening(
     if whole_reason == Some(AutoStopNoneReason::PastMaxLoss) && closing > 0.0 {
         return close_only();
     }
-    // a trade past its max loss fits no size, so it is not searched
-    if whole_reason != Some(AutoStopNoneReason::NoFit) {
+    // A candidate can move liquidation across the floor. Smaller adds change that bound.
+    let liquidation_limits_floor = matches!(
+        raw,
+        SearchedAutoStop::None {
+            reason: AutoStopNoneReason::Liquidation,
+            nearest: Some(_),
+        }
+    );
+    if whole_reason != Some(AutoStopNoneReason::NoFit) && !liquidation_limits_floor {
         return whole;
     }
     let lot_step = match book.lot_step {
@@ -883,7 +900,7 @@ pub fn auto_stop_opening(
     } else {
         floor_lots - 1.0
     };
-    let largest = |nearest_only: bool, apply_add_floor: bool| -> Option<Sized> {
+    let largest = |nearest_only: bool| -> Option<Sized> {
         let mut lo = from_lots;
         let mut hi = to_lots;
         let mut best: Option<Sized> = None;
@@ -893,7 +910,7 @@ pub fn auto_stop_opening(
             let mid = ((lo + hi) / 2.0).ceil();
             let tried = scaled(mid);
             let result = if tried.iter().all(|leg| leg.native_size > 0.0) {
-                Some(at(&tried, nearest_only, false, apply_add_floor))
+                Some(at(&tried, nearest_only, false))
             } else {
                 None
             };
@@ -912,60 +929,43 @@ pub fn auto_stop_opening(
     };
     // A size is probed at its nearest tick alone (SDK #4321 review), then the size found is searched
     // in full, out from that tick; where the two disagree every size is searched in full.
-    let found = match largest(true, true) {
+    let found = match largest(true) {
         None => None,
-        Some(probed) => match at(&probed.legs, false, true, true) {
+        Some(probed) => match at(&probed.legs, false, true) {
             SearchedAutoStop::Price(full) => Some(Sized {
                 best: full,
                 legs: probed.legs,
             }),
-            _ => largest(false, true),
+            _ => largest(false),
         },
     };
     let Some(Sized {
-        best,
+        mut best,
         legs: best_legs,
     }) = found
     else {
         return if closing > 0.0 { close_only() } else { whole };
     };
+    let min_stop_distance_percent = add_stop_floor(book, side).and_then(|(floor, percent)| {
+        if matches!(raw, SearchedAutoStop::None { nearest: Some(price), .. } if price == floor)
+            && let SearchedAutoStop::Price(at_floor) = at(&best_legs, true, false)
+            && at_floor.price == floor
+        {
+            best = at_floor;
+            return Some(percent);
+        }
+        None
+    });
     let sent_size = best_legs
         .iter()
         .fold(0.0, |total, leg| total + leg.native_size);
-    let opening = |at: AutoStopAt, min_stop_distance_percent: Option<f64>, legs: Vec<Leg>| {
-        AutoStopOpening::Price(AutoStopOpeningAt {
-            price: at.price,
-            clamped_by_liquidation: at.clamped_by_liquidation,
-            clamped_by_venue_band: at.clamped_by_venue_band,
-            min_stop_distance_percent,
-            legs,
-            requested_size,
-            sent_size,
-        })
-    };
-    if let SearchedAutoStop::None {
-        nearest: Some(nearest),
-        min_stop_distance_percent: Some(percent),
-        ..
-    } = raw
-        && let SearchedAutoStop::Price(at_floor) = at(&best_legs, true, false, true)
-        && at_floor.price == nearest
-    {
-        // A stricter stop bound can still admit the same number of whole lots.
-        let unrestricted = match at(legs, false, false, false) {
-            SearchedAutoStop::Price(_) => legs.to_vec(),
-            _ => largest(false, false).map_or_else(Vec::new, |sized| sized.legs),
-        };
-        let whole_lots = |legs: &[Leg]| {
-            legs.iter().fold(0.0, |total, leg| {
-                total
-                    + math_round(
-                        round_to_nearest_multiple_down(leg.native_size, lot_step) / lot_step,
-                    )
-            })
-        };
-        let capped = whole_lots(&unrestricted) > whole_lots(&best_legs);
-        return opening(at_floor, capped.then_some(percent), best_legs);
-    }
-    opening(best, None, best_legs)
+    AutoStopOpening::Price(AutoStopOpeningAt {
+        price: best.price,
+        clamped_by_liquidation: best.clamped_by_liquidation,
+        clamped_by_venue_band: best.clamped_by_venue_band,
+        min_stop_distance_percent,
+        legs: best_legs,
+        requested_size,
+        sent_size,
+    })
 }

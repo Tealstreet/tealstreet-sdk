@@ -26,8 +26,6 @@ pub const FAMILIES: &[&str] = &[
     "autoStopPrice",
     "autoStopBook",
     "autoStopOpening",
-    "autoStopPriceAtFloor",
-    "autoStopOpeningAtFloor",
     "decideEntryStopAmend",
     "decideStopEdit",
     "decideStopCloser",
@@ -150,24 +148,6 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
             let side: PositionSide = input.get("side").read();
             let legs: Vec<Leg> = input.get("legs").read();
             let built = book::build_for_legacy_auto_stop(input.get("book"));
-            let mut options: AutoStopOpeningOptions = input.get("options").read();
-            (options.owns_stop, options.owns_entry_bracket) =
-                ownership(&built, input.get("options"));
-            Wire::of(&er::auto_stop_opening(&built, side, &legs, &options))
-        }
-        // TEAL-828: the add floor as the policy sets it, not the legacy tick bound
-        "autoStopPriceAtFloor" => {
-            let side: PositionSide = input.get("side").read();
-            let built = book::build(input.get("book"));
-            let mut options: AutoStopOptions = input.get("options").read();
-            (options.owns_stop, options.owns_entry_bracket) =
-                ownership(&built, input.get("options"));
-            Wire::of(&er::auto_stop_price(&built, side, &options))
-        }
-        "autoStopOpeningAtFloor" => {
-            let side: PositionSide = input.get("side").read();
-            let legs: Vec<Leg> = input.get("legs").read();
-            let built = book::build(input.get("book"));
             let mut options: AutoStopOpeningOptions = input.get("options").read();
             (options.owns_stop, options.owns_entry_bracket) =
                 ownership(&built, input.get("options"));

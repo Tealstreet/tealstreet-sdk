@@ -821,12 +821,7 @@ pub struct AutoStopOpeningAt {
     pub legs: Vec<Leg>,
     pub requested_size: f64,
     pub sent_size: f64,
-    /// TS `minStopDistancePct`: set only when the add floor cut the whole lots sent (TEAL-828).
-    #[serde(
-        default,
-        rename = "minStopDistancePct",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_stop_distance_percent: Option<f64>,
 }
 

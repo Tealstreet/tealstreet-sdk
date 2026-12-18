@@ -103,12 +103,6 @@ or invalid overrides inherit the global setting, and the effective default is
 between ticks, the stop rounds away from market. The max-loss and liquidation
 checks still apply, and closes and reduce-only orders bypass add sizing.
 
-A floor within a few floating-point steps of a tick is that tick. A capped
-opening carries `minStopDistancePct` only when the floor cut the whole lots
-sent; the same lots with or without it carry nothing.
-
-The `autoStopPrice` and `autoStopOpening` parity families keep the legacy tick
-bound. `autoStopPriceAtFloor` and `autoStopOpeningAtFloor` run the floor in
-force (TEAL-828): absent or invalid (the default), configured, and landing on or
-between ticks on both sides. The suite fails if `autoStopOpeningAtFloor` never
-reaches a cap the floor set.
+The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
+harnesses supply a positive distance small enough to leave that bound in force.
+Opening tests cover the active default, configuration, and sizing at the floor.
