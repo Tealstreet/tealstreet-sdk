@@ -3,6 +3,7 @@
 //! these assert the relation to the core's own answer.
 
 use super::*;
+use crate::core::auto_stop::TRADE_ROOM_REFUSALS;
 use crate::currency::RiskCurrencyContext;
 use crate::host::fixtures::{ACCOUNT, T0, state};
 use crate::settings::{AccountPolicy, EnforcedPolicy, MaxLoss};
@@ -629,36 +630,109 @@ fn a_floor_that_leaves_no_lot_names_itself_on_the_no_fit() {
     }
 }
 
-#[test]
-fn host_names_the_distance_when_no_lot_fits_at_it() {
+/// A long 0.4 @ 60,000 under auto stop loss's own stop: at the 0.5% floor (59,700) it alone loses
+/// 120, past the max loss of 100; one lot fits nearer.
+fn floor_over_max_loss_book(trader_stop: Option<f64>) -> Book {
     let side = PositionSide::Long;
-    // the stop is auto stop loss's own: the host's core book drops a trader's (TEAL-645)
-    let ours = Order {
+    let mut orders = vec![Order {
         client_order_id: Some("tsaslownaaaaaaaaaaaaaa".into()),
         ..stop_order("ours", side, 59_000.0, 0.0)
-    };
-    let book = core_book(vec![open_position(side, 0.05, 60_000.0)], vec![ours]);
-    let decision = decide_enforced_risk_opening(
+    }];
+    orders.extend(trader_stop.map(|price| stop_order("theirs", side, price, 0.0)));
+    core_book(vec![open_position(side, 0.4, 60_000.0)], orders)
+}
+
+fn decide_floor_add(book: &Book) -> OpeningDecision {
+    decide_enforced_risk_opening(
         &state(),
-        &with_floor(book, 50.0),
-        &market_buy(60_000.0, 0.8),
+        book,
+        &market_buy(60_000.0, 0.001),
         GateMode::Cap,
         true,
         options(),
         &[],
         T0,
+    )
+}
+
+// TEAL-844 (TS: maxLoss 1.9 at a 2% floor): the floor's own price puts the trade over its max loss.
+// The search keeps the gate's refusal there, naming the floor, since the smallest add fits without it.
+#[test]
+fn a_trade_over_its_max_loss_at_the_floor_keeps_the_refusal_and_names_the_floor() {
+    let book = floor_over_max_loss_book(None);
+    let legs = market_buy(60_000.0, 0.001).legs;
+    let result = auto_stop_opening(
+        &book,
+        PositionSide::Long,
+        &legs,
+        &AutoStopOpeningOptions::default(),
     );
-    let OpeningDecision::Refuse { reason, message } = decision else {
-        panic!("expected a refusal: {decision:?}");
+    let AutoStopOpening::Refused(refused) = &result else {
+        panic!("expected the gate's refusal at the floor: {result:?}");
     };
-    assert_eq!(reason, AutoStopRefusalReason::NoFit);
+    assert_eq!(refused.price, 59_700.0);
+    assert!(TRADE_ROOM_REFUSALS.contains(&refused.reason), "{result:?}");
+    assert_eq!(refused.min_stop_distance_percent, Some(0.5));
+    // autoStopPrice returns the same refusal without the floor
+    let priced = auto_stop_price(
+        &book,
+        PositionSide::Long,
+        &AutoStopOptions {
+            candidate_legs: Some(legs),
+            ..AutoStopOptions::default()
+        },
+    );
+    let AutoStopOrRefused::Refused(priced) = priced else {
+        panic!("expected the same refusal from autoStopPrice: {priced:?}");
+    };
+    assert_eq!(priced.min_stop_distance_percent, None);
+}
+
+// B-F1 of #4414: the host still decides a floor refusal on the real book; it names the floor only
+// where the gate refuses there
+#[test]
+fn host_names_the_distance_only_where_the_gate_refuses_at_it() {
+    let decision = decide_floor_add(&floor_over_max_loss_book(None));
+    let OpeningDecision::Decision {
+        outcome: Outcome::NotSent(_),
+        worded: Some(message),
+        ..
+    } = &decision
+    else {
+        panic!("expected the gate's refusal, worded: {decision:?}");
+    };
     assert_eq!(
         message.key,
         "trade.enforced-risk-runtime-auto-no-fit-distance"
     );
     assert_eq!(
         message.text,
-        "Not sent. Even the smallest size of this order would put the stop closer than 50% from price."
+        "Not sent. Even the smallest size of this order would put the stop closer than 0.5% from price."
+    );
+}
+
+#[test]
+fn a_floor_refusal_is_decided_again_with_the_traders_stops() {
+    // the trader's whole stop at 0.3% (59,820) is back in the book the gate decides on
+    let refused_loss = |decision: &OpeningDecision| match decision {
+        OpeningDecision::Decision {
+            outcome: Outcome::NotSent(not_sent),
+            candidate,
+            ..
+        } => {
+            assert_eq!(candidate.attached_stop, Some(59_700.0));
+            let Decision::Refuse(refuse) = &not_sent.decision else {
+                panic!("expected the gate's refusal: {decision:?}");
+            };
+            refuse.committed_loss
+        }
+        _ => panic!("expected the gate's own decision at the floor: {decision:?}"),
+    };
+    let with_trader = refused_loss(&decide_floor_add(&floor_over_max_loss_book(Some(59_820.0))));
+    let without = refused_loss(&decide_floor_add(&floor_over_max_loss_book(None)));
+    assert!(
+        with_trader < without,
+        "the trader's stop was not read: {with_trader:?} against {without:?}"
     );
 }
 

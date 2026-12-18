@@ -3859,8 +3859,13 @@ const withNoFitReason = <R extends EnforcedRiskAutoStop | EnforcedRiskAutoStopRe
   const ownRoom =
     (result.kind === 'none' && result.reason === 'noFit') ||
     (result.kind === 'refused' && TRADE_ROOM_REFUSALS.has(result.reason));
-  // a search's `nearest` stays inside the core
-  const bare = (): R => (result.kind === 'none' ? ({ kind: 'none', reason: result.reason } as R) : result);
+  // a search's `nearest` and binding floor stay inside the core
+  const bare = (): R =>
+    result.kind === 'none'
+      ? ({ kind: 'none', reason: result.reason } as R)
+      : result.kind === 'refused'
+        ? ({ kind: 'refused', price: result.price, reason: result.reason } as R)
+        : result;
   if (!ownRoom) return bare();
   if ((options.candidateLegs ?? []).length === 0) return { kind: 'none', reason: 'pastMaxLoss' };
   // whether the trade alone has room, not where its stop is: its nearest tick settles it
@@ -3969,7 +3974,13 @@ const searchAutoStop = (
   const failed = (at: number): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused => {
     const decision = decisions.get(at);
     if (decision?.kind === 'refuse' && decision.reason !== 'exceedsMaxLoss') {
-      return { kind: 'refused', price: at, reason: decision.reason };
+      // the binding floor rides inside the core, for `autoStopOpening` to name (TEAL-844)
+      return {
+        kind: 'refused',
+        price: at,
+        reason: decision.reason,
+        ...(bindingFloor && at === bindingFloor.price && { minStopDistancePct: bindingFloor.percent }),
+      };
     }
     if (unknownAt.has(at)) return none('unknown');
     const noFit: NoFitAt = {
@@ -4226,11 +4237,23 @@ export type EnforcedRiskAutoStopOpening =
       readonly sentSize: number;
       readonly minStopDistancePct?: number;
     })
-  | (Extract<EnforcedRiskAutoStop, { kind: 'none' }> & {
-      /** On `noFit` only: the add floor alone kept every whole lot out, as more fit without it (TEAL-844). */
+  | {
+      readonly kind: 'none';
+      readonly reason: Exclude<Extract<EnforcedRiskAutoStop, { kind: 'none' }>['reason'], 'noFit'>;
+    }
+  | {
+      readonly kind: 'none';
+      readonly reason: 'noFit';
+      /** The add floor alone kept every whole lot out: the smallest size fits without it (TEAL-844). */
       readonly minStopDistancePct?: number;
-    })
-  | EnforcedRiskAutoStopRefused;
+    }
+  | (EnforcedRiskAutoStopRefused & {
+      /**
+       * The trade is over its max loss at the add floor's own price, and the smallest size fits without the floor
+       * (TEAL-844). The host still decides the order at `price` on the real book; only a refusal there is the floor's.
+       */
+      readonly minStopDistancePct?: number;
+    });
 
 /**
  * The most `autoStopOpening` probes: whole-lot bisection over a size up to a billion lots takes 30, and each probe is
@@ -4290,20 +4313,23 @@ export const autoStopOpening = (
     legs.length > 0 ? exposureOf(book, { side: entrySideOf(side), ...options.candidate, legs }) : undefined;
   const closing = exposure && !exposure.unknown ? exposure.reducingSize : 0;
   const closeOnly = (): EnforcedRiskAutoStopOpening => {
-    if (raw.kind === 'refused') return raw;
+    if (raw.kind === 'refused') return { kind: 'refused', price: raw.price, reason: raw.reason };
     return 'nearest' in raw && typeof raw.nearest === 'number'
       ? { kind: 'refused', price: raw.nearest, reason: 'exceedsMaxLoss' }
       : whole;
   };
   if (whole.kind === 'none' && whole.reason === 'pastMaxLoss' && closing > 0) return closeOnly();
-  // the trade itself over its max loss at the add floor's own price: no size fits under the floor (TEAL-844)
-  const floorRefused =
-    whole.kind === 'refused' && raw.kind === 'refused' && TRADE_ROOM_REFUSALS.has(raw.reason)
-      ? autoStopAddFloor(book, side)
+  // the trade itself over its max loss at the binding add floor's own price: no size fits under the floor (TEAL-844)
+  const refusedFloor =
+    whole.kind === 'refused' &&
+    raw.kind === 'refused' &&
+    TRADE_ROOM_REFUSALS.has(raw.reason) &&
+    'minStopDistancePct' in raw &&
+    typeof raw.minStopDistancePct === 'number'
+      ? raw.minStopDistancePct
       : undefined;
-  const refusedAtFloor = floorRefused !== undefined && raw.kind === 'refused' && floorRefused.price === raw.price;
   // a trade past its max loss fits no size, so it is not searched
-  if (whole.reason !== 'noFit' && !refusedAtFloor) return whole;
+  if (whole.reason !== 'noFit' && refusedFloor === undefined) return whole;
   const lotStep = book.lotStep;
   if (!validPrice(lotStep) || !(requestedSize > 0)) return closing > 0 ? closeOnly() : whole;
   const sizeOf = (lots: number) => roundToNearestMultipleDown(lots * lotStep, lotStep);
@@ -4319,12 +4345,13 @@ export const autoStopOpening = (
       ),
     }));
   };
-  // Where no size fits under the add floor, the refusal names the floor if the smallest size fits without it (TEAL-844).
-  const floorNoFit = (percent: number | undefined): EnforcedRiskAutoStopOpening | undefined =>
-    typeof percent === 'number' && at(scaled(1), false, false, false).kind === 'price'
-      ? { kind: 'none', reason: 'noFit', minStopDistancePct: percent }
-      : undefined;
-  if (refusedAtFloor) return floorNoFit(floorRefused.percent) ?? whole;
+  // Where no size fits under the add floor, the answer names the floor if the smallest size fits without it (TEAL-844).
+  const smallestFitsWithoutFloor = () => at(scaled(1), false, false, false).kind === 'price';
+  if (refusedFloor !== undefined) {
+    return whole.kind === 'refused' && smallestFitsWithoutFloor()
+      ? { ...whole, minStopDistancePct: refusedFloor }
+      : whole;
+  }
   // lo: the most lots known to fit (0 for none); hi: the most that might. An off-lot order's own lot floor is a
   // smaller size than the whole order, so it is a candidate; a whole-lot order's is the order itself, which failed.
   const floorLots = Math.round(roundToNearestMultipleDown(requestedSize, lotStep) / lotStep);
@@ -4360,7 +4387,12 @@ export const autoStopOpening = (
   const found = probed && full?.kind === 'price' ? { best: full, bestLegs: probed.bestLegs } : probed && largest(false);
   const floorPercent =
     'minStopDistancePct' in raw && typeof raw.minStopDistancePct === 'number' ? raw.minStopDistancePct : undefined;
-  if (!found) return closing > 0 ? closeOnly() : (floorNoFit(floorPercent) ?? whole);
+  if (!found) {
+    if (closing > 0) return closeOnly();
+    return whole.kind === 'none' && typeof floorPercent === 'number' && smallestFitsWithoutFloor()
+      ? { kind: 'none', reason: 'noFit', minStopDistancePct: floorPercent }
+      : whole;
+  }
   const { best, bestLegs } = found;
   const sentSize = bestLegs.reduce((total, leg) => total + leg.nativeSize, 0);
   if (raw.kind === 'none' && 'nearest' in raw && typeof floorPercent === 'number') {

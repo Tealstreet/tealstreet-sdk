@@ -218,6 +218,7 @@ pub const FLOOR_SHAPES: &[&str] = &[
     "floorCapsBetweenTicks",
     "shortFloorAt2.211",
     "floorNamesNoFit",
+    "floorNamesRefusal",
 ];
 
 /// Which `FLOOR_SHAPES` one oracle case is, read from the TypeScript's own answer.
@@ -228,8 +229,12 @@ pub fn floor_shapes(family: &str, input: &Wire, expected: &Wire) -> Vec<&'static
         return Vec::new();
     }
     // TEAL-844: no size fits under the floor, and the smallest fits without it
-    if opening.get("kind").str() == "none" && opening.opt("minStopDistancePct").is_some() {
-        return vec!["floorNamesNoFit"];
+    if opening.opt("minStopDistancePct").is_some() {
+        match opening.get("kind").str() {
+            "none" => return vec!["floorNamesNoFit"],
+            "refused" => return vec!["floorNamesRefusal"],
+            _ => {}
+        }
     }
     if opening.get("kind").str() != "price" {
         return Vec::new();

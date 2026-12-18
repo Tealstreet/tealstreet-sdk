@@ -201,6 +201,8 @@ pub fn decide_enforced_risk_opening(
     let symbol = book.ctx.market.symbol.as_str();
     let mut auto_stop: Option<AutoStopOpeningAt> = None;
     let mut refused_at: Option<f64> = None;
+    // the add floor the core named on its refusal (TEAL-844): the floor's only if the gate refuses
+    let mut refused_floor: Option<f64> = None;
     if auto_stop_loss
         && candidate.reduce_only != Some(true)
         && candidate.closes_position != Some(true)
@@ -222,7 +224,10 @@ pub fn decide_enforced_risk_opening(
         };
         match auto_stop_opening(&core_book, side, &candidate.legs, &opening_options) {
             AutoStopOpening::Price(at) => auto_stop = Some(at),
-            AutoStopOpening::Refused(refused) => refused_at = Some(refused.price),
+            AutoStopOpening::Refused(refused) => {
+                refused_at = Some(refused.price);
+                refused_floor = refused.min_stop_distance_percent;
+            }
             // with legs, `flat` is an order that only closes: the gate decides it as it is
             AutoStopOpening::None(none)
                 if none.reason == AutoStopNoneReason::Flat && !candidate.legs.is_empty() => {}
@@ -266,7 +271,9 @@ pub fn decide_enforced_risk_opening(
                 .then_some(percent)
             })
             .map(messages::auto_stop_distance_cap),
-        Outcome::NotSent(_) if auto_stop_loss => auto_stop_wording(&decided),
+        Outcome::NotSent(_) if auto_stop_loss => refused_floor
+            .map(messages::auto_no_fit_distance)
+            .or_else(|| auto_stop_wording(&decided)),
         Outcome::NotSent(_) => None,
     };
     let outcome = match &worded {

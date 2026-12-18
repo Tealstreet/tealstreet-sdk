@@ -104,10 +104,12 @@ between ticks, the stop rounds away from market. The max-loss and liquidation
 checks still apply, and closes and reduce-only orders bypass add sizing.
 
 Where no whole lot fits under the floor, and the smallest size fits without it, the
-opening is `noFit` with `minStopDistancePct` (TEAL-844). That includes the gate's
-own trade-room refusal at the floor's price, where the floor alone puts the open
-trade past its max loss. The host words it `auto_no_fit_distance`; a `noFit` without
-the field keeps `auto_no_fit`.
+opening carries `minStopDistancePct` (TEAL-844): on `noFit`, or on the gate's
+trade-room `refused` at the floor's own price, where the floor puts the open trade
+past its max loss. That `refused` is still decided on the real book, the trader's
+stops put back, and the host words it `auto_no_fit_distance` only where the gate
+refuses there. A floor `noFit` is final and worded the same; without the field,
+`auto_no_fit` and the gate's own wording stay.
 
 The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
 harnesses supply a positive distance small enough to leave that bound in force.
@@ -117,7 +119,7 @@ floor lands exactly on a tick or between ticks. They compare the floor price, ev
 result field, and `minStopDistancePct`, which is present only when the floor
 lowered the admitted whole-lot count. The suite fails if a draw stops reaching a
 floor-caused cap, an at-floor size that keeps its lots, either grid case, or the
-short-side reference 2.2 at tick 0.001 whose floor is 2.211, or a no-fit that names
-the floor. Floors beyond the venue band or
+short-side reference 2.2 at tick 0.001 whose floor is 2.211, or a no-fit or a refusal
+that names the floor. Floors beyond the venue band or
 liquidation follow the TypeScript. The band clamps to the floor. A search whose
 floor lies past the liquidation bound answers `liquidation`, which is not sized down.

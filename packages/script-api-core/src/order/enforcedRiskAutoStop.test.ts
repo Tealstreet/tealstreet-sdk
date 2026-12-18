@@ -886,8 +886,8 @@ it.each([
 it.each([
   { maxLoss: 1.9, floor: 1e-12, expected: { kind: 'price', sentSize: 1 } },
   { maxLoss: 1.9, floor: undefined, expected: { kind: 'none', reason: 'noFit', minStopDistancePct: 0.5 } },
-  // at a 2% floor the position alone loses 2: the gate's overRisked there is the floor's too
-  { maxLoss: 1.9, floor: 2, expected: { kind: 'none', reason: 'noFit', minStopDistancePct: 2 } },
+  // at a 2% floor the position alone loses 2: the gate refuses there, and the host decides it on the real book
+  { maxLoss: 1.9, floor: 2, expected: { kind: 'refused', price: 98, reason: 'overRisked', minStopDistancePct: 2 } },
   // no lot fits without the floor either, so the refusal is the max loss's, not the floor's
   { maxLoss: 1, floor: undefined, expected: { kind: 'none', reason: 'noFit' } },
   { maxLoss: 0.45, floor: undefined, expected: { kind: 'refused', price: 99.5, reason: 'overRisked' } },
