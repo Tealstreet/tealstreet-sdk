@@ -58,7 +58,11 @@ fn drive(e: &mut TestEngine, mut actions: Vec<Action>, tpsl: &str) -> Vec<HttpRe
             continue;
         }
         for r in reads {
-            let answer = if r.url.contains("/tpsl/") {
+            let answer = if r.url.ends_with("/trading_pairs") {
+                PAIRS
+            } else if r.url.ends_with("/tickers") {
+                TICKERS
+            } else if r.url.contains("/tpsl/") {
                 tpsl
             } else if r.url.contains("get_pending_positions") {
                 POSITIONS
@@ -173,4 +177,1163 @@ fn a_position_tpsl_with_both_legs_lists_two_orders() {
         "{legs:?}"
     );
     assert_ne!(legs[0].0, legs[1].0);
+}
+
+const PROVEN_PENDING: &str = r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"pos-tpsl","positionId":"position-1","type":"POSITION_TPSL","side":"BUY","status":"NEW","slPrice":"100000","slStopType":"MARK_PRICE"}]}"#;
+
+const NULL_ID_ACK: &str = r#"{"code":0,"data":{"orderId":null,"clientId":null},"msg":"Success"}"#;
+
+fn settle_null_id(
+    e: &mut TestEngine,
+    write: HttpRequest,
+    command: u32,
+    pending: &str,
+) -> Vec<Action> {
+    reply(e, write.id, NULL_ID_ACK);
+    let actions = prepared_now(e);
+    for action in &actions {
+        if let Action::Notice(safe_cex_engine::Notice::CommandFailed { command: id, error }) =
+            action
+        {
+            assert_ne!(*id, command, "{}", error.message);
+        }
+    }
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+    );
+    let read = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r)
+                if r.url.contains("/tpsl/get_pending_orders?") && r.method == Method::Get =>
+            {
+                Some(r)
+            }
+            _ => None,
+        })
+        .expect("immediate pending TP/SL read after null ID");
+    reply(e, read.id, pending);
+    let actions = prepared_now(e);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+    );
+    actions
+}
+
+#[test]
+fn null_id_position_stop_and_edit_resolve_from_pending_protection() {
+    let (mut e, socket) = startup();
+    let mut stop = protection(OrderType::StopLoss, 43400.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 92, stop, NO_TPSL);
+    let pending = PROVEN_PENDING.replace("100000", "43400");
+    let actions = settle_null_id(&mut e, write, 92, &pending);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 92, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+
+    event(&mut e, socket, &WS_SL.replace("100000", "43400"));
+    let actions = prepared_now(&mut e);
+    drive(&mut e, actions, &pending);
+    e.store_mut()
+        .update_ticker("BTCUSDT", |ticker| ticker.mark = 42000.0);
+    e.handle(
+        101.,
+        Event::Command(Command::AmendOrder {
+            command: 93,
+            id: "pos-tpsl".into(),
+            price: Some(43300.0),
+            amount: None,
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    for a in &actions {
+        if let Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 93, error }) = a {
+            panic!("{}", error.message);
+        }
+    }
+    let writes = drive(&mut e, actions, &pending);
+    let write = writes
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+        .expect("position TP/SL amend");
+    let actions = settle_null_id(&mut e, write, 93, &pending.replace("43400", "43300"));
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 93, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+    assert_eq!(e.store().order("pos-tpsl").unwrap().price, 43300.0);
+}
+
+#[test]
+fn ambiguous_position_stop_identity_remains_unknown_without_resending() {
+    for same_id in [false, true] {
+        let (mut e, _) = startup();
+        let mut stop = protection(OrderType::StopLoss, 100000.0);
+        stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+        let write = place(&mut e, 94, stop, NO_TPSL);
+        let mut pending: serde_json::Value = serde_json::from_str(PROVEN_PENDING).unwrap();
+        let mut other = pending["data"][0].clone();
+        if same_id {
+            other["status"] = "CANCELED".into();
+        } else {
+            other["id"] = "another-id".into();
+        }
+        pending["data"].as_array_mut().unwrap().push(other);
+        let actions = settle_null_id(&mut e, write, 94, &pending.to_string());
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 94, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+        assert!(e.store().order("pos-tpsl").is_none());
+    }
+}
+
+#[test]
+fn frame_fed_position_stop_resolves_the_same_null_id_reply() {
+    let mut e = engine(Options {
+        key: Some("replay-key".into()),
+        secret: Some("replay-secret".into()),
+        ..Default::default()
+    });
+    e.set_frame_fed().unwrap();
+    e.start(-1000.0);
+    let actions = prepared_now(&mut e);
+    drive(&mut e, actions, NO_TPSL);
+    let mut stop = protection(OrderType::StopLoss, 43400.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 95, stop, NO_TPSL);
+    let actions = settle_null_id(
+        &mut e,
+        write,
+        95,
+        &PROVEN_PENDING.replace("100000", "43400"),
+    );
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 95, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+}
+
+#[test]
+fn partial_untyped_and_preexisting_rows_cannot_prove_a_null_id_write() {
+    // Same typeless partial row as audit_findings.rs, at the requested trigger.
+    let partial = r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"half","positionId":"position-1","tpPrice":null,"slPrice":"100000","tpQty":null,"slQty":"0.005","slStopType":"MARK_PRICE","slOrderType":"MARKET"}]}"#;
+    for (preexisting, pending) in [
+        (NO_TPSL, SL_ONLY.to_owned()),
+        (NO_TPSL, partial.to_owned()),
+        (
+            NO_TPSL,
+            PROVEN_PENDING.replace(r#""slPrice":"#, r#""slQty":"0.01","slPrice":"#),
+        ),
+        (
+            NO_TPSL,
+            PROVEN_PENDING.replace(
+                r#""slPrice":"#,
+                r#""tpPrice":"90000","tpStopType":"MARK_PRICE","slPrice":"#,
+            ),
+        ),
+        (PROVEN_PENDING, PROVEN_PENDING.to_owned()),
+    ] {
+        let (mut e, _) = startup();
+        let mut stop = protection(OrderType::StopLoss, 100000.0);
+        stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+        let write = place(&mut e, 96, stop, preexisting);
+        let actions = settle_null_id(&mut e, write, 96, &pending);
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 96, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    }
+}
+
+#[test]
+fn positional_data_and_quoted_zero_do_not_authorize_position_identity_reads() {
+    for ack in [
+        r#"{"code":0,"data":[null,null],"msg":"Success"}"#,
+        r#"{"code":"0","data":{"orderId":null,"clientId":null},"msg":"Success"}"#,
+    ] {
+        let (mut e, _) = startup();
+        let write = place(
+            &mut e,
+            97,
+            protection(OrderType::StopLoss, 43400.0),
+            NO_TPSL,
+        );
+        reply(&mut e, write.id, ack);
+        let actions = prepared_now(&mut e);
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 97, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    }
+}
+
+#[test]
+fn typeless_pending_shape_requires_released_private_full_position_proof() {
+    // Private capture spelling differs from REST and carries no modification time.
+    let private = WS_SL.replace("Sell", "BUY").replace("MARK_PRICE", "Last");
+    let pending = SL_ONLY.replace("MARK_PRICE", "LAST_PRICE");
+    for (before_ack, private, done) in [
+        (true, private.clone(), true),
+        (false, private.clone(), true),
+        (false, private.replace("pos-tpsl", "other-id"), false),
+        (false, private.replace("100000", "110000"), false),
+    ] {
+        let (mut e, socket) = startup();
+        let write = place(
+            &mut e,
+            98,
+            protection(OrderType::StopLoss, 100000.0),
+            NO_TPSL,
+        );
+        if before_ack {
+            event(&mut e, socket, &private);
+        }
+        reply(&mut e, write.id, NULL_ID_ACK);
+        let read = requests(&mut e)
+            .into_iter()
+            .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+            .unwrap();
+        if !before_ack {
+            event(&mut e, socket, &private);
+        }
+        reply(&mut e, read.id, &pending);
+        let actions = prepared_now(&mut e);
+        assert_eq!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 98, result }) if result == r#"["pos-tpsl"]"#)), done, "{actions:?}");
+        assert_eq!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 98, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), !done, "{actions:?}");
+    }
+}
+
+#[test]
+fn typed_pending_readback_cannot_override_private_close() {
+    let close = WS_SL.replace("CREATE", "CLOSE").replace("NEW", "CANCELED");
+    for (update, close) in [
+        (Some(WS_SL.replace("Sell", "BUY")), close.clone()),
+        (None, close.replace(r#""positionId":"position-1","#, "")),
+    ] {
+        let (mut e, socket) = startup();
+        let mut stop = protection(OrderType::StopLoss, 100000.0);
+        stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+        let write = place(&mut e, 98, stop, NO_TPSL);
+        reply(&mut e, write.id, NULL_ID_ACK);
+        let read = requests(&mut e)
+            .into_iter()
+            .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+            .unwrap();
+        if let Some(update) = &update {
+            event(&mut e, socket, update);
+        }
+        event(&mut e, socket, &close);
+        reply(&mut e, read.id, PROVEN_PENDING);
+        let actions = prepared_now(&mut e);
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 98, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+        assert!(
+            !e.store()
+                .orders()
+                .iter()
+                .any(|row| row.id == "pos-tpsl" && row.status == OrderStatus::Open)
+        );
+    }
+}
+
+#[test]
+fn incomplete_position_amend_ack_cannot_reuse_the_old_id() {
+    let (mut e, _) = with_full_stop(true);
+    e.handle(
+        101.,
+        Event::Command(Command::AmendOrder {
+            command: 99,
+            id: "pos-tpsl".into(),
+            price: Some(101000.0),
+            amount: None,
+        }),
+    );
+    let write = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+        .unwrap();
+    reply(&mut e, write.id, r#"{"code":0,"data":{},"msg":"Success"}"#);
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 99, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+}
+
+#[test]
+fn pending_sibling_cancel_blocks_other_full_position_attribution() {
+    for cancel_in_flight in [false, true] {
+        let (mut e, socket) = startup();
+        event(
+            &mut e,
+            socket,
+            &WS_BOTH.replace("UPDATE", "CREATE").replace("Sell", "BUY"),
+        );
+        if cancel_in_flight {
+            let tp = e
+                .store()
+                .orders()
+                .iter()
+                .find(|row| {
+                    row.id.starts_with("pos-tpsl")
+                        && row.kind == OrderType::TakeProfit
+                        && row.status == OrderStatus::Open
+                })
+                .unwrap()
+                .id
+                .clone();
+            e.handle(
+                101.0,
+                Event::Command(Command::CancelOrders {
+                    command: 100,
+                    ids: vec![tp],
+                }),
+            );
+            let actions = prepared_now(&mut e);
+            let cancels = drive(&mut e, actions, BOTH);
+            assert!(
+                cancels
+                    .iter()
+                    .any(|request| request.url.contains("/tpsl/cancel_order")),
+                "{:?}",
+                cancels
+                    .iter()
+                    .map(|request| &request.url)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut stop = protection(OrderType::StopLoss, 101000.0);
+        stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+        let write = place(&mut e, 101, stop, BOTH);
+        let payload: serde_json::Value =
+            serde_json::from_str(write.body.as_ref().unwrap()).unwrap();
+        let mut row = payload;
+        row["id"] = "pos-tpsl".into();
+        row["type"] = "POSITION_TPSL".into();
+        row["side"] = "BUY".into();
+        row["status"] = "NEW".into();
+        let pending = serde_json::json!({"code":0,"data":[row]});
+        let actions = settle_null_id(&mut e, write, 101, &pending.to_string());
+        assert_eq!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 101, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), cancel_in_flight, "{actions:?}");
+        assert_eq!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(safe_cex_engine::Notice::CommandDone { command: 101, .. })
+            )),
+            !cancel_in_flight,
+            "{actions:?}"
+        );
+    }
+}
+
+#[test]
+fn sparse_private_amend_update_vetoes_stale_typed_readback() {
+    for symbol in [r#""symbol":"BTCUSDT","#, ""] {
+        let (mut e, socket) = with_full_stop(true);
+        e.handle(
+            101.,
+            Event::Command(Command::AmendOrder {
+                command: 102,
+                id: "pos-tpsl".into(),
+                price: Some(101000.0),
+                amount: None,
+            }),
+        );
+        let write = requests(&mut e)
+            .into_iter()
+            .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+            .unwrap();
+        reply(&mut e, write.id, NULL_ID_ACK);
+        let read = requests(&mut e)
+            .into_iter()
+            .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+            .unwrap();
+        event(
+            &mut e,
+            socket,
+            &format!(
+                r#"{{"ch":"tpsl","data":{{"event":"UPDATE",{symbol}"orderId":"pos-tpsl","status":"NEW","slPrice":"102000"}}}}"#
+            ),
+        );
+        reply(&mut e, read.id, &PROVEN_PENDING.replace("100000", "101000"));
+        let actions = prepared_now(&mut e);
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 102, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    }
+}
+
+#[test]
+fn refused_attempt_private_evidence_does_not_prove_a_replacement() {
+    let (mut e, socket) = startup();
+    let mut stop = protection(OrderType::StopLoss, 100000.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 103, stop, NO_TPSL);
+    event(&mut e, socket, &WS_SL.replace("Sell", "BUY"));
+    reply(&mut e, write.id, r#"{"code":10007,"msg":"expired"}"#);
+    let replacement = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/place_order"))
+        .unwrap();
+    let actions = settle_null_id(&mut e, replacement, 103, SL_ONLY);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 103, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+}
+
+#[test]
+fn second_leg_null_ack_can_use_update_for_trusted_full_position_id() {
+    let (mut e, socket) = with_full_stop(true);
+    let mut tp = protection(OrderType::TakeProfit, 90000.0);
+    tp.tp_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 104, tp, SL_ONLY);
+    event(&mut e, socket, &WS_BOTH.replace("Sell", "BUY"));
+    let actions = settle_null_id(&mut e, write, 104, BOTH);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 104, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+}
+
+#[test]
+fn last_leg_cancel_ack_blocks_stale_full_position_readback() {
+    let (mut e, _) = with_full_stop(true);
+    let mut stop = protection(OrderType::StopLoss, 101000.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 105, stop, SL_ONLY);
+    reply(&mut e, write.id, NULL_ID_ACK);
+    let pending_read = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+        .unwrap();
+    e.handle(
+        101.0,
+        Event::Command(Command::CancelOrders {
+            command: 106,
+            ids: vec!["pos-tpsl".into()],
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let cancel = drive(&mut e, actions, SL_ONLY)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/cancel_order"))
+        .unwrap();
+    reply(&mut e, cancel.id, r#"{"code":0,"data":{}}"#);
+    prepared_now(&mut e);
+    assert_eq!(
+        e.store().order("pos-tpsl").unwrap().status,
+        OrderStatus::Canceled
+    );
+    reply(
+        &mut e,
+        pending_read.id,
+        &PROVEN_PENDING.replace("100000", "101000"),
+    );
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 105, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    assert_eq!(
+        e.store().order("pos-tpsl").unwrap().status,
+        OrderStatus::Canceled
+    );
+}
+
+#[test]
+fn replacement_clears_private_conflict_and_ignores_partial_baseline() {
+    let (mut e, socket) = startup();
+    let mut stop = protection(OrderType::StopLoss, 100000.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let partial = SL_ONLY.replace("pos-tpsl", "partial-tpsl");
+    let write = place(&mut e, 107, stop, &partial);
+    event(
+        &mut e,
+        socket,
+        &WS_SL
+            .replace("CREATE", "CLOSE")
+            .replace("pos-tpsl", "partial-tpsl"),
+    );
+    reply(&mut e, write.id, r#"{"code":10007,"msg":"expired"}"#);
+    let replacement = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/place_order"))
+        .unwrap();
+    event(&mut e, socket, &WS_SL.replace("Sell", "BUY"));
+    let actions = settle_null_id(&mut e, replacement, 107, SL_ONLY);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 107, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+}
+
+#[test]
+fn full_position_placement_requires_native_identity_in_direct_ack() {
+    for data in [
+        r#"{"clientId":"only-client"}"#,
+        r#"{"orderId":null,"clientId":"only-client"}"#,
+        r#"{"orderId":" ","clientId":null}"#,
+        r#"{"orderId":null,"id":"other","clientId":null}"#,
+        r#"{"orderId":null,"orderId":null,"clientId":null}"#,
+    ] {
+        let (mut e, _) = startup();
+        let write = place(
+            &mut e,
+            108,
+            protection(OrderType::StopLoss, 100000.0),
+            NO_TPSL,
+        );
+        reply(
+            &mut e,
+            write.id,
+            &format!(r#"{{"code":0,"data":{data},"msg":"Success"}}"#),
+        );
+        let actions = prepared_now(&mut e);
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 108, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+        assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) if r.method == Method::Post || r.url.contains("/tpsl/get_pending_orders?"))));
+    }
+}
+
+#[test]
+fn sparse_private_close_survives_signature_refusal_and_replacement() {
+    for (status, after_resign, mtime, drop_snapshot, unknown) in [
+        ("CANCELED", false, "", false, true),
+        ("SYSTEM_CANCELED", true, "", false, true),
+        ("NEW", true, "", false, false),
+        ("", true, "", false, false),
+        ("CANCELED", true, r#","mtime":"1""#, false, false),
+        ("CANCELED", true, r#","mtime":"1""#, true, false),
+    ] {
+        let (mut e, socket) = with_full_stop(true);
+        let mut tp = protection(OrderType::TakeProfit, 90000.0);
+        tp.tp_trigger_type = Some(StopTriggerType::MarkPrice);
+        let baseline = SL_ONLY.replace(r#""slPrice":"#, r#""mtime":"1000","slPrice":"#);
+        let write = place(&mut e, 109, tp, &baseline);
+        let status_field = if status.is_empty() {
+            String::new()
+        } else {
+            format!(r#","status":"{status}""#)
+        };
+        let close = format!(
+            r#"{{"ch":"tpsl","data":{{"event":"CLOSE","orderId":"pos-tpsl"{status_field}{mtime}}}}}"#
+        );
+        if !after_resign {
+            event(&mut e, socket, &close);
+        }
+        reply(&mut e, write.id, r#"{"code":10007,"msg":"expired"}"#);
+        let replacement = requests(&mut e)
+            .into_iter()
+            .find(|r| r.url.ends_with("/tpsl/position/place_order"))
+            .unwrap();
+        if after_resign {
+            if !mtime.is_empty() {
+                assert!(e.store().order("pos-tpsl").unwrap().last_update > 1.0);
+            }
+            if drop_snapshot {
+                e.store_mut().set_orders(Vec::new());
+                assert!(e.store().order("pos-tpsl").is_none());
+                assert!(e.store().lost_order("pos-tpsl").unwrap().last_update > 1.0);
+            }
+            event(&mut e, socket, &close);
+        }
+        let actions = settle_null_id(
+            &mut e,
+            replacement,
+            109,
+            &BOTH
+                .replace(
+                    r#""symbol":"BTCUSDT""#,
+                    r#""symbol":"BTCUSDT","type":"POSITION_TPSL","status":"NEW","side":"BUY""#,
+                )
+                .replace(r#""0.01""#, r#""0""#),
+        );
+        assert_eq!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 109, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), unknown, "{status} {mtime} {after_resign}: {actions:?}");
+        assert_eq!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(safe_cex_engine::Notice::CommandDone { command: 109, .. })
+            )),
+            !unknown,
+            "{actions:?}"
+        );
+    }
+}
+
+#[test]
+fn sparse_close_uses_both_lost_leg_timestamps_after_tpsl_snapshot() {
+    let (mut e, socket) = startup();
+    let initial = prepared_now(&mut e);
+    drive(&mut e, initial, NO_TPSL);
+    let event_with_time = WS_BOTH
+        .replace("pos-tpsl", "opaque__native-id")
+        .replace(r#""event":"UPDATE""#, r#""event":"CREATE","mtime":"1000""#);
+    event(&mut e, socket, &event_with_time);
+    let snapshot = prepared_now(&mut e);
+    drive(
+        &mut e,
+        snapshot,
+        &BOTH
+            .replace("pos-tpsl", "opaque__native-id")
+            .replace(r#""tpPrice":"#, r#""mtime":"1000","tpPrice":"#),
+    );
+    let sl = "opaque__native-id__position-1__sl";
+    let tp = "opaque__native-id__position-1__tp";
+    assert!(e.store().order(sl).is_some() && e.store().order(tp).is_some());
+    e.handle(
+        101.0,
+        Event::Command(Command::AmendOrder {
+            command: 110,
+            id: sl.into(),
+            price: Some(101000.0),
+            amount: None,
+        }),
+    );
+    let write = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+        .unwrap();
+
+    // An unrelated event schedules an ordinary snapshot while the write is released.
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"other"}}"#,
+    );
+    let snapshot = prepared_now(&mut e);
+    drive(&mut e, snapshot, NO_TPSL);
+    for id in [sl, tp] {
+        assert!(e.store().order(id).is_none(), "{id}");
+        assert!(e.store().lost_order(id).unwrap().last_update > 1.0, "{id}");
+    }
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"CLOSE","orderId":"opaque__native-id","status":"CANCELED","mtime":"1"}}"#,
+    );
+    let pending = BOTH
+        .replace("pos-tpsl", "opaque__native-id")
+        .replace("100000", "101000")
+        .replace(
+            r#""symbol":"BTCUSDT""#,
+            r#""symbol":"BTCUSDT","type":"POSITION_TPSL","status":"NEW","side":"BUY""#,
+        )
+        .replace(r#""0.01""#, r#""0""#);
+    let actions = settle_null_id(&mut e, write, 110, &pending);
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(safe_cex_engine::Notice::CommandDone { command: 110, .. })
+        )),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn sparse_terminal_close_before_native_id_is_known_blocks_placement_readback() {
+    let (mut e, socket) = startup();
+    let mut stop = protection(OrderType::StopLoss, 100000.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 111, stop, NO_TPSL);
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"CLOSE","orderId":"pos-tpsl","status":"CANCELED"}}"#,
+    );
+    let actions = settle_null_id(&mut e, write, 111, PROVEN_PENDING);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 111, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    assert!(e.store().order("pos-tpsl").is_none());
+}
+
+#[test]
+fn full_position_amend_accepts_lossless_numeric_native_ack() {
+    const RAW: &str = "9007199254740993";
+    let (mut e, socket) = startup();
+    let initial = prepared_now(&mut e);
+    drive(&mut e, initial, NO_TPSL);
+    event(&mut e, socket, &WS_SL.replace("pos-tpsl", RAW));
+    let snapshot = prepared_now(&mut e);
+    drive(&mut e, snapshot, &SL_ONLY.replace("pos-tpsl", RAW));
+    e.handle(
+        101.,
+        Event::Command(Command::AmendOrder {
+            command: 112,
+            id: RAW.into(),
+            price: Some(101000.0),
+            amount: None,
+        }),
+    );
+    let write = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+        .unwrap();
+    reply(
+        &mut e,
+        write.id,
+        &format!(r#"{{"code":0,"data":{{"orderId":{RAW}}}}}"#),
+    );
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 112, result }) if result == &format!(r#"["{RAW}"]"#))), "{actions:?}");
+}
+
+#[test]
+fn display_leg_id_does_not_supply_freshness_or_terminal_state_for_another_native_id() {
+    const COLLISION: &str = "pos-tpsl__position-2__sl";
+    for close_candidate in [false, true] {
+        let (mut e, socket) = startup();
+        // A different position owns the derived display ID that equals this candidate's raw ID.
+        let other_update = WS_BOTH
+            .replace("position-1", "position-2")
+            .replace(r#""event":"UPDATE""#, r#""event":"CREATE","mtime":"1000""#);
+        let mut stop = protection(OrderType::StopLoss, 101000.0);
+        stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+        let write = place(&mut e, 113, stop, NO_TPSL);
+        event(&mut e, socket, &other_update);
+        assert!(e.store().order(COLLISION).unwrap().last_update > 1.0);
+        if close_candidate {
+            event(
+                &mut e,
+                socket,
+                &format!(
+                    r#"{{"ch":"tpsl","data":{{"event":"CLOSE","orderId":"{COLLISION}","status":"CANCELED","mtime":"1"}}}}"#
+                ),
+            );
+        } else {
+            e.store_mut()
+                .update_order(COLLISION, |row| row.status = OrderStatus::Canceled);
+        }
+        let pending = PROVEN_PENDING
+            .replace("pos-tpsl", COLLISION)
+            .replace("100000", "101000");
+        let actions = settle_null_id(&mut e, write, 113, &pending);
+        assert_eq!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(safe_cex_engine::Notice::CommandDone { command: 113, .. })
+            )),
+            !close_candidate,
+            "{actions:?}"
+        );
+    }
+}
+
+#[test]
+fn sparse_update_for_unassigned_id_vetoes_only_its_readback_candidate() {
+    for (raw, unknown) in [("pos-tpsl", true), ("other-id", false)] {
+        let (mut e, socket) = startup();
+        let mut stop = protection(OrderType::StopLoss, 100000.0);
+        stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+        let write = place(&mut e, 114, stop, NO_TPSL);
+        event(
+            &mut e,
+            socket,
+            &format!(
+                r#"{{"ch":"tpsl","data":{{"event":"UPDATE","orderId":"{raw}","positionId":"position-1","status":"NEW","slPrice":"102000"}}}}"#
+            ),
+        );
+        let actions = settle_null_id(&mut e, write, 114, PROVEN_PENDING);
+        assert_eq!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 114, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), unknown, "{actions:?}");
+        assert_eq!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(safe_cex_engine::Notice::CommandDone { command: 114, .. })
+            )),
+            !unknown,
+            "{actions:?}"
+        );
+    }
+}
+
+#[test]
+fn confirmed_cancel_blocks_stale_readback_after_live_row_is_removed() {
+    let (mut e, _) = with_full_stop(true);
+    e.handle(
+        101.,
+        Event::Command(Command::CancelOrders {
+            command: 115,
+            ids: vec!["pos-tpsl".into()],
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let cancel = drive(&mut e, actions, SL_ONLY)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/cancel_order"))
+        .unwrap();
+    reply(&mut e, cancel.id, r#"{"code":0,"data":{}}"#);
+    prepared_now(&mut e);
+    assert_eq!(
+        e.store().order("pos-tpsl").unwrap().status,
+        OrderStatus::Canceled
+    );
+    e.store_mut().set_orders(Vec::new());
+    let mut stop = protection(OrderType::StopLoss, 100000.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 116, stop, NO_TPSL);
+    let actions = settle_null_id(&mut e, write, 116, PROVEN_PENDING);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 116, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+    assert!(e.store().order("pos-tpsl").is_none());
+}
+
+#[test]
+fn protection_cancel_ack_affects_only_the_native_order_sent() {
+    const RAW: &str = "pos-tpsl__position-1__sl";
+    let (mut e, socket) = startup();
+    let initial = prepared_now(&mut e);
+    drive(&mut e, initial, NO_TPSL);
+    let existing = WS_BOTH.replace("UPDATE", "CREATE");
+    event(&mut e, socket, &existing);
+    let target = existing
+        .replace("position-1", "position-2")
+        .replace("pos-tpsl", RAW);
+    event(&mut e, socket, &target);
+    let ids = [
+        format!("{RAW}__position-2__tp"),
+        format!("{RAW}__position-2__sl"),
+    ];
+    e.handle(
+        101.0,
+        Event::Command(Command::CancelOrders {
+            command: 117,
+            ids: ids.to_vec(),
+        }),
+    );
+    let mut pending: serde_json::Value = serde_json::from_str(BOTH).unwrap();
+    let target_pending: serde_json::Value = serde_json::from_str(
+        &BOTH
+            .replace("position-1", "position-2")
+            .replace("pos-tpsl", RAW),
+    )
+    .unwrap();
+    pending["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(target_pending["data"][0].clone());
+    let actions = prepared_now(&mut e);
+    let cancel = drive(&mut e, actions, &pending.to_string())
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/cancel_order"))
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_str(cancel.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["orderId"], RAW);
+    reply(&mut e, cancel.id, r#"{"code":0,"data":{}}"#);
+    prepared_now(&mut e);
+    for id in &ids {
+        assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+    }
+    assert_eq!(e.store().order(RAW).unwrap().status, OrderStatus::Open);
+    event(&mut e, socket, &WS_BOTH.replace("100000", "102000"));
+    assert_eq!(e.store().order(RAW).unwrap().price, 102000.0);
+}
+
+#[test]
+fn full_position_placement_accepts_lossless_numeric_id_alias() {
+    let (mut e, _) = startup();
+    let write = place(
+        &mut e,
+        118,
+        protection(OrderType::StopLoss, 100000.0),
+        NO_TPSL,
+    );
+    reply(
+        &mut e,
+        write.id,
+        r#"{"code":0,"data":{"id":9007199254740993}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 118, result }) if result == r#"["9007199254740993"]"#)), "{actions:?}");
+}
+
+#[test]
+fn retired_private_socket_cannot_prove_typeless_readback() {
+    let (mut e, socket) = startup();
+    let mut stop = protection(OrderType::StopLoss, 100000.0);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    let write = place(&mut e, 119, stop, NO_TPSL);
+    event(&mut e, socket, &WS_SL.replace("Sell", "BUY"));
+    e.handle(101.0, Event::WsClosed { socket, code: 1006 });
+    let actions = settle_null_id(&mut e, write, 119, SL_ONLY);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 119, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
+}
+
+#[test]
+fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
+    for (status, body) in [
+        (
+            200,
+            r#"{"code":0,"data":{"orderId":"pos-tpsl"},"msg":"Success"}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"failureList":[["pos-tpsl","Order not found",20007]]}}"#,
+        ),
+        (200, r#"{"code":0,"data":{"orderId":"foreign"}}"#),
+        (
+            200,
+            r#"{"code":0,"data":{"successList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"successList":[{"orderId":"foreign"}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"successList":[{"orderId":"pos-tpsl"},{"orderId":"pos-tpsl"}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"successList":[{"orderId":"pos-tpsl"}],"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"failureList":[{"errorCode":20003},{"errorCode":20003}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"successList":[{"orderId":"pos-tpsl"}],"failureList":[{"orderId":"other","errorCode":20003}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003},{"orderId":"pos-tpsl","errorCode":20007}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003},{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
+        ),
+        (
+            200,
+            r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
+        ),
+        (200, r#"{"code":20003,"msg":"business refusal"}"#),
+        (200, r#"{"code":20007,"msg":"Order not found"}"#),
+        (503, r#"{"code":20007,"msg":"Order not found"}"#),
+    ] {
+        let (mut e, socket) = startup();
+        event(&mut e, socket, &WS_BOTH.replace("UPDATE", "CREATE"));
+        let actions = prepared_now(&mut e);
+        drive(&mut e, actions, BOTH);
+        e.handle(
+            101.0,
+            Event::Command(Command::CancelOrders {
+                command: 120,
+                ids: vec!["pos-tpsl__position-1__tp".into()],
+            }),
+        );
+        let actions = prepared_now(&mut e);
+        let cancel = drive(&mut e, actions, BOTH)
+            .into_iter()
+            .find(|r| r.url.ends_with("/tpsl/cancel_order"))
+            .unwrap();
+        e.handle(
+            0.0,
+            Event::HttpResponse {
+                request: cancel.id,
+                response: safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let actions = prepared_now(&mut e);
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 120, .. })
+            )),
+            "{actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+        );
+        let error = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Notice(safe_cex_engine::Notice::CommandFailed {
+                    command: 120,
+                    error,
+                }) => Some(error),
+                _ => None,
+            })
+            .unwrap();
+        let rejected = body.contains(r#""code":20003"#)
+            || (status == 200 && body.contains(r#""code":20007"#))
+            || body
+                == r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#;
+        assert_eq!(
+            error.outcome,
+            Some(if rejected {
+                safe_cex_engine::Outcome::Rejected
+            } else {
+                safe_cex_engine::Outcome::Unknown
+            }),
+            "{body}: {error:?}"
+        );
+        if status == 503 {
+            assert_eq!(
+                error.cause_code,
+                Some(safe_cex_engine::ErrorCause::WriteHttp5xx)
+            );
+        }
+        assert_eq!(
+            e.store().order("pos-tpsl__position-1__tp").unwrap().status,
+            OrderStatus::Open
+        );
+        // Parent remains live and its stream updates still apply.
+        let sl = "pos-tpsl__position-1__sl";
+        assert_eq!(e.store().order(sl).unwrap().status, OrderStatus::Open);
+        event(&mut e, socket, &WS_BOTH.replace("100000", "102000"));
+        assert_eq!(e.store().order(sl).unwrap().price, 102000.0);
+    }
+}
+
+#[test]
+fn colliding_display_id_is_not_a_parent_for_leg_add() {
+    let (mut e, socket) = startup();
+    let existing = WS_BOTH.replace("UPDATE", "CREATE");
+    event(&mut e, socket, &existing);
+    let collision = "pos-tpsl__position-1__sl";
+    let update = WS_BOTH
+        .replace("position-1", "position-2")
+        .replace("pos-tpsl", collision);
+    event(&mut e, socket, &update);
+    assert_eq!(e.store().order(collision).unwrap().price, 100000.0);
+    assert!(
+        e.store()
+            .order(&format!("{collision}__position-2__tp"))
+            .is_none()
+    );
+}
+
+#[test]
+fn attributable_single_protection_cancel_failure_stays_rejected() {
+    let (mut e, _) = with_full_stop(true);
+    e.handle(
+        101.,
+        Event::Command(Command::CancelOrders {
+            command: 121,
+            ids: vec!["pos-tpsl".into()],
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let cancel = drive(&mut e, actions, SL_ONLY)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/cancel_order"))
+        .unwrap();
+    reply(
+        &mut e,
+        cancel.id,
+        r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 121, error }) if error.outcome == Some(safe_cex_engine::Outcome::Rejected))), "{actions:?}");
+    assert_eq!(
+        e.store().order("pos-tpsl").unwrap().status,
+        OrderStatus::Open
+    );
+}
+
+fn unknown(actions: &[Action], command: u32) -> bool {
+    actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: id, error }) if *id == command && error.outcome == Some(safe_cex_engine::Outcome::Unknown)))
+}
+
+fn mark_stop(price: f64) -> PlaceOrderOpts {
+    let mut stop = protection(OrderType::StopLoss, price);
+    stop.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+    stop
+}
+
+#[test]
+fn null_id_readback_rejects_a_row_differing_in_one_identity_field() {
+    for (from, to) in [
+        (
+            r#""positionId":"position-1""#,
+            r#""positionId":"position-2""#,
+        ),
+        (r#""side":"BUY""#, r#""side":"SELL""#),
+        (r#""symbol":"BTCUSDT""#, r#""symbol":"ETHUSDT""#),
+        (
+            r#""slStopType":"MARK_PRICE""#,
+            r#""slStopType":"LAST_PRICE""#,
+        ),
+    ] {
+        let (mut e, _) = startup();
+        let write = place(&mut e, 130, mark_stop(100000.0), NO_TPSL);
+        let pending = PROVEN_PENDING.replace(from, to);
+        assert_ne!(pending, PROVEN_PENDING);
+        let actions = settle_null_id(&mut e, write, 130, &pending);
+        assert!(unknown(&actions, 130), "{to}: {actions:?}");
+        assert!(e.store().order("pos-tpsl").is_none(), "{to}");
+    }
+}
+
+#[test]
+fn null_id_readback_picks_its_own_side_when_both_hedge_sides_are_protected() {
+    let (mut e, _) = startup();
+    let write = place(&mut e, 131, mark_stop(100000.0), NO_TPSL);
+    let mut pending: serde_json::Value = serde_json::from_str(PROVEN_PENDING).unwrap();
+    let mut other = pending["data"][0].clone();
+    other["id"] = "other-side".into();
+    other["positionId"] = "position-2".into();
+    other["side"] = "SELL".into();
+    pending["data"].as_array_mut().unwrap().insert(0, other);
+    let actions = settle_null_id(&mut e, write, 131, &pending.to_string());
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 131, result }) if result == r#"["pos-tpsl"]"#)), "{actions:?}");
+}
+
+#[test]
+fn null_id_edit_never_adopts_another_id_at_the_new_trigger() {
+    let (mut e, socket) = startup();
+    let write = place(&mut e, 132, mark_stop(43400.0), NO_TPSL);
+    let pending = PROVEN_PENDING.replace("100000", "43400");
+    settle_null_id(&mut e, write, 132, &pending);
+    event(&mut e, socket, &WS_SL.replace("100000", "43400"));
+    let actions = prepared_now(&mut e);
+    drive(&mut e, actions, &pending);
+    e.store_mut()
+        .update_ticker("BTCUSDT", |ticker| ticker.mark = 42000.0);
+    e.handle(
+        101.,
+        Event::Command(Command::AmendOrder {
+            command: 133,
+            id: "pos-tpsl".into(),
+            price: Some(43300.0),
+            amount: None,
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let write = drive(&mut e, actions, &pending)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+        .expect("position TP/SL amend");
+    let moved = pending
+        .replace("43400", "43300")
+        .replace("pos-tpsl", "other-id");
+    let actions = settle_null_id(&mut e, write, 133, &moved);
+    assert!(unknown(&actions, 133), "{actions:?}");
+    assert!(
+        !e.store()
+            .orders()
+            .iter()
+            .any(|row| row.id.starts_with("other-id")),
+        "{:?}",
+        e.store().orders()
+    );
+}
+
+#[test]
+fn null_id_readback_is_one_bounded_read_and_its_failure_stays_unknown() {
+    for failure in ["transport", "503", "non-json"] {
+        let (mut e, _) = startup();
+        let write = place(&mut e, 134, mark_stop(100000.0), NO_TPSL);
+        reply(&mut e, write.id, NULL_ID_ACK);
+        let read = prepared_now(&mut e)
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.contains("/tpsl/get_pending_orders?") => Some(r),
+                _ => None,
+            })
+            .expect("pending TP/SL read after null ID");
+        assert_eq!(read.timeout_ms, Some(5000), "{failure}");
+        match failure {
+            "transport" => e.handle(
+                0.0,
+                Event::HttpFailed {
+                    request: read.id,
+                    error: "timed out",
+                },
+            ),
+            "503" => e.handle(
+                0.0,
+                Event::HttpResponse {
+                    request: read.id,
+                    response: safe_cex_engine::Response {
+                        status: 503,
+                        headers: "",
+                        body: r#"{"code":503,"msg":"Service Unavailable"}"#,
+                    },
+                },
+            ),
+            _ => reply(&mut e, read.id, "<html>Bad gateway</html>"),
+        }
+        let actions = prepared_now(&mut e);
+        assert!(unknown(&actions, 134), "{failure}: {actions:?}");
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Http(r)
+                if r.method == Method::Post || r.url.contains("/tpsl/get_pending_orders?"))),
+            "{failure}: {actions:?}"
+        );
+    }
 }
