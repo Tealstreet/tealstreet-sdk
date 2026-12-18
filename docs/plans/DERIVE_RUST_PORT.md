@@ -317,10 +317,9 @@ gaps COSIGNED waits on.
 
 ## Attribution
 
-The `referral_code` on every order-writing call is the single crate constant
-`REFERRAL_CODE = 0x79a52a6658c23cF7e7Fe4fE43Ff91c5195Eb86Ca` (Tealstreet's
-Derive-connected wallet; Derive still has to confirm it). There is no builder
-fee (`extra_fee`).
+New orders and replacements send the crate's `REFERRAL_CODE` as `referral_code`
+and omit `extra_fee`. Derive's public referral registry lists the case-sensitive
+code `tealstreet` for Tealstreet's wallet. Fee-share credit still needs a fill to verify.
 
 ## Limits (PR 4)
 

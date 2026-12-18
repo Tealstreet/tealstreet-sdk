@@ -242,7 +242,7 @@ fn limit_order_is_signed_and_its_reply_id_completes_the_command() {
     // 2 × 0.0003 × 3000 (index above limit) + 0.01 / 0.5
     assert_eq!(body["max_fee"], "1.82");
     assert_eq!(body["label"], "caller-7");
-    assert_eq!(body["referral_code"], safe_cex_venue_derive::REFERRAL_CODE);
+    assert_eq!(body["referral_code"], "tealstreet");
     assert!(body.get("extra_fee").is_none());
     assert!(
         body["signer"]
