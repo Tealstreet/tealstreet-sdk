@@ -1164,7 +1164,11 @@ impl Blofin {
     }
     fn source(o: &OrderRow<'_>) -> Source {
         let attached = o.attach_algo_orders.first();
-        let standalone = Self::standalone_tpsl_type(o).unwrap_or_default();
+        // Stored only as a source BloFin accepts back; master sent last for an absent one.
+        let standalone = match Self::standalone_tpsl_type(o).unwrap_or_default() {
+            kind @ ("" | "last" | "mark" | "index") => kind,
+            _ => "last",
+        };
         let (tp, sl, tp_order_price, sl_order_price, tp_type, sl_type) =
             attached.map_or((0.0, 0.0, 0.0, 0.0, standalone, standalone), |a| {
                 (
@@ -2265,15 +2269,28 @@ impl Blofin {
                         }
                         let mut source = Self::source(&row);
                         // A row that omits an unchanged leg's source keeps the one reported
-                        // before (TEAL-755); a genuinely untyped leg stays on BloFin's last.
-                        if let Some(prior) = orders
-                            .iter()
-                            .find_map(|order| self.account.sources.get(&order.id))
-                        {
-                            for (price, kind, prior_price, prior_kind) in [
-                                (source.tp, &mut source.tp_type, prior.tp, &prior.tp_type),
-                                (source.sl, &mut source.sl_type, prior.sl, &prior.sl_type),
-                            ] {
+                        // before (TEAL-755), read from that leg's own latest row; a genuinely
+                        // untyped leg stays on BloFin's last.
+                        for (leg, price, kind) in [
+                            (OrderType::TakeProfit, source.tp, &mut source.tp_type),
+                            (OrderType::StopLoss, source.sl, &mut source.sl_type),
+                        ] {
+                            let prior = orders
+                                .iter()
+                                .filter(|order| {
+                                    order.kind == leg
+                                        || !matches!(
+                                            order.kind,
+                                            OrderType::TakeProfit | OrderType::StopLoss
+                                        )
+                                })
+                                .find_map(|order| self.account.sources.get(&order.id));
+                            if let Some(prior) = prior {
+                                let (prior_price, prior_kind) = if leg == OrderType::TakeProfit {
+                                    (prior.tp, &prior.tp_type)
+                                } else {
+                                    (prior.sl, &prior.sl_type)
+                                };
                                 if kind.is_empty() && price > 0.0 && near(price, prior_price) {
                                     kind.clone_from(prior_kind);
                                 }

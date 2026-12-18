@@ -131,13 +131,15 @@ existing stop off its real source.
 
 A fresh standalone or conditional attached stop loss defaults to mark when the
 caller omits a trigger source (TEAL-755); take-profits keep last. A standalone
-stop or take-profit takes its leg source, then its own `triggerType`. Explicit
-TP/SL sources are sent for entry brackets; an entry bracket with no chosen source
-sends none. A replacement keeps master's `last` for a source it cannot carry over.
+stop or take-profit takes its leg source, then its own `triggerType`, which names
+only its own leg. Explicit TP/SL sources are sent for entry brackets; an entry
+bracket with no chosen source sends none. A replacement, with or without a stored
+source, keeps master's `last` for a source it cannot carry over.
 Order snapshots and private stream rows publish the venue-reported sources,
 including on an entry's attached legs, so an edit carries a reported mark. A
-standalone TP/SL row with no per-leg source reads its `triggerPriceType`. A
-later row that omits an unchanged leg's source keeps the one reported before. See
+standalone TP/SL row with no per-leg source reads its `triggerPriceType`, stored
+as `last` when unrecognised. A later row that omits an unchanged leg's source
+keeps the one that leg's own latest row reported. See
 [BloFin's trading API](https://docs.blofin.com/index.html#trading).
 
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them

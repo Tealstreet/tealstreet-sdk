@@ -256,6 +256,150 @@ fn standalone_protection_honors_its_trigger_type() {
     }
 }
 
+/// A protective order's own `triggerType` names only its own leg's source; the other
+/// leg keeps its default (mark for a stop, last for a take-profit).
+#[test]
+fn a_protective_trigger_type_names_only_its_own_leg() {
+    for (kind, price, other, trigger, tp, sl) in [
+        (
+            "stop_market",
+            55000,
+            r#""takeProfit":65000"#,
+            "mark_price",
+            "last",
+            "mark",
+        ),
+        (
+            "take_profit_market",
+            65000,
+            r#""stopLoss":55000"#,
+            "last_price",
+            "last",
+            "mark",
+        ),
+        (
+            "stop_market",
+            55000,
+            r#""takeProfit":65000"#,
+            "index_price",
+            "last",
+            "index",
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.seed();
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"{kind}","side":"sell","amount":0.1,"price":{price},{other},"triggerType":"{trigger}"}}]"#
+            ),
+        );
+        let request = h.take("order-tpsl");
+        let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body["tpTriggerPriceType"], tp, "{kind} {trigger}: {body}");
+        assert_eq!(body["slTriggerPriceType"], sl, "{kind} {trigger}: {body}");
+    }
+}
+
+/// A replaced stop keeps master's last when no source was ever stored for it: the mark
+/// default is for fresh placements only (TEAL-755).
+#[test]
+fn a_stop_replaced_without_a_stored_source_stays_on_last() {
+    use safe_cex_engine::model::{Order, OrderSide, OrderStatus};
+
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.e.store_mut().upsert_order(Order {
+        id: "77__stop_loss".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::StopLoss,
+        side: OrderSide::Sell,
+        price: 55000.0,
+        amount: 0.0,
+        filled: 0.0,
+        remaining: 0.0,
+        reduce_only: true,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    });
+    h.e.store_mut().update_ticker("BTCUSDT", |t| {
+        t.mark = 60000.0;
+        t.last = 60000.0;
+        t.index = 60000.0;
+    });
+    h.requests.clear();
+    h.handle(
+        1.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: "77__stop_loss".into(),
+            price: Some(54000.0),
+            amount: None,
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"77","code":"0","msg":null}]}"#,
+    );
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms > h.now => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .expect("the replacement waits for the cancel to settle");
+    h.handle(timer.1, Event::TimerFired { timer: timer.0 });
+    h.collect();
+    let request = h.take("order-tpsl");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["slTriggerPrice"], "54000", "{body}");
+    assert_eq!(body["slTriggerPriceType"], "last", "{body}");
+}
+
+/// A held full leg whose row names an unrecognised `triggerPriceType` merges on last, as
+/// master did for an absent source, never sending the venue's word back verbatim.
+#[test]
+fn a_merged_full_leg_sends_only_a_recognised_source() {
+    for (reported, expected) in [("market", "last"), ("mark", "mark")] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","triggerPriceType":"{reported}","state":"live"}}]}}"#));
+        h.requests.clear();
+        place(
+            &mut h,
+            r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}]"#,
+        );
+        h.reply(
+            "cancel-tpsl",
+            r#"{"code":"0","data":[{"tpslId":"91","code":"0","msg":null}]}"#,
+        );
+        if let Some((timer, at)) = h.actions.iter().rev().find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms > h.now => Some((*timer, *at_ms)),
+            _ => None,
+        }) {
+            h.handle(at, Event::TimerFired { timer });
+            h.collect();
+        }
+        let request = h.take("order-tpsl");
+        let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body["tpTriggerPrice"], "65000", "{reported}: {body}");
+        assert_eq!(body["tpTriggerPriceType"], expected, "{reported}: {body}");
+    }
+}
+
 /// TEAL-755 moves only stops to mark: a conditional entry's take-profit stays on last.
 #[test]
 fn conditional_entry_take_profit_stays_on_last() {

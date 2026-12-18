@@ -955,6 +955,7 @@ impl Blofin {
         cx: &Cx<'_, Pending>,
         opts: &PlaceOrderOpts,
         source: Option<&account::Source>,
+        replacing: bool,
     ) -> Result<Vec<(u8, Placement, Order)>, String> {
         // Zero means unset for these fields, as in the TS exchange and the Bybit port.
         let opts = &PlaceOrderOpts {
@@ -1075,14 +1076,18 @@ impl Blofin {
         for p in [tp, sl].into_iter().flatten() {
             positive(p, "trigger price")?;
         }
-        // A standalone stop's own trigger type names its source when no leg source is
-        // chosen. The stop-loss mark default (TEAL-755) is for fresh placements only: a
-        // replacement keeps master's last for a source it cannot carry over.
-        let leg_source = |kind: Option<StopTriggerType>| {
-            kind.or(if protective { opts.trigger_type } else { None })
+        // A standalone stop's own trigger type names its own leg's source when no leg
+        // source is chosen. The stop-loss mark default (TEAL-755) is for fresh placements
+        // only: a replacement keeps master's last for a source it cannot carry over.
+        let leg_source = |leg: OrderType, kind: Option<StopTriggerType>| {
+            kind.or(if opts.kind == leg {
+                opts.trigger_type
+            } else {
+                None
+            })
         };
         let default_source = |fresh: StopTriggerType| {
-            (conditional || protective).then_some(if source.is_some() {
+            (conditional || protective).then_some(if replacing {
                 StopTriggerType::LastPrice
             } else {
                 fresh
@@ -1092,14 +1097,14 @@ impl Blofin {
             tp_trigger_price: tp.map(num::format),
             tp_order_price: tp.map(|_| "-1".into()),
             tp_trigger_price_type: tp.and_then(|_| {
-                leg_source(opts.tp_trigger_type)
+                leg_source(OrderType::TakeProfit, opts.tp_trigger_type)
                     .or_else(|| default_source(StopTriggerType::LastPrice))
                     .map(|kind| trigger(Some(kind)).into())
             }),
             sl_trigger_price: sl.map(num::format),
             sl_order_price: sl.map(|_| "-1".into()),
             sl_trigger_price_type: sl.and_then(|_| {
-                leg_source(opts.sl_trigger_type)
+                leg_source(OrderType::StopLoss, opts.sl_trigger_type)
                     .or_else(|| default_source(StopTriggerType::MarkPrice))
                     .map(|kind| trigger(Some(kind)).into())
             }),
@@ -2292,7 +2297,7 @@ impl Blofin {
             implied_volatility: None,
             attached_stop_scope: None,
         };
-        self.placement(cx, &raw, source)
+        self.placement(cx, &raw, source, true)
     }
     pub(crate) fn trading_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         // The owed refresh allocates I/O, so it waits until this command has
@@ -2400,7 +2405,7 @@ impl Blofin {
                         {
                             return Err("Duplicate caller clientOrderId".into());
                         }
-                        rows.extend(self.placement(cx, opts, None)?);
+                        rows.extend(self.placement(cx, opts, None, false)?);
                     }
                     // Combine an existing opposite full-position leg before writing.
                     let mut cancel_ids = Vec::new();

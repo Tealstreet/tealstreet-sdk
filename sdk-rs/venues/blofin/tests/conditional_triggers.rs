@@ -287,3 +287,30 @@ fn snapshot_tpsl_rows_publish_their_reported_sources() {
     assert_eq!(extra("93__stop_loss").sl_trigger_type, Some(MarkPrice));
     assert_eq!(extra("94__stop_loss").sl_trigger_type, Some(MarkPrice));
 }
+
+/// Each leg of a row that omits its source resolves against its own latest stored row:
+/// a stop changed by a single-leg update never takes back the mark its sibling still caches.
+#[test]
+fn an_omitted_source_resolves_against_its_own_legs_latest_row() {
+    use safe_cex_engine::model::StopTriggerType::{LastPrice, MarkPrice};
+
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let row = |legs: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net",{legs},"state":"live"}}]}}"#
+        )
+    };
+    let paired = r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1""#;
+    h.ws(&row(&format!(
+        r#"{paired},"tpTriggerPriceType":"last","slTriggerPriceType":"mark""#
+    )));
+    h.ws(&row(
+        r#""slTriggerPrice":"54000","slOrderPrice":"-1","slTriggerPriceType":"last""#,
+    ));
+    h.ws(&row(paired));
+    let extra = |id: &str| h.e.store().order(id).and_then(|o| o.extra.clone()).unwrap();
+    assert_eq!(extra("91__take_profit").tp_trigger_type, Some(LastPrice));
+    assert_ne!(extra("91__stop_loss").sl_trigger_type, Some(MarkPrice));
+}
