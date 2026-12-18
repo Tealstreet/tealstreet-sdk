@@ -2091,6 +2091,9 @@ does. A typed kind stands, and writes stay unclassified (TEALSTREET-NEXT-EQV/EQZ
 `Fact::order_gone`, TEALSTREET-NEXT-ENQ). Only a proven refusal carries it: the write
 changed nothing, so the host sink may report it as a warning. The toast and the
 rejection are unchanged, and an Unknown outcome never carries it.
+**A write the venue refused for its transaction nonce, after the venue's own resync,
+carries `cause_code: NONCE_REFUSED`** (Lighter `21104`, TEALSTREET-NEXT-FC5). It was not
+accepted and its text asks the user to try again; the same Rejected-only rule applies.
 
 **A rate-limited candle read is not reported at all** (TEALSTREET-NEXT-ECD): a `fetchCandles`
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one

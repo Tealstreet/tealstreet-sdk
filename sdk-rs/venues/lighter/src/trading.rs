@@ -30,6 +30,9 @@ const POSITION_READ_TIMEOUT_MS: f64 = 10_000.0;
 const GROUP_PROOF_BOUND_MS: u32 = 10_000;
 const GROUP_PENDING_MESSAGE: &str = "is awaiting confirmation of its grouped placement";
 const RATE_MESSAGE: &str = "Lighter rate limit is active; wait before retrying. Limits can apply to IP, account or transaction quota.";
+/// A 21104 the fresh-nonce retry could not clear: the transaction was not accepted.
+const NONCE_REASON: &str =
+    "another tab, device or app may be using this API key at the same time. Try again.";
 const MAX_CLIENT_INDEX: u64 = (1 << 48) - 1;
 
 #[derive(Default)]
@@ -72,7 +75,11 @@ struct Job {
     /// The builder (or exemption) decided once when the job first reaches the
     /// fee gate, so the gate, approval and signing never disagree mid-job.
     builder: Option<Option<sign::Builder>>,
+    /// The current transaction has spent its one fresh-nonce retry (TEALSTREET-NEXT-FC5:
+    /// a multi-order cancel spent one budget for every transaction).
     retried_nonce: bool,
+    /// A nonce refusal is in this job's journal; a later uncertain write presents over it.
+    nonce_refused: bool,
     amend: Option<Order>,
     /// What a proven plain limit modify leaves on the stored row (TEAL-219).
     modify_target: Option<placement::ModifyTarget>,
@@ -876,6 +883,7 @@ impl Lighter {
             builder_stage: 0,
             builder: None,
             retried_nonce: false,
+            nonce_refused: false,
             amend,
             modify_target,
             protection,
@@ -1663,7 +1671,9 @@ impl Lighter {
                         && self.trading.active.as_ref().unwrap().protection.is_some())
                     && !self.trading.active.as_ref().unwrap().retried_nonce
                 {
-                    self.trading.active.as_mut().unwrap().retried_nonce = true;
+                    let job = self.trading.active.as_mut().unwrap();
+                    job.retried_nonce = true;
+                    job.nonce_refused = true;
                     self.trading.next_nonce.invalidate();
                     if !self.trade_refusal(cx, &context, code.unwrap(), &reply.message) {
                         return;
@@ -1704,7 +1714,10 @@ impl Lighter {
                         self.refresh_account(cx);
                     }
                     let native_message = reply.message.clone();
+                    let rate_limited = matches!(response.status, 405 | 429);
+                    let nonce_refused = code == Some(21104) && !unknown && !rate_limited;
                     let mut message = match code {
+                        _ if nonce_refused => format!("Lighter didn’t accept this change: {NONCE_REASON}"),
                         Some(21520) => TIER_MESSAGE.into(),
                         Some(21149) => APPROVAL_MESSAGE.into(),
                         Some(21613) => format!("Lighter rejected invalid margin mode; refreshing account state: {}", reply.message),
@@ -1717,20 +1730,19 @@ impl Lighter {
                     };
                     self.refresh_orders(cx);
                     let explained = message != UNCERTAIN_RESULT;
-                    let rate_limited = matches!(response.status, 405 | 429);
                     if rate_limited {
                         message.push_str("; ");
                         message.push_str(RATE_MESSAGE);
                     }
                     let present_unknown = matches!(code, Some(23000 | 23100))
-                        || (unknown && self.trading.active.as_ref().unwrap().retried_nonce);
+                        || (unknown && self.trading.active.as_ref().unwrap().nonce_refused);
                     if present_unknown {
                         message.push_str(". We couldn’t confirm this change. Check your open orders before trying again.");
                     }
                     let mut error = VenueError::new(message);
-                    // Uncertainty must supersede an earlier nonce
-                    // refusal's words; the journal still owns outcome and effects.
-                    error.presents = present_unknown;
+                    // Uncertainty, or a final nonce refusal, must supersede an earlier
+                    // nonce refusal's words; the journal still owns outcome and effects.
+                    error.presents = present_unknown || nonce_refused;
                     if matches!(submission.effect, Effect::Modify) {
                         let noun = if self.trading.active.as_ref().unwrap().protection.is_some() {
                             "stop"
@@ -1742,12 +1754,17 @@ impl Lighter {
                                 "Your Lighter {noun} edit wasn’t confirmed: {}. Check your open orders before trying again.",
                                 error.message
                             )
+                        } else if nonce_refused {
+                            format!("Lighter {noun} not changed: {NONCE_REASON}")
                         } else {
                             format!("Lighter {noun} not changed: {}", error.message)
                         };
                     }
                     if let Some(code) = code {
                         error = error.venue_code(code.to_string());
+                    }
+                    if nonce_refused {
+                        error = error.cause_code(safe_cex_engine::ErrorCause::NonceRefused);
                     }
                     if !native_message.is_empty() {
                         error = error.venue_message(native_message);
@@ -1849,14 +1866,10 @@ impl Lighter {
                     self.trade_finish(cx, uncertain("Invalid Lighter write evidence"));
                     return;
                 }
-                let step = self
-                    .trading
-                    .active
-                    .as_mut()
-                    .unwrap()
-                    .steps
-                    .pop_front()
-                    .unwrap();
+                let job = self.trading.active.as_mut().unwrap();
+                let step = job.steps.pop_front().unwrap();
+                // The next transaction gets its own fresh-nonce retry.
+                job.retried_nonce = false;
                 if let Step::Group { orders, .. } = &step {
                     let job = self.trading.active.as_mut().unwrap();
                     job.group_accepted

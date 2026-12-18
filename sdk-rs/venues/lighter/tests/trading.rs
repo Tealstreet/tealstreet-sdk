@@ -450,7 +450,22 @@ fn known_invalid_nonce_rejection_allows_only_one_fresh_nonce_retry() {
         200,
         r#"{"code":21104,"message":"invalid nonce"}"#,
     );
-    assert!(failure(&mut e).contains("invalid nonce"));
+    // TEALSTREET-NEXT-FC5: a typed, expected refusal that asks for a retry, not raw venue text.
+    let error = failed_error(&mut e, NOW + 150.0).expect("command rejection");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::NonceRefused)
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("21104"));
+    assert!(error.message.ends_with("Try again."), "{error:?}");
+    assert!(!error.message.contains("invalid nonce"), "{error:?}");
+    assert!(
+        !requests_at(&mut e, NOW + 1_000.0)
+            .iter()
+            .any(|r| r.url.contains("sendTx")),
+        "never a third send"
+    );
 }
 
 #[test]
@@ -2761,4 +2776,148 @@ fn an_unmapped_id_with_only_a_lost_copy_cancels_through_it() {
     assert!(e.store().order("42").is_none());
     assert!(e.store().lost_order("42").is_some(), "kept as a lost copy");
     assert_eq!(cancel_signs(&mut e, NOW, "42"), 42);
+}
+
+fn failed_error(e: &mut Engine<Lighter>, now: f64) -> Option<safe_cex_engine::VenueError> {
+    safe_cex_engine::test_support::prepared_actions(e, now)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+            _ => None,
+        })
+}
+
+/// Sends one cancel transaction: answers the nonce read with `nonce` if the engine
+/// asks for one, and returns the signed sendTx.
+fn cancel_send(e: &mut Engine<Lighter>, now: f64, nonce: u64) -> HttpRequest {
+    let mut actions = safe_cex_engine::test_support::prepared_actions(e, now);
+    if let Some(read) = actions.iter().find_map(|a| match a {
+        Action::Http(r) if r.url.contains("nextNonce") => Some(r.clone()),
+        _ => None,
+    }) {
+        let body = format!(r#"{{"code":200,"nonce":{nonce}}}"#);
+        reply_at(e, now, &read, 200, &body);
+        actions = safe_cex_engine::test_support::prepared_actions(e, now);
+    }
+    let send = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("sendTx") => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no signed cancel: {actions:?}"));
+    assert_eq!(param(&send, "tx_type"), "15");
+    assert_eq!(wire(&send)["Nonce"], nonce);
+    send
+}
+
+fn fire_pace(e: &mut Engine<Lighter>, at: f64) {
+    let t = timer(e);
+    e.handle(at, Event::TimerFired { timer: t });
+}
+
+/// TEALSTREET-NEXT-FC5: another session on the same API key takes nonces between
+/// this engine's writes. Every transaction of a multi-order cancel must recover its
+/// own stale nonce; the one resync used to be spent for the whole command, so the
+/// second cancel's `21104 invalid nonce` failed it.
+#[test]
+fn every_cancel_of_a_multi_order_cancel_resyncs_its_own_stale_nonce() {
+    let (mut e, _) = ready_unattributed();
+    let mut second = e.store().order("42").unwrap().clone();
+    second.id = "43".into();
+    let first = e.store().order("42").unwrap().clone();
+    e.store_mut().set_orders(vec![first, second]);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["42".into(), "43".into()],
+        }),
+    );
+    let refused = r#"{"code":21104,"message":"invalid nonce"}"#;
+    let send = cancel_send(&mut e, NOW, 10);
+    assert_eq!(wire(&send)["Index"], 42);
+    reply(&mut e, &send, 200, refused);
+    fire_pace(&mut e, NOW + 150.0);
+    let send = cancel_send(&mut e, NOW + 150.0, 11);
+    assert_eq!(wire(&send)["Index"], 42);
+    reply_at(
+        &mut e,
+        NOW + 150.0,
+        &send,
+        200,
+        r#"{"code":200,"tx_hash":"cancel-42"}"#,
+    );
+    fire_pace(&mut e, NOW + 250.0);
+    // The other session took 12 as well.
+    let send = cancel_send(&mut e, NOW + 250.0, 12);
+    assert_eq!(wire(&send)["Index"], 43);
+    reply_at(&mut e, NOW + 250.0, &send, 200, refused);
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 250.0);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. }))),
+        "the second cancel's stale nonce failed the command: {actions:?}"
+    );
+    let t = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == NOW + 400.0 => Some(*timer),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no resync wait: {actions:?}"));
+    e.handle(NOW + 400.0, Event::TimerFired { timer: t });
+    let send = cancel_send(&mut e, NOW + 400.0, 13);
+    assert_eq!(wire(&send)["Index"], 43);
+    reply_at(
+        &mut e,
+        NOW + 400.0,
+        &send,
+        200,
+        r#"{"code":200,"tx_hash":"cancel-43"}"#,
+    );
+    assert!(
+        safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 400.0)
+            .into_iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, .. })))
+    );
+}
+
+/// A write queued behind an unproven placement waits for it and takes the next
+/// local nonce: one engine never signs two transactions concurrently.
+#[test]
+fn a_cancel_issued_during_a_placement_waits_and_takes_the_next_nonce() {
+    let (mut e, _) = ready_unattributed();
+    let placement = begin(&mut e, vec![limit()]);
+    assert_eq!(wire(&placement)["Nonce"], 10);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrders {
+            command: 9,
+            ids: vec!["42".into()],
+        }),
+    );
+    assert!(
+        !requests(&mut e).iter().any(|r| r.url.contains("sendTx")),
+        "the cancel waits for the placement's reply"
+    );
+    ack(&mut e, &placement);
+    let mut timers = Timers::new();
+    let actions = advance(&mut e, &mut timers, NOW + 1_000.0);
+    let cancel = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("sendTx") => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no cancel: {actions:?}"));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("nextNonce"))),
+        "the local sequence continues"
+    );
+    assert_eq!(param(&cancel, "tx_type"), "15");
+    assert_eq!(wire(&cancel)["Nonce"], 11);
 }

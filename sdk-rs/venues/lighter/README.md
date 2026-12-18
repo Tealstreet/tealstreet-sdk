@@ -170,6 +170,18 @@ that expires invalidate the counter, so the next write reads `nextNonce` first.
 An order-status refusal (`canceled-margin-not-allowed`) executed its transaction
 and keeps the sequence.
 
+**Each transaction gets its own nonce resync** (TEALSTREET-NEXT-FC5). The counter is
+per engine, so another tab, device or app signing with the same API key takes nonces
+this engine still holds, and a cancel ACK does not prove its transaction executed. A
+single, ungrouped place, cancel or setting answered `21104` (sub-500, not 405/429)
+was refused before the sequencer queued it, so it waits 150 ms, reads `nextNonce` and
+is re-signed once. That budget was spent once per command, so the second stale cancel
+of a multi-order cancel failed with `invalid nonce`; an accepted transaction now
+restores it for the next one. Grouped and batched submits, modifies and a protective
+put-back still never resend. A `21104` with no retry left is `Rejected` with cause
+`NONCE_REFUSED` (an expected refusal, dropped by the engine on any other outcome), the
+venue code and text kept, and asks the user to try again.
+
 ## Cancel ids (TEAL-303)
 
 A cancel id is a native order index or the client index a placement returned. A
