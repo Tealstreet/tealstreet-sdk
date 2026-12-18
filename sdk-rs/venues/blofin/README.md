@@ -183,9 +183,10 @@ the withheld symbols, beside any venue error; when only withheld work remains, n
 is sent. When the command stops early (a later chunk's kept leg changed, at issue or at
 release, or BloFin refuses a chunk or a placement outright), every queued placement that
 needs no unsent chunk still goes, in master's order: independent orders, and put-backs
-whose held legs BloFin acknowledged cancelling, row by row, so the accepted rows of a
-partly refused chunk count. Only placements needing an unsent or refused cancel are
-dropped. An unknown outcome sends nothing more. Every ending of such a command names
+whose held legs BloFin acknowledged cancelling: every row of an envelope-0 answer, as
+master's success path reads it, and the accepted rows of a partly refused chunk. Only
+placements needing an unsent or refused cancel are dropped. An unknown outcome sends
+nothing more. Every ending of a command that cancels held legs or withheld merges names
 the orders it did not send, and the withheld ones, on the engine's own terminals too.
 
 This fencing and ordering keep a two-part invariant against the master it replaced

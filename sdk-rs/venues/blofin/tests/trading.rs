@@ -3805,6 +3805,310 @@ fn a_veto_at_release_still_sends_a_merge_of_an_acknowledged_chunk() {
     }
 }
 
+/// Envelope 0 acknowledges every row, as master's success path reads it, even one refused
+/// at row level: ALT0's second merge is still owed when a later chunk is vetoed at release
+/// (Codex r7 #1).
+#[test]
+fn an_envelope_zero_chunk_owes_even_a_row_refused_put_back() {
+    let mut h = alt_markets(11);
+    for n in 0..11 {
+        held_take_profit(&mut h, n, 300 + n);
+    }
+    let mut orders: Vec<_> = (0..11).map(full_stop).collect();
+    orders.push(full_stop(0));
+    place_orders(&mut h, orders);
+    let first = h.take("cancel-tpsl");
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(first.body.as_deref().unwrap()).unwrap();
+    let answers: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            if row["tpslId"] == "300" {
+                serde_json::json!({"tpslId":row["tpslId"],"code":"102015","msg":"cancel refused"})
+            } else {
+                serde_json::json!({"tpslId":row["tpslId"],"code":"0"})
+            }
+        })
+        .collect();
+    h.respond(
+        first,
+        &serde_json::json!({"code":"0","data":answers}).to_string(),
+    );
+    let mut placed = answer_placements(&mut h, 10);
+    let (timer, at) = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms > h.now => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    h.handle(at, Event::TimerFired { timer });
+    h.ws(&alt_change(10, 310, false));
+    let (cancels, rest) = answer_requests(&mut h);
+    placed.extend(rest);
+    assert!(cancels.is_empty());
+    let mut expected: Vec<String> = (0..10).map(|n| format!("ALT{n}-USDT")).collect();
+    expected.push("ALT0-USDT".into());
+    assert_eq!(placed, expected);
+}
+
+/// A command whose merges are all withheld still owes its independent orders: a refused
+/// first stop lets the second go, and an unconfirmed one sends nothing more but names it
+/// (Codex r7 #2).
+#[test]
+fn a_withheld_command_still_sends_or_names_its_independent_orders() {
+    for unavailable in [false, true] {
+        let mut h = alt_markets(12);
+        for n in 1..10 {
+            held_take_profit(&mut h, n, 300 + n);
+        }
+        held_take_profit(&mut h, 0, 390);
+        held_take_profit(&mut h, 0, 391);
+        let mut orders = vec![
+            serde_json::json!({"symbol":"ALT0USDT","type":"stop_market","side":"sell","amount":2,"price":53000}),
+            serde_json::json!({"symbol":"ALT11USDT","type":"stop_market","side":"sell","amount":2,"price":53000}),
+        ];
+        orders.extend((1..10).map(full_stop));
+        orders.push(full_stop(0));
+        place_orders(&mut h, orders);
+        let first = h.take("order-tpsl");
+        let body: serde_json::Value = serde_json::from_str(first.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["instId"], "ALT0-USDT");
+        if unavailable {
+            h.respond_status(first, 503, "Service Unavailable");
+        } else {
+            h.respond(
+                first,
+                r#"{"code":"102014","msg":"order refused","data":null}"#,
+            );
+        }
+        let (cancels, placed) = answer_requests(&mut h);
+        assert!(cancels.is_empty());
+        let message = &h.failures.last().unwrap().message;
+        assert!(
+            message.contains("BloFin shows more than one whole-position TP/SL to merge"),
+            "{message}"
+        );
+        if unavailable {
+            assert!(placed.is_empty(), "{placed:?}");
+            assert!(
+                message.contains("The orders for ALT11USDT were not sent"),
+                "{message}"
+            );
+        } else {
+            assert_eq!(placed, ["ALT11-USDT"]);
+            assert!(message.contains("order refused"), "{message}");
+        }
+    }
+}
+
+/// Answers cancels and placements in turn, firing pauses; `script` may replace the reply to
+/// the n-th cancel or placement with a status and body. Returns the cancels and the
+/// placements' instIds, in the order they were sent.
+fn answer_scripted(
+    h: &mut Harness,
+    script: impl Fn(bool, usize, &str) -> Option<(u16, String)>,
+) -> (usize, Vec<String>) {
+    let mut cancels = 0;
+    let mut placed = Vec::new();
+    for n in 0..100 {
+        let Some(index) = h.pending.iter().position(|r| r.url.contains("tpsl")) else {
+            let pause = h.actions.iter().rev().find_map(|a| match a {
+                Action::SetTimer { at_ms, .. } if *at_ms > h.now => Some(*at_ms - h.now),
+                _ => None,
+            });
+            match pause {
+                Some(pause) if pause <= 1000.0 => {
+                    resume_after(h, pause);
+                    continue;
+                }
+                _ => break,
+            }
+        };
+        let request = h.pending.remove(index);
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let cancel = request.url.contains("cancel-tpsl");
+        let (ordinal, inst) = if cancel {
+            cancels += 1;
+            (cancels, String::new())
+        } else {
+            let inst = body["instId"].as_str().unwrap().to_owned();
+            placed.push(inst.clone());
+            (placed.len(), inst)
+        };
+        let reply = script(cancel, ordinal, &inst).unwrap_or_else(|| {
+            let data = if cancel {
+                serde_json::json!(
+                    body.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| serde_json::json!({"tpslId":row["tpslId"],"code":"0"}))
+                        .collect::<Vec<_>>()
+                )
+            } else {
+                serde_json::json!({"tpslId":(800 + n).to_string(),"code":"0"})
+            };
+            (200, serde_json::json!({"code":"0","data":data}).to_string())
+        });
+        if reply.0 == 200 {
+            h.respond(request, &reply.1);
+        } else {
+            h.respond_status(request, reply.0, &reply.1);
+        }
+    }
+    (cancels, placed)
+}
+const CANCEL_REFUSED: &str = r#"{"code":"102015","msg":"cancel refused","data":null}"#;
+const ORDER_REFUSED: &str = r#"{"code":"102014","msg":"order refused","data":null}"#;
+
+/// A placement sent after the command stopped and then refused is named, with its own
+/// refusal beside the first stop's (Claude r7): the independent ALT12 stop after a refused
+/// first chunk, and ALT0's owed second merge after a refused second chunk.
+#[test]
+fn a_placement_refused_after_the_stop_is_named() {
+    let mut h = alt_markets(13);
+    for n in 0..11 {
+        held_take_profit(&mut h, n, 300 + n);
+    }
+    let mut orders: Vec<_> = (0..11).map(full_stop).collect();
+    orders.extend([full_stop(0), full_stop(1)]);
+    orders.push(serde_json::json!({"symbol":"ALT12USDT","type":"stop_market","side":"sell","amount":2,"price":53000}));
+    place_orders(&mut h, orders);
+    let (cancels, placed) = answer_scripted(&mut h, |cancel, n, inst| {
+        (cancel && n == 1 || inst == "ALT12-USDT").then(|| {
+            let body = if cancel {
+                CANCEL_REFUSED
+            } else {
+                ORDER_REFUSED
+            };
+            (200, body.to_owned())
+        })
+    });
+    assert_eq!((cancels, placed), (1, vec!["ALT12-USDT".to_owned()]));
+    let message = &h.failures.last().unwrap().message;
+    assert!(message.contains("cancel refused"), "{message}");
+    assert!(message.contains("order refused"), "{message}");
+    assert!(message.contains("ALT12USDT were not sent"), "{message}");
+
+    let mut h = alt_markets(11);
+    for n in 0..11 {
+        held_take_profit(&mut h, n, 300 + n);
+    }
+    let mut orders: Vec<_> = (0..11).map(full_stop).collect();
+    orders.push(full_stop(0));
+    place_orders(&mut h, orders);
+    let (cancels, placed) = answer_scripted(&mut h, |cancel, n, _| {
+        if cancel && n == 2 {
+            Some((200, CANCEL_REFUSED.to_owned()))
+        } else {
+            (!cancel && n == 11).then(|| (200, ORDER_REFUSED.to_owned()))
+        }
+    });
+    assert_eq!(cancels, 2);
+    assert_eq!(placed.len(), 11);
+    assert_eq!(placed[10], "ALT0-USDT");
+    let message = &h.failures.last().unwrap().message;
+    assert!(message.contains("order refused"), "{message}");
+    assert!(
+        message.contains("The orders for ALT10USDT, ALT0USDT were not sent"),
+        "{message}"
+    );
+}
+
+/// A placement sent after the stop whose outcome is unknown may have gone through: it is
+/// never named as not sent.
+#[test]
+fn an_unknown_placement_after_the_stop_is_not_named_unsent() {
+    let mut h = alt_markets(13);
+    for n in 0..11 {
+        held_take_profit(&mut h, n, 300 + n);
+    }
+    let mut orders: Vec<_> = (0..11).map(full_stop).collect();
+    orders.push(serde_json::json!({"symbol":"ALT12USDT","type":"stop_market","side":"sell","amount":2,"price":53000}));
+    place_orders(&mut h, orders);
+    let (_, placed) = answer_scripted(&mut h, |cancel, n, inst| {
+        if cancel && n == 1 {
+            return Some((200, CANCEL_REFUSED.to_owned()));
+        }
+        (inst == "ALT12-USDT").then(|| {
+            (
+                200,
+                r#"{"code":"599999","msg":"unlisted","data":null}"#.to_owned(),
+            )
+        })
+    });
+    assert_eq!(placed, ["ALT12-USDT"]);
+    let failure = h.failures.last().unwrap();
+    assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    let symbols: Vec<String> = (0..11).map(|n| format!("ALT{n}USDT")).collect();
+    assert_eq!(
+        failure.message,
+        format!(
+            "We couldn’t confirm this change; The orders for {} were not sent. Check your open orders before trying again.",
+            symbols.join(", ")
+        )
+    );
+}
+
+/// A withheld command whose independent stops are both refused names the second beside the
+/// withheld merges, each part of the note on its own.
+#[test]
+fn a_withheld_command_names_an_independent_stop_refused_after_the_stop() {
+    let mut h = alt_markets(12);
+    for n in 1..10 {
+        held_take_profit(&mut h, n, 300 + n);
+    }
+    held_take_profit(&mut h, 0, 390);
+    held_take_profit(&mut h, 0, 391);
+    let mut orders = vec![
+        serde_json::json!({"symbol":"ALT0USDT","type":"stop_market","side":"sell","amount":2,"price":53000}),
+        serde_json::json!({"symbol":"ALT11USDT","type":"stop_market","side":"sell","amount":2,"price":53000}),
+    ];
+    orders.extend((1..10).map(full_stop));
+    orders.push(full_stop(0));
+    place_orders(&mut h, orders);
+    let (_, placed) = answer_scripted(&mut h, |_, _, _| Some((200, ORDER_REFUSED.to_owned())));
+    assert_eq!(placed, ["ALT0-USDT", "ALT11-USDT"]);
+    let symbols: Vec<String> = (1..10).chain([0]).map(|n| format!("ALT{n}USDT")).collect();
+    assert_eq!(
+        h.failures.last().unwrap().message,
+        format!(
+            "BloFin placement 102014: order refused; BloFin shows more than one whole-position TP/SL to merge, so the orders for {} were not sent; The orders for ALT11USDT were not sent",
+            symbols.join(", ")
+        )
+    );
+}
+
+/// An unconfirmed later chunk (HTTP 503) ends on the engine's own terminal, which still
+/// names every order not sent (Claude r7).
+#[test]
+fn an_unconfirmed_later_chunk_names_the_orders_not_sent() {
+    let mut h = alt_markets(11);
+    for n in 0..11 {
+        held_take_profit(&mut h, n, 300 + n);
+    }
+    let mut orders: Vec<_> = (0..11).map(full_stop).collect();
+    orders.push(full_stop(0));
+    place_orders(&mut h, orders);
+    let (cancels, placed) = answer_scripted(&mut h, |cancel, n, _| {
+        (cancel && n == 2).then(|| (503, "Service Unavailable".to_owned()))
+    });
+    assert_eq!(cancels, 2);
+    assert_eq!(placed.len(), 10);
+    let failure = h.failures.last().unwrap();
+    assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(
+        failure
+            .message
+            .contains("The orders for ALT10USDT, ALT0USDT were not sent"),
+        "{}",
+        failure.message
+    );
+}
+
 /// An early stop still sends every queued placement that needs no unsent chunk, in
 /// master's order: an independent sized stop goes as well as the owed merge (Codex r6 #2).
 #[test]

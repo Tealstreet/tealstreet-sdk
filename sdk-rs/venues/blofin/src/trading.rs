@@ -246,6 +246,8 @@ struct Owed {
     stopped: Option<VenueError>,
     /// Symbols of put-backs dropped when the command stopped.
     skipped: Vec<String>,
+    /// Refusals of placements sent after the command stopped.
+    later: Vec<String>,
 }
 /// A protective leg as planned when its cancel put it back: its order row and source.
 struct KeptProtection {
@@ -932,7 +934,6 @@ impl Job {
                 && !kept.holds(store, sources)
         })
     }
-    /// A queued put-back every one of whose held legs BloFin acknowledged cancelling.
     /// A queued placement that needs no unsent chunk: an independent order, or a put-back
     /// every one of whose held legs BloFin acknowledged cancelling. Plain read-backs end
     /// before any TP/SL chunk, so none is still queued when a put-back is due.
@@ -947,12 +948,17 @@ impl Job {
             _ => false,
         }
     }
-    /// Stops a command that cancels held legs but still sends, in master's order, each
+    /// A command that cancels held legs or withheld merges: its early stops salvage, and
+    /// its endings name what was not sent (TEAL-868).
+    fn owes(&self) -> bool {
+        !self.owed.put_backs.is_empty() || self.refused.is_some()
+    }
+    /// Stops a command that owes protection but still sends, in master's order, each
     /// queued placement needing no unsent chunk; the rest are dropped and named (TEAL-868).
     /// False when nothing is due.
     fn salvage(&mut self, error: &VenueError) -> bool {
         if self.restoring
-            || self.owed.put_backs.is_empty()
+            || !self.owes()
             || !self
                 .steps
                 .iter()
@@ -970,22 +976,35 @@ impl Job {
         self.owed.stopped.get_or_insert_with(|| error.clone());
         true
     }
-    /// Names every order of a command that cancels held legs that it did not send.
+    /// A placement sent after the command stopped and then definitely refused: its orders are
+    /// named with the rest, and its refusal rides beside the first stop's (TEAL-868).
+    fn refused_after_stop(&mut self, step: &Step, error: &VenueError) {
+        if self.owed.stopped.is_none() || !step.is_place() || !definite_refusal(error) {
+            return;
+        }
+        self.skip(step);
+        if !self.owed.later.contains(&error.message) {
+            self.owed.later.push(error.message.clone());
+        }
+    }
+    /// Names every order a command that owes protection did not send.
     fn unsent_note(&self) -> Option<String> {
         let mut symbols = self.owed.skipped.clone();
-        if !self.owed.put_backs.is_empty() {
+        if self.owes() {
             for receipt in self.steps.iter().flat_map(|step| &step.receipts) {
                 if !symbols.contains(&receipt.symbol) {
                     symbols.push(receipt.symbol.clone());
                 }
             }
         }
-        (!symbols.is_empty())
-            .then(|| format!("The orders for {} were not sent.", symbols.join(", ")))
+        let unsent = (!symbols.is_empty())
+            .then(|| format!("The orders for {} were not sent.", symbols.join(", ")));
+        let parts: Vec<String> = self.owed.later.iter().cloned().chain(unsent).collect();
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
-    /// Names an unsent placement's symbol once, in a command that cancels held legs.
+    /// Names an unsent placement's symbol once, in a command that owes protection.
     fn skip(&mut self, step: &Step) {
-        if self.owed.put_backs.is_empty() {
+        if !self.owes() {
             return;
         }
         for receipt in &step.receipts {
@@ -3452,7 +3471,7 @@ impl Blofin {
                 let failed = if note.is_empty() {
                     cx.fail_plan(plan, error)
                 } else {
-                    cx.fail_plan_noted(plan, error, &note.join(" "))
+                    cx.fail_plan_noted(plan, error, &note.join("; "))
                 };
                 debug_assert!(failed.is_ok(), "Plan terminal stranded");
                 if active.job.join {
@@ -3736,6 +3755,7 @@ impl Blofin {
         if !request.step.read() {
             if !released {
                 error.outcome = Some(Outcome::NotSent);
+                active.job.refused_after_stop(&request.step, &error);
                 // Refused before release (the release check): the Plan still carries the
                 // placements owed, on this call's slot (TEAL-868).
                 if active.job.salvage(&error) {
@@ -3944,6 +3964,7 @@ impl Blofin {
             // A definite refusal still lets the acknowledged chunks' put-backs go (TEAL-868).
             // An Unknown never salvages: the engine also seals its write first, so this guard
             // is defence in depth.
+            active.job.refused_after_stop(&request.step, &error);
             if !(definite_refusal(&error) && active.job.salvage(&error)) {
                 active.job.report.answered(response.status);
                 return self.end(cx, active, current, error);
@@ -4330,8 +4351,9 @@ impl Blofin {
                     } else {
                         items.push(BatchItem::Native(native(&row.code, row.message())));
                     }
-                    // An accepted row's held legs are cancelled even if the chunk is refused.
-                    if accepted {
+                    // An accepted row's held legs are cancelled even if the chunk is refused;
+                    // envelope 0 counts every row, as master's success path does.
+                    if accepted || reply.code == "0" {
                         job.owed.acked.extend(target.store_ids.iter().cloned());
                     }
                     if gone || accepted {
@@ -4843,8 +4865,8 @@ fn unknown(message: impl Into<String>) -> VenueError {
     unknown_guidance(VenueError::new(message).outcome(Outcome::Unknown))
 }
 
-/// Refused before any request was sent.
 const PROTECTION_CHANGED: &str = "BloFin protection changed before cancel; check Open Orders";
+/// Refused before any request was sent.
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::NotSent)
 }
