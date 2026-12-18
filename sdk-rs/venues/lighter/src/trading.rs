@@ -100,8 +100,8 @@ struct Job {
     submission_request: Option<safe_cex_engine::RequestId>,
     /// A decoded reply already reported this job's Unknown.
     unknown_reported: bool,
-    /// The venue definitively refused the queue head's current transaction; it
-    /// cannot rest. Cleared when that step submits again.
+    /// The queue head's current transaction cannot rest: the venue definitively
+    /// refused it, or it failed NotSent before release. Cleared when it submits again.
     head_refused: bool,
 }
 struct UnknownJournal {
@@ -2246,6 +2246,11 @@ impl Lighter {
 
     fn trade_finish(&mut self, cx: &mut Cx<'_, Pending>, error: impl Into<VenueError>) {
         let mut error = error.into();
+        if error.outcome == Some(Outcome::NotSent)
+            && let Some(job) = self.trading.active.as_mut()
+        {
+            job.head_refused = true;
+        }
         // An acknowledged group leg the stream has not proved may rest, so any
         // failure after it is Unknown, as `trade_group_unconfirmed` (TEAL-913).
         if error.outcome != Some(Outcome::Unknown)

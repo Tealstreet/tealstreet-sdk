@@ -326,6 +326,10 @@ enum After {
     StaleNonceThenUnknown,
     /// An HTTP 503 the engine seals as Unknown without the venue's terminal.
     Unavailable,
+    /// The signer refuses the separate placement before any release.
+    SignerRefuses,
+    /// A first 21104, then the signer refuses its fresh-nonce resend.
+    StaleNonceThenSignerRefuses,
     /// The remaining legs are proved while the separate placement is in flight,
     /// then it gets an HTTP 503.
     ProvedThenUnavailable,
@@ -360,7 +364,21 @@ fn placed_listed(error: &safe_cex_engine::VenueError) -> Vec<String> {
 /// Places an acknowledged group then a separate limit that ends as `after`;
 /// `proven` legs reach the stream first. Counts every submission it answers.
 fn group_then_separate_placement(proven: usize, after: After) -> Ending {
-    let (mut e, s, mut t) = ready_grouped();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut e, s, mut t) = {
+        let mut opts = options();
+        opts.testnet = true;
+        let mut e = engine(opts);
+        let inner = e.signer().unwrap();
+        e.set_signer(Some(std::sync::Arc::new(
+            safe_cex_engine::test_support::RefusingSigner {
+                inner,
+                refuse: refuse.clone(),
+            },
+        )))
+        .unwrap();
+        ready_engine_meta(e, META)
+    };
     let plain = order(json!({"symbol":"BTC","type":"limit","side":"buy","amount":0.1,"price":90}));
     let send = submit(&mut e, &mut t, vec![grouped(), plain]);
     let legs = ids(&send);
@@ -376,6 +394,9 @@ fn group_then_separate_placement(proven: usize, after: After) -> Ending {
         .map(|(id, leg)| (id.as_str(), Some(leg.as_str()), "open"))
         .collect();
     stream(&mut e, s, NOW + 1.0, &rows);
+    if matches!(after, After::SignerRefuses) {
+        refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let mut all = out.clone();
     let mut plain_indexes = Vec::new();
     let mut nonce_refused = false;
@@ -414,6 +435,11 @@ fn group_then_separate_placement(proven: usize, after: After) -> Ending {
                     (400, r#"{"code":21104,"message":"invalid nonce"}"#)
                 }
                 After::StaleNonceThenUnknown => (400, r#"{"code":23000,"message":"busy"}"#),
+                After::StaleNonceThenSignerRefuses => {
+                    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+                    (400, r#"{"code":21104,"message":"invalid nonce"}"#)
+                }
+                After::SignerRefuses => unreachable!("the signer refuses before release"),
                 After::Unavailable => (503, r#"{"code":500,"message":"unavailable"}"#),
                 After::ProvedThenUnavailable => {
                     let late: Vec<(String, String)> = legs
@@ -439,9 +465,8 @@ fn group_then_separate_placement(proven: usize, after: After) -> Ending {
     };
     all.extend(advance(&mut e, &mut t, at + BOUND * 2.0));
     plain_indexes.dedup();
-    assert_eq!(
-        plain_indexes.len(),
-        1,
+    assert!(
+        plain_indexes.len() <= 1,
         "one separate placement: {plain_indexes:?}"
     );
     let plain_sends = count(&all, "sendTx");
@@ -466,7 +491,7 @@ fn group_then_separate_placement(proven: usize, after: After) -> Ending {
         .unwrap_or_default();
     Ending {
         legs,
-        plain: plain_indexes.remove(0),
+        plain: plain_indexes.pop().unwrap_or_default(),
         plain_sends,
         error,
         placed_telemetry,
@@ -502,6 +527,23 @@ fn a_refusal_after_a_fully_proven_group_stays_partial() {
             end.error.message
         );
         assert_eq!(end.plain_sends, 1, "the separate placement is sent once");
+    }
+}
+
+/// A signer refusal is NotSent: the separate placement never reached the wire,
+/// so only the unproven legs are unknown, on a first attempt or a nonce resend.
+#[test]
+fn a_signer_refusal_after_an_unproven_group_lists_only_its_legs_unknown() {
+    for (after, sends) in [
+        (After::SignerRefuses, 0),
+        (After::StaleNonceThenSignerRefuses, 1),
+    ] {
+        let end = group_then_separate_placement(1, after);
+        let message = &end.error.message;
+        assert_eq!(end.error.outcome, Some(Outcome::Unknown), "{message}");
+        assert_eq!(unknown_listed(&end.error), end.legs[1..], "{message}");
+        assert_eq!(placed_listed(&end.error), end.legs[..1], "{message}");
+        assert_eq!(end.plain_sends, sends, "{message}");
     }
 }
 
