@@ -1524,8 +1524,11 @@ outward. Rules worth knowing:
   A trader's stop-limit is walked as one. Ownership is read in
   `autoStopOwns`/`autoStopHeld` and the walk's `modelTrade`: a merge that
   drops it there still typechecks and silently owns every stop again (CHANGES
-  of 6e1398c2). An opening (`candidateLegs`) is priced on `autoStopBook`,
-  which reads neither option yet and moves every looser guarding stop.
+  of 6e1398c2). An opening (`candidateLegs`) is priced on `autoStopBook` with
+  the same options (TEAL-693): only the stops the host moves (`autoStopMoves`:
+  `stopOrderId`, what `ownsStop` accepts, and no attached stop of an entry
+  `ownsEntryBracket` refuses) go to the price, so a trader's looser stop is
+  priced where it rests and one past the max loss refuses the opening.
 - **The max loss is frozen per side at trade open** (`book.frozenMaxLoss`,
   stored by the host as `trade.enforcedRiskAutoStopFrozen` through
   `frozenMaxLossFor`). A frozen value applies only while its recorded
@@ -1583,8 +1586,9 @@ outward. Rules worth knowing:
   (`decideOpening` with `exactOpening`) whether the order fits on
   `autoStopBook`, with the price as the order's attached stop. `autoStopBook`
   is the book the host's send reads once its tighten has landed: every open
-  loss stop on the side looser than the price (an entry's attached child
-  included) moved there at its own size, tighter ones left. Where every
+  loss stop on the side looser than the price that the host owns (an entry's
+  attached child included) moved there at its own size, tighter ones and the
+  trader's left. Where every
   standalone stop on an open side is a sized position stop
   (`stopScope: 'position'`, a Bybit Partial) and they leave part of the
   position uncovered, it also holds a reduce-only stop at the price for the

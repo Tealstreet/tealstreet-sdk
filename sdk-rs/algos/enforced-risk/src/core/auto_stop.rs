@@ -19,9 +19,9 @@ use super::{EPSILON, LOSS_EPSILON, ModelOptions, SidePosition};
 use crate::settings::AccountPolicy;
 use crate::types::{
     AutoStopAt, AutoStopNone, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt,
-    AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused, AutoStopRefused, Book, Candidate,
-    Decision, GateMode, Leg, Order, OrderExtra, OrderSide, OrderStatus, OrderStopScope, OrderType,
-    OwnsStop, PositionSide, Refusal,
+    AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused, AutoStopRefused, Book,
+    BracketEntry, Candidate, Decision, GateMode, Leg, Order, OrderExtra, OrderSide, OrderStatus,
+    OrderStopScope, OrderType, OwnsStop, PositionSide, Refusal,
 };
 
 /// The order id `autoStopPrice` gives the whole-position stop it walks when the side has none yet.
@@ -331,7 +331,7 @@ pub(crate) fn search_auto_stop(
                 ..candidate.clone()
             };
             let decision = decide_with_bracket_only(
-                &auto_stop_book(book, side, price),
+                &auto_stop_book(book, side, price, options),
                 &priced,
                 GateMode::Cap,
                 true,
@@ -614,9 +614,41 @@ pub(crate) fn guards_side(order: &Order, side: PositionSide) -> bool {
             }
 }
 
+/// TS: autoStopMoves. The stops the host's tighten moves: its whole stop, and every other one
+/// `ownsStop` accepts unless it is the attached stop of an entry that keeps its own bracket (TEAL-693).
+fn auto_stop_moves<'a>(
+    book: &'a Book,
+    options: &'a AutoStopOptions,
+) -> impl Fn(&Order) -> bool + 'a {
+    move |order: &Order| {
+        options.stop_order_id.as_deref() == Some(order.id.as_str())
+            || (options
+                .owns_stop
+                .as_ref()
+                .is_none_or(|owns| (owns.0)(order))
+                && order
+                    .parent_id
+                    .as_ref()
+                    .filter(|parent_id| **parent_id != order.id)
+                    .and_then(|parent_id| book.orders.iter().find(|o| o.id == *parent_id))
+                    .is_none_or(|entry| {
+                        options
+                            .owns_entry_bracket
+                            .as_ref()
+                            .is_none_or(|owns| (owns.0)(BracketEntry::Order(entry)))
+                    }))
+    }
+}
+
 /// TS: autoStopTightened.
-pub(crate) fn auto_stop_tightened(book: &Book, side: PositionSide, price: f64) -> Book {
+pub(crate) fn auto_stop_tightened(
+    book: &Book,
+    side: PositionSide,
+    price: f64,
+    options: &AutoStopOptions,
+) -> Book {
     let is_long = side == PositionSide::Long;
+    let moves = auto_stop_moves(book, options);
     let looser = |order: &Order| {
         !valid_price(Some(order.price))
             || if is_long {
@@ -630,7 +662,8 @@ pub(crate) fn auto_stop_tightened(book: &Book, side: PositionSide, price: f64) -
         .orders
         .iter()
         .map(|order| {
-            if &order.symbol == symbol && guards_side(order, side) && looser(order) {
+            if &order.symbol == symbol && guards_side(order, side) && looser(order) && moves(order)
+            {
                 Rc::new(Order {
                     price,
                     ..Order::clone(order)
@@ -647,10 +680,16 @@ pub(crate) fn auto_stop_tightened(book: &Book, side: PositionSide, price: f64) -
 }
 
 /// TS: autoStopBook. The book an opening is priced on once the host's tighten has landed (TEAL-621).
+/// Only the stops `options` say the host owns move; the trader's stay where they rest (TEAL-693).
 // ports JS `!(a > b)`, which NaN satisfies
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
-pub fn auto_stop_book(book: &Book, side: PositionSide, price: f64) -> Book {
-    let tightened = auto_stop_tightened(book, side, price);
+pub fn auto_stop_book(
+    book: &Book,
+    side: PositionSide,
+    price: f64,
+    options: &AutoStopOptions,
+) -> Book {
+    let tightened = auto_stop_tightened(book, side, price, options);
     let Some(position) = side_position(book, side).filter(|position| position.native_size > 0.0)
     else {
         return tightened;
@@ -775,6 +814,10 @@ pub(crate) fn liquidation_after(
         math_min(liquidation, moved)
     }
 }
+
+#[cfg(test)]
+#[path = "auto_stop_tests.rs"]
+mod tests;
 
 /// `autoStopOpening`'s probes: the largest size found and the legs it was priced with.
 struct Sized {

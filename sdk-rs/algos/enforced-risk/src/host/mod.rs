@@ -2,7 +2,7 @@
 
 pub mod client_order_id;
 #[cfg(test)]
-mod fixtures;
+pub(crate) mod fixtures;
 pub mod maintainer;
 pub mod messages;
 pub mod opening;

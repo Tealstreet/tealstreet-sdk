@@ -499,7 +499,12 @@ fn a_tightened_book_puts_the_traders_stops_back() {
         vec![ours, theirs],
     );
     let price = 59_000.0;
-    let core = auto_stop_book(&book, PositionSide::Long, price);
+    let core = auto_stop_book(
+        &book,
+        PositionSide::Long,
+        price,
+        &AutoStopOptions::default(),
+    );
     let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, T0);
     // the core moves both looser stops; only its own keeps the move
     assert!(
