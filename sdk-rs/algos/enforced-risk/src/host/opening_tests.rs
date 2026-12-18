@@ -741,6 +741,64 @@ fn a_floor_refusal_is_worded_as_the_floors_only_where_the_gate_refuses() {
         refused_wording(&refused(Refusal::ExceedsMaxLoss, None), None),
         None
     );
+    assert_eq!(
+        refused_wording(&refused(Refusal::OverRisked, None), Some(0.5)),
+        Some(messages::auto_no_fit_distance(0.5))
+    );
+    // auto stop loss's own reasons keep their words
+    for reason in [Refusal::NotFullyStopped, Refusal::RestingNeedsStop] {
+        let worded = auto_stop_wording(&refused(reason, None));
+        assert!(worded.is_some(), "{reason:?}");
+        assert_eq!(refused_wording(&refused(reason, None), Some(0.5)), worded);
+    }
+    // review A of #4414: the gate's other refusals on the real book are not the floor's
+    for reason in [
+        Refusal::PastMarket,
+        Refusal::UnknownBracket,
+        Refusal::BeyondLastStop,
+        Refusal::UnknownSize,
+        Refusal::NoPrice,
+    ] {
+        assert_eq!(
+            refused_wording(&refused(reason, None), Some(0.5)),
+            None,
+            "{reason:?}"
+        );
+    }
+}
+
+// Review A of #4414: the core refuses at the floor over the max loss, but on the real book the
+// trader's stop sits past the market; the gate's own message and its metadata stand
+#[test]
+fn a_traders_stop_past_the_market_keeps_the_gates_refusal() {
+    for mode in [GateMode::Cap, GateMode::Refuse] {
+        let book = floor_over_max_loss_book(Some(60_500.0));
+        let decision = decide_enforced_risk_opening(
+            &state(),
+            &book,
+            &market_buy(60_000.0, 0.001),
+            mode,
+            true,
+            options(),
+            &[],
+            T0,
+        );
+        let OpeningDecision::Decision {
+            outcome: Outcome::NotSent(not_sent),
+            worded,
+            ..
+        } = &decision
+        else {
+            panic!("{mode:?}: expected the gate's refusal: {decision:?}");
+        };
+        assert!(
+            matches!(&not_sent.decision, Decision::Refuse(refuse) if refuse.reason == Refusal::PastMarket),
+            "{mode:?}: {decision:?}"
+        );
+        assert_eq!(worded, &None, "{mode:?}");
+        assert!(not_sent.message_info.is_some(), "{mode:?}: {decision:?}");
+        assert!(!not_sent.message.contains("closer than"), "{mode:?}");
+    }
 }
 
 #[test]

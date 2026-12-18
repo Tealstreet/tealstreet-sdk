@@ -291,15 +291,21 @@ pub fn decide_enforced_risk_opening(
 }
 
 /// Auto stop loss's wording for an order not sent. A refusal at the add floor the core named is the
-/// floor's (TEAL-844) only where the gate refuses there, and after `auto_stop_wording`'s own
-/// reasons: a cap in refuse mode found a size that fits, so it keeps the gate's message.
+/// floor's (TEAL-844) only where the gate refuses there over the max loss, and after
+/// `auto_stop_wording`'s own reasons. The gate decides on the real book, the trader's stops back,
+/// so any other refusal (a stop past the market, an unread bracket) and a refuse-mode cap, which
+/// found a size that fits, keep the gate's message.
 pub(crate) fn refused_wording(
     outcome: &Outcome,
     refused_floor: Option<f64>,
 ) -> Option<RuntimeMessage> {
     auto_stop_wording(outcome).or_else(|| match (outcome, refused_floor) {
         (Outcome::NotSent(not_sent), Some(percent))
-            if matches!(not_sent.decision, Decision::Refuse(_)) =>
+            if matches!(
+                &not_sent.decision,
+                Decision::Refuse(refuse)
+                    if matches!(refuse.reason, Refusal::OverRisked | Refusal::ExceedsMaxLoss)
+            ) =>
         {
             Some(messages::auto_no_fit_distance(percent))
         }
