@@ -757,8 +757,9 @@ impl AccountHandle {
 
     /// `command` carrying a send authority (TEAL-872). It is refused `notSent` if the authority
     /// is already false when the account takes it, or when its venue cannot fence its writes.
-    /// Once the authority turns false, none of its requests is signed or claimed; one claimed
-    /// before may still reach the wire (`Engine::set_command_authority`).
+    /// Once a revocation succeeds, none of its requests is claimed or still signing (each sign
+    /// task keeps its attempt's guards until its future drops); one claimed before may still
+    /// reach the wire (`Engine::set_command_authority`).
     pub fn command_with_authority(
         &self,
         client: u64,

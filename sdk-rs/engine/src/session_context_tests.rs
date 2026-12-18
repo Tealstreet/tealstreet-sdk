@@ -36,6 +36,8 @@ struct Probe {
     preparation_failures: Vec<(Error, Option<crate::Outcome>)>,
     grants: Vec<bool>,
     reconciles: usize,
+    /// Commands dispatched to the venue, each issuing its own context there.
+    issued: Vec<(CommandId, bool)>,
 }
 
 impl Default for Probe {
@@ -59,6 +61,7 @@ impl Default for Probe {
             preparation_failures: vec![],
             grants: vec![],
             reconciles: 0,
+            issued: vec![],
         }
     }
 }
@@ -198,7 +201,22 @@ impl Venue for Probe {
     fn on_timer(&mut self, _: &mut Cx<'_, Pending>, _: TimerId) {
         panic!("engine timer leaked to venue");
     }
-    fn on_command(&mut self, _: &mut Cx<'_, Pending>, _: Command) {}
+    fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+        let Some(id) = command.completion_id() else {
+            return;
+        };
+        let issued = cx
+            .http_context(Scope::Command(id), policy(Operation::Mutation))
+            .ok()
+            .is_some_and(|context| {
+                cx.io
+                    .core
+                    .request_contexts
+                    .authorize(context.owner())
+                    .is_ok()
+            });
+        self.issued.push((id, issued));
+    }
     fn reconcile_uncertain(&mut self, _: &mut Cx<'_, Pending>, _: Option<&[String]>) {
         self.reconciles += 1;
     }
@@ -1381,6 +1399,44 @@ fn a_fresh_command_never_takes_a_pruned_commands_authority() {
             .core
             .request_contexts
             .prepare_command_entry(7, late),
+        "control: the host cleared it"
+    );
+}
+
+/// TEAL-872 (Codex r4 2, #4426): a fresh command reusing a pruned command's id is refused at
+/// receipt, before the venue issues any context of its own for it (the pruned command's own
+/// continuation keeps it: `a_pruned_commands_next_entry_keeps_its_authority`). Once the host
+/// clears the binding, the id dispatches.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_fresh_command_on_a_pruned_id_is_refused_before_dispatch() {
+    use crate::test_support::Revocable;
+    let mut engine = engine();
+    let host = Revocable::default();
+    assert!(engine.set_command_authority(1., 7, host.authority()));
+    let first = owner(&mut engine, Scope::Command(7), 1_000, 1.);
+    let late = first.deadline() + 1.;
+    engine.io.core.request_contexts.prune(late);
+    let fresh = || {
+        Event::Command(Command::SetLeverage {
+            command: 7,
+            symbol: "BTC-USDT".into(),
+            leverage: 5.,
+            side: None,
+        })
+    };
+    engine.handle(late, fresh());
+    assert!(engine.venue().issued.is_empty(), "never dispatched");
+    assert!(
+        engine.drain_actions().any(|action| matches!(&action,
+            Action::Notice(Notice::Event(event)) if event.code == crate::log::code::COMMAND_DUPLICATE)),
+        "refused as the pending command's duplicate"
+    );
+    engine.clear_command_authority(7);
+    engine.handle(late, fresh());
+    assert_eq!(
+        engine.venue().issued,
+        [(7, true)],
         "control: the host cleared it"
     );
 }

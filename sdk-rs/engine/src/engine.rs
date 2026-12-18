@@ -75,6 +75,19 @@ pub type CommandAuthority = std::sync::Arc<dyn Fn() -> Option<AuthorityGuard> + 
 #[cfg(not(target_arch = "wasm32"))]
 pub type AuthorityGuard = Box<dyn std::any::Any + Send>;
 
+/// The guards a signing attempt holds, handed to the host with its work
+/// (`Engine::take_signing_authority`): held until the work itself ends.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct SigningLease(#[allow(dead_code)] Vec<AuthorityGuard>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for SigningLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SigningLease({})", self.0.len())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -7060,9 +7073,11 @@ impl<V: Venue> Engine<V> {
         self.store.set_clock(now);
         // A new event cannot borrow an in-flight managed command's generation.
         // Sibling legs originate under Cx authority, not a repeated wire command.
+        // TEAL-872: nor a pruned command's authority, which its host has not cleared yet
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
-            && self.io.core.request_contexts.command_live(id, now)
+            && (self.io.core.request_contexts.command_live(id, now)
+                || self.io.core.request_contexts.holds_bound_authority(id))
         {
             self.duplicate_command();
             return;
@@ -9028,10 +9043,19 @@ impl<V: Venue> Engine<V> {
     /// does not declare `Venue::fences_command_writes`, and the host refuses that command.
     /// `now` is the time the command will be handled at.
     ///
-    /// The contract a revocation gets: once it returns, nothing of the command is signed and
-    /// nothing is claimed. The claim is the commitment: a request claimed before it may still
-    /// reach the wire, since its transport runs after the claim and holds no guard. A held guard
-    /// makes the revocation refuse (`Busy`), never wait.
+    /// The contract a revocation gets: once it returns, nothing of the command is claimed and no
+    /// signing of it starts. Signing already running ends first only while its guards are held:
+    /// a host signing apart from the engine keeps each attempt's `SigningLease`
+    /// (`take_signing_authority`) with that work until it completes or is dropped; guards left
+    /// here go when the engine discards the attempt (its deadline, a group sibling's failure).
+    /// The claim is the commitment: a request claimed before it may still reach the wire, since
+    /// its transport runs after the claim and holds no guard. A held guard makes the revocation
+    /// refuse (`Busy`), never wait.
+    ///
+    /// A pruned entry's command keeps its authority for its own later contexts. A fresh command
+    /// with that id is refused at receipt as a duplicate, before the venue sees it, until the
+    /// binding is cleared: a direct engine consumer clears (`clear_command_authority`) a
+    /// command's binding itself once that command is over, or its id stays refused.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_command_authority(
         &mut self,

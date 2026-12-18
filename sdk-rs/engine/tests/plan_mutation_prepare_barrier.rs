@@ -1729,3 +1729,46 @@ fn a_group_claim_holds_every_members_guard_across_its_release() {
     assert_eq!(host.held(), 0);
     assert!(host.revoke());
 }
+
+/// TEAL-872 (Codex r4 1, #4426): when a member's signature fails, its sibling is discarded while
+/// its signing work may still be running. A host holding each member's guards with its work keeps
+/// the sibling's until that work ends; the control, guards left with the engine, lets go at once.
+#[test]
+fn a_group_signing_lease_outlives_its_siblings_failure() {
+    for taken in [true, false] {
+        let host = Revocable::default();
+        let (mut engine, work) = authorized_work(
+            &host,
+            Consumer {
+                pair: true,
+                ..Default::default()
+            },
+        );
+        let mut leases: Vec<_> = work
+            .iter()
+            .filter(|_| taken)
+            .map(|(attempt, _)| engine.take_signing_authority(*attempt))
+            .collect();
+        assert_eq!(host.held(), 2);
+        engine.handle(
+            2.,
+            Event::Signed {
+                attempt: work[0].0,
+                result: Err(SignError::Unavailable),
+            },
+        );
+        let actions = prepared_actions(&mut engine, 2.);
+        assert!(http(&actions).is_empty(), "{actions:?}");
+        assert_eq!(failures(&actions).len(), 1, "{actions:?}");
+        if taken {
+            // the failed member's work has ended; its sibling's may still be signing
+            drop(leases.remove(0));
+            assert_eq!(host.held(), 1);
+            assert!(!host.revoke());
+            drop(leases);
+        } else {
+            assert_eq!(host.held(), 0, "control: the engine let go of both");
+        }
+        assert!(host.revoke(), "taken={taken}");
+    }
+}

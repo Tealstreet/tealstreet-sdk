@@ -1687,6 +1687,24 @@ impl crate::engine::CoreIo<'_> {
 }
 
 impl<V: Venue> Engine<V> {
+    /// Hands the host the authority guards signing `attempt` holds (TEAL-872), to keep with the
+    /// signing work until that work itself ends. A host running its signer apart from the engine
+    /// (a spawned task) must: a discard here ends the request at once, while an aborted task's
+    /// poll already running still signs, so the guards held here would let a revocation return
+    /// first. Empty when the attempt holds none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_signing_authority(&mut self, attempt: RequestId) -> crate::engine::SigningLease {
+        crate::engine::SigningLease(
+            self.io
+                .core
+                .managed_http
+                .values_mut()
+                .find(|managed| managed.signing_attempt == Some(attempt))
+                .and_then(|managed| managed.signing_authority.take())
+                .unwrap_or_default(),
+        )
+    }
+
     /// Read priority and account evidence are available after the venue callback
     /// has attached its Pending value and AccountReadScope. Narrow before any
     /// preparation leaves the engine; retries keep the same original ceiling.
@@ -5322,6 +5340,48 @@ mod tests {
             assert_eq!(engine.venue().receipts, 1);
             assert_eq!(host.held(), 0);
             assert!(host.revoke(), "revocable once released");
+        }
+    }
+
+    /// TEAL-872 (Codex r4 1): a host that took a signing attempt's guards with its work keeps them
+    /// through the request's discard at its deadline, so a revocation waits for that work, which
+    /// may still be signing; the control, guards left with the engine, lets go at the discard.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_signing_lease_outlives_its_requests_discard() {
+        use crate::test_support::Revocable;
+        for taken in [true, false] {
+            let host = Revocable::default();
+            let (mut engine, tokens) = start_with(
+                Probe {
+                    count: 1,
+                    signed: true,
+                    command: Some(7),
+                    ..Probe::default()
+                },
+                |engine| assert!(engine.set_command_authority(0., 7, host.authority())),
+            );
+            let (attempt, _) = work(&route(&mut engine, tokens[0], 10.));
+            let lease = taken.then(|| engine.take_signing_authority(attempt));
+            assert_eq!(host.held(), 1);
+            let request = tokens[0].attempt().request;
+            let deadline = engine.io.core.managed_http[&request].lifecycle.deadline();
+            let timer = engine.io.core.managed_http[&request].timer;
+            engine.handle(deadline, Event::TimerFired { timer });
+            assert!(
+                !engine.io.core.managed_http.contains_key(&request),
+                "discarded at its deadline"
+            );
+            if taken {
+                assert!(
+                    !host.revoke(),
+                    "taken={taken}: the signing work still holds it"
+                );
+                drop(lease);
+            } else {
+                assert_eq!(host.held(), 0, "control: the engine let go at the discard");
+            }
+            assert!(host.revoke(), "taken={taken}");
         }
     }
 

@@ -1048,6 +1048,20 @@ impl ContextRegistry {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn holds_bound_authority(&self, _: CommandId) -> bool {
+        false
+    }
+
+    /// Whether `command`'s authority is bound to an entry already: a fresh command under that id
+    /// would take over the authority of one its host has not cleared (a pruned entry keeps it).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn holds_bound_authority(&self, command: CommandId) -> bool {
+        self.authorities
+            .get(&command)
+            .is_some_and(|bound| bound.generation.is_some())
+    }
+
     /// Drops `command`'s authority if it is bound to the entry `generation` that retired or was
     /// replaced by a new command under the same id. Only that command's: another command's
     /// pruned entry keeps its own (see `bind_authority`).

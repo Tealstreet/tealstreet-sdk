@@ -107,7 +107,7 @@ pub use engine::{
     WebSocketWriteBinding, unsupported_venue_action,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use engine::{AuthorityGuard, CommandAuthority};
+pub use engine::{AuthorityGuard, CommandAuthority, SigningLease};
 pub use error::{
     BuilderAuthorization, BuilderAuthorizationReason, ErrorCause, ErrorKind, Outcome, Partial,
     VenueError,
