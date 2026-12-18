@@ -2273,7 +2273,7 @@ fn unknown_exception_prior_group(observed: usize) {
 fn exempt_options(robinhood: bool) -> Options {
     let mut opts = options();
     opts.robinhood = robinhood;
-    opts.builder_fee_exempt = true;
+    opts.skip_builder_fee = true;
     opts
 }
 
