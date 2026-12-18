@@ -5351,3 +5351,20 @@ reported tp/sl trigger types published by `map_orders`. Rule 17 adds the
 | module | measured B | cap before | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: |
 | BloFin | 2376314 | 2375680 | 2386944 | 10630 |
+
+## 2026-12-18 — TEAL-868 BloFin protective cancel fencing and chunk put-backs (#4432)
+
+Rust SDK run 50296606851 at PR head `f8ca924a9cf676189629044af9f7f12a130d5eb8`
+measured the BloFin family web and Node modules at 2,387,889 B (SHA-256
+`cbdbdc739f47209d0d90a62f130f5d2c99b515dcbfd0f6a787b1e01a15f33cce`) in the
+[family job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50296606851/job/155141058749)
+and the
+[replay measurement job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50296606851/job/155141061000),
+945 B over its 2,386,944 B cap. The growth is the kept-leg release check
+(`KeptProtection`), the per-chunk put-back ordering (`add_cancels_and_restores`) and
+the multi-opposite merge refusal. Rule 17 adds the 10,240 B reserve and rounds up to
+a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2387889 | 2386944 | 2398208 | 10319 |
