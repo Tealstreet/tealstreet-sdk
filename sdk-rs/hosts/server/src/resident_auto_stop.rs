@@ -496,7 +496,8 @@ impl Resident {
         if change.orders || change.positions || change.resync {
             return true;
         }
-        change.tickers && {
+        // most accounts price every held symbol: no store read on their ticker changes
+        change.tickers && !self.unpriced.is_empty() && {
             let store = self.port.store();
             self.unpriced
                 .iter()

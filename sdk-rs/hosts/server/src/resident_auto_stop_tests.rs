@@ -21,11 +21,14 @@ struct Venue {
     after_send: RefCell<Option<Box<dyn Fn()>>>,
     /// Never answers: a command the account refused before dispatch, as the algo port sees it.
     silent: Cell<bool>,
+    /// Store reads, for the idle cost measurement.
+    reads: Cell<usize>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
 }
 
 impl AccountPort for Venue {
     fn store(&self) -> Ref<'_, AlgoStore> {
+        self.reads.set(self.reads.get() + 1);
         self.store.borrow()
     }
     fn subscribe(&self) -> mpsc::UnboundedReceiver<Change> {
@@ -150,6 +153,7 @@ fn venue() -> Rc<Venue> {
         answer: RefCell::default(),
         after_send: RefCell::default(),
         silent: Cell::new(false),
+        reads: Cell::new(0),
         subscribers: RefCell::default(),
     })
 }
@@ -949,4 +953,109 @@ async fn run_takes_every_queued_delivery_before_it_maintains() {
         })
         .await;
     assert!(venue.sent.borrow().is_empty(), "{:?}", venue.sent.borrow());
+}
+
+/// This thread's (CPU ns, times scheduled), from `/proc/thread-self/schedstat`.
+fn thread_cost() -> (u64, u64) {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+    let mut fields = stat
+        .split_whitespace()
+        .map(|field| field.parse::<u64>().unwrap());
+    let cpu = fields.next().unwrap();
+    let _waited = fields.next();
+    (cpu, fields.next().unwrap())
+}
+
+/// Measures the resident's cost before any policy arrives: `n` residents on one runtime thread
+/// for `seconds`, with a ticker change per resident every `ticker_ms` (0: none).
+async fn idle_cost(n: usize, seconds: u64, ticker_ms: u64) -> String {
+    let gate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worlds: Vec<World> = (0..n)
+        .map(|_| {
+            let (may, admit, delivered) =
+                (gate_calls.clone(), gate_calls.clone(), gate_calls.clone());
+            world_gated(Gate {
+                may_write: Arc::new(move || {
+                    may.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    true
+                }),
+                admit: Arc::new(move |_| {
+                    admit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    None
+                }),
+                delivered: Arc::new(move || {
+                    delivered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    0
+                }),
+                holds: Holds::default(),
+            })
+        })
+        .collect();
+    let venues: Vec<Rc<Venue>> = worlds.iter().map(|world| world.venue.clone()).collect();
+    let local = tokio::task::LocalSet::new();
+    let (cost, inputs) = local
+        .run_until(async move {
+            let mut inputs = Vec::new();
+            for world in worlds {
+                let (tx, rx) = mpsc::unbounded_channel();
+                inputs.push(tx);
+                tokio::task::spawn_local(world.resident.run(rx));
+            }
+            tokio::task::yield_now().await;
+            let start = (thread_cost(), std::time::Instant::now());
+            let until = std::time::Instant::now() + Duration::from_secs(seconds);
+            if ticker_ms == 0 {
+                tokio::time::sleep_until(until.into()).await;
+            } else {
+                let mut tick = tokio::time::interval(Duration::from_millis(ticker_ms));
+                while std::time::Instant::now() < until {
+                    tick.tick().await;
+                    for venue in &venues {
+                        for subscriber in venue.subscribers.borrow().iter() {
+                            let _ = subscriber.send(tickers_only());
+                        }
+                    }
+                }
+            }
+            let end = thread_cost();
+            let elapsed = start.1.elapsed().as_secs_f64();
+            (
+                (end.0 - start.0.0, end.1 - start.0.1, elapsed, venues),
+                inputs,
+            )
+        })
+        .await;
+    drop(inputs);
+    let (cpu_ns, scheduled, elapsed, venues) = cost;
+    let commands: usize = venues.iter().map(|venue| venue.sent.borrow().len()).sum();
+    let reads: usize = venues.iter().map(|venue| venue.reads.get()).sum();
+    let minutes = elapsed / 60.0;
+    format!(
+        "n={n} ticker_ms={ticker_ms} over {elapsed:.1}s: cpu {:.3} ms/min total, {:.4} ms/min per resident; thread scheduled {:.0}/min; venue commands {commands}; store reads {reads} ({:.2}/min per resident); gate calls {}",
+        cpu_ns as f64 / 1e6 / minutes,
+        if n == 0 {
+            0.0
+        } else {
+            cpu_ns as f64 / 1e6 / minutes / n as f64
+        },
+        scheduled as f64 / minutes,
+        if n == 0 {
+            0.0
+        } else {
+            reads as f64 / minutes / n as f64
+        },
+        gate_calls.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+// Measurement, not a check: the resident's cost on a box before any policy arrives.
+// RESIDENT_IDLE_N / RESIDENT_IDLE_SECONDS override 1000 residents for 60 s.
+#[tokio::test]
+#[ignore = "measurement; run explicitly"]
+async fn measure_the_idle_resident() {
+    let n = std::env::var("RESIDENT_IDLE_N").map_or(1000, |n| n.parse().unwrap());
+    let seconds = std::env::var("RESIDENT_IDLE_SECONDS").map_or(60, |s| s.parse().unwrap());
+    for (count, ticker_ms) in [(0, 0), (n, 0), (0, 100), (n, 100)] {
+        println!("{}", idle_cost(count, seconds, ticker_ms).await);
+    }
 }
