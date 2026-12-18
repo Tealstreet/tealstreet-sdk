@@ -1093,6 +1093,11 @@ impl Blofin {
                 filled: 0.0,
                 remaining: amount,
                 time_in_force: None,
+                extra: Some(OrderExtra {
+                    tp_trigger_type,
+                    sl_trigger_type,
+                    ..base.extra.clone().unwrap_or_default()
+                }),
                 ..base
             }];
         }
