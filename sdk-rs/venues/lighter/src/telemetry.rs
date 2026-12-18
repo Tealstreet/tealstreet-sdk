@@ -9,10 +9,20 @@ use safe_cex_engine::{
 const MAX_LIST_ENTRIES: usize = 16;
 
 pub(crate) fn engine_unknown(facts: &EngineUnknownOutcome<'_>) -> LogEvent {
-    // The journal counts an acknowledged group's legs as accepted; the staged
-    // words name the ones the stream never proved, which are not placed.
-    let unproven: Vec<String> = facts
-        .error
+    let placed = engine_placed(facts.error);
+    unknown(
+        facts.command,
+        facts.request,
+        facts.status,
+        facts.error,
+        &placed,
+    )
+}
+
+/// The journal counts an acknowledged group's legs as accepted; the staged
+/// words name the ones the stream never proved, which are not placed.
+fn engine_placed(error: &VenueError) -> Vec<String> {
+    let unproven: Vec<String> = error
         .message
         .split_once(crate::trading::UNKNOWN_INDEXES)
         .and_then(|(_, rest)| {
@@ -22,22 +32,14 @@ pub(crate) fn engine_unknown(facts: &EngineUnknownOutcome<'_>) -> LogEvent {
                 .ok()
         })
         .unwrap_or_default();
-    let placed: Vec<String> = facts
-        .error
+    error
         .partial
         .as_ref()
         .map_or(&[][..], |p| p.order_ids.as_slice())
         .iter()
         .filter(|id| !unproven.contains(id))
         .cloned()
-        .collect();
-    unknown(
-        facts.command,
-        facts.request,
-        facts.status,
-        facts.error,
-        &placed,
-    )
+        .collect()
 }
 
 pub(crate) fn unknown(
