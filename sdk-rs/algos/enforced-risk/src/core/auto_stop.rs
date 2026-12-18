@@ -843,6 +843,7 @@ pub fn auto_stop_opening(
                 ..refused.clone()
             }),
             SearchedAutoStop::None {
+                reason: AutoStopNoneReason::NoFit,
                 nearest: Some(nearest),
                 ..
             } => AutoStopOpening::Refused(AutoStopRefused {

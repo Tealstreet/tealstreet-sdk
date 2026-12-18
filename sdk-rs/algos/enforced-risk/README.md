@@ -117,9 +117,15 @@ The `autoStopOpeningFloor` and `autoStopPriceFloor` families keep the floor live
 (TEAL-828): default, configured and invalid floors, with the reference set so the
 floor lands exactly on a tick or between ticks. They compare the floor price, every
 result field, and `minStopDistancePct`, which is present only when the floor
-lowered the admitted whole-lot count. The suite fails if a draw stops reaching a
-floor-caused cap, an at-floor size that keeps its lots, either grid case, or the
-short-side reference 2.2 at tick 0.001 whose floor is 2.211, or a no-fit or a refusal
-that names the floor. Floors beyond the venue band or
-liquidation follow the TypeScript. The band clamps to the floor. A search whose
-floor lies past the liquidation bound answers `liquidation`, which is not sized down.
+lowered the admitted whole-lot count. At the default seed and scale the suite
+fails if a draw stops reaching any of these: a floor-caused cap; an at-floor size
+that keeps its lots; a cap on a tick or between ticks; the short-side reference
+2.2 at tick 0.001, whose floor is 2.211; a floor past a learned venue band; a
+floor past the liquidation buffer; or a no-fit or a refusal that names the floor
+(TEAL-844).
+
+Floors beyond the venue band or liquidation follow the TypeScript. The band
+clamps to the floor. An add that fits its max loss at the floor, but whose
+floor lies past the liquidation buffer, answers `liquidation` and is not sized
+down. An add too large for its max loss at the floor is a `noFit` first and is
+capped as usual.

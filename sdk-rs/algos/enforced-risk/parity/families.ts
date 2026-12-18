@@ -138,9 +138,11 @@ const ticksPerWholeFloor = (percent: number) => {
  * default or a configured floor. `grid` sets the reference so the floor lands exactly on a tick, between ticks, or
  * where `genBook` drew it. Most adds rest near the market, so the floor rather than the deepest entry is the
  * nearest stop. TEAL-828's short-side case is reference 2.2, tick 0.001 and a 0.5% floor, whose stop is 2.211.
+ * `edge` forces the two floors TEAL-828 moved to the TypeScript's answer: past a learned venue band, and past the
+ * liquidation buffer for a one-lot add that fits its max loss there.
  */
-const floorInput = (rng: Rng) => {
-  const issueCase = rng.chance(0.08);
+const floorDraw = (rng: Rng, edge?: 'band' | 'liquidation') => {
+  const issueCase = edge === undefined && rng.chance(0.08);
   const side = issueCase ? PositionSide.Short : sideOf(rng);
   const percent = issueCase ? rng.pick([undefined, 0.5]) : rng.pick(FLOOR_PERCENTS);
   const effective = isValidMinStopDistancePct(percent) ? percent : DEFAULT_MIN_STOP_DISTANCE_PCT;
@@ -168,22 +170,31 @@ const floorInput = (rng: Rng) => {
   const resting = rng.chance(0.4);
   const policy = { ...book.policy, ...(percent !== undefined && { minStopDistancePct: percent }) };
   const loss = side === PositionSide.Long ? -1 : 1;
-  const legs = genLegs(rng, scene, entrySide, reference).map((leg) =>
-    resting || rng.chance(0.3)
-      ? leg
-      : {
-          ...leg,
-          price: Math.max(tick, Math.round((reference * (1 + (loss * rng.range(-0.2, 0.1)) / 100)) / tick) * tick),
-        },
-  );
+  const legs = genLegs(rng, scene, entrySide, reference)
+    .map((leg) =>
+      resting || rng.chance(0.3)
+        ? leg
+        : {
+            ...leg,
+            price: Math.max(tick, Math.round((reference * (1 + (loss * rng.range(-0.2, 0.1)) / 100)) / tick) * tick),
+          },
+    )
+    .map((leg) => (edge === 'liquidation' ? { ...leg, nativeSize: book.lotStep ?? scene.lot } : leg));
+  // a learned band at a fraction of the floor's distance, and a liquidation inside the floor
+  const learnedBps = Math.max(1, Math.floor(effective * 100 * rng.range(0.2, 0.8)));
+  const liquidationPrice = Math.round((reference * (1 + (loss * effective * rng.range(0.3, 0.9)) / 100)) / tick) * tick;
   const extraEntries = resting ? book.extraEntries : book.extraEntries?.filter((entry) => entry.side !== entrySide);
-  return {
+  const input = {
     grid,
+    ...(edge && { edge }),
     side,
     book: {
       ...book,
       policy,
       ...(grid !== 'drawn' && { referencePrice: reference }),
+      ...(edge === 'band' && {
+        autoStopMaxAdverseMoveBps: { [side === PositionSide.Long ? 'long' : 'short']: learnedBps },
+      }),
       orders: resting ? book.orders : book.orders.filter((o) => !isWorkingOpeningOrder(o, entrySide)),
       extraEntries: extraEntries?.length ? extraEntries : undefined,
     },
@@ -191,8 +202,35 @@ const floorInput = (rng: Rng) => {
     options: {
       ...autoStopOptions(rng, book, side),
       ...(rng.chance(0.2) ? { candidate: { side: rng.pick([OrderSide.Buy, OrderSide.Sell]) } } : {}),
+      ...(edge === 'liquidation' && { liquidationPrice }),
     },
   };
+  return input;
+};
+
+/**
+ * An add the floor caps without lowering the whole lots it admits: a book where the floor caps one large leg to
+ * `k` lots, asked for `k` lots and a fraction. Without the floor it still admits `k` whole lots, so the cap
+ * carries no `minStopDistancePct`. The oracle sizes it; past 200 draws the last draw goes as it is.
+ */
+const keepsWholeLotsDraw = (rng: Rng) => {
+  let input = floorDraw(rng);
+  for (let tries = 0; tries < 200; tries += 1, input = floorDraw(rng)) {
+    const lot = input.book.lotStep;
+    if (lot === undefined || input.legs.length === 0) continue;
+    const built = buildBook(input.book);
+    const leg = { ...input.legs[0], nativeSize: lot * 1e6 };
+    const probe = autoStopOpening(built, input.side, [leg], owned(built, input.options as never));
+    if (probe.kind !== 'price' || probe.minStopDistancePct === undefined) continue;
+    return { ...input, edge: 'keepsWholeLots', legs: [{ ...leg, nativeSize: probe.sentSize + lot * 0.9 }] };
+  }
+  return input;
+};
+
+const floorInput = (rng: Rng) => {
+  if (!rng.chance(0.18)) return floorDraw(rng);
+  const edge = rng.pick(['band', 'liquidation', 'keepsWholeLots'] as const);
+  return edge === 'keepsWholeLots' ? keepsWholeLotsDraw(rng) : floorDraw(rng, edge);
 };
 
 /** A book and a stop on it with the TS's own max-loss price for that stop (`null` when it prices none). */
