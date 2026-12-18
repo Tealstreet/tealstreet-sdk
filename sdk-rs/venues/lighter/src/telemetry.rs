@@ -9,16 +9,34 @@ use safe_cex_engine::{
 const MAX_LIST_ENTRIES: usize = 16;
 
 pub(crate) fn engine_unknown(facts: &EngineUnknownOutcome<'_>) -> LogEvent {
+    // The journal counts an acknowledged group's legs as accepted; the staged
+    // words name the ones the stream never proved, which are not placed.
+    let unproven: Vec<String> = facts
+        .error
+        .message
+        .split_once(crate::trading::UNKNOWN_INDEXES)
+        .and_then(|(_, rest)| {
+            serde_json::Deserializer::from_str(rest)
+                .into_iter::<Vec<String>>()
+                .next()?
+                .ok()
+        })
+        .unwrap_or_default();
+    let placed: Vec<String> = facts
+        .error
+        .partial
+        .as_ref()
+        .map_or(&[][..], |p| p.order_ids.as_slice())
+        .iter()
+        .filter(|id| !unproven.contains(id))
+        .cloned()
+        .collect();
     unknown(
         facts.command,
         facts.request,
         facts.status,
         facts.error,
-        facts
-            .error
-            .partial
-            .as_ref()
-            .map_or(&[], |p| p.order_ids.as_slice()),
+        &placed,
     )
 }
 

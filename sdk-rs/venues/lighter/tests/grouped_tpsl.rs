@@ -315,11 +315,48 @@ fn grouped_5xx_and_nonce_refusal_are_unknown_and_never_resent() {
     }
 }
 
-/// Places an acknowledged group then a separate limit the venue refuses outright;
-/// `proven` legs reach the stream first. Returns the group legs and the terminal.
-fn group_then_refused_placement(
-    proven: usize,
-) -> (Vec<String>, String, safe_cex_engine::VenueError) {
+/// How the separate placement after an acknowledged group ends.
+#[derive(Clone, Copy)]
+enum After {
+    /// A definitive refusal the venue never retries.
+    Refused,
+    /// A first 21104, whose fresh-nonce read then fails before any resend.
+    NonceRefusedThenReadFails,
+    /// A first 21104, then its fresh-nonce resend's reply proves nothing (23000).
+    NonceRefusedThenUnknown,
+    /// An HTTP 503 the engine seals as Unknown without the venue's terminal.
+    Unavailable,
+}
+struct Ending {
+    legs: Vec<String>,
+    plain: String,
+    plain_sends: usize,
+    error: safe_cex_engine::VenueError,
+    placed_telemetry: Vec<String>,
+}
+/// The JSON id list after `label` in `message`, empty when absent.
+fn listed(message: &str, label: &str) -> Vec<String> {
+    message
+        .split_once(label)
+        .map(|(_, rest)| {
+            serde_json::Deserializer::from_str(rest)
+                .into_iter::<Vec<String>>()
+                .next()
+                .unwrap()
+                .unwrap()
+        })
+        .unwrap_or_default()
+}
+fn unknown_listed(error: &safe_cex_engine::VenueError) -> Vec<String> {
+    listed(&error.message, "unknown order indexes: ")
+}
+fn placed_listed(error: &safe_cex_engine::VenueError) -> Vec<String> {
+    listed(&error.message, "previously placed order indexes: ")
+}
+
+/// Places an acknowledged group then a separate limit that ends as `after`;
+/// `proven` legs reach the stream first. Counts every submission it answers.
+fn group_then_separate_placement(proven: usize, after: After) -> Ending {
     let (mut e, s, mut t) = ready_grouped();
     let plain = order(json!({"symbol":"BTC","type":"limit","side":"buy","amount":0.1,"price":90}));
     let send = submit(&mut e, &mut t, vec![grouped(), plain]);
@@ -336,67 +373,160 @@ fn group_then_refused_placement(
         .map(|(id, leg)| (id.as_str(), Some(leg.as_str()), "open"))
         .collect();
     stream(&mut e, s, NOW + 1.0, &rows);
-    let refused = r#"{"code":21701,"message":"invalid order base amount"}"#;
-    let mut plain_index = None;
+    let mut all = out.clone();
+    let mut plain_indexes = Vec::new();
+    let mut nonce_refused = false;
     let mut at = NOW + 2.0;
     let error = loop {
-        out.extend(advance(&mut e, &mut t, at));
+        let fired = advance(&mut e, &mut t, at);
+        all.extend(fired.iter().cloned());
+        out.extend(fired);
         if let Some(Notice::CommandFailed { error, .. }) = terminals(&out, 7).into_iter().next() {
             break error;
         }
         if let Some(nonce) = find(&out, "nextNonce") {
-            reply_at(&mut e, at, &nonce, 200, r#"{"code":200,"nonce":20}"#);
+            if nonce_refused {
+                reply_at(
+                    &mut e,
+                    at,
+                    &nonce,
+                    500,
+                    r#"{"code":500,"message":"unavailable"}"#,
+                );
+            } else {
+                reply_at(&mut e, at, &nonce, 200, r#"{"code":200,"nonce":20}"#);
+            }
         } else if let Some(send) = find(&out, "sendTx") {
-            plain_index = Some(wire(&send)["ClientOrderIndex"].to_string());
-            reply_at(&mut e, at, &send, 400, refused);
+            plain_indexes.push(wire(&send)["ClientOrderIndex"].to_string());
+            let (status, body) = match after {
+                After::Refused => (
+                    400,
+                    r#"{"code":21701,"message":"invalid order base amount"}"#,
+                ),
+                After::NonceRefusedThenReadFails => {
+                    nonce_refused = true;
+                    (400, r#"{"code":21104,"message":"invalid nonce"}"#)
+                }
+                After::NonceRefusedThenUnknown if plain_indexes.len() == 1 => {
+                    (400, r#"{"code":21104,"message":"invalid nonce"}"#)
+                }
+                After::NonceRefusedThenUnknown => (400, r#"{"code":23000,"message":"busy"}"#),
+                After::Unavailable => (503, r#"{"code":500,"message":"unavailable"}"#),
+            };
+            reply_at(&mut e, at, &send, status, body);
         }
         out = drain_at(&mut e, &mut t, at);
+        all.extend(out.iter().cloned());
         at += 50.0;
         assert!(at < NOW + BOUND, "no terminal: {out:?}");
     };
-    assert_eq!(count(&out, "sendTx"), 0, "nothing is resent");
-    (
+    all.extend(advance(&mut e, &mut t, at + BOUND * 2.0));
+    plain_indexes.dedup();
+    assert_eq!(
+        plain_indexes.len(),
+        1,
+        "one separate placement: {plain_indexes:?}"
+    );
+    let plain_sends = count(&all, "sendTx");
+    let placed_telemetry = all
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => event
+                .fields
+                .iter()
+                .find(|(k, _)| *k == "placedOrderIds")
+                .map(|(_, v)| {
+                    v.as_str()
+                        .unwrap()
+                        .split(',')
+                        .filter(|id| !id.is_empty())
+                        .map(String::from)
+                        .collect::<Vec<_>>()
+                }),
+            _ => None,
+        })
+        .reduce(|_, latest| latest)
+        .unwrap_or_default();
+    Ending {
         legs,
-        plain_index.expect("the separate placement was sent"),
+        plain: plain_indexes.remove(0),
+        plain_sends,
         error,
-    )
+        placed_telemetry,
+    }
 }
 
 /// TEAL-913: a refusal after an acknowledged group whose legs the stream has not
-/// proved is Unknown, listing those legs as unknown, never as previously placed.
+/// proved is Unknown, listing exactly those legs as unknown and the proved one as
+/// placed; the refused order is neither, and is never resent.
 #[test]
 fn a_refusal_after_an_unproven_acknowledged_group_is_unknown_with_its_legs() {
-    let (legs, plain, error) = group_then_refused_placement(1);
-    assert_eq!(error.outcome, Some(Outcome::Unknown), "{}", error.message);
-    let (_, unknown) = error
-        .message
-        .split_once("unknown order indexes: ")
-        .expect("unknown legs listed");
-    let unknown = unknown.split(';').next().unwrap();
-    assert!(
-        !unknown.contains(legs[0].as_str()),
-        "the proved leg is placed: {}",
-        error.message
-    );
-    for leg in &legs[1..] {
-        assert!(unknown.contains(leg.as_str()), "{}", error.message);
+    for after in [After::Refused, After::NonceRefusedThenReadFails] {
+        let end = group_then_separate_placement(1, after);
+        let message = &end.error.message;
+        assert_eq!(end.error.outcome, Some(Outcome::Unknown), "{message}");
+        assert_eq!(unknown_listed(&end.error), end.legs[1..], "{message}");
+        assert_eq!(placed_listed(&end.error), end.legs[..1], "{message}");
+        assert!(!message.contains(end.plain.as_str()), "{message}");
+        assert_eq!(end.plain_sends, 1, "the separate placement is sent once");
     }
-    assert!(
-        !unknown.contains(plain.as_str()),
-        "the refused order is not unknown: {}",
-        error.message
-    );
 }
 
 /// Control: once every group leg is proved, the same refusal stays partial.
 #[test]
 fn a_refusal_after_a_fully_proven_group_stays_partial() {
-    let (_, _, error) = group_then_refused_placement(3);
-    assert_eq!(error.outcome, None, "{}", error.message);
-    assert!(
-        !error.message.contains("unknown order indexes"),
+    for after in [After::Refused, After::NonceRefusedThenReadFails] {
+        let end = group_then_separate_placement(3, after);
+        assert_eq!(end.error.outcome, None, "{}", end.error.message);
+        assert!(
+            unknown_listed(&end.error).is_empty(),
+            "{}",
+            end.error.message
+        );
+        assert_eq!(end.plain_sends, 1, "the separate placement is sent once");
+    }
+}
+
+/// A fresh-nonce resend is a new transaction: once its reply proves nothing, the
+/// earlier refusal no longer clears the order, which is unknown with the legs.
+#[test]
+fn an_unknown_resend_after_a_nonce_refusal_lists_the_order_unknown() {
+    let end = group_then_separate_placement(1, After::NonceRefusedThenUnknown);
+    let message = &end.error.message;
+    assert_eq!(end.error.outcome, Some(Outcome::Unknown), "{message}");
+    let mut unknown = end.legs[1..].to_vec();
+    unknown.push(end.plain.clone());
+    assert_eq!(unknown_listed(&end.error), unknown, "{message}");
+    assert_eq!(placed_listed(&end.error), end.legs[..1], "{message}");
+    assert_eq!(end.plain_sends, 2, "one fresh-nonce resend, never a third");
+}
+
+/// An engine-sealed 503 never reaches the venue's terminal: the staged words
+/// still list the unproven legs and the submission as unknown, and telemetry
+/// reports only the proved leg as placed.
+#[test]
+fn an_engine_sealed_503_after_an_unproven_group_lists_its_legs_unknown() {
+    let end = group_then_separate_placement(1, After::Unavailable);
+    let message = &end.error.message;
+    assert_eq!(end.error.outcome, Some(Outcome::Unknown), "{message}");
+    let mut unknown = end.legs[1..].to_vec();
+    unknown.push(end.plain.clone());
+    assert_eq!(unknown_listed(&end.error), unknown, "{message}");
+    assert_eq!(placed_listed(&end.error), end.legs[..1], "{message}");
+    assert_eq!(end.placed_telemetry, end.legs[..1], "{message}");
+    assert_eq!(end.plain_sends, 1, "an uncertain placement is never resent");
+
+    let proven = group_then_separate_placement(3, After::Unavailable);
+    assert_eq!(
+        unknown_listed(&proven.error),
+        std::slice::from_ref(&proven.plain),
         "{}",
-        error.message
+        proven.error.message
+    );
+    assert_eq!(
+        proven.placed_telemetry, proven.legs,
+        "{}",
+        proven.error.message
     );
 }
 

@@ -20,6 +20,9 @@ stop-after-UNKNOWN parity exception; uncertain placements are never replayed.
 Acknowledged group legs remain uncertain until individually observed, including
 when a later write fails: that failure is Unknown and lists the unproven legs as
 unknown, while a definitively refused later order is listed as neither (TEAL-913).
+A submission made while legs are unproven stages the same words, so an
+engine-sealed 5xx or timeout lists them too; the Unknown telemetry hook drops
+those staged unknown indexes from its placed ids.
 
 Protective edits use a genuine MARK receipt no older than five seconds. Missing
 or stale proof triggers one unsigned target-market orderBookDetails read under
