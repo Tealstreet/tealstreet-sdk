@@ -330,6 +330,20 @@ impl AutoStopState {
         }
     }
 
+    /// The stored frozen max loss changed (`trade.enforcedRiskAutoStopFrozen`): replaced whole.
+    pub fn set_frozen_max_loss(&mut self, frozen: &Value) {
+        self.frozen = if frozen.is_object() {
+            frozen.clone()
+        } else {
+            Value::Object(Map::new())
+        };
+    }
+
+    /// The stored exclusions changed (`trade.enforcedRiskAutoStopExcluded`, TEAL-600): replaced whole.
+    pub fn set_auto_stop_excluded(&mut self, excluded: &Value) {
+        self.excluded = read_auto_stop_excluded(excluded);
+    }
+
     /// The settings' ownership record changed (a profile load): page memory still merges over it.
     pub fn set_stored_owned(&mut self, value: &Value) {
         self.stored = read_auto_stop_owned(value);
