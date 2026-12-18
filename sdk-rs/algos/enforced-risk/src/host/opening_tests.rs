@@ -946,6 +946,47 @@ fn host_words_a_floor_no_fit() {
     assert_eq!(message, &messages::auto_no_fit_distance(50.0));
 }
 
+// Codex review of #4414 (CX-F4): a 74% floor that rounds to no price, beside the trader's Full stop
+// at 1 where the position alone loses 4 of 3.5: the core names the floor on its own book, but no
+// nearer stop helps on the real one, so the no-fit keeps its own words
+#[test]
+fn a_traders_full_stop_keeps_the_no_fit_generic_where_the_floor_rounds_away() {
+    let mut book = with_floor(
+        core_book(
+            vec![open_position(PositionSide::Long, 2.0, 3.0)],
+            vec![crate::host::fixtures::full("f", 1.0)],
+        ),
+        74.0,
+    );
+    book.ctx.market.precision = Precision {
+        amount: 1.0,
+        price: 1.0,
+    };
+    book.ctx.market.taker_fee = Some(0.0);
+    book.reference_price = Some(3.0);
+    book.lot_step = Some(1.0);
+    let AccountPolicy::Enforced(policy) = &mut book.policy else {
+        panic!("expected an enforced policy");
+    };
+    policy.max_loss = MaxLoss::Amount { value: 3.5 };
+    policy.buffer_bps = 0.0;
+    let decision = decide_enforced_risk_opening(
+        &state(),
+        &book,
+        &market_buy(3.0, 1.0),
+        GateMode::Cap,
+        true,
+        options(),
+        &[],
+        T0,
+    );
+    let OpeningDecision::Refuse { reason, message } = &decision else {
+        panic!("expected a final no-fit: {decision:?}");
+    };
+    assert_eq!(*reason, AutoStopRefusalReason::NoFit);
+    assert_eq!(message, &messages::auto_no_fit());
+}
+
 #[test]
 fn configured_floor_rounds_away_from_market_on_both_sides() {
     for (side, expected) in [

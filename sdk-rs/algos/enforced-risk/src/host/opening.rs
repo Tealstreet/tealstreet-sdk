@@ -235,9 +235,13 @@ pub fn decide_enforced_risk_opening(
                 if none.reason == AutoStopNoneReason::Flat && !candidate.legs.is_empty() => {}
             AutoStopOpening::None(none) => {
                 let reason = AutoStopRefusalReason::from(none.reason);
-                // a `noFit` the minimum stop distance alone caused names it (TEAL-844)
+                // a `noFit` the minimum stop distance alone caused names it (TEAL-844), where the
+                // smallest add fits nearer on the real book too (Codex review of #4414, CX-F4)
                 let message = match none.min_stop_distance_percent {
-                    Some(percent) if reason == AutoStopRefusalReason::NoFit => {
+                    Some(percent)
+                        if reason == AutoStopRefusalReason::NoFit
+                            && smallest_fits_nearer(state, book, candidate, side, account, now) =>
+                    {
                         messages::auto_no_fit_distance(percent)
                     }
                     _ => auto_stop_refusal(reason, symbol, side),
