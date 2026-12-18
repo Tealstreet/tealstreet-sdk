@@ -1971,7 +1971,7 @@ A retry with different values returns `attempt-mismatch`, even if a legacy
 operator request has strengthened the latch's effective protection. A token the box no longer holds
 (consumed, cleared by another latch, or never issued) returns
 `stale-start-token` if no latch can be replayed. A protected start refused with
-`delegated-resident` or `live-socket` installs nothing and keeps the token for a
-retry. A different boot returns
+`delegated-resident` or `live-socket` installs no latch and spends the token
+under the user lock. Any delayed or retried start with that token is stale. A different boot returns
 `source-restarted`. Losing the original latch or source incarnation requires
 reconciling the pending move before starting a new attempt.
