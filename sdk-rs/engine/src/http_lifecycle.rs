@@ -2445,6 +2445,7 @@ impl<V: Venue> Engine<V> {
             return Err(Error::Revoked);
         }
         // Held across the veto, admission and release, so no revocation lands mid-claim.
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::let_unit_value))]
         let _authority = match managed.validate_send_guarded(
             &self.io.core.request_contexts,
             now,
