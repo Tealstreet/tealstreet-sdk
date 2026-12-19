@@ -3073,14 +3073,10 @@ impl BitunixFutures {
     ) -> Result<(), Option<VenueError>> {
         const UNCONFIRMED: &str =
             "Bitunix acknowledged the cancellation request but didn’t confirm the cancellation";
-        #[derive(Deserialize)]
-        struct Body<'a> {
-            #[serde(borrow)]
-            symbol: Str<'a>,
-        }
-        let symbol = serde_json::from_str::<Body<'_>>(&request.step.body)
-            .ok()
-            .map(|body| body.symbol.to_string())
+        let symbol = ids
+            .iter()
+            .find_map(|id| cx.store.order(id))
+            .map(|row| row.symbol.clone())
             .filter(|symbol| !symbol.is_empty());
         let (Some(symbol), Some(live)) = (symbol, self.trading.live.get(&request.command)) else {
             return self.unproven_cancel(cx, request, UNCONFIRMED);
@@ -3128,30 +3124,28 @@ impl BitunixFutures {
         else {
             return;
         };
+        // Rows reuse the shared list and order-row decoders; one unreadable row proves nothing.
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct History<'a> {
             #[serde(borrow)]
-            order_list: Vec<HistoryRow<'a>>,
+            order_list: &'a serde_json::value::RawValue,
         }
-        #[derive(Deserialize)]
-        struct HistoryRow<'a> {
-            #[serde(borrow, deserialize_with = "crate::wire::text")]
-            id: Str<'a>,
-            #[serde(borrow)]
-            symbol: Str<'a>,
-            #[serde(borrow)]
-            status: Str<'a>,
-        }
-        let canceled = error::response_data(&response, false)
+        let rows: Option<Vec<_>> = error::response_data(&response, false)
             .ok()
             .and_then(|data| serde_json::from_str::<History<'_>>(data).ok())
-            .is_some_and(|history| {
-                let mut rows = history.order_list.iter().filter(|row| row.id == order_id);
-                rows.next()
-                    .is_some_and(|row| row.symbol == symbol.as_str() && row.status == "CANCELED")
-                    && rows.next().is_none()
+            .and_then(|history| ack_rows(history.order_list).ok())
+            .and_then(|rows| {
+                rows.iter()
+                    .map(|raw| serde_json::from_str::<crate::wire::OrderRow<'_>>(raw.get()).ok())
+                    .collect()
             });
+        let canceled = rows.is_some_and(|rows| {
+            let mut rows = rows.iter().filter(|row| row.order_id == order_id.as_str());
+            rows.next()
+                .is_some_and(|row| row.symbol == symbol.as_str() && row.order_status == "CANCELED")
+                && rows.next().is_none()
+        });
         let Some(live) = self.trading.live.get_mut(&command) else {
             return;
         };

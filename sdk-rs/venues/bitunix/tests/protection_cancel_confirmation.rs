@@ -99,15 +99,21 @@ fn assert_unknown(e: &mut TestEngine, command: u32, ids: &[String]) {
 
 #[test]
 fn raw_receipt_then_canceled_history_row_proves_the_cancel() {
-    let (mut e, ids, cancel) = cancel_stop(1);
-    reply(&mut e, cancel.id, RAW_RECEIPT);
-    let read = history_read(&mut e).expect("one TP/SL history read");
-    assert!(read.url.contains("symbol=BTCUSDT"), "{}", read.url);
-    reply(&mut e, read.id, &history(STOP, "BTCUSDT", "CANCELED"));
-    let (result, _) = outcome(&mut e, 1);
-    assert!(result.is_ok(), "{result:?}");
-    for id in &ids {
-        assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+    // The documented receipt omits `clientId`; the live one carries it as null.
+    for receipt in [
+        RAW_RECEIPT,
+        r#"{"code":0,"data":{"orderId":"4810970689340136311"},"msg":"Success"}"#,
+    ] {
+        let (mut e, ids, cancel) = cancel_stop(1);
+        reply(&mut e, cancel.id, receipt);
+        let read = history_read(&mut e).expect("one TP/SL history read");
+        assert!(read.url.contains("symbol=BTCUSDT"), "{}", read.url);
+        reply(&mut e, read.id, &history(STOP, "BTCUSDT", "CANCELED"));
+        let (result, _) = outcome(&mut e, 1);
+        assert!(result.is_ok(), "{receipt}: {result:?}");
+        for id in &ids {
+            assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+        }
     }
 }
 
@@ -121,11 +127,13 @@ fn history_without_a_canceled_exact_row_stays_unknown() {
         history(STOP, "BTCUSDT", "NEW"),
         history(STOP, "BTCUSDT", "TRIGGERED"),
         history(STOP, "BTCUSDT", "canceled"),
-        // Two rows for one ID contradict each other.
+        // Two rows for one ID are ambiguous, even when both read CANCELED.
         history(STOP, "BTCUSDT", "CANCELED").replace(
             r#""orderList":[{"#,
-            &format!(r#""orderList":[{{"id":"{STOP}","symbol":"BTCUSDT","status":"NEW"}},{{"#),
+            &format!(r#""orderList":[{{"id":"{STOP}","symbol":"BTCUSDT","status":"CANCELED"}},{{"#),
         ),
+        // One unreadable row proves nothing.
+        history(STOP, "BTCUSDT", "CANCELED").replace(r#""orderList":["#, r#""orderList":[7,"#),
         r#"{"code":10001,"msg":"Network error"}"#.to_owned(),
         r#"{"code":0,"data":[],"msg":"Success"}"#.to_owned(),
         "not json".to_owned(),

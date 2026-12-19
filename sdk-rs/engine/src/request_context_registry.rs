@@ -2182,12 +2182,13 @@ impl<P> Cx<'_, P> {
         &mut self,
         context: &Context,
     ) -> Result<crate::request_context::PendingPlacement, Error> {
-        let attempt = self.pending_write(context, |intent| {
-            matches!(
-                intent,
-                crate::classify::Intent::Place | crate::classify::Intent::Amend
-            )
-        })?;
+        let attempt = self.pending_write(
+            context,
+            &[
+                crate::classify::Intent::Place,
+                crate::classify::Intent::Amend,
+            ],
+        )?;
         Ok(crate::request_context::PendingPlacement {
             context: context.clone(),
             attempt,
@@ -2201,8 +2202,7 @@ impl<P> Cx<'_, P> {
         &mut self,
         context: &Context,
     ) -> Result<crate::request_context::PendingCancel, Error> {
-        let attempt =
-            self.pending_write(context, |intent| intent == crate::classify::Intent::Cancel)?;
+        let attempt = self.pending_write(context, &[crate::classify::Intent::Cancel])?;
         Ok(crate::request_context::PendingCancel {
             context: context.clone(),
             attempt,
@@ -2212,11 +2212,11 @@ impl<P> Cx<'_, P> {
     fn pending_write(
         &mut self,
         context: &Context,
-        allowed: impl FnOnce(crate::classify::Intent) -> bool,
+        allowed: &[crate::classify::Intent],
     ) -> Result<RequestId, Error> {
         let core = self.core();
         let delivery = core.current_write_delivery(context)?;
-        if !allowed(core.write_intent(context)?) {
+        if !allowed.contains(&core.write_intent(context)?) {
             return Err(Error::Invalid);
         }
         let request = delivery.attempt.request;
