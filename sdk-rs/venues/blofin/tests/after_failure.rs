@@ -357,6 +357,47 @@ fn a_skipped_put_back_is_named_unsent_when_a_later_chunk_is_refused() {
     assert!(!message.contains("BloFin refused the orders"), "{message}");
 }
 
+#[test]
+fn a_skipped_put_back_keeps_an_earlier_chunks_refusal_in_the_message() {
+    // TEAL-892: the ending gives every refusal's reason, not only the skipped put-back's.
+    let mut h = setup(5);
+    let rows: Vec<_> = (100..111).map(|id| {
+        let mut row = json!({"instId":"BTC-USDT","tpslId":id.to_string(),"side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","state":"live"});
+        if id == 110 {
+            row["slTriggerPrice"] = json!("55000");
+            row["slOrderPrice"] = json!("-1");
+            row["slTriggerPriceType"] = json!("mark");
+        }
+        row
+    }).collect();
+    h.ws(&json!({"arg":{"channel":"orders-algo"},"data":rows}).to_string());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: (100..111).map(|id| format!("{id}__take_profit")).collect(),
+        }),
+    );
+    h.collect();
+    let rows: Vec<_> = (100..110)
+        .map(|id| json!({"tpslId":id.to_string(),"code":if id == 100 {"102014"} else {"0"},"msg":"first reason"}))
+        .collect();
+    h.reply("cancel-tpsl", &json!({"code":"0","data":rows}).to_string());
+    pause(&mut h, 1000);
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"110","code":"102014","msg":"second reason"}]}"#,
+    );
+    assert_eq!(writes(&h), ["cancel-tpsl", "cancel-tpsl"]);
+    assert_eq!(h.failures.len(), 1);
+    let message = &h.failures[0].message;
+    assert!(message.contains("first reason"), "{message}");
+    assert!(
+        message.contains("BloFin didn’t cancel TP/SL order 110 (second reason)"),
+        "{message}"
+    );
+}
+
 fn seed_trigger(h: &mut Harness, reference: &str) {
     h.ws(&json!({"arg":{"channel":"orders-algo"},"data":[{
         "instId":"BTC-USDT","algoId":"500","orderType":"trigger","side":"buy",

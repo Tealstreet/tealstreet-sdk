@@ -199,6 +199,11 @@ unknown and definite terminals and the preflight terminal all use it;
 `every_terminal_names_each_failed_and_unsent_order` checks it over each fault at each
 request attempt, against the terminal's journal.
 
+Cancelling one leg of a TP/SL order puts its other leg back as a new order. When BloFin
+definitely refuses that order's cancel row, even under envelope `0`, the order still rests,
+so its put-back is dropped, settled `NotSent`, and the command fails (TEAL-892). Put-backs
+for confirmed rows still go. An unknown row is not a refusal: it halts the job as unknown.
+
 This fencing and ordering keep a two-part invariant against the master it replaced
 (TEAL-868): every request is one master plans and sends on its success path for the
 same plan, with the same body; and the position is never left with fewer protective

@@ -3710,6 +3710,10 @@ impl Blofin {
             let error = VenueError::new(format!("{refused} Check Open Orders."));
             return self.end(cx, active, current, error);
         }
+        if let Some(words) = active.job.put_back_skipped.take() {
+            let error = VenueError::new(words).partial_ids(&active.job.ids);
+            return self.end(cx, active, current, error);
+        }
         self.cleanup_job(cx, &active.job);
         let plan = active.plan.as_ref().expect("a job with calls has a Plan");
         if let Some((slot, context)) = current {
@@ -3723,14 +3727,6 @@ impl Blofin {
                 ),
                 "Plan call seal stranded"
             );
-        }
-        if let Some(words) = active.job.put_back_skipped.take() {
-            let mut error = VenueError::new(words).partial_ids(&active.job.ids);
-            error.presents = true;
-            let error = active.job.failure(cx, error);
-            let failed = cx.fail_plan(plan, error);
-            debug_assert!(failed.is_ok(), "Plan terminal stranded");
-            return self.next_job(cx);
         }
         if active.job.restoring {
             let what = active
