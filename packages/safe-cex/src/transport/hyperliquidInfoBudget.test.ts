@@ -10,6 +10,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nativeTransport } from '@tealstreet/safe-cex-wasm/host';
 import { hyperliquidInfoBudgetKey, hyperliquidInfoWeight } from './hyperliquidInfoBudget';
 
+// These tests run on simulated time, so the limit only has to catch a hang. A busy CI machine took
+// the longest past the default 5 s, and a timed-out test then kept moving the next one's clock (TEAL-932).
+vi.setConfig({ testTimeout: 30_000 });
+
 const ORIGIN = 'https://api.hyperliquid.xyz';
 const ORDERS = JSON.stringify({ type: 'frontendOpenOrders', user: 'local-only' });
 const signal = () => new AbortController().signal;
