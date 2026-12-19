@@ -134,6 +134,12 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .route(
+            "/proof/automation/dispatch",
+            post(automation_dispatch).with_state(proof.clone()).layer(
+                axum::extract::DefaultBodyLimit::max(crate::automation::BODY_MAX),
+            ),
+        )
+        .route(
             "/lease/router-heartbeat",
             post(router_heartbeat)
                 .with_state(proof)
@@ -487,6 +493,43 @@ async fn live_activity_algos(
     }
     let answer = crate::live_algos::read(proof.registry.clone(), request.user_id).await;
     let mut response = axum::Json(answer).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The router DO's signed automation dispatch (REALTIME_EVENTS_v1 §13.2b, TEAL-656). Access
+/// alone is not enough: the envelope must carry the router's own Ed25519 signature. The work
+/// runs to completion even if the router's fetch disconnects.
+async fn automation_dispatch(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let registry = proof.registry.clone();
+    let task = tokio::spawn(async move {
+        crate::automation::run(
+            registry,
+            crate::automation::dispatch_key(),
+            &body,
+            crate::accounts::now_ms(),
+        )
+        .await
+    });
+    let (status, answer) = match task.await {
+        Ok(answered) => answered,
+        Err(_) => (500, serde_json::json!({"reason": "unknown"})),
+    };
+    let mut response = (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        axum::Json(answer),
+    )
+        .into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

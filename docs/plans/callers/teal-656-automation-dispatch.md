@@ -1,0 +1,104 @@
+# Box automation dispatch (TEAL-656, checkbox 3)
+
+`POST /proof/automation/dispatch` on every exchange box runs one trigger action on an
+existing DELEGATED resident. It is the box half of REALTIME_EVENTS_v1 §13.2b. The router's
+front door, index DO and ledger keyspace (checkbox 4, NX) are its only caller.
+
+## Request
+
+Access-checked like every `/proof/*` route. Access alone is not enough: the body is
+
+```json
+{ "envelope": "<base64 of the envelope JSON bytes>", "signature": "<base64 Ed25519 signature>" }
+```
+
+The router Worker signs `tealstreet/automation-dispatch/v1\0 || envelope bytes` with a key only
+it holds. Boxes hold the public half in `TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_KEY` (base64,
+32 bytes). Without a valid key the route answers 503 `unavailable`. Body limit 16 KiB.
+
+The envelope (closed: an unknown field is refused):
+
+| Field           | Meaning                                                                          |
+| --------------- | -------------------------------------------------------------------------------- |
+| `v`             | `1`                                                                              |
+| `owner`         | The user id                                                                      |
+| `accountDigest` | The account join id (`account-signing-mode`'s `accountDigest`), 64 hex           |
+| `triggerId`     | The DO's trigger id                                                              |
+| `automationId`  | The automation's id                                                              |
+| `source`        | `webhook`, `alert` or `study`                                                    |
+| `intentId`      | The UUIDv7 the DO minted and claimed just before this dispatch                   |
+| `fingerprint`   | `sha256(tealstreet/automation-action/v1\0 + canonical({action, intentId}))`, hex |
+| `limits`        | `{ maxOrderUsd?: number, symbols?: string[] }` (resolved markets)                |
+| `riskRevision`  | The DO's newest risk-policy revision (§14)                                       |
+| `expiresAtMs`   | At most 10 s after the box's clock                                               |
+| `action`        | One `cli-core` `ClassifiedOrderAction`, or a chase start (below)                 |
+
+The canonical form is the delegated order fingerprint's (`order_contract::canonical_value`):
+sorted ASCII keys, ECMAScript number text, `-0` as `0`. The intent follows the socket's rules:
+at most 10 s old and 5 s ahead.
+
+`action` is exactly what `classifyOrderCommand` returns per segment: `order` (`side`, `symbol`
+as written, `size`, `entry`, `reduceOnly`, `postOnly`, optional `stopLoss`/`takeProfit`) and
+`close` (`target`, optional `size`). `sdk-rs/hosts/server/tests/data/automation-dispatch-v1.json`
+holds the classifier's output for every TEAL-566 example; a cli-core test keeps it current and a
+Rust test runs each one. A chase start is `{ "kind": "chase", side, symbol, size, reduceOnly,
+maxAttempts }`; the classifier carries none yet.
+
+## Failures without a receipt
+
+`400 {reason: "invalidEnvelope"}`, `403 {reason: "badSignature" | "expired" |
+"fingerprintDiffers"}` and `503 {reason: "unavailable"}`. Nothing ran. The DO settles the
+intent not-sent.
+
+## Receipt (200)
+
+```json
+{ "intentId", "triggerId", "outcome": "placed" | "applied" | "started" | "refused" | "unknown",
+  "venueOrderId", "clientOrderId", "jobId", "symbolInput", "market": { "symbol", "step" } | null,
+  "error": { "message", "outcome", "reason"?, "revision"? } | null, "orders"? }
+```
+
+- `symbolInput` is the symbol token as written, `market` what the resident resolved
+  (`exact`, `tradingView`, `canonical` or `baseQuote`), `null` on `noMarket` or a global close.
+- One order's receipt is built by the socket's own builder (`intent_receipt`, split from
+  `settle_intent`), so `placed`, `refused` and `unknown` mean what they mean on the socket.
+- `close longs` / `shorts` / `all` and a symbol close are one action: one reduce-only market
+  order per position under the one intent. `applied` when every order placed, `refused` when
+  none was sent, else `unknown`; `orders` lists each. A close with nothing to close is
+  `applied` with `orders: []`.
+- A chase is `started` with its `jobId` once the resident created the job. The DO still records
+  the intent unknown, as it does every algo dispatch.
+
+Refusals carry `error.outcome: "notSent"` and a closed `error.reason`: `noSession` (no DELEGATED
+resident for the owner), `accountNotFound` (residents, none with that digest), `noMarket`,
+`symbolNotAllowed`, `overSizeCap`, `sizeUnavailable`, `invalidSize`, `invalidPrice`,
+`noPosition`, `ambiguousClose`, `notLoaded`, `riskPolicyStale` (with `revision`, the DO's),
+`enforcedRiskOn`, `draining`, `fenced`, `busy`, `unavailable`.
+
+## What the resident checks, in order
+
+1. The box is not draining; the owner has a DELEGATED resident; one has the digest; the venue
+   has the DELEGATED write capability; the router lease has not fenced it.
+2. Market (§13.7, `safe-cex-symbols`), then the allowlist, then the size: every CLI form (`$N`,
+   `N$`, `N%`, `N%bal`, `N%pos`) converted as `parseSizeAndConvertIfUsd` converts it,
+   `baseToNativeContracts` included, rounded as `roundParsedSize`. A limit converts at its own
+   price, `best` and a chase at the side's best price, a market order at the last price.
+3. The size cap, on the rounded order's USD notional (inverse: contracts × contract size). It
+   refuses; it never shrinks.
+4. The enforced-risk interim (§14), for openings only: reduce-only orders and closes pass. A
+   missing or older reported revision refuses `riskPolicyStale`; enforced risk on refuses
+   `enforcedRiskOn`.
+
+**Interim placeholder.** The resident's reported policy comes from TEAL-656 checkbox 1 (SDK
+#4425, `Running::automation_risk_policy`). Until that lands, `reported_risk_policy` returns
+none, so every automated opening refuses `riskPolicyStale`; closes and reduce-only orders run.
+
+## Obligations
+
+- **NX router (checkbox 4):** sign every dispatch as above, compute the fingerprint with the
+  same canonical form (a parity test against this route's `fingerprint`), send outside
+  `exclusive()` with a 60 s deadline, and treat a non-200 as not sent. Provision
+  `TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_KEY` on every box before the front door opens.
+- **Not here yet:** counting a running dispatch as signing work for a resident transfer's seal
+  (`RESIDENT_TRANSFER_v1` §4) waits for that protocol; the route already runs to completion when
+  the router's fetch disconnects.
