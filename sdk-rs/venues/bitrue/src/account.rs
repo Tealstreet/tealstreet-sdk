@@ -909,7 +909,21 @@ impl Bitrue {
         }
         self.account.supervisor.opened(cx);
         self.refresh_account(cx);
-        self.refresh_orders(cx, vec![]);
+        // One market per read, so a whole pass is slow: markets with a position come first.
+        let held = |symbol: &str| {
+            cx.store
+                .positions()
+                .iter()
+                .any(|p| p.symbol == symbol && p.contracts != 0.0)
+        };
+        let mut symbols: Vec<String> = cx
+            .store
+            .markets()
+            .iter()
+            .map(|m| m.symbol.clone())
+            .collect();
+        symbols.sort_by_key(|symbol| !held(symbol));
+        self.refresh_orders(cx, symbols);
         true
     }
     pub(crate) fn account_close(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId) -> bool {
