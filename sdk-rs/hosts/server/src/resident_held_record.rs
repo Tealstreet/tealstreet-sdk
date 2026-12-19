@@ -123,8 +123,9 @@ fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
     }
     if entry.held {
         // two placements may rest: no id of either proves the side free, so it waits for a side
-        // with no live stop at all
+        // with no live stop at all. Nor does a fill of the old one.
         own.ids.clear();
+        own.filled = false;
         own.restored = Some(entry.at);
     } else {
         own.restored.get_or_insert(held_at);
@@ -206,7 +207,7 @@ impl HeldSides {
     /// Merges a delivered ownership record's holds of `account` into the box's, then holds each
     /// side it records held that this box does not. The box's own later release wins, so a record
     /// saved before one never revives it. A side this box already holds stays held (`join`).
-    /// Returns whether it restored a hold with no ids.
+    /// Returns whether it left a side newly held with no ids, for the caller to report.
     pub(super) fn restore(&mut self, owned: &Value, account: &str, now: f64) -> bool {
         let mut incoming: Vec<(Side, Entry)> = owned["holds"][account]
             .as_object()
@@ -226,7 +227,9 @@ impl HeldSides {
             }
             if let Some(own) = self.sides.get_mut(&key) {
                 let held_at = known.map_or(entry.at, |known| known.at);
+                let correlated = !own.ids.is_empty();
                 self.changes += u64::from(join(own, &mut entry, held_at));
+                idless |= correlated && own.ids.is_empty();
                 self.record.insert(side, entry);
                 continue;
             }
@@ -477,9 +480,15 @@ mod tests {
         for own in [&["old"][..], &[]] {
             let mut sides = HeldSides::default();
             held(&mut sides, "BTCUSDT", own, 1_000.0);
+            sides.values_mut().for_each(|hold| hold.filled = true);
             let changes = sides.changes();
-            sides.restore(&other_box(3_000.0, true, &["new"]), "main", NOW);
+            let idless = sides.restore(&other_box(3_000.0, true, &["new"]), "main", NOW);
+            assert_eq!(idless, !own.is_empty(), "reported once it loses its ids");
             assert!(sides[&key].ids.is_empty(), "{own:?}");
+            assert!(
+                !sides[&key].filled,
+                "the old placement's fill proves nothing now"
+            );
             assert_eq!(sides[&key].restored, Some(3_000.0));
             assert!(sides.changes() > changes, "clients hear it");
             let saved = sides.record("main").unwrap();
