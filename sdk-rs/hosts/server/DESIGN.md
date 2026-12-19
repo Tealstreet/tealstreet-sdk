@@ -666,26 +666,29 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
     `userId`, `user_tag`, account keys, routing or resume ownership. Browser init
     fields and query parameters cannot set it. Existing account labels retain
     their build-time value; the session-start line maps each fresh token's handle.
-  - Optional `builderFeeExempt` (TEAL-571), present only as `true` for users on
-    NX's allowlist. Only JSON `true` exempts; any other value keeps the fee
-    without refusing the token. A session whose token carries it marks its socket
-    (`BuilderFeeExemptSocket`), and every private account that socket builds, COSIGNED
-    or DELEGATED, gets the engine's one `builderFeeExempt` switch. Init fields can
-    never set it: `InitPayload` has no such field, `engine_options` copies an
-    allowlist, and the build fingerprint does not include it.
-  - Optional `blofinBrokerId` (TEAL-634): the BloFin BrokerID NX resolves from the
+  - Optional `builderFeeExempt` (TEAL-571) carries a confirmed boolean from NX.
+    The verified socket policy supplies the engine's exemption switch. Init fields
+    cannot set it and the client settings fingerprint omits it.
+  - A newer confirmed change rebuilds a private resident through normal admission
+    and reports stopped algos. Resting venue orders stay at the venue. COSIGNED
+    and DELEGATED resume skip residents with a changed confirmed policy.
+  - An omitted or malformed answer keeps a resident's current policy and defaults
+    to fees on when there is no resident, and is logged. `iat` is never compared
+    with this host's clock: a box running behind NX would silently charge an
+    opted-out user. A conflicting confirmed policy requires a strictly newer signed
+    `builderFeePolicyRevision` than the running or pending policy. The revision comes from the database
+    observation, so token signing order and same-second signing cannot reorder it.
+  - Optional `blofinBrokerId` (TEAL-634): the BrokerID NX resolves from the
     user's referring affiliate. Only a 1-32 ASCII-alphanumeric string is kept; any
     other value is none, without refusing the token. A session whose token carries it
     marks its socket (`BlofinBrokerSocket`), and every private `blofin` account that
     socket builds, COSIGNED or DELEGATED, gets it as `extra.blofinBrokerId`, which the
-    venue sends as the payload `brokerId` only. Like the exemption, init fields can
-    never set it and the build fingerprint does not include it, and the next bullet's
-    build-time rule applies to it too.
-  - The exemption is taken from the token of the session that builds the account.
-    A shared or resumed account keeps the value it was built with; a token refresh
-    is a reconnect that rejoins the existing account (same fingerprint), so a changed
-    claim applies only after the account is rebuilt (`apply-settings`, or disposal
-    after the resume window and a fresh init).
+    venue sends as the payload `brokerId` only. Init fields can never set it and the
+    build fingerprint does not include it. It is taken from the token of the session
+    that builds the account: a shared or resumed account keeps the value it was built
+    with, and a token refresh rejoins the existing account (same fingerprint), so a
+    changed claim applies only after the account is rebuilt (`apply-settings`, or
+    disposal after the resume window and a fresh init).
   - At `exp + 30s` the socket closes with 1008. That 30s is the same reconnect grace as `PROXY_TOKEN_RECONNECT_GRACE_MS`.
 - **Use of the token:** it is also the per-socket proxy token behind the account's `ProxyTokenProvider` (see Routing). It is never logged.
 - **Private COSIGNED join proof:** fresh connections use the same isolated native
@@ -1571,6 +1574,25 @@ Sessions and resume (same semantics as today):
     accounts also support the staged `msg applySettings` action described above.
 - **Resume alias:** a used `resumeId` stays valid as an alias for 120s, which is `RESUME_ALIAS_MS`.
 - **Grace expiry:** parked accounts are disposed with the reason `no browser for 60s`, recorded in the order audit log. No browser is attached to tell, so when chases or TWAPs were running the registry keeps one notice per (user, account) and sends it as an `error` on that account's next init; it is dropped once delivered or after 24 hours.
+- **Builder-fee stops owe each parked session separately.** A fee retirement claims
+  its stop for every session parked on the retired account while the accounts lock
+  still publishes the successor, so a park that expires or a session that returns
+  before the retired host reports keeps its claim. Each resume ID holds its own
+  stops, one per retirement; a retirement never overwrites another's claim, and
+  one device hearing a stop costs no other device it. A stop is consumed only once
+  the recipient's output accepted every frame. A returning session carries what it
+  could not receive under its own resume ID, and a claim still awaiting the report
+  goes to that session's live output when the report arrives.
+  Claims follow the registry key, not the build fingerprint, since a device parked
+  on DELEGATED may return as COSIGNED. A session whose own init retires the
+  account is told through its joining output, so the park it resumed from claims
+  nothing, however many sockets retry that resume ID. A holder that parks before
+  the retired host reports is owed the stop then; live holders are told under the
+  same lock, so a parking holder is never in neither set. Live holders are told
+  once per socket, however many labels it holds.
+  From the fence the retired engine sends nothing: a manual write on it is refused
+  as `notSent`, and its transport refuses anything already queued, rather than
+  reaching the venue with the old fee policy.
 - **Stop notices name their algo.** Every "Chase on X stopped: …" or "TWAP on X stopped: …" (live, break-glass, SIGTERM, grace expiry, failed signer) is its own `error`, `data: [message, {forceToast: true, algo: {kind: "chase"|"twap", id}}]`, where `id` is the algo's `activeChasers`/`activeTWAPs` row id, so the page dedupes exactly. Errors the page missed still arrive joined in one notice without `algo`.
 
 ## Remote signer (claude-4yjlw0)

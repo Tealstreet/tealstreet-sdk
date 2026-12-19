@@ -484,7 +484,9 @@ async fn order_frames_successful_reverification_drops_previous_deferred_completi
                 .await
                 .unwrap()
                 .unwrap();
-            alice.verification_completed(completion).await.unwrap();
+            Box::pin(alice.verification_completed(completion))
+                .await
+                .unwrap();
             assert!(Arc::ptr_eq(&alice.joined["synthetic-main"].account, &a));
             assert!(
                 alice.joined["synthetic-main"]
@@ -566,7 +568,8 @@ async fn unsupported_init_preserves_live_delegated_receipts_and_pending_completi
             // Keep this init unsupported so the live registration and receipts survive.
             let mut refused = init("weex");
             refused.instance_id = Some("refused".into());
-            session.init(refused).await.unwrap();
+            // Keep the init call's native construction state off this receipt fixture's stack.
+            Box::pin(session.init(refused)).await.unwrap();
             let reply = tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     let text = sent.recv().await.unwrap();
@@ -641,16 +644,17 @@ async fn unsupported_init_preserves_live_delegated_receipts_and_pending_completi
             assert_eq!(completion["d"]["instanceId"], "live");
             assert_eq!(completion["d"]["outcomeSeq"], 3);
             assert_eq!(completion["d"]["outcome"], "unknown");
-            session
-                .handle(
+            Box::pin(
+                session.handle(
                     &json!({"t":"order.cancelQueued","d":{
                         "accountName":"synthetic-main","instanceId":"live","intentId":intent(0),
                         "seq":2,"fingerprint":"a".repeat(64)
                     }})
                     .to_string(),
-                )
-                .await
-                .unwrap();
+                ),
+            )
+            .await
+            .unwrap();
             let receipt = order_frame(&mut sent, "order.outcome").await;
             assert_eq!(receipt["d"]["instanceId"], "live");
             assert_eq!(receipt["d"]["outcomeSeq"], 4);

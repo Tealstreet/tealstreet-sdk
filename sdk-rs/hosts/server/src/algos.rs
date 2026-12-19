@@ -53,6 +53,10 @@ pub enum AlgoInput {
     },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
+    DisposeKeepingOrders {
+        reason: String,
+        stopped: Option<StopNotice>,
+    },
     /// A client delivered the account's risk policy (TEAL-835, §14), for the resident's Auto SL.
     RiskPolicy(Box<crate::resident_auto_stop::Delivery>),
     /// The account is going away: settle algos, then dispose the engine.
@@ -173,12 +177,108 @@ pub struct Running {
     released: OnceLock<crate::accounts::ReleasedTwapGuard>,
     /// Set by an explicit Cosigned choice, with its deadline, before it queues `Dispose`.
     release_marked: Mutex<Option<tokio::time::Instant>>,
+    release_handover: Mutex<ReleaseHandover>,
+    commands_fenced: Mutex<bool>,
+    #[cfg(test)]
+    pub(crate) test_host_abort: OnceLock<tokio::task::AbortHandle>,
+    #[cfg(test)]
+    pub(crate) test_abort_on_fee_disposal: AtomicBool,
+    #[cfg(test)]
+    pub(crate) test_scope_child_dropped: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(crate) test_fee_stop_observed_command_fence: AtomicBool,
+    /// Whether this account's algo host started with a resident Auto SL gate.
+    #[cfg(test)]
+    pub(crate) test_auto_stop_gated: AtomicBool,
     unheard_budget: &'static UnheardBudget,
     /// The newest risk policy revision delivered to the account (TEAL-835), published before
     /// the algo host reads it, so a resident round on an older one yields before its next write.
     risk_revision: std::sync::atomic::AtomicU64,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
+}
+
+/// Retirement state shared by the old host and registry. The fee fence closes
+/// command admission before replacement publication; it does not close the inbox.
+/// The inbox message wakes a running host. Open/closed and accepted/missed sends
+/// do not transfer ownership of final TWAP IDs or the stop callback.
+///
+/// - Pending host: fallback may retire it before startup, with empty final IDs.
+///   Once skipped, the host cannot start, even if its task is polled later.
+/// - Started host: only its final snapshot or exit guard can publish final IDs.
+///   If the feed exits before the fence, the fence uses that saved snapshot.
+///   If it exits after the fence, the host records IDs before waking restores.
+///   Its exit guard aborts the task scope even when the host future is cancelled.
+///   The command fence shares the enqueue lock and precedes stop output on both
+///   paths. Tokio task cancellation may settle later; a child cannot enqueue
+///   new venue work after the fence. Previously admitted work may still settle.
+/// - Stop output can arrive before or after the callback is registered. The
+///   rendezvous delivers once outside the lock. A fee-fenced host leaves venue
+///   orders resting. Either teardown path may claim disposal exactly once.
+#[derive(Default)]
+struct ReleaseHandover {
+    sender: Option<tokio::sync::watch::Sender<()>>,
+    final_ids: Option<Vec<String>>,
+    fee_stop: Option<StopNotice>,
+    final_stop: Option<Kept>,
+    host: AlgoHostLifetime,
+    fee_stop_registered: bool,
+    engine_disposed: bool,
+}
+
+#[derive(Default, PartialEq)]
+enum AlgoHostLifetime {
+    #[default]
+    Pending,
+    Started,
+    Skipped,
+}
+
+struct AlgoHostExit {
+    running: Arc<Running>,
+    handle: Option<AccountHandle>,
+    link: Option<Arc<safe_cex_remote_signer::SignerLink>>,
+    scope: Option<Scope>,
+    final_chases: Option<Box<dyn Fn() -> Vec<ActiveChaser>>>,
+    port: Option<Rc<Port>>,
+    final_twaps: Option<Box<dyn Fn() -> Vec<Value>>>,
+    name: String,
+}
+
+impl Drop for AlgoHostExit {
+    fn drop(&mut self) {
+        self.running.finish_release_without_algo_host();
+        let twaps = self
+            .final_twaps
+            .as_ref()
+            .map(|snapshot| snapshot())
+            .unwrap_or_default();
+        if let Some(scope) = &self.scope {
+            scope.dispose();
+        }
+        self.running.finish_release_handover(&twaps);
+        let chases = self
+            .final_chases
+            .as_ref()
+            .map(|snapshot| snapshot())
+            .unwrap_or_default();
+        let mut kept = fee_stop_output(&chases, &twaps, &AlgoStore::default(), &self.name);
+        if self.running.commands_fenced() {
+            if let Some(port) = &self.port {
+                let (notices, ends) = port.take_unheard_for_dispose();
+                kept.notices.extend(notices);
+                kept.ends.extend(ends);
+            }
+            self.running.clear_work();
+        }
+        self.running.publish_fee_stop(kept);
+        if self.running.commands_fenced()
+            && let Some(handle) = &self.handle
+        {
+            self.running
+                .dispose_fee_engine(handle, self.link.as_deref());
+        }
+    }
 }
 
 impl Running {
@@ -195,6 +295,18 @@ impl Running {
             restores: OnceLock::new(),
             released: OnceLock::new(),
             release_marked: Mutex::new(None),
+            release_handover: Mutex::default(),
+            commands_fenced: Mutex::new(false),
+            #[cfg(test)]
+            test_host_abort: OnceLock::new(),
+            #[cfg(test)]
+            test_abort_on_fee_disposal: AtomicBool::new(false),
+            #[cfg(test)]
+            test_scope_child_dropped: Arc::default(),
+            #[cfg(test)]
+            test_fee_stop_observed_command_fence: AtomicBool::new(false),
+            #[cfg(test)]
+            test_auto_stop_gated: AtomicBool::new(false),
             unheard_budget: &UNHEARD,
             risk_revision: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, feature = "delegated-order-frames"))]
@@ -242,22 +354,176 @@ impl Running {
     pub(crate) fn mark_released(&self, until: tokio::time::Instant) {
         *self.release_marked.lock().unwrap() = Some(until);
     }
-    /// The TWAPs a release's `Dispose` or fence stops, from the host's last list before it
-    /// stops them.
-    fn record_released_twaps(&self, twaps: &[Value]) {
-        let Some(until) = *self.release_marked.lock().unwrap() else {
-            return;
-        };
+    pub(crate) fn fence_algo_commands(&self) {
+        let _handover = self.release_handover.lock().unwrap();
+        *self.commands_fenced.lock().unwrap() = true;
+    }
+
+    /// Set once a builder-fee rebuild retires this engine; its transport refuses IO too.
+    pub(crate) fn commands_fenced(&self) -> bool {
+        *self.commands_fenced.lock().unwrap()
+    }
+
+    /// A builder-fee rebuild fences the retired engine: no manual write reaches it
+    /// after that, since it would carry the old fee policy.
+    pub(crate) fn unless_commands_fenced<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
+        let fenced = self.commands_fenced.lock().unwrap();
+        (!*fenced).then(send)
+    }
+
+    fn send_algo_command(&self, send: impl FnOnce() -> bool) -> bool {
+        let fenced = self.commands_fenced.lock().unwrap();
+        !*fenced && send()
+    }
+
+    pub(crate) fn fence_stopped_twaps(&self, until: tokio::time::Instant) {
+        let mut handover = self.release_handover.lock().unwrap();
+        self.mark_released(until);
         if let Some(guard) = self.released.get() {
-            guard.record(
-                twaps
-                    .iter()
-                    .filter_map(|row| row.get("id").and_then(Value::as_str))
-                    .map(str::to_owned),
-                until,
-            );
+            if let Some(ids) = &handover.final_ids {
+                guard.record(ids.iter().cloned(), until);
+            } else {
+                if handover.sender.is_none() {
+                    handover.sender = Some(guard.begin_handover());
+                }
+                guard.record(
+                    self.jobs()
+                        .0
+                        .into_iter()
+                        .filter(|work| work.kind == "twap")
+                        .map(|work| work.id),
+                    until,
+                );
+            }
         }
     }
+
+    /// Publish the final job IDs before waking successor restores.
+    fn finish_release_handover(&self, twaps: &[Value]) {
+        let mut handover = self.release_handover.lock().unwrap();
+        let ids = handover.final_ids.get_or_insert_with(|| {
+            twaps
+                .iter()
+                .filter_map(|row| row.get("id").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        });
+        if let Some(until) = *self.release_marked.lock().unwrap()
+            && let Some(guard) = self.released.get()
+        {
+            guard.record(ids.iter().cloned(), until);
+        }
+        drop(handover.sender.take());
+    }
+
+    fn start_algo_host(&self) -> bool {
+        let mut handover = self.release_handover.lock().unwrap();
+        if handover.host != AlgoHostLifetime::Pending {
+            return false;
+        }
+        handover.host = AlgoHostLifetime::Started;
+        true
+    }
+
+    pub(crate) fn finish_release_without_algo_host(&self) {
+        let mut handover = self.release_handover.lock().unwrap();
+        if handover.host != AlgoHostLifetime::Pending {
+            return;
+        }
+        handover.host = AlgoHostLifetime::Skipped;
+        drop(handover);
+        self.finish_release_handover(&[]);
+        self.publish_fee_stop(Kept::default());
+    }
+
+    pub(crate) fn register_fee_stop(&self, stop: StopNotice) {
+        let mut handover = self.release_handover.lock().unwrap();
+        if handover.fee_stop_registered {
+            return;
+        }
+        handover.fee_stop_registered = true;
+        if let Some(kept) = handover.final_stop.clone() {
+            drop(handover);
+            self.deliver_fee_stop(stop, kept);
+        } else {
+            handover.fee_stop = Some(stop);
+        }
+    }
+
+    fn publish_fee_stop(&self, kept: Kept) {
+        let mut handover = self.release_handover.lock().unwrap();
+        if handover.final_stop.is_some() {
+            return;
+        }
+        handover.final_stop = Some(kept.clone());
+        let stop = handover.fee_stop.take();
+        drop(handover);
+        if let Some(stop) = stop {
+            self.deliver_fee_stop(stop, kept);
+        }
+    }
+
+    fn deliver_fee_stop(&self, stop: StopNotice, kept: Kept) {
+        #[cfg(test)]
+        self.test_fee_stop_observed_command_fence
+            .store(!self.send_algo_command(|| true), Ordering::Release);
+        stop(kept);
+    }
+
+    pub(crate) fn dispose_fee_engine(
+        &self,
+        handle: &AccountHandle,
+        link: Option<&safe_cex_remote_signer::SignerLink>,
+    ) {
+        let mut handover = self.release_handover.lock().unwrap();
+        if !handover.engine_disposed {
+            handover.engine_disposed = true;
+            if let Some(link) = link {
+                link.mark_unavailable();
+            }
+            handle.dispose();
+        }
+    }
+
+    async fn twap_restore_ready(&self) -> bool {
+        let waiting = {
+            let _handover = self.release_handover.lock().unwrap();
+            if self.release_marked.lock().unwrap().is_some() {
+                return false;
+            }
+            self.released
+                .get()
+                .map(|guard| guard.handover_waiters())
+                .unwrap_or_default()
+        };
+        tokio::time::timeout(SHUTDOWN_DEADLINE, async {
+            for mut wait in waiting {
+                let _ = wait.changed().await;
+            }
+        })
+        .await
+        .is_ok()
+            && self.release_marked.lock().unwrap().is_none()
+    }
+
+    fn with_twap_restore_admission<T>(&self, dispatch: impl FnOnce() -> T) -> Option<T> {
+        // Serialize publishing the restored jobs with the retiring host's stop snapshot.
+        let _handover = self.release_handover.lock().unwrap();
+        if self.release_marked.lock().unwrap().is_some() || self.commands_fenced() {
+            return None;
+        }
+        Some(dispatch())
+    }
+
+    fn clear_work(&self) {
+        let (_, pending) = std::mem::take(&mut *self.work.lock().unwrap());
+        self.set(0, 0);
+        if pending != 0 {
+            self.ended
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
+    }
+
     /// A TWAP an explicit Cosigned choice stopped on this account; no saved copy restores it.
     pub(crate) fn released_twap(&self, twap: &str) -> bool {
         self.released
@@ -973,7 +1239,9 @@ impl AccountPort for Port {
         if let Some(id) = id {
             self.pending.borrow_mut().insert(id, tx);
         }
-        let sent = self.handle.command(self.client.get(), command);
+        let sent = self
+            .running
+            .send_algo_command(|| self.handle.command(self.client.get(), command));
         if !sent && let Some(id) = id {
             self.pending.borrow_mut().remove(&id);
         }
@@ -1078,6 +1346,34 @@ fn algo_error(account_name: &str, data: &str) -> String {
 
 /// One notice per stopped algo, and with `may_rest` that its orders may still be
 /// open: with no browser, a cancel cannot be signed.
+fn fee_stop_output(
+    chasers: &[ActiveChaser],
+    twaps: &[Value],
+    store: &AlgoStore,
+    name: &str,
+) -> Kept {
+    Kept {
+        notices: stop_notices(
+            chasers,
+            twaps,
+            store,
+            "its builder fee policy changed",
+            true,
+        ),
+        ends: twaps
+            .iter()
+            .filter_map(|twap| {
+                let id = twap["id"].as_str()?;
+                Some(algo_msg(
+                    name,
+                    "twap:complete",
+                    serde_json::json!({"id": id, "end": "stopped"}).to_string(),
+                ))
+            })
+            .collect(),
+    }
+}
+
 fn stop_notices(
     chasers: &[ActiveChaser],
     twaps: &[Value],
@@ -1619,8 +1915,66 @@ pub async fn run(
     .await;
 }
 
+fn take_queued_fee_disposal(
+    inbox: &mut mpsc::UnboundedReceiver<AlgoInput>,
+) -> Option<(String, Option<StopNotice>)> {
+    inbox.close();
+    while let Ok(message) = inbox.try_recv() {
+        if let AlgoInput::DisposeKeepingOrders { reason, stopped } = message {
+            return Some((reason, stopped));
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_with_identity(
+pub(crate) fn run_with_identity(
+    handle: AccountHandle,
+    client: u64,
+    who: crate::audit::Who,
+    emit: Emit,
+    broadcast: Broadcast,
+    link_signer: Option<Arc<safe_cex_remote_signer::SignerLink>>,
+    placed: crate::accounts::PlacedSymbols,
+    held: Arc<AtomicBool>,
+    running: Arc<Running>,
+    twap_owner: Arc<crate::twap_owner::Binding>,
+    identity: Option<String>,
+    notify: Option<crate::algo_notify::AlgoNotify>,
+    auto_stop: Option<crate::resident_auto_stop::Gate>,
+    inbox: mpsc::UnboundedReceiver<AlgoInput>,
+) -> impl std::future::Future<Output = ()> {
+    let exit = AlgoHostExit {
+        running: running.clone(),
+        handle: Some(handle.clone()),
+        link: link_signer.clone(),
+        scope: None,
+        final_chases: None,
+        port: None,
+        final_twaps: None,
+        name: who.account.clone(),
+    };
+    run_algo_host(
+        handle,
+        client,
+        who,
+        emit,
+        broadcast,
+        link_signer,
+        placed,
+        held,
+        running,
+        twap_owner,
+        identity,
+        notify,
+        auto_stop,
+        inbox,
+        exit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_algo_host(
     handle: AccountHandle,
     client: u64,
     who: crate::audit::Who,
@@ -1635,7 +1989,15 @@ pub(crate) async fn run_with_identity(
     notify: Option<crate::algo_notify::AlgoNotify>,
     auto_stop: Option<crate::resident_auto_stop::Gate>,
     mut inbox: mpsc::UnboundedReceiver<AlgoInput>,
+    mut exit: AlgoHostExit,
 ) {
+    if !running.start_algo_host() {
+        return;
+    }
+    #[cfg(test)]
+    running
+        .test_auto_stop_gated
+        .store(auto_stop.is_some(), Ordering::Release);
     // An algo host that cannot run never takes the account with it: the account's
     // own stop disposes the engine directly once this host is gone.
     let Ok(mut feed) = Feed::join(handle.clone(), client).await else {
@@ -1643,6 +2005,9 @@ pub(crate) async fn run_with_identity(
             "{}: algo host could not join its account; algos are unavailable",
             who.account
         ));
+        if take_queued_fee_disposal(&mut inbox).is_some() || running.commands_fenced() {
+            running.dispose_fee_engine(&handle, link_signer.as_deref());
+        }
         return;
     };
     let name = who.account.clone();
@@ -1671,7 +2036,23 @@ pub(crate) async fn run_with_identity(
         running: running.clone(),
         tap: tap.clone(),
     });
+    exit.port = Some(port.clone());
     let scope = Scope::new();
+    exit.scope = Some(scope.clone());
+    #[cfg(test)]
+    {
+        struct ObserveDrop(Arc<AtomicBool>);
+        impl Drop for ObserveDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let observed = ObserveDrop(running.test_scope_child_dropped.clone());
+        scope.child().spawn(async move {
+            let _observed = observed;
+            std::future::pending::<()>().await;
+        });
+    }
     let cx = AlgoCx::new(port.clone(), scope.clone());
     // Chase and TWAP placements are server-initiated; exec and nuke keep `cx`.
     let tapped = |algo| match &tap {
@@ -1687,6 +2068,10 @@ pub(crate) async fn run_with_identity(
     };
     let chasers = safe_cex_chaser::ChaserFactory::new(tapped(crate::host_notify::Algo::Chase));
     let book = chasers.book();
+    exit.final_chases = Some(Box::new({
+        let book = book.clone();
+        move || book.active_chasers()
+    }));
     if let Some(tap) = &tap {
         let book = Rc::downgrade(&book);
         tap.set_chases(Box::new(move || {
@@ -1725,6 +2110,11 @@ pub(crate) async fn run_with_identity(
         )
     };
     let twap = Rc::new(factory.guard_owner(Rc::new(move || binding.snapshot())));
+    exit.final_twaps = Some(Box::new({
+        let twap = twap.clone();
+        let name = name.clone();
+        move || twap.active_twaps(&name)
+    }));
     // Exec's chase/TWAP handoff shares this account's book and TWAP schedule,
     // under the server's trusted account name, never one from the payload.
     // A nuke ends with the venue's cancel-all, scoped as hosted `cancelAllOrders`.
@@ -1900,7 +2290,7 @@ pub(crate) async fn run_with_identity(
                         }
                     }
                     let paused = twap.active_twaps(&name);
-                    running.record_released_twaps(&paused);
+                    running.finish_release_handover(&paused);
                     // No cancellation cleanup: already-dispatched orders may still rest or fill.
                     scope.dispose();
                     let mut kept = Kept::default();
@@ -1935,6 +2325,13 @@ pub(crate) async fn run_with_identity(
                     }
                     if let Some(receipt) = action.as_ref() && let Err(message) = receipt.guard().check() {
                         audit_refusal(message);
+                        if let Some(receipt) = action { receipt.finish(Err(serde_json::json!({"message":message,"outcome":"notSent"}))); }
+                        continue;
+                    }
+                    if op == "twap:state" && !running.twap_restore_ready().await {
+                        let message = "Account handover is still stopping TWAPs. Retry restore after reconnecting.";
+                        if action.is_some() { audit_refusal("restore_handover"); }
+                        port.emit("error", serde_json::json!(message).to_string());
                         if let Some(receipt) = action { receipt.finish(Err(serde_json::json!({"message":message,"outcome":"notSent"}))); }
                         continue;
                     }
@@ -1991,7 +2388,7 @@ pub(crate) async fn run_with_identity(
                         port.emit("error", serde_json::to_string(error).unwrap());
                         continue;
                     }
-                    let dispatch = || {
+                    let dispatch_and_refresh = || {
                         // Factory identity/counters belong to the resident account.
                         // Only this EXEC's adapter carries the action command port
                         // and rechecks its fence before deferred factory handoffs.
@@ -2003,6 +2400,13 @@ pub(crate) async fn run_with_identity(
                         } else { registry.dispatch(&op, &data, &cx) };
                         running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
                         result
+                    };
+                    let dispatch = || {
+                        if op == "twap:state" {
+                            running.with_twap_restore_admission(dispatch_and_refresh)
+                        } else {
+                            Some(dispatch_and_refresh())
+                        }
                     };
                     let client_stop = tap.as_ref().filter(|_| matches!(op.as_str(), "twap:stop" | "twap:cleanup"))
                         .and_then(|tap| Some((tap, serde_json::from_str::<String>(&data).ok()?)));
@@ -2033,6 +2437,13 @@ pub(crate) async fn run_with_identity(
                             }
                         } else { dispatch() }
                     } else { dispatch() };
+                    let Some(dispatched) = dispatched else {
+                        let message = "The TWAP restore stopped because its account was retired";
+                        if action.is_some() { audit_refusal("restore_retired"); }
+                        port.emit("error", serde_json::json!(message).to_string());
+                        if let Some(receipt) = action { receipt.finish(Err(serde_json::json!({"message":message,"outcome":"notSent"}))); }
+                        continue;
+                    };
                     if matches!(dispatched, Some(Ok(()))) && running.restore_epoch() == epoch
                         && let Some(id) = &resume && let Some(guard) = running.restores.get()
                         && twap.active_twaps(&name).iter().any(|row| row["id"] == id.as_str() && row["status"] == "running") {
@@ -2218,9 +2629,12 @@ pub(crate) async fn run_with_identity(
                     }
                 }
                 Some(AlgoInput::Dispose { reason, stopped, server_stopped }) => {
-                    break Some((reason, stopped, server_stopped));
+                    break Some((reason, stopped, server_stopped, false));
                 }
-                None => break Some(("account disposed".to_owned(), None, None)),
+                Some(AlgoInput::DisposeKeepingOrders { reason, stopped }) => {
+                    break Some((reason, stopped, None, true));
+                }
+                None => break Some(("account disposed".to_owned(), None, None, false)),
             },
         }
     };
@@ -2232,13 +2646,29 @@ pub(crate) async fn run_with_identity(
     // Completions emitted while settling below still refine these rows; progress cannot revive them.
     running.algo_snapshots.lock().unwrap().invalidate();
     // Disposal contract: stop TWAPs, let chaser cancels settle, then the scope, then the engine.
-    let (disposing, reason, stopped, server_stopped) = match ended {
-        Some((reason, stopped, server_stopped)) => (true, reason, stopped, server_stopped),
-        None => (false, "algo feed ended".to_owned(), None, None),
+    let (disposing, reason, stopped, server_stopped, leave_resting_orders) = match ended {
+        Some((reason, stopped, server_stopped, leave_resting_orders)) => {
+            (true, reason, stopped, server_stopped, leave_resting_orders)
+        }
+        None => match take_queued_fee_disposal(&mut inbox) {
+            Some((reason, stopped)) => (true, reason, stopped, None, true),
+            None => {
+                let fenced = running.commands_fenced();
+                (fenced, "algo feed ended".to_owned(), None, None, fenced)
+            }
+        },
     };
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
-    running.record_released_twaps(&twaps);
+    running.finish_release_handover(&twaps);
+    let mut fee_output = fee_stop_output(&chasers, &twaps, &port.store(), &name);
+    if leave_resting_orders {
+        scope.dispose();
+        let (notices, ends) = port.take_unheard_for_dispose();
+        fee_output.notices.extend(notices);
+        fee_output.ends.extend(ends);
+    }
+    running.publish_fee_stop(fee_output);
     if let Some(queued) = server_stopped {
         if let Some(tap) = &tap {
             tap.server_stopped(&chasers, &twaps);
@@ -2246,9 +2676,18 @@ pub(crate) async fn run_with_identity(
         let _ = queued.send(());
     }
     let stop_notices = |may_rest| stop_notices(&chasers, &twaps, &port.store(), reason, may_rest);
-    let (stopped_notices, unsettled_notices) = (stop_notices(false), stop_notices(true));
+    let (stopped_notices, unsettled_notices) =
+        (stop_notices(leave_resting_orders), stop_notices(true));
     // Kept for the next init only when no browser is there to be sent them.
     let unheard_notices = || port.take_unheard_for_dispose();
+    let twap_ends = twaps.iter().filter_map(|twap| {
+        let id = twap["id"].as_str()?;
+        Some(algo_msg(
+            &name,
+            "twap:complete",
+            serde_json::json!({"id": id, "end": "stopped"}).to_string(),
+        ))
+    });
     let mut kept = Kept::default();
     match &stopped {
         Some(stopped) => {
@@ -2256,17 +2695,28 @@ pub(crate) async fn run_with_identity(
             kept.notices.extend(errors);
             kept.notices.extend(unsettled_notices.iter().cloned());
             kept.ends = ends;
+            if leave_resting_orders {
+                kept.ends.extend(twap_ends);
+            }
             if kept != Kept::default() {
                 stopped(kept.clone());
             }
         }
+        None if leave_resting_orders => {}
         None => {
             for notice in &stopped_notices {
                 (port.broadcast)(Some(notice.frame(&name)));
             }
+            if leave_resting_orders {
+                for frame in twap_ends {
+                    (port.broadcast)(Some(frame));
+                }
+            }
         }
     }
-    twap.terminate_all();
+    if !leave_resting_orders {
+        twap.terminate_all();
+    }
     let errors_before = port.errors.get();
     let settling = async {
         twap.placements_settled().await;
@@ -2274,49 +2724,53 @@ pub(crate) async fn run_with_identity(
     };
     // The main loop has ended, so the cancels' answers and the rows they close
     // must still be read here, or every drain waits out its deadline.
-    let pumped = async {
-        tokio::pin!(settling);
-        let mut feed_open = true;
-        loop {
-            tokio::select! {
-                biased;
-                () = &mut settling => break,
-                batch = feed.next(), if feed_open => {
-                    let Some(batch) = batch else {
-                        feed_open = false;
-                        continue;
-                    };
-                    for notice in &batch.notices {
-                        port.settle(notice);
-                    }
-                    if batch.rejoined {
-                        port.client.set(feed.client());
-                        for (_, waiter) in port.pending.borrow_mut().drain() {
-                            let mut error =
-                                VenueError::new("The account connection was interrupted. Check your open orders before trying again.");
-                            error.outcome = Some(Outcome::Unknown);
-                            let _ = waiter.send(Err(error));
+    let deadline_passed = if leave_resting_orders {
+        false
+    } else {
+        let pumped = async {
+            tokio::pin!(settling);
+            let mut feed_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut settling => break,
+                    batch = feed.next(), if feed_open => {
+                        let Some(batch) = batch else {
+                            feed_open = false;
+                            continue;
+                        };
+                        for notice in &batch.notices {
+                            port.settle(notice);
                         }
-                    }
-                    if (batch.frames > 0 || batch.rejoined)
-                        && let Some(snapshot) = handle.read_with_minimum(projection::project).await
-                    {
-                        let live_fills = live_fills(&tap, &batch);
-                        let change = port.apply(snapshot, batch.fills, batch.rejoined);
-                        if let (Some(tap), Some(fills)) = (&tap, live_fills) {
-                            tap.record_fills(&fills, &port.store());
+                        if batch.rejoined {
+                            port.client.set(feed.client());
+                            for (_, waiter) in port.pending.borrow_mut().drain() {
+                                let mut error =
+                                    VenueError::new("The account connection was interrupted. Check your open orders before trying again.");
+                                error.outcome = Some(Outcome::Unknown);
+                                let _ = waiter.send(Err(error));
+                            }
                         }
-                        port.subscribers
-                            .borrow_mut()
-                            .retain(|tx| tx.send(change.clone()).is_ok());
+                        if (batch.frames > 0 || batch.rejoined)
+                            && let Some(snapshot) = handle.read_with_minimum(projection::project).await
+                        {
+                            let live_fills = live_fills(&tap, &batch);
+                            let change = port.apply(snapshot, batch.fills, batch.rejoined);
+                            if let (Some(tap), Some(fills)) = (&tap, live_fills) {
+                                tap.record_fills(&fills, &port.store());
+                            }
+                            port.subscribers
+                                .borrow_mut()
+                                .retain(|tx| tx.send(change.clone()).is_ok());
+                        }
                     }
                 }
             }
-        }
+        };
+        tokio::time::timeout(SHUTDOWN_DEADLINE, pumped)
+            .await
+            .is_err()
     };
-    let deadline_passed = tokio::time::timeout(SHUTDOWN_DEADLINE, pumped)
-        .await
-        .is_err();
     // The debounce task dies with the scope: send what it was holding now.
     if let Some(tap) = &tap {
         tap.flush_fills(&port.store(), true);
@@ -2346,7 +2800,11 @@ pub(crate) async fn run_with_identity(
         &who,
         reason,
         &crate::audit::algo_op("terminateAll", "{}"),
-        shutdown_result(deadline_passed, port.errors.get() != errors_before),
+        if leave_resting_orders {
+            serde_json::json!({"message": "venue cancels skipped; resting orders kept"})
+        } else {
+            shutdown_result(deadline_passed, port.errors.get() != errors_before)
+        },
     );
     // Its cancels can fail too, with no browser to tell: a fuller notice replaces the first.
     if let Some(stopped) = &stopped {
@@ -2359,17 +2817,20 @@ pub(crate) async fn run_with_identity(
     }
     scope.dispose();
     handle.leave(feed.client());
-    *running.work.lock().unwrap() = (Vec::new(), 0);
-    running.set(0, 0);
+    running.clear_work();
     if !disposing {
         crate::state::Log::warn(&format!(
             "{name}: algo feed ended; algos stopped, the account keeps running"
         ));
         return;
     }
-    handle.dispose();
-    if let Some(signer) = &link_signer {
-        signer.mark_unavailable();
+    if leave_resting_orders {
+        running.dispose_fee_engine(&handle, link_signer.as_deref());
+    } else {
+        handle.dispose();
+        if let Some(signer) = &link_signer {
+            signer.mark_unavailable();
+        }
     }
 }
 
@@ -2749,15 +3210,372 @@ mod tests {
 
         let running = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
         running.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
-        running.record_released_twaps(&[serde_json::json!({"id": "plain-dispose"})]);
         assert!(
             !running.released_twap("plain-dispose"),
             "only a release records"
         );
         running.mark_released(until);
-        running.record_released_twaps(&[serde_json::json!({"id": "started-late"})]);
+        running.finish_release_handover(&[serde_json::json!({"id": "started-late"})]);
         assert!(running.released_twap("started-late"));
     }
+    #[tokio::test]
+    async fn builder_fee_successor_waits_for_the_final_stopped_twap_list() {
+        let key = ("alice".to_owned(), "acct".to_owned());
+        let released: crate::accounts::ReleasedTwaps = Default::default();
+        let old = Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0)));
+        assert!(old.start_algo_host());
+        let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        old.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+            released.clone(),
+            key.clone(),
+        ));
+        successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
+        old.fence_stopped_twaps(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+        let restore = successor.twap_restore_ready();
+        tokio::pin!(restore);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(restore.as_mut(), cx).is_pending()
+            ))
+            .await
+        );
+        drop(AlgoHostExit {
+            running: old.clone(),
+            handle: None,
+            link: None,
+            scope: None,
+            final_chases: None,
+            port: None,
+            name: "acct".into(),
+            final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "started-late"})])),
+        });
+        assert!(restore.await);
+        assert!(successor.released_twap("started-late"));
+    }
+
+    #[test]
+    fn builder_fee_clear_pending_only_work_notifies_drain() {
+        let (ended, ended_rx) = tokio::sync::watch::channel(0);
+        let running = Running::new(Arc::new(ended));
+        running.refresh(&[], &[], 1);
+        running.clear_work();
+        assert_eq!(running.jobs().1, 0);
+        assert!(ended_rx.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn builder_fee_restore_wait_does_not_capture_its_own_later_retirement() {
+        let key = ("alice".to_owned(), "acct".to_owned());
+        let released: crate::accounts::ReleasedTwaps = Default::default();
+        let predecessor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        let current = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        predecessor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+            released.clone(),
+            key.clone(),
+        ));
+        current.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+            released.clone(),
+            key.clone(),
+        ));
+        let until = tokio::time::Instant::now() + Duration::from_secs(60);
+        predecessor.fence_stopped_twaps(until);
+        let restore = current.twap_restore_ready();
+        tokio::pin!(restore);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(restore.as_mut(), cx).is_pending()
+            ))
+            .await
+        );
+        current.fence_stopped_twaps(until);
+        predecessor.finish_release_handover(&[]);
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(1), restore)
+                .await
+                .unwrap()
+        );
+        let saved = serde_json::json!({"id": "saved"});
+        assert!(
+            current
+                .with_twap_restore_admission(|| {
+                    current.refresh(&[], std::slice::from_ref(&saved), 0);
+                })
+                .is_none()
+        );
+        assert!(current.jobs().0.is_empty());
+        current.finish_release_handover(&[]);
+        let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
+        assert!(successor.twap_restore_ready().await);
+        assert!(!successor.released_twap("saved"));
+        assert!(
+            successor
+                .with_twap_restore_admission(|| {
+                    successor.refresh(&[], &[saved], 0);
+                })
+                .is_some()
+        );
+        assert_eq!(successor.jobs().0[0].id, "saved");
+    }
+
+    #[tokio::test]
+    async fn builder_fee_handover_after_algo_host_exit_keeps_final_twap_ids() {
+        let key = ("alice".to_owned(), "acct".to_owned());
+        let released: crate::accounts::ReleasedTwaps = Default::default();
+        let old = Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0)));
+        assert!(old.start_algo_host());
+        let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        old.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+            released.clone(),
+            key.clone(),
+        ));
+        successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
+        drop(AlgoHostExit {
+            running: old.clone(),
+            handle: None,
+            link: None,
+            scope: None,
+            final_chases: None,
+            port: None,
+            name: "acct".into(),
+            final_twaps: Some(Box::new(|| {
+                vec![serde_json::json!({"id": "stopped-before-release"})]
+            })),
+        });
+        old.fence_stopped_twaps(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert!(old.release_handover.lock().unwrap().sender.is_none());
+        assert!(successor.twap_restore_ready().await);
+        assert!(successor.released_twap("stopped-before-release"));
+    }
+
+    #[tokio::test]
+    async fn builder_fee_callback_and_final_twaps_survive_a_closed_inbox() {
+        let key = ("alice".to_owned(), "acct".to_owned());
+        let released: crate::accounts::ReleasedTwaps = Default::default();
+        let old = Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0)));
+        let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        old.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+            released.clone(),
+            key.clone(),
+        ));
+        successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
+        assert!(old.start_algo_host());
+        old.fence_stopped_twaps(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+        let (sender, mut inbox) = mpsc::unbounded_channel();
+        inbox.close();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let output = delivered.clone();
+        old.register_fee_stop(Box::new(move |kept| output.lock().unwrap().push(kept)));
+        assert!(
+            sender
+                .send(AlgoInput::DisposeKeepingOrders {
+                    reason: "fee policy changed".into(),
+                    stopped: None,
+                })
+                .is_err()
+        );
+        old.finish_release_without_algo_host();
+        assert!(delivered.lock().unwrap().is_empty());
+        drop(AlgoHostExit {
+            running: old.clone(),
+            handle: None,
+            link: None,
+            scope: None,
+            final_chases: None,
+            port: None,
+            name: "acct".into(),
+            final_twaps: Some(Box::new(|| vec![serde_json::json!({"id": "late-twap"})])),
+        });
+        assert!(successor.twap_restore_ready().await);
+        assert!(successor.released_twap("late-twap"));
+        let delivered = delivered.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert!(
+            delivered[0]
+                .ends
+                .iter()
+                .any(|frame| frame.contains("late-twap"))
+        );
+    }
+
+    #[tokio::test]
+    async fn builder_fee_retirement_lifecycle_delivers_once_for_each_inbox_ordering() {
+        for started in [false, true] {
+            for closed in [false, true] {
+                for exit_before_fence in [false, true] {
+                    if !started && exit_before_fence {
+                        continue; // An unstarted host has no feed that can exit.
+                    }
+                    let key = ("alice".to_owned(), "acct".to_owned());
+                    let released: crate::accounts::ReleasedTwaps = Default::default();
+                    let old = Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0)));
+                    let successor = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+                    old.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+                        released.clone(),
+                        key.clone(),
+                    ));
+                    successor.attach_released(crate::accounts::ReleasedTwapGuard::for_test(
+                        released, key,
+                    ));
+                    let mut exit = started.then(|| {
+                        assert!(old.start_algo_host());
+                        AlgoHostExit {
+                            running: old.clone(),
+                            handle: None,
+                            link: None,
+                            scope: None,
+                            final_chases: None,
+                            port: None,
+                            name: "acct".into(),
+                            final_twaps: Some(Box::new(|| {
+                                vec![serde_json::json!({"id": "retiring"})]
+                            })),
+                        }
+                    });
+                    if exit_before_fence {
+                        drop(exit.take());
+                        assert!(!successor.released_twap("retiring"));
+                    }
+                    let (sender, mut inbox) = mpsc::unbounded_channel();
+                    if closed {
+                        inbox.close();
+                    }
+                    old.fence_algo_commands();
+                    old.fence_stopped_twaps(
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                    );
+                    let delivered = Arc::new(Mutex::new(Vec::new()));
+                    let output = delivered.clone();
+                    old.register_fee_stop(Box::new(move |kept| output.lock().unwrap().push(kept)));
+                    let accepted = sender
+                        .send(AlgoInput::DisposeKeepingOrders {
+                            reason: "fee policy changed".into(),
+                            stopped: None,
+                        })
+                        .is_ok();
+                    assert_eq!(accepted, !closed);
+                    if !accepted {
+                        old.finish_release_without_algo_host();
+                    }
+                    // Drop without consuming the message, including a send that was accepted
+                    // before the host task was ever polled.
+                    if !started && accepted {
+                        exit = Some(AlgoHostExit {
+                            running: old.clone(),
+                            handle: None,
+                            link: None,
+                            scope: None,
+                            final_chases: None,
+                            port: None,
+                            name: "acct".into(),
+                            final_twaps: None,
+                        });
+                    }
+                    drop(exit.take());
+                    old.register_fee_stop(Box::new(|_| panic!("stop output delivered twice")));
+                    assert!(successor.twap_restore_ready().await);
+                    assert_eq!(successor.released_twap("retiring"), started);
+                    assert_eq!(delivered.lock().unwrap().len(), 1);
+                    assert!(!old.start_algo_host());
+                    assert!(!old.send_algo_command(|| panic!("retired algo command")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn builder_fee_disposal_survives_feed_exit_before_inbox_dispatch() {
+        let (sender, mut inbox) = mpsc::unbounded_channel();
+        let delivered = Arc::new(AtomicBool::new(false));
+        let observed = delivered.clone();
+        assert!(
+            sender
+                .send(AlgoInput::DisposeKeepingOrders {
+                    reason: "fee policy changed".into(),
+                    stopped: Some(Box::new(move |_| observed.store(true, Ordering::Release))),
+                })
+                .is_ok()
+        );
+
+        let (reason, stopped) = take_queued_fee_disposal(&mut inbox).unwrap();
+        assert_eq!(reason, "fee policy changed");
+        stopped.unwrap()(Kept::from("chaser stopped"));
+        assert!(delivered.load(Ordering::Acquire));
+        assert!(sender.is_closed());
+    }
+
+    #[tokio::test]
+    async fn builder_fee_cancelled_host_disposes_and_retires_signer_with_chaser_output() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
+                let (account, _inbox) =
+                    crate::accounts::tests::held_account_with(Some(link.clone()), String::new());
+                assert!(account.running.start_algo_host());
+                let notices = Arc::new(Mutex::new(Vec::new()));
+                let output = notices.clone();
+                account.running.register_fee_stop(Box::new(move |kept| {
+                    output.lock().unwrap().extend(kept.notices)
+                }));
+                account
+                    .handle
+                    .begin_disposal(safe_cex_native::DisposalCause::Replaced);
+                account.running.fence_algo_commands();
+                let chaser = ActiveChaser {
+                    id: "retiring-chase".into(),
+                    symbol: "BTCUSDT".into(),
+                    size: 1.0,
+                    side: safe_cex_engine::model::OrderSide::Buy,
+                    max_attempts: 10.0,
+                    reduce_only: false,
+                    attempts: 1,
+                    is_stopped: false,
+                    stop_reason: String::new(),
+                    current_order_ids: vec!["resting-child".into()],
+                    origin: None,
+                    twap_id: None,
+                };
+                let exit = AlgoHostExit {
+                    running: account.running.clone(),
+                    handle: Some(account.handle.clone()),
+                    link: Some(link.clone()),
+                    name: account.name.clone(),
+                    final_twaps: None,
+                    scope: None,
+                    final_chases: Some(Box::new(move || vec![chaser.clone()])),
+                    port: None,
+                };
+                assert!(link.is_available());
+                drop(exit);
+
+                assert!(!link.is_available());
+                assert_eq!(
+                    account.handle.disposal_cause(),
+                    Some(safe_cex_native::DisposalCause::Replaced)
+                );
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while account.handle.read(|_| ()).await.is_some() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let notices = notices.lock().unwrap();
+                assert_eq!(notices.len(), 1);
+                assert_eq!(notices[0].algo.as_ref().unwrap().id, "retiring-chase");
+                assert!(notices[0].text.contains("may still be open"));
+            })
+            .await;
+    }
+
+    #[test]
+    fn builder_fee_replacement_fences_algo_commands_before_cleanup() {
+        let running = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        assert!(running.send_algo_command(|| true));
+        running.fence_algo_commands();
+        assert!(!running.send_algo_command(|| panic!("retired actor must not enqueue a command")));
+    }
+
     #[test]
     fn a_released_twap_is_dropped_from_a_restore_and_reported() {
         let mut rows = vec![
