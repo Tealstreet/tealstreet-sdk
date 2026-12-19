@@ -278,9 +278,10 @@ pub(super) struct ContextRegistry {
     contexts: crate::IdMap<u64, Context>,
     commands: std::collections::HashMap<CommandId, CommandOwner>,
     /// Host send authorities by command (`Engine::set_command_authority`), each bound to the
-    /// generation of the command entry its command created.
+    /// generation of the command entry its command created. Boxed so the engine keeps its size:
+    /// debug builds hold many engines at once in one venue-dispatch stack frame (TEAL-872).
     #[cfg(not(target_arch = "wasm32"))]
-    authorities: std::collections::HashMap<CommandId, BoundAuthority>,
+    authorities: Box<std::collections::HashMap<CommandId, BoundAuthority>>,
     sessions: session::Sessions,
     /// (leg, Session generation) for each Bearer-bound leg; same-leg retries
     /// and resends inherit it. Leg identities are never reused. Bounded by
