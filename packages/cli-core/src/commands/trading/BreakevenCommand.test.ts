@@ -297,6 +297,21 @@ describe('BreakevenCommand', () => {
       expect(place).toHaveBeenCalledTimes(25);
     });
 
+    it('does not send a late stop after the device was paused', async () => {
+      const ex = makeExchange([pos()], twoStops());
+      const place = ex.placeOrder as ReturnType<typeof vi.fn>;
+      place.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 60_000);
+        throw fenced();
+      });
+      place.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 60_000);
+        throw fenced();
+      });
+      expect((await run(ex)).error).toMatchObject({ outcome: 'notSent' });
+      expect(place).toHaveBeenCalledTimes(2);
+    });
+
     it('stops when the account closes, keeping the proof that nothing was sent', async () => {
       const ex = makeExchange([pos()], twoStops());
       const place = ex.placeOrder as ReturnType<typeof vi.fn>;

@@ -146,9 +146,13 @@ export class BreakevenCommand extends TradingBaseCommand {
     let placeError = await failureOf(async () => exchange.placeOrder!(replacement));
     // An "order not found" cancel blocks the symbol until orders are read again. ORDER_FENCED
     // proves nothing was sent, so only that refusal is tried again.
-    for (let waited = 0; cancels && isFenced(placeError) && waited < FENCED_WAIT_MS; waited += FENCED_RETRY_MS) {
+    // Both clocks: one can stop while a device sleeps, the other can be set back, and
+    // neither may let an old price go out late.
+    const deadline = Date.now() + FENCED_WAIT_MS;
+    const monotonicDeadline = performance.now() + FENCED_WAIT_MS;
+    while (cancels && isFenced(placeError)) {
       await sleep(FENCED_RETRY_MS);
-      if (exchange.isDisposed) break;
+      if (exchange.isDisposed || Date.now() > deadline || performance.now() > monotonicDeadline) break;
       placeError = await failureOf(async () => exchange.placeOrder!(replacement));
     }
     if (cancelError) {

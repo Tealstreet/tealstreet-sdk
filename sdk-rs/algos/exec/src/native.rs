@@ -559,17 +559,20 @@ impl Adapter {
         mut command: Command,
         args: &Value,
     ) -> Result<String, VenueError> {
-        let mut waited = 0;
+        // Both clocks: one can stop while a device sleeps, the other can be set back, and
+        // neither may let an old price go out late.
+        let wait = FENCED_REPLACEMENT_WAIT_MS as f64;
+        let start = safe_cex_algos::executor::Instant::now();
+        let deadline = self.cx.now_ms() + wait;
         loop {
             let error = match self.cx.port.command(command).await {
                 Err(error) if error.cause_code == Some(ErrorCause::OrderFenced) => error,
                 reply => return reply,
             };
-            if waited >= FENCED_REPLACEMENT_WAIT_MS {
+            self.cx.sleep_ms(FENCED_REPLACEMENT_RETRY_MS).await;
+            if start.elapsed().as_secs_f64() * 1000. > wait || self.cx.now_ms() > deadline {
                 return Err(error);
             }
-            self.cx.sleep_ms(FENCED_REPLACEMENT_RETRY_MS).await;
-            waited += FENCED_REPLACEMENT_RETRY_MS;
             #[cfg(not(target_arch = "wasm32"))]
             if self.check_action().is_err() {
                 return Err(error);

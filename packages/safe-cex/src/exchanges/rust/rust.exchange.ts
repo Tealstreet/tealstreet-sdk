@@ -578,6 +578,9 @@ export const PAGE_ORDERS_LOADING =
  * Page writes that find their target in the page engine's orders. A symbol cancel names
  * no order, and a nuke sends one per symbol, so it never waits.
  */
+/** Refused until orders are re-read; nothing was sent, and the placement's caller reports or repeats it. */
+const isOrderFenced = (error: unknown): boolean =>
+  (error as { causeCode?: unknown } | null | undefined)?.causeCode === 'ORDER_FENCED';
 const PAGE_ORDER_WRITES: ReadonlySet<string> = new Set(['updateOrder', 'cancelOrders']);
 /** Engine ops that can change a page engine's restart state (BingX bracket links, TEAL-501). */
 const RESTART_STATE_OPS: ReadonlySet<string> = new Set([
@@ -2606,7 +2609,7 @@ export class RustEngineExchange extends BaseExchange {
       return await send();
     } catch (error) {
       const callerReports =
-        this.options.callerReportsPlacementFailures &&
+        (this.options.callerReportsPlacementFailures || isOrderFenced(error)) &&
         (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId');
       if (!callerReports) {
         const requestId = method === 'cancelOrders' ? cancelTelemetryId(args[1]) : undefined;
@@ -3601,8 +3604,7 @@ export class RustEngineExchange extends BaseExchange {
       // The web's placement failure names the order; a second raw report would only repeat it.
       const callerReports = command.op === 'placeOrders' && this.options.callerReportsPlacementFailures;
       // Nothing was sent and the caller gets the rejection: break-even tries again and may still succeed.
-      const fencedPlacement =
-        command.op === 'placeOrders' && error instanceof ExchangeError && error.causeCode === 'ORDER_FENCED';
+      const fencedPlacement = command.op === 'placeOrders' && isOrderFenced(error);
       // A history the venue cannot give (MEXC income other than funding) is no failure to show.
       const unsupportedHistory =
         PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
