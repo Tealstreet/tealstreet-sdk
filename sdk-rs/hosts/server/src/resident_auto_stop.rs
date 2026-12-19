@@ -102,13 +102,18 @@ pub struct Gate {
     /// published before the algo host reads it: a round on an older one yields to it.
     pub delivered: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// The account's held placements, kept by the registry so a rebuilt account's resident
-    /// (new settings, a replacement) inherits them on the same box.
+    /// (new settings, a replacement) inherits them on the same box; a restart or a move restores
+    /// them from the ownership record (TEAL-875, `resident_held_record`).
     pub holds: Holds,
 }
 
 /// Placements the store has not confirmed, by `symbol\0side` (`side_key`): that side is not
 /// maintained, so nothing is placed, moved or cancelled on it.
-pub type Holds = Arc<std::sync::Mutex<BTreeMap<String, Unresolved>>>;
+pub type Holds = Arc<std::sync::Mutex<HeldSides>>;
+
+#[path = "resident_held_record.rs"]
+mod held_record;
+pub use held_record::HeldSides;
 
 /// Admits one write, running its `enqueue` (see `Gate::admit`).
 pub type Admit = dyn Fn(u64, &mut dyn FnMut()) -> Option<WriteHold> + Send + Sync;
@@ -319,20 +324,24 @@ pub(crate) struct Resident {
     mark: Box<dyn Fn(CommandId)>,
     /// Held sides already warned about, so a planner retrying one each round warns once.
     warned: BTreeSet<String>,
+    /// The holds record change last sent to live holders (`auto-stop-owned`); None resends.
+    published: Option<u64>,
 }
 
 /// A placement that is or may be resting but the store has not shown: an acknowledged one by
 /// the ids its answer returned, an unknown one (or an empty acknowledgement) by none. It never
 /// lapses on time, since the engine's uncertain-placement fence admits enforced reduce-only
 /// orders. With no ids nothing correlates a later row to it, so it holds that side for the
-/// client until a box restart or move (a rebuilt account on this box keeps it); the caller-id
-/// tag is what lets it end sooner.
+/// client; the caller-id tag is what lets it end sooner. A rebuilt account on this box keeps it,
+/// and a restart or move restores it from the ownership record (`restored`).
 pub struct Unresolved {
     symbol: String,
     side: engine::OrderSide,
     ids: BTreeSet<String>,
     /// One of its ids filled: once no row of it is live and its position side is flat, it ended.
     filled: bool,
+    /// Restored from the ownership record (TEAL-875): when it was recorded held.
+    restored: Option<f64>,
 }
 
 /// How a held placement stands in an authoritative read of the account's orders.
@@ -351,7 +360,39 @@ impl Unresolved {
             side,
             ids,
             filled: false,
+            restored: None,
         }
+    }
+
+    /// A hold the ownership record kept across a box restart or move.
+    fn restored(symbol: &str, side: engine::OrderSide, ids: BTreeSet<String>, at: f64) -> Self {
+        Unresolved {
+            restored: Some(at),
+            ..Self::new(symbol, side, ids)
+        }
+    }
+
+    fn record_key(&self) -> String {
+        held_record::record_key(&self.symbol, self.side, &self.ids)
+    }
+
+    /// A restored hold whose write is past its answer bound ends once an authoritative read of
+    /// the orders shows no live protective stop of its symbol and side under any id: nothing of
+    /// it can rest. Without this an id-less restored hold would never end.
+    fn restored_gone(&self, store: &AlgoStore, now: f64) -> bool {
+        use engine::OrderStatus::{Canceled, Closed};
+        let guards = match self.side {
+            engine::OrderSide::Sell => PositionSide::Long,
+            engine::OrderSide::Buy => PositionSide::Short,
+        };
+        self.restored
+            .is_some_and(|at| now - at >= WRITE_ANSWER.as_millis() as f64)
+            && store.loaded.is_some_and(|loaded| loaded.orders)
+            && !store.orders.iter().any(|order| {
+                order.side == self.side
+                    && !matches!(order.status, Closed | Canceled)
+                    && is_loss_stop_for(&order_of(order), &self.symbol, guards)
+            })
     }
 
     /// Its standing in `store`, or None while it may still be live and unseen: the orders read
@@ -427,8 +468,8 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
         return;
     }
     let now = executor::now_ms();
-    held.retain(|_, placement| match placement.reconciled(store) {
-        None => true,
+    held.retain(now, |placement| match placement.reconciled(store) {
+        None => !placement.restored_gone(store, now),
         Some(Reconciled::Resting) => {
             for id in &placement.ids {
                 state.remember_own_auto_stop(id, account, now);
@@ -511,6 +552,7 @@ impl Resident {
             round_revision: 0,
             mark,
             warned: BTreeSet::new(),
+            published: None,
         }
     }
 
@@ -525,6 +567,7 @@ impl Resident {
 
     fn deliver(&mut self, delivery: &Delivery) {
         self.delivered = true;
+        self.held().restore(&delivery.owned, &self.account);
         match &mut self.policy {
             Some(policy) => {
                 policy.take(delivery);
@@ -611,7 +654,11 @@ impl Resident {
                 self.queued.push(*delivery);
                 true
             }
-            Input::Joined => false,
+            // the joiner has not heard the holds record yet
+            Input::Joined => {
+                self.published = None;
+                false
+            }
             Input::Stop => {
                 self.stopped.set(true);
                 false
@@ -668,6 +715,7 @@ impl Resident {
         }
         let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
         self.warned.retain(|key| held.contains(key));
+        self.publish_holds();
         let writer = self.writer_now();
         let became = writer == Writer::Resident && self.writer != Writer::Resident;
         self.advertise(writer);
@@ -693,16 +741,41 @@ impl Resident {
         self.policy = Some(policy);
     }
 
-    /// Holds `key`'s side. With no id to correlate, the side stays the client's until a box
-    /// restart or move, so it is reported (throttled per box by the Sentry fingerprint).
+    /// Holds `key`'s side. With no id to correlate, the side stays the client's, so it is
+    /// reported (throttled per box by the Sentry fingerprint).
     fn hold(&self, key: String, placed: Unresolved) {
         if placed.ids.is_empty() {
             report_unresolved(&self.owner, &self.port.store().venue);
         }
-        self.held().insert(key, placed);
+        self.held().hold(key, placed, executor::now_ms());
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Unresolved>> {
+    /// Sends live holders the holds record when it changed since they last heard it, for the
+    /// client to save into the ownership record (`auto-stop-owned`, TEAL-875). It is the only way
+    /// a hold outlives this box: a resident built after a restart restores it from the record
+    /// the client delivers.
+    fn publish_holds(&mut self) {
+        if !(self.held_live)() {
+            return;
+        }
+        let (changes, record) = {
+            let held = self.held();
+            (held.changes(), held.record(&self.account))
+        };
+        if self.published == Some(changes) {
+            return;
+        }
+        self.published = Some(changes);
+        if let Some(record) = record {
+            (self.broadcast)(crate::envelope::msg(
+                &self.account,
+                "auto-stop-owned",
+                json!({ "autoStopOwned": record }),
+            ));
+        }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, HeldSides> {
         self.unresolved
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -941,7 +1014,11 @@ impl Resident {
                 holds
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(key.clone(), Unresolved::new(symbol, *side, BTreeSet::new()));
+                    .hold(
+                        key.clone(),
+                        Unresolved::new(symbol, *side, BTreeSet::new()),
+                        executor::now_ms(),
+                    );
             }
             mark(id);
             queued = command.take().map(|command| port.command(command));
@@ -1009,7 +1086,7 @@ impl Resident {
                 Some(ids) => self.hold(key, Unresolved::new(&symbol, side, ids)),
                 // proven to have taken no effect: its provisional hold goes
                 None => {
-                    self.held().remove(&key);
+                    self.held().release(&key, executor::now_ms());
                 }
             }
         }
