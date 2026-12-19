@@ -557,6 +557,29 @@ const TRANSIENT_READ_OPS: ReadonlySet<string> = new Set([
   'fetchOptionChains',
   'refreshMarkets',
 ]);
+/**
+ * A listed read whose tunnel socket closed before any answer (TEAL-820, EVS): one close fails
+ * every read in flight on it, so the read is sent once more on the reconnected tunnel.
+ * Only the host's untyped transport text, classified network with no venue evidence, qualifies;
+ * an error whose fields cannot be read safely does not.
+ */
+const isReadLostToDisconnect = (op: string, error: unknown): boolean => {
+  if (!TRANSIENT_READ_OPS.has(op)) return false;
+  try {
+    const classified = classifiedError(error);
+    return (
+      classified?.kind === 'network' &&
+      classified.venueCode === undefined &&
+      isTransportFailure(classified) &&
+      (error as { message?: unknown }).message === 'HTTP transport request failed (cause: disconnect)'
+    );
+  } catch {
+    return false;
+  }
+};
+/** A resend with less of its caller's wait left than this cannot outlast a tunnel reconnect. */
+const DISCONNECT_RESEND_MIN_MS = 1_000;
+const RESEND_EXPIRED = Symbol('disconnect resend expired');
 /** How long a write may queue for startup; it must not outlive its caller's wait. */
 // Same text as the native V1_ROUTE_RETIRED refusal: Aster serves no V1 order routes.
 const ASTER_V1_RETIRED =
@@ -3562,15 +3585,20 @@ export class RustEngineExchange extends BaseExchange {
       cancelRequestId?: string;
     } = {},
   ): Promise<T> => {
+    // The admitted op: eligibility and reporting never re-read a caller-owned object.
+    const { op } = command;
     // Unreported: the account has nothing to read, which is not an error the user caused.
-    if (this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(command.op))
-      return Promise.reject(notReadOnPublicData(command.op));
-    try {
-      if (this.isDelegatedMirror) throw this.pageWriterUnavailable(command.op);
+    if (this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(op))
+      return Promise.reject(notReadOnPublicData(op));
+    // Both clocks at the first handoff: the host enforces its own, which an explicit transport owns.
+    let firstHandoff: { monotonic: number; engine: number } | undefined;
+    const send = async (wire: { op: string; [field: string]: unknown }, resend = false): Promise<T> => {
+      if (resend && this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(op)) throw notReadOnPublicData(op);
+      if (this.isDelegatedMirror) throw this.pageWriterUnavailable(op);
       if (this.engineFailure) throw this.engineFailure;
       if (this.isDisposed) throw new Error(`${this.name} was closed`);
       // A cold wasm fetch: the worker takes calls before its engine is built. Reads wait.
-      if (!this.host && this.startupState === 'pending' && COLD_START_READS.test(command.op)) await this.ensureHost();
+      if (!this.host && this.startupState === 'pending' && COLD_START_READS.test(op)) await this.ensureHost();
       this.refuseWriteBeforeEngine();
       if (!this.host) throw new Error(`${this.name} is still loading`);
       if (this.requireCapabilities('command').finiteCommandNumbers) {
@@ -3578,35 +3606,72 @@ export class RustEngineExchange extends BaseExchange {
           typeof value === 'number'
             ? !Number.isFinite(value)
             : Boolean(value && typeof value === 'object' && Object.values(value).some(invalid));
-        if (invalid(command)) throw new Error('Coinbase command numbers must be finite');
+        if (invalid(wire)) throw new Error('Coinbase command numbers must be finite');
       }
-      const options = {
-        ...(assertCurrent ? { assertCurrent } : {}),
-        ...(timing ? { onStage: timing.mark } : {}),
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      };
       // A call admitted before readiness must still belong to this engine at handoff.
       if (!this.algoOwnerCurrent(this.twapOwnerBinding)) {
-        const message = `${this.name} ${command.op} was not sent: owner changed; recreate the account worker`;
+        const message = `${this.name} ${op} was not sent: owner changed; recreate the account worker`;
         const error = new ExchangeError(message, { message, kind: 'invalidInput', outcome: 'notSent' });
         // Retire without algo cleanup cancels, including before startAlgos installs its check.
         this.host.dispose();
         this.receiveEngineFailure(error);
         throw error;
       }
-      return (await (Object.keys(options).length
-        ? this.host.command(command, options)
-        : this.host.command(command))) as T;
+      // One caller deadline covers both sends; the resend gets what is left of it at handoff.
+      let waitMs = timeoutMs;
+      if (resend) {
+        const elapsedMs = firstHandoff
+          ? Math.max(performance.now() - firstHandoff.monotonic, this.engineNow() - firstHandoff.engine, 0)
+          : NaN;
+        waitMs = Math.floor(timeoutMs! - elapsedMs);
+        if (!(waitMs >= DISCONNECT_RESEND_MIN_MS && waitMs <= timeoutMs!)) throw RESEND_EXPIRED;
+      } else firstHandoff = { monotonic: performance.now(), engine: this.engineNow() };
+      const options = {
+        ...(assertCurrent ? { assertCurrent } : {}),
+        ...(timing ? { onStage: timing.mark } : {}),
+        ...(waitMs !== undefined ? { timeoutMs: waitMs } : {}),
+      };
+      return (await (Object.keys(options).length ? this.host.command(wire, options) : this.host.command(wire))) as T;
+    };
+    try {
+      try {
+        return await send(command);
+      } catch (error) {
+        // Only a caller that states its own deadline (the page candle source) gets a resend: a
+        // worker-served read cannot see its mirror's wait, which may already have ended.
+        if (timeoutMs === undefined || !isReadLostToDisconnect(op, error) || this.isDisposed) throw error;
+        // A plain copy whose op is still the admitted read; serialization runs no caller code later.
+        let wire: { op: string; [field: string]: unknown };
+        try {
+          wire = JSON.parse(JSON.stringify(command));
+        } catch {
+          throw error;
+        }
+        if (wire?.op !== op) throw error;
+        try {
+          return await send(wire, true);
+        } catch (resendError) {
+          // Too little time left, or a shortened wait expiring before the engine's own request
+          // budget (ED8): the read is still the one lost to the disconnect, not a wedged engine.
+          let hostTimeout = resendError === RESEND_EXPIRED;
+          try {
+            hostTimeout ||= (resendError as { code?: unknown })?.code === 'COMMAND_TIMEOUT';
+          } catch {
+            /* An unreadable resend failure is reported as itself. */
+          }
+          throw hostTimeout ? error : resendError;
+        }
+      }
     } catch (error) {
       // The web's placement failure names the order; a second raw report would only repeat it.
-      const callerReports = command.op === 'placeOrders' && this.options.callerReportsPlacementFailures;
+      const callerReports = op === 'placeOrders' && this.options.callerReportsPlacementFailures;
       // A history the venue cannot give (MEXC income other than funding) is no failure to show.
       const unsupportedHistory =
-        PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
+        PRIVATE_HISTORY_OPS.has(op) && error instanceof ExchangeError && error.kind === 'unsupported';
       // A venue's kline rate limit is paced by the caller's history backoff (ECD): a breadcrumb, not an error.
-      const candleKind = command.op === 'fetchCandles' ? classifiedError(error)?.kind : undefined;
+      const candleKind = op === 'fetchCandles' ? classifiedError(error)?.kind : undefined;
       const candleQueueFull =
-        command.op === 'fetchCandles' &&
+        op === 'fetchCandles' &&
         candleKind === 'internal' &&
         error instanceof Error &&
         (error.message === 'The account’s request queue is full. Try again shortly.' ||
@@ -3617,12 +3682,12 @@ export class RustEngineExchange extends BaseExchange {
         const label = candleKind === 'unsupported' ? 'candle read unavailable' : 'candle read rate limited';
         diagnosticConsole.warn(label, error);
       } else if (report && !callerReports && !unsupportedHistory) {
-        if (cancelRequestId) this.reportCommandError(error, command.op, cancelRequestId);
-        else this.reportCommandError(error, command.op);
+        if (cancelRequestId) this.reportCommandError(error, op, cancelRequestId);
+        else this.reportCommandError(error, op);
       }
       throw error;
     } finally {
-      if (RESTART_STATE_OPS.has(command.op)) this.saveRestartState();
+      if (RESTART_STATE_OPS.has(op)) this.saveRestartState();
     }
   };
 
