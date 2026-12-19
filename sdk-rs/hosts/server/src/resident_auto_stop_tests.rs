@@ -2005,15 +2005,21 @@ async fn a_restored_hold_never_claims_a_stop_the_trader_took_since() {
     }
 }
 
-// TEAL-875: an account that moved away and back. This box still holds an id-less placement the
-// other box saw end, so the record it comes back with lets this hold end on the same evidence a
-// restored one needs. Control: without that release it holds on.
+// TEAL-875: an account that moved away and back. This box still holds an id-less placement, and
+// the other box saw it end, or held one of its own since. Either way the record it comes back with
+// lets this hold end on the evidence a restored one needs. Controls: a hold still within its
+// answer bound stays, and so does this box's own with nothing from another box.
 #[tokio::test]
-async fn a_hold_another_box_released_can_end_here() {
+async fn a_hold_another_box_wrote_after_can_end_here() {
     use safe_cex_algos::executor::set_current;
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
     let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
-    for other_box_released in [true, false] {
+    for (other_box, ends) in [
+        (Some((5_000_000, false)), true),
+        (Some((5_000_000, true)), true),
+        (Some((9_000_000, true)), false),
+        (None, false),
+    ] {
         clock.0.set(1_000_000.0);
         let mut world = world();
         *world.venue.answer.borrow_mut() =
@@ -2024,20 +2030,17 @@ async fn a_hold_another_box_released_can_end_here() {
 
         clock.0.set(9_000_000.0);
         let account = world.resident.account.clone();
-        let record = json!({ "holds": { account: {
-            json!([SYMBOL, "sell"]).to_string():
-                { "at": 5_000_000, "held": !other_box_released, "ids": [] }
-        } } });
+        let record = other_box.map_or(Value::Null, |(at, held)| {
+            json!({ "holds": { account: {
+                json!([SYMBOL, "sell"]).to_string(): { "at": at, "held": held, "ids": [] }
+            } } })
+        });
         world.resident.deliver(&Delivery {
             revision: 2,
             ..delivery_with(&record)
         });
         world.resident.round(false).await;
-        assert_eq!(
-            world.resident.held().is_empty(),
-            other_box_released,
-            "{record}"
-        );
+        assert_eq!(world.resident.held().is_empty(), ends, "{record}");
     }
     set_current(previous);
 }

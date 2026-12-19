@@ -1747,8 +1747,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   as now. A restored hold reconciles like any other, and also ends once its
   write is past `WRITE_ANSWER` and an authoritative orders read shows no live protective stop of
   its symbol and side under any id, so an id-less one does not hold for ever. A hold of this box's
-  own that another box released ends the same way, and is recorded held after that release until
-  then, so a saved copy keeps it. A restored hold found resting claims its ids
+  own that another box released ends the same way. Until then it is recorded held after that
+  release, so a saved copy keeps it, and without ids, which at the new time could claim a stop the
+  trader took before it. Where another box later held a different placement of the side, either may
+  rest, so the side is held without ids and ends only on that evidence. A restored hold found resting claims its ids
   as the resident's own only where the trader has not taken them (`disowned`) since it was held.
   An account whose last hold ended loses its release times with the registry entry, so a stale
   copy can hold a side again after a rebuild; that fails closed and ends as above.

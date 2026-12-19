@@ -107,6 +107,38 @@ fn parse_entry(value: &Value, now: f64) -> Option<Entry> {
     })
 }
 
+/// Meets this box's own hold, recorded at `held_at`, with another box's later `entry` of its side.
+/// The hold stays, marked restored so it can end on `restored_gone`'s evidence, and `entry`
+/// becomes the state to record. Returns whether that differs from what the client holds.
+fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
+    if entry.held && entry.ids == own.ids {
+        if own.ids.is_empty() {
+            // nothing tells the two apart, so it waits from the later
+            own.restored = Some(entry.at);
+        } else {
+            // the same placement: the first time it was held bounds what its ids may claim
+            own.restored.get_or_insert(held_at);
+        }
+        return false;
+    }
+    if entry.held {
+        // two placements may rest: no id of either proves the side free, so it waits for a side
+        // with no live stop at all
+        own.ids.clear();
+        own.restored = Some(entry.at);
+    } else {
+        own.restored.get_or_insert(held_at);
+    }
+    // Recorded past `entry`, or every saved copy would lose this hold to it, and without ids: at
+    // the new time they could claim a stop the trader took before it.
+    *entry = Entry {
+        at: entry.at + 1.0,
+        held: true,
+        ids: BTreeSet::new(),
+    };
+    true
+}
+
 impl HeldSides {
     /// Writes a side's new state strictly after its last one, so the two never tie.
     fn write(&mut self, side: Side, held: bool, ids: BTreeSet<String>, now: f64) {
@@ -173,9 +205,8 @@ impl HeldSides {
 
     /// Merges a delivered ownership record's holds of `account` into the box's, then holds each
     /// side it records held that this box does not. The box's own later release wins, so a record
-    /// saved before one never revives it. Another box's later release only marks this box's hold
-    /// restored, so it ends on `restored_gone`'s evidence rather than never. Returns whether it
-    /// restored a hold with no ids.
+    /// saved before one never revives it. A side this box already holds stays held (`join`).
+    /// Returns whether it restored a hold with no ids.
     pub(super) fn restore(&mut self, owned: &Value, account: &str, now: f64) -> bool {
         let mut incoming: Vec<(Side, Entry)> = owned["holds"][account]
             .as_object()
@@ -187,29 +218,16 @@ impl HeldSides {
         incoming.sort_by(|(_, a), (_, b)| b.held.cmp(&a.held).then(b.at.total_cmp(&a.at)));
         incoming.truncate(MAX_SIDES);
         let mut idless = false;
-        for (side, entry) in incoming {
+        for (side, mut entry) in incoming {
             let key = side_key(&side.0, order_side(side.1));
             let known = self.record.get(&side);
             if known.is_some_and(|known| !entry.beats(known)) {
                 continue;
             }
             if let Some(own) = self.sides.get_mut(&key) {
-                if !entry.held {
-                    own.restored
-                        .get_or_insert(known.map_or(entry.at, |known| known.at));
-                    // recorded past the release, or every saved copy would lose this hold to it
-                    let ids = own.ids.clone();
-                    let at = entry.at + 1.0;
-                    self.record.insert(
-                        side,
-                        Entry {
-                            at,
-                            held: true,
-                            ids,
-                        },
-                    );
-                    self.changes += 1;
-                }
+                let held_at = known.map_or(entry.at, |known| known.at);
+                self.changes += u64::from(join(own, &mut entry, held_at));
+                self.record.insert(side, entry);
                 continue;
             }
             if entry.held {
@@ -445,6 +463,81 @@ mod tests {
             assert_eq!(restored.len(), 1, "{record}");
             assert!(restored[&side_key("BTCUSDT", SELL)].ids.is_empty());
         }
+    }
+
+    /// One entry on BTCUSDT's sell side, as another box wrote it.
+    fn other_box(at: f64, held: bool, ids: &[&str]) -> Value {
+        copy(json!({ "at": at, "held": held, "ids": ids }))
+    }
+
+    // two boxes each hold a placement of one side: neither's ids may end the other's hold
+    #[test]
+    fn a_later_hold_of_another_placement_leaves_the_side_held_without_ids() {
+        let key = side_key("BTCUSDT", SELL);
+        for own in [&["old"][..], &[]] {
+            let mut sides = HeldSides::default();
+            held(&mut sides, "BTCUSDT", own, 1_000.0);
+            let changes = sides.changes();
+            sides.restore(&other_box(3_000.0, true, &["new"]), "main", NOW);
+            assert!(sides[&key].ids.is_empty(), "{own:?}");
+            assert_eq!(sides[&key].restored, Some(3_000.0));
+            assert!(sides.changes() > changes, "clients hear it");
+            let saved = sides.record("main").unwrap();
+            let mut storage = restarted(&other_box(3_000.0, true, &["new"]));
+            storage.restore(&saved, "main", NOW);
+            assert!(storage[&key].ids.is_empty(), "{saved}");
+
+            // the two boxes settle on one state rather than answering each other for ever
+            let answer = storage.record("main").unwrap();
+            sides.restore(&answer, "main", NOW);
+            let settled = (sides.changes(), storage.changes());
+            for _ in 0..3 {
+                storage.restore(&sides.record("main").unwrap(), "main", NOW);
+                sides.restore(&storage.record("main").unwrap(), "main", NOW);
+            }
+            assert_eq!((sides.changes(), storage.changes()), settled);
+        }
+    }
+
+    #[test]
+    fn a_later_copy_of_the_same_placement_keeps_its_ids_and_first_time() {
+        let mut sides = HeldSides::default();
+        held(&mut sides, "BTCUSDT", &["1"], 1_000.0);
+        let changes = sides.changes();
+        sides.restore(&other_box(3_000.0, true, &["1"]), "main", NOW);
+        let hold = &sides[&side_key("BTCUSDT", SELL)];
+        assert_eq!((&hold.ids, hold.restored), (&ids(&["1"]), Some(1_000.0)));
+        assert_eq!(sides.changes(), changes);
+        sides.restore(&other_box(4_000.0, true, &["1"]), "main", NOW);
+        let hold = &sides[&side_key("BTCUSDT", SELL)];
+        assert_eq!(hold.restored, Some(1_000.0), "however often it comes back");
+    }
+
+    // re-dated past the release, ids could claim a stop the trader took before it
+    #[test]
+    fn a_hold_kept_past_another_boxs_release_is_recorded_without_ids() {
+        let mut sides = HeldSides::default();
+        held(&mut sides, "BTCUSDT", &["1"], 1_000.0);
+        let changes = sides.changes();
+        sides.restore(&other_box(3_000.0, false, &[]), "main", NOW);
+        assert!(sides.changes() > changes, "clients hear it");
+        assert_eq!(sides[&side_key("BTCUSDT", SELL)].ids, ids(&["1"]));
+        let elsewhere = restarted(&sides.record("main").unwrap());
+        assert!(elsewhere[&side_key("BTCUSDT", SELL)].ids.is_empty());
+    }
+
+    #[test]
+    fn an_oversized_copy_keeps_its_held_sides_over_later_released_ones() {
+        let mut many: serde_json::Map<String, Value> = (0..2 * MAX_SIDES)
+            .map(|n| {
+                let key = json!([format!("S{n}"), "sell"]).to_string();
+                (key, json!({ "at": 10 + n, "held": false, "ids": [] }))
+            })
+            .collect();
+        let live = json!(["LIVE", "sell"]).to_string();
+        many.insert(live, json!({ "at": 1, "held": true, "ids": ["1"] }));
+        let sides = restarted(&json!({ "holds": { "main": many } }));
+        assert!(sides.contains_key(&side_key("LIVE", SELL)));
     }
 
     // many small copies cannot add up past the cap, and the box's own placements still hold
