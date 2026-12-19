@@ -1333,6 +1333,34 @@ const OkxDemoMetadata: ExchangeMetadata = {
   enforceWsTunnel: false,
 };
 
+const OkxSpotMetadata: ExchangeMetadata = {
+  ...OkxMetadata,
+  exchangeName: 'okxspot',
+  prettyName: 'OKX Spot',
+  marginTypes: [],
+  positionModes: [PositionMode.OneWay],
+  hideMarginTypeSelector: true,
+  hidePositionModeSelector: true,
+  positionModeIsGlobal: false,
+  hasEmptyPositions: true,
+  doesNotSupportOpenInterest: true,
+  supportsChaser: false,
+  supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice],
+  defaultSLTriggerType: OrderStopTriggerType.LastPrice,
+  features: { ...OkxMetadata.features, positions: false },
+};
+
+const OkxDemoSpotMetadata: ExchangeMetadata = {
+  ...OkxSpotMetadata,
+  exchangeName: 'okxdemospot',
+  prettyName: 'OKX Demo Spot',
+  supportedOnMobile: OkxDemoMetadata.supportedOnMobile,
+  requiresCors: OkxDemoMetadata.requiresCors,
+  forbidCors: OkxDemoMetadata.forbidCors,
+  latencyDomain: OkxDemoMetadata.latencyDomain,
+  enforceWsTunnel: OkxDemoMetadata.enforceWsTunnel,
+};
+
 const OkxEUDemoMetadata: ExchangeMetadata = {
   ...OkxEUMetadata,
   exchangeName: 'okxeudemo' as ExchangeName,
@@ -2380,6 +2408,8 @@ export const exchangeMetadata: {
   'lighter-robinhood': LighterRobinhoodMetadata,
   okx: OkxMetadata,
   okxdemo: OkxDemoMetadata,
+  okxspot: OkxSpotMetadata,
+  okxdemospot: OkxDemoSpotMetadata,
   okxeu: OkxEUMetadata,
   okxeudemo: OkxEUDemoMetadata,
   woo: WooMetadata,

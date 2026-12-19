@@ -38,6 +38,7 @@ family_args() {
   case "$1" in
     asterdex|binance|bitunix|kucoin|kucoinspot|bybit|hyperliquid|txflow|derive|grvt|okx|cryptocom|weex|bingx|mexc|blofin|backpack|bitget|bitrue|phemex|woo|lighter|apexomni|kraken|paradex|polymarket|coinbase|orderly) family=$1 ;;
     bitgetusdc) family=bitget ;;
+    okxspot|okxdemospot) family=okx ;;
     lighter-robinhood) family=lighter ;;
     hyperliquidspot) family=hyperliquid ;;
     krakenspot) family=kraken ;;

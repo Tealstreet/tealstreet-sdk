@@ -96,7 +96,14 @@ fn passphrase_venues_refuse_private_accounts_without_one() {
             "Invalid local signer setup",
         ),
         (
-            &["okx", "okxeu", "okxdemo", "okxeudemo"][..],
+            &[
+                "okx",
+                "okxeu",
+                "okxdemo",
+                "okxeudemo",
+                "okxspot",
+                "okxdemospot",
+            ][..],
             "Invalid local signer setup",
         ),
     ] {
@@ -972,4 +979,20 @@ fn derive_private_requires_wallet_and_session_key() {
         Accept,
     )
     .unwrap();
+}
+
+#[test]
+fn spot_and_demo_spot_are_separately_constructible() {
+    for venue in ["okxspot", "okxdemospot"] {
+        construct(venue, r#"{"publicDataOnly":true}"#).unwrap();
+        construct(
+            venue,
+            r#"{"key":"fixture","secret":"fixture-material","passphrase":"fixture-pass"}"#,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        rejected("okxspot", r#"{"publicDataOnly":true,"testnet":true}"#),
+        "Use okxdemospot for OKX Spot demo trading"
+    );
 }

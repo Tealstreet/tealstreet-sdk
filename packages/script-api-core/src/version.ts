@@ -55,5 +55,6 @@
  *         stop is refused; adding one is not supported.
  * 2.3.1 — `api.constants.ExchangeName` gains `paper`, matching the safe-cex
  *         ExchangeName union for the Tealstreet Demo account (TEAL-553).
+ * 2.3.2 — `api.constants.ExchangeName` gains `okxspot` and `okxdemospot` (TEAL-756).
  */
-export const CORE_API_VERSION = '2.3.1';
+export const CORE_API_VERSION = '2.3.2';

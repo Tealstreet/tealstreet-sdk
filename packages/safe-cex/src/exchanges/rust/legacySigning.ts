@@ -28,7 +28,7 @@ import { finishOkxRequest, isOkxPublicSigningRequest, isOkxUnsignedSigningReques
 
 const BINANCE = new Set<ExchangeName>(['binance', 'binancepm', 'binanceinverse', 'binancespot', 'binanceoptions']);
 const BYBIT = new Set<ExchangeName>(['bybit', 'bybitinverse', 'bybitspot', 'bybitdemo', 'hyrotrader', 'paper']);
-const OKX = new Set<ExchangeName>(['okx', 'okxeu', 'okxdemo', 'okxeudemo']);
+const OKX = new Set<ExchangeName>(['okx', 'okxeu', 'okxdemo', 'okxeudemo', 'okxspot', 'okxdemospot']);
 const BITGET = new Set<ExchangeName>(['bitget', 'bitgetusdc', 'bitgetinverse']);
 
 const isMexcUnsignedRequest = (url = '') => {
