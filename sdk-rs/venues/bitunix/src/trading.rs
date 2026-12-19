@@ -10,8 +10,9 @@ use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{CallAuth, SerialCall, SerialPolicy, Slot};
 use safe_cex_engine::request_context::{
-    Context, Credential, HttpOwnerRetirement, Operation, PendingPlacement, Plan, Policy, Preflight,
-    PreflightPolicy, PreflightPurpose, ReconciliationData, RetryPolicy, WriteResult,
+    Context, Credential, HttpOwnerRetirement, Operation, PendingCancel, PendingPlacement, Plan,
+    Policy, Preflight, PreflightPolicy, PreflightPurpose, ReconciliationData, RetryPolicy,
+    WriteResult,
 };
 use safe_cex_engine::signing::Identity as SigningIdentity;
 use safe_cex_engine::text::JoinWith;
@@ -26,6 +27,7 @@ const FULL_TPSL: &str = "/api/v1/futures/tpsl/position/place_order";
 const CANCEL: &str = "/api/v1/futures/trade/cancel_orders";
 const CANCEL_ALL: &str = "/api/v1/futures/trade/cancel_all_orders";
 const CANCEL_TPSL: &str = "/api/v1/futures/tpsl/cancel_order";
+const TPSL_HISTORY: &str = "/api/v1/futures/tpsl/get_history_orders";
 const AMEND: &str = "/api/v1/futures/trade/modify_order";
 const AMEND_TPSL: &str = "/api/v1/futures/tpsl/modify_order";
 const AMEND_FULL: &str = "/api/v1/futures/tpsl/position/modify_order";
@@ -162,6 +164,13 @@ enum Call {
         parent: String,
         payload: Box<Payload>,
     },
+    /// A TP/SL cancel's receipt, proven only by its exact row CANCELED in history (TEAL-919).
+    ConfirmProtectionCancel {
+        receipt: Box<PendingCancel>,
+        symbol: String,
+        order_id: String,
+        ids: Vec<String>,
+    },
     Amend {
         id: String,
         parent: String,
@@ -191,7 +200,9 @@ impl Step {
     fn read(&self) -> bool {
         matches!(
             self.call,
-            Call::ReconcileReplacement { .. } | Call::ReconcilePositionProtection { .. }
+            Call::ReconcileReplacement { .. }
+                | Call::ReconcilePositionProtection { .. }
+                | Call::ConfirmProtectionCancel { .. }
         )
     }
     fn single_place(&self) -> bool {
@@ -1869,6 +1880,11 @@ impl BitunixFutures {
             Call::ReconcileReplacement { parent, .. } => {
                 (Method::Get, Params::default().str("orderId", parent), None)
             }
+            Call::ConfirmProtectionCancel { symbol, .. } => (
+                Method::Get,
+                Params::default().str("symbol", symbol).str("limit", "100"),
+                None,
+            ),
             _ => (Method::Post, Params::default(), Some(step.body.clone())),
         };
         if !step.read() {
@@ -2366,6 +2382,9 @@ impl BitunixFutures {
         if matches!(request.step.call, Call::ReconcilePositionProtection { .. }) {
             return self.position_protection_answer(cx, request, response);
         }
+        if matches!(request.step.call, Call::ConfirmProtectionCancel { .. }) {
+            return self.protection_cancel_answer(cx, request, response);
+        }
         if request.step.read() {
             return self.replacement_answer(cx, request, response);
         }
@@ -2523,9 +2542,9 @@ impl BitunixFutures {
                 self.debounce(cx, Axis::Positions);
                 Ok(())
             }
-            Call::ReconcileReplacement { .. } | Call::ReconcilePositionProtection { .. } => {
-                unreachable!("a Read call")
-            }
+            Call::ReconcileReplacement { .. }
+            | Call::ReconcilePositionProtection { .. }
+            | Call::ConfirmProtectionCancel { .. } => unreachable!("a Read call"),
         };
         // Settings writes record their acceptance here; order writes did above.
         if accepted.is_ok()
@@ -3045,6 +3064,135 @@ impl BitunixFutures {
         Self::record(cx, request, Err(message.into()))
     }
 
+    fn confirm_protection_cancel(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        target: &str,
+        ids: &[String],
+    ) -> Result<(), Option<VenueError>> {
+        const UNCONFIRMED: &str =
+            "Bitunix acknowledged the cancellation request but didn’t confirm the cancellation";
+        #[derive(Deserialize)]
+        struct Body<'a> {
+            #[serde(borrow)]
+            symbol: Str<'a>,
+        }
+        let symbol = serde_json::from_str::<Body<'_>>(&request.step.body)
+            .ok()
+            .map(|body| body.symbol.to_string())
+            .filter(|symbol| !symbol.is_empty());
+        let (Some(symbol), Some(live)) = (symbol, self.trading.live.get(&request.command)) else {
+            return self.unproven_cancel(cx, request, UNCONFIRMED);
+        };
+        if live.job.kept_sent {
+            return self.unproven_cancel(cx, request, UNCONFIRMED);
+        }
+        let Ok(receipt) = cx.http_pending_cancel(&request.context) else {
+            return self.unproven_cancel(cx, request, UNCONFIRMED);
+        };
+        // Unknown until the read proves it; a proof records Applied over this.
+        self.cancel_failure(request, &error::malformed(UNCONFIRMED, true));
+        if let Some(live) = self.trading.live.get_mut(&request.command) {
+            live.job.steps.push_front(Step {
+                protection: None,
+                path: TPSL_HISTORY,
+                body: String::new(),
+                call: Call::ConfirmProtectionCancel {
+                    receipt: Box::new(receipt),
+                    symbol,
+                    order_id: target.to_owned(),
+                    ids: ids.to_vec(),
+                },
+                delay: 0.0,
+            });
+        }
+        Ok(())
+    }
+
+    /// Positive-only (TEAL-808): the one history row with this exact ID and symbol reads
+    /// CANCELED. Absence, another status or an unreadable reply stays Unknown; never resends.
+    fn protection_cancel_answer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: Response<'_>,
+    ) {
+        let command = request.command;
+        let Call::ConfirmProtectionCancel {
+            receipt,
+            symbol,
+            order_id,
+            ids,
+        } = request.step.call
+        else {
+            return;
+        };
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct History<'a> {
+            #[serde(borrow)]
+            order_list: Vec<HistoryRow<'a>>,
+        }
+        #[derive(Deserialize)]
+        struct HistoryRow<'a> {
+            #[serde(borrow, deserialize_with = "crate::wire::text")]
+            id: Str<'a>,
+            #[serde(borrow)]
+            symbol: Str<'a>,
+            #[serde(borrow)]
+            status: Str<'a>,
+        }
+        let canceled = error::response_data(&response, false)
+            .ok()
+            .and_then(|data| serde_json::from_str::<History<'_>>(data).ok())
+            .is_some_and(|history| {
+                let mut rows = history.order_list.iter().filter(|row| row.id == order_id);
+                rows.next()
+                    .is_some_and(|row| row.symbol == symbol.as_str() && row.status == "CANCELED")
+                    && rows.next().is_none()
+            });
+        let Some(live) = self.trading.live.get_mut(&command) else {
+            return;
+        };
+        live.current = Some((request.slot, request.context));
+        if !canceled || cx.confirm_pending_cancel(*receipt).is_err() {
+            return self.end(
+                cx,
+                command,
+                error::malformed(
+                    "Bitunix acknowledged the cancellation request but didn’t confirm the cancellation",
+                    true,
+                ),
+            );
+        }
+        if let Some(report) = live.job.cancel_report.as_mut() {
+            for id in &ids {
+                report.record(
+                    id,
+                    ElementResult::Applied {
+                        effect: AppliedEffect::Cancel,
+                        target_order_id: Some(id.clone()),
+                        position_key: None,
+                    },
+                );
+            }
+        }
+        self.account.terminal.insert(order_id.clone(), cx.now);
+        self.account.full_position_ids.remove(&order_id);
+        for id in &ids {
+            cx.store.update_order(id, |row| {
+                if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                    row.status = OrderStatus::Canceled;
+                }
+            });
+        }
+        cx.store
+            .forget_lost_orders(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        self.debounce(cx, Axis::Orders);
+        self.advance(cx, command);
+    }
+
     fn cancel_answer(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -3081,23 +3229,22 @@ impl BitunixFutures {
             #[serde(borrow, default = "empty_list")]
             failure_list: &'a serde_json::value::RawValue,
         }
+        // Live: `{"orderId":"…","clientId":null}`. TP/SL orders take no caller ID.
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct CancelReceipt<'a> {
             #[serde(borrow, deserialize_with = "crate::wire::text")]
             order_id: Str<'a>,
+            #[serde(default, rename = "clientId")]
+            _client_id: Option<()>,
         }
         if let Some(target) = protection_id
             && data.trim_start().starts_with('{')
             && serde_json::from_str::<CancelReceipt<'_>>(data)
                 .is_ok_and(|receipt| receipt.order_id == target)
         {
-            // The documented singleton only acknowledges the request.
-            return self.unproven_cancel(
-                cx,
-                request,
-                "Bitunix acknowledged the cancellation request but didn’t confirm the cancellation",
-            );
+            // The receipt only acknowledges the request; TP/SL history must prove it.
+            return self.confirm_protection_cancel(cx, request, target, ids);
         }
         let ack = match data.trim() {
             "null" => Some(Canceled {
@@ -3965,7 +4112,10 @@ fn serial(step: &Step) -> SerialCall {
         } else {
             Operation::Mutation
         },
-        timeout_ms: if matches!(step.call, Call::ReconcilePositionProtection { .. }) {
+        timeout_ms: if matches!(
+            step.call,
+            Call::ReconcilePositionProtection { .. } | Call::ConfirmProtectionCancel { .. }
+        ) {
             5_000
         } else {
             CALL_MS
