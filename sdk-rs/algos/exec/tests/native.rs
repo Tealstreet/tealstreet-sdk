@@ -867,10 +867,11 @@ async fn a_replacement_stop_gives_up_after_six_seconds_and_stops_on_dispose() {
         .run_until(async {
             let (port, cx, _factory) = be_after_cancel().await;
             while be_result(&port).is_none() {
-                assert!(port.commands.borrow().len() <= 26);
+                assert!(port.commands.borrow().len() <= 25);
                 answer_replacement(&port, Err(fenced())).await;
             }
-            assert_eq!(port.commands.borrow().len(), 26);
+            // 251 ms per step here, so the 24th retry would fall past 6 s.
+            assert_eq!(port.commands.borrow().len(), 25);
             let result = be_result(&port).unwrap();
             assert_eq!(result["errorDetails"]["causeCode"], "ORDER_FENCED");
             assert!(
