@@ -22,6 +22,10 @@ retain full sections. This keeps unchanged row identities and bounded replay wor
 
 # CLAUDE.md - safe-cex Package
 
+The CLI account inventory reads `exchangeMetadata` through
+`getSupportedExchangeAccountCredentialSchemas`. Derive uses `enabledInCli`
+for LOCAL trading while its browser rollout follows the web environment flags.
+
 The Rust-only beta build admits only `src/exchanges/rust/betaVenues.ts` names.
 Hosted construction follows that full roster for public and private accounts.
 Bitrue admission is restored by SDK #3502; #3317 dropped a live venue without
