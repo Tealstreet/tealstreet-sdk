@@ -5555,3 +5555,21 @@ raised from the same measurements.
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | bitget | 3156019 | 3159395 | 3160064 | 3170304 | 10909 | `4a03a171091a37a57b32d997f2edc81f60a54aa0613e588032eec5258f6b95c2` |
 | coinbase | 2604907 | 2608397 | 2609152 | 2619392 | 10995 | `f9c05f28d373eb8480e7a0ed6c06abc2acddbd60457d824c1667610e4b7cf494` |
+
+## 2026-12-19 — TEAL-929 break-even waits out the order fence (#4445)
+
+Commit `4ce1a774c8` measured by its own CI family artifacts (run 50506249999). The growth is
+the replacement stop's retry loop in the shared exec crate and the `ORDER_FENCED` cause.
+Families over their cap, or with under 1 KiB left for the review follow-up, are raised. Rule 17
+adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| asterdex | 2583375 | 2583552 | 2593792 | 10417 | `d28a156652ca992e1c7bf1e30125ada3e3fa0808d41a5a9175e0701d531ff485` |
+| binance | 2743894 | 2743296 | 2754560 | 10666 | `fffed4efa7e4ae323be57248ae90ce97c8327b807dbe570e1976ea0b49b14c1c` |
+| bitrue | 2177739 | 2178048 | 2188288 | 10549 | `485c66b70fbee7993b9d431fac841fb1d859e845f9cccb795c03d7a0c3619f5f` |
+| blofin | 2416162 | 2414592 | 2426880 | 10718 | `5abb9ff6930aae403c8675947918f074059f02ae492f15a615fbffad2e1199f8` |
+| bybit | 2956296 | 2955264 | 2967552 | 11256 | `2359474f0aeb375d61eda23bc06e25176572243032847644c9a11ccb0a113213` |
+| kucoin | 2151923 | 2152448 | 2162688 | 10765 | `3f16e8939253fc523eb022e22fe4037cfffb78d58c8056be80e4923bf3e1b23d` |
+| mexc | 2234117 | 2234368 | 2244608 | 10491 | `60c80551644b4a511e2d12b9baa715c0040652afd552fc49e1b48510916a2b14` |
+| txflow | 2423782 | 2422784 | 2434048 | 10266 | `05e65e316d63ed50b79a6ef4fc8071be541d060328ee6bdb744c32ee95e1f268` |
