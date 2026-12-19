@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use safe_cex_algos::{AccountPort, AlgoStore, Change, amend_command, cancel_command, executor};
 use safe_cex_enforced_risk::cli_gate::read_store_book;
+use safe_cex_enforced_risk::host::client_order_id::tag_auto_stop_client_order_id;
 use safe_cex_enforced_risk::host::maintainer::{
     Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
     StoreView,
@@ -257,7 +258,50 @@ fn engine_side(side: OrderSide) -> engine::OrderSide {
     }
 }
 
-fn stop_order(symbol: &str, side: OrderSide, price: f64, amount: f64) -> PlaceOrderOpts {
+/// TEAL-871: the auto stop tag a resident stop carries, on the venues whose adapter keeps a caller id
+/// on one standalone stop and maps it back onto that order's rows (`CLIENT_ORDER_IDS.md`,
+/// Standalone stops; Hyperliquid honors every shape). OKX and BloFin merge a Full stop with the
+/// opposite Full leg and refuse that merge for a caller id, so only their sized stops carry one; an
+/// order the venue would split carries none. Elsewhere the stop goes untagged and an uncertain
+/// placement of it holds its side until a restart or move (`Unresolved`).
+fn auto_stop_tag(venue: &str, amount: f64, max_amount: f64) -> Option<String> {
+    if max_amount > 0.0 && amount > max_amount {
+        return None;
+    }
+    let mut bytes = [0u8; 29];
+    getrandom::getrandom(&mut bytes).ok()?;
+    let minted = match venue {
+        "hyperliquid" => format!(
+            "0x{}",
+            bytes[..16]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ),
+        "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "blofin" if amount <= 0.0 => return None,
+        // `ts` + 29 alphanumerics: tagged `tsasl` + 26, within every one of these venues' 32
+        "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "blofin" | "bitget" | "bitgetusdc"
+        | "bitgetinverse" => {
+            const ALPHANUMERIC: &[u8] =
+                b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+            let suffix: String = bytes
+                .iter()
+                .map(|b| ALPHANUMERIC[usize::from(*b) % ALPHANUMERIC.len()] as char)
+                .collect();
+            format!("ts{suffix}")
+        }
+        _ => return None,
+    };
+    tag_auto_stop_client_order_id(Some(&minted))
+}
+
+fn stop_order(
+    symbol: &str,
+    side: OrderSide,
+    price: f64,
+    amount: f64,
+    tag: Option<String>,
+) -> PlaceOrderOpts {
     PlaceOrderOpts {
         symbol: symbol.to_owned(),
         kind: engine::OrderType::StopLoss,
@@ -273,7 +317,7 @@ fn stop_order(symbol: &str, side: OrderSide, price: f64, amount: f64) -> PlaceOr
         trigger_type: None,
         tp_trigger_type: None,
         sl_trigger_type: None,
-        client_order_id: None,
+        client_order_id: tag,
         close: None,
         stp_mode: None,
         bybit_bbo: None,
@@ -324,13 +368,16 @@ pub(crate) struct Resident {
 /// A placement that is or may be resting but the store has not shown: an acknowledged one by
 /// the ids its answer returned, an unknown one (or an empty acknowledgement) by none. It never
 /// lapses on time, since the engine's uncertain-placement fence admits enforced reduce-only
-/// orders. With no ids nothing correlates a later row to it, so it holds that side for the
-/// client until a box restart or move (a rebuilt account on this box keeps it); the caller-id
-/// tag is what lets it end sooner.
+/// orders. A tagged one is also found by its auto stop tag (TEAL-871): a row carrying it is that
+/// order, and its id is kept once a settled row shows it. With neither, nothing correlates a later
+/// row to it, so it holds that side for the client until a box restart or move (a rebuilt account
+/// on this box keeps it). A row's absence never ends a hold.
 pub struct Unresolved {
     symbol: String,
     side: engine::OrderSide,
     ids: BTreeSet<String>,
+    /// The auto stop tag it was sent with (`auto_stop_tag`).
+    tag: Option<String>,
     /// One of its ids filled: once no row of it is live and its position side is flat, it ended.
     filled: bool,
 }
@@ -345,13 +392,49 @@ enum Reconciled {
 }
 
 impl Unresolved {
-    fn new(symbol: &str, side: engine::OrderSide, ids: BTreeSet<String>) -> Self {
+    fn new(
+        symbol: &str,
+        side: engine::OrderSide,
+        ids: BTreeSet<String>,
+        tag: Option<String>,
+    ) -> Self {
         Unresolved {
             symbol: symbol.to_owned(),
             side,
             ids,
+            tag,
             filled: false,
         }
+    }
+
+    /// `order` is this placement's: under one of its ids, or carrying its tag.
+    fn carried_by(&self, order: &engine::Order) -> bool {
+        self.ids.contains(&order.id)
+            || self
+                .tag
+                .as_deref()
+                .is_some_and(|tag| order.client_order_id.as_deref() == Some(tag))
+    }
+
+    /// Keeps the id of each settled row carrying its tag, so a later fill names it. A creating row
+    /// is an optimistic stand-in (BloFin `creating:<tag>`): its id is no venue order's.
+    fn learn_tagged_ids(&mut self, store: &AlgoStore) -> &Self {
+        if self.tag.is_none() {
+            return self;
+        }
+        let ids: Vec<String> = store
+            .orders
+            .iter()
+            .filter(|order| {
+                order.status != engine::OrderStatus::Creating
+                    && order.symbol == self.symbol
+                    && order.side == self.side
+                    && self.carried_by(order)
+            })
+            .map(|order| order.id.clone())
+            .collect();
+        self.ids.extend(ids);
+        self
     }
 
     /// Its standing in `store`, or None while it may still be live and unseen: the orders read
@@ -370,7 +453,7 @@ impl Unresolved {
             .orders
             .iter()
             .filter(|order| {
-                self.ids.contains(&order.id)
+                self.carried_by(order)
                     && order.side == self.side
                     && is_loss_stop_for(&order_of(order), &self.symbol, guards)
             })
@@ -427,16 +510,18 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
         return;
     }
     let now = executor::now_ms();
-    held.retain(|_, placement| match placement.reconciled(store) {
-        None => true,
-        Some(Reconciled::Resting) => {
-            for id in &placement.ids {
-                state.remember_own_auto_stop(id, account, now);
+    held.retain(
+        |_, placement| match placement.learn_tagged_ids(store).reconciled(store) {
+            None => true,
+            Some(Reconciled::Resting) => {
+                for id in &placement.ids {
+                    state.remember_own_auto_stop(id, account, now);
+                }
+                false
             }
-            false
-        }
-        Some(Reconciled::Ended) => false,
-    });
+            Some(Reconciled::Ended) => false,
+        },
+    );
 }
 
 /// Reports a held placement with no id to correlate (`unresolved_report`).
@@ -693,10 +778,10 @@ impl Resident {
         self.policy = Some(policy);
     }
 
-    /// Holds `key`'s side. With no id to correlate, the side stays the client's until a box
+    /// Holds `key`'s side. With no id or tag to correlate, the side stays the client's until a box
     /// restart or move, so it is reported (throttled per box by the Sentry fingerprint).
     fn hold(&self, key: String, placed: Unresolved) {
-        if placed.ids.is_empty() {
+        if placed.ids.is_empty() && placed.tag.is_none() {
             report_unresolved(&self.owner, &self.port.store().venue);
         }
         self.held().insert(key, placed);
@@ -861,7 +946,12 @@ impl Resident {
             return SendResult::AccountChanged;
         }
         let placement = match &action {
-            Action::PlaceStop { symbol, side, .. } => {
+            Action::PlaceStop {
+                symbol,
+                side,
+                amount,
+                ..
+            } => {
                 let key = side_key(symbol, engine_side(*side));
                 if self.held().contains_key(&key) {
                     if self.warned.insert(key.clone()) {
@@ -875,7 +965,15 @@ impl Resident {
                         may_have_taken_effect: true,
                     };
                 }
-                Some((key, symbol.clone(), engine_side(*side)))
+                let tag = {
+                    let store = self.port.store();
+                    let max = store
+                        .markets
+                        .get(symbol)
+                        .map_or(0.0, |market| market.limits.amount.max);
+                    auto_stop_tag(&store.venue, *amount, max)
+                };
+                Some((key, symbol.clone(), engine_side(*side), tag))
             }
             _ => None,
         };
@@ -906,7 +1004,13 @@ impl Resident {
                 "place",
                 Command::PlaceOrders {
                     command: id,
-                    orders: vec![stop_order(&symbol, side, price, amount)],
+                    orders: vec![stop_order(
+                        &symbol,
+                        side,
+                        price,
+                        amount,
+                        placement.as_ref().and_then(|(.., tag)| tag.clone()),
+                    )],
                 },
             ),
             Action::Cancel { orders } => (
@@ -937,11 +1041,14 @@ impl Resident {
             crate::state::Log::info(&format!("{account}: resident auto stop {kind}"));
             // held before it is queued: a task cut short mid-write (a same-box rebuild) leaves its
             // side held for the next resident, never free
-            if let Some((key, symbol, side)) = &provisional {
+            if let Some((key, symbol, side, tag)) = &provisional {
                 holds
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(key.clone(), Unresolved::new(symbol, *side, BTreeSet::new()));
+                    .insert(
+                        key.clone(),
+                        Unresolved::new(symbol, *side, BTreeSet::new(), tag.clone()),
+                    );
             }
             mark(id);
             queued = command.take().map(|command| port.command(command));
@@ -952,9 +1059,11 @@ impl Resident {
             return SendResult::AccountChanged;
         };
         let mut placed_ids: Option<BTreeSet<String>> = None;
+        // a tagged placement cut short is still found by its tag
         let mut unanswered = Unanswered(
             placement
                 .as_ref()
+                .filter(|(.., tag)| tag.is_none())
                 .map(|_| (self.owner.clone(), self.port.store().venue.clone())),
         );
         let answer = tokio::time::timeout(WRITE_ANSWER, queued).await;
@@ -966,8 +1075,8 @@ impl Resident {
                 self.account,
                 WRITE_ANSWER.as_secs()
             ));
-            if let Some((key, symbol, side)) = placement {
-                self.hold(key, Unresolved::new(&symbol, side, BTreeSet::new()));
+            if let Some((key, symbol, side, tag)) = placement {
+                self.hold(key, Unresolved::new(&symbol, side, BTreeSet::new(), tag));
             }
             return SendResult::Failed {
                 message: "no answer; the write may still complete".into(),
@@ -996,7 +1105,7 @@ impl Resident {
             }
         };
         // a placement that is or may be resting holds its side until the store shows it
-        if let Some((key, symbol, side)) = placement {
+        if let Some((key, symbol, side, tag)) = placement {
             let ids = match &result {
                 SendResult::Done { ids } => Some(ids.iter().cloned().collect()),
                 SendResult::Failed {
@@ -1006,7 +1115,7 @@ impl Resident {
                 _ => None,
             };
             match ids {
-                Some(ids) => self.hold(key, Unresolved::new(&symbol, side, ids)),
+                Some(ids) => self.hold(key, Unresolved::new(&symbol, side, ids, tag)),
                 // proven to have taken no effect: its provisional hold goes
                 None => {
                     self.held().remove(&key);
