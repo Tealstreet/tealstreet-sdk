@@ -192,6 +192,9 @@ enum Action {
     },
     Call(&'static str, Value),
 }
+/// `placeOrder` for a stop whose predecessor was just cancelled: the host waits out the
+/// block an "order not found" cancel leaves on the symbol (TEAL-929).
+pub(crate) const PLACE_REPLACEMENT: &str = "placeReplacement";
 const UNPROTECTED: &str = "position unprotected; no stop is in place";
 const MAYBE_UNPROTECTED: &str =
     "the position may be unprotected, check your open orders for a new stop";
@@ -209,8 +212,12 @@ impl Action {
     fn prepare(self, store: &Value) -> Result<(&'static str, Value), String> {
         match self {
             Self::Buy(spec) => Ok(("placeOrder", json!([spec.prepare(store)?]))),
-            Self::Order(order) | Self::Replacement { order, .. } => Ok((
+            Self::Order(order) => Ok((
                 "placeOrder",
+                json!([placement::prepare_order(order, store)?]),
+            )),
+            Self::Replacement { order, .. } => Ok((
+                PLACE_REPLACEMENT,
                 json!([placement::prepare_order(order, store)?]),
             )),
             Self::Call(method, args) => Ok((method, args)),
@@ -514,7 +521,7 @@ impl Exec {
         self.activities.context(pending.activity, &args, true, host);
         let token = self.id();
         let parallel = pending.parallel;
-        pending.current_place = matches!(method, "placeOrder" | "placeOrders");
+        pending.current_place = matches!(method, "placeOrder" | "placeOrders" | PLACE_REPLACEMENT);
         self.pending.insert(token, pending);
         if let Err(error) = host.call_scoped(token, method, args, parallel) {
             self.complete(token, Err(error), host);

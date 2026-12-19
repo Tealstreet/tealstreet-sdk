@@ -5,7 +5,7 @@ use std::rc::{Rc, Weak};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory};
 use safe_cex_engine::command::decode_command;
 use safe_cex_engine::engine::{Command, CommandId};
-use safe_cex_engine::error::{Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, Outcome, VenueError};
 use safe_cex_engine::model::OrderStatus;
 use serde_json::{Value, json};
 
@@ -357,6 +357,7 @@ impl Host for Adapter {
         } else {
             None
         };
+        let replacement = (method == crate::PLACE_REPLACEMENT).then_some(args);
         let mut adapter = self.clone();
         let reservation = {
             if self.parallel.get() >= crate::MAX_PARALLEL {
@@ -385,11 +386,12 @@ impl Host for Adapter {
             } else if let Some(wait) = wait {
                 crate::waits::run(wait, &adapter.cx, || adapter.snapshot()).await
             } else {
-                adapter
-                    .cx
-                    .port
-                    .command(command.expect("engine call"))
-                    .await
+                let command = command.expect("engine call");
+                let reply = match replacement {
+                    Some(args) => adapter.place_replacement(command, &args).await,
+                    None => adapter.cx.port.command(command).await,
+                };
+                reply
                     .map(|s| serde_json::from_str(&s).unwrap_or(Value::String(s)))
                     .map_err(serialize_error)
                     .and_then(|value| {
@@ -480,7 +482,7 @@ pub fn translate(
         "placeOrders" => {
             json!({"op":"placeOrders","command":id,"orders":args.first().filter(|v|v.is_array()).ok_or("Missing orders")?})
         }
-        "placeOrder" => {
+        "placeOrder" | crate::PLACE_REPLACEMENT => {
             json!({"op":"placeOrders","command":id,"orders":[args.first().ok_or("Missing order")?]})
         }
         "updateOrder" => {
@@ -545,7 +547,47 @@ pub fn serialize_error(error: VenueError) -> Value {
     data
 }
 
+/// How long a replacement stop waits for the orders read that lifts the symbol's block.
+const FENCED_REPLACEMENT_WAIT_MS: u64 = 3_000;
+const FENCED_REPLACEMENT_RETRY_MS: u64 = 250;
+
 impl Adapter {
+    /// Sends again only after `OrderFenced`, which proves nothing went out.
+    async fn place_replacement(
+        &self,
+        mut command: Command,
+        args: &Value,
+    ) -> Result<String, VenueError> {
+        let mut waited = 0;
+        loop {
+            let error = match self.cx.port.command(command).await {
+                Err(error) if error.cause_code == Some(ErrorCause::OrderFenced) => error,
+                reply => return reply,
+            };
+            if waited >= FENCED_REPLACEMENT_WAIT_MS {
+                return Err(error);
+            }
+            self.cx.sleep_ms(FENCED_REPLACEMENT_RETRY_MS).await;
+            waited += FENCED_REPLACEMENT_RETRY_MS;
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.check_action().is_err() {
+                return Err(error);
+            }
+            if self.cx.scope.is_disposed() {
+                return Err(error);
+            }
+            command = match translate(
+                crate::PLACE_REPLACEMENT,
+                args,
+                self.cx.port.next_command_id(),
+                &self.cx.port.capabilities(),
+            ) {
+                Ok(command) => command,
+                Err(_) => return Err(error),
+            };
+        }
+    }
+
     fn run_algo(&self, request: AlgoRequest) -> Result<AlgoReply, VenueError> {
         let mut reply = AlgoReply::default();
         match request {

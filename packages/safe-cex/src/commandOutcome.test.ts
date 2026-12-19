@@ -319,6 +319,7 @@ describe('closed history diagnostic tags', () => {
   it.each([
     'ORDER_GONE',
     'STALE_NONCE',
+    'ORDER_FENCED',
     'PROTECTIVE_AMEND_REFUSED',
     'REDUCE_ONLY_NO_POSITION',
     'POST_ONLY_WOULD_TAKE',

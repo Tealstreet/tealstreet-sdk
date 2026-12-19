@@ -143,7 +143,13 @@ export class BreakevenCommand extends TradingBaseCommand {
     // Placing first is not safe: with one stop per position, the later cancel would remove the new one.
     const cancels = existingStops.length > 0 && Boolean(exchange.cancelOrders);
     const cancelError = cancels ? await failureOf(async () => exchange.cancelOrders!(existingStops)) : undefined;
-    const placeError = await failureOf(async () => exchange.placeOrder!(replacement));
+    let placeError = await failureOf(async () => exchange.placeOrder!(replacement));
+    // An "order not found" cancel blocks the symbol until orders are read again. ORDER_FENCED
+    // proves nothing was sent, so only that refusal is tried again.
+    for (let waited = 0; cancels && isFenced(placeError) && waited < FENCED_WAIT_MS; waited += FENCED_RETRY_MS) {
+      await sleep(FENCED_RETRY_MS);
+      placeError = await failureOf(async () => exchange.placeOrder!(replacement));
+    }
     if (cancelError) {
       const listed = new Set((exchange.store?.orders ?? []).filter(isLive).map((order: Order) => order.id));
       throw unconfirmedCancel(
@@ -174,6 +180,12 @@ export class BreakevenCommand extends TradingBaseCommand {
 
 // Some venues keep finished orders in the store; cancelling one can block new orders on the symbol.
 const isLive = (order: Order): boolean => order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled;
+
+const FENCED_WAIT_MS = 3_000;
+const FENCED_RETRY_MS = 250;
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const isFenced = (error: Error | undefined): boolean =>
+  (error as { causeCode?: string } | undefined)?.causeCode === 'ORDER_FENCED';
 
 const failureOf = async (call: () => Promise<unknown>): Promise<Error | undefined> => {
   try {
