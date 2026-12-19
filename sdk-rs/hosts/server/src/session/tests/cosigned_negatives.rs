@@ -1223,3 +1223,52 @@ async fn cosigned_builder_fee_rebuild_by_the_parked_owner_itself_tells_it_once()
         again.close();
     }
 }
+
+#[tokio::test]
+async fn a_write_queued_on_a_fee_retired_engine_never_reaches_the_venue() {
+    let f = fixture_with_resting_orders(true, true).await;
+    let mut device = Device::default();
+    let mut old = Resident::start(&f, &mut device).await;
+    let client = old.session.as_ref().unwrap().joined["acct"].client.id;
+    let order =
+        json!({"symbol":"BTCUSDT","side":"buy","type":"limit","amount":0.001,"price":50000});
+    let queue = |account: &Account, command: u64| {
+        let input = json!({"op":"placeOrders","orders":[order.clone()],"command":command});
+        assert!(matches!(
+            account.handle.input(client, &input.to_string()),
+            Ok(true)
+        ));
+    };
+    let drive = async |old: &mut Resident, device: &mut Device, until: &dyn Fn() -> bool| {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while !until() {
+                tokio::select! {
+                    Some(text) = old._sent.recv() => {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        if frame["t"] == "sign-req" {
+                            device.answer(old.session.as_mut().unwrap(), frame, Answer::Correct).await;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+        })
+        .await;
+    };
+
+    // Control: a write queued on the live engine reaches the venue.
+    let before = f.private_writes.load(Ordering::SeqCst);
+    queue(&old.account, 1_000_000);
+    let writes = f.private_writes.clone();
+    drive(&mut old, &mut device, &|| {
+        writes.load(Ordering::SeqCst) > before
+    })
+    .await;
+    assert_eq!(f.private_writes.load(Ordering::SeqCst), before + 1);
+
+    // Queued just before a fee rebuild fenced it: the retired engine sends nothing.
+    old.account.running.fence_algo_commands();
+    queue(&old.account, 1_000_001);
+    drive(&mut old, &mut device, &|| false).await;
+    assert_eq!(f.private_writes.load(Ordering::SeqCst), before + 1);
+}

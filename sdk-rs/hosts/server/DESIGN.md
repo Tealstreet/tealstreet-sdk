@@ -1584,10 +1584,15 @@ Sessions and resume (same semantics as today):
   could not receive under its own resume ID, and a claim still awaiting the report
   goes to that session's live output when the report arrives.
   Claims follow the registry key, not the build fingerprint, since a device parked
-  on DELEGATED may return as COSIGNED. The socket whose own init retires the
-  account is told through its joining output, so its resumed park claims nothing.
-  From the fence until the retired engine is gone, a manual write on it is refused
-  as `notSent` rather than sent with the old fee policy.
+  on DELEGATED may return as COSIGNED. A session whose own init retires the
+  account is told through its joining output, so the park it resumed from claims
+  nothing, however many sockets retry that resume ID. A holder that parks before
+  the retired host reports is owed the stop then; live holders are told under the
+  same lock, so a parking holder is never in neither set. Live holders are told
+  once per socket, however many labels it holds.
+  From the fence the retired engine sends nothing: a manual write on it is refused
+  as `notSent`, and its transport refuses anything already queued, rather than
+  reaching the venue with the old fee policy.
 - **Stop notices name their algo.** Every "Chase on X stopped: …" or "TWAP on X stopped: …" (live, break-glass, SIGTERM, grace expiry, failed signer) is its own `error`, `data: [message, {forceToast: true, algo: {kind: "chase"|"twap", id}}]`, where `id` is the algo's `activeChasers`/`activeTWAPs` row id, so the page dedupes exactly. Errors the page missed still arrive joined in one notice without `algo`.
 
 ## Remote signer (claude-4yjlw0)

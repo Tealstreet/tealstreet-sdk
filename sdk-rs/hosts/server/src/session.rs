@@ -155,6 +155,7 @@ pub struct Session {
     /// Marks this socket's builds builder-fee exempt while the session lives.
     _builder_fee_policy: Option<crate::accounts::BuilderFeeExemptSocket>,
     _blofin_broker: Option<crate::accounts::BlofinBrokerSocket>,
+    _resumed_from: Option<crate::accounts::ResumedFromSocket>,
     /// Settings refusals already sent per account and registration, so backoff
     /// retries are quiet; cleared before an init proceeds to account obtain.
     refused: HashMap<String, RefusalNotifications>,
@@ -335,6 +336,7 @@ impl Session {
             taken_over: Arc::new(tokio::sync::Notify::new()),
             _builder_fee_policy: builder_fee_policy,
             _blofin_broker: blofin_broker,
+            _resumed_from: None,
             refused: HashMap::new(),
             early: HashMap::new(),
             early_journal: bounds::EarlyJournal::default(),
@@ -1158,6 +1160,11 @@ impl Session {
             self.identity.user.clone(),
             self.identity.token.clone(),
         ) {
+            self._resumed_from = Some(crate::accounts::ResumedFromSocket::mark(
+                &self.registry,
+                self.socket,
+                from.clone(),
+            ));
             let outputs = Arc::new(Mutex::new(HashMap::<String, Out>::new()));
             let (routes, socket_out) = (outputs.clone(), self.out.clone());
             let outbox = move |name: &str| {

@@ -187,6 +187,9 @@ pub struct Running {
     pub(crate) test_scope_child_dropped: Arc<AtomicBool>,
     #[cfg(test)]
     pub(crate) test_fee_stop_observed_command_fence: AtomicBool,
+    /// Whether this account's algo host started with a resident Auto SL gate.
+    #[cfg(test)]
+    pub(crate) test_auto_stop_gated: AtomicBool,
     unheard_budget: &'static UnheardBudget,
     /// The newest risk policy revision delivered to the account (TEAL-835), published before
     /// the algo host reads it, so a resident round on an older one yields before its next write.
@@ -260,7 +263,7 @@ impl Drop for AlgoHostExit {
             .map(|snapshot| snapshot())
             .unwrap_or_default();
         let mut kept = fee_stop_output(&chases, &twaps, &AlgoStore::default(), &self.name);
-        if self.running.algo_commands_fenced() {
+        if self.running.commands_fenced() {
             if let Some(port) = &self.port {
                 let (notices, ends) = port.take_unheard_for_dispose();
                 kept.notices.extend(notices);
@@ -269,7 +272,7 @@ impl Drop for AlgoHostExit {
             self.running.clear_work();
         }
         self.running.publish_fee_stop(kept);
-        if self.running.algo_commands_fenced()
+        if self.running.commands_fenced()
             && let Some(handle) = &self.handle
         {
             self.running
@@ -302,6 +305,8 @@ impl Running {
             test_scope_child_dropped: Arc::default(),
             #[cfg(test)]
             test_fee_stop_observed_command_fence: AtomicBool::new(false),
+            #[cfg(test)]
+            test_auto_stop_gated: AtomicBool::new(false),
             unheard_budget: &UNHEARD,
             risk_revision: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, feature = "delegated-order-frames"))]
@@ -354,7 +359,8 @@ impl Running {
         *self.commands_fenced.lock().unwrap() = true;
     }
 
-    fn algo_commands_fenced(&self) -> bool {
+    /// Set once a builder-fee rebuild retires this engine; its transport refuses IO too.
+    pub(crate) fn commands_fenced(&self) -> bool {
         *self.commands_fenced.lock().unwrap()
     }
 
@@ -503,7 +509,7 @@ impl Running {
     fn with_twap_restore_admission<T>(&self, dispatch: impl FnOnce() -> T) -> Option<T> {
         // Serialize publishing the restored jobs with the retiring host's stop snapshot.
         let _handover = self.release_handover.lock().unwrap();
-        if self.release_marked.lock().unwrap().is_some() || self.algo_commands_fenced() {
+        if self.release_marked.lock().unwrap().is_some() || self.commands_fenced() {
             return None;
         }
         Some(dispatch())
@@ -1988,6 +1994,10 @@ async fn run_algo_host(
     if !running.start_algo_host() {
         return;
     }
+    #[cfg(test)]
+    running
+        .test_auto_stop_gated
+        .store(auto_stop.is_some(), Ordering::Release);
     // An algo host that cannot run never takes the account with it: the account's
     // own stop disposes the engine directly once this host is gone.
     let Ok(mut feed) = Feed::join(handle.clone(), client).await else {
@@ -1995,7 +2005,7 @@ async fn run_algo_host(
             "{}: algo host could not join its account; algos are unavailable",
             who.account
         ));
-        if take_queued_fee_disposal(&mut inbox).is_some() || running.algo_commands_fenced() {
+        if take_queued_fee_disposal(&mut inbox).is_some() || running.commands_fenced() {
             running.dispose_fee_engine(&handle, link_signer.as_deref());
         }
         return;
@@ -2643,7 +2653,7 @@ async fn run_algo_host(
         None => match take_queued_fee_disposal(&mut inbox) {
             Some((reason, stopped)) => (true, reason, stopped, None, true),
             None => {
-                let fenced = running.algo_commands_fenced();
+                let fenced = running.commands_fenced();
                 (fenced, "algo feed ended".to_owned(), None, None, fenced)
             }
         },
