@@ -653,6 +653,19 @@ fn a_failed_order_read_leaves_orders_stale_after_a_reopen() {
     h.reply("open_orders", r#"{"message":"unavailable"}"#, "");
     assert!(stale(&h), "a failed read lists nothing");
     assert!(h.engine.store().loaded().orders);
+    let due = h.now + 5_000.;
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
+            _ => None,
+        })
+        .expect("the failed list is retried");
+    h.timer(timer, due);
+    h.reply("open_orders", r#"{"r":[]}"#, "");
+    assert!(!stale(&h));
 }
 
 #[test]

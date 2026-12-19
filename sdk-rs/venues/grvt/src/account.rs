@@ -25,6 +25,8 @@ const AUTH: &str = "/auth/api_key/login";
 const SUMMARY: &str = "/lite/v1/aggregated_account_summary";
 const POSITIONS: &str = "/lite/v1/positions";
 const ORDERS: &str = "/lite/v1/open_orders";
+/// The retry of a failed order list while `loaded.orders_stale`.
+const ORDERS_RELIST_MS: f64 = 5_000.0;
 const LEVERAGE: &str = "/lite/v1/get_all_initial_leverage";
 const BUILDERS: &str = "/full/v1/get_authorized_builders";
 const RECENT_LIMIT: usize = 1000;
@@ -2633,6 +2635,10 @@ impl Grvt {
                     self.refresh_orders(cx);
                 }
                 cx.store.set_orders_part(cx.store.orders().to_vec(), None);
+                // Nothing else lists orders after a stream gap.
+                if cx.store.loaded().orders_stale && self.account.orders_timer.is_none() {
+                    self.account.orders_timer = Some(cx.set_timer(ORDERS_RELIST_MS));
+                }
             }
             Request::Leverage { command, .. } => {
                 if let Some((command, _)) = command {
