@@ -378,6 +378,9 @@ pub struct AccountState {
     /// Stale only because the last read rejected rows, on these markets: it is
     /// retried, but it still proves absence everywhere else.
     orders_stale_unproven: Option<Vec<String>>,
+    /// The last read left out a market that changed meanwhile. Retried like a stale read, but
+    /// what the read did admit stands, so it never withholds an answer.
+    orders_refused: bool,
     last_orders_retry_at: f64,
     wallet_in_flight: bool,
     wallet_follow_up: bool,
@@ -2413,7 +2416,9 @@ impl BybitLinear {
             }
             return;
         }
-        if self.account.orders_stale && now - self.account.last_orders_retry_at >= ORDERS_RETRY_MS {
+        if (self.account.orders_stale || self.account.orders_refused)
+            && now - self.account.last_orders_retry_at >= ORDERS_RETRY_MS
+        {
             self.account.last_orders_retry_at = now;
             self.fetch_orders(cx);
         }
@@ -3914,12 +3919,8 @@ impl BybitLinear {
             &unproven,
         );
         if let Some(refused) = committed {
-            // Rows of a market that changed meanwhile were dropped, and nothing else lists them
-            // again: the tick retries, and the markets this read admitted stay proved.
-            if !refused.is_empty() {
-                self.account.orders_stale = true;
-                self.account.orders_stale_unproven.get_or_insert_default();
-            }
+            // Nothing else would list the dropped rows again.
+            self.account.orders_refused = !refused.is_empty();
             let refused_id = |id: &String| {
                 route_symbols
                     .get(id)
