@@ -314,6 +314,28 @@ impl World {
             .collect()
     }
 
+    /// The holds records sent to live holders (`auto-stop-owned`, TEAL-875).
+    fn owned_frames(&self) -> Vec<Value> {
+        self.frames
+            .borrow()
+            .iter()
+            .filter(|frame| frame["d"]["op"] == "auto-stop-owned")
+            .map(|frame| frame["d"]["data"]["autoStopOwned"].clone())
+            .collect()
+    }
+
+    /// A client joins and hears the holds record, as the client saves it into the ownership
+    /// record; it leaves again, so the resident may write.
+    async fn joined_record(&mut self) -> Value {
+        self.held.set(true);
+        self.resident.take_input(Input::Joined);
+        self.resident.round(false).await;
+        self.held.set(false);
+        self.owned_frames()
+            .pop()
+            .expect("the joiner hears the holds record")
+    }
+
     fn writers(&self) -> Vec<Value> {
         self.frames
             .borrow()
@@ -1728,4 +1750,182 @@ async fn measure_the_idle_resident() {
     for (count, ticker_ms) in [(0, 0), (n, 0), (0, 100), (n, 100)] {
         println!("{}", idle_cost(count, seconds, ticker_ms).await);
     }
+}
+
+/// The fixture's policy carrying the ownership record a client saved.
+fn delivery_with(record: &Value) -> Delivery {
+    Delivery {
+        owned: record.clone(),
+        ..delivery(1, true)
+    }
+}
+
+// TEAL-875: an unknown placement's hold reaches the client in the holds record, and a resident
+// built after a box restart (no shared holds) restores it from the policy the client delivers,
+// so it never places a second stop beside one that may rest. Control: the same restart with a
+// record that never heard the hold places.
+#[tokio::test]
+async fn a_restarted_resident_restores_an_unknown_placement_from_the_record() {
+    let mut first = world();
+    *first.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[]))));
+    first.resident.deliver(&delivery(1, true));
+    first.resident.round(true).await;
+    assert_eq!(first.placed().len(), 1);
+    assert!(
+        first.owned_frames().is_empty(),
+        "nobody holds the account live to hear it"
+    );
+    let record = first.joined_record().await;
+    first.held.set(true);
+    first.resident.round(false).await;
+    assert_eq!(
+        first.owned_frames().len(),
+        1,
+        "an unchanged record is not resent"
+    );
+
+    let mut restarted = world();
+    restarted.resident.deliver(&delivery_with(&record));
+    restarted.resident.round(true).await;
+    assert!(
+        restarted.placed().is_empty(),
+        "{record} {:?}",
+        restarted.venue.sent.borrow()
+    );
+    assert_eq!(restarted.resident.held().len(), 1);
+
+    let mut control = world();
+    control.resident.deliver(&delivery(1, true));
+    control.resident.round(true).await;
+    assert_eq!(
+        control.placed().len(),
+        1,
+        "control: no record, so it places"
+    );
+}
+
+// TEAL-875: a hold the box saw end is released in the record, so the restarted resident places;
+// the record saved while it was still held restores it, so the restarted resident does not.
+#[tokio::test]
+async fn a_released_hold_saved_to_the_record_restores_nothing() {
+    let mut first = world();
+    *first.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    first.resident.deliver(&delivery(1, true));
+    first.resident.round(true).await;
+    let trigger = first.placed()[0].trigger_price.unwrap();
+    let while_held = first.joined_record().await;
+    let mut row = full_stop_at("auto-1", trigger);
+    row.status = engine::OrderStatus::Canceled;
+    first.venue.store.borrow_mut().orders = vec![row];
+    let released = first.joined_record().await;
+    assert!(first.resident.held().is_empty());
+
+    let restart = |record: &Value| {
+        let mut world = world();
+        world.resident.deliver(&delivery_with(record));
+        world
+    };
+    let mut after_release = restart(&released);
+    after_release.resident.round(true).await;
+    assert_eq!(after_release.placed().len(), 1, "{released}");
+    let mut still_held = restart(&while_held);
+    still_held.resident.round(true).await;
+    assert!(still_held.placed().is_empty(), "{while_held}");
+}
+
+// TEAL-875: a record a client saved before the box released a hold never revives it on that box
+// (a rebuilt account delivering the client's stale copy): the box's own release is later.
+#[tokio::test]
+async fn a_stale_record_never_revives_a_hold_the_box_released() {
+    let holds = Holds::default();
+    let mut first = world_holding(holds.clone());
+    *first.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    first.resident.deliver(&delivery(1, true));
+    first.resident.round(true).await;
+    let trigger = first.placed()[0].trigger_price.unwrap();
+    let stale = first.joined_record().await;
+    let mut row = full_stop_at("auto-1", trigger);
+    row.status = engine::OrderStatus::Canceled;
+    first.venue.store.borrow_mut().orders = vec![row];
+    first.resident.round(false).await;
+    assert!(holds.lock().unwrap().is_empty());
+
+    let mut successor = world_holding(holds);
+    successor.resident.deliver(&delivery_with(&stale));
+    successor.resident.round(true).await;
+    assert_eq!(successor.placed().len(), 1, "the box released it");
+    let mut elsewhere = world();
+    elsewhere.resident.deliver(&delivery_with(&stale));
+    elsewhere.resident.round(true).await;
+    assert!(
+        elsewhere.placed().is_empty(),
+        "control: another box restores it"
+    );
+}
+
+// TEAL-875: an id-less restored hold ends only once its write is past its answer bound and an
+// authoritative read shows no live protective stop of its side under any id; then it places.
+#[tokio::test]
+async fn a_restored_hold_ends_once_nothing_of_its_side_can_rest() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut first = world();
+    *first.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[]))));
+    first.resident.deliver(&delivery(1, true));
+    first.resident.round(true).await;
+    let record = first.joined_record().await;
+
+    let mut restarted = world();
+    restarted.resident.deliver(&delivery_with(&record));
+    restarted.resident.round(true).await;
+    assert!(restarted.placed().is_empty(), "within its answer bound");
+
+    clock.0.set(1_000_000.0 + WRITE_ANSWER.as_millis() as f64);
+    restarted
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(resting_stop("unknown"));
+    restarted.resident.round(true).await;
+    assert!(
+        !restarted.resident.held().is_empty(),
+        "a stop on its side may be it"
+    );
+    restarted.venue.store.borrow_mut().orders.clear();
+    restarted
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .orders = false;
+    restarted.resident.round(true).await;
+    assert!(
+        !restarted.resident.held().is_empty(),
+        "the orders read is not authoritative"
+    );
+    restarted
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .orders = true;
+    restarted.resident.round(true).await;
+    assert!(restarted.resident.held().is_empty(), "nothing can rest");
+    // the maintainer's own backoff on the refused placements above, then it places
+    clock.0.set(1_400_000.0);
+    restarted.resident.round(true).await;
+    assert_eq!(
+        restarted.placed().len(),
+        1,
+        "control: the side is maintained again"
+    );
+    set_current(previous);
 }
