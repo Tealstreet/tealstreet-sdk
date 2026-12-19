@@ -13,6 +13,8 @@ export function transportFailureMessage(error) {
     if (name === undefined && error instanceof TypeError) name = 'TypeError';
     if (name === undefined && typeof DOMException === 'function' && error instanceof DOMException)
       name = Object.getOwnPropertyDescriptor(DOMException.prototype, 'name').get.call(error);
+    // The SDK engine transport's deadline aborts a sent request with `HttpPreparationError('timedOut')`.
+    if (name === undefined && own('code') === 'HTTP_PREPARATION_TIMED_OUT') name = 'TimeoutError';
     switch (name) {
       case 'TradeTunnelTimeoutError': case 'TradeTunnelReadinessError': case 'TimeoutError': cause = 'timeout'; break;
       case 'TradeTunnelCanceledError': case 'AbortError': cause = 'aborted'; break;
