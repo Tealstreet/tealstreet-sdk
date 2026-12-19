@@ -398,6 +398,36 @@ fn a_skipped_put_back_keeps_an_earlier_chunks_refusal_in_the_message() {
     );
 }
 
+#[test]
+fn a_skipped_put_back_ends_cleanly_after_an_oversized_accepted_id() {
+    // TEAL-892: an accepted id over the engine's field budget leaves the last call unsealable.
+    let mut h = setup(5);
+    let rows: Vec<_> = [91, 92].into_iter().map(|id| {
+        json!({"instId":"BTC-USDT","tpslId":id.to_string(),"side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"})
+    }).collect();
+    h.ws(&json!({"arg":{"channel":"orders-algo"},"data":rows}).to_string());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["91__take_profit".into(), "92__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"91","code":"102014","msg":"refused"},{"tpslId":"92","code":"0","msg":"success"}]}"#,
+    );
+    pause(&mut h, 1000);
+    let request = h.take("order-tpsl");
+    h.respond(
+        request,
+        &json!({"code":"0","data":{"tpslId":"3".repeat(1025),"code":"0"}}).to_string(),
+    );
+    assert_eq!(writes(&h), ["cancel-tpsl", "order-tpsl"]);
+    assert_eq!(h.failures.len(), 1);
+}
+
 fn seed_trigger(h: &mut Harness, reference: &str) {
     h.ws(&json!({"arg":{"channel":"orders-algo"},"data":[{
         "instId":"BTC-USDT","algoId":"500","orderType":"trigger","side":"buy",

@@ -3637,7 +3637,14 @@ impl Blofin {
             Some(plan) => {
                 if let Some((slot, context)) = current {
                     let finished = cx.finish_plan_call(plan, slot, context);
-                    debug_assert!(finished.is_ok(), "Plan call seal stranded");
+                    // As in `finish`: an oversized accepted ID leaves the call unsealable (State).
+                    debug_assert!(
+                        matches!(
+                            finished,
+                            Ok(()) | Err(safe_cex_engine::request_context::Error::State)
+                        ),
+                        "Plan call seal stranded"
+                    );
                 }
                 // Its row ended only because the cancel landed: nothing replaced it.
                 let order_gone = active
