@@ -1,9 +1,8 @@
 use safe_cex_crypto::secrets::EraseSecrets;
-mod support;
-use support::credentials::Options;
+use safe_cex_venue_kucoin::Options;
 
 #[test]
-fn compatibility_options_debug_redacts_and_erasure_scrubs_owned_fields() {
+fn credential_options_debug_redacts_and_erasure_scrubs_owned_fields() {
     let mut options = Options {
         key: Some("audit-secret-sentinel".into()),
         secret: Some("audit-secret-sentinel".into()),
@@ -18,8 +17,8 @@ fn compatibility_options_debug_redacts_and_erasure_scrubs_owned_fields() {
 }
 
 #[test]
-fn compatibility_broker_secret_is_redacted_and_scrubbed_with_both_owned_copies() {
-    use support::native_sign::{BrokerOptions, Credentials};
+fn broker_secret_is_redacted_and_scrubbed_with_both_retained_copies() {
+    use safe_cex_venue_kucoin::sign::{BrokerOptions, Credentials};
     let broker = BrokerOptions {
         partner: "partner".into(),
         broker_key: "broker-secret-sentinel".into(),

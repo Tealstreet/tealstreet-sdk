@@ -1,5 +1,4 @@
 mod support;
-use safe_cex_engine::test_support::prepared_now;
 use safe_cex_engine::{
     Action, Command, Engine, Event, PublicFeedPolicy, SocketChannel, SocketId, TimerId,
 };
@@ -41,7 +40,7 @@ impl Harness {
     }
     fn collect(&mut self) {
         loop {
-            let actions: Vec<_> = prepared_now(&mut self.e).into_iter().collect();
+            let actions: Vec<_> = self.e.drain_actions().collect();
             if actions.is_empty() {
                 return;
             }
@@ -176,21 +175,19 @@ fn reconnect_resubscribes_live_topics_and_ignores_retired_socket() {
 }
 
 #[test]
-// The 45 s idle bound still stands, but streaming public topics that carry no data retire the
-// socket first, at 30 s.
-fn open_socket_pings_every_fifteen_seconds_and_silence_retires_it_at_thirty() {
+fn open_socket_pings_every_fifteen_seconds_and_silence_retires_it_at_forty_five() {
     let mut h = Harness::public(PublicFeedPolicy::Direct);
     h.open();
     let socket = h.socket();
     let opened = h.now;
-    h.advance(opened + 29_999.0);
-    assert_eq!(h.pings(socket), 1);
+    h.advance(opened + 44_999.0);
+    assert_eq!(h.pings(socket), 2);
     assert!(!h.closed.contains(&socket));
-    h.advance(opened + 30_000.0);
+    h.advance(opened + 45_000.0);
     assert!(h.closed.contains(&socket));
     let until = h.now + 1_000.0;
     h.advance(until);
-    assert_ne!(h.socket(), socket, "data silence reconnects");
+    assert_ne!(h.socket(), socket, "idle timeout reconnects");
 }
 
 #[test]
@@ -262,9 +259,6 @@ fn non_direct_account_socket_stays_supervised() {
         let socket = h.socket();
         assert_eq!(h.connects.last().unwrap().1, Some(SocketChannel::Private));
         h.open();
-        for dex in ["", "xyz"] {
-            h.message(socket, &format!(r#"{{"channel":"clearinghouseState","data":{{"dex":"{dex}","clearinghouseState":{{"assetPositions":[]}}}}}}"#));
-        }
         let opened = h.now;
         h.advance(opened + 44_999.0);
         assert_eq!(h.pings(socket), 2);

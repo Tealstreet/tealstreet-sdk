@@ -4,8 +4,8 @@ import { AxiosError } from 'axios';
 import {
   BreakoutpropExchange,
   parseDxSessionTimeoutMs,
-} from '../reference/breakoutprop/breakoutprop.exchange';
-import { ENDPOINTS } from '../reference/breakoutprop/breakoutprop.types';
+} from '../../exchanges/breakoutprop/breakoutprop.exchange';
+import { ENDPOINTS } from '../../exchanges/breakoutprop/breakoutprop.types';
 import { DefaultStore } from '../../store/store.base';
 import { ExchangeOptions, OrderSide, OrderType } from '../../types';
 

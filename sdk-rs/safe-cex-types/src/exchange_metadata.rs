@@ -2,7 +2,7 @@
 #[path = "exchange_metadata_generated.rs"]
 mod generated;
 use crate::object_map::JsObjectMap;
-pub use generated::{ExchangeFeatures, ExchangeMetadata, ExchangeMetadataOrderAmendment};
+pub use generated::{ExchangeFeatures, ExchangeMetadata};
 use indexmap::IndexMap;
 use serde::Deserialize;
 use std::sync::OnceLock;

@@ -1,7 +1,6 @@
 //! Fee tiers belong to the trading account, independently of its API signer.
 mod support;
 
-use safe_cex_engine::test_support::prepared_now;
 use safe_cex_engine::{Action, Engine, Event, HttpRequest, Response, TimerId};
 use safe_cex_venue_hyperliquid::{Hyperliquid, Options};
 
@@ -13,7 +12,7 @@ struct Fees {
     engine: Engine<Hyperliquid>,
     reads: Vec<(String, String)>,
     role: Option<HttpRequest>,
-    timers: Vec<(TimerId, f64)>,
+    role_timer: Option<TimerId>,
     now: f64,
     fee_status: u16,
 }
@@ -26,7 +25,7 @@ impl Fees {
             engine,
             reads: Vec::new(),
             role: None,
-            timers: Vec::new(),
+            role_timer: None,
             now: 1000.0,
             fee_status,
         };
@@ -50,15 +49,18 @@ impl Fees {
 
     fn pump(&mut self) {
         for _ in 0..30 {
-            let actions = prepared_now(&mut self.engine)
-                .into_iter()
-                .collect::<Vec<_>>();
+            let actions = self.engine.drain_actions().collect::<Vec<_>>();
             if actions.is_empty() {
                 return;
             }
             for action in actions {
                 match action {
-                    Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
+                    Action::SetTimer {
+                        timer,
+                        at_ms: 7000.0,
+                    } => {
+                        self.role_timer = Some(timer);
+                    }
                     Action::Http(request) => {
                         let value: serde_json::Value =
                             serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
@@ -96,23 +98,6 @@ impl Fees {
         panic!("account reads did not quiesce");
     }
 
-    fn advance(&mut self, until: f64) {
-        loop {
-            self.pump();
-            self.timers.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let Some(&(timer, at)) = self.timers.last() else {
-                break;
-            };
-            if at > until {
-                break;
-            }
-            self.timers.pop();
-            self.now = self.now.max(at);
-            self.engine.handle(self.now, Event::TimerFired { timer });
-        }
-        self.now = until;
-    }
-
     fn subjects(&self, kind: &str) -> Vec<&str> {
         self.reads
             .iter()
@@ -139,8 +124,8 @@ impl Fees {
             .position(|(kind, _)| kind == "userAbstraction")
             .unwrap();
         assert!(
-            mode < fee,
-            "core account reads must precede ancillary fee reads"
+            fee < mode,
+            "fee read must retain its place before private state reads"
         );
     }
 }
@@ -232,13 +217,14 @@ fn failed_or_malformed_role_never_queries_unresolved_fees() {
 }
 
 #[test]
-fn a_role_answer_after_six_seconds_resolves_fees_without_a_duplicate_lookup() {
+fn timed_out_role_ignores_a_late_success_without_fee_bootstrap() {
     let mut h = Fees::start(agent(), 200);
     assert!(h.subjects("userFees").is_empty());
     let request = h.role.take().unwrap();
-    h.advance(7000.0);
-    assert_eq!(h.subjects("userRole"), [AGENT]);
-    assert!(h.subjects("userFees").is_empty());
+    let timer = h.role_timer.unwrap();
+    h.now = 7000.0;
+    h.engine.handle(h.now, Event::TimerFired { timer });
+    h.pump();
     h.now = 8000.0;
     h.reply(
         &request,
@@ -246,8 +232,8 @@ fn a_role_answer_after_six_seconds_resolves_fees_without_a_duplicate_lookup() {
         &format!(r#"{{"role":"agent","data":{{"user":"{ACCOUNT}"}}}}"#),
     );
     h.pump();
-    assert_eq!(h.subjects("userRole"), [AGENT]);
-    h.assert_tier(ACCOUNT);
+    assert!(h.subjects("userFees").is_empty());
+    assert!(h.subjects("userAbstraction").is_empty());
 }
 
 #[test]

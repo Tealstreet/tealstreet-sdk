@@ -254,14 +254,13 @@ impl SignStep for WsLogin {
         #[serde(rename_all = "camelCase")]
         struct Login<'a> {
             api_key: &'a str,
-            // Bitunix does not answer a login whose timestamp is a string.
-            timestamp: u64,
+            timestamp: &'a str,
             nonce: &'a str,
             sign: &'a str,
         }
         let args = [Login {
             api_key: &key,
-            timestamp: stamp as u64,
+            timestamp: &format!("{stamp:.0}"),
             nonce: &attempt.nonce,
             sign: &sign,
         }];

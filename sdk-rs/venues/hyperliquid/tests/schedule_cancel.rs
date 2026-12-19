@@ -1,30 +1,25 @@
 //! Absolute account-wide deadlines are signed controls, never local cancels.
-mod support;
 use safe_cex_engine::{
     Action, Engine, ErrorKind, Event, HttpRequest, Notice, Outcome, Response, Venue,
 };
 use safe_cex_venue_hyperliquid::{Hyperliquid, Options};
-use support::prepared_now;
 const NOW: f64 = 1_800_000_000_000.0;
 const OK: &str = r#"{"status":"ok","response":{"type":"default"}}"#;
 fn options() -> Options {
     Options {
-        credentials: support::agent(&format!("0x{}", "11".repeat(32))).1.primary,
+        secret: Some(format!("0x{}", "11".repeat(32))),
         ..Default::default()
     }
 }
 fn engine() -> Engine<Hyperliquid> {
-    let mut engine = support::private_engine(options(), format!("0x{}", "11".repeat(32)), false);
-    engine.start(NOW - 1000.);
-    engine.drain_actions().for_each(drop);
-    engine
+    safe_cex_engine::test_support::seeded_engine(Hyperliquid::new(options()))
 }
 fn command(e: &mut Engine<Hyperliquid>, owner: u32, extra: &str, now: f64) -> Vec<Action> {
     let json = format!(r#"{{"op":"scheduleCancel","command":{owner}{extra}}}"#);
     let command = safe_cex_engine::command::decode_command(&json)
         .expect("standalone scheduleCancel JSON admission");
     e.handle(now, Event::Command(command));
-    prepared_now(e).into_iter().collect()
+    e.drain_actions().collect()
 }
 fn write(actions: Vec<Action>) -> HttpRequest {
     assert_eq!(
@@ -41,14 +36,6 @@ fn write(actions: Vec<Action>) -> HttpRequest {
             _ => None,
         })
         .unwrap()
-}
-fn queued(actions: Vec<Action>) {
-    assert_eq!(
-        actions.len(),
-        1,
-        "only the original caller expiry is armed while queued"
-    );
-    assert!(matches!(actions[0], Action::SetTimer { at_ms, .. } if at_ms == NOW + 120_000.));
 }
 fn reply(
     e: &mut Engine<Hyperliquid>,
@@ -68,7 +55,7 @@ fn reply(
             },
         },
     );
-    prepared_now(e).into_iter().collect()
+    e.drain_actions().collect()
 }
 fn failed(actions: &[Action], owner: u32, outcome: Outcome) {
     let errors: Vec<_> = actions
@@ -83,9 +70,11 @@ fn failed(actions: &[Action], owner: u32, outcome: Outcome) {
         .collect();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].outcome, Some(outcome));
-    assert!(!actions.iter().any(
-        |a| matches!(a, Action::Notice(Notice::CommandDone { command, .. }) if *command == owner)
-    ));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { .. })))
+    );
 }
 #[test]
 fn perp_schedule_capability_is_enabled_while_spot_is_refused() {
@@ -144,7 +133,7 @@ fn unsafe_or_near_deadlines_refuse_before_http_and_exact_five_seconds_is_accepte
     write(command(&mut e, 7, ",\"time\":1800000005000", NOW));
 }
 #[test]
-fn public_only_spot_missing_signer_and_invalid_vault_cannot_send_even_clear() {
+fn public_only_spot_invalid_signer_and_invalid_vault_cannot_send_even_clear() {
     let mut scenarios = vec![
         Hyperliquid::new(Options {
             public_data_only: true,
@@ -152,7 +141,7 @@ fn public_only_spot_missing_signer_and_invalid_vault_cannot_send_even_clear() {
         }),
         Hyperliquid::new_spot(options()),
         Hyperliquid::new(Options {
-            credentials: None,
+            secret: Some("invalid".into()),
             ..Default::default()
         }),
         Hyperliquid::new(Options {
@@ -193,7 +182,7 @@ fn malformed_acks_and_timeouts_never_prove_arming_or_trigger_reconciliation() {
     }
 }
 #[test]
-fn unlisted_native_refusal_and_lost_response_are_unknown_without_retry() {
+fn proven_refusal_and_lost_response_have_distinct_owned_outcomes_without_retry() {
     let mut e = engine();
     let r = write(command(&mut e, 7, "", NOW));
     let actions = reply(
@@ -203,7 +192,7 @@ fn unlisted_native_refusal_and_lost_response_are_unknown_without_retry() {
         r#"{"status":"err","response":"native denied"}"#,
         NOW + 1.0,
     );
-    failed(&actions, 7, Outcome::Unknown);
+    failed(&actions, 7, Outcome::Rejected);
     assert!(
         !actions
             .iter()
@@ -218,7 +207,7 @@ fn unlisted_native_refusal_and_lost_response_are_unknown_without_retry() {
             error: "lost response",
         },
     );
-    let actions: Vec<_> = prepared_now(&mut e).into_iter().collect();
+    let actions: Vec<_> = e.drain_actions().collect();
     failed(&actions, 8, Outcome::Unknown);
     assert!(actions.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed {error,..}) if error.kind==Some(ErrorKind::Network))));
     assert!(
@@ -232,14 +221,21 @@ fn unlisted_native_refusal_and_lost_response_are_unknown_without_retry() {
 fn queued_deadline_is_rechecked_before_signing_and_next_owner_progresses() {
     let mut e = engine();
     let first = write(command(&mut e, 7, "", NOW));
-    queued(command(&mut e, 8, ",\"time\":1800000005000", NOW));
-    queued(command(&mut e, 9, "", NOW));
+    assert!(command(&mut e, 8, ",\"time\":1800000005000", NOW).is_empty());
+    assert!(command(&mut e, 9, "", NOW).is_empty());
     let actions = reply(&mut e, &first, 200, OK, NOW + 1.0);
-    let actions = support::advance_packet_timers(&mut e, actions, NOW + 334.0);
+    let (timer, at) = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(at, NOW + 334.0);
+    e.handle(at, Event::TimerFired { timer });
+    let actions: Vec<_> = e.drain_actions().collect();
     failed(&actions, 8, Outcome::NotSent);
-    assert_eq!(safe_cex_engine::test_support::dispatch_now(&e), NOW + 334.0);
     let next = write(actions);
-    let at = NOW + 334.0;
     let actions = reply(&mut e, &next, 200, OK, at + 1.0);
     assert!(
         actions
@@ -261,7 +257,7 @@ fn nonfinite_typed_deadlines_cannot_turn_into_clear_actions() {
                 },
             }),
         );
-        let actions: Vec<_> = prepared_now(&mut e).into_iter().collect();
+        let actions: Vec<_> = e.drain_actions().collect();
         failed(&actions, 7, Outcome::NotSent);
         assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     }
@@ -272,7 +268,7 @@ fn refused_malformed_and_lost_replies_release_the_next_owner_once() {
     for scenario in [0, 1, 2] {
         let mut e = engine();
         let r = write(command(&mut e, 7, "", NOW));
-        queued(command(&mut e, 8, "", NOW));
+        assert!(command(&mut e, 8, "", NOW).is_empty());
         let actions = if scenario == 2 {
             e.handle(
                 NOW + 1.0,
@@ -281,7 +277,7 @@ fn refused_malformed_and_lost_replies_release_the_next_owner_once() {
                     error: "lost",
                 },
             );
-            prepared_now(&mut e).into_iter().collect()
+            e.drain_actions().collect()
         } else {
             reply(
                 &mut e,
@@ -295,11 +291,24 @@ fn refused_malformed_and_lost_replies_release_the_next_owner_once() {
                 NOW + 1.0,
             )
         };
-        failed(&actions, 7, Outcome::Unknown);
-        let actions = support::advance_packet_timers(&mut e, actions, NOW + 334.0);
-        assert_eq!(safe_cex_engine::test_support::dispatch_now(&e), NOW + 334.0);
-        let next = write(actions);
-        let at = NOW + 334.0;
+        failed(
+            &actions,
+            7,
+            if scenario == 0 {
+                Outcome::Rejected
+            } else {
+                Outcome::Unknown
+            },
+        );
+        let (timer, at) = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .unwrap();
+        e.handle(at, Event::TimerFired { timer });
+        let next = write(e.drain_actions().collect());
         assert!(reply(&mut e, &r, 200, OK, at + 1.0).is_empty());
         let actions = reply(&mut e, &next, 200, OK, at + 2.0);
         assert_eq!(
@@ -316,10 +325,10 @@ fn refused_malformed_and_lost_replies_release_the_next_owner_once() {
 #[test]
 fn native_refusal_preserves_kind_message_and_http_uncertainty() {
     for (status, outcome, kind) in [
-        (200, Outcome::Unknown, ErrorKind::Internal),
-        (401, Outcome::Unknown, ErrorKind::AuthInvalid),
-        (403, Outcome::Unknown, ErrorKind::AuthPermission),
-        (429, Outcome::Unknown, ErrorKind::RateLimited),
+        (200, Outcome::Rejected, ErrorKind::Rejected),
+        (401, Outcome::Rejected, ErrorKind::AuthInvalid),
+        (403, Outcome::Rejected, ErrorKind::AuthPermission),
+        (429, Outcome::Rejected, ErrorKind::RateLimited),
         (408, Outcome::Unknown, ErrorKind::Timeout),
         (503, Outcome::Unknown, ErrorKind::VenueUnavailable),
     ] {
@@ -350,17 +359,11 @@ fn network_and_vault_payloads_use_shared_monotonic_signer_nonce() {
     let mut previous = 0;
     for testnet in [false, true] {
         for vault in [None, Some(format!("0x{}", "33".repeat(20)))] {
-            let mut e = support::private_engine(
-                Options {
-                    testnet,
-                    vault: vault.clone(),
-                    ..options()
-                },
-                format!("0x{}", "11".repeat(32)),
-                false,
-            );
-            e.start(NOW - 1000.);
-            e.drain_actions().for_each(drop);
+            let mut e = safe_cex_engine::test_support::seeded_engine(Hyperliquid::new(Options {
+                testnet,
+                vault: vault.clone(),
+                ..options()
+            }));
             let r = write(command(&mut e, 7, "", NOW));
             assert_eq!(
                 r.url,

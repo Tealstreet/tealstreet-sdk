@@ -1,8 +1,3 @@
-vi.mock('../exchanges/rust/betaVenues', async (importOriginal) => {
-  const { retainedRustPolicy } = await import('./reference/retainedRustPolicy');
-  return retainedRustPolicy(await importOriginal<typeof import('../exchanges/rust/betaVenues')>());
-});
-
 import type { Transport } from '@tealstreet/safe-cex-wasm/host';
 
 import { afterEach, expect, it, vi } from 'vitest';
@@ -10,7 +5,6 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { loadNodeEngine } from '../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../exchanges/rust/rust.exchange';
 import { DefaultStore } from '../store/store.base';
-import { LogSeverity } from '../types';
 import { prepareRecordedHttp } from './support/managedHttp';
 
 const running: RustEngineExchange[] = [];
@@ -129,13 +123,10 @@ it('refreshes cached WEEX rails for a flat symbol on every metadata hook and exp
   expect(state.scopedReads).toBe(3);
 });
 
-it('warns on malformed WEEX metadata without replacing the last good rails', async () => {
+it('rejects malformed WEEX metadata without replacing the last good rails', async () => {
   const { exchange, state } = await setup();
-  const logs = vi.fn();
-  exchange.on('log', logs);
   state.malformed = true;
-  await exchange.updateSymbolMetadata('BTCUSDT');
-  expect(logs).toHaveBeenCalledWith(expect.stringContaining('invalid WEEX symbol configuration'), LogSeverity.Warning);
+  await expect(exchange.updateSymbolMetadata('BTCUSDT')).rejects.toThrow(/invalid WEEX symbol configuration/);
   expect(exchange.store.fetchedLeverage.BTCUSDT).toMatchObject({ buyLeverage: 20, sellLeverage: 20 });
   state.malformed = false;
   await exchange.updateSymbolMetadata('BTCUSDT');

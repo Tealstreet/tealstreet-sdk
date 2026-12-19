@@ -37,8 +37,7 @@ function record(extra = {}) {
     stpControls: false, bybitExecutionControls: false, rejectClientSlippage: false,
     finiteCommandNumbers: false, finiteHistoryBounds: false, rejectOrderHistoryFilters: false,
     publicCatalogueValidation: false, isolatedBookSubscriptions: false,
-    inverseClosedPositions: false, scheduleCancel: false, orderHistoryNeedsSymbol: false, freshPositions: false,
-    nukeAccountCancel: false, symbolCancelMissesUnseen: false, orderReadCovers: false, ...extra,
+    inverseClosedPositions: false, scheduleCancel: false, ...extra,
   };
 }
 
@@ -46,20 +45,13 @@ test('only runtime-advertised commands are selected; policy fields add no ops', 
   assert.deepEqual(advertisedCommands(record()).map((probe) => probe.command.op), ['cancelSymbolOrders']);
   const probes = advertisedCommands(record({
     orderBookQuery: true, scheduleCancel: true, options: true,
-    bybitExecutionControls: true, quantityUnits: 'contractCount', orderReadCovers: true,
+    bybitExecutionControls: true, quantityUnits: 'contractCount',
   }));
   assert.deepEqual(probes.map((probe) => probe.command.op), [
     'cancelSymbolOrders', 'fetchOrderBook', 'fetchOptionChain', 'fetchOptionExpiries', 'fetchAccountGreeks',
     'scheduleCancel', 'scheduleCancel',
   ]);
   assert.equal(new Set(probes.map((probe) => probe.command.command)).size, probes.length);
-});
-
-test('freshPositions advertises the readPositions op', () => {
-  assert.deepEqual(
-    advertisedCommands(record({ freshPositions: true })).map((probe) => probe.command.op),
-    ['cancelSymbolOrders', 'readPositions'],
-  );
 });
 
 test('unknown, missing, mistyped and unknown-enum capabilities fail closed', () => {
@@ -136,7 +128,7 @@ test('construction fixture covers known prerequisites and the options profile', 
 
 test('request evidence requires real wire fields and terminal evidence is unique and typed', () => {
   for (const actions of [
-    [{ op: 'http' }], [{ op: 'sign' }], [{ op: 'wsSend' }],
+    [{ op: 'http' }], [{ op: 'sign' }], [{ op: 'signPayload' }], [{ op: 'wsSend' }],
     [{ op: 'event' }],
     [{ op: 'done', command: 17, result: '[]', error: 123 }],
     [{ op: 'done', command: 17, result: '[]' }, { op: 'done', command: 17, result: '[]' }],

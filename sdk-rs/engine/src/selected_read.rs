@@ -232,7 +232,7 @@ impl SelectedRead {
     }
 
     fn credential(&self) -> Credential {
-        self.selection.authority(&self.identity)
+        self.selection.credential(self.identity.credential.clone())
     }
 }
 

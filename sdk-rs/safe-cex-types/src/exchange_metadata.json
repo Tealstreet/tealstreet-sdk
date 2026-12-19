@@ -49,15 +49,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "mark_price",
@@ -166,15 +162,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -283,15 +275,13 @@
       "supportsTrailingStopLoss": true,
       "supportsOpeningTriggerOrders": true,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -315,26 +305,20 @@
       "marketOrderDelayInSeconds": 2,
       "privateProxyRegions": {
         "SG": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
+          "13.215.143.179",
+          "54.169.98.78",
+          "18.139.171.87",
+          "52.76.105.51",
+          "13.251.151.220",
+          "54.179.219.84",
+          "18.139.81.245"
         ],
         "JA": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
+          "18.178.14.27",
+          "35.75.147.201",
+          "35.78.132.227",
+          "54.238.24.246",
+          "54.65.38.58"
         ]
       },
       "autoDownSizeReduceOrders": false,
@@ -425,15 +409,13 @@
       "supportsTrailingStopLoss": true,
       "supportsOpeningTriggerOrders": true,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -457,26 +439,20 @@
       "marketOrderDelayInSeconds": 2,
       "privateProxyRegions": {
         "SG": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
+          "13.215.143.179",
+          "54.169.98.78",
+          "18.139.171.87",
+          "52.76.105.51",
+          "13.251.151.220",
+          "54.179.219.84",
+          "18.139.81.245"
         ],
         "JA": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
+          "18.178.14.27",
+          "35.75.147.201",
+          "35.78.132.227",
+          "54.238.24.246",
+          "54.65.38.58"
         ]
       },
       "autoDownSizeReduceOrders": false,
@@ -558,7 +534,8 @@
         "oneway"
       ],
       "marginTypes": [
-        "cross"
+        "cross",
+        "isolated"
       ],
       "hasIndependentHedgedLeverageInIsolatedMargin": false,
       "hasIndependentHedgedLeverageInCrossMargin": false,
@@ -603,7 +580,7 @@
       "supportsReadOnlyKey": false,
       "alwaysCalculateUnrealizedPnlFromLastPrice": true,
       "forceAccountPositionModeChangeOnExchangeItself": false,
-      "hideMarginTypeSelector": true,
+      "hideMarginTypeSelector": false,
       "hidePositionModeSelector": true,
       "hideLightweightChartsPopovers": false,
       "supportsTPSLCloseAttribute": false,
@@ -671,15 +648,13 @@
       "supportsTrailingStopLoss": true,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -703,26 +678,20 @@
       "marketOrderDelayInSeconds": 2,
       "privateProxyRegions": {
         "SG": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
+          "13.215.143.179",
+          "54.169.98.78",
+          "18.139.171.87",
+          "52.76.105.51",
+          "13.251.151.220",
+          "54.179.219.84",
+          "18.139.81.245"
         ],
         "JA": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
+          "18.178.14.27",
+          "35.75.147.201",
+          "35.78.132.227",
+          "54.238.24.246",
+          "54.65.38.58"
         ]
       },
       "autoDownSizeReduceOrders": false,
@@ -813,15 +782,13 @@
       "supportsTrailingStopLoss": true,
       "supportsOpeningTriggerOrders": true,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -845,26 +812,20 @@
       "marketOrderDelayInSeconds": 2,
       "privateProxyRegions": {
         "SG": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
+          "13.215.143.179",
+          "54.169.98.78",
+          "18.139.171.87",
+          "52.76.105.51",
+          "13.251.151.220",
+          "54.179.219.84",
+          "18.139.81.245"
         ],
         "JA": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
+          "18.178.14.27",
+          "35.75.147.201",
+          "35.78.132.227",
+          "54.238.24.246",
+          "54.65.38.58"
         ]
       },
       "autoDownSizeReduceOrders": false,
@@ -956,15 +917,11 @@
       "supportsTrailingStopLoss": true,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -1033,10 +990,10 @@
       "requiresPassphrase": false,
       "requiresApplicationId": false,
       "requiresApiKeyIndex": false,
-      "enabled": true,
+      "enabled": false,
       "enabledInDev": true,
-      "enableInPreview": true,
-      "supportedOnMobile": true,
+      "enableInPreview": false,
+      "supportedOnMobile": false,
       "supportsTestnet": false,
       "orderbookTickDelay": 60,
       "prettyName": "Binance Inverse",
@@ -1073,15 +1030,11 @@
       "supportsTrailingStopLoss": true,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -1091,7 +1044,7 @@
       "defaultSLTriggerType": "mark_price",
       "orderPendingUpdateDelay": 250,
       "stopOrderPendingUpdateDelay": 250,
-      "requiresCors": true,
+      "requiresCors": false,
       "hasEmptyPositions": true,
       "klineCallbackResetThreshold": 20,
       "positionModeIsGlobal": false,
@@ -1103,19 +1056,7 @@
       "disconnectWarningThreshold": 20000,
       "supportsFeeRates": false,
       "marketOrderDelayInSeconds": 2,
-      "privateProxyRegions": {
-        "JA": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
-        ]
-      },
+      "privateProxyRegions": {},
       "autoDownSizeReduceOrders": false,
       "tickInterval": 500,
       "supportsChaser": true,
@@ -1154,112 +1095,6 @@
         "balance": true
       },
       "requiresTickersForMarketsLoaded": true
-    },
-    "binanceoptions": {
-      "logo": "/static/exchanges/logos/BINANCE/logo.svg",
-      "lightLogo": "/static/exchanges/logos/BINANCE/light.png",
-      "darkLogo": "/static/exchanges/logos/BINANCE/dark.png",
-      "refImage": "/static/exchanges/reflinks/binance/ref.png",
-      "requiresPassphrase": false,
-      "requiresApplicationId": false,
-      "requiresApiKeyIndex": false,
-      "enabled": false,
-      "enabledInDev": false,
-      "enableInPreview": false,
-      "supportedOnMobile": false,
-      "supportsTestnet": true,
-      "orderbookTickDelay": 60,
-      "prettyName": "Binance Options",
-      "leverageMagnets": [
-        1
-      ],
-      "tvIntraDayMultipliers": [
-        "1",
-        "5",
-        "15",
-        "30",
-        "60",
-        "240"
-      ],
-      "tvMaxGetBarFetches": 2,
-      "candleApiCountLimit": 500,
-      "defaultQuote": "USDT",
-      "positionModes": [
-        "oneway"
-      ],
-      "marginTypes": [
-        "cross"
-      ],
-      "hasIndependentHedgedLeverageInIsolatedMargin": false,
-      "hasIndependentHedgedLeverageInCrossMargin": false,
-      "supportsTrailingStopLoss": false,
-      "supportsOpeningTriggerOrders": false,
-      "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
-      ],
-      "supportedTPSLTriggerTypes": [],
-      "orderPendingUpdateDelay": 250,
-      "stopOrderPendingUpdateDelay": 250,
-      "requiresCors": false,
-      "hasEmptyPositions": true,
-      "klineCallbackResetThreshold": 20,
-      "positionModeIsGlobal": false,
-      "marginTypeIsGlobal": false,
-      "requiresNoSecret": false,
-      "supportsVault": false,
-      "leverageIsGlobal": false,
-      "forbidCors": false,
-      "disconnectWarningThreshold": 20000,
-      "supportsFeeRates": false,
-      "marketOrderDelayInSeconds": 2,
-      "privateProxyRegions": {},
-      "autoDownSizeReduceOrders": false,
-      "tickInterval": 10000,
-      "supportsChaser": false,
-      "supportsPositionMargin": false,
-      "supportsClosedPnLEndpoint": false,
-      "supportsPartialStops": false,
-      "supportsInfinityStops": false,
-      "supportsMaxCrossLeverage": true,
-      "supportsTunnel": false,
-      "supportsWsRoute": false,
-      "requiresOmniKeySeed": false,
-      "leverageSliderDisabled": true,
-      "supportsFetchSymbolMaxLeverage": false,
-      "unifiedMargin": true,
-      "supportsReadOnlyKey": false,
-      "alwaysCalculateUnrealizedPnlFromLastPrice": false,
-      "forceAccountPositionModeChangeOnExchangeItself": false,
-      "hideMarginTypeSelector": true,
-      "hidePositionModeSelector": true,
-      "hideLightweightChartsPopovers": false,
-      "supportsTPSLCloseAttribute": false,
-      "fetchLeverageOnMarginSymbolChange": false,
-      "enforceWsTunnel": false,
-      "doesNotSupportOpenInterest": true,
-      "supportsKlineSeconds": true,
-      "fetchOHLCVInWorker": false,
-      "supportsPublicOnly": false,
-      "exchangeName": "binanceoptions",
-      "refLink": "https://teal.link/Binance1",
-      "latencyDomain": "eapi.binance.com",
-      "features": {
-        "kline": true,
-        "orderbook": false,
-        "orders": true,
-        "positions": true,
-        "balance": true
-      },
-      "optionsOnly": true,
-      "supportsOptionsToggle": false
     },
     "binancepm": {
       "logo": "/static/exchanges/logos/BINANCE/logo.svg",
@@ -1308,15 +1143,11 @@
       "supportsTrailingStopLoss": true,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -1425,15 +1256,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [],
       "orderPendingUpdateDelay": 250,
@@ -1537,15 +1364,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "mark_price"
@@ -1651,15 +1474,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "mark_price"
@@ -1766,15 +1585,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "mark_price"
@@ -1880,15 +1695,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -1998,15 +1809,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": true,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -2116,15 +1923,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -2148,15 +1951,11 @@
       "marketOrderDelayInSeconds": 2,
       "privateProxyRegions": {
         "JA": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
+          "18.178.14.27",
+          "35.75.147.201",
+          "35.78.132.227",
+          "54.238.24.246",
+          "54.65.38.58"
         ]
       },
       "autoDownSizeReduceOrders": true,
@@ -2180,7 +1979,7 @@
       "hidePositionModeSelector": false,
       "hideLightweightChartsPopovers": false,
       "supportsTPSLCloseAttribute": false,
-      "fetchLeverageOnMarginSymbolChange": true,
+      "fetchLeverageOnMarginSymbolChange": false,
       "enforceWsTunnel": false,
       "doesNotSupportOpenInterest": false,
       "supportsKlineSeconds": true,
@@ -2244,15 +2043,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [],
       "orderPendingUpdateDelay": 1000,
@@ -2358,15 +2155,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -2390,26 +2183,20 @@
       "marketOrderDelayInSeconds": 2,
       "privateProxyRegions": {
         "JA": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
+          "18.178.14.27",
+          "35.75.147.201",
+          "35.78.132.227",
+          "54.238.24.246",
+          "54.65.38.58"
         ],
         "SG": [
-          "167.179.112.217",
-          "45.63.121.235",
-          "45.77.135.138",
-          "108.61.162.122",
-          "149.28.30.214",
-          "108.160.129.108",
-          "45.77.27.69",
-          "45.76.52.241",
-          "108.61.247.61"
+          "13.215.143.179",
+          "54.169.98.78",
+          "18.139.171.87",
+          "52.76.105.51",
+          "13.251.151.220",
+          "54.179.219.84",
+          "18.139.81.245"
         ]
       },
       "autoDownSizeReduceOrders": false,
@@ -2494,15 +2281,10 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "54.238.24.246",
+        "18.176.98.246"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -2613,15 +2395,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -2731,15 +2511,13 @@
       "supportsTrailingStopLoss": true,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -2789,18 +2567,6 @@
       "supportsKlineSeconds": true,
       "fetchOHLCVInWorker": false,
       "supportsPublicOnly": true,
-      "orderAmendment": {
-        "limitTimeInForce": [
-          "GoodTillCancel",
-          "PostOnly"
-        ],
-        "triggerPriceTypes": [
-          "stop_market",
-          "take_profit_market"
-        ],
-        "unfilledOnly": true,
-        "preserveAttachedLimitProtection": true
-      },
       "exchangeName": "bingx",
       "refLink": "https://teal.link/bingx20",
       "latencyDomain": "open-api-swap.bingx.com",
@@ -2858,15 +2624,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -2972,15 +2734,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price"
@@ -3089,15 +2849,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": true,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [],
       "orderPendingUpdateDelay": 250,
@@ -3203,20 +2961,19 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
+        "last_price",
         "mark_price"
       ],
-      "defaultTPTriggerType": "mark_price",
+      "defaultTPTriggerType": "last_price",
       "defaultSLTriggerType": "mark_price",
       "orderPendingUpdateDelay": 1000,
       "stopOrderPendingUpdateDelay": 1000,
@@ -3320,20 +3077,19 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
+        "last_price",
         "mark_price"
       ],
-      "defaultTPTriggerType": "mark_price",
+      "defaultTPTriggerType": "last_price",
       "defaultSLTriggerType": "mark_price",
       "orderPendingUpdateDelay": 1000,
       "stopOrderPendingUpdateDelay": 1000,
@@ -3435,15 +3191,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": true,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -3552,15 +3304,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": true,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -3669,15 +3417,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": true,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -3786,15 +3530,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": true,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -3905,15 +3645,13 @@
       "supportsTrailingStopLoss": true,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -4025,15 +3763,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [],
       "orderPendingUpdateDelay": 3000,
@@ -4136,15 +3872,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [],
       "orderPendingUpdateDelay": 1000,
@@ -4252,15 +3986,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [],
       "orderPendingUpdateDelay": 3000,
@@ -4367,15 +4099,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [],
       "orderPendingUpdateDelay": 3000,
@@ -4422,6 +4152,233 @@
       "supportsPublicOnly": false,
       "exchangeName": "mode",
       "refLink": "https://teal.link/mode",
+      "latencyDomain": "api-evm.orderly.org",
+      "features": {
+        "kline": true,
+        "orderbook": true,
+        "orders": true,
+        "positions": true,
+        "balance": true
+      }
+    },
+    "salsadex": {
+      "logo": "/static/exchanges/logos/SALSADEX/logo.webp",
+      "lightLogo": "/static/exchanges/logos/SALSADEX/logo-big.webp",
+      "darkLogo": "/static/exchanges/logos/SALSADEX/logo-big.webp",
+      "refImage": "/static/exchanges/reflinks/salsadex/ref.png",
+      "requiresPassphrase": false,
+      "requiresApplicationId": true,
+      "requiresApiKeyIndex": false,
+      "enabled": false,
+      "enabledInDev": false,
+      "enableInPreview": false,
+      "supportedOnMobile": false,
+      "supportsTestnet": false,
+      "orderbookTickDelay": 60,
+      "prettyName": "SalsaDEX",
+      "leverageMagnets": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        10,
+        15,
+        20,
+        50,
+        100
+      ],
+      "tvIntraDayMultipliers": [
+        "1",
+        "5",
+        "15",
+        "30",
+        "60",
+        "240"
+      ],
+      "tvMaxGetBarFetches": 2,
+      "candleApiCountLimit": 500,
+      "defaultQuote": "USDC",
+      "positionModes": [
+        "oneway",
+        "hedged"
+      ],
+      "marginTypes": [
+        "cross",
+        "isolated"
+      ],
+      "hasIndependentHedgedLeverageInIsolatedMargin": false,
+      "hasIndependentHedgedLeverageInCrossMargin": false,
+      "supportsTrailingStopLoss": false,
+      "supportsOpeningTriggerOrders": false,
+      "privateProxyIps": [
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
+      ],
+      "supportedTPSLTriggerTypes": [],
+      "orderPendingUpdateDelay": 3000,
+      "stopOrderPendingUpdateDelay": 250,
+      "requiresCors": false,
+      "hasEmptyPositions": true,
+      "klineCallbackResetThreshold": 20,
+      "positionModeIsGlobal": false,
+      "marginTypeIsGlobal": false,
+      "requiresNoSecret": false,
+      "supportsVault": false,
+      "leverageIsGlobal": false,
+      "forbidCors": true,
+      "disconnectWarningThreshold": 20000,
+      "supportsFeeRates": false,
+      "marketOrderDelayInSeconds": 2,
+      "privateProxyRegions": {},
+      "autoDownSizeReduceOrders": false,
+      "tickInterval": 2000,
+      "supportsChaser": true,
+      "supportsPositionMargin": false,
+      "supportsClosedPnLEndpoint": false,
+      "supportsPartialStops": true,
+      "supportsInfinityStops": true,
+      "supportsMaxCrossLeverage": true,
+      "supportsTunnel": true,
+      "supportsWsRoute": false,
+      "requiresOmniKeySeed": false,
+      "leverageSliderDisabled": false,
+      "supportsFetchSymbolMaxLeverage": true,
+      "unifiedMargin": true,
+      "supportsReadOnlyKey": false,
+      "alwaysCalculateUnrealizedPnlFromLastPrice": false,
+      "forceAccountPositionModeChangeOnExchangeItself": false,
+      "hideMarginTypeSelector": false,
+      "hidePositionModeSelector": true,
+      "hideLightweightChartsPopovers": false,
+      "supportsTPSLCloseAttribute": false,
+      "fetchLeverageOnMarginSymbolChange": false,
+      "enforceWsTunnel": false,
+      "doesNotSupportOpenInterest": false,
+      "supportsKlineSeconds": true,
+      "fetchOHLCVInWorker": false,
+      "supportsPublicOnly": false,
+      "exchangeName": "salsadex",
+      "refLink": "https://teal.link/salsadex",
+      "latencyDomain": "api-evm.orderly.org",
+      "features": {
+        "kline": true,
+        "orderbook": true,
+        "orders": true,
+        "positions": true,
+        "balance": true
+      }
+    },
+    "tealstreet-dex": {
+      "logo": "/static/exchanges/logos/TSDEX/logo.svg",
+      "lightLogo": "/static/exchanges/logos/TSDEX/light.png",
+      "darkLogo": "/static/exchanges/logos/TSDEX/dark.png",
+      "refImage": "/static/exchanges/reflinks/tsdex/ref.png",
+      "requiresPassphrase": false,
+      "requiresApplicationId": true,
+      "requiresApiKeyIndex": false,
+      "enabled": true,
+      "enabledInDev": true,
+      "enableInPreview": true,
+      "supportedOnMobile": false,
+      "supportsTestnet": false,
+      "orderbookTickDelay": 60,
+      "prettyName": "TSDEX",
+      "leverageMagnets": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        10,
+        15,
+        20,
+        50,
+        100
+      ],
+      "tvIntraDayMultipliers": [
+        "1",
+        "5",
+        "15",
+        "30",
+        "60",
+        "240"
+      ],
+      "tvMaxGetBarFetches": 2,
+      "candleApiCountLimit": 500,
+      "defaultQuote": "USDC",
+      "positionModes": [
+        "oneway",
+        "hedged"
+      ],
+      "marginTypes": [
+        "cross",
+        "isolated"
+      ],
+      "hasIndependentHedgedLeverageInIsolatedMargin": false,
+      "hasIndependentHedgedLeverageInCrossMargin": false,
+      "supportsTrailingStopLoss": false,
+      "supportsOpeningTriggerOrders": false,
+      "privateProxyIps": [
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
+      ],
+      "supportedTPSLTriggerTypes": [],
+      "orderPendingUpdateDelay": 3000,
+      "stopOrderPendingUpdateDelay": 250,
+      "requiresCors": false,
+      "hasEmptyPositions": true,
+      "klineCallbackResetThreshold": 20,
+      "positionModeIsGlobal": false,
+      "marginTypeIsGlobal": false,
+      "requiresNoSecret": false,
+      "supportsVault": false,
+      "leverageIsGlobal": false,
+      "forbidCors": true,
+      "disconnectWarningThreshold": 20000,
+      "supportsFeeRates": false,
+      "marketOrderDelayInSeconds": 2,
+      "privateProxyRegions": {},
+      "autoDownSizeReduceOrders": false,
+      "tickInterval": 2000,
+      "supportsChaser": true,
+      "supportsPositionMargin": false,
+      "supportsClosedPnLEndpoint": false,
+      "supportsPartialStops": true,
+      "supportsInfinityStops": true,
+      "supportsMaxCrossLeverage": true,
+      "supportsTunnel": true,
+      "supportsWsRoute": false,
+      "requiresOmniKeySeed": false,
+      "leverageSliderDisabled": false,
+      "supportsFetchSymbolMaxLeverage": true,
+      "unifiedMargin": true,
+      "supportsReadOnlyKey": false,
+      "alwaysCalculateUnrealizedPnlFromLastPrice": false,
+      "forceAccountPositionModeChangeOnExchangeItself": false,
+      "hideMarginTypeSelector": false,
+      "hidePositionModeSelector": false,
+      "hideLightweightChartsPopovers": false,
+      "supportsTPSLCloseAttribute": false,
+      "fetchLeverageOnMarginSymbolChange": false,
+      "enforceWsTunnel": false,
+      "doesNotSupportOpenInterest": false,
+      "supportsKlineSeconds": true,
+      "fetchOHLCVInWorker": false,
+      "supportsPublicOnly": false,
+      "exchangeName": "tealstreet-dex",
+      "hiddenFromNewAccountPicker": true,
+      "refLink": "https://teal.link/tsdex",
       "latencyDomain": "api-evm.orderly.org",
       "features": {
         "kline": true,
@@ -4482,15 +4439,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [],
       "orderPendingUpdateDelay": 3000,
@@ -4595,15 +4550,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [],
       "orderPendingUpdateDelay": 3000,
@@ -4645,25 +4598,9 @@
       "fetchLeverageOnMarginSymbolChange": false,
       "enforceWsTunnel": true,
       "doesNotSupportOpenInterest": false,
-      "supportsKlineSeconds": false,
+      "supportsKlineSeconds": true,
       "fetchOHLCVInWorker": false,
       "supportsPublicOnly": true,
-      "supportedCandleIntervals": [
-        "1m",
-        "3m",
-        "5m",
-        "15m",
-        "30m",
-        "1h",
-        "2h",
-        "4h",
-        "8h",
-        "12h",
-        "1d",
-        "3d",
-        "1w",
-        "1M"
-      ],
       "exchangeName": "hyperliquid",
       "supportsSpotToggle": true,
       "refLink": "https://teal.link/hyperliquid",
@@ -4728,15 +4665,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [],
       "orderPendingUpdateDelay": 3000,
@@ -4778,25 +4713,9 @@
       "fetchLeverageOnMarginSymbolChange": false,
       "enforceWsTunnel": true,
       "doesNotSupportOpenInterest": false,
-      "supportsKlineSeconds": false,
+      "supportsKlineSeconds": true,
       "fetchOHLCVInWorker": false,
       "supportsPublicOnly": true,
-      "supportedCandleIntervals": [
-        "1m",
-        "3m",
-        "5m",
-        "15m",
-        "30m",
-        "1h",
-        "2h",
-        "4h",
-        "8h",
-        "12h",
-        "1d",
-        "3d",
-        "1w",
-        "1M"
-      ],
       "exchangeName": "hyperliquidspot",
       "hiddenFromNewAccountPicker": true,
       "refLink": "https://teal.link/hyperliquid",
@@ -4858,15 +4777,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [],
       "orderPendingUpdateDelay": 250,
@@ -4968,15 +4885,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -5085,15 +5000,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -5200,15 +5111,11 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price"
@@ -5315,15 +5222,11 @@
       "supportsTrailingStopLoss": true,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price",
@@ -5430,15 +5333,11 @@
       "supportsTrailingStopLoss": true,
       "supportsOpeningTriggerOrders": false,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ],
       "supportedTPSLTriggerTypes": [
         "last_price"
@@ -5544,15 +5443,13 @@
       "supportsTrailingStopLoss": false,
       "supportsOpeningTriggerOrders": true,
       "privateProxyIps": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "supportedTPSLTriggerTypes": [
         "mark_price",
@@ -5583,7 +5480,7 @@
       "supportsPartialStops": true,
       "supportsInfinityStops": false,
       "supportsMaxCrossLeverage": true,
-      "supportsTunnel": true,
+      "supportsTunnel": false,
       "supportsWsRoute": false,
       "requiresOmniKeySeed": false,
       "leverageSliderDisabled": false,
@@ -5759,15 +5656,13 @@
     "supportsTrailingStopLoss": true,
     "supportsOpeningTriggerOrders": true,
     "privateProxyIps": [
-      "167.179.112.217",
-      "45.63.121.235",
-      "45.77.135.138",
-      "108.61.162.122",
-      "149.28.30.214",
-      "108.160.129.108",
-      "45.77.27.69",
-      "45.76.52.241",
-      "108.61.247.61"
+      "13.215.143.179",
+      "54.169.98.78",
+      "18.139.171.87",
+      "52.76.105.51",
+      "13.251.151.220",
+      "54.179.219.84",
+      "18.139.81.245"
     ],
     "supportedTPSLTriggerTypes": [
       "last_price",
@@ -5791,26 +5686,20 @@
     "marketOrderDelayInSeconds": 2,
     "privateProxyRegions": {
       "SG": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "13.215.143.179",
+        "54.169.98.78",
+        "18.139.171.87",
+        "52.76.105.51",
+        "13.251.151.220",
+        "54.179.219.84",
+        "18.139.81.245"
       ],
       "JA": [
-        "167.179.112.217",
-        "45.63.121.235",
-        "45.77.135.138",
-        "108.61.162.122",
-        "149.28.30.214",
-        "108.160.129.108",
-        "45.77.27.69",
-        "45.76.52.241",
-        "108.61.247.61"
+        "18.178.14.27",
+        "35.75.147.201",
+        "35.78.132.227",
+        "54.238.24.246",
+        "54.65.38.58"
       ]
     },
     "autoDownSizeReduceOrders": false,

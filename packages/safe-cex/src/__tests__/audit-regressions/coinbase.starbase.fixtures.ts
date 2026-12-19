@@ -4,7 +4,7 @@ import type {
   CoinbaseStarbaseJsonRpcRequest,
   CoinbaseStarbaseJsonRpcSuccess,
   CoinbaseStarbaseTestResult,
-} from '../reference/coinbase/coinbase.starbase';
+} from '../../exchanges/coinbase/coinbase.starbase';
 
 export const STARBASE_AUTH_REQUEST: CoinbaseStarbaseJsonRpcRequest<{
   grant_type: 'coinbase_cdp';

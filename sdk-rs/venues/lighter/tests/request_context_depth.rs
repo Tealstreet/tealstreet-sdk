@@ -7,18 +7,17 @@ use safe_cex_engine::request_context::{
 use safe_cex_engine::{
     Action, Command, Engine, Event, HttpRequest, Notice, SocketId, TimerId, VenueError,
 };
-use safe_cex_venue_lighter::Lighter;
-use support::Options;
+use safe_cex_venue_lighter::{Lighter, Options};
 use support::{META, NOW, reply_at};
 
 const DEPTH: &str = r#"{"code":200,"bids":[{"price":"100","remaining_base_amount":"2"}],"asks":[{"price":"101","remaining_base_amount":"3"}]}"#;
 fn boot(robinhood: bool, testnet: bool) -> (Engine<Lighter>, TimerId, SocketId) {
-    let mut engine = support::engine(Options {
+    let mut engine = safe_cex_engine::test_support::seeded_engine(Lighter::new(Options {
         public_data_only: true,
         robinhood,
         testnet,
         ..Options::default()
-    });
+    }));
     engine.start(NOW);
     let metadata = safe_cex_engine::test_support::prepared_actions(&mut engine, NOW)
         .into_iter()
@@ -28,7 +27,7 @@ fn boot(robinhood: bool, testnet: bool) -> (Engine<Lighter>, TimerId, SocketId) 
         })
         .unwrap();
     reply_at(&mut engine, NOW, &metadata, 200, META);
-    let actions = support::finish_startup_tickers(&mut engine, NOW);
+    let actions: Vec<_> = engine.drain_actions().collect();
     let poll = actions
         .iter()
         .find_map(|action| match action {

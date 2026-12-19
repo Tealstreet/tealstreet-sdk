@@ -110,15 +110,14 @@ impl SignStep for Http {
             .ok()
             .filter(|key| !key.is_empty() && !key.contains(['\r', '\n']))
             .ok_or(SignError::InvalidResult)?;
-        let params = self.prepared.take().ok_or(SignError::InvalidRequest)?;
-        let mut signed = None;
+        let mut params = self.prepared.take().ok_or(SignError::InvalidRequest)?;
         if signs(self.path) {
             if result.values[1].len() != 32 {
                 return Err(SignError::InvalidResult);
             }
             let signature =
                 safe_cex_crypto::encode(&result.values[1], safe_cex_crypto::Encoding::Hex);
-            signed = Some(signature);
+            params = params.str("signature", &signature);
         }
         let (url, headers, body) = params.render(
             self.method,
@@ -128,20 +127,13 @@ impl SignStep for Http {
                 ("X-BX-APIKEY", key.into()),
             ],
         );
-        // BingX takes the signature last, in the query and in a JSON body alike.
-        let (url, body) = match signed {
-            Some(signature) => super::with_signature_last(self.method, url, body, &signature),
-            None => (url, body),
-        };
         http.url = url;
         http.headers = headers;
         http.body = body;
         Ok(())
     }
 
-    // BingX refuses a timestamp past its 5000 ms recvWindow (also the maximum): re-sign a held
-    // request well before, so the network still has its share of the window.
     fn freshness_ms(&self) -> f64 {
-        2_000.
+        5_000.
     }
 }

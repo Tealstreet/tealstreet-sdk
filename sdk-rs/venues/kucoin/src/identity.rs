@@ -1,6 +1,6 @@
 //! Classic Futures user identity; the Spot identity route stays separate.
 use crate::{Kucoin, Pending};
-use safe_cex_engine::{CommandId, Cx, Method, Response, VenueError};
+use safe_cex_engine::{CommandId, Cx, Method, Response};
 use serde::{Deserialize, Serialize};
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -71,38 +71,30 @@ fn parse(response: Response<'_>) -> Result<Identity, String> {
         affiliate_id: data.referrer_user_id.filter(Id::truthy).and_then(Id::value),
     })
 }
-fn finish(
-    cx: &mut Cx<'_, Pending>,
-    root: &safe_cex_engine::request_context::Context,
-    command: CommandId,
-    result: Result<Identity, VenueError>,
-) {
-    let result = result.and_then(|identity| {
-        serde_json::to_string(&identity).map_err(|error| VenueError::new(error.to_string()))
-    });
+fn finish(cx: &mut Cx<'_, Pending>, command: CommandId, result: Result<Identity, String>) {
+    let result = result
+        .and_then(|identity| serde_json::to_string(&identity).map_err(|error| error.to_string()));
     match result {
-        Ok(data) => {
-            let _ = cx.done_context(root, data);
-        }
+        Ok(data) => cx.done(command, data),
         Err(error) => {
-            cx.command_error(command, &error.message);
-            let _ = cx.fail_context(root, error);
+            cx.command_error(command, &error);
+            cx.fail(command, error);
         }
     }
 }
 impl Kucoin {
-    pub(crate) fn fetch_identity(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
-        let Ok(root) = cx.admit_caller_read_root(None, None) else {
-            return;
-        };
-        if let Some(error) = self.options.read_error() {
-            finish(cx, &root, command, Err(error.into()));
+    pub(crate) fn fetch_identity(&self, cx: &mut Cx<'_, Pending>, command: CommandId) {
+        if let Some(read) = &self.options.read_credentials
+            && let Err(error) = read
+                .validate()
+                .and_then(|()| read.validate_passphrase(self.options.passphrase.as_deref()))
+        {
+            finish(cx, command, Err(error.into()));
             return;
         }
         if self.options.public_data_only || self.credentials.is_none() {
             finish(
                 cx,
-                &root,
                 command,
                 Err("KuCoin account identity requires credentials".into()),
             );
@@ -113,25 +105,23 @@ impl Kucoin {
             Method::Get,
             "/api/v1/user-info",
             None,
-            Pending::Identity { command, root },
+            Pending::Identity(command),
         );
     }
     pub(crate) fn identity_response(
         &self,
         cx: &mut Cx<'_, Pending>,
         command: CommandId,
-        root: safe_cex_engine::request_context::Context,
         response: Response<'_>,
     ) {
-        finish(cx, &root, command, parse(response).map_err(Into::into));
+        finish(cx, command, parse(response));
     }
     pub(crate) fn identity_failed(
         &self,
         cx: &mut Cx<'_, Pending>,
         command: CommandId,
-        root: safe_cex_engine::request_context::Context,
-        error: impl Into<VenueError>,
+        error: &str,
     ) {
-        finish(cx, &root, command, Err(error.into()));
+        finish(cx, command, Err(error.into()));
     }
 }

@@ -4,7 +4,7 @@ import {
   mapHyperliquidFillToIncomeRecords,
   mapHyperliquidFundingToIncomeRecord,
   paginateHyperliquidByTime,
-} from '../reference/hyperliquid/hyperliquid.income';
+} from '../../exchanges/hyperliquid/hyperliquid.income';
 
 const resolveSymbol = (coin: string) => (coin === 'DOGE' ? 'DOGE/USDC:USDC' : undefined);
 

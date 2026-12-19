@@ -1424,8 +1424,6 @@ pub enum ExchangeName {
     Binance,
     #[serde(rename = "binanceinverse")]
     Binanceinverse,
-    #[serde(rename = "binanceoptions")]
-    Binanceoptions,
     #[serde(rename = "binancespot")]
     Binancespot,
     #[serde(rename = "binancepm")]
@@ -1492,6 +1490,10 @@ pub enum ExchangeName {
     Kodiakfi,
     #[serde(rename = "mode")]
     Mode,
+    #[serde(rename = "salsadex")]
+    Salsadex,
+    #[serde(rename = "tealstreet-dex")]
+    TealstreetDex,
     #[serde(rename = "txflow")]
     Txflow,
     #[serde(rename = "what")]
@@ -4998,8 +5000,6 @@ mod strict_codecs {
         Binance,
         #[serde(rename = "binanceinverse")]
         Binanceinverse,
-        #[serde(rename = "binanceoptions")]
-        Binanceoptions,
         #[serde(rename = "binancespot")]
         Binancespot,
         #[serde(rename = "binancepm")]
@@ -5066,6 +5066,10 @@ mod strict_codecs {
         Kodiakfi,
         #[serde(rename = "mode")]
         Mode,
+        #[serde(rename = "salsadex")]
+        Salsadex,
+        #[serde(rename = "tealstreet-dex")]
+        TealstreetDex,
         #[serde(rename = "txflow")]
         Txflow,
         #[serde(rename = "what")]
@@ -7224,11 +7228,6 @@ mod strict_codecs {
                         .as_str()
                         .unwrap()
                         .to_owned(),
-                    serde_json::to_value(ExchangeName::Binanceoptions)
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                        .to_owned(),
                     serde_json::to_value(ExchangeName::Binancespot)
                         .unwrap()
                         .as_str()
@@ -7390,6 +7389,16 @@ mod strict_codecs {
                         .unwrap()
                         .to_owned(),
                     serde_json::to_value(ExchangeName::Mode)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    serde_json::to_value(ExchangeName::Salsadex)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    serde_json::to_value(ExchangeName::TealstreetDex)
                         .unwrap()
                         .as_str()
                         .unwrap()

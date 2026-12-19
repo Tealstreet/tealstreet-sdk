@@ -395,6 +395,14 @@
     "BTCUSDC": "BTCUSDC",
     "ETHUSDC": "ETHUSDC"
   },
+  "salsadex": {
+    "BTCUSDC": "BTCUSDC",
+    "ETHUSDC": "ETHUSDC"
+  },
+  "tealstreet-dex": {
+    "BTCUSDC": "BTCUSDC",
+    "ETHUSDC": "ETHUSDC"
+  },
   "what": {
     "BTCUSDC": "BTCUSDC",
     "ETHUSDC": "ETHUSDC"

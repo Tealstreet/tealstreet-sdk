@@ -34,11 +34,10 @@ family_args() {
     hyperliquidspot) family=hyperliquid ;;
     krakenspot) family=kraken ;;
     coinbasespot) family=coinbase ;;
-    kodiakfi|mode|what|woofi) family=orderly ;;
+    tealstreet-dex|kodiakfi|mode|salsadex|what|woofi) family=orderly ;;
     *) echo "Unsupported venue: $1 (expected $venues)" >&2; exit 2 ;;
   esac
-  # Every family links the Rust algos (chaser, TWAP, exec) for the LOCAL worker.
-  build_args=(--locked --release -p safe-cex-wasm --target wasm32-unknown-unknown --no-default-features --features "$family,algos-exec")
+  build_args=(--locked --release -p safe-cex-wasm --target wasm32-unknown-unknown --no-default-features --features "$family")
   if [[ $mutation_barriers == true ]]; then
     build_args+=(--features http-mutation-barriers)
   fi
@@ -68,15 +67,12 @@ family_args() {
 # Optimize a bound module with binaryen (behaviour-neutral; shrinks every
 # family). CI installs the pinned release (install-binaryen.sh) and sets
 # SAFE_CEX_WASM_OPT=required; a local build without wasm-opt only warns.
-# WASM_OPT_LEVEL defaults to -Oz, run twice: the second identical pass saved
-# 7,367 B on the combined CI artifact, exports and imports unchanged.
+# WASM_OPT_LEVEL defaults to -Oz.
 optimize() {
   if command -v wasm-opt >/dev/null; then
-    for _ in 1 2; do
-      wasm-opt "${WASM_OPT_LEVEL:--Oz}" --enable-bulk-memory --enable-bulk-memory-opt \
-        --enable-mutable-globals --enable-sign-ext --enable-nontrapping-float-to-int \
-        --enable-reference-types --enable-multivalue "$1" -o "$1"
-    done
+    wasm-opt "${WASM_OPT_LEVEL:--Oz}" --enable-bulk-memory --enable-bulk-memory-opt \
+      --enable-mutable-globals --enable-sign-ext --enable-nontrapping-float-to-int \
+      --enable-reference-types --enable-multivalue "$1" -o "$1"
   elif [[ ${SAFE_CEX_WASM_OPT:-} == required ]]; then
     echo "wasm-opt is required (sdk-rs/harness/install-binaryen.sh)" >&2
     exit 1
@@ -110,9 +106,8 @@ if [[ ${1:-} == --families ]]; then
   done
   exit 0
 fi
-# safe-cex-wasm performs the fat-LTO link, so its "z" sets the whole module's
-# post-link pipeline (rustc back/lto.rs run_pass_manager): Oz inlining and no
-# unrolling for every crate. Package opt-levels only shape each crate's pre-link.
+# The broad shared size profile misses combined Bitget/KuCoin Spot CPU gates.
+# Measure a narrower host-only profile without changing their engine/dependencies.
 build_args=(--locked --release -p safe-cex-wasm --target wasm32-unknown-unknown
   --config 'profile.release.package.safe-cex-wasm.opt-level="z"'
   "${wasm_throughput_args[@]}")

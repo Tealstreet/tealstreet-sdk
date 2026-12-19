@@ -1,15 +1,11 @@
 //! Actual native identity requests: exact routes/signers, failure ownership, no Store commits.
-mod support;
 use safe_cex_crypto::{Encoding, hmac_sha256};
 use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Method, Notice, Response};
-use safe_cex_venue_kucoin::Kucoin;
-use support::credentials::{BrokerOptions, Options};
+use safe_cex_venue_kucoin::{Kucoin, Options, sign::BrokerOptions};
 const NOW: f64 = 1000.;
 type TestEngine = Engine<Kucoin>;
 fn seeded(options: Options) -> TestEngine {
-    decorate(support::credentials::engine(options, Kucoin::new))
-}
-fn decorate(mut engine: TestEngine) -> TestEngine {
+    let mut engine = safe_cex_engine::test_support::seeded_engine(Kucoin::new(options));
     engine
         .store_mut()
         .set_balance(safe_cex_engine::model::Balance {
@@ -25,13 +21,10 @@ fn decorate(mut engine: TestEngine) -> TestEngine {
 }
 fn ask(engine: &mut TestEngine) -> Vec<Action> {
     engine.handle(NOW, Event::Command(Command::FetchAccount { command: 42 }));
-    safe_cex_engine::test_support::prepared_actions(engine, NOW)
+    engine.drain_actions().collect()
 }
 fn identity_request(engine: &mut TestEngine) -> HttpRequest {
-    let actions: Vec<_> = ask(engine)
-        .into_iter()
-        .filter(|action| !matches!(action, Action::SetTimer { .. } | Action::ClearTimer { .. }))
-        .collect();
+    let actions = ask(engine);
     assert_eq!(
         actions.len(),
         1,
@@ -42,10 +35,7 @@ fn identity_request(engine: &mut TestEngine) -> HttpRequest {
     };
     assert_eq!(request.method, Method::Get);
     assert_eq!(request.body, None);
-    assert_eq!(
-        request.route, None,
-        "managed requests carry credential intent in Context"
-    );
+    assert_eq!(request.route, None, "ordinary selected-read egress");
     request
 }
 fn header<'a>(request: &'a HttpRequest, name: &str) -> &'a str {
@@ -250,27 +240,34 @@ fn failed_or_missing_identity_rejects_once_instead_of_empty_success() {
 }
 #[test]
 fn private_identity_requires_credentials_before_any_network() {
-    for variant in 0..5 {
-        // Deliberately malformed opaque options exercise the venue boundary;
-        // trusted setup's malformed raw-input refusal is covered separately.
-        let engine = support::credentials::engine(options(true), |mut options| {
-            match variant {
-                0 => {
-                    options.credentials = None;
-                    options.read_credentials = None;
-                }
-                1 => options.public_data_only = true,
-                2 => options.credentials.as_mut().unwrap().passphrase = None,
-                3 => options.read_credentials.as_mut().unwrap().passphrase = None,
-                _ => options
-                    .read_credentials
-                    .as_mut()
-                    .unwrap()
-                    .set_signing_ref(None),
-            }
-            Kucoin::new(options)
-        });
-        let mut engine = decorate(engine);
+    for opts in [
+        Options::default(),
+        Options {
+            public_data_only: true,
+            ..options(true)
+        },
+        Options {
+            passphrase: Some(String::new()),
+            ..options(false)
+        },
+        Options {
+            read_credentials: Some(safe_cex_engine::ReadCredentials {
+                key: "read".into(),
+                secret: "read-secret".into(),
+                passphrase: Some(String::new()),
+            }),
+            ..options(false)
+        },
+        Options {
+            read_credentials: Some(safe_cex_engine::ReadCredentials {
+                key: "read".into(),
+                secret: String::new(),
+                passphrase: None,
+            }),
+            ..options(false)
+        },
+    ] {
+        let mut engine = seeded(opts);
         result(ask(&mut engine), true).unwrap_err();
     }
 }

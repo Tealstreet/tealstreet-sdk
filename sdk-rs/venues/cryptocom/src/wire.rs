@@ -194,9 +194,8 @@ pub struct CandleRow<'a> {
 }
 impl CandleRow<'_> {
     pub fn candle(&self) -> Candle {
-        // `t` is the candle start in milliseconds; candles carry seconds.
         Candle {
-            timestamp: self.t / 1000.0,
+            timestamp: self.t,
             open: num::parse(self.o),
             high: num::parse(self.h),
             low: num::parse(self.l),

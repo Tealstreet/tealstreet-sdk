@@ -1,11 +1,7 @@
-import type { WriteMarks } from '../../writeTiming';
-
-import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { serializeCommandError } from '../../commandOutcome';
+import { historyCompletenessOf } from '../../historyCompleteness';
 import { CallableMethodsInWorker, WORKER_FORWARDED_METHODS, WORKER_OPTIONAL_METHODS } from '../../exchanges/base';
 import { encodeWorkerOrderIds } from '../../exchanges/clientOrderId';
-import { historyCompletenessOf } from '../../historyCompleteness';
-import { runWithWriteTiming, WriteTiming } from '../../writeTiming';
 import { StoreWorkerPayload } from '../StoreWorkerPayload';
 import { BaseHandler } from './BaseHandler';
 import { ThrottleManager } from './ThrottleManager';
@@ -25,57 +21,47 @@ export class CallMethodHandler extends BaseHandler {
     );
   }
 
-  private replySuccess = (requestId: string, result: unknown, timing?: WriteTiming) => {
+  private replySuccess = (requestId: string, result: unknown) => {
     const completeness = historyCompletenessOf(result);
     this._ctx.postMessage({
       op: 'callMethod:done',
-      data: {
-        requestId,
-        result,
-        success: true,
-        ...(completeness ? { completeness } : {}),
-        ...(timing ? { timing: timing.marks } : {}),
-      },
+      data: { requestId, result, success: true, ...(completeness ? { completeness } : {}) },
     });
   };
 
-  private unsupportedMethod = (method: string) => {
-    const message = `${this._exchange.name} does not support ${method}`;
-    return new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
-  };
-
-  handleCallMethod = async (
-    requestId: string,
-    method: CallableMethodsInWorker | (typeof WORKER_OPTIONAL_METHODS)[number],
-    args: any[],
-    marks?: WriteMarks,
-  ) => {
+  handleCallMethod = async (requestId: string, method: CallableMethodsInWorker, args: any[]) => {
     let result: any = null;
-    // The caller's write timing: the exchange stamps the engine stages and the caller emits.
-    const timing = marks ? new WriteTiming(method, { ...marks }) : undefined;
-    timing?.mark('received');
     if (logging) {
       console.log('Calling method', method);
     }
     try {
-      // Mirrors forward every metadata refresh; the worker keeps coalescing them.
-      if (method === 'updateSymbolMetadata') {
-        this.symbolMetadataThrottler.call(...(args as Parameters<typeof this._exchange.updateSymbolMetadata>));
-        this.replySuccess(requestId, null);
-        return;
-      }
       if ([...WORKER_FORWARDED_METHODS, ...WORKER_OPTIONAL_METHODS].includes(method as never)) {
         const call = (this._exchange as unknown as Record<string, unknown>)[method];
-        if (typeof call !== 'function') throw this.unsupportedMethod(method);
-        const start = () => (call as (...callArgs: unknown[]) => Promise<unknown>)(...args);
-        result = await (timing ? runWithWriteTiming(timing, start) : start());
+        if (typeof call !== 'function') throw new Error(`${this._exchange.name} does not support ${method}`);
+        result = await (call as (...callArgs: unknown[]) => Promise<unknown>)(...args);
         if (method === 'updateOrder') result = encodeWorkerOrderIds(result as string[]);
-        this.replySuccess(requestId, result, timing);
+        this.replySuccess(requestId, result);
         return;
       }
       switch (method) {
+        case 'setLeverage':
+          result = await this._exchange.setLeverage(...(args as Parameters<typeof this._exchange.setLeverage>));
+          break;
         case 'scheduleCancel':
           result = await this._exchange.scheduleCancel(...(args as Parameters<typeof this._exchange.scheduleCancel>));
+          break;
+        case 'updateSymbolMetadata':
+          this.symbolMetadataThrottler.call(...(args as Parameters<typeof this._exchange.updateSymbolMetadata>));
+          break;
+        case 'changeMarginType':
+          result = await this._exchange.changeMarginType(
+            ...(args as Parameters<typeof this._exchange.changeMarginType>),
+          );
+          break;
+        case 'changePositionMode':
+          result = await this._exchange.changePositionMode(
+            ...(args as Parameters<typeof this._exchange.changePositionMode>),
+          );
           break;
         case 'fetchLastLogsFromWebsockets':
           result = this._exchange.fetchLastLogsFromWebsockets();
@@ -132,7 +118,9 @@ export class CallMethodHandler extends BaseHandler {
           );
           break;
         default:
-          throw this.unsupportedMethod(method);
+          console.error('Unknown method', method);
+          this._ctx.postMessage({ op: 'callMethod:done', data: { requestId, success: false } });
+          return;
       }
       if (logging) {
         console.log('Method called', method, result);
@@ -143,7 +131,7 @@ export class CallMethodHandler extends BaseHandler {
       const serializedError = serializeCommandError(e);
       this._ctx.postMessage({
         op: 'callMethod:done',
-        data: { requestId, success: false, result: serializedError, ...(timing ? { timing: timing.marks } : {}) },
+        data: { requestId, success: false, result: serializedError },
       });
     }
   };
@@ -151,15 +139,10 @@ export class CallMethodHandler extends BaseHandler {
   handle(payload: StoreWorkerPayload): void {
     switch (payload.op) {
       case 'callMethod':
-        const {
-          requestId,
-          method,
-          args,
-          timing,
-        }: { requestId: string; method: CallableMethodsInWorker; args: any[]; timing?: WriteMarks } = {
+        const { requestId, method, args }: { requestId: string; method: CallableMethodsInWorker; args: any[] } = {
           ...payload.data,
         };
-        this.handleCallMethod(requestId, method, args, timing);
+        this.handleCallMethod(requestId, method, args);
         break;
     }
   }

@@ -86,7 +86,9 @@ impl Rig {
                     Action::RetireAddressSetup { .. } => {
                         panic!("unexpected address setup retirement")
                     }
-                    Action::Sign { .. } | Action::SignedOutbound { .. } => {
+                    Action::Sign { .. }
+                    | Action::SignedOutbound { .. }
+                    | Action::SignPayload { .. } => {
                         panic!("unexpected delegated signing request")
                     }
                 }

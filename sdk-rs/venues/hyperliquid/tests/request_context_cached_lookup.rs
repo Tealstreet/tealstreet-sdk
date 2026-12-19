@@ -2,7 +2,6 @@
 mod support;
 use safe_cex_engine::model::{Interval, Order, OrderSide, OrderStatus, OrderType, TimeInForce};
 use safe_cex_engine::request_context::{Error, HttpAction, Preparation};
-use safe_cex_engine::test_support::prepared_now;
 use safe_cex_engine::{Action, Command, Engine, ErrorKind, Event, Notice, Query, VenueError};
 use safe_cex_venue_hyperliquid::{Hyperliquid, Options};
 
@@ -196,35 +195,19 @@ fn missing_identity_rejects_invalid_clock_before_result() {
 fn started(testnet: bool, identity: bool) -> Engine<Hyperliquid> {
     let mut engine = engine(false, testnet, true, identity);
     engine.start(NOW);
-    let meta = prepared_now(&mut engine)
-        .into_iter()
+    let meta = engine
+        .drain_actions()
         .find_map(|action| match action {
             Action::Http(request) if support::kind(&request) == "metaAndAssetCtxs" => Some(request),
             _ => None,
         })
         .unwrap();
     support::reply(&mut engine, &meta, 200, support::META);
-    for _ in 0..4 {
-        let actions = prepared_now(&mut engine);
-        if actions.is_empty() {
-            break;
-        }
-        for action in actions {
-            if let Action::Http(request) = action {
-                let body = match support::kind(&request).as_str() {
-                    "perpDexs" => "[null]",
-                    "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
-                    other => panic!("unexpected bootstrap read {other}"),
-                };
-                support::reply(&mut engine, &request, 200, body);
-            }
-        }
-    }
-    engine.store_mut().set_orders(vec![order()]);
+    engine.drain_actions().for_each(drop);
     engine.take_frame(NOW);
     engine
 }
-fn park(engine: &mut Engine<Hyperliquid>, owner: u32) -> Option<Preparation> {
+fn park(engine: &mut Engine<Hyperliquid>, owner: u32) -> Preparation {
     engine.handle(
         NOW,
         Event::Command(Command::FetchCandles {
@@ -236,26 +219,16 @@ fn park(engine: &mut Engine<Hyperliquid>, owner: u32) -> Option<Preparation> {
             to_ms: Some(60_000.),
         }),
     );
-    let actions: Vec<_> = engine.drain_actions().collect();
-    assert!(
-        terminal(&actions, owner).is_empty(),
-        "every candle retains a genuine live caller root"
-    );
-    let preparation = actions.iter().find_map(|action| match action {
-        Action::ManagedHttp(action) => match action.as_ref() {
-            HttpAction::Prepare { preparation, .. } => Some(*preparation),
+    engine
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::ManagedHttp(action) => match *action {
+                HttpAction::Prepare { preparation, .. } => Some(preparation),
+                _ => None,
+            },
             _ => None,
-        },
-        _ => None,
-    });
-    if preparation.is_none() {
-        let duplicate = local(engine, NOW, owner, Local::Cached);
-        assert!(
-            matches!(duplicate.as_slice(), [Action::Notice(Notice::Event(event))] if event.code == safe_cex_engine::log::code::COMMAND_DUPLICATE),
-            "queued candle retains genuine entry custody: {duplicate:?}"
-        );
-    }
-    preparation
+        })
+        .expect("real perps candle parks genuine managed owner")
 }
 fn capacity(read: Local) {
     for testnet in [false, true] {
@@ -269,7 +242,7 @@ fn capacity(read: Local) {
         );
         engine.http_preparation_failed(
             NOW + 1.,
-            peers[0].expect("first admitted candle has a physical preparation"),
+            peers[0],
             Error::State,
             VenueError::new("free peer"),
         );
@@ -279,7 +252,7 @@ fn capacity(read: Local) {
         native(&local(&mut engine, NOW + 2., 600, read), 600, read);
         engine.http_preparation_failed(
             NOW + 3.,
-            peers[1].expect("second admitted candle has a physical preparation"),
+            peers[1],
             Error::State,
             VenueError::new("other peer"),
         );
@@ -310,7 +283,7 @@ fn public_only_uncached_refusal_requires_caller_root_capacity() {
     for full in [false, true] {
         if full {
             for owner in 1..=256 {
-                let _ = park(&mut engine, owner);
+                park(&mut engine, owner);
             }
         }
         let actions = local(&mut engine, NOW, 601, Local::Anonymous);
@@ -346,7 +319,7 @@ fn public_only_uncached_refusal_requires_caller_root_capacity() {
 #[test]
 fn duplicate_entry_cannot_replace_parked_owner() {
     let mut engine = started(false, false);
-    let peer = park(&mut engine, 602).expect("first candle has a physical preparation");
+    let peer = park(&mut engine, 602);
     for read in [Local::Cached, Local::Invalid, Local::Anonymous] {
         let actions = local(&mut engine, NOW + 1., 602, read);
         assert!(terminal(&actions, 602).is_empty());
@@ -375,7 +348,7 @@ fn repeated_synchronous_reads_release_context_capacity() {
         }
     }
     for owner in 1..=256 {
-        let _ = park(&mut engine, owner);
+        park(&mut engine, owner);
     }
 }
 #[test]
@@ -400,18 +373,4 @@ fn uncached_valid_identity_retains_private_perps_rest_and_spot_local_miss() {
         604,
         Local::Anonymous,
     );
-}
-#[test]
-fn a_creating_row_is_never_found_from_the_cache() {
-    for spot in [false, true] {
-        let mut engine = engine(spot, false, true, false);
-        let mut creating = order();
-        creating.status = OrderStatus::Creating;
-        engine.store_mut().set_orders(vec![creating]);
-        native(
-            &local(&mut engine, NOW, 500, Local::Cached),
-            500,
-            Local::Invalid,
-        );
-    }
 }

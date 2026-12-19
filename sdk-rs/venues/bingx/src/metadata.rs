@@ -18,7 +18,7 @@ use safe_cex_engine::request_context::{
 };
 use safe_cex_engine::{CredentialSlot, Cx, ErrorKind, Level, Method, Response, VenueError};
 
-pub(super) const MARGIN_TYPE: &str = "/openApi/swap/v2/trade/marginType";
+const MARGIN_TYPE: &str = "/openApi/swap/v2/trade/marginType";
 /// One native 20s attempt plus one fresh re-signed attempt per read: 40s per
 /// call, 80s for the serial pair.
 const READ: [CallBound<'static>; 1] = [CallBound {
@@ -52,24 +52,6 @@ pub struct Leg {
     /// Present once the leverage read settled; selects the margin-type read.
     leverage: Option<(f64, f64)>,
     resent: bool,
-}
-
-/// A leverage read's validated (long, short) rails.
-pub(super) fn leverage_answer(body: &str) -> Option<(f64, f64)> {
-    serde_json::from_str::<Data<Leverage>>(body)
-        .ok()
-        .map(|p| p.data)
-        .filter(|l| l.long_leverage > 0.0 && l.short_leverage > 0.0)
-        .map(|l| (l.long_leverage, l.short_leverage))
-}
-/// A margin-type read's validated margin type.
-pub(super) fn margin_type_answer(body: &str) -> Option<MarginType> {
-    let parsed = serde_json::from_str::<Data<MarginMode<'_>>>(body).ok()?;
-    match parsed.data.margin_type.as_ref() {
-        "ISOLATED" => Some(MarginType::Isolated),
-        "CROSSED" => Some(MarginType::Cross),
-        _ => None,
-    }
 }
 
 fn credential(credentials: &Credentials) -> Credential {
@@ -197,17 +179,12 @@ impl Account {
         if cx.validate_plan_delivery(&leg.plan, &leg.context).is_err() {
             return;
         }
-        let timestamp = crate::sign::timestamp::refused(response.body);
-        if !leg.resent && (timestamp || crate::signature_rejected(response.body)) {
-            if timestamp {
-                crate::sign::timestamp::note_resend(cx);
-            } else {
-                cx.notice(
-                    Level::Warn,
-                    code::REQUEST_FAILED,
-                    "BingX rejected a request signature; re-signing it once",
-                );
-            }
+        if !leg.resent && crate::signature_rejected(response.body) {
+            cx.notice(
+                Level::Warn,
+                code::REQUEST_FAILED,
+                "BingX rejected a request signature; re-signing it once",
+            );
             match cx.plan_retry_context(
                 &leg.plan,
                 &leg.slot,
@@ -231,15 +208,10 @@ impl Account {
             }
             return;
         }
-        if let Some(error) = crate::read_rate_limit(&response, cx.now) {
-            cx.retried_failure_error("bingx.metadata:private", &error);
-            fail(cx, &leg, error);
-            return;
-        }
         if let Some(error) = response_error(response, false) {
-            // A failing private read surfaces as an Error at the retried-failure cadence.
-            cx.retried_failure(
-                "bingx.metadata:private",
+            cx.notice(
+                Level::Warn,
+                code::REQUEST_FAILED,
                 format!("BingX private request failed: {error}"),
             );
             fail(cx, &leg, metadata_error(error));
@@ -247,10 +219,15 @@ impl Account {
         }
         let current = cx.store.metadata_eligible(&leg.token);
         let Some((buy, sell)) = leg.leverage else {
-            let Some(read) = leverage_answer(response.body) else {
+            let rails = serde_json::from_str::<Data<Leverage>>(response.body)
+                .ok()
+                .map(|p| p.data)
+                .filter(|l| l.long_leverage > 0.0 && l.short_leverage > 0.0);
+            let Some(rails) = rails else {
                 fail(cx, &leg, metadata_error("Invalid BingX leverage metadata"));
                 return;
             };
+            let read = (rails.long_leverage, rails.short_leverage);
             if !current {
                 answer_current(cx, &leg, read);
                 return;
@@ -292,9 +269,14 @@ impl Account {
             answer_current(cx, &leg, (buy, sell));
             return;
         }
-        let Some(margin) = margin_type_answer(response.body) else {
-            fail(cx, &leg, metadata_error("Invalid BingX margin metadata"));
-            return;
+        let parsed = serde_json::from_str::<Data<MarginMode<'_>>>(response.body);
+        let margin = match parsed.as_ref().map(|row| row.data.margin_type.as_ref()) {
+            Ok("ISOLATED") => MarginType::Isolated,
+            Ok("CROSSED") => MarginType::Cross,
+            _ => {
+                fail(cx, &leg, metadata_error("Invalid BingX margin metadata"));
+                return;
+            }
         };
         if cx
             .finish_plan_call(&leg.plan, &leg.slot, &leg.context)

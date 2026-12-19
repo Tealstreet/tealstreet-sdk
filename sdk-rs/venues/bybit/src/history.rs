@@ -8,8 +8,7 @@ use crate::{BybitLinear, Category, Pending, Rest, Then};
 use safe_cex_engine::history::{CursorAdmission, CursorHistory, ReadCompletion, ReadCursorHistory};
 use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType};
 use safe_cex_engine::paging::{self, CursorPage, CursorStep, CursorWalk, Stall, WindowOrder};
-use safe_cex_engine::request_context::{Context, Owner, Pacing};
-use safe_cex_engine::text::JoinWith;
+use safe_cex_engine::request_context::{Context, Owner};
 use safe_cex_engine::{CommandId, Cx, ErrorKind, Query as Read, Response, VenueError};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,17 +19,11 @@ const MAX_WINDOW_MS: f64 = 7.0 * 24.0 * 3_600_000.0 - 1.0;
 const MAX_WINDOWS: usize = 10_000;
 const FILLS_PAGE_LIMIT: u32 = 100;
 const ORDERS_PAGE_LIMIT: u32 = 50;
-/// History has its own physical budget, independent of startup/account reads.
-pub(crate) const ORDER_HISTORY_PACING: Pacing = Pacing {
-    group: 1,
-    minimum_gap_ms: 250.0,
-};
-const TERMINAL_ORDER_STATUSES: [&str; 3] = ["Cancelled", "Rejected", "Deactivated"];
 const INCOME_PAGE_LIMIT: u32 = 50;
 const TRADES_LIMIT: u32 = 1000;
-const MAX_PAGES_PER_WINDOW: u32 = 100;
+const MAX_PAGES_PER_WINDOW: u32 = 10;
 /// TS walks up to 20 order-history pages of 50.
-const MAX_ORDER_PAGES_PER_WINDOW: u32 = 200;
+const MAX_ORDER_PAGES_PER_WINDOW: u32 = 20;
 
 pub struct Request {
     command: CommandId,
@@ -246,19 +239,18 @@ struct Walk {
     window: (Option<f64>, Option<f64>),
     stage_started: bool,
     cap: usize,
-    axis_rows_start: usize,
+    category_rows_start: usize,
     kind: RowKind,
     history: ReadCursorHistory<Row>,
     inverse: bool,
     categories: VecDeque<Category>,
-    order_statuses: VecDeque<&'static str>,
     original_windows: VecDeque<(Option<f64>, Option<f64>)>,
 }
 
 impl Walk {
     fn full(&self) -> bool {
         self.cap > 0
-            && self.history.accepted_len() + self.history.staged_len() - self.axis_rows_start
+            && self.history.accepted_len() + self.history.staged_len() - self.category_rows_start
                 >= self.cap
     }
 
@@ -366,13 +358,13 @@ fn incomes(row: &TransactionRow<'_>, out: &mut Vec<Income>) {
     .into_iter()
     .filter(|part| !part.is_empty())
     .collect();
-    let base = base.join_with("-");
+    let base = base.join("-");
     let source = [
         present(&row.id).unwrap_or_default(),
         present(&row.side).unwrap_or_default(),
         present(&row.size).unwrap_or_default(),
     ]
-    .join_with("|");
+    .join("|");
     let mut push = |income: f64, category: &'static str, suffix: &str| {
         out.push(Income {
             symbol: symbol.to_owned(),
@@ -450,7 +442,6 @@ impl BybitLinear {
             );
             return;
         }
-        let now = cx.now;
         let mut walk = match read {
             Read::OrderByClientId { .. } => {
                 let _ = cx.fail_context(
@@ -468,31 +459,19 @@ impl BybitLinear {
                 to_ms,
                 limit,
             } => {
-                // An omitted limit reads the whole window, as order history does.
-                let cap = limit.unwrap_or(0) as usize;
-                // A start alone reads only its first 7 days; an old one answers empty.
-                let to_ms = if order_id.is_none() {
-                    to_ms.or(from_ms.map(|_| now))
-                } else {
-                    to_ms
-                };
+                let cap = limit.unwrap_or(50) as usize;
                 let mut params = vec![("category", self.paths.category.to_owned())];
                 params.extend(symbol.map(|s| ("symbol", s)));
                 params.extend(order_id.map(|id| ("orderId", id)));
                 Walk {
                     inverse: self.category == Category::Inverse,
                     categories: VecDeque::new(),
-                    order_statuses: VecDeque::new(),
                     original_windows: VecDeque::new(),
-                    axis_rows_start: 0,
+                    category_rows_start: 0,
                     path: "/v5/execution/list",
                     signed: true,
                     params,
-                    limit: if cap == 0 {
-                        FILLS_PAGE_LIMIT
-                    } else {
-                        (cap as u32).clamp(1, FILLS_PAGE_LIMIT)
-                    },
+                    limit: (cap as u32).clamp(1, FILLS_PAGE_LIMIT),
                     windows: windows(from_ms, to_ms),
                     window: (None, None),
                     stage_started: false,
@@ -509,15 +488,13 @@ impl BybitLinear {
             } => {
                 // An omitted limit reads the whole window (bounded by the page guard), as TS does.
                 let cap = limit.unwrap_or(0) as usize;
-                let to_ms = to_ms.or(from_ms.map(|_| now));
                 let mut params = vec![("category", self.paths.category.to_owned())];
                 params.extend(symbol.map(|s| ("symbol", s)));
                 Walk {
                     inverse: self.category == Category::Inverse,
                     categories: VecDeque::new(),
-                    order_statuses: VecDeque::new(),
                     original_windows: VecDeque::new(),
-                    axis_rows_start: 0,
+                    category_rows_start: 0,
                     path: "/v5/order/history",
                     signed: true,
                     params,
@@ -541,13 +518,7 @@ impl BybitLinear {
                 to_ms,
                 limit,
             } => {
-                // A window with no limit reads the whole window, as fills do.
-                let cap = limit.unwrap_or(if from_ms.is_some() { 0 } else { 1000 }) as usize;
-                let to_ms = if limit.is_none() {
-                    to_ms.or(from_ms.map(|_| now))
-                } else {
-                    to_ms
-                };
+                let cap = limit.unwrap_or(1000) as usize;
                 // The transaction log serves unified accounts only.
                 let mut params = vec![
                     ("accountType", "UNIFIED".to_owned()),
@@ -565,17 +536,12 @@ impl BybitLinear {
                 Walk {
                     inverse: self.category == Category::Inverse,
                     categories: VecDeque::new(),
-                    order_statuses: VecDeque::new(),
                     original_windows: VecDeque::new(),
-                    axis_rows_start: 0,
+                    category_rows_start: 0,
                     path: "/v5/account/transaction-log",
                     signed: true,
                     params,
-                    limit: if cap == 0 {
-                        INCOME_PAGE_LIMIT
-                    } else {
-                        (cap as u32).clamp(1, INCOME_PAGE_LIMIT)
-                    },
+                    limit: (cap as u32).clamp(1, INCOME_PAGE_LIMIT),
                     windows: windows(from_ms, to_ms),
                     window: (None, None),
                     stage_started: false,
@@ -587,9 +553,8 @@ impl BybitLinear {
             Read::PublicTrades { symbol, limit } => Walk {
                 inverse: self.category == Category::Inverse,
                 categories: VecDeque::new(),
-                order_statuses: VecDeque::new(),
                 original_windows: VecDeque::new(),
-                axis_rows_start: 0,
+                category_rows_start: 0,
                 path: "/v5/market/recent-trade",
                 signed: false,
                 params: vec![
@@ -612,9 +577,6 @@ impl BybitLinear {
                 history: RowKind::Trades.owner(completion),
             },
         };
-        if matches!(walk.kind, RowKind::Orders) {
-            walk.order_statuses = TERMINAL_ORDER_STATUSES.into();
-        }
         walk.original_windows = walk.windows.clone();
         walk.categories = categories
             .into_iter()
@@ -644,26 +606,14 @@ impl BybitLinear {
                 self.request_page(cx, command);
             }
             None => {
-                if let Some(status) = walk.order_statuses.pop_front() {
-                    walk.params.retain(|(key, _)| *key != "orderStatus");
-                    walk.params.push(("orderStatus", status.into()));
-                    walk.axis_rows_start = walk.history.accepted_len();
-                    walk.windows = walk.original_windows.clone();
-                    self.next_window(cx, command);
-                    return;
-                }
                 if let Some(category) = walk.categories.pop_front() {
-                    if matches!(walk.kind, RowKind::Orders) {
-                        walk.params.retain(|(key, _)| *key != "orderStatus");
-                        walk.order_statuses = TERMINAL_ORDER_STATUSES.into();
-                    }
                     if let Some((_, value)) =
                         walk.params.iter_mut().find(|(key, _)| *key == "category")
                     {
                         *value = category.as_str().into();
                     }
                     walk.inverse = category == Category::Inverse;
-                    walk.axis_rows_start = walk.history.accepted_len();
+                    walk.category_rows_start = walk.history.accepted_len();
                     walk.windows = walk.original_windows.clone();
                     self.select_category(category);
                     self.next_window(cx, command);
@@ -682,8 +632,7 @@ impl BybitLinear {
         let Some(walk) = self.history.reads.get(&command) else {
             return;
         };
-        let pacing = matches!(walk.kind, RowKind::Orders).then_some(ORDER_HISTORY_PACING);
-        let leg = match self.page_leg_paced(cx, walk.history.root(), walk.signed, pacing) {
+        let leg = match self.page_leg(cx, walk.history.root(), walk.signed) {
             Ok(leg) => leg,
             Err(error) => {
                 if let Some(walk) = self.history.reads.remove(&command) {

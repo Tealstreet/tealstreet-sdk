@@ -43,9 +43,6 @@ pub enum SetupMapping {
     Asterdex,
     /// The OmniKey seed as the primary's zkLink role; no read credentials.
     ApexOmni,
-    Lighter,
-    Hyperliquid,
-    Paradex,
 }
 
 struct BridgeRule {

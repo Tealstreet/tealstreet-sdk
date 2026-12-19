@@ -160,7 +160,7 @@ describe('init hardening', () => {
       named('BunHttpServer'),
       named('LocalVariables'),
     ]);
-    expect(kept.map((i: { name: string }) => i.name)).toEqual(['ServiceBoxIdentity', 'LocalVariables']);
+    expect(kept.map((i: { name: string }) => i.name)).toEqual(['LocalVariables']);
   });
 
   /**
@@ -172,7 +172,7 @@ describe('init hardening', () => {
   it('drops the global handlers, which would bypass the throttle entirely', () => {
     const named = (name: string) => ({ name, setupOnce: () => {} });
     const kept = initOptions().integrations([named('OnUncaughtException'), named('OnUnhandledRejection')]);
-    expect(kept.map((integration: { name: string }) => integration.name)).toEqual(['ServiceBoxIdentity']);
+    expect(kept).toEqual([]);
   });
 
   it('sends no PII, rich request context, or traces', () => {

@@ -62,6 +62,8 @@ const ALL_EXCHANGES: ExchangeName[] = [
   'polymarket',
   'kodiakfi',
   'mode',
+  'salsadex',
+  'tealstreet-dex',
   'txflow',
   'what',
   'weex',
@@ -245,13 +247,5 @@ describe('OKX demo symbol parity', () => {
     expect(toBinance('BTCUSDT', 'okxeudemo')).toBe(toBinance('BTCUSDT', 'okxeu'));
     expect(toBinance('BTCUSD_UM', 'okxeudemo')).toBe(toBinance('BTCUSD_UM', 'okxeu'));
     expect(fromBinance('BTCUSDT', 'okxeudemo')).toBe(fromBinance('BTCUSDT', 'okxeu'));
-  });
-});
-
-describe('MEXC keeps the compact store symbol', () => {
-  it('converts other venues to the symbol MEXC markets are keyed by, never the BTC_USDT venue id', () => {
-    expect(convertSymbol('ARBUSDT', 'bybit', 'mexc')).toBe('ARBUSDT');
-    expect(fromBinance('BTCUSDT', 'mexc')).toBe('BTCUSDT');
-    expect(convertSymbol('ARBUSDT', 'mexc', 'bybit')).toBe('ARBUSDT');
   });
 });

@@ -31,10 +31,6 @@
       "value": "binanceinverse"
     },
     {
-      "name": "Binanceoptions",
-      "value": "binanceoptions"
-    },
-    {
       "name": "Binancespot",
       "value": "binancespot"
     },
@@ -165,6 +161,14 @@
     {
       "name": "Mode",
       "value": "mode"
+    },
+    {
+      "name": "Salsadex",
+      "value": "salsadex"
+    },
+    {
+      "name": "TealstreetDex",
+      "value": "tealstreet-dex"
     },
     {
       "name": "Txflow",

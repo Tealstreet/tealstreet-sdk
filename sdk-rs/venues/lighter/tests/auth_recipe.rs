@@ -1,9 +1,6 @@
-#[path = "support/reference_signer.rs"]
-mod reference_signer;
-use reference_signer::Signer;
-// R5: `AuthRecipe` through the real engine dispatcher and `LocalSigner`
-// places the legacy `auth_token` byte for byte in each of Lighter's three
-// placements, and refuses foreign targets and colliding auth before signing.
+//! R5: `AuthRecipe` through the real engine dispatcher and `LocalSigner`
+//! places the legacy `auth_token` byte for byte in each of Lighter's three
+//! placements, and refuses foreign targets and colliding auth before signing.
 use safe_cex_crypto::signer::{LocalIdentity, LocalSetup, LocalSigner, Secret};
 use safe_cex_engine::book::Book;
 use safe_cex_engine::entropy::Entropy;
@@ -14,7 +11,7 @@ use safe_cex_engine::test_support::prepared_actions;
 use safe_cex_engine::{
     Action, Command, Cx, Engine, HttpRequest, Method, Response, SocketId, TimerId, Venue,
 };
-use safe_cex_venue_lighter::sign::{Account, AuthPlacement, AuthRecipe};
+use safe_cex_venue_lighter::sign::{Account, AuthPlacement, AuthRecipe, Signer};
 use std::cell::RefCell;
 
 const ORIGIN: &str = "https://mainnet.zklighter.elliot.ai";
@@ -330,15 +327,11 @@ fn sign_work(
 
 fn signed_bytes(work: &safe_cex_engine::signing::SignRequest) -> Vec<u8> {
     match &work.operations[..] {
-        // The statement commitment, then the one signature.
-        [
-            safe_cex_engine::signing::Operation::Sha256 { .. },
-            safe_cex_engine::signing::Operation::Sign { payload, .. },
-        ] => match &payload[..] {
+        [safe_cex_engine::signing::Operation::Sign { payload, .. }] => match &payload[..] {
             [safe_cex_engine::signing::PayloadPart::Bytes { bytes }] => bytes.clone(),
             _ => panic!("one byte payload"),
         },
-        _ => panic!("a commitment then one Sign operation"),
+        _ => panic!("one Sign operation"),
     }
 }
 

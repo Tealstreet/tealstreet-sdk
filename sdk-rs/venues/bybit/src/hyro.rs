@@ -1,6 +1,6 @@
 //! Hyro's retained placement intents. Each lot keeps its link across lost
 //! acknowledgements and caller retries and is created at most twice (R1(a));
-//! only complete realtime and history status axes permit the second create.
+//! only a fresh complete absence on both order axes permits the second create.
 use crate::account::{map_order, valid_hyro_order};
 use crate::sign::{Body, Query};
 use crate::trading::acknowledgement::{self as ack, Answer};
@@ -17,9 +17,6 @@ use std::collections::HashMap;
 type Boundary = (u32, u32);
 /// Same-link creates one lot may ever send.
 pub(crate) const MAX_SENDS: u8 = 2;
-/// Keep the original two 20 s lookup windows across every history status.
-const LOOKUP_TIMEOUT_MS: f64 = 40_000.0;
-const TERMINAL_RETENTION_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -73,8 +70,6 @@ pub(crate) struct Lot {
     base: Option<Body>,
     pub(crate) stop: Option<String>,
     pub(crate) sends: u8,
-    /// Conservative first possible release; another send never renews coverage.
-    pub(crate) first_possible_send_at: Option<f64>,
     pub(crate) state: LotState,
     /// Sent and not yet resolved: reconcile it once its call seals.
     pub(crate) reconcile: bool,
@@ -103,13 +98,6 @@ impl Lot {
     /// A create or stop that may have reached the venue without a resolution.
     pub(crate) fn maybe_sent(&self) -> bool {
         self.sends > 0 && matches!(self.state, LotState::Absent | LotState::Unknown)
-    }
-
-    pub(crate) fn absence_covered(&self, now: f64) -> bool {
-        self.sends == 0
-            || self
-                .first_possible_send_at
-                .is_some_and(|sent| now >= sent && now - sent < TERMINAL_RETENTION_MS)
     }
 
     pub(crate) fn receipt(&self) -> Option<OrderIdentityReceipt> {
@@ -159,48 +147,8 @@ impl Intent {
 pub struct Lookup {
     key: String,
     link: String,
-    axis: LookupAxis,
-    pub(crate) deadline: f64,
+    history: bool,
     boundary: Boundary,
-}
-
-/// Default history omits these terminal statuses from November 12, 2026.
-#[derive(Clone, Copy)]
-pub(crate) enum LookupAxis {
-    Realtime,
-    History,
-    Cancelled,
-    Rejected,
-    Deactivated,
-}
-
-impl LookupAxis {
-    pub(crate) fn next(self) -> Option<Self> {
-        match self {
-            Self::Realtime => Some(Self::History),
-            Self::History => Some(Self::Cancelled),
-            Self::Cancelled => Some(Self::Rejected),
-            Self::Rejected => Some(Self::Deactivated),
-            Self::Deactivated => None,
-        }
-    }
-
-    pub(crate) fn path(self) -> &'static str {
-        match self {
-            Self::Realtime => "/v5/order/realtime",
-            _ => "/v5/order/history",
-        }
-    }
-
-    pub(crate) fn query(self, link: &str) -> Query {
-        let query = link_query(link);
-        match self {
-            Self::Realtime | Self::History => query,
-            Self::Cancelled => query.str("orderStatus", "Cancelled"),
-            Self::Rejected => query.str("orderStatus", "Rejected"),
-            Self::Deactivated => query.str("orderStatus", "Deactivated"),
-        }
-    }
 }
 
 /// What one link-filtered order read proves.
@@ -252,7 +200,6 @@ pub(crate) fn remint(cx: &Cx<'_, Pending>, lot: &mut Lot) -> Result<(), String> 
     }
     lot.link = safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes))?;
     lot.sends = 0;
-    lot.first_possible_send_at = None;
     lot.state = LotState::Absent;
     lot.reconcile = false;
     lot.observed = false;
@@ -383,7 +330,6 @@ impl BybitLinear {
                     base,
                     stop,
                     sends: 0,
-                    first_possible_send_at: None,
                     state: LotState::Absent,
                     reconcile: false,
                     pending: false,
@@ -527,8 +473,7 @@ impl BybitLinear {
                     reads.push(Lookup {
                         key: key.clone(),
                         link: lot.link.clone(),
-                        axis: LookupAxis::Realtime,
-                        deadline: cx.now + LOOKUP_TIMEOUT_MS,
+                        history: false,
                         boundary,
                     });
                 }
@@ -540,7 +485,12 @@ impl BybitLinear {
     }
 
     fn send_hyro_lookup(&mut self, cx: &mut Cx<'_, Pending>, read: Lookup) {
-        let rest = Rest::get(read.axis.path(), read.axis.query(&read.link)).signed();
+        let path = if read.history {
+            "/v5/order/history"
+        } else {
+            "/v5/order/realtime"
+        };
+        let rest = Rest::get(path, link_query(&read.link)).signed();
         // A reconcile read on its own Background authority.
         self.send_read(cx, rest, Then::Hyro(read));
     }
@@ -678,10 +628,14 @@ impl BybitLinear {
         let found = self.hyro_found(cx, &symbol, &read.link, response.as_ref().map_err(|e| *e));
         self.drain_hyro_late();
         self.apply_hyro_found(cx, &read.key, &read.link, &found, read.boundary);
-        if matches!(found, Found::Absent)
-            && let Some(axis) = read.axis.next()
-        {
-            self.send_hyro_lookup(cx, Lookup { axis, ..read });
+        if matches!(found, Found::Absent) && !read.history {
+            self.send_hyro_lookup(
+                cx,
+                Lookup {
+                    history: true,
+                    ..read
+                },
+            );
         }
     }
 }

@@ -1,15 +1,9 @@
 import type { CreateAxiosDefaults } from 'axios';
 import type { ExchangeName, ExchangeOptions } from '../../types';
-import { payloadSignedViaPublicProxy } from '../publicProxyGuard';
 import type { ResolvedRouting, TransportProvider } from '../types';
 
 import { isRelayUrl } from '@tealstreet/http-over-websocket/src/tunnelEndpoints';
-import {
-  bindProxyTokenLookup,
-  getProxyToken,
-  lastProxyKeyFailure,
-  ProxyTokenUnavailableError,
-} from '../../accessToken';
+import { getProxyToken } from '../../accessToken';
 import {
   axiosHttpOverWebsocketAdapter,
   bigIntAxiosHttpOverWebsocketAdapter,
@@ -18,7 +12,7 @@ import {
 import { isNodeOrBunRuntime } from '../../utils/runtime';
 import { markRestProxyHeader } from '../../utils/venueRestDiagnostics';
 import { resolveExchangeRouting } from './routing/resolveExchangeRouting';
-import { getPrivateProxyHost, getPublicCorsProxy } from './transportResolution';
+import { getPublicCorsProxy, PRIVATE_PROXY_GRVT_TINY, PRIVATE_PROXY_JP } from './transportResolution';
 
 /** Headers the tradetunnel's CloudFront/WAF expects on a non-browser WebSocket upgrade. */
 export const TEALSTREET_WS_HEADERS = {
@@ -35,41 +29,6 @@ export const TEALSTREET_REST_HEADERS = {
   'sec-fetch-mode': 'cors',
   'sec-fetch-site': 'cross-site',
   'sec-fetch-dest': 'empty',
-};
-
-/** The edge's own refusal of our proxy authorization, as opposed to a venue's 401. */
-export const isTealstreetProxyAuthFailureBody = (body: unknown): boolean => {
-  const message =
-    typeof body === 'string'
-      ? body
-      : body && typeof body === 'object' && 'message' in body && typeof body.message === 'string'
-        ? body.message
-        : '';
-
-  return message === 'Authorization header is missing' || message === 'Invalid JWT';
-};
-
-/** How long a proxied request waits for a warming proxy token. */
-export const PROXY_TOKEN_WAIT_MS = 15_000;
-const PROXY_TOKEN_POLL_MS = 500;
-
-const proxyAuthorizationMissingMessage = (exchange: ExchangeName): string => {
-  const failure = lastProxyKeyFailure();
-  return `[${exchange}] Tealstreet proxy authorization missing: no proxy token within ${PROXY_TOKEN_WAIT_MS / 1000}s${failure ? ` (${failure})` : ''}, so the private request was not sent`;
-};
-
-/** A non-empty proxy token, or `ProxyTokenUnavailableError` once the wait is over. */
-const awaitProxyToken = async (exchange: ExchangeName, signal?: AbortSignal): Promise<string> => {
-  // Bound before the first await: the polls below run outside the caller's token scope.
-  const lookup = bindProxyTokenLookup();
-  const deadline = Date.now() + PROXY_TOKEN_WAIT_MS;
-  for (;;) {
-    const token = await lookup();
-    if (token) return token;
-    if (signal?.aborted || Date.now() >= deadline)
-      throw new ProxyTokenUnavailableError(proxyAuthorizationMissingMessage(exchange));
-    await new Promise((resolve) => setTimeout(resolve, PROXY_TOKEN_POLL_MS));
-  }
 };
 
 export const proxyAuthorizationHeader = (exchange: ExchangeName): string =>
@@ -110,11 +69,6 @@ export const tealstreetTransport: TransportProvider = {
   name: 'tealstreet',
 
   rest: ({ exchange, options, config, routing, serverHeaders, credentialIntent }) => {
-    // Legacy sent all Lighter REST, reads and sendTx, through the public CORS proxy on the
-    // profiles marked usesRestProxy, whatever the account's proxy flag; a tunnel already egresses via us.
-    if (payloadSignedViaPublicProxy(exchange, options) && !options.tealstreetTunnel) {
-      return { baseURL: `${getPublicCorsProxy()}/${config?.baseURL}`, proxied: false, authorize: async () => {} };
-    }
     // GRVT and blofin cannot use the tunnel, so a tunnel request for them means the proxy.
     const effectiveOptions =
       (exchange === 'grvt' || exchange === 'blofin') && options.tealstreetTunnel
@@ -132,17 +86,26 @@ export const tealstreetTransport: TransportProvider = {
       baseURL: options.overrideProxyUrl ? `${options.overrideProxyUrl}/${config?.baseURL}` : baseURLWithProxy,
       proxied,
       authorize: async (request) => {
-        // The browser SharedWorker and the CLI return '' while warming. A request
-        // sent without the header gets the edge's 401, which reads as a refused
-        // venue key, so it waits for a token or fails as our own authorization.
-        const token = await awaitProxyToken(exchange, request.signal as AbortSignal | undefined);
+        // Get proxy token from SharedWorker (handles all fetching centrally)
+        const token = await getProxyToken();
 
         // Use Tealstreet-Authorization when the venue has its own Authorization
         // semantics. Breakout DXtrade and MEXC WEB/APP sessions own Authorization; MEXC
         // OPEN-API auth rides on ApiKey/Request-Time/Signature headers.
         // The proxy will check Tealstreet-Authorization first, then fall back to Authorization
-        markRestProxyHeader(request);
-        request.headers[proxyAuthorizationHeader(exchange)] = `Bearer ${token}`;
+        //
+        // Only when there is something to send. `Bearer ` with nothing after it is
+        // a MALFORMED credential, not an absent one, and it is strictly worse:
+        // the edge reports it as "Authorization header is missing", which is then
+        // the only string anyone downstream has to go on — and it points at the
+        // venue rather than at us. A host can still hold '' here legitimately
+        // (the browser SharedWorker and the CLI both return it while warming);
+        // exchange-server cannot, since `getProxyToken` throws for it instead.
+        markRestProxyHeader(request, token ? 'present' : 'empty');
+
+        if (token) {
+          request.headers[proxyAuthorizationHeader(exchange)] = `Bearer ${token}`;
+        }
 
         // Add browser-like headers for CLI requests to proxy
         // Cloudflare Worker requires these headers for CORS validation
@@ -171,7 +134,7 @@ export const tealstreetTransport: TransportProvider = {
     // GRVT's venue owns `Authorization`, so its proxy credential rides a separate header.
     const header = exchange === 'grvt' ? 'Tealstreet-Authorization' : 'Authorization';
     return {
-      url: getPrivateProxyHost(exchange === 'grvt' ? 'tiny' : 'jp'),
+      url: exchange === 'grvt' ? PRIVATE_PROXY_GRVT_TINY : PRIVATE_PROXY_JP,
       resolveHeaders: async () => {
         const token = await getProxyToken();
         return token ? { [header]: `Bearer ${token}` } : {};
@@ -179,7 +142,7 @@ export const tealstreetTransport: TransportProvider = {
     };
   },
 
-  serverProxyUrl: () => getPrivateProxyHost('jp'),
+  serverProxyUrl: () => PRIVATE_PROXY_JP,
 
   // A tunnelled account already leaves through a whitelisted egress.
   requireProxy: (options) => ({ ...options, tealstreetProxy: !options.tealstreetTunnel }),

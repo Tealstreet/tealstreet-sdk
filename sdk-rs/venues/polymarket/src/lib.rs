@@ -15,7 +15,6 @@ use safe_cex_engine::model::{
 };
 use safe_cex_engine::request_context::{Context, Operation, Scope};
 use safe_cex_engine::socket::{Config, Supervisor, Tick as SocketTick};
-use safe_cex_engine::text::JoinWith;
 pub(crate) use safe_cex_engine::url::encode;
 use safe_cex_engine::{
     Command, CommandId, Cx, Method, PublicFeedPolicy, Response, SocketChannel, SocketId, TimerId,
@@ -897,7 +896,7 @@ impl Venue for Polymarket {
                         format!(
                             "Skipped {} malformed Polymarket market rows: {}",
                             skipped.len(),
-                            skipped.join_with(", ")
+                            skipped.join(", ")
                         ),
                     );
                     self.walk_skipped_slugs.extend(skipped);
@@ -1078,7 +1077,7 @@ impl Venue for Polymarket {
                     from_ms.is_none_or(|from| c.timestamp >= from)
                         && to_ms.is_none_or(|to| c.timestamp <= to)
                 });
-                safe_cex_engine::model::sort_candles_by_time(&mut rows);
+                rows.sort_by(|a, b| a.timestamp.total_cmp(&b.timestamp));
                 rows.dedup_by(|later, earlier| {
                     if later.timestamp == earlier.timestamp {
                         *earlier = *later;
@@ -1367,8 +1366,6 @@ impl Venue for Polymarket {
     }
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         match command {
-            // The engine repairs subscriptions itself; it never forwards this.
-            Command::RepairSubscription(_) => {}
             Command::FetchOptionChain { .. }
             | Command::FetchOptionExpiries { .. }
             | Command::FetchAccountGreeks { .. } => {

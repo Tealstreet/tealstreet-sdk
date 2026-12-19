@@ -204,8 +204,7 @@ impl SignStep for WsLogin {
         struct Login<'a> {
             api_key: &'a str,
             passphrase: &'a str,
-            // As legacy; Bitunix did not answer this field as a string.
-            timestamp: u64,
+            timestamp: &'a str,
             sign: &'a str,
         }
         #[derive(serde::Serialize)]
@@ -218,7 +217,7 @@ impl SignStep for WsLogin {
             args: [Login {
                 api_key: key,
                 passphrase,
-                timestamp: self.stamp.parse().map_err(|_| SignError::InvalidResult)?,
+                timestamp: &self.stamp,
                 sign: &signature,
             }],
         })

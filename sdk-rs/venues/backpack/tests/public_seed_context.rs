@@ -35,9 +35,6 @@ struct Packet {
     request: HttpRequest,
     preparation: Option<Preparation>,
 }
-
-/// Startup discovery's bound (the engine's discovery timeout plus readiness allowance).
-const DISCOVERY_DEADLINE_MS: f64 = 90_000.;
 fn packets(e: &mut Driver) -> Vec<Packet> {
     e.drain_actions()
         .filter_map(|action| match action {
@@ -205,21 +202,20 @@ fn marks_held_prepare_cannot_accept_data() {
 }
 fn equality(seed: Seed) {
     let (mut e, packet) = issued(seed, true);
-    response(&mut e, &packet, DISCOVERY_DEADLINE_MS, 200, seed.body());
+    response(&mut e, &packet, 20_000., 200, seed.body());
     assert_unpublished(&e, seed);
 }
-// NEW policy: the legacy raw observations have no 20-second managed bound; startup
-// discovery runs on the engine's 90-second discovery bound.
+// NEW policy: the legacy raw observations have no 20-second managed bound.
 #[test]
-fn markets_discovery_deadline_equality() {
+fn markets_new_twenty_second_equality() {
     equality(Seed::Markets);
 }
 #[test]
-fn daily_discovery_deadline_equality() {
+fn daily_new_twenty_second_equality() {
     equality(Seed::Daily);
 }
 #[test]
-fn marks_discovery_deadline_equality() {
+fn marks_new_twenty_second_equality() {
     equality(Seed::Marks);
 }
 fn late_malformed(seed: Seed) {
@@ -228,7 +224,7 @@ fn late_malformed(seed: Seed) {
     response(
         &mut e,
         &packet,
-        DISCOVERY_DEADLINE_MS,
+        20_000.,
         200,
         "[{\"symbol\":\"SOL_USDC_PERP\",\"bad\":true}]",
     );
@@ -459,9 +455,6 @@ mod pressure {
         }
     }
     impl Venue for Audit {
-        fn managed_sockets() -> bool {
-            true
-        }
         type Pending = safe_cex_venue_backpack::Pending;
         fn start(&mut self, cx: &mut Cx<'_, Self::Pending>) {
             for _ in 0..254 {
@@ -725,7 +718,7 @@ fn delayed_preparation_cannot_release_at_new_observation_deadline() {
             .preparation
             .expect("source-stage managed observation");
         e.http_prepared(
-            DISCOVERY_DEADLINE_MS,
+            20_000.,
             preparation,
             Prepared {
                 id: packet.request.id.0,
@@ -736,13 +729,7 @@ fn delayed_preparation_cannot_release_at_new_observation_deadline() {
         let actions: Vec<_> = e.drain_actions().collect();
         assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
         assert!(!actions.iter().any(|a| matches!(a, Action::ManagedHttp(action) if matches!(**action, HttpAction::Bind { .. }))));
-        response(
-            &mut e,
-            &packet,
-            DISCOVERY_DEADLINE_MS + 1.,
-            200,
-            seed.body(),
-        );
+        response(&mut e, &packet, 20_001., 200, seed.body());
         assert_unpublished(&e, seed);
     }
 }
