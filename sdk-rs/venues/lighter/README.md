@@ -170,6 +170,19 @@ that expires invalidate the counter, so the next write reads `nextNonce` first.
 An order-status refusal (`canceled-margin-not-allowed`) executed its transaction
 and keeps the sequence.
 
+**Each transaction gets its own nonce resync** (TEALSTREET-NEXT-FC5). The counter is
+per engine, so another tab, device or app signing with the same API key can leave it
+stale. A single, ungrouped place, cancel or setting (never a modify) answered `21104` is
+re-signed once with a fresh `nextNonce`, once per transaction rather than once per command.
+It is never retried when rate-limited (405/429), on 5xx, or for a protective edit answered
+408, and a protective put-back never retries.
+
+Only a definitive lone `21104` refusal, with nothing earlier in the command acknowledged,
+ends `Rejected` with cause `STALE_NONCE` and asks the user to try again. Every other
+`21104` (grouped or batched, rate-limited, unproven, or after an earlier
+acknowledged write) keeps the existing outcome and wording rules: see `Request::Submit` in
+`src/trading.rs` and its tests.
+
 ## Cancel ids (TEAL-303)
 
 A cancel id is a native order index or the client index a placement returned. A

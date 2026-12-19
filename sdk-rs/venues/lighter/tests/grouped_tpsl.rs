@@ -456,3 +456,37 @@ fn a_complete_snapshot_with_client_indexes_proves_the_group() {
         "{done:?}"
     );
 }
+
+/// TEALSTREET-NEXT-FC5 review: a separate placement that exhausts its 21104 retry
+/// after an acknowledged, unproven group must not tell the user to try again, nor
+/// carry the expected-refusal cause: the group's legs may have landed.
+#[test]
+fn a_final_nonce_refusal_after_an_acknowledged_group_never_says_try_again() {
+    let (mut e, _, mut t) = ready_grouped();
+    let plain = order(json!({"symbol":"BTC","type":"limit","side":"buy","amount":0.1,"price":90}));
+    let send = submit(&mut e, &mut t, vec![grouped(), plain]);
+    assert_eq!(ids(&send).len(), 3, "the group goes first");
+    let mut out = ack(&mut e, &mut t, &send);
+    let refused = r#"{"code":21104,"message":"invalid nonce"}"#;
+    let mut sends = 0;
+    let mut at = NOW;
+    let error = loop {
+        out.extend(advance(&mut e, &mut t, at));
+        if let Some(Notice::CommandFailed { error, .. }) = terminals(&out, 7).into_iter().next() {
+            break error;
+        }
+        if let Some(nonce) = find(&out, "nextNonce") {
+            reply_at(&mut e, at, &nonce, 200, r#"{"code":200,"nonce":20}"#);
+        } else if let Some(send) = find(&out, "sendTx") {
+            sends += 1;
+            assert!(sends <= 2, "never a third send: {out:?}");
+            reply_at(&mut e, at, &send, 200, refused);
+        }
+        out = drain_at(&mut e, &mut t, at);
+        at += 50.0;
+        assert!(at < NOW + BOUND, "no terminal: {out:?}");
+    };
+    assert_eq!(sends, 2, "one fresh-nonce retry of the separate placement");
+    assert_eq!(error.cause_code, None, "{error:?}");
+    assert!(!error.message.contains("Try again"), "{error:?}");
+}

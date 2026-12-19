@@ -335,6 +335,7 @@ export const engineEventClassified = (event: {
 const ERROR_CAUSES: readonly string[] = [
   'UNSUPPORTED_VENUE_ROUTE',
   'ORDER_GONE',
+  'STALE_NONCE',
   'PROTECTIVE_AMEND_REFUSED',
   'REDUCE_ONLY_NO_POSITION',
   'POST_ONLY_WOULD_TAKE',
