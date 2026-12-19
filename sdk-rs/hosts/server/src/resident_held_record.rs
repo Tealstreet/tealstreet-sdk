@@ -1,9 +1,9 @@
 //! TEAL-875: the resident's held placements in the TEAL-648 ownership record
 //! (`trade.enforcedRiskAutoStopOwned`), so a resident built after a box restart or a move restores
 //! them from the policy a client delivers rather than placing a second stop beside one that may
-//! rest. Two maps join the record's, merged like them (account -> key -> epoch ms, later time
-//! wins): `held` and `unheld`. A key is held while its `held` time is later than its `unheld` one.
-//! Only the symbol, side and venue ids are recorded, never key material.
+//! rest. One map joins the record, `holds`: account -> `["symbol","buy"|"sell"]` -> `{at, held, ids}`.
+//! Copies merge per side, the later `at` whole (held wins a tie), so a hold and its release are one
+//! entry and no cap can part them. Only symbol, side and venue ids are recorded, never key material.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
@@ -12,16 +12,36 @@ use serde_json::{Value, json};
 
 use super::{Unresolved, engine, side_key};
 
-/// The record's cap per account and map (TS `MAX_RECORDED_PER_ACCOUNT`).
-const MAX_RECORDED: usize = 200;
+/// Sides kept per account. Only released ones are ever dropped to keep to it.
+const MAX_SIDES: usize = 200;
+/// Bounds on what a client's copy may carry: anything longer is not a hold this box wrote.
+const MAX_IDS: usize = 16;
+const MAX_TEXT: usize = 128;
+
+/// A side's symbol and the order side of the stop held on it.
+type Side = (String, &'static str);
+
+/// Whether a side was held or released at `at`, and the venue ids its placement returned.
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {
+    at: f64,
+    held: bool,
+    ids: BTreeSet<String>,
+}
+
+impl Entry {
+    /// Whether `self` replaces `other` in a merge.
+    fn beats(&self, other: &Entry) -> bool {
+        self.at > other.at || self.at == other.at && self.held && !other.held
+    }
+}
 
 /// The account's held sides, by `side_key`, with the record of them the box keeps and publishes.
 #[derive(Default)]
 pub struct HeldSides {
     sides: BTreeMap<String, Unresolved>,
-    held: BTreeMap<String, f64>,
-    unheld: BTreeMap<String, f64>,
-    /// Bumped on every change of `held` or `unheld`, so the resident republishes.
+    record: BTreeMap<Side, Entry>,
+    /// Bumped on every change of `record`, so the resident republishes.
     changes: u64,
 }
 
@@ -40,131 +60,96 @@ fn side_word(side: engine::OrderSide) -> &'static str {
     }
 }
 
-/// A hold's record key: `[symbol, side, [ids]]` as JSON, so symbols and ids need no escaping.
-pub(super) fn record_key(symbol: &str, side: engine::OrderSide, ids: &BTreeSet<String>) -> String {
-    serde_json::to_string(&(symbol, side_word(side), ids)).unwrap_or_default()
-}
-
-fn parse_key(key: &str) -> Option<(String, engine::OrderSide, BTreeSet<String>)> {
-    let (symbol, side, ids): (String, String, BTreeSet<String>) = serde_json::from_str(key).ok()?;
-    let side = match side.as_str() {
-        "buy" => engine::OrderSide::Buy,
-        "sell" => engine::OrderSide::Sell,
-        _ => return None,
-    };
-    Some((symbol, side, ids))
-}
-
-/// One account's times from a stored map member; anything unreadable is empty.
-fn account_times(record: &Value, map: &str, account: &str) -> BTreeMap<String, f64> {
-    record[map][account]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(key, at)| Some((key.clone(), at.as_f64().filter(|at| at.is_finite())?)))
-        .collect()
-}
-
-fn merge_into(into: &mut BTreeMap<String, f64>, from: BTreeMap<String, f64>) {
-    for (key, at) in from {
-        let kept = into.entry(key).or_insert(at);
-        *kept = kept.max(at);
+fn order_side(word: &str) -> engine::OrderSide {
+    if word == "buy" {
+        engine::OrderSide::Buy
+    } else {
+        engine::OrderSide::Sell
     }
 }
 
-/// The newest `MAX_RECORDED`, as the record's other maps keep them.
-fn newest(times: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
-    let mut entries: Vec<(&String, &f64)> = times.iter().collect();
-    entries.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
-    entries
-        .into_iter()
-        .take(MAX_RECORDED)
-        .map(|(key, at)| (key.clone(), *at))
-        .collect()
+fn parse_side(key: &str) -> Option<Side> {
+    if key.len() > 2 * MAX_TEXT {
+        return None;
+    }
+    let (symbol, side): (String, String) = serde_json::from_str(key).ok()?;
+    let side = match side.as_str() {
+        "buy" => "buy",
+        "sell" => "sell",
+        _ => return None,
+    };
+    (!symbol.is_empty() && symbol.len() <= MAX_TEXT).then_some((symbol, side))
+}
+
+/// A stored entry. A time ahead of `now` (a skewed or hostile copy) counts as now, so it can
+/// neither outlast `restored_gone` nor outrank every later write.
+fn parse_entry(value: &Value, now: f64) -> Option<Entry> {
+    let at = value["at"].as_f64().filter(|at| at.is_finite())?;
+    let held = value["held"].as_bool()?;
+    let ids = value["ids"].as_array()?;
+    if ids.len() > MAX_IDS {
+        return None;
+    }
+    let ids = ids
+        .iter()
+        .map(|id| {
+            id.as_str()
+                .filter(|id| id.len() <= MAX_TEXT)
+                .map(str::to_owned)
+        })
+        .collect::<Option<BTreeSet<_>>>()?;
+    Some(Entry {
+        at: at.min(now),
+        held,
+        ids,
+    })
 }
 
 impl HeldSides {
-    fn is_held(&self, key: &str) -> bool {
-        self.held
-            .get(key)
-            .is_some_and(|at| self.unheld.get(key).is_none_or(|released| at > released))
-    }
-
-    /// Records `key` held, strictly after any release of it, so the record never reads a hold
-    /// and its release at one time.
-    fn mark_held(&mut self, key: String, now: f64) {
-        if self.is_held(&key) {
-            return;
-        }
+    /// Writes a side's new state strictly after its last one, so the two never tie.
+    fn write(&mut self, side: Side, held: bool, ids: BTreeSet<String>, now: f64) {
         let at = self
-            .unheld
-            .get(&key)
-            .map_or(now, |released| now.max(released + 1.0));
-        self.held.insert(key, at);
-        self.changed();
-    }
-
-    fn mark_released(&mut self, key: &str, now: f64) {
-        let at = self.held.get(key).map_or(now, |held| now.max(held + 1.0));
-        self.unheld.insert(key.to_owned(), at);
-        self.changed();
-    }
-
-    fn changed(&mut self) {
+            .record
+            .get(&side)
+            .map_or(now, |last| now.max(last.at + 1.0));
+        self.record.insert(side, Entry { at, held, ids });
         self.changes += 1;
         self.prune();
     }
 
-    /// Keeps the box's record to the newest released entries: a held key is never dropped.
+    /// Drops the oldest released sides over the cap. A held side is never dropped.
     fn prune(&mut self) {
-        if self.held.len() <= MAX_RECORDED {
-            return;
-        }
-        let mut released: Vec<(String, f64)> = self
-            .held
-            .iter()
-            .filter(|(key, _)| !self.is_held(key))
-            .map(|(key, at)| (key.clone(), *at))
-            .collect();
-        released.sort_by(|(_, x), (_, y)| x.total_cmp(y));
-        let excess = self.held.len() - MAX_RECORDED;
-        for (key, _) in released.into_iter().take(excess) {
-            self.held.remove(&key);
-            self.unheld.remove(&key);
+        while self.record.len() > MAX_SIDES {
+            let oldest = self
+                .record
+                .iter()
+                .filter(|(_, entry)| !entry.held)
+                .min_by(|(_, a), (_, b)| a.at.total_cmp(&b.at))
+                .map(|(side, _)| side.clone());
+            let Some(side) = oldest else { return };
+            self.record.remove(&side);
         }
     }
 
-    /// Holds `side` for `placement`; a different placement it replaces (a provisional hold
-    /// answered with ids) is released in the record.
+    /// Holds `side` for `placement`, in place of any placement it held before (a provisional hold
+    /// answered with ids).
     pub(super) fn hold(&mut self, side: String, placement: Unresolved, now: f64) {
-        let key = placement.record_key();
-        if let Some(previous) = self.sides.get(&side).map(Unresolved::record_key)
-            && previous != key
-        {
-            self.mark_released(&previous, now);
+        let key = (placement.symbol.clone(), side_word(placement.side));
+        let same = self
+            .record
+            .get(&key)
+            .is_some_and(|entry| entry.held && entry.ids == placement.ids);
+        if !same {
+            self.write(key, true, placement.ids.clone(), now);
         }
-        self.mark_held(key, now);
         self.sides.insert(side, placement);
     }
 
-    /// Ends `side`'s hold, and every recorded hold of its symbol and side: a restore keeps only
-    /// one of several.
+    /// Ends `side`'s hold.
     pub(super) fn release(&mut self, side: &str, now: f64) -> Option<Unresolved> {
         let placement = self.sides.remove(side)?;
-        let live: Vec<String> = self
-            .held
-            .keys()
-            .filter(|key| {
-                self.is_held(key)
-                    && parse_key(key).is_some_and(|(symbol, side, _)| {
-                        symbol == placement.symbol && side == placement.side
-                    })
-            })
-            .cloned()
-            .collect();
-        for key in live {
-            self.mark_released(&key, now);
-        }
+        let key = (placement.symbol.clone(), side_word(placement.side));
+        self.write(key, false, BTreeSet::new(), now);
         Some(placement)
     }
 
@@ -185,26 +170,46 @@ impl HeldSides {
     }
 
     /// Merges a delivered ownership record's holds of `account` into the box's, then holds each
-    /// side it records held that this box does not. The box's own releases are merged first, so
-    /// a record saved before one never revives it.
-    pub(super) fn restore(&mut self, owned: &Value, account: &str) {
-        merge_into(&mut self.held, account_times(owned, "held", account));
-        merge_into(&mut self.unheld, account_times(owned, "unheld", account));
-        self.prune();
-        let live: Vec<(String, f64)> = self
-            .held
-            .iter()
-            .filter(|(key, _)| self.is_held(key))
-            .map(|(key, at)| (key.clone(), *at))
+    /// side it records held that this box does not. The box's own later release wins, so a record
+    /// saved before one never revives it. Another box's later release only marks this box's hold
+    /// restored, so it ends on `restored_gone`'s evidence rather than never. Returns whether it
+    /// restored a hold with no ids.
+    pub(super) fn restore(&mut self, owned: &Value, account: &str, now: f64) -> bool {
+        let mut incoming: Vec<(Side, Entry)> = owned["holds"][account]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| Some((parse_side(key)?, parse_entry(value, now)?)))
             .collect();
-        for (key, at) in live {
-            let Some((symbol, side, ids)) = parse_key(&key) else {
+        // held sides first, then the latest: what a client sends over the cap is not read
+        incoming.sort_by(|(_, a), (_, b)| b.held.cmp(&a.held).then(b.at.total_cmp(&a.at)));
+        incoming.truncate(MAX_SIDES);
+        let mut idless = false;
+        for (side, entry) in incoming {
+            let key = side_key(&side.0, order_side(side.1));
+            let known = self.record.get(&side);
+            if known.is_some_and(|known| !entry.beats(known)) {
                 continue;
-            };
-            self.sides
-                .entry(side_key(&symbol, side))
-                .or_insert_with(|| Unresolved::restored(&symbol, side, ids, at));
+            }
+            if let Some(own) = self.sides.get_mut(&key) {
+                if !entry.held {
+                    let held_at = known.map_or(entry.at, |known| known.at);
+                    own.restored.get_or_insert(held_at);
+                }
+                continue;
+            }
+            if entry.held {
+                idless |= entry.ids.is_empty();
+                self.sides.insert(
+                    key,
+                    Unresolved::restored(&side.0, order_side(side.1), entry.ids.clone(), entry.at),
+                );
+            }
+            self.record.insert(side, entry);
+            self.changes += 1;
         }
+        self.prune();
+        idless
     }
 
     /// The record's change count, read to republish on a change.
@@ -214,13 +219,20 @@ impl HeldSides {
 
     /// The record of `account`'s holds as the ownership record stores it, or None while empty.
     pub(super) fn record(&self, account: &str) -> Option<Value> {
-        if self.held.is_empty() && self.unheld.is_empty() {
+        if self.record.is_empty() {
             return None;
         }
-        Some(json!({
-            "held": { account: newest(&self.held) },
-            "unheld": { account: newest(&self.unheld) },
-        }))
+        let sides: serde_json::Map<String, Value> = self
+            .record
+            .iter()
+            .map(|(side, entry)| {
+                (
+                    json!(side).to_string(),
+                    json!({ "at": entry.at, "held": entry.held, "ids": entry.ids }),
+                )
+            })
+            .collect();
+        Some(json!({ "holds": { account: sides } }))
     }
 }
 
@@ -228,74 +240,187 @@ impl HeldSides {
 mod tests {
     use super::*;
 
+    const SELL: engine::OrderSide = engine::OrderSide::Sell;
+    const NOW: f64 = 1_000_000.0;
+
     fn ids(ids: &[&str]) -> BTreeSet<String> {
         ids.iter().map(|id| (*id).to_owned()).collect()
     }
 
+    fn held(sides: &mut HeldSides, symbol: &str, with: &[&str], at: f64) {
+        let placement = Unresolved::new(symbol, SELL, ids(with));
+        sides.hold(side_key(symbol, SELL), placement, at);
+    }
+
+    fn released(sides: &mut HeldSides, symbol: &str, at: f64) {
+        sides.release(&side_key(symbol, SELL), at).unwrap();
+    }
+
+    /// What a resident built after a restart holds from `record`.
+    fn restarted(record: &Value) -> HeldSides {
+        let mut sides = HeldSides::default();
+        sides.restore(record, "main", NOW);
+        sides
+    }
+
+    /// A client's copy with one entry on BTCUSDT's sell side.
+    fn copy(entry: Value) -> Value {
+        json!({ "holds": { "main": { "[\"BTCUSDT\",\"sell\"]": entry } } })
+    }
+
     #[test]
-    fn a_record_key_reads_back_whatever_its_symbol_and_ids_hold() {
-        let key = record_key("A|B\",[]", engine::OrderSide::Sell, &ids(&["x,y", "]"]));
-        assert_eq!(
-            parse_key(&key),
-            Some((
-                "A|B\",[]".into(),
-                engine::OrderSide::Sell,
-                ids(&["x,y", "]"])
-            ))
-        );
-        assert_eq!(parse_key("[\"A\",\"up\",[]]"), None, "an unknown side");
-        assert_eq!(parse_key("nonsense"), None);
+    fn a_record_reads_back_whatever_its_symbol_and_ids_hold() {
+        let mut sides = HeldSides::default();
+        held(&mut sides, "A|B\",[]", &["x,y", "]"], 1.0);
+        let restored = restarted(&sides.record("main").unwrap());
+        let placement = &restored[&side_key("A|B\",[]", SELL)];
+        assert_eq!(placement.ids, ids(&["x,y", "]"]));
+        assert_eq!(parse_side("[\"A\",\"up\"]"), None, "an unknown side");
+        assert_eq!(parse_side("nonsense"), None);
     }
 
     // a hold and its release in one millisecond still read in order, both ways round
     #[test]
     fn a_hold_and_its_release_in_one_millisecond_keep_their_order() {
         let mut sides = HeldSides::default();
-        let placement = || Unresolved::new("BTCUSDT", engine::OrderSide::Sell, BTreeSet::new());
-        sides.hold("s".into(), placement(), 5.0);
-        sides.release("s", 5.0);
-        let record = sides.record("main").unwrap();
-        let mut restored = HeldSides::default();
-        restored.restore(&record, "main");
-        assert!(restored.is_empty(), "released after it was held: {record}");
-        sides.hold("s".into(), placement(), 5.0);
-        let record = sides.record("main").unwrap();
-        let mut restored = HeldSides::default();
-        restored.restore(&record, "main");
-        assert_eq!(restored.len(), 1, "held again after its release: {record}");
+        held(&mut sides, "BTCUSDT", &[], 5.0);
+        let before = sides.record("main").unwrap();
+        released(&mut sides, "BTCUSDT", 5.0);
+        let after = sides.record("main").unwrap();
+        let mut both = restarted(&before);
+        assert_eq!(both.len(), 1, "control");
+        both = restarted(&after);
+        both.restore(&before, "main", NOW);
+        assert!(both.is_empty(), "released after it was held: {after}");
+        held(&mut sides, "BTCUSDT", &[], 5.0);
+        both.restore(&sides.record("main").unwrap(), "main", NOW);
+        assert_eq!(both.len(), 1, "held again after its release");
     }
 
     #[test]
     fn another_accounts_holds_are_not_restored() {
         let mut sides = HeldSides::default();
-        let placement = Unresolved::new("BTCUSDT", engine::OrderSide::Sell, ids(&["1"]));
-        sides.hold("s".into(), placement, 1.0);
+        held(&mut sides, "BTCUSDT", &["1"], 1.0);
         let record = sides.record("main").unwrap();
         let mut other = HeldSides::default();
-        other.restore(&record, "other");
+        other.restore(&record, "other", NOW);
         assert!(other.is_empty());
-        let mut same = HeldSides::default();
-        same.restore(&record, "main");
-        assert_eq!(same.len(), 1, "control");
+        assert_eq!(restarted(&record).len(), 1, "control");
+    }
+
+    // a side that trades all day is one entry, so it can never push another side's hold out
+    #[test]
+    fn many_placements_on_one_side_stay_one_entry() {
+        let mut sides = HeldSides::default();
+        held(&mut sides, "LIVE", &["1"], 0.0);
+        for n in 0..1_000 {
+            held(&mut sides, "BUSY", &[&format!("id{n}")], f64::from(n));
+            released(&mut sides, "BUSY", f64::from(n));
+        }
+        assert_eq!(sides.record.len(), 2);
+        let restored = restarted(&sides.record("main").unwrap());
+        assert_eq!(
+            restored.keys().collect::<Vec<_>>(),
+            [&side_key("LIVE", SELL)]
+        );
     }
 
     #[test]
-    fn the_box_record_keeps_every_live_hold_past_its_cap() {
+    fn the_cap_drops_released_sides_and_never_a_held_one() {
         let mut sides = HeldSides::default();
-        let placement =
-            |symbol: &str| Unresolved::new(symbol, engine::OrderSide::Sell, ids(&["1"]));
-        sides.hold("live".into(), placement("LIVE"), 0.0);
-        for n in 0..(MAX_RECORDED + 20) {
-            let side = format!("s{n}");
-            sides.hold(side.clone(), placement(&side), 1.0 + n as f64);
-            sides.release(&side, 1.0 + n as f64);
+        held(&mut sides, "LIVE", &["1"], 0.0);
+        for n in 0..(MAX_SIDES + 20) {
+            let symbol = format!("S{n}");
+            held(&mut sides, &symbol, &["1"], 1.0 + n as f64);
+            released(&mut sides, &symbol, 1.0 + n as f64);
         }
-        assert!(sides.held.len() <= MAX_RECORDED);
-        let mut restored = HeldSides::default();
-        restored.restore(&sides.record("main").unwrap(), "main");
+        assert_eq!(sides.record.len(), MAX_SIDES);
+        let restored = restarted(&sides.record("main").unwrap());
         assert_eq!(
             restored.keys().collect::<Vec<_>>(),
-            [&side_key("LIVE", engine::OrderSide::Sell)]
+            [&side_key("LIVE", SELL)]
+        );
+    }
+
+    #[test]
+    fn a_placement_answered_with_ids_replaces_its_provisional_hold() {
+        let mut sides = HeldSides::default();
+        held(&mut sides, "BTCUSDT", &[], 1.0);
+        let changes = sides.changes();
+        held(&mut sides, "BTCUSDT", &[], 2.0);
+        assert_eq!(sides.changes(), changes, "the same hold is not republished");
+        held(&mut sides, "BTCUSDT", &["1"], 2.0);
+        assert!(sides.changes() > changes);
+        let restored = restarted(&sides.record("main").unwrap());
+        assert_eq!(restored[&side_key("BTCUSDT", SELL)].ids, ids(&["1"]));
+    }
+
+    #[test]
+    fn a_client_copy_never_ends_a_hold_of_the_boxs_own() {
+        let mut sides = HeldSides::default();
+        held(&mut sides, "BTCUSDT", &["1"], 1.0);
+        sides.restore(
+            &copy(json!({ "at": NOW, "held": false, "ids": [] })),
+            "main",
+            NOW,
+        );
+        assert_eq!(
+            sides[&side_key("BTCUSDT", SELL)].restored,
+            Some(1.0),
+            "but it may now end once nothing of it can rest"
+        );
+        let restored = restarted(&sides.record("main").unwrap());
+        assert_eq!(restored.len(), 1, "nor its record");
+    }
+
+    // a copy dated ahead counts as now: it cannot outlast the answer bound or outrank the box
+    #[test]
+    fn a_copy_dated_ahead_counts_as_now() {
+        let ahead = |held: bool| copy(json!({ "at": 9e15, "held": held, "ids": [] }));
+        let mut sides = restarted(&ahead(true));
+        assert_eq!(sides[&side_key("BTCUSDT", SELL)].restored, Some(NOW));
+        released(&mut sides, "BTCUSDT", NOW + 5.0);
+        let mut gone = restarted(&sides.record("main").unwrap());
+        assert!(gone.is_empty());
+        gone = restarted(&ahead(false));
+        held(&mut gone, "BTCUSDT", &["1"], NOW + 5.0);
+        let mut later = HeldSides::default();
+        later.restore(&gone.record("main").unwrap(), "main", NOW + 10.0);
+        assert_eq!(later.len(), 1, "a later hold is still recorded");
+    }
+
+    #[test]
+    fn a_client_copy_is_bounded_and_malformed_entries_are_skipped() {
+        let entry = json!({ "at": 1, "held": true, "ids": [] });
+        let many: serde_json::Map<String, Value> = (0..5_000)
+            .map(|n| (json!([format!("S{n}"), "sell"]).to_string(), entry.clone()))
+            .collect();
+        let sides = restarted(&json!({ "holds": { "main": many } }));
+        assert_eq!((sides.len(), sides.record.len()), (MAX_SIDES, MAX_SIDES));
+        for bad in [
+            json!(1),
+            json!({ "at": "1", "held": true, "ids": [] }),
+            json!({ "at": 1, "held": "yes", "ids": [] }),
+            json!({ "at": 1, "held": true }),
+            json!({ "at": 1, "held": true, "ids": [1] }),
+            json!({ "at": 1, "held": true, "ids": ["x".repeat(MAX_TEXT + 1)] }),
+            json!({ "at": 1, "held": true, "ids": vec!["x"; MAX_IDS + 1] }),
+        ] {
+            assert!(restarted(&copy(bad.clone())).is_empty(), "{bad}");
+        }
+        assert_eq!(restarted(&copy(entry)).len(), 1, "control");
+    }
+
+    #[test]
+    fn a_restore_says_when_it_held_a_side_with_no_ids() {
+        let mut sides = HeldSides::default();
+        let with = |ids: Value| copy(json!({ "at": 1, "held": true, "ids": ids }));
+        assert!(!sides.restore(&with(json!(["1"])), "main", NOW));
+        let mut sides = HeldSides::default();
+        assert!(sides.restore(&with(json!([])), "main", NOW));
+        assert!(
+            !sides.restore(&with(json!([])), "main", NOW),
+            "once: the side is already held"
         );
     }
 }

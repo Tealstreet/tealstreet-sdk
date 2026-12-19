@@ -340,7 +340,8 @@ pub struct Unresolved {
     ids: BTreeSet<String>,
     /// One of its ids filled: once no row of it is live and its position side is flat, it ended.
     filled: bool,
-    /// Restored from the ownership record (TEAL-875): when it was recorded held.
+    /// Restored from the ownership record, or released in it by another box (TEAL-875): when it
+    /// was recorded held.
     restored: Option<f64>,
 }
 
@@ -370,10 +371,6 @@ impl Unresolved {
             restored: Some(at),
             ..Self::new(symbol, side, ids)
         }
-    }
-
-    fn record_key(&self) -> String {
-        held_record::record_key(&self.symbol, self.side, &self.ids)
     }
 
     /// A restored hold whose write is past its answer bound ends once an authoritative read of
@@ -472,7 +469,11 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
         None => !placement.restored_gone(store, now),
         Some(Reconciled::Resting) => {
             for id in &placement.ids {
-                state.remember_own_auto_stop(id, account, now);
+                match placement.restored {
+                    // a record can be old enough for the trader to have taken the slot since
+                    Some(at) => state.remember_restored_auto_stop(id, account, at, now),
+                    None => state.remember_own_auto_stop(id, account, now),
+                }
             }
             false
         }
@@ -567,7 +568,12 @@ impl Resident {
 
     fn deliver(&mut self, delivery: &Delivery) {
         self.delivered = true;
-        self.held().restore(&delivery.owned, &self.account);
+        let idless = self
+            .held()
+            .restore(&delivery.owned, &self.account, executor::now_ms());
+        if idless {
+            report_unresolved(&self.owner, &self.port.store().venue);
+        }
         match &mut self.policy {
             Some(policy) => {
                 policy.take(delivery);

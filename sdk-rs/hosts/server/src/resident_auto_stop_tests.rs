@@ -1895,7 +1895,20 @@ async fn a_restored_hold_ends_once_nothing_of_its_side_can_rest() {
         !restarted.resident.held().is_empty(),
         "a stop on its side may be it"
     );
-    restarted.venue.store.borrow_mut().orders.clear();
+    for status in [
+        engine::OrderStatus::Creating,
+        engine::OrderStatus::Updating,
+        engine::OrderStatus::Canceling,
+    ] {
+        restarted.venue.store.borrow_mut().orders[0].status = status;
+        restarted.resident.round(true).await;
+        assert!(
+            !restarted.resident.held().is_empty(),
+            "a stop {status:?} may still rest"
+        );
+    }
+    // an ended row is no evidence that anything rests
+    restarted.venue.store.borrow_mut().orders[0].status = engine::OrderStatus::Canceled;
     restarted
         .venue
         .store
@@ -1927,5 +1940,104 @@ async fn a_restored_hold_ends_once_nothing_of_its_side_can_rest() {
         1,
         "control: the side is maintained again"
     );
+    set_current(previous);
+}
+
+// TEAL-875: every socket that joins hears the record, changed or not, so a client that missed it
+// can still save it.
+#[tokio::test]
+async fn each_joining_client_hears_an_unchanged_record() {
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    let first = world.joined_record().await;
+    world.held.set(true);
+    world.resident.round(false).await;
+    assert_eq!(world.owned_frames().len(), 1, "control: not resent alone");
+    let second = world.joined_record().await;
+    assert_eq!(world.owned_frames().len(), 2);
+    assert_eq!(first, second);
+}
+
+/// A record holding `slot-1` on the fixture's sell side since `at`, with the trader's own claim to
+/// that id at `disowned`.
+fn held_and_disowned(world: &World, at: f64, disowned: f64) -> Value {
+    let account = world.resident.account.as_str();
+    json!({
+        "holds": { account: {
+            json!([SYMBOL, "sell"]).to_string(): { "at": at, "held": true, "ids": ["slot-1"] }
+        } },
+        "disowned": { account: { "slot-1": disowned } },
+    })
+}
+
+// TEAL-875: a record saved while a stop was held can be older than the trader taking its slot
+// (Bybit may keep the slot's id). The restored hold then ends without claiming the stop, so the
+// resident never moves it. Control: a claim older than the hold leaves the stop the resident's.
+#[tokio::test]
+async fn a_restored_hold_never_claims_a_stop_the_trader_took_since() {
+    for (disowned, moved) in [(2_000.0, false), (500.0, true)] {
+        let mut world = world();
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
+        let record = held_and_disowned(&world, 1_000.0, disowned);
+        world.resident.deliver(&delivery_with(&record));
+        for _ in 0..3 {
+            world.resident.round(true).await;
+        }
+        assert!(
+            world
+                .resident
+                .held()
+                .values()
+                .all(|hold| !hold.ids().contains("slot-1")),
+            "it rests: the restored hold ended"
+        );
+        let sent = world.venue.sent.borrow();
+        let amended = sent
+            .iter()
+            .any(|command| matches!(command, Command::AmendOrder { id, .. } if id == "slot-1"));
+        assert_eq!(
+            amended, moved,
+            "disowned at {disowned}, held at 1000: {sent:?}"
+        );
+    }
+}
+
+// TEAL-875: an account that moved away and back. This box still holds an id-less placement the
+// other box saw end, so the record it comes back with lets this hold end on the same evidence a
+// restored one needs. Control: without that release it holds on.
+#[tokio::test]
+async fn a_hold_another_box_released_can_end_here() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    for other_box_released in [true, false] {
+        clock.0.set(1_000_000.0);
+        let mut world = world();
+        *world.venue.answer.borrow_mut() =
+            Some(Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[]))));
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        assert_eq!(world.resident.held().len(), 1);
+
+        clock.0.set(9_000_000.0);
+        let account = world.resident.account.clone();
+        let record = json!({ "holds": { account: {
+            json!([SYMBOL, "sell"]).to_string():
+                { "at": 5_000_000, "held": !other_box_released, "ids": [] }
+        } } });
+        world.resident.deliver(&Delivery {
+            revision: 2,
+            ..delivery_with(&record)
+        });
+        world.resident.round(false).await;
+        assert_eq!(
+            world.resident.held().is_empty(),
+            other_box_released,
+            "{record}"
+        );
+    }
     set_current(previous);
 }
