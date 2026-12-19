@@ -140,7 +140,7 @@ by hand as `cancel stops; stop $entry` does not do the same thing: `cancel
 stops` means "everything that is not a limit or a market", which includes every
 rung of a TP ladder.
 
-**If cancelling an old stop fails, `be` still places the new one.** It then
+**If cancelling an old stop fails, `be` still tries to place the new one.** It then
 reports an error that says whether the new stop was placed and which old stops
 are still listed as open, so check those before running it again.
 

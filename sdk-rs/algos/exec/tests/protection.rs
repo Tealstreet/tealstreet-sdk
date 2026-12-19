@@ -334,6 +334,44 @@ fn failed_cancel_and_failed_replacement_report_both_and_the_open_stops() {
     assert!(error.contains("cancel failed; place failed"), "{error}");
 }
 #[test]
+fn two_failures_end_definite_only_when_neither_can_still_take_effect() {
+    for (cancel, place, outcome) in [
+        ("notSent", "notSent", "notSent"),
+        ("rejected", "notSent", "rejected"),
+        ("unknown", "rejected", "unknown"),
+        ("rejected", "unknown", "unknown"),
+    ] {
+        let (mut e, mut p) = two_stops();
+        e.complete(
+            p.calls[0].0,
+            Err(json!({"message":"c","outcome":cancel})),
+            &mut p,
+        );
+        e.complete(
+            p.calls[1].0,
+            Err(json!({"message":"p","outcome":place})),
+            &mut p,
+        );
+        assert_eq!(result(&p)["errorDetails"]["outcome"], outcome);
+    }
+}
+#[test]
+fn an_underwater_replacement_after_a_failed_cancel_reports_the_rounded_take_profit() {
+    let mut p = port();
+    p.store["orders"] =
+        json!([{"symbol":"BTCUSDT","id":"sl","type":"stop_market","side":"sell","price":47000}]);
+    p.store["positions"][0]["entryPrice"] = json!(51000.1234);
+    let mut e = Exec::default();
+    e.handle(&req("be"), &mut p);
+    e.complete(p.calls[0].0, Err(json!({"message":"c"})), &mut p);
+    e.complete(p.calls[1].0, Ok(json!(["new"])), &mut p);
+    let error = result(&p)["error"].as_str().unwrap();
+    assert!(
+        error.contains("new take-profit placed at 51000,"),
+        "{error}"
+    );
+}
+#[test]
 fn a_replacement_that_cannot_be_prepared_leaves_the_old_stops_alone() {
     let mut p = port();
     p.store["orders"] = json!([{"symbol":"BTCUSDT","id":"sl","type":"stop_market","side":"sell"}]);

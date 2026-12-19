@@ -3,6 +3,7 @@ import { BreakevenCommand } from './BreakevenCommand';
 import type { CommandContext } from '../Command';
 import {
   OrderSide,
+  OrderStatus,
   OrderType,
   PositionSide,
   MarginType,
@@ -237,6 +238,48 @@ describe('BreakevenCommand', () => {
     await expect(cmd.execute(ctx(['be'], ex))).rejects.toThrow(
       /neither was the new stop.*48000 \(sl2\).*cancel failed; place failed/,
     );
+    expect(ex.placeOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['notSent', 'notSent', 'notSent'],
+    ['rejected', 'notSent', 'rejected'],
+    ['unknown', 'rejected', 'unknown'],
+    ['rejected', 'unknown', 'unknown'],
+    ['rejected', undefined, 'unknown'],
+  ])('a %s cancel and a %s placement end as %s', async (cancel, place, outcome) => {
+    const ex = makeExchange([pos()], twoStops());
+    failCancel(ex, ['sl1', 'sl2'], cancel);
+    (ex.placeOrder as ReturnType<typeof vi.fn>).mockRejectedValue(
+      Object.assign(new Error('place failed'), { outcome: place }),
+    );
+    await expect(cmd.execute(ctx(['be'], ex))).rejects.toMatchObject({ outcome });
+  });
+
+  it('ignores finished stops that are still in the store', async () => {
+    const live = order({ id: 'live', price: 47_000 });
+    const ex = makeExchange([pos()], [order({ id: 'old', status: OrderStatus.Canceled }), live]);
+    (ex.cancelOrders as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      ex.store.orders = [{ ...live, status: OrderStatus.Canceled }];
+      throw new Error('cancel failed');
+    });
+    await expect(cmd.execute(ctx(['be'], ex))).rejects.toThrow(/No old stop is listed as open now/);
+    expect(ex.cancelOrders).toHaveBeenCalledWith([live]);
+  });
+
+  it('calls an underwater replacement a take-profit after a failed cancel', async () => {
+    const ex = makeExchange([pos({ entryPrice: 52_000 })], twoStops());
+    failCancel(ex, ['sl1', 'sl2'], 'rejected');
+    await expect(cmd.execute(ctx(['be'], ex))).rejects.toThrow(/new take-profit placed at 52000/);
+  });
+
+  // Bitget's resting closes reserve position size; the stops being replaced must not block their replacement.
+  it('replaces a sized stop covering the whole position on bitget', async () => {
+    const stop = order({ id: 'sl', amount: 1, price: 47_000, reduceOnly: true });
+    const ex = makeExchange([pos()], [stop], 'bitget');
+    expect((await cmd.execute(ctx(['be'], ex))).success).toBe(true);
+    expect(ex.cancelOrders).toHaveBeenCalledWith([stop]);
+    expect(placed(ex)).toMatchObject({ triggerPrice: 50_000 });
   });
 
   it('says the position is unprotected when the stop was cancelled and the new one refused', async () => {

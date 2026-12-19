@@ -130,6 +130,19 @@ impl UnconfirmedCancel {
         }
     }
 }
+/// Definite only when neither call can still take effect, so a caller may retry.
+fn combined_outcome(errors: [&Value; 2]) -> &'static str {
+    if errors.iter().all(|e| e["outcome"] == "notSent") {
+        "notSent"
+    } else if errors
+        .iter()
+        .all(|e| e["outcome"] == "notSent" || e["outcome"] == "rejected")
+    {
+        "rejected"
+    } else {
+        "unknown"
+    }
+}
 fn message_of(error: &Value) -> &str {
     error["message"].as_str().unwrap_or("Command failed")
 }
@@ -378,6 +391,10 @@ impl Exec {
                 pending.failure_context = action.failure_context();
                 match action.prepare(&host.snapshot()) {
                     Ok((method, args)) => {
+                        // Report the rounded order that is sent, not the raw one.
+                        if let Some(cancel) = pending.unconfirmed_cancel.as_mut() {
+                            cancel.order = args[0].clone();
+                        }
                         self.issue(pending, method, args, host);
                         return;
                     }
@@ -398,10 +415,12 @@ impl Exec {
         if let Some(cancel) = pending.unconfirmed_cancel.take() {
             pending.failure_context = Some(cancel.context(result.is_ok(), &host.snapshot()));
             let mut message = message_of(&cancel.error).to_string();
+            let mut outcome = "unknown";
             if let Err(error) = &result {
                 message = format!("{message}; {}", message_of(error));
+                outcome = combined_outcome([&cancel.error, error]);
             }
-            result = Err(json!({"message":message,"outcome":"unknown"}));
+            result = Err(json!({"message":message,"outcome":outcome}));
         }
         let result = match result {
             Ok(_) => {

@@ -74,8 +74,11 @@ write is retried. Scoped close and protective operations stop on failure, except
 break-even's cancel. Break-even cancels only same-side stop losses, never
 take-profits, and waits for that cancel before replacement. A failed or Unknown
 cancel may already have removed some stops, so the replacement is still sent
-once and the result fails as Unknown, saying whether the new stop was placed and
-which old stops are still listed as open (TEAL-922). Placing first is not safe:
+once and the result fails, saying whether the new stop was placed and which old
+stops are still listed as open (TEAL-922). It fails as Unknown unless both calls
+definitely failed. Two guards can still stop that send, and neither is bypassed:
+an "order not found" cancel reply fences the symbol until a fresh orders read,
+and an expired hosted action (10 s) sends nothing further. Placing first is not safe:
 on venues with one position stop the later cancel would remove the new one. A
 replacement that cannot be prepared is refused before the cancel. After a confirmed cancel, any replacement
 refusal/Unknown/preparation failure explicitly reports that the position is
