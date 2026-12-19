@@ -1,5 +1,11 @@
 import type { ExchangeLike } from '../../types';
-import type { CliAdmitInput, CliAdmitOutcome, EnforcedRiskModeSettings, EnforcedRiskPlannedStops } from './policy';
+import type {
+  CliAdmitInput,
+  CliAdmitOutcome,
+  CliGateOrder,
+  EnforcedRiskModeSettings,
+  EnforcedRiskPlannedStops,
+} from './policy';
 
 /**
  * What the host knows about the trader's synced `trade.enforcedRiskMode` setting (TEAL-471).
@@ -16,11 +22,19 @@ export type CliEnforcedRiskSettingsRead =
     }
   | { readonly status: 'off' };
 
-/** An opening on an Auto SL account, admitted at send time: the exact `cliAdmitOrder` input. */
+/** An opening on an Auto SL account, admitted at send time. */
 export interface CliAutoStopAdmitRequest {
   readonly exchange: ExchangeLike;
   readonly account: string;
-  readonly input: CliAdmitInput;
+  readonly symbol: string;
+  /** The position side the opening grows. */
+  readonly side: 'long' | 'short';
+  readonly order: CliGateOrder;
+  /**
+   * The exact `cliAdmitOrder` input, read when called: call it inside the queued step once the tighten has finished
+   * (the tighten itself takes `order` and `buildInput().trade` at that moment), right before admitting.
+   */
+  readonly buildInput: () => CliAdmitInput;
 }
 
 /**
@@ -30,7 +44,7 @@ export interface CliAutoStopAdmitRequest {
 export interface CliAutoStopHost {
   /** Auto SL is active for `side` (the position side the opening grows) on this trade. */
   active(exchange: ExchangeLike, account: string, symbol: string, side: 'long' | 'short'): boolean;
-  /** Tighten, then admit. Rejecting withholds the opening NotSent. */
+  /** Tighten, then admit (`buildInput()` straight into `admitOrder`). Rejecting withholds the opening NotSent. */
   tightenThenAdmit(request: CliAutoStopAdmitRequest): Promise<CliAdmitOutcome>;
 }
 
@@ -40,6 +54,7 @@ export interface CliAutoStopHost {
  * registered separately (`setEnforcedRiskPolicy`).
  */
 export interface CliEnforcedRiskHost {
+  /** May throw (the CLI computes defaults through the crate): an opening then refuses NotSent. */
   readSettings(): CliEnforcedRiskSettingsRead;
   /** The saved account name the exchange runs (overrides and planned stops are keyed by it). */
   accountOf(exchange: ExchangeLike): string | undefined;

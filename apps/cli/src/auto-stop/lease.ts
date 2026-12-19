@@ -98,9 +98,9 @@ export const autoStopDeviceId = (): string => {
 };
 
 interface Contender {
-  readonly account: string;
+  account: string;
   readonly leaseKey: string;
-  readonly events: LeaseEvents;
+  events: LeaseEvents;
   /** Local time the grant stops being trusted; 0 when not holding. */
   grantedUntil: number;
   lastClaimAt: number;
@@ -111,6 +111,8 @@ interface Contender {
   lastFrameAt: number;
   /** It stopped renewing because its frames went stale, and released once. */
   stale: boolean;
+  /** The host cannot write for it now (settings not current); it released once and claims nothing. */
+  paused: boolean;
   /** The device the gateway last named, `null` for nobody, `undefined` before any answer. */
   holder: string | null | undefined;
   heartbeat?: ReturnType<typeof setTimeout>;
@@ -131,8 +133,19 @@ export interface AutoStopLeases {
   /** Every contender leaves and releases (REPL exit, logout). */
   leaveAll(): void;
   standing(account: string): LeaseStanding;
-  /** One of the account's store frames arrived; `health` is the store's `socketHealth`. */
-  noteFrame(account: string, health?: PrivateSocketHealth): void;
+  /**
+   * One of the account's store frames arrived; `health` is the store's `socketHealth`. True when it proves the
+   * private stream live (`privateStreamLive`): only such a frame renews.
+   */
+  noteFrame(account: string, health?: PrivateSocketHealth): boolean;
+  /**
+   * The host cannot write for the account for a reason other than the lease: release once and stop claiming, so a
+   * device that can write takes over. `resume` claims again at once.
+   */
+  pause(account: string): void;
+  resume(account: string): void;
+  /** The same lease passes to another account name (two saved accounts on one venue account): no release, no gap. */
+  rename(from: string, to: string): void;
   contending(): string[];
   leaseKeyOf(account: string): string | undefined;
   dispose(): void;
@@ -154,7 +167,7 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
 
   const standingOf = (contender: Contender): LeaseStanding => {
     const at = now();
-    if (disabled || contender.stale || slept(contender, at)) return 'pending';
+    if (disabled || contender.stale || contender.paused || slept(contender, at)) return 'pending';
     const me = env.deviceId();
     if (contender.holder === me) {
       if (contender.grantedUntil > at && env.gateway.status() === 'authed') return 'holder';
@@ -222,7 +235,9 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
     const at = now();
     wake(contender, at);
     contender.lastBeatAt = at;
-    if (at - contender.lastFrameAt < FRAME_STALE_MS) claim(contender);
+    if (contender.paused) {
+      // released when paused; claims again on `resume`
+    } else if (at - contender.lastFrameAt < FRAME_STALE_MS) claim(contender);
     else if (!contender.stale) {
       // this process sees none of the account's private frames: hand the lease to a device that does
       contender.stale = true;
@@ -300,7 +315,10 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
   return {
     contend: (account, leaseKey, events) => {
       const existing = contenders.get(account);
-      if (existing?.leaseKey === leaseKey) return;
+      if (existing?.leaseKey === leaseKey) {
+        existing.events = events;
+        return;
+      }
       if (existing) leave(account, true);
       const at = now();
       const contender: Contender = {
@@ -314,6 +332,7 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
         lastAliveAt: at,
         lastFrameAt: at,
         stale: false,
+        paused: false,
         holder: undefined,
         reported: 'pending',
       };
@@ -335,18 +354,44 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
       const scope = contender?.leaseKey ?? '';
       const seen = privateSeen.get(account) === scope;
       if (health?.privateInitialized === true) privateSeen.set(account, scope);
-      if (!contender || !privateStreamLive(health, seen)) return;
+      const live = privateStreamLive(health, seen);
+      if (!contender || !live) return live;
       const at = now();
       wake(contender, at);
       contender.lastFrameAt = at;
       if (!contender.stale) {
         if (at - contender.lastBeatAt >= LEASE_HEARTBEAT_MS) beat(contender);
-        return;
+        return true;
       }
       // it maintains again: claim now, and know nothing until the gateway answers
       contender.stale = false;
       unknown(contender);
       beat(contender);
+      return true;
+    },
+    pause: (account) => {
+      const contender = contenders.get(account);
+      if (!contender || contender.paused) return;
+      contender.paused = true;
+      if (contender.holder === env.deviceId()) release(contender);
+      unknown(contender);
+      report(contender);
+    },
+    resume: (account) => {
+      const contender = contenders.get(account);
+      if (!contender?.paused) return;
+      contender.paused = false;
+      unknown(contender);
+      beat(contender);
+    },
+    rename: (from, to) => {
+      const contender = contenders.get(from);
+      if (!contender || from === to) return;
+      contenders.delete(from);
+      contender.account = to;
+      contenders.set(to, contender);
+      const seen = privateSeen.get(from);
+      if (seen !== undefined) privateSeen.set(to, seen);
     },
     contending: () => [...contenders.keys()],
     leaseKeyOf: (account) => contenders.get(account)?.leaseKey,

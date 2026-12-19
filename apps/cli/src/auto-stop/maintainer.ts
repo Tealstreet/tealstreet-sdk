@@ -43,10 +43,13 @@ export const SAFETY_ROUND_MS = 30_000;
 const RECHECK_PAD_MS = 100;
 /** A pre-entry tighten waits this long for a running pass before it refuses the opening. */
 const TIGHTEN_WAIT_MS = 5_000;
-/** A run the crate keeps going after it was told to stop is abandoned after this many answers. */
-const MAX_ABORT_ANSWERS = 8;
-/** No run takes more steps than this; past it the host stops answering and says so. */
-const MAX_RUN_STEPS = 500;
+/**
+ * A safety cap only: every crate run ends (each `accountChanged` answer pops a pass). One that has not after this many
+ * steps is treated as broken, and the maintainer is rebuilt rather than left holding an open run.
+ */
+const MAX_RUN_STEPS = 5_000;
+/** After a grant, a write the previous holder had in flight gets this long to show before this device plans (web). */
+export const TAKEOVER_SETTLE_MS = 2_000;
 
 export interface MaintainedAccount {
   readonly name: string;
@@ -78,6 +81,8 @@ export interface AutoStopDriverEnv {
   readonly sessionCurrent: () => boolean;
   readonly warn: (text: string) => void;
   readonly info?: (text: string) => void;
+  /** Diagnostics for the log file only. */
+  readonly log?: (text: string) => void;
   readonly now?: () => number;
 }
 
@@ -89,6 +94,11 @@ interface Tracked {
   lastPositions: unknown;
   debounce?: ReturnType<typeof setTimeout>;
   lastAction?: { text: string; at: number };
+  /**
+   * Set on every grant (TAKEOVER_SETTLE_MS later): rounds send nothing until a live store frame arrives after it,
+   * so a stop the previous holder placed shows before this device plans.
+   */
+  takeoverAfter?: number;
 }
 
 /** Where a run's writes go, and the rule each send must pass first. */
@@ -105,6 +115,22 @@ export interface AutoStopAccountStatus {
   readonly account: string;
   readonly standing: LeaseStanding;
   readonly lastAction?: { readonly text: string; readonly at: number };
+  /** Another saved account trades the same venue account and maintains it; this one never does. */
+  readonly duplicateOf?: string;
+}
+
+export interface AutoStopTightenRequest {
+  readonly exchange: ExchangeLike;
+  readonly account: string;
+  readonly symbol: string;
+  /** The position side the opening adds to. */
+  readonly side: AutoStopSide;
+  readonly order: CliGateOrder;
+  /**
+   * The gate's admission input, built when called: once for the tighten's trade and once right after it for the
+   * admission, so both read the store as it is then. Nothing awaits between building and admitting.
+   */
+  readonly buildInput: () => CliAdmitInput;
 }
 
 export interface AutoStopDriver {
@@ -119,11 +145,7 @@ export interface AutoStopDriver {
    * The pre-entry tighten for an opening, then the crate's admission under this process's Auto SL state. It runs on
    * the device that sends the order whatever its lease standing (TEAL-648, as web); only rounds need the lease.
    */
-  tightenThenAdmit(request: {
-    exchange: ExchangeLike;
-    account: string;
-    input: CliAdmitInput;
-  }): Promise<CliAdmitOutcome>;
+  tightenThenAdmit(request: AutoStopTightenRequest): Promise<CliAdmitOutcome>;
   /** Resolves once every queued pass has finished (tests). */
   idle(): Promise<void>;
 }
@@ -220,6 +242,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   let roundTimer: ReturnType<typeof setInterval> | undefined;
   let running = false;
   let plannedStops: EnforcedRiskPlannedStops | undefined;
+  /** Saved accounts that share a lease key with an earlier one, by name: the account that maintains it. */
+  let duplicates = new Map<string, string>();
 
   /** The crate's settings, or null while Auto SL is not on for this user. */
   const autoStopOn = (): AutoStopSettingsRead | null => {
@@ -259,6 +283,20 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     return core;
   };
 
+  /** A run that never ended: rebuild the maintainer from the current settings rather than keep a stuck run. */
+  const rebuildCore = (why: string): void => {
+    env.log?.(`auto stop loss: rebuilding the maintainer (${why})`);
+    try {
+      core?.free();
+    } catch {
+      // already freed
+    }
+    core = undefined;
+    coreSettingsKey = '';
+    const read = autoStopOn();
+    if (read) ensureCore(read);
+  };
+
   const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
     const run = chain.then(work);
     chain = run.then(
@@ -274,6 +312,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     tracked.get(entry.account.name) === entry &&
     env.sessionCurrent() &&
     env.settingsCurrent() &&
+    entry.takeoverAfter === undefined &&
     env.leases.standing(entry.account.name) === 'holder';
 
   /** The auto stop's client order id: the venue's own minted id with the crate's auto stop tag, else none. */
@@ -397,26 +436,29 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
    */
   const drive = async (target: WriteTarget, first: AutoStopStep, extra: readonly string[]): Promise<FinishedStep> => {
     const { name, exchange } = target;
+    const driven = core;
     let step = first;
-    let aborted = 0;
+    let stopped = false;
     for (let steps = 0; !('finished' in step); steps++) {
       drainEvents();
-      if (!core || steps > MAX_RUN_STEPS || aborted > MAX_ABORT_ANSWERS) {
-        env.warn(`Auto stop loss stopped checking ${name}: its run did not finish.`);
+      if (!core || core !== driven) return { finished: true };
+      if (steps > MAX_RUN_STEPS) {
+        rebuildCore(`a run on ${name} did not end after ${MAX_RUN_STEPS} steps`);
         return { finished: true };
       }
       let result: AutoStopSendResult;
-      if (isWait(step)) {
+      if (stopped || (!isWait(step) && !target.mayWrite())) {
+        // once stopped, every later step is answered without a write or a wait, until the crate ends the run
+        stopped = true;
+        result = { kind: 'accountChanged' };
+      } else if (isWait(step)) {
         await sleep(step.wait);
         result = { kind: 'poll' };
-      } else if (aborted > 0 || !target.mayWrite()) {
-        aborted++;
-        result = { kind: 'accountChanged' };
       } else {
         result = await execute(target, (step as SendStep).send);
-        if (result.kind === 'accountChanged') aborted++;
+        if (result.kind === 'accountChanged') stopped = true;
       }
-      if (!core) return { finished: true };
+      if (!core || core !== driven) return { finished: true };
       step = core.resolve({
         result,
         view: storeViewOf(name, exchange, plannedStops, extra),
@@ -466,13 +508,14 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     );
   }
 
-  const untrack = (name: string, release: boolean): void => {
+  /** `release: 'keep'` leaves the lease contender in place for another account name to take over. */
+  const untrack = (name: string, release: boolean | 'keep'): void => {
     const entry = tracked.get(name);
     if (!entry) return;
     tracked.delete(name);
     clearTimeout(entry.debounce);
     entry.unsubscribe();
-    env.leases.leave(name, release);
+    if (release !== 'keep') env.leases.leave(name, release);
     for (const [k, timer] of rechecks)
       if (recheckAccount(k) === name) {
         clearTimeout(timer);
@@ -495,7 +538,17 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     const onUpdate = () => {
       if (!entry || tracked.get(account.name) !== entry) return;
       const store = account.exchange.store ?? {};
-      env.leases.noteFrame(account.name, store.socketHealth as PrivateSocketHealth | undefined);
+      const live = env.leases.noteFrame(account.name, store.socketHealth as PrivateSocketHealth | undefined);
+      if (entry.takeoverAfter !== undefined) {
+        // the first live frame after the settle is the one this device plans from
+        if (live && now() >= entry.takeoverAfter) {
+          entry.takeoverAfter = undefined;
+          entry.lastOrders = store.orders;
+          entry.lastPositions = store.positions;
+          scheduleRound(account.name, 0);
+        }
+        return;
+      }
       if (store.orders !== entry.lastOrders || store.positions !== entry.lastPositions) {
         entry.lastOrders = store.orders;
         entry.lastPositions = store.positions;
@@ -510,11 +563,19 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       lastPositions: account.exchange.store?.positions,
     };
     tracked.set(account.name, entry);
-    env.leases.contend(account.name, leaseKey, {
-      onGranted: () => scheduleRound(account.name, 0),
-      onLost: () => undefined,
-    });
+    contendFor(entry);
   };
+
+  /** Every grant is a takeover: another device may have written just before it lapsed or released. */
+  const contendFor = (entry: Tracked): void =>
+    env.leases.contend(entry.account.name, entry.leaseKey, {
+      onGranted: () => {
+        entry.takeoverAfter = now() + TAKEOVER_SETTLE_MS;
+      },
+      onLost: () => {
+        entry.takeoverAfter = undefined;
+      },
+    });
 
   const sync = (): void => {
     if (!running) return;
@@ -533,14 +594,39 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     } catch {
       accounts = [];
     }
-    const live = new Set<string>();
-    for (const account of accounts) {
+    // one maintainer per venue account: two saved accounts on one key would place two stops
+    const byKey = new Map<string, MaintainedAccount>();
+    const nextDuplicates = new Map<string, string>();
+    for (const account of [...accounts].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       const leaseKey = autoStopLeaseKey(account.accountConfig);
       if (!leaseKey) continue;
-      live.add(account.name);
+      const first = byKey.get(leaseKey);
+      if (first) nextDuplicates.set(account.name, first.name);
+      else byKey.set(leaseKey, account);
+    }
+    for (const [name, of] of nextDuplicates)
+      if (duplicates.get(name) !== of)
+        env.warn(`Auto stop loss: ${name} trades the same venue account as ${of}, so only ${of} maintains it.`);
+    duplicates = nextDuplicates;
+    const live = new Set([...byKey.values()].map((account) => account.name));
+    for (const [leaseKey, account] of byKey) {
+      // the key moved to another saved account: hand the lease over without a release another device could take
+      const previous = [...tracked.values()].find(
+        (entry) => entry.leaseKey === leaseKey && entry.account.name !== account.name && !live.has(entry.account.name),
+      );
+      if (previous && !tracked.has(account.name)) {
+        untrack(previous.account.name, 'keep');
+        env.leases.rename(previous.account.name, account.name);
+      }
       track(account, leaseKey);
     }
     for (const name of [...tracked.keys()]) if (!live.has(name)) untrack(name, true);
+    // the host cannot write on out-of-date settings: hand the lease to a device that can, and claim again once current
+    const canWrite = env.settingsCurrent() && env.sessionCurrent();
+    for (const name of tracked.keys()) {
+      if (canWrite) env.leases.resume(name);
+      else env.leases.pause(name);
+    }
   };
 
   const active: AutoStopDriver['active'] = (exchange, account, symbol, side) => {
@@ -554,9 +640,14 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
   };
 
-  const tightenThenAdmit: AutoStopDriver['tightenThenAdmit'] = async ({ exchange, account, input }) => {
+  const tightenThenAdmit: AutoStopDriver['tightenThenAdmit'] = async ({
+    exchange,
+    account,
+    symbol,
+    order,
+    buildInput,
+  }) => {
     if (!running || !core) throw new Error('auto stop loss is not running in this CLI session');
-    const symbol = input.order.symbol;
     // a tighten that waited out a running round never starts later: its opening was already refused
     let state: 'waiting' | 'started' | 'gaveUp' = 'waiting';
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -590,8 +681,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         account,
         owner: env.owner(),
         lifetime: env.lifetime(),
-        order: input.order,
-        trade: input.trade,
+        order,
+        trade: buildInput().trade,
         view: storeViewOf(account, exchange, plannedStops, [symbol]),
         now: now(),
         settingsCurrent: env.settingsCurrent(),
@@ -602,7 +693,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       if (last.retired || !target.current())
         throw new Error('your login changed while auto stop loss was moving the stop');
       if (!core) throw new Error('auto stop loss stopped while this order waited');
-      return core.admitOrder({ ...input, at: now() });
+      // built and admitted with nothing awaited between: the gate applies the outcome at once
+      return core.admitOrder({ ...buildInput(), at: now() });
     });
     const outcome = await Promise.race([work, timeout]);
     return outcome ?? (await timeout);
@@ -629,6 +721,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       for (const timer of rechecks.values()) clearTimeout(timer);
       rechecks.clear();
       warned.clear();
+      duplicates = new Map();
       try {
         core?.free();
       } catch {
@@ -640,11 +733,14 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     sync,
     status: () => ({
       available: core !== undefined,
-      accounts: [...tracked.values()].map((entry) => ({
-        account: entry.account.name,
-        standing: env.leases.standing(entry.account.name),
-        ...(entry.lastAction ? { lastAction: entry.lastAction } : {}),
-      })),
+      accounts: [
+        ...[...tracked.values()].map((entry) => ({
+          account: entry.account.name,
+          standing: env.leases.standing(entry.account.name),
+          ...(entry.lastAction ? { lastAction: entry.lastAction } : {}),
+        })),
+        ...[...duplicates].map(([account, of]) => ({ account, standing: 'pending' as const, duplicateOf: of })),
+      ],
     }),
     active,
     tightenThenAdmit,

@@ -1,7 +1,13 @@
 import type { ExchangeLike } from '../../types';
 import type { Market, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type { CliEnforcedRiskHost, CliEnforcedRiskSettingsRead } from './host';
-import type { CliAdmitOutcome, CliAlgoStartOutcome, EnforcedRiskReservation, EnforcedRiskReservations } from './policy';
+import type {
+  CliAdmitInput,
+  CliAdmitOutcome,
+  CliAlgoStartOutcome,
+  EnforcedRiskReservation,
+  EnforcedRiskReservations,
+} from './policy';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -193,6 +199,36 @@ describe('it fails closed without the crate', () => {
   });
 });
 
+describe('a settings read that throws', () => {
+  beforeEach(() => {
+    host = {
+      ...host,
+      readSettings: () => {
+        throw new Error('the enforced risk engine is not loaded');
+      },
+    };
+    setCliEnforcedRiskHost(host);
+  });
+
+  it('refuses an opening NotSent, and passes a close and a reduce-only algo without reading settings', () => {
+    expect(() => prepareCliOrder(exchangeWith(), marketBuy(1))).toThrow(
+      'Not sent. Enforced risk mode could not check this order: the enforced risk engine is not loaded.',
+    );
+    expect(() => gateCliAlgoStart(exchangeWith(), algo())).toThrow(EnforcedRiskRefusalError);
+    expect(prepareCliOrder(exchangeWith(), marketBuy(1, { reduceOnly: true })).amount).toBe(1);
+    expect(prepareCliOrder(exchangeWith(), marketBuy(1, { close: true })).amount).toBe(1);
+    expect(gateCliAlgoStart(exchangeWith(), algo(true))).toBe(2);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('drops a fill silently rather than throwing into the listener', () => {
+    const fill = { symbol: MARKET.symbol, side: OrderSide.Buy, amount: 0.1, price: 60_000, orderId: 'venue-1' };
+    expect(() => noteCliEnforcedRiskFill(exchangeWith(), fill as never)).not.toThrow();
+    expect(report).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+  });
+});
+
 describe('the host sends the store as data and applies the answer', () => {
   it('reads the trade, the account and the ledger into the admission input', () => {
     admit = admitting(0.5);
@@ -318,8 +354,9 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
 
   it('defers the decision, then sends what the maintainer admitted and holds its reservation', async () => {
     const steps: string[] = [];
-    const autoStop = autoStopHost(async ({ input }) => {
+    const autoStop = autoStopHost(async ({ buildInput }) => {
       steps.push('tighten+admit');
+      const input = buildInput();
       return admitting(0.4, {
         sizing: {
           symbol: MARKET.symbol,
@@ -343,8 +380,10 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
     await exchange.placeOrder!(prepared);
     expect(steps).toEqual(['tighten+admit', 'send 0.4']);
     expect(report).toHaveBeenCalledWith('Sized down from 1 to 0.4.');
-    const input = autoStop.tightenThenAdmit.mock.calls[0][0].input;
-    expect(input).toMatchObject({ account: ACCOUNT, order: { amount: 1 }, ledger: null });
+    const request = autoStop.tightenThenAdmit.mock.calls[0][0];
+    expect(request).toMatchObject({ account: ACCOUNT, symbol: MARKET.symbol, side: 'long', order: { amount: 1 } });
+    const input = calls.find((c) => c.op === 'cliAdmitOrder')?.input ?? request.buildInput();
+    expect(input).toMatchObject({ account: ACCOUNT, order: { amount: 1 } });
     expect(input.sendId).toMatch(/^cli-send:\d+$/);
     expect(cliLedgerOf(ACCOUNT).sends[0]).toMatchObject({ sendId: input.sendId, venueOrderIds: ['venue-1'] });
   });
@@ -380,7 +419,7 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
   });
 
   it('admits a script opening in beforeSend, and refuses one the maintainer would resize', async () => {
-    autoStopHost(async ({ input }) => admitting(1)(input as never));
+    autoStopHost(async ({ buildInput }) => admitting(1)(buildInput() as never));
     const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(1)])!;
     expect(admission.orders[0].amount).toBe(1);
     await admission.beforeSend!();
@@ -389,9 +428,62 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
     expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['script-1']);
 
     resetCliEnforcedRiskLedgers();
-    autoStopHost(async ({ input }) => admitting(0.3)(input as never));
+    autoStopHost(async ({ buildInput }) => admitting(0.3)(buildInput() as never));
     const resized = admitCliOpeningOrders(exchangeWith(), [marketBuy(1)])!;
     await expect(resized.beforeSend!()).rejects.toThrow(/sent only at the size and stop it is admitted with/);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  it('reads the ledger only when admitting, so a second deferred send is priced beside the first', async () => {
+    const inputs: CliAdmitInput[] = [];
+    // admit onto the ledger the input carried, as the crate does
+    autoStopHost(async ({ buildInput }) => {
+      await Promise.resolve();
+      const input = buildInput();
+      inputs.push(input);
+      const sends = [...(input.ledger?.sends ?? []), held(input.sendId)];
+      return { kind: 'admitted', amount: 0.5, ledger: { sends, journals: [] }, reserved: true, sentBrackets: {} };
+    });
+    const exchange = exchangeWith();
+    const first = prepareCliOrder(exchange, marketBuy(1));
+    const second = prepareCliOrder(exchange, marketBuy(1));
+    await Promise.all([exchange.placeOrder!(first), exchange.placeOrder!(second)]);
+    expect(inputs).toHaveLength(2);
+    expect(inputs[1].ledger?.sends.map((r) => r.sendId)).toEqual([inputs[0].sendId]);
+    expect(cliLedgerOf(ACCOUNT).sends.map((r) => r.sendId)).toEqual([inputs[0].sendId, inputs[1].sendId]);
+  });
+
+  it('refuses an admission whose ledger moved after it was read, rather than overwrite it', async () => {
+    autoStopHost(async ({ buildInput }) => {
+      const input = buildInput();
+      // another write lands between the read and the answer
+      admit = admitting(0.1);
+      prepareCliOrder(exchangeWith(), marketBuy(1, { symbol: MARKET.symbol }));
+      return admitting(0.5)(input as never);
+    });
+    const exchange = exchangeWith();
+    const autoStop = host.autoStop!;
+    const deferred = prepareCliOrder(exchange, marketBuy(1));
+    // the inner synchronous order must not defer itself
+    vi.mocked(autoStop.active).mockReturnValue(false);
+    await expect(exchange.placeOrder!(deferred)).rejects.toThrow(/reservations changed while Auto SL admitted/);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+  });
+
+  it('releases a script admission that lands after its acknowledgement timed out, and sends nothing', async () => {
+    let finish!: () => void;
+    autoStopHost(async ({ buildInput }) => {
+      await new Promise<void>((resolve) => (finish = resolve));
+      return admitting(1)(buildInput() as never);
+    });
+    const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(1)])!;
+    const settle = admission.reserve();
+    const acknowledged = admission.beforeSend!();
+    // the adapter's 5 s acknowledgement expires: it settles the order NotSent while the admission is pending
+    settle({ error: Object.assign(new Error('Opening acknowledgement timed out'), { outcome: 'notSent' }) });
+    await Promise.resolve();
+    finish();
+    await expect(acknowledged).rejects.toThrow(/acknowledgement timed out before Auto SL admitted it/);
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
   });
 });
