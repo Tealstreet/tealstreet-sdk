@@ -1104,7 +1104,8 @@ impl Store {
         }
         if let OrderReadScope::Account { key, account } = scope
             && read.sent >= self.orders_gap.0
-            && !unproven.iter().any(String::is_empty)
+            && refused.is_empty()
+            && unproven.is_empty()
         {
             self.orders_relisted(key, account);
         }
@@ -4418,7 +4419,41 @@ mod tests {
         assert!(read(30., "regular", &[]));
         assert!(read(29., "stop", &[]), "sent before the gap");
         assert!(read(31., "stop", &[String::new()]), "partly unreadable");
+        assert!(read(31., "stop", &["BTC".into()]), "an unreadable market");
         assert!(!read(31., "stop", &[]));
+    }
+
+    /// A market that changed while the list was out keeps its old rows, so a stop only the list
+    /// showed is still missing.
+    #[test]
+    fn a_list_refused_for_one_market_leaves_orders_stale() {
+        const ACCOUNT: &[&str] = &["all"];
+        let mut store = Store::default();
+        store.set_orders(Vec::new());
+        store.mark_orders_stale(10.);
+        let read = |store: &mut Store, seq: u64| {
+            let mark = OrderReadMark {
+                seq,
+                sent: 11.,
+                epoch: 0,
+            };
+            let scope = OrderReadScope::Account {
+                key: "all",
+                account: ACCOUNT,
+            };
+            let rows = vec![snapshot_order("pushed"), snapshot_order("stop")];
+            store.commit_orders_read(mark, scope, |_| true, rows, &[])
+        };
+        let sent = store.order_read_sequence();
+        store.upsert_order(snapshot_order("pushed"));
+        assert_eq!(
+            read(&mut store, sent).as_deref(),
+            Some(&["BTC/USDT".to_owned()][..])
+        );
+        assert!(store.order("stop").is_none() && store.loaded().orders_stale);
+        let sent = store.order_read_sequence();
+        assert_eq!(read(&mut store, sent).as_deref(), Some(&[][..]));
+        assert!(store.order("stop").is_some() && !store.loaded().orders_stale);
     }
 
     #[test]

@@ -55,7 +55,8 @@ not at all after a failed read. An older source never sends the bit.
   whole account's orders. For one part, or rows kept after a failed or discarded
   read, use `set_orders_part` / `commit_orders_snapshot_part`.
 - `commit_orders_read` ends a gap once every key of its account scope was read by
-  requests sent after it. `set_orders_loaded` never does.
+  requests sent after it, with no market refused and no row unreadable.
+  `set_orders_loaded` never does.
 - A Business socket counts only where `Venue::business_carries_orders` says so
   (OKX stop orders).
 - On venues without `commit_orders_read`, a list asked for before the reopen and

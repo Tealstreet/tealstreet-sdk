@@ -4995,9 +4995,6 @@ pub trait Venue {
         &[]
     }
 
-    /// Whether this venue uses managed sockets. Engine<V> reads it statically,
-    /// so a venue that does not declare it compiles every managed path out.
-    #[inline]
     /// Whether a Business socket carries account orders, so that losing it leaves the order list
     /// stale as losing a Private one does.
     fn business_carries_orders() -> bool
@@ -5006,6 +5003,10 @@ pub trait Venue {
     {
         false
     }
+
+    /// Whether this venue uses managed sockets. Engine<V> reads it statically,
+    /// so a venue that does not declare it compiles every managed path out.
+    #[inline]
     fn managed_sockets() -> bool
     where
         Self: Sized,
