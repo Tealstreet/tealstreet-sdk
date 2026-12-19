@@ -85,6 +85,53 @@ struct Pending {
     current_place: bool,
     native_summary: bool,
     failure_context: Option<String>,
+    unconfirmed_cancel: Option<UnconfirmedCancel>,
+}
+/// Old stops whose cancel failed or went unanswered; their replacement is still placed.
+struct UnconfirmedCancel {
+    error: Value,
+    order: Value,
+    stops: Vec<Value>,
+}
+impl UnconfirmedCancel {
+    fn context(&self, placed: bool, store: &Value) -> String {
+        let symbol = self.order["symbol"].as_str().unwrap_or("unknown symbol");
+        let open: Vec<_> = self
+            .stops
+            .iter()
+            .filter(|stop| rows(store, "orders").iter().any(|o| o["id"] == stop["id"]))
+            .map(|stop| {
+                format!(
+                    "{} ({})",
+                    placement::n(stop, "price"),
+                    stop["id"].as_str().unwrap_or("?")
+                )
+            })
+            .collect();
+        let open = if open.is_empty() {
+            "No old stop is listed as open now, check your open orders".into()
+        } else {
+            format!("Old stops still listed as open: {}", open.join(", "))
+        };
+        let kind = if self.order["type"] == "take_profit_market" {
+            "take-profit"
+        } else {
+            "stop"
+        };
+        if placed {
+            format!(
+                "{symbol}: new {kind} placed at {}, but cancelling the old stops was not confirmed. {open}",
+                placement::n(&self.order, "price")
+            )
+        } else {
+            format!(
+                "{symbol}: cancelling the old stops was not confirmed, and neither was the new {kind}. {open}"
+            )
+        }
+    }
+}
+fn message_of(error: &Value) -> &str {
+    error["message"].as_str().unwrap_or("Command failed")
 }
 enum Evaluation {
     Done(Value),
@@ -118,7 +165,10 @@ enum Evaluation {
 enum Action {
     Buy(placement::Placement),
     Order(Value),
-    Replacement(Value),
+    Replacement {
+        order: Value,
+        stops: Vec<Value>,
+    },
     Amend {
         order: Value,
         price: f64,
@@ -131,7 +181,7 @@ enum Action {
 }
 impl Action {
     fn failure_context(&self) -> Option<String> {
-        if let Self::Replacement(order) = self {
+        if let Self::Replacement { order, .. } = self {
             Some(format!(
                 "{}: stop-loss removed, replacement not confirmed — position unprotected; no stop is in place",
                 order["symbol"].as_str().unwrap_or("unknown symbol")
@@ -143,7 +193,7 @@ impl Action {
     fn prepare(self, store: &Value) -> Result<(&'static str, Value), String> {
         match self {
             Self::Buy(spec) => Ok(("placeOrder", json!([spec.prepare(store)?]))),
-            Self::Order(order) | Self::Replacement(order) => Ok((
+            Self::Order(order) | Self::Replacement { order, .. } => Ok((
                 "placeOrder",
                 json!([placement::prepare_order(order, store)?]),
             )),
@@ -302,6 +352,17 @@ impl Exec {
         } else {
             pending.failed += 1;
         }
+        // A failed cancel may have removed some stops, so the replacement still goes out.
+        if let (Err(error), Some(Action::Replacement { order, stops })) =
+            (&result, pending.actions.front())
+        {
+            pending.unconfirmed_cancel = Some(UnconfirmedCancel {
+                error: error.clone(),
+                order: order.clone(),
+                stops: stops.clone(),
+            });
+            result = Ok(Value::Null);
+        }
         if result.is_ok() || pending.attempt_all {
             if let Err(error) = &result {
                 log(
@@ -333,6 +394,14 @@ impl Exec {
             if pending.attempt_all {
                 result = Ok(Value::Null);
             }
+        }
+        if let Some(cancel) = pending.unconfirmed_cancel.take() {
+            pending.failure_context = Some(cancel.context(result.is_ok(), &host.snapshot()));
+            let mut message = message_of(&cancel.error).to_string();
+            if let Err(error) = &result {
+                message = format!("{message}; {}", message_of(error));
+            }
+            result = Err(json!({"message":message,"outcome":"unknown"}));
         }
         let result = match result {
             Ok(_) => {
@@ -590,6 +659,7 @@ impl Exec {
                         current_place: false,
                         native_summary: false,
                         failure_context: None,
+                        unconfirmed_cancel: None,
                     };
                     self.chains.insert(id, chain);
                     match order {
@@ -663,6 +733,7 @@ impl Exec {
                             current_place: false,
                             native_summary: false,
                             failure_context: None,
+                            unconfirmed_cancel: None,
                         };
                         self.issue(pending, "placeOrder", json!([order]), host);
                     }
@@ -688,6 +759,7 @@ impl Exec {
                         current_place: false,
                         native_summary: false,
                         failure_context: None,
+                        unconfirmed_cancel: None,
                     };
                     self.chains.insert(id, chain);
                     self.issue(pending, "placeOrders", json!([orders]), host);
@@ -728,6 +800,7 @@ impl Exec {
                         current_place: false,
                         native_summary: false,
                         failure_context: None,
+                        unconfirmed_cancel: None,
                     };
                     self.chains.insert(id, chain);
                     let mut pending = pending;
@@ -773,6 +846,7 @@ impl Exec {
                             current_place: false,
                             native_summary: matches!(method, "nuke" | "fetchOHLCV"),
                             failure_context: None,
+                            unconfirmed_cancel: None,
                         },
                     );
                     self.chains.insert(id, chain);

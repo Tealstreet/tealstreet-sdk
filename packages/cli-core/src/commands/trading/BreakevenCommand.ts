@@ -3,7 +3,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { prepareCliOrder } from '../../order/prepareCliOrder';
 import { breakevenPrice } from '@tealstreet/script-api-core/src/order/breakevenPrice';
 import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-import type { Order } from '@tealstreet/safe-cex/src/types';
+import type { Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 /**
  * Move the protective stop to break-even.
@@ -110,9 +110,6 @@ export class BreakevenCommand extends TradingBaseCommand {
     const existingStops = (exchange.store?.orders ?? []).filter(
       (order: Order) => order.symbol === targetSymbol && order.type === OrderType.StopLoss && order.side === orderSide,
     );
-    if (existingStops.length > 0 && exchange.cancelOrders) {
-      await exchange.cancelOrders(existingStops);
-    }
 
     // Same rule as `stop`: what the order IS depends on which side of the mark
     // it sits, because that is when it fires.
@@ -124,18 +121,18 @@ export class BreakevenCommand extends TradingBaseCommand {
         ? OrderType.TakeProfit
         : OrderType.StopLoss;
 
-    await exchange.placeOrder(
-      prepareCliOrder(exchange, {
-        symbol: targetSymbol,
-        side: orderSide,
-        type,
-        timeInForce: OrderTimeInForce.GoodTillCancel,
-        reduceOnly: true,
-        price,
-        triggerPrice: price,
-        amount: 0,
-      }),
-    );
+    // Prepared before the cancel: an order we would refuse ourselves must not cost the position its stops.
+    const replacement = prepareCliOrder(exchange, {
+      symbol: targetSymbol,
+      side: orderSide,
+      type,
+      timeInForce: OrderTimeInForce.GoodTillCancel,
+      reduceOnly: true,
+      price,
+      triggerPrice: price,
+      amount: 0,
+    });
+    await this.replaceStops(exchange, existingStops, replacement);
 
     const moved = price === base ? '' : ` (break-even ${base}, offset ${offsetArg})`;
     this.printSuccess(ctx, `Stop moved to ${price}${moved}`);
@@ -152,4 +149,56 @@ export class BreakevenCommand extends TradingBaseCommand {
     }
     return this.success();
   }
+
+  /**
+   * A failed cancel may already have removed some stops, so the replacement is
+   * still placed. Place-first is not safe: venues with one position stop would
+   * have the late cancel remove the new one.
+   */
+  private async replaceStops(
+    exchange: NonNullable<CommandContext['exchange']>,
+    stops: Order[],
+    replacement: PlaceOrderOpts,
+  ): Promise<void> {
+    if (stops.length === 0 || !exchange.cancelOrders) {
+      await exchange.placeOrder!(replacement);
+      return;
+    }
+    const { symbol } = replacement;
+    let cancelError: Error | undefined;
+    try {
+      await exchange.cancelOrders(stops);
+    } catch (error) {
+      cancelError = toError(error);
+    }
+    let placeError: Error | undefined;
+    try {
+      await exchange.placeOrder!(replacement);
+    } catch (error) {
+      placeError = toError(error);
+    }
+    if (!cancelError) {
+      if (!placeError) return;
+      throw Object.assign(
+        new Error(
+          `${symbol}: stop-loss removed, replacement not confirmed — position unprotected; no stop is in place: ${placeError.message}`,
+        ),
+        placeError,
+      );
+    }
+
+    const listed = new Set((exchange.store?.orders ?? []).map((order: Order) => order.id));
+    const open = stops.filter((stop) => listed.has(stop.id)).map((stop) => `${stop.price} (${stop.id})`);
+    const openText = open.length
+      ? `Old stops still listed as open: ${open.join(', ')}`
+      : 'No old stop is listed as open now, check your open orders';
+    const kind = replacement.type === OrderType.TakeProfit ? 'take-profit' : 'stop';
+    const summary = placeError
+      ? `cancelling the old stops was not confirmed, and neither was the new ${kind}`
+      : `new ${kind} placed at ${replacement.price}, but cancelling the old stops was not confirmed`;
+    const causes = [cancelError, placeError].flatMap((error) => (error ? [error.message] : [])).join('; ');
+    throw Object.assign(new Error(`${symbol}: ${summary}. ${openText}: ${causes}`), { outcome: 'unknown' });
+  }
 }
+
+const toError = (value: unknown): Error => (value instanceof Error ? value : new Error(String(value)));

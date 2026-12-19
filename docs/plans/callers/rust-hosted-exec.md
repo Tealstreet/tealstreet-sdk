@@ -70,9 +70,14 @@ metadata venue list instead of only Hyperliquid and Woo.
 
 Global close all/longs/shorts deliberately attempts each independent position
 after another position's failure, including Unknown, matching TS; no physical
-write is retried. Scoped close and protective operations stop on failure.
-Break-even cancels only same-side stop losses, never take-profits, and waits for
-that cancel before replacement. After a confirmed cancel, any replacement
+write is retried. Scoped close and protective operations stop on failure, except
+break-even's cancel. Break-even cancels only same-side stop losses, never
+take-profits, and waits for that cancel before replacement. A failed or Unknown
+cancel may already have removed some stops, so the replacement is still sent
+once and the result fails as Unknown, saying whether the new stop was placed and
+which old stops are still listed as open (TEAL-922). Placing first is not safe:
+on venues with one position stop the later cancel would remove the new one. A
+replacement that cannot be prepared is refused before the cancel. After a confirmed cancel, any replacement
 refusal/Unknown/preparation failure explicitly reports that the position is
 unprotected; this is an intentional native safety message addition, without
 retry. An underwater break-even that becomes a TP warns there is no stop loss.

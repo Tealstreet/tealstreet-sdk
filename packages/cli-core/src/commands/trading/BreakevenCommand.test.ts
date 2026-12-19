@@ -202,4 +202,58 @@ describe('BreakevenCommand', () => {
     expect(r.success).toBe(false);
     expect(ex.placeOrder).not.toHaveBeenCalled();
   });
+
+  const twoStops = () => [order({ id: 'sl1', price: 47_000 }), order({ id: 'sl2', price: 48_000 })];
+  const failCancel = (ex: ExchangeLike, open: string[], outcome: string) => {
+    (ex.cancelOrders as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      ex.store.orders = ex.store.orders.filter((o: Order) => open.includes(o.id));
+      throw Object.assign(new Error('cancel failed'), { outcome });
+    });
+  };
+
+  it.each([
+    ['partly failed', 'rejected', ['sl2']],
+    ['fully failed', 'rejected', ['sl1', 'sl2']],
+    ['unknown', 'unknown', []],
+  ])('still places the new stop after a %s cancel and names the open stops', async (_name, outcome, open) => {
+    const ex = makeExchange([pos()], twoStops());
+    failCancel(ex, open, outcome);
+    const error = await cmd.execute(ctx(['be'], ex)).then(
+      () => undefined,
+      (e) => e,
+    );
+    expect(ex.placeOrder).toHaveBeenCalledTimes(1);
+    expect(placed(ex)).toMatchObject({ type: OrderType.StopLoss, triggerPrice: 50_000 });
+    expect(error).toMatchObject({ outcome: 'unknown' });
+    expect(error.message).toContain('new stop placed at 50000');
+    expect(error.message).toContain('cancel failed');
+    for (const id of ['sl1', 'sl2']) expect(error.message.includes(id)).toBe(open.includes(id));
+  });
+
+  it('reports both failures and the stops still open', async () => {
+    const ex = makeExchange([pos()], twoStops());
+    failCancel(ex, ['sl2'], 'rejected');
+    (ex.placeOrder as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('place failed'));
+    await expect(cmd.execute(ctx(['be'], ex))).rejects.toThrow(
+      /neither was the new stop.*48000 \(sl2\).*cancel failed; place failed/,
+    );
+  });
+
+  it('says the position is unprotected when the stop was cancelled and the new one refused', async () => {
+    const ex = makeExchange([pos()], twoStops());
+    (ex.placeOrder as ReturnType<typeof vi.fn>).mockRejectedValue(
+      Object.assign(new Error('place failed'), { outcome: 'rejected' }),
+    );
+    await expect(cmd.execute(ctx(['be'], ex))).rejects.toMatchObject({
+      message: expect.stringMatching(/position unprotected.*place failed/),
+      outcome: 'rejected',
+    });
+  });
+
+  it('leaves the old stops alone when the new order cannot be prepared', async () => {
+    const ex = makeExchange([pos()], twoStops());
+    ex.store.markets = [];
+    await expect(cmd.execute(ctx(['be'], ex))).rejects.toThrow();
+    expect(ex.cancelOrders).not.toHaveBeenCalled();
+  });
 });
