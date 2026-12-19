@@ -44,6 +44,14 @@ Position population proof and the venue rejection audit are documented in
 [`POSITION_COMPLETENESS.md`](POSITION_COMPLETENESS.md). Consumers must require
 `loaded.positionsComplete` before interpreting an empty table as flat.
 
+`loaded.ordersStale` (STATUS loaded bit 6) means a private socket closed or
+reopened and no full order list has arrived since. `loaded.orders` stays true and
+the last rows stay visible, so reads and cancels keep working. A writer that acts
+on a missing order, as automatic stop loss does, must wait for it to clear, with a
+limit: some venues may not list orders again after every reconnect. An older
+source never sends the bit. A list asked for before the reopen that answers after
+it also clears the bit.
+
 ## Crates
 
 ### Hosted account stop diagnostics

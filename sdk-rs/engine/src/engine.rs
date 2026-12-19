@@ -6581,8 +6581,7 @@ impl<V: Venue> Engine<V> {
             _ => {}
         }
         self.handle_received(now, event);
-        self.store
-            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
+        self.settle_store();
         if self.io.core.public_feed_watch.is_due(now) {
             let core = &mut self.io.core;
             core.actions
@@ -6631,8 +6630,7 @@ impl<V: Venue> Engine<V> {
             self.io.receive_command_wait(id, Some(deadline), now);
         }
         self.handle_received(now, Event::Command(command));
-        self.store
-            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
+        self.settle_store();
         self.io.core.command_waits.end_receipt();
         #[cfg(feature = "repair-mutations")]
         self.flush_repair_notices(now);
@@ -6675,8 +6673,16 @@ impl<V: Venue> Engine<V> {
         }
         self.io.core.visible_cancel_commands.extend(kept);
         self.flush_http_owner_retirements();
+        self.settle_store();
+    }
+
+    /// What an entry point owes the store once its event is handled.
+    fn settle_store(&mut self) {
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
+        if std::mem::take(&mut self.io.core.sockets.orders_stale) {
+            self.store.mark_orders_stale();
+        }
     }
 
     fn handle_received(&mut self, now: f64, event: Event<'_>) {
@@ -9625,6 +9631,10 @@ struct SocketRoles {
     private: Vec<SocketId>,
     /// Closes per role whose replacement connect has not happened yet.
     awaiting_reconnect: [u32; 3],
+    /// A private socket closed, for any reason, and none has opened since.
+    private_gap: bool,
+    /// The store has yet to be told its orders may miss what a gap hid.
+    orders_stale: bool,
 }
 
 impl SocketRoles {
@@ -9645,6 +9655,16 @@ impl SocketRoles {
     fn opened(&mut self, socket: SocketId) {
         if let Some((_, _, opened)) = self.live.iter_mut().find(|(id, _, _)| *id == socket) {
             *opened = true;
+        }
+        self.end_private_gap(socket);
+    }
+
+    /// A list read while the stream was down misses what changed before it came back, so the
+    /// reopened stream marks the orders stale again.
+    fn end_private_gap(&mut self, socket: SocketId) {
+        if self.private_gap && self.private.contains(&socket) {
+            self.private_gap = false;
+            self.orders_stale = true;
         }
     }
 
@@ -9678,7 +9698,11 @@ impl SocketRoles {
             self.awaiting_reconnect[role as usize] =
                 self.awaiting_reconnect[role as usize].saturating_add(1);
         }
-        self.private.retain(|id| *id != socket);
+        if role == 1 {
+            self.private.retain(|id| *id != socket);
+            self.private_gap = true;
+            self.orders_stale = true;
+        }
         true
     }
 

@@ -908,7 +908,15 @@ impl Store {
 
     /// Every required order read has answered: orders are loaded, rows as they are.
     pub fn set_orders_loaded(&mut self) {
-        self.set_loaded(|loaded| loaded.orders = true);
+        self.set_loaded(|loaded| {
+            loaded.orders = true;
+            loaded.orders_stale = false;
+        });
+    }
+
+    /// The private stream has a gap: a loaded order list may miss changes until the next full one.
+    pub(crate) fn mark_orders_stale(&mut self) {
+        self.set_loaded(|loaded| loaded.orders_stale = loaded.orders);
     }
 
     /// The row sequence a read released now records (`OrderReadMark::seq`).
@@ -1042,7 +1050,7 @@ impl Store {
             self.changes.orders = true;
         }
         if complete {
-            self.set_loaded(|loaded| loaded.orders = true);
+            self.set_orders_loaded();
         }
         Some(refused)
     }
@@ -1088,6 +1096,7 @@ impl Store {
         self.hedged = false;
         self.loaded.balance = false;
         self.loaded.orders = false;
+        self.loaded.orders_stale = false;
         self.loaded.positions = false;
         self.loaded.positions_complete = false;
         self.changes.orders = true;
@@ -1109,7 +1118,7 @@ impl Store {
                 .chain(before.into_iter().map(|order| (clock, order))),
         );
         self.changes.orders = true;
-        self.set_loaded(|loaded| loaded.orders = true);
+        self.set_orders_loaded();
     }
 
     /// Insert or replace by id. A closed or canceled row stays, with its
@@ -1939,6 +1948,7 @@ impl Store {
                 (l.tickers, loaded_flag::TICKERS),
                 (l.positions, loaded_flag::POSITIONS),
                 (self.positions_complete(), loaded_flag::POSITIONS_COMPLETE),
+                (l.orders && l.orders_stale, loaded_flag::ORDERS_STALE),
             ]
             .iter()
             .filter(|(set, _)| *set)

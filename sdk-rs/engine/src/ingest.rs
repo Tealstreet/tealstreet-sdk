@@ -234,6 +234,7 @@ impl ReadCovers {
 pub fn unload_account(store: &mut Store) {
     store.set_loaded(|bits| {
         bits.orders = false;
+        bits.orders_stale = false;
         bits.positions = false;
         bits.positions_complete = false;
         bits.balance = false;
@@ -761,7 +762,12 @@ fn orders(
             extra: (extra != OrderExtra::default()).then_some(extra),
         });
     }
+    // Rows alone do not end a gap: the producer says so in the STATUS it sends with it.
+    let stale = store.loaded().orders_stale;
     store.set_orders(orders);
+    if stale {
+        store.mark_orders_stale();
+    }
     Ok(())
 }
 
@@ -1021,6 +1027,7 @@ fn status(
     store.set_loaded(|bits| {
         bits.balance = has(loaded_flag::BALANCE);
         bits.orders = has(loaded_flag::ORDERS);
+        bits.orders_stale = bits.orders && has(loaded_flag::ORDERS_STALE);
         bits.tickers = has(loaded_flag::TICKERS);
         bits.positions = has(loaded_flag::POSITIONS);
         bits.positions_complete = bits.positions && has(loaded_flag::POSITIONS_COMPLETE);
@@ -1184,6 +1191,49 @@ pub(crate) mod tests {
         source.invalidate_positions();
         ingest(&mut source, &mut state, &mut target, false);
         assert!(!target.positions_complete());
+    }
+
+    /// TEAL-933: rows that change during a gap travel without proof that the list is whole again.
+    #[test]
+    fn stale_orders_round_trip_and_rows_alone_do_not_clear_them() {
+        let (mut source, mut target) = (Store::default(), Store::default());
+        let mut state = IngestState::default();
+        source.mark_orders_stale();
+        assert!(!source.loaded().orders_stale, "nothing to be stale");
+        source.set_orders(Vec::new());
+        ingest(&mut source, &mut state, &mut target, true);
+        assert!(target.loaded().orders && !target.loaded().orders_stale);
+        source.mark_orders_stale();
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.loaded().orders && target.loaded().orders_stale);
+        source.upsert_order(crate::model::Order {
+            id: "gap".into(),
+            parent_id: None,
+            status: crate::model::OrderStatus::Open,
+            symbol: "BTCUSDT".into(),
+            kind: crate::model::OrderType::Limit,
+            side: crate::model::OrderSide::Buy,
+            price: 90.0,
+            amount: 1.0,
+            filled: 0.0,
+            remaining: 1.0,
+            reduce_only: false,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 1.0,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        });
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(target.orders().len(), 1);
+        assert!(target.loaded().orders_stale);
+        assert!(round_trip(&source).0.loaded().orders_stale);
+        source.set_orders(Vec::new());
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.loaded().orders && !target.loaded().orders_stale);
     }
 
     /// Copy of `frame` keeping only `kinds` and its string table, as a split route sends it.

@@ -818,6 +818,9 @@ export class FrameStore {
       ...(this.statusLoaded.positions && this.statusLoaded.positionsComplete === true && this.hasAccountState
         ? { positionsComplete: true }
         : {}),
+      ...(this.statusLoaded.orders && this.statusLoaded.ordersStale === true && this.hasAccountState
+        ? { ordersStale: true }
+        : {}),
     };
 
     let changed = false;
