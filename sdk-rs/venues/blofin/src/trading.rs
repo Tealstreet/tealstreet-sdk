@@ -4624,8 +4624,8 @@ impl Blofin {
                         );
                         maybe_live |= unknown_row;
                         error = Some(format!("BloFin cancellation rejected: {}", row.reason()));
-                        // Only a definite refusal proves the order still rests.
-                        if !unknown_row {
+                        // Only a definite refusal in a consistent reply proves the order still rests.
+                        if !unknown_row && !unproven {
                             refused.push((target, row.reason()));
                         }
                     }

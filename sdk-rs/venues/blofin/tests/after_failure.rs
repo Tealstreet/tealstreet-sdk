@@ -471,6 +471,34 @@ fn a_put_back_still_goes_when_the_read_back_shows_its_leg_gone() {
     }
 }
 
+#[test]
+fn a_contradictory_cancel_reply_never_says_the_order_is_still_open() {
+    // TEAL-892: a reply that misses a row proves nothing, so its refused row does not either.
+    let mut h = setup(5);
+    let rows: Vec<_> = [91, 92].into_iter().map(|id| {
+        json!({"instId":"BTC-USDT","tpslId":id.to_string(),"side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"})
+    }).collect();
+    h.ws(&json!({"arg":{"channel":"orders-algo"},"data":rows}).to_string());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["91__take_profit".into(), "92__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"91","code":"102014","msg":"refused"}]}"#,
+    );
+    assert_eq!(writes(&h), ["cancel-tpsl"]);
+    assert_eq!(h.failures.len(), 1);
+    let error = &h.failures[0];
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    let told = format!("{} {:?}", error.message, error.elements);
+    assert!(!told.contains("still open"), "{told}");
+}
+
 fn seed_trigger(h: &mut Harness, reference: &str) {
     h.ws(&json!({"arg":{"channel":"orders-algo"},"data":[{
         "instId":"BTC-USDT","algoId":"500","orderType":"trigger","side":"buy",
