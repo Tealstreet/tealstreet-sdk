@@ -1742,11 +1742,13 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `{autoStopOwned: {holds}}`; the client merges it into its ownership record and saves it.
   A delivered policy's `owned` is merged into the box's record (the box's own later releases win,
   so a stale copy never revives a hold) and every side it holds that the box does not is held
-  again. What a copy may carry is bounded: 200 sides, 16 ids a side, and a time ahead of this
-  box's clock counts as now. A restored hold reconciles like any other, and also ends once its
+  again. What copies may carry is bounded: they never take the account past 200 held
+  sides, a side with over 16 ids is held without them, and a time ahead of this box's clock counts
+  as now. A restored hold reconciles like any other, and also ends once its
   write is past `WRITE_ANSWER` and an authoritative orders read shows no live protective stop of
   its symbol and side under any id, so an id-less one does not hold for ever. A hold of this box's
-  own that another box released ends the same way. A restored hold found resting claims its ids
+  own that another box released ends the same way, and is recorded held after that release until
+  then, so a saved copy keeps it. A restored hold found resting claims its ids
   as the resident's own only where the trader has not taken them (`disowned`) since it was held.
   An account whose last hold ended loses its release times with the registry entry, so a stale
   copy can hold a side again after a rebuild; that fails closed and ends as above.
@@ -1797,8 +1799,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   - queued writes fenced at native dispatch by account incarnation, since native
     `begin_disposal` still permits I/O, including the legacy owner-less writes of 11 venues
     (TEAL-874);
-  - clients saving `auto-stop-owned` into the ownership record, and the settings route keeping its
-    `held` and `unheld` maps (TEAL-875's client half; the box half is in place). Until then an
+  - clients saving `auto-stop-owned` into the ownership record, and the settings route
+    and SQL merge keeping its `holds` map (TEAL-918; the box half, TEAL-875, is in place). Until then an
     unknown placement's side is free again after a full **box restart**, and its stop may be sent
     a second time;
   - the resident's confirmed ownership kept across an **account rebuild** (TEAL-871): once the

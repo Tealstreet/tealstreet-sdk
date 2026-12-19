@@ -14,7 +14,8 @@ use super::{Unresolved, engine, side_key};
 
 /// Sides kept per account. Only released ones are ever dropped to keep to it.
 const MAX_SIDES: usize = 200;
-/// Bounds on what a client's copy may carry: anything longer is not a hold this box wrote.
+/// Bounds on the ids a client's copy may carry. A held side whose ids break them is held without
+/// ids: a stop split into many lots returns more, and its side must not read as free.
 const MAX_IDS: usize = 16;
 const MAX_TEXT: usize = 128;
 
@@ -82,22 +83,23 @@ fn parse_side(key: &str) -> Option<Side> {
 }
 
 /// A stored entry. A time ahead of `now` (a skewed or hostile copy) counts as now, so it can
-/// neither outlast `restored_gone` nor outrank every later write.
+/// neither outlast `restored_gone` nor outrank every later write. Ids over the bounds, or
+/// unreadable, read as none.
 fn parse_entry(value: &Value, now: f64) -> Option<Entry> {
     let at = value["at"].as_f64().filter(|at| at.is_finite())?;
     let held = value["held"].as_bool()?;
-    let ids = value["ids"].as_array()?;
-    if ids.len() > MAX_IDS {
-        return None;
-    }
-    let ids = ids
-        .iter()
+    let ids = value["ids"]
+        .as_array()
+        .filter(|ids| ids.len() <= MAX_IDS)
+        .into_iter()
+        .flatten()
         .map(|id| {
             id.as_str()
                 .filter(|id| id.len() <= MAX_TEXT)
                 .map(str::to_owned)
         })
-        .collect::<Option<BTreeSet<_>>>()?;
+        .collect::<Option<BTreeSet<_>>>()
+        .unwrap_or_default();
     Some(Entry {
         at: at.min(now),
         held,
@@ -193,12 +195,28 @@ impl HeldSides {
             }
             if let Some(own) = self.sides.get_mut(&key) {
                 if !entry.held {
-                    let held_at = known.map_or(entry.at, |known| known.at);
-                    own.restored.get_or_insert(held_at);
+                    own.restored
+                        .get_or_insert(known.map_or(entry.at, |known| known.at));
+                    // recorded past the release, or every saved copy would lose this hold to it
+                    let ids = own.ids.clone();
+                    let at = entry.at + 1.0;
+                    self.record.insert(
+                        side,
+                        Entry {
+                            at,
+                            held: true,
+                            ids,
+                        },
+                    );
+                    self.changes += 1;
                 }
                 continue;
             }
             if entry.held {
+                // the cap is the account's, not one copy's: held sides are never dropped later
+                if self.sides.len() >= MAX_SIDES {
+                    continue;
+                }
                 idless |= entry.ids.is_empty();
                 self.sides.insert(
                     key,
@@ -371,6 +389,10 @@ mod tests {
         );
         let restored = restarted(&sides.record("main").unwrap());
         assert_eq!(restored.len(), 1, "nor its record");
+        // storage keeps the later of the two, so the hold must be the later one
+        let mut storage = restarted(&copy(json!({ "at": NOW, "held": false, "ids": [] })));
+        storage.restore(&sides.record("main").unwrap(), "main", NOW + 1.0);
+        assert_eq!(storage.len(), 1, "a saved copy keeps the hold");
     }
 
     // a copy dated ahead counts as now: it cannot outlast the answer bound or outrank the box
@@ -401,14 +423,43 @@ mod tests {
             json!(1),
             json!({ "at": "1", "held": true, "ids": [] }),
             json!({ "at": 1, "held": "yes", "ids": [] }),
-            json!({ "at": 1, "held": true }),
-            json!({ "at": 1, "held": true, "ids": [1] }),
-            json!({ "at": 1, "held": true, "ids": ["x".repeat(MAX_TEXT + 1)] }),
-            json!({ "at": 1, "held": true, "ids": vec!["x"; MAX_IDS + 1] }),
         ] {
             assert!(restarted(&copy(bad.clone())).is_empty(), "{bad}");
         }
         assert_eq!(restarted(&copy(entry)).len(), 1, "control");
+    }
+
+    // a stop split into many lots returns more ids than a copy may carry: its side stays held
+    #[test]
+    fn a_hold_whose_ids_break_the_bounds_is_restored_without_them() {
+        let lots: Vec<String> = (0..=MAX_IDS).map(|n| n.to_string()).collect();
+        let lots: Vec<&str> = lots.iter().map(String::as_str).collect();
+        let mut sides = HeldSides::default();
+        held(&mut sides, "BTCUSDT", &lots, 1.0);
+        let mut records = vec![sides.record("main").unwrap()];
+        for ids in [json!(null), json!([1]), json!(["x".repeat(MAX_TEXT + 1)])] {
+            records.push(copy(json!({ "at": 1, "held": true, "ids": ids })));
+        }
+        for record in records {
+            let restored = restarted(&record);
+            assert_eq!(restored.len(), 1, "{record}");
+            assert!(restored[&side_key("BTCUSDT", SELL)].ids.is_empty());
+        }
+    }
+
+    // many small copies cannot add up past the cap, and the box's own placements still hold
+    #[test]
+    fn repeated_copies_never_hold_more_sides_than_the_cap() {
+        let mut sides = HeldSides::default();
+        for n in 0..(2 * MAX_SIDES) {
+            let key = json!([format!("S{n}"), "sell"]).to_string();
+            let entry = json!({ "at": n, "held": true, "ids": [] });
+            sides.restore(&json!({ "holds": { "main": { key: entry } } }), "main", NOW);
+        }
+        assert_eq!((sides.len(), sides.record.len()), (MAX_SIDES, MAX_SIDES));
+        held(&mut sides, "OWN", &["1"], NOW);
+        assert!(sides.contains_key(&side_key("OWN", SELL)));
+        assert!(sides.record.contains_key(&("OWN".to_owned(), "sell")));
     }
 
     #[test]
