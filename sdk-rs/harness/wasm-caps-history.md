@@ -5525,3 +5525,33 @@ is unchanged. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
 | module | measured B | cap before | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: |
 | combined | 19917452 | 19914752 | 19928064 | 10612 |
+
+## 2026-12-19 — TEAL-922 break-even replacement after a failed cancel (#4444)
+
+Commit `c1ea017179` measured by its own CI family artifacts (run 50497859345) against master
+`71b006e917` (run 50493942330). Every family grows by 2,919 to 4,792 B, most by about 3,490 B.
+The growth is in the shared exec crate: the record of an unconfirmed cancel, the message naming
+the old stops still open, the combined outcome of two failures, and the pre-cancel preparation
+check. Nine families had less reserve left than that. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Families still under their caps are unchanged.
+
+| module | master B | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| bingx | 2606313 | 2609811 | 2609152 | 2620416 | 10605 | `53d753100df6c477003ec33fdf1bfaccc8290a7ae7af22327cf17719d7f267ac` |
+| bitunix | 2320410 | 2323906 | 2321408 | 2334720 | 10814 | `caf9a78981c6631b11d19c14c8394659cd98cfe008b06ea6690095bebb4fd5de` |
+| grvt | 2392907 | 2396392 | 2393088 | 2407424 | 11032 | `df44b52a981a3aecf31afa029c20135ae324271b9a930cef4ffa670d5114a709` |
+| kucoinspot | 2866386 | 2871178 | 2869248 | 2881536 | 10358 | `a368dc1b5126ad75d60237155b3824d90261b33071ccc704b2fe98b104803969` |
+| okx | 2401628 | 2405112 | 2403328 | 2415616 | 10504 | `10fe8343ff315221b208b43f3a0c872bfd22d0b8614c170062eb7a2cf32a80ae` |
+| paradex | 2585521 | 2589023 | 2588672 | 2599936 | 10913 | `332a79046f264be51fb7d16fac6e00232318962301f9e271972b1f58d5cc0cec` |
+| phemex | 2423695 | 2427101 | 2423808 | 2438144 | 11043 | `7f2ae7bb8c97317563cecf39d43e76e6826e2f07bca827594afd11b485a94d74` |
+| polymarket | 1896289 | 1899775 | 1896448 | 1910784 | 11009 | `69dc1b8ab55e41379a50601aed642682a279ee07c0cc33046bc4429be75ac86a` |
+| woo | 3136221 | 3140975 | 3138560 | 3151872 | 10897 | `a58b19966559736d8024a43e3de1a840de8d6262823c0acc0740281f5b42dcf0` |
+
+The review follow-up adds the unknown-outcome wording and keeps the venue details of a failed
+call. Bitget and Coinbase had 669 B and 755 B left at `c1ea017179`, too little for it, so they are
+raised from the same measurements.
+
+| module | master B | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| bitget | 3156019 | 3159395 | 3160064 | 3170304 | 10909 | `4a03a171091a37a57b32d997f2edc81f60a54aa0613e588032eec5258f6b95c2` |
+| coinbase | 2604907 | 2608397 | 2609152 | 2619392 | 10995 | `f9c05f28d373eb8480e7a0ed6c06abc2acddbd60457d824c1667610e4b7cf494` |
