@@ -790,6 +790,11 @@ impl Backpack {
 }
 
 impl Venue for Backpack {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Backpack")
     }

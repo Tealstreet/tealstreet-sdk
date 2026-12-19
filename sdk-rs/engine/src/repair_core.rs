@@ -245,6 +245,10 @@ impl<P> Cx<'_, P> {
         let Owner::Command { id: command, .. } = preflight.owner() else {
             return Err(RepairRefusal::Invalid);
         };
+        // its `Owner::Repair` writes would outlive the command's host authority (TEAL-872)
+        if self.io.core.fences_command_writes {
+            return Err(RepairRefusal::Invalid);
+        }
         if !self.io.entry_bound(command) {
             return Err(RepairRefusal::NotInEntry);
         }

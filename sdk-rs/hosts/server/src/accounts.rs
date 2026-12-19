@@ -5138,6 +5138,9 @@ pub mod testing {
         pub ticker: bool,
     }
     impl safe_cex_engine::Venue for HeldLoad {
+        fn fences_command_writes() -> bool {
+            true
+        }
         type Pending = ();
         fn start(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>) {
             if let Some(delay) = self.load_after_ms {

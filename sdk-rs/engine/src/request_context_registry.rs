@@ -251,6 +251,19 @@ pub(super) enum CancelAuthority {
     Plan(Plan),
 }
 
+/// A host send authority and the command entry generation it bound to (None: not yet).
+#[cfg(not(target_arch = "wasm32"))]
+struct BoundAuthority {
+    authority: super::CommandAuthority,
+    generation: Option<u64>,
+}
+
+/// The host authority guards a send holds (TEAL-872); nothing on wasm.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type SendGuards = Vec<super::AuthorityGuard>;
+#[cfg(target_arch = "wasm32")]
+pub(super) type SendGuards = ();
+
 #[derive(Default)]
 pub(super) struct ContextRegistry {
     issuer: std::sync::Arc<()>,
@@ -264,6 +277,11 @@ pub(super) struct ContextRegistry {
     keyless_scan_visits: std::cell::Cell<usize>,
     contexts: crate::IdMap<u64, Context>,
     commands: std::collections::HashMap<CommandId, CommandOwner>,
+    /// Host send authorities by command (`Engine::set_command_authority`), each bound to the
+    /// generation of the command entry its command created. Boxed so the engine keeps its size:
+    /// debug builds hold many engines at once in one venue-dispatch stack frame (TEAL-872).
+    #[cfg(not(target_arch = "wasm32"))]
+    authorities: Box<std::collections::HashMap<CommandId, BoundAuthority>>,
     sessions: session::Sessions,
     /// (leg, Session generation) for each Bearer-bound leg; same-leg retries
     /// and resends inherit it. Leg identities are never reused. Bounded by
@@ -405,6 +423,8 @@ impl ContextRegistry {
                 || old.deliveries > 0
                 || old.waits > 0
         });
+        // an authority outlives its pruned entry: the host command is the same until the host
+        // clears it, and its next entry rebinds it (`bind_authority`)
         #[cfg(feature = "order-locks")]
         self.forget_dead_read_marks();
     }
@@ -413,6 +433,11 @@ impl ContextRegistry {
     }
 
     pub(super) fn prepare_command_entry(&mut self, command: CommandId, now: f64) -> bool {
+        // a bound authority is still its command's, whether that entry is pruned or stale: a
+        // fresh command reusing the id never takes it over, nor retires it (Claude r4 1)
+        if self.holds_bound_authority(command) {
+            return false;
+        }
         let Some(owner) = self.commands.get(&command) else {
             return true;
         };
@@ -426,11 +451,14 @@ impl ContextRegistry {
         {
             return false;
         }
+        let generation = owner.generation;
         let old = Owner::Command {
             id: command,
-            generation: owner.generation,
+            generation,
         };
         self.commands.remove(&command);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retire_authority(command, generation);
         self.contexts.retain(|_, context| context.owner() != old);
         self.forget_read_mark(old);
         true
@@ -780,6 +808,8 @@ impl ContextRegistry {
                     credentialed: context.credential().is_some(),
                     inherited_uncertain: false,
                 });
+            #[cfg(not(target_arch = "wasm32"))]
+            self.bind_authority(id, generation);
         }
         self.contexts.insert(identity, context.clone());
         Ok(context)
@@ -942,9 +972,141 @@ impl ContextRegistry {
     /// physical send only. Delivery, streaming and write facts of an attempt
     /// sent earlier use plain `validate`, so its outcome stays recordable.
     pub(super) fn validate_send(&self, context: &Context, now: f64) -> Result<(), Error> {
+        self.validate_send_guarded(context, now).map(|_| ())
+    }
+
+    /// `validate_send`, keeping the host's authority guards (TEAL-872): the caller holds them
+    /// across the commitment it checks for, so no revocation lands between check and use.
+    pub(super) fn validate_send_guarded(
+        &self,
+        context: &Context,
+        now: f64,
+    ) -> Result<SendGuards, Error> {
         self.validate(context, now)?;
         self.validate_independent_deadline(context.owner(), now)?;
-        self.egress_live(context)
+        #[cfg(not(target_arch = "wasm32"))]
+        let guards = self.authorize(context.owner())?;
+        #[cfg(target_arch = "wasm32")]
+        let guards = ();
+        self.egress_live(context)?;
+        Ok(guards)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_authority(
+        &mut self,
+        command: CommandId,
+        authority: super::CommandAuthority,
+        now: f64,
+    ) -> bool {
+        if self.authorities.contains_key(&command) || self.command_live(command, now) {
+            return false;
+        }
+        self.authorities.insert(
+            command,
+            BoundAuthority {
+                authority,
+                generation: None,
+            },
+        );
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn clear_authority(&mut self, command: CommandId) {
+        self.authorities.remove(&command);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn clear_authorities(&mut self) {
+        self.authorities.clear();
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+    pub(super) fn has_authority(&self, command: CommandId) -> bool {
+        self.authorities.contains_key(&command)
+    }
+
+    /// `command`'s authority, bound to the entry `generation` its handling created, or rebound
+    /// to it when the entry it was bound to was pruned: an expired entry's command is still the
+    /// host's same pending command, and still fenced by it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn bind_authority(&mut self, command: CommandId, generation: u64) {
+        let commands = &self.commands;
+        if let Some(bound) = self.authorities.get_mut(&command)
+            && bound.generation.is_none_or(|old| {
+                commands
+                    .get(&command)
+                    .is_none_or(|live| live.generation != old)
+            })
+        {
+            bound.generation = Some(generation);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn holds_bound_authority(&self, _: CommandId) -> bool {
+        false
+    }
+
+    /// Whether `command`'s authority is bound to an entry already: a fresh command under that id
+    /// would take over the authority of one its host has not cleared (a pruned entry keeps it).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn holds_bound_authority(&self, command: CommandId) -> bool {
+        self.authorities
+            .get(&command)
+            .is_some_and(|bound| bound.generation.is_some())
+    }
+
+    /// Drops `command`'s authority if it is bound to the entry `generation` that retired or was
+    /// replaced by a new command under the same id. Only that command's: another command's
+    /// pruned entry keeps its own (see `bind_authority`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn retire_authority(&mut self, command: CommandId, generation: u64) {
+        if self
+            .authorities
+            .get(&command)
+            .is_some_and(|bound| bound.generation == Some(generation))
+        {
+            self.authorities.remove(&command);
+        }
+    }
+
+    /// The authority a command joining an execution keeps there until it retires.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn command_authority(&self, command: CommandId) -> Option<super::CommandAuthority> {
+        self.authorities
+            .get(&command)
+            .map(|bound| bound.authority.clone())
+    }
+
+    /// One guard of the host's send authority for `owner`: its command's, or for a physical
+    /// execution every constituent command's, since each one's write rides in the shared request.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn authorize(&self, owner: Owner) -> Result<SendGuards, Error> {
+        let mut guards = Vec::new();
+        let mut take = |authority: &super::CommandAuthority| {
+            authority()
+                .map(|guard| guards.push(guard))
+                .ok_or(Error::Revoked)
+        };
+        match owner {
+            Owner::Command { id, generation } => {
+                if let Some(bound) = self.authorities.get(&id) {
+                    if bound.generation.is_some_and(|bound| bound != generation) {
+                        return Err(Error::Revoked);
+                    }
+                    take(&bound.authority)?;
+                }
+            }
+            Owner::Execution { .. } => {
+                for authority in self.execution_authorities(owner) {
+                    take(&authority)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(guards)
     }
 
     /// The session-egress retirement fence alone.
@@ -1733,7 +1895,10 @@ impl ContextRegistry {
             }
         }
         self.forget_observer(command);
-        if let Some(owner) = self.commands.remove(&command) {
+        let removed = self.commands.remove(&command);
+        if let Some(owner) = removed {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.retire_authority(command, owner.generation);
             let retired = Owner::Command {
                 id: command,
                 generation: owner.generation,
