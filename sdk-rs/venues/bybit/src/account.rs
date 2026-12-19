@@ -3914,6 +3914,12 @@ impl BybitLinear {
             &unproven,
         );
         if let Some(refused) = committed {
+            // Rows of a market that changed meanwhile were dropped, and nothing else lists them
+            // again: the tick retries, and the markets this read admitted stay proved.
+            if !refused.is_empty() {
+                self.account.orders_stale = true;
+                self.account.orders_stale_unproven.get_or_insert_default();
+            }
             let refused_id = |id: &String| {
                 route_symbols
                     .get(id)
