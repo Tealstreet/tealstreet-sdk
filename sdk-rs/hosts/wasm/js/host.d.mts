@@ -616,6 +616,10 @@ export interface WasmEngineLike {
   algoDispose?(now: number, wall: number, reason?: string): string;
   algoStopAll?(now: number, wall: number, reason?: string): string;
   algoRunning?(): boolean;
+  /** `algos` builds: enforced risk on this account (TEAL-836). JSON of {@link EnforcedRiskOpeningRequest} → {@link EnforcedRiskOpeningAnswer}. */
+  enforcedRiskOpening?(requestJson: string): string;
+  /** `algos` builds: JSON of {@link EnforcedRiskAutoStopRequest} → {@link EnforcedRiskAutoStopAnswer}. */
+  enforcedRiskAutoStop?(requestJson: string): string;
   /** A `frameFed` engine's ingest of one data-source frame; returns actions JSON. */
   applyFrame?(frame: Uint8Array, snapshot: boolean, now: number): string;
   /** A `frameFed` engine's data-source clock minus the host's, in ms. */
@@ -747,3 +751,86 @@ export function socketMessages(onMessage: (text: string) => void, onError: (erro
 
 /** Preserve binary application frames when explicitly requested by the venue. */
 export function socketMessages(onMessage: (data: string | Uint8Array) => void, onError: (error: unknown) => void, binary: boolean | undefined): (data: string | Blob | ArrayBuffer | ArrayBufferView) => void;
+
+/**
+ * Enforced risk on the engine's own account (TEAL-836): `safe_cex_enforced_risk::host::account`.
+ * The policy reads the account through the algos' port; the host passes only its synced
+ * `trade.*` settings values. Nested decision and budget shapes are script-api-core's
+ * `EnforcedRiskOutcome`/`EnforcedRiskCandidate`; a non-finite number arrives as `null`.
+ */
+export type EnforcedRiskPolicyRecord = {
+  /** `trade.enforcedRiskMode`. */
+  mode?: unknown;
+  /** `trade.enforcedRiskPlannedStops`. */
+  plannedStops?: Record<string, Record<string, { long?: number; short?: number }>>;
+  /** `trade.enforcedRiskAutoStopFrozen`. */
+  frozen?: unknown;
+  /** `trade.enforcedRiskAutoStopExcluded`. */
+  excluded?: unknown;
+  /** `trade.enforcedRiskAutoStopOwned`. */
+  owned?: unknown;
+};
+export type EnforcedRiskLegWire = { price: number; nativeSize: number; marketFilled: boolean; trigger?: number };
+export type EnforcedRiskCandidateWire = {
+  side: 'buy' | 'sell';
+  legs: EnforcedRiskLegWire[];
+  reduceOnly?: boolean;
+  closesPosition?: boolean;
+  positionSide?: 'long' | 'short';
+  attachedStop?: number;
+};
+/** A translatable message: `key` is the `trade.json` key, `text` its English default. */
+export type EnforcedRiskRuntimeMessage = { key: string; params: Record<string, unknown>; text: string };
+export type EnforcedRiskOutcomeWire =
+  | { send: true; nativeSize: number; capped: boolean; decision: Record<string, unknown>; sends: Record<string, unknown>[] }
+  | { send: false; decision: Record<string, unknown>; message: string; messageInfo?: Record<string, unknown> };
+export type EnforcedRiskAutoStopReason = 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation';
+export type EnforcedRiskOpeningRequest = {
+  account: string;
+  symbol: string;
+  policy: EnforcedRiskPolicyRecord;
+  candidate: EnforcedRiskCandidateWire;
+  gateMode: 'cap' | 'refuse';
+  preview?: boolean;
+  /** Epoch ms. */
+  now: number;
+};
+export type EnforcedRiskOpeningAnswer =
+  | { kind: 'noMarket' }
+  | { kind: 'refuse'; reason: EnforcedRiskAutoStopReason | 'stopLimit'; message: EnforcedRiskRuntimeMessage }
+  | {
+    kind: 'decision';
+    outcome: EnforcedRiskOutcomeWire;
+    worded: EnforcedRiskRuntimeMessage | null;
+    /** The admitted candidate: Auto SL's legs and attached stop as sent. */
+    candidate: EnforcedRiskCandidateWire;
+    autoStop: {
+      price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean;
+      legs: EnforcedRiskLegWire[]; requestedSize: number; sentSize: number; minStopDistancePct?: number;
+    } | null;
+    autoSized: boolean;
+  };
+export type EnforcedRiskAutoStopRequest = {
+  account: string;
+  symbol: string;
+  side: 'long' | 'short';
+  policy: EnforcedRiskPolicyRecord;
+  /** Epoch ms. */
+  now: number;
+};
+export type EnforcedRiskAutoStopResult =
+  | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }
+  | { kind: 'none'; reason: EnforcedRiskAutoStopReason; minStopDistancePct?: number }
+  | { kind: 'refused'; price: number; reason: string; minStopDistancePct?: number };
+export type EnforcedRiskAutoStopAnswer =
+  | { kind: 'noMarket' }
+  | { kind: 'notPlanned' }
+  | {
+    kind: 'plan';
+    result: EnforcedRiskAutoStopResult;
+    /** Whether the side holds a position; null while positions are not loaded. */
+    open: boolean | null;
+    wholeStopId: string | null;
+    /** The frozen max loss record after this plan, for `trade.enforcedRiskAutoStopFrozen`. */
+    frozen: unknown;
+  };

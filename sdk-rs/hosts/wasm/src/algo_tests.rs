@@ -790,3 +790,45 @@ fn a_requote_cancel_retried_through_an_outage_ends_with_the_fill() {
         "{seen:?}"
     );
 }
+
+/// TEAL-836: the policy reads the account through the algos' port, the same before and after the
+/// algos start (a projection of the engine store, then the running port's own store).
+#[test]
+fn enforced_risk_reads_the_account_through_the_algo_port() {
+    let (mut engine, _, _) = engine_on("bybit");
+    let opening = |symbol: &str| {
+        serde_json::json!({
+            "account": "acct", "symbol": symbol, "policy": {"mode": {"enabled": false}},
+            "candidate": {"side": "buy", "legs": [{"price": 100.25, "nativeSize": 1, "marketFilled": true}]},
+            "gateMode": "refuse", "now": WALL,
+        })
+        .to_string()
+    };
+    let answer = |engine: &WasmEngine, symbol: &str| -> Value {
+        serde_json::from_str(&engine.enforced_risk_opening(&opening(symbol)).unwrap()).unwrap()
+    };
+    let before = answer(&engine, "BTCUSDT");
+    assert_eq!(before["kind"], "decision", "{before}");
+    assert_eq!(before["outcome"]["send"], true, "{before}");
+    assert_eq!(answer(&engine, "ETHUSDT")["kind"], "noMarket");
+    engine.algo_start("acct", 0.0, WALL).unwrap();
+    assert_eq!(answer(&engine, "BTCUSDT"), before);
+    // a frame the running port has not taken yet is already read
+    engine.ws_message(1.0, "ticker 101", 1200.0).unwrap();
+    let bid = engine
+        .algos
+        .read_store(&*engine.inner, |store| store.tickers["BTCUSDT"].bid);
+    assert_eq!(bid, Some(101.0));
+
+    let auto_stop = serde_json::json!({
+        "account": "acct", "symbol": "BTCUSDT", "side": "long",
+        "policy": {"mode": {"enabled": false}}, "now": WALL,
+    });
+    let planned: Value = serde_json::from_str(
+        &engine
+            .enforced_risk_auto_stop(&auto_stop.to_string())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(planned["kind"], "notPlanned", "{planned}");
+}

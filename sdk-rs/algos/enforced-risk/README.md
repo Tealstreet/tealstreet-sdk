@@ -6,8 +6,13 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
 policy book from an `AlgoStore`). The hosted server links it for the DELEGATED
 resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md`
-"Resident Auto SL"). Wiring it into the venue wasm and deleting the TypeScript
-happen in later TEAL-657 rows.
+"Resident Auto SL"). Every venue family's wasm links it with the algos
+(TEAL-836): `host/account.rs` decides an opening and prices a side's Auto SL on
+the store the algos' port reads, through the same `read_trade` and
+`cli_gate::read_store_book` the CLI gate and the resident use, and the engine
+exports them as `enforcedRiskOpening` and `enforcedRiskAutoStop`
+(`hosts/wasm/js/host.d.mts`). Switching web and mobile to them, and deleting the
+TypeScript, happen in later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                      |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |

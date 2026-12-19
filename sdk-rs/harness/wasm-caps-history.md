@@ -7,6 +7,50 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-18 — #4421 raises every family cap and the combined cap
+
+Every venue family links `safe-cex-enforced-risk` with the algos (TEAL-836, TEAL-657 row 3b): the
+`algos` feature carries the crate, and the engine exports `enforcedRiskOpening` and
+`enforcedRiskAutoStop`, which decide on the algos' port store. The growth is the crate's policy core
+(gate, budgets, Auto SL search, the maintainer's `plan_side`) and the safe-cex-num sizing it calls;
+ICU collation stays unlinked. KuCoin Spot and WOO, which keep speed defaults, grow most. At head
+`398701745dd9046286f516a26c632a14aae29d0c`, run [50234195947](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50234195947)
+measured each module below: each family in its `Rust / wasm family (<family>)` job, the combined
+module in `Rust / replay combined consumers` (job 154931862403). Rule 17 adds 10240 B of reserve and
+rounds up to the next KiB.
+
+| module | job | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 154931862403 | 20532067 | 19856384 | 20542464 |
+| apexomni | 154931862996 | 2879074 | 2381824 | 2889728 |
+| asterdex | 154931862999 | 3120035 | 2583552 | 3130368 |
+| backpack | 154931862932 | 2944624 | 2411520 | 2955264 |
+| binance | 154931863074 | 3283652 | 2743296 | 3294208 |
+| bingx | 154931863062 | 3139511 | 2609152 | 3149824 |
+| bitget | 154931862985 | 3704125 | 3160064 | 3715072 |
+| bitrue | 154931863007 | 2701413 | 2178048 | 2712576 |
+| bitunix | 154931863018 | 2830969 | 2283520 | 2841600 |
+| blofin | 154931863052 | 2910098 | 2375680 | 2920448 |
+| bybit | 154931863017 | 3485315 | 2955264 | 3495936 |
+| coinbase | 154931863031 | 3147887 | 2609152 | 3159040 |
+| cryptocom | 154931863077 | 2614927 | 2082816 | 2625536 |
+| derive | 154931863142 | 2729422 | 2188288 | 2740224 |
+| grvt | 154931863118 | 2939249 | 2393088 | 2950144 |
+| hyperliquid | 154931863101 | 3181026 | 2658304 | 3191808 |
+| kraken | 154931863127 | 3096629 | 2555904 | 3107840 |
+| kucoin | 154931863143 | 2677158 | 2152448 | 2688000 |
+| kucoinspot | 154931863240 | 3606101 | 2869248 | 3616768 |
+| lighter | 154931863105 | 3098156 | 2592768 | 3108864 |
+| mexc | 154931863254 | 2762611 | 2234368 | 2772992 |
+| okx | 154931863185 | 2933742 | 2403328 | 2944000 |
+| orderly | 154931863157 | 2567949 | 2034688 | 2578432 |
+| paradex | 154931863128 | 3079723 | 2588672 | 3090432 |
+| phemex | 154931863163 | 2975262 | 2423808 | 2985984 |
+| polymarket | 154931863229 | 2454232 | 1896448 | 2464768 |
+| txflow | 154931863262 | 2951088 | 2422784 | 2961408 |
+| weex | 154931863239 | 2805851 | 2298880 | 2817024 |
+| woo | 154931863098 | 3875746 | 3138560 | 3886080 |
+
 ## 2026-12-18 — #4391 raises the combined ceiling after merging master `b8a3960`
 
 At merge head `d4f81da631c98b59539af8f63e699d364a461ab8`, both optimized targets in

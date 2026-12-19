@@ -563,6 +563,28 @@ impl AlgoHost {
         self.running.is_some()
     }
 
+    /// The account as the algos' port reads it, projected fresh from the engine store: the port
+    /// itself catches up only when algo work runs, so it can be behind a frame the engine took.
+    /// `None` for an engine without a store.
+    pub(crate) fn read_store<R>(
+        &self,
+        engine: &dyn AnyEngine,
+        read: impl FnOnce(&AlgoStore) -> R,
+    ) -> Option<R> {
+        let store = engine.store()?;
+        let mut projected = AlgoStore {
+            venue: self.venue.clone(),
+            ..AlgoStore::default()
+        };
+        projection::apply(
+            &mut projected,
+            projection::project(store, &|market, kind| engine.order_minimum(market, kind)),
+            Vec::new(),
+            false,
+        );
+        Some(read(&projected))
+    }
+
     /// Runs algo work, then drops algos whose shutdown has finished.
     fn run(&mut self, engine: &mut dyn AnyEngine, now_ms: f64, wall_ms: f64) -> String {
         let Some(algos) = &mut self.running else {
