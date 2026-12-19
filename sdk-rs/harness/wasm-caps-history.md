@@ -7,6 +7,23 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-19 — #4421 raises the combined and Bitunix ceilings after merging master `988b9151`
+
+The merge at `f5a410cd2edca76b1fb64031a04249dfabe94fe6` adds master's Bitunix growth (#4391) and the
+other master changes since `647c0b2` to this PR's enforced-risk link. Run
+[50418767635](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50418767635) measured the
+sealed merge ref `47583401babd1bffce28d6999347d5e92202a25a`: combined in `Rust / replay combined
+consumers` (job 155564164691) and `Rust / combined consumers` (job 155564164823), SHA-256
+`9f2468f7020cce8dc534be04fb6a5eba744f83594e5dbbf3baf1cf6901889802`; Bitunix web, Node and replay in
+`Rust / wasm family (bitunix)` (job 155564165494), SHA-256
+`5a30c7e9be3dbe21d993f5de01345ee553507f94b6e59c08ea1aa125e0a3d700`, raised by `update-wasm-caps.mjs`.
+Rule 17 adds 10240 B of reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20576006 | 20542464 | 20586496 |
+| bitunix | 2871620 | 2841600 | 2882560 |
+
 ## 2026-12-18 — #4421 raises every family cap and the combined cap
 
 Every venue family links `safe-cex-enforced-risk` with the algos (TEAL-836, TEAL-657 row 3b): the
