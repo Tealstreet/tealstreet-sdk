@@ -23,6 +23,15 @@ struct ControlHeader<'a> {
     ret_msg: Option<std::borrow::Cow<'a, str>>,
     #[serde(default, borrow)]
     contents: Option<&'a serde_json::value::RawValue>,
+    /// ApeX answers a request by echoing it here, with no top-level `op`.
+    #[serde(default, borrow)]
+    request: Option<RequestHeader<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RequestHeader<'a> {
+    #[serde(default, borrow)]
+    op: Option<std::borrow::Cow<'a, str>>,
 }
 
 fn policy(private: bool) -> FeedPolicy {
@@ -153,7 +162,19 @@ impl ApexOmni {
         let Ok(message) = serde_json::from_str::<ControlHeader<'_>>(text) else {
             return Control::Other;
         };
+        self.refusal.take();
+        let echoed_login = message.success == Some(false)
+            && message
+                .request
+                .as_ref()
+                .is_some_and(|request| request.op.as_deref() == Some("login"));
+        let refusal = if message.op.as_deref() == Some("login") || echoed_login {
+            LoginRefusal::LoginRefused
+        } else {
+            LoginRefusal::NotLoggedIn
+        };
         if message.op.as_deref() == Some("login")
+            || echoed_login
             || (!authenticated
                 && message.success == Some(false)
                 && documented_login_refusal(
@@ -163,10 +184,14 @@ impl ApexOmni {
         {
             return match message.success {
                 Some(true) => Control::Auth(AuthEvidence::Accepted),
-                Some(false) => Control::Auth(AuthEvidence::Rejected(VenueError::new(format!(
-                    "ApeX private socket rejected request: {}",
-                    message.ret_msg.as_deref().unwrap_or("")
-                )))),
+                Some(false) => {
+                    self.refusal.set(Some(refusal));
+                    // Only `ret_msg`: the echoed request carries the key, passphrase and signature.
+                    Control::Auth(AuthEvidence::Rejected(VenueError::new(format!(
+                        "ApeX private socket rejected request: {}",
+                        message.ret_msg.as_deref().unwrap_or("")
+                    ))))
+                }
                 None => Control::Other,
             };
         }
@@ -234,8 +259,13 @@ impl ApexOmni {
                 LifecycleEvent::Reconnect(_) => self.connect_private(cx)?,
                 LifecycleEvent::AuthFailure { evidence, .. } => {
                     self.proof.borrow_mut().take();
+                    let refusal = self.refusal.take();
                     if let AuthEvidence::Rejected(error) = evidence {
-                        cx.notice(Level::Warn, code::AUTH_REJECTED, error.message);
+                        // No `kind`: neither reading proves the key itself was refused.
+                        let fields = refusal
+                            .map(|refusal| vec![("authRefusal", refusal.as_str().into())])
+                            .unwrap_or_default();
+                        cx.event(Level::Warn, code::AUTH_REJECTED, error.message, fields);
                     }
                 }
                 LifecycleEvent::InterestsRefused { error, .. } => return Err(error),
@@ -358,7 +388,29 @@ fn encode_public_batches(
     Ok(())
 }
 
+/// How ApeX refused a private login, read only from closed request shapes (probed live,
+/// 2026-12-16, TEAL-802). Telemetry carries this word, never the venue's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoginRefusal {
+    /// The reply to the login itself (`request.op` "login", "Auth not allowed"). ApeX gives
+    /// these words for a wrong key, passphrase or signature and a skewed clock alike.
+    LoginRefused,
+    /// A request refused for want of a login ("login authority err", which the subscribe
+    /// sent beside the login draws), with no refusal of the login itself seen first.
+    NotLoggedIn,
+}
+
+impl LoginRefusal {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::LoginRefused => "loginRefused",
+            Self::NotLoggedIn => "notLoggedIn",
+        }
+    }
+}
+
 /// ApeX documents the login refusal as `{"success":false,"ret_msg":"login authority err"}`, with no op.
+/// Live, that is the reply to a subscribe sent before a login was accepted.
 pub(crate) fn documented_login_refusal(op: &str, ret_msg: &str) -> bool {
     let text = ret_msg.to_ascii_lowercase();
     op.is_empty() && (text.contains("login") || text.contains("authority"))

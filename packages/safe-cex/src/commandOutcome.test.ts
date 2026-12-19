@@ -50,6 +50,17 @@ describe('command outcome serialization', () => {
     expect(exchangeErrorTags({ authRefusal: 'API key is invalid.' })).toEqual({});
   });
 
+  // TEALSTREET-NEXT-FAY: ApeX Omni's code-less socket auth refusals carry a reading and no kind.
+  it('tags ApeX login refusals without classifying the key', () => {
+    for (const authRefusal of ['loginRefused', 'notLoggedIn']) {
+      const event = { code: 'auth.rejected', fields: { authRefusal } };
+      expect(engineEventClassified(event)).toEqual({ authRefusal });
+      expect(exchangeErrorTags(engineEventClassified(event))).toEqual({ auth_refusal: authRefusal });
+    }
+    expect(classifiedError({ authRefusal: 'Auth not allowed' })).toBeUndefined();
+    expect(classifiedError({ authRefusal: 'login authority err' })).toBeUndefined();
+  });
+
   it('preserves reporting state through the shared worker and CLI allowlist', () => {
     const original = new Error('reported');
     markErrorReported(original);
