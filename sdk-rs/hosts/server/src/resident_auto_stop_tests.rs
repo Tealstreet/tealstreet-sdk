@@ -1729,3 +1729,190 @@ async fn measure_the_idle_resident() {
         println!("{}", idle_cost(count, seconds, ticker_ms).await);
     }
 }
+
+// TEAL-871: only venues whose adapter keeps a caller id on one standalone stop get the tag, in the
+// minted form the auto stop namespace recognises; OKX and BloFin only on a sized stop.
+#[test]
+fn the_tag_goes_only_where_the_venue_keeps_it_on_a_stop() {
+    use safe_cex_enforced_risk::host::client_order_id::is_auto_stop_client_order_id;
+    for venue in ["bitget", "bitgetusdc", "bitgetinverse", "hyperliquid"] {
+        for amount in [0.0, 0.1] {
+            let tag = auto_stop_tag(venue, amount, 100.0);
+            assert!(is_auto_stop_client_order_id(tag.as_deref()), "{venue} {tag:?}");
+        }
+    }
+    for venue in ["okx", "okxdemo", "okxeu", "okxeudemo", "blofin"] {
+        let sized = auto_stop_tag(venue, 0.1, 100.0);
+        assert!(is_auto_stop_client_order_id(sized.as_deref()), "{venue}");
+        assert!(sized.unwrap().len() <= 32, "{venue}");
+        assert_eq!(auto_stop_tag(venue, 0.0, 100.0), None, "{venue}: a Full stop merges");
+    }
+    assert_eq!(auto_stop_tag("hyperliquid", 0.1, 100.0).unwrap().len(), 34);
+    assert_eq!(auto_stop_tag("bitget", 200.0, 100.0), None, "the venue would split it");
+    for venue in ["bybit", "binance", "hyrotrader", "kraken", "hyperliquidspot"] {
+        assert_eq!(auto_stop_tag(venue, 0.1, 100.0), None, "{venue}");
+    }
+    assert_ne!(auto_stop_tag("bitget", 0.1, 100.0), auto_stop_tag("bitget", 0.1, 100.0));
+}
+
+/// A resident on `venue` whose placements answer `answer`, its policy delivered.
+fn world_on(venue: &str, answer: Answer) -> World {
+    let mut world = world();
+    world.venue.store.borrow_mut().venue = venue.into();
+    *world.venue.answer.borrow_mut() = Some(answer);
+    world.resident.deliver(&delivery(1, true));
+    world
+}
+
+fn unknown_answer() -> Answer {
+    Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[])))
+}
+
+/// The resident's first placement resting under `id` with `status`, carrying `tag`.
+fn placed_row(world: &World, id: &str, tag: Option<String>, status: engine::OrderStatus) -> engine::Order {
+    let placed = &world.placed()[0];
+    let mut row = full_stop_at(id, placed.trigger_price.unwrap());
+    row.amount = placed.amount;
+    row.remaining = placed.amount;
+    row.client_order_id = tag;
+    row.status = status;
+    row
+}
+
+// TEAL-871: an unknown placement is tied to its order by its tag. A same-side stop without the
+// tag (the trader's) and an optimistic creating row with it end nothing; the venue's working row
+// with it ends the hold, and the resident then moves that stop as its own rather than placing a
+// second. The control for the tag being what ties them is Bybit, whose stop carries none.
+#[tokio::test]
+async fn an_unknown_placement_resolves_to_the_order_carrying_its_tag() {
+    use engine::OrderStatus::{Creating, Open};
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut tagged = world_on("bitget", unknown_answer());
+    tagged.resident.round(true).await;
+    let tag = tagged.placed()[0].client_order_id.clone();
+    assert!(tag.is_some(), "the placement carries the tag");
+
+    let trader = placed_row(&tagged, "trader-canary", None, Open);
+    let creating = placed_row(&tagged, "creating:x", tag.clone(), Creating);
+    tagged.venue.store.borrow_mut().orders = vec![trader.clone(), creating];
+    clock.0.set(1_200_000.0);
+    tagged.resident.round(true).await;
+    assert!(!tagged.resident.held().is_empty(), "neither row is its order");
+    assert_eq!(tagged.writes(), vec!["place"], "and nothing is written on that side");
+
+    tagged.venue.store.borrow_mut().orders = vec![trader, placed_row(&tagged, "v-9", tag, Open)];
+    clock.0.set(1_201_000.0);
+    tagged.resident.round(true).await;
+    assert!(tagged.resident.held().is_empty(), "its tagged row is working");
+    tagged.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+    clock.0.set(1_400_000.0);
+    tagged.resident.round(true).await;
+    let writes = tagged.writes();
+    assert!(
+        writes.len() > 1 && !writes[1..].contains(&"place"),
+        "its own stop moves, none is added ({writes:?})"
+    );
+    let touched_trader = tagged.venue.sent.borrow().iter().any(|command| match command {
+        Command::AmendOrder { id, .. } => id == "trader-canary",
+        Command::CancelOrders { ids, .. } => ids.iter().any(|id| id == "trader-canary"),
+        Command::CancelOrdersWithSymbols { orders, .. } => {
+            orders.iter().any(|order| order.id == "trader-canary")
+        }
+        _ => false,
+    });
+    assert!(!touched_trader, "the trader's stop is left alone");
+
+    let mut untagged = world_on("bybit", unknown_answer());
+    untagged.resident.round(true).await;
+    assert_eq!(untagged.placed()[0].client_order_id, None);
+    let row = placed_row(&untagged, "v-9", None, Open);
+    untagged.venue.store.borrow_mut().orders = vec![row];
+    clock.0.set(1_200_000.0);
+    untagged.resident.round(true).await;
+    assert!(!untagged.resident.held().is_empty(), "control: no tag, nothing ties it");
+    set_current(previous);
+}
+
+// TEAL-871: the uncertainty survives a feed resync. Orders unloaded, then reloaded without its
+// row, end nothing and place nothing: absence never proves it was not placed. The control is the
+// tagged row coming back after the resync, which ends the hold with still one placement.
+#[tokio::test]
+async fn a_resync_without_its_row_keeps_an_unknown_placement_held() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world_on("hyperliquid", unknown_answer());
+    world.resident.round(true).await;
+    let tag = world.placed()[0].client_order_id.clone();
+    let set_loaded = |world: &World, orders: bool| {
+        world.venue.store.borrow_mut().loaded.as_mut().unwrap().orders = orders;
+    };
+    world.venue.store.borrow_mut().orders.clear();
+    set_loaded(&world, false);
+    clock.0.set(1_200_000.0);
+    world.resident.round(true).await;
+    set_loaded(&world, true);
+    clock.0.set(1_400_000.0);
+    world.resident.round(true).await;
+    assert!(!world.resident.held().is_empty(), "absent after a resync is not unplaced");
+    assert_eq!(world.placed().len(), 1, "and it is never placed again");
+
+    let row = placed_row(&world, "v-9", tag, engine::OrderStatus::Open);
+    world.venue.store.borrow_mut().orders = vec![row];
+    clock.0.set(1_401_000.0);
+    world.resident.round(true).await;
+    assert!(world.resident.held().is_empty(), "control: its row came back");
+    assert_eq!(world.placed().len(), 1);
+    set_current(previous);
+}
+
+// TEAL-871: a tagged row that ended (cancelled) ends its hold, so the side is maintained again
+// and a new stop goes out. A cancelled row without the tag is not its order and ends nothing.
+#[tokio::test]
+async fn only_its_tagged_row_ending_frees_the_side() {
+    use engine::OrderStatus::Canceled;
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let ended = async |tagged: bool| {
+        clock.0.set(1_000_000.0);
+        let mut world = world_on("bitget", unknown_answer());
+        world.resident.round(true).await;
+        let tag = world.placed()[0].client_order_id.clone().filter(|_| tagged);
+        *world.venue.answer.borrow_mut() = None;
+        let row = placed_row(&world, "v-9", tag, Canceled);
+        world.venue.store.borrow_mut().orders = vec![row];
+        clock.0.set(1_200_000.0);
+        world.resident.round(true).await;
+        (world.resident.held().is_empty(), world.placed().len())
+    };
+    assert_eq!(ended(true).await, (true, 2), "its order was cancelled: placed afresh");
+    assert_eq!(ended(false).await, (false, 1), "another order's cancel ends nothing");
+    set_current(previous);
+}
+
+// TEAL-871: a tagged placement whose task is cut short is still found by its tag, so it is not
+// reported as an unresolved side; the untagged one is (the control).
+#[tokio::test(start_paused = true)]
+async fn a_tagged_write_cut_short_is_not_reported_unresolved() {
+    let reported = async |venue: &str| {
+        let mut world = world_on(venue, Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+        world.venue.silent.set(true);
+        let log = crate::state::log_capture::capture();
+        {
+            let round = world.resident.round(true);
+            tokio::pin!(round);
+            let waiting = tokio::time::timeout(Duration::from_secs(1), &mut round).await;
+            assert!(waiting.is_err(), "still waiting for its answer");
+        }
+        assert!(!world.resident.held().is_empty(), "{venue}: its side stays held");
+        log.finish()
+            .iter()
+            .filter(|line| line.contains("resident_auto_stop.unresolved"))
+            .count()
+    };
+    assert_eq!(reported("bitget").await, 0);
+    assert_eq!(reported("bybit").await, 1, "control: untagged");
+}
