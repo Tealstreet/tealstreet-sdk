@@ -110,10 +110,7 @@ export class BreakevenCommand extends TradingBaseCommand {
     // on purpose -- see the class comment.
     const existingStops = (exchange.store?.orders ?? []).filter(
       (order: Order) =>
-        isLive(order) &&
-        order.symbol === targetSymbol &&
-        order.type === OrderType.StopLoss &&
-        order.side === orderSide,
+        isLive(order) && order.symbol === targetSymbol && order.type === OrderType.StopLoss && order.side === orderSide,
     );
 
     // Same rule as `stop`: what the order IS depends on which side of the mark
@@ -127,6 +124,7 @@ export class BreakevenCommand extends TradingBaseCommand {
         : OrderType.StopLoss;
 
     // Prepared before the cancel: an order we would refuse ourselves must not cost the position its stops.
+    // It carries no size to go stale: amount 0 is the whole position, resolved when the order is sent.
     const replacement = prepareCliOrder(
       exchange,
       {
@@ -155,7 +153,7 @@ export class BreakevenCommand extends TradingBaseCommand {
         placeError,
       );
     }
-    if (placeError) throw cancels ? unprotected(replacement.symbol, placeError) : placeError;
+    if (placeError) throw cancels ? unprotected(targetSymbol, placeError) : placeError;
 
     const moved = price === base ? '' : ` (break-even ${base}, offset ${offsetArg})`;
     this.printSuccess(ctx, `Stop moved to ${price}${moved}`);
@@ -175,8 +173,7 @@ export class BreakevenCommand extends TradingBaseCommand {
 }
 
 // Some venues keep finished orders in the store; cancelling one can block new orders on the symbol.
-const isLive = (order: Order): boolean =>
-  order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled;
+const isLive = (order: Order): boolean => order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled;
 
 const failureOf = async (call: () => Promise<unknown>): Promise<Error | undefined> => {
   try {
@@ -197,7 +194,11 @@ const combinedOutcome = (...errors: Error[]): CommandOutcome => {
 const unprotected = (symbol: string, placeError: Error): Error =>
   Object.assign(
     new Error(
-      `${symbol}: stop-loss removed, replacement not confirmed — position unprotected; no stop is in place: ${placeError.message}`,
+      `${symbol}: stop-loss removed, replacement not confirmed — ${
+        combinedOutcome(placeError) === 'unknown'
+          ? 'the position may be unprotected, check your open orders for a new stop'
+          : 'position unprotected; no stop is in place'
+      }: ${placeError.message}`,
     ),
     placeError,
   );
@@ -216,7 +217,12 @@ const unconfirmedCancel = (
     ? `cancelling the old stops was not confirmed, and neither was the new ${kind}`
     : `new ${kind} placed at ${replacement.price}, but cancelling the old stops was not confirmed`;
   const causes = placeError ? `${cancelError.message}; ${placeError.message}` : cancelError.message;
-  return Object.assign(new Error(`${replacement.symbol}: ${summary}. ${openText}: ${causes}`), {
-    outcome: placeError ? combinedOutcome(cancelError, placeError) : 'unknown',
-  });
+  // Keeps one error's venue details, the placement's when it failed: mixing two would describe neither.
+  return Object.assign(
+    new Error(`${replacement.symbol}: ${summary}. ${openText}: ${causes}`),
+    placeError ?? cancelError,
+    {
+      outcome: placeError ? combinedOutcome(cancelError, placeError) : 'unknown',
+    },
+  );
 };

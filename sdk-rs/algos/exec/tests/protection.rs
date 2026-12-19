@@ -242,7 +242,13 @@ fn null_close_reply_is_unknown_and_does_not_become_success() {
 
 #[test]
 fn failed_replacement_after_a_confirmed_cancel_is_explicitly_unprotected_and_never_retried() {
-    for outcome in ["rejected", "unknown"] {
+    for (outcome, state) in [
+        ("rejected", "position unprotected; no stop is in place"),
+        (
+            "unknown",
+            "the position may be unprotected, check your open orders",
+        ),
+    ] {
         let mut p = port();
         p.store["orders"] =
             json!([{"symbol":"BTCUSDT","id":"sl","type":"stop_market","side":"sell"}]);
@@ -258,12 +264,9 @@ fn failed_replacement_after_a_confirmed_cancel_is_explicitly_unprotected_and_nev
         e.complete(replacement, Ok(json!(["late"])), &mut p);
         assert_eq!(p.calls.len(), 2);
         assert_eq!(result(&p)["success"], false);
-        assert!(
-            result(&p)["error"]
-                .as_str()
-                .unwrap()
-                .contains("stop-loss removed, replacement not confirmed — position unprotected")
-        );
+        assert!(result(&p)["error"].as_str().unwrap().contains(&format!(
+            "stop-loss removed, replacement not confirmed — {state}"
+        )));
         assert_eq!(result(&p)["errorDetails"]["outcome"], outcome);
     }
 }
@@ -354,6 +357,28 @@ fn two_failures_end_definite_only_when_neither_can_still_take_effect() {
         );
         assert_eq!(result(&p)["errorDetails"]["outcome"], outcome);
     }
+}
+#[test]
+fn a_combined_failure_keeps_the_venue_details_of_the_last_failed_call() {
+    let cancel = json!({"message":"c","outcome":"rejected","venueCode":"cancel-code"});
+    let (mut e, mut p) = two_stops();
+    e.complete(p.calls[0].0, Err(cancel.clone()), &mut p);
+    e.complete(p.calls[1].0, Ok(json!(["new"])), &mut p);
+    assert_eq!(
+        result(&p)["errorDetails"],
+        json!({"message":"c","outcome":"unknown","venueCode":"cancel-code"})
+    );
+    let (mut e, mut p) = two_stops();
+    e.complete(p.calls[0].0, Err(cancel), &mut p);
+    e.complete(
+        p.calls[1].0,
+        Err(json!({"message":"p","outcome":"unknown","clientOrderId":"mine"})),
+        &mut p,
+    );
+    assert_eq!(
+        result(&p)["errorDetails"],
+        json!({"message":"c; p","outcome":"unknown","clientOrderId":"mine"})
+    );
 }
 #[test]
 fn an_underwater_replacement_after_a_failed_cancel_reports_the_rounded_take_profit() {
@@ -454,7 +479,8 @@ fn unprotected_replacement_surfaces_symbol_in_error_result_and_one_error_notice(
     e.complete(token, Ok(json!(["late"])), &mut p);
     let message = result(&p)["error"].as_str().unwrap();
     assert!(message.contains("BTCUSDT"));
-    assert!(message.contains("no stop is in place"));
+    assert!(message.contains("may be unprotected"));
+    assert!(!message.contains("no stop is in place"));
     let notices: Vec<_> = p.events.iter().filter(|(op, _)| op == "error").collect();
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].1, json!(message));

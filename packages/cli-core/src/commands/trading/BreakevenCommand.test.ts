@@ -275,11 +275,11 @@ describe('BreakevenCommand', () => {
 
   // Bitget's resting closes reserve position size; the stops being replaced must not block their replacement.
   it('replaces a sized stop covering the whole position on bitget', async () => {
-    const stop = order({ id: 'sl', amount: 1, price: 47_000, reduceOnly: true });
+    const stop = order({ id: 'sl', amount: 1, price: 47_000, reduceOnly: true, status: OrderStatus.Open });
     const ex = makeExchange([pos()], [stop], 'bitget');
     expect((await cmd.execute(ctx(['be'], ex))).success).toBe(true);
     expect(ex.cancelOrders).toHaveBeenCalledWith([stop]);
-    expect(placed(ex)).toMatchObject({ triggerPrice: 50_000 });
+    expect(placed(ex)).toMatchObject({ triggerPrice: 50_000, amount: 0 });
   });
 
   it('says the position is unprotected when the stop was cancelled and the new one refused', async () => {
@@ -291,6 +291,36 @@ describe('BreakevenCommand', () => {
       message: expect.stringMatching(/position unprotected.*place failed/),
       outcome: 'rejected',
     });
+  });
+
+  it('does not claim the stop is missing when the placement outcome is unknown', async () => {
+    const ex = makeExchange([pos()], twoStops());
+    (ex.placeOrder as ReturnType<typeof vi.fn>).mockRejectedValue(
+      Object.assign(new Error('timed out'), { outcome: 'unknown' }),
+    );
+    const error = await cmd.execute(ctx(['be'], ex)).then(
+      () => undefined,
+      (e) => e,
+    );
+    expect(error.message).toMatch(/may be unprotected, check your open orders/);
+    expect(error.message).not.toMatch(/no stop is in place/);
+  });
+
+  it('keeps the venue details of the failed call', async () => {
+    const ex = makeExchange([pos()], twoStops());
+    const cancelOrders = ex.cancelOrders as ReturnType<typeof vi.fn>;
+    cancelOrders.mockRejectedValue(Object.assign(new Error('c'), { outcome: 'rejected', venueCode: 'cancel-code' }));
+    await expect(cmd.execute(ctx(['be'], ex))).rejects.toMatchObject({ outcome: 'unknown', venueCode: 'cancel-code' });
+    (ex.placeOrder as ReturnType<typeof vi.fn>).mockRejectedValue(
+      Object.assign(new Error('p'), { outcome: 'unknown', clientOrderId: 'mine' }),
+    );
+    const error = await cmd.execute(ctx(['be'], ex)).then(
+      () => undefined,
+      (e) => e,
+    );
+    expect(error).toMatchObject({ outcome: 'unknown', clientOrderId: 'mine' });
+    expect(error.message).toContain('c; p');
+    expect(error.venueCode).toBeUndefined();
   });
 
   it('leaves the old stops alone when the new order cannot be prepared', async () => {

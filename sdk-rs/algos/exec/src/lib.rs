@@ -131,7 +131,7 @@ impl UnconfirmedCancel {
     }
 }
 /// Definite only when neither call can still take effect, so a caller may retry.
-fn combined_outcome(errors: [&Value; 2]) -> &'static str {
+fn combined_outcome(errors: &[&Value]) -> &'static str {
     if errors.iter().all(|e| e["outcome"] == "notSent") {
         "notSent"
     } else if errors
@@ -192,11 +192,14 @@ enum Action {
     },
     Call(&'static str, Value),
 }
+const UNPROTECTED: &str = "position unprotected; no stop is in place";
+const MAYBE_UNPROTECTED: &str =
+    "the position may be unprotected, check your open orders for a new stop";
 impl Action {
     fn failure_context(&self) -> Option<String> {
         if let Self::Replacement { order, .. } = self {
             Some(format!(
-                "{}: stop-loss removed, replacement not confirmed — position unprotected; no stop is in place",
+                "{}: stop-loss removed, replacement not confirmed — {UNPROTECTED}",
                 order["symbol"].as_str().unwrap_or("unknown symbol")
             ))
         } else {
@@ -412,15 +415,29 @@ impl Exec {
                 result = Ok(Value::Null);
             }
         }
+        // An unknown replacement may be resting, so its absence is not claimed.
+        if let (Err(error), Some(context)) = (&result, pending.failure_context.as_mut())
+            && combined_outcome(&[error]) == "unknown"
+        {
+            *context = context.replace(UNPROTECTED, MAYBE_UNPROTECTED);
+        }
         if let Some(cancel) = pending.unconfirmed_cancel.take() {
             pending.failure_context = Some(cancel.context(result.is_ok(), &host.snapshot()));
             let mut message = message_of(&cancel.error).to_string();
             let mut outcome = "unknown";
-            if let Err(error) = &result {
-                message = format!("{message}; {}", message_of(error));
-                outcome = combined_outcome([&cancel.error, error]);
+            // Keeps one error's venue details, the placement's when it failed.
+            let mut details = cancel.error.clone();
+            if let Err(error) = result {
+                message = format!("{message}; {}", message_of(&error));
+                outcome = combined_outcome(&[&cancel.error, &error]);
+                details = error;
             }
-            result = Err(json!({"message":message,"outcome":outcome}));
+            if !details.is_object() {
+                details = json!({});
+            }
+            details["message"] = json!(message);
+            details["outcome"] = json!(outcome);
+            result = Err(details);
         }
         let result = match result {
             Ok(_) => {
