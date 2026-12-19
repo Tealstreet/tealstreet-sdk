@@ -1724,14 +1724,41 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   re-sent; the caller-id tag is the real fix (TEAL-871). No row ends that hold, not even the stop
   landing at the price it was sent at after the plan has moved (Claude r2), since nothing tells
   it from a trader's stop there; adopting it by price is not done. **The concession:** while no
-  client is attached, that side has no maintained stop and no time limit until the holds go (a
-  box restart or move) or a client attaches. Each such hold is reported as
+  client is attached, that side has no maintained stop and no time limit until a client attaches. Each such hold is reported as
   `resident_auto_stop.unresolved`: an error journal line and a Sentry event, throttled per
   fingerprint. Both carry only the closed fields `signer.failing` does (verified user, user tag,
   venue name), never the account name, symbol or an order id. The holds live in the registry by
   `(user, registry_name)` (`Registry::resident_holds`), so an account rebuilt on this box (new
-  settings, a replacement) inherits the holds still open; a box restart or move loses them
-  (TEAL-875, with TEAL-648). A rebuild does not carry confirmed ownership: once a predecessor saw
+  settings, a replacement) inherits the holds still open. **Across a box restart or move
+  (TEAL-875)** they live in the TEAL-648 ownership record (`trade.enforcedRiskAutoStopOwned`), in
+  one map, `holds`: account -> `["symbol","buy"|"sell"]` -> `{at, held, ids}`, `at` epoch ms
+  (`resident_held_record.rs`). **Copies merge per side, the later `at` whole, held winning a tie.**
+  It is not merged like the record's other maps: split into a held and a released map, each capped
+  on its own, the cap could keep one half of a pair and so drop a live hold or revive a released
+  one. At most 200 sides are kept per account, and only released ones are dropped to keep to it.
+  Only symbol, side and venue ids are recorded, never key material.
+  The box keeps that record beside the holds and sends it, whenever it changed since they last
+  heard it and to every socket that joins, to live holders as `msg` op `auto-stop-owned`
+  `{autoStopOwned: {holds}}`; the client merges it into its ownership record and saves it.
+  A delivered policy's `owned` is merged into the box's record (the box's own later releases win,
+  so a stale copy never revives a hold) and every side it holds that the box does not is held
+  again. What copies may carry is bounded: they never take the account past 200 held
+  sides, a side with over 16 ids is held without them, and a time ahead of this box's clock counts
+  as now. A restored hold reconciles like any other, and also ends once its
+  write is past `WRITE_ANSWER` and an authoritative orders read shows no live protective stop of
+  its symbol and side under any id, so an id-less one does not hold for ever. A hold of this box's
+  own that another box released ends the same way. Until then it is recorded held after that
+  release, so a saved copy keeps it, and without ids, which at the new time could claim a stop the
+  trader took before it. Where another box later held a different placement of the side, either may
+  rest, so the side is held without ids and ends only on that evidence. A restored hold found resting claims its ids
+  as the resident's own only where the trader has not taken them (`disowned`) since it was held.
+  An account whose last hold ended loses its release times with the registry entry, so a stale
+  copy can hold a side again after a rebuild; that fails closed and ends as above.
+  **The gap:** the record reaches
+  durable storage only through a client, and the resident writes only while none is attached, so a
+  hold made and then lost to a restart before any client joined is gone; the restored resident then
+  relies on the store, where any stop that rests reads as the trader's (TEAL-871).
+  A rebuild does not carry confirmed ownership: once a predecessor saw
   its stop and dropped the hold, its successor reads that stop as the trader's (TEAL-871).
   A placement cut short before its answer (its task ended mid-write) is reported as unresolved
   too. The algo port settles the account's pre-dispatch refusals and keeps partial-effect
@@ -1774,9 +1801,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   - queued writes fenced at native dispatch by account incarnation, since native
     `begin_disposal` still permits I/O, including the legacy owner-less writes of 11 venues
     (TEAL-874);
-  - held placements kept across a box restart or move, with TEAL-648 (TEAL-875; the same-box
-    part is in place). Until then an unknown placement's side is free again after a full
-    **box restart**, and its stop may be sent a second time;
+  - clients saving `auto-stop-owned` into the ownership record, and the settings route
+    and SQL merge keeping its `holds` map (TEAL-918; the box half, TEAL-875, is in place). Until then an
+    unknown placement's side is free again after a full **box restart**, and its stop may be sent
+    a second time;
   - the resident's confirmed ownership kept across an **account rebuild** (TEAL-871): once the
     predecessor has seen its stop and dropped the hold, a successor reads it as the trader's and,
     on a plan move, places beside it (Codex r4 1);

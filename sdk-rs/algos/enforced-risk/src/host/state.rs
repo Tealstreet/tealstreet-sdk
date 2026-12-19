@@ -450,6 +450,15 @@ impl AutoStopState {
         self.record_ids(OwnedMap::Ids, account, &[id.to_owned()], now);
     }
 
+    /// Rust only (TEAL-875): `remember_own_auto_stop` for a placement recorded held at `held_at`
+    /// and restored later. An id the trader took after that stays the trader's.
+    pub fn remember_restored_auto_stop(&mut self, id: &str, account: &str, held_at: f64, now: f64) {
+        let disowned = recorded_at(&self.owned, OwnedMap::Disowned, account, id);
+        if disowned.is_none_or(|at| at <= held_at) {
+            self.remember_own_auto_stop(id, account, now);
+        }
+    }
+
     /// TS: keepOwnAutoStopsRecorded. Own stops still resting stay among the newest recorded ids.
     pub fn keep_own_auto_stops_recorded(&mut self, account: &str, stops: &[Rc<Order>], now: f64) {
         let Some(times) = self.owned.ids.as_ref().and_then(|ids| ids.get(account)) else {
