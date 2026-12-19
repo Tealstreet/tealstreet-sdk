@@ -1062,6 +1062,8 @@ impl Cryptocom {
                     cx.protocol_now() as u64
                 )),
             );
+            // Orders are otherwise read every fourth census; the stream just missed some.
+            self.account.reconcile_owed = true;
             self.reconcile(cx);
         }
     }

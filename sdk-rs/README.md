@@ -44,13 +44,22 @@ Position population proof and the venue rejection audit are documented in
 [`POSITION_COMPLETENESS.md`](POSITION_COMPLETENESS.md). Consumers must require
 `loaded.positionsComplete` before interpreting an empty table as flat.
 
-`loaded.ordersStale` (STATUS loaded bit 6) means a private socket closed or
-reopened and no full order list has arrived since. `loaded.orders` stays true and
-the last rows stay visible, so reads and cancels keep working. A writer that acts
-on a missing order, as automatic stop loss does, must wait for it to clear, with a
-limit: some venues may not list orders again after every reconnect. An older
-source never sends the bit. A list asked for before the reopen that answers after
-it also clears the bit.
+`loaded.ordersStale` (STATUS loaded bit 6) means a socket that carries account
+orders closed or reopened, and the account has not been listed whole since.
+`loaded.orders` stays true and the last rows stay visible, so reads and cancels
+keep working. A writer that acts on a missing order, as automatic stop loss does,
+must wait for it to clear, with a limit: some venues list orders again slowly, or
+not at all after a failed read. An older source never sends the bit.
+
+- `set_orders` and `commit_orders_snapshot` end a gap, so call them only with the
+  whole account's orders. For one part, or rows kept after a failed or discarded
+  read, use `set_orders_part` / `commit_orders_snapshot_part`.
+- `commit_orders_read` ends a gap once every key of its account scope was read by
+  requests sent after it. `set_orders_loaded` never does.
+- A Business socket counts only where `Venue::business_carries_orders` says so
+  (OKX stop orders).
+- On venues without `commit_orders_read`, a list asked for before the reopen and
+  answered after it still ends the gap.
 
 ## Crates
 

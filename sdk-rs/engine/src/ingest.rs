@@ -763,11 +763,7 @@ fn orders(
         });
     }
     // Rows alone do not end a gap: the producer says so in the STATUS it sends with it.
-    let stale = store.loaded().orders_stale;
-    store.set_orders(orders);
-    if stale {
-        store.mark_orders_stale();
-    }
+    store.set_orders_part(orders, None);
     Ok(())
 }
 
@@ -1198,12 +1194,12 @@ pub(crate) mod tests {
     fn stale_orders_round_trip_and_rows_alone_do_not_clear_them() {
         let (mut source, mut target) = (Store::default(), Store::default());
         let mut state = IngestState::default();
-        source.mark_orders_stale();
+        source.mark_orders_stale(0.);
         assert!(!source.loaded().orders_stale, "nothing to be stale");
         source.set_orders(Vec::new());
         ingest(&mut source, &mut state, &mut target, true);
         assert!(target.loaded().orders && !target.loaded().orders_stale);
-        source.mark_orders_stale();
+        source.mark_orders_stale(0.);
         ingest(&mut source, &mut state, &mut target, false);
         assert!(target.loaded().orders && target.loaded().orders_stale);
         source.upsert_order(crate::model::Order {

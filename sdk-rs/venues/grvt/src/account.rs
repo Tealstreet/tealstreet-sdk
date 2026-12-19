@@ -2356,7 +2356,7 @@ impl Grvt {
                     }
                     cx.store.set_orders(orders);
                 } else {
-                    cx.store.set_orders(cx.store.orders().to_vec());
+                    cx.store.set_orders_part(cx.store.orders().to_vec(), None);
                     if self.account.orders_timer.is_none() {
                         self.account.orders_timer = Some(cx.set_timer(1_000.));
                     }
@@ -2580,7 +2580,7 @@ impl Grvt {
                 code::CONFIG_INVALID,
                 "GRVT trading account ID was not returned; configure a subaccount",
             );
-            cx.store.set_orders(cx.store.orders().to_vec());
+            cx.store.set_orders_part(cx.store.orders().to_vec(), None);
             cx.store.set_positions(cx.store.positions().to_vec());
         }
     }
@@ -2632,7 +2632,7 @@ impl Grvt {
                 if std::mem::take(&mut self.account.orders_again) {
                     self.refresh_orders(cx);
                 }
-                cx.store.set_orders(cx.store.orders().to_vec());
+                cx.store.set_orders_part(cx.store.orders().to_vec(), None);
             }
             Request::Leverage { command, .. } => {
                 if let Some((command, _)) = command {

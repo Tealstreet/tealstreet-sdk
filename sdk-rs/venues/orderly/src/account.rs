@@ -1398,7 +1398,9 @@ impl Orderly {
                             .is_some_and(|p| self.account.terminal.contains(&format!("root:{p}")))
                 }));
                 if self.account.loaded.iter().all(|b| *b) {
-                    cx.store.set_orders(combined);
+                    let part = if algo { "algo" } else { "regular" };
+                    cx.store
+                        .set_orders_part(combined, Some((part, &["regular", "algo"])));
                 } else {
                     for o in combined {
                         cx.store.upsert_order(o);

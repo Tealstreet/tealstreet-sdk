@@ -1790,7 +1790,7 @@ impl PhemexPerpetuals {
             self.wake_replacements(cx);
             if snapshot {
                 if !safe_snapshot {
-                    cx.store.set_orders(cx.store.orders().to_vec());
+                    cx.store.set_orders_part(cx.store.orders().to_vec(), None);
                 }
                 self.account.snapshot = true;
                 self.orders_reconcile(cx);

@@ -4998,6 +4998,14 @@ pub trait Venue {
     /// Whether this venue uses managed sockets. Engine<V> reads it statically,
     /// so a venue that does not declare it compiles every managed path out.
     #[inline]
+    /// Whether a Business socket carries account orders, so that losing it leaves the order list
+    /// stale as losing a Private one does.
+    fn business_carries_orders() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
     fn managed_sockets() -> bool
     where
         Self: Sized,
@@ -5810,6 +5818,7 @@ impl<V: Venue> Engine<V> {
                 socket_capabilities: V::socket_capabilities(),
             },
         )?;
+        core.sockets.business_orders = V::business_carries_orders();
         core.independent_write_plans = V::independent_write_plans();
         core.native_independent_write_plans = V::native_independent_write_plans();
         core.write_failure_text = V::write_failure_text();
@@ -6680,8 +6689,12 @@ impl<V: Venue> Engine<V> {
     fn settle_store(&mut self) {
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
+        self.settle_orders_gap();
+    }
+
+    fn settle_orders_gap(&mut self) {
         if std::mem::take(&mut self.io.core.sockets.orders_stale) {
-            self.store.mark_orders_stale();
+            self.store.mark_orders_stale(self.io.core.dispatch_now);
         }
     }
 
@@ -9025,6 +9038,8 @@ impl<V: Venue> Engine<V> {
             self.fence_socket_actions(self.io.core.dispatch_now);
         }
         self.flush_preflight_readiness(self.io.core.dispatch_now);
+        // Draining can itself retire a socket.
+        self.settle_orders_gap();
         if self.store.take_rejected_empty_catalogue() {
             push_event(
                 &mut self.io.core.actions,
@@ -9631,8 +9646,10 @@ struct SocketRoles {
     private: Vec<SocketId>,
     /// Closes per role whose replacement connect has not happened yet.
     awaiting_reconnect: [u32; 3],
-    /// A private socket closed, for any reason, and none has opened since.
-    private_gap: bool,
+    /// `V::business_carries_orders()`, copied once by `Engine::new`.
+    business_orders: bool,
+    /// Per role, sockets that closed, for any reason, and have not been reopened.
+    gaps: [u32; 3],
     /// The store has yet to be told its orders may miss what a gap hid.
     orders_stale: bool,
 }
@@ -9656,14 +9673,21 @@ impl SocketRoles {
         if let Some((_, _, opened)) = self.live.iter_mut().find(|(id, _, _)| *id == socket) {
             *opened = true;
         }
-        self.end_private_gap(socket);
+        self.end_gap(socket);
+    }
+
+    fn carries_orders(&self, role: u8) -> bool {
+        role == 1 || role == 2 && self.business_orders
     }
 
     /// A list read while the stream was down misses what changed before it came back, so the
     /// reopened stream marks the orders stale again.
-    fn end_private_gap(&mut self, socket: SocketId) {
-        if self.private_gap && self.private.contains(&socket) {
-            self.private_gap = false;
+    fn end_gap(&mut self, socket: SocketId) {
+        if let Some(role) = self.role_of(socket)
+            && self.carries_orders(role)
+            && self.gaps[role as usize] > 0
+        {
+            self.gaps[role as usize] -= 1;
             self.orders_stale = true;
         }
     }
@@ -9698,9 +9722,9 @@ impl SocketRoles {
             self.awaiting_reconnect[role as usize] =
                 self.awaiting_reconnect[role as usize].saturating_add(1);
         }
-        if role == 1 {
-            self.private.retain(|id| *id != socket);
-            self.private_gap = true;
+        self.private.retain(|id| *id != socket);
+        if self.carries_orders(role) {
+            self.gaps[role as usize] = self.gaps[role as usize].saturating_add(1);
             self.orders_stale = true;
         }
         true
