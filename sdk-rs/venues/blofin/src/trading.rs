@@ -2680,6 +2680,10 @@ impl Blofin {
         for step in dropped {
             let error = Box::new(not_sent(words.clone()));
             let count = step.element_count();
+            // It never left, so an account must not call it refused by BloFin.
+            if let Some(index) = step.write_index {
+                job.owed.unreleased.extend(index..index + count);
+            }
             let results = vec![ElementResult::NotSent { error: Some(error) }; count];
             job.settle_write(step.write_index, results);
         }
@@ -4607,12 +4611,16 @@ impl Blofin {
                             self.account.sources.remove(id);
                         }
                     } else {
-                        maybe_live |= matches!(
+                        let unknown_row = matches!(
                             CODES.verdict(&native(&row.code, row.message()), Intent::Cancel),
                             Verdict::Unknown(_)
                         );
+                        maybe_live |= unknown_row;
                         error = Some(format!("BloFin cancellation rejected: {}", row.reason()));
-                        refused.push((target, row.reason()));
+                        // Only a definite refusal proves the order still rests.
+                        if !unknown_row {
+                            refused.push((target, row.reason()));
+                        }
                     }
                 }
                 if unproven || maybe_live {

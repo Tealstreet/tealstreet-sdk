@@ -316,6 +316,47 @@ fn refused_cancel_row_skips_only_its_own_put_back() {
     );
 }
 
+#[test]
+fn a_skipped_put_back_is_named_unsent_when_a_later_chunk_is_refused() {
+    // TEAL-892: the dropped put-back never left, so the account must not say BloFin refused it.
+    let mut h = setup(5);
+    let rows: Vec<_> = (100..111).map(|id| {
+        json!({"instId":"BTC-USDT","tpslId":id.to_string(),"side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"})
+    }).collect();
+    h.ws(&json!({"arg":{"channel":"orders-algo"},"data":rows}).to_string());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: (100..111).map(|id| format!("{id}__take_profit")).collect(),
+        }),
+    );
+    h.collect();
+    let rows: Vec<_> = (100..110)
+        .map(|id| json!({"tpslId":id.to_string(),"code":if id == 100 {"102014"} else {"0"},"msg":"refused"}))
+        .collect();
+    h.reply("cancel-tpsl", &json!({"code":"0","data":rows}).to_string());
+    for id in 0..9 {
+        pause(&mut h, if id == 0 { 1000 } else { 350 });
+        let request = h.take("order-tpsl");
+        h.respond(
+            request,
+            &json!({"code":"0","data":{"tpslId":(300 + id).to_string(),"code":"0"}}).to_string(),
+        );
+    }
+    pause(&mut h, 350);
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"1","data":[{"tpslId":"110","code":"102014","msg":"refused"}]}"#,
+    );
+    let message = &h.failures.last().unwrap().message;
+    assert!(
+        message.contains("were not sent: BloFin didn’t cancel TP/SL order 100"),
+        "{message}"
+    );
+    assert!(!message.contains("BloFin refused the orders"), "{message}");
+}
+
 fn seed_trigger(h: &mut Harness, reference: &str) {
     h.ws(&json!({"arg":{"channel":"orders-algo"},"data":[{
         "instId":"BTC-USDT","algoId":"500","orderType":"trigger","side":"buy",
