@@ -273,7 +273,10 @@ fn auto_stop_tag(venue: &str, amount: f64, max_amount: f64) -> Option<String> {
     let minted = match venue {
         "hyperliquid" => format!(
             "0x{}",
-            bytes[..16].iter().map(|b| format!("{b:02x}")).collect::<String>()
+            bytes[..16]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         ),
         "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "blofin" if amount <= 0.0 => return None,
         // `ts` + 29 alphanumerics: tagged `tsasl` + 26, within every one of these venues' 32
@@ -507,16 +510,18 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
         return;
     }
     let now = executor::now_ms();
-    held.retain(|_, placement| match placement.learn_tagged_ids(store).reconciled(store) {
-        None => true,
-        Some(Reconciled::Resting) => {
-            for id in &placement.ids {
-                state.remember_own_auto_stop(id, account, now);
+    held.retain(
+        |_, placement| match placement.learn_tagged_ids(store).reconciled(store) {
+            None => true,
+            Some(Reconciled::Resting) => {
+                for id in &placement.ids {
+                    state.remember_own_auto_stop(id, account, now);
+                }
+                false
             }
-            false
-        }
-        Some(Reconciled::Ended) => false,
-    });
+            Some(Reconciled::Ended) => false,
+        },
+    );
 }
 
 /// Reports a held placement with no id to correlate (`unresolved_report`).
