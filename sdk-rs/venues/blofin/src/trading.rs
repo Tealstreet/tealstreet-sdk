@@ -230,10 +230,6 @@ struct Job {
     restore: VecDeque<Step>,
     /// The put-back is under way: the replacement was refused.
     restoring: bool,
-    /// A cancelled TP/SL leg's sibling put back as a new order: (sibling store id, its client order id).
-    put_backs: Vec<(String, String)>,
-    /// A refused cancel row whose put-back was dropped: the order still rests (TEAL-892).
-    put_back_skipped: Option<String>,
     /// Re-reads of a cancelled original that did not yet read as cancelled.
     verify_reads: u8,
     /// Re-reads of an accepted native edit that did not yet read as edited.
@@ -257,6 +253,10 @@ struct Owed {
     rows: Vec<Named>,
     /// Words for an unknown ending are staged with the engine, so each call restages them.
     staged: bool,
+    /// A cancelled TP/SL leg's sibling put back as a new order: (sibling store id, its client order id).
+    sibling_put_backs: Vec<(String, String)>,
+    /// A refused cancel row whose put-back was dropped: the order still rests (TEAL-892).
+    put_back_skipped: Option<String>,
 }
 /// A journal row the account can name: a placement by its symbol (from its caller identity),
 /// or a cancel by its reason. Other rows (an amend, a setting) have their own fallbacks.
@@ -1207,8 +1207,6 @@ impl Job {
             owed: Box::default(),
             restore: VecDeque::new(),
             restoring: false,
-            put_backs: Vec::new(),
-            put_back_skipped: None,
             verify_reads: 0,
             amend_reads: 0,
             report: Default::default(),
@@ -2653,7 +2651,8 @@ impl Blofin {
     /// back would duplicate that protection, so the put-back is never sent.
     fn skip_put_backs(job: &mut Job, target: &Target, message: &str) {
         let skipped: Vec<&str> = job
-            .put_backs
+            .owed
+            .sibling_put_backs
             .iter()
             .filter(|(kept, _)| target.store_ids.contains(kept))
             .map(|(_, client_order_id)| client_order_id.as_str())
@@ -2687,7 +2686,7 @@ impl Blofin {
             let results = vec![ElementResult::NotSent { error: Some(error) }; count];
             job.settle_write(step.write_index, results);
         }
-        job.put_back_skipped = Some(match job.put_back_skipped.take() {
+        job.owed.put_back_skipped = Some(match job.owed.put_back_skipped.take() {
             Some(earlier) => format!("{earlier}; {words}"),
             None => words,
         });
@@ -3109,7 +3108,8 @@ impl Blofin {
                                     for (_, p, _) in &mut rows {
                                         p.protection.retain_leg(sibling.kind);
                                         p.attach_algo_orders.clear();
-                                        job.put_backs
+                                        job.owed
+                                            .sibling_put_backs
                                             .push((sibling.id.clone(), p.client_order_id.clone()));
                                     }
                                     kept.extend(rows.iter().map(|_| vec![sibling.id.clone()]));
@@ -3710,7 +3710,7 @@ impl Blofin {
             let error = VenueError::new(format!("{refused} Check Open Orders."));
             return self.end(cx, active, current, error);
         }
-        if let Some(words) = active.job.put_back_skipped.take() {
+        if let Some(words) = active.job.owed.put_back_skipped.take() {
             let error = VenueError::new(words).partial_ids(&active.job.ids);
             return self.end(cx, active, current, error);
         }
