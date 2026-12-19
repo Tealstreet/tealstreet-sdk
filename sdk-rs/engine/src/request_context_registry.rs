@@ -2182,12 +2182,41 @@ impl<P> Cx<'_, P> {
         &mut self,
         context: &Context,
     ) -> Result<crate::request_context::PendingPlacement, Error> {
+        let attempt = self.pending_write(
+            context,
+            &[
+                crate::classify::Intent::Place,
+                crate::classify::Intent::Amend,
+            ],
+        )?;
+        Ok(crate::request_context::PendingPlacement {
+            context: context.clone(),
+            attempt,
+        })
+    }
+
+    /// Record a strictly executed cancellation ACK that does not prove the
+    /// cancel itself; only a later authoritative read confirms it (TEAL-919).
+    /// Unconfirmed, it stays Unknown. The codec validates the envelope first.
+    pub fn http_pending_cancel(
+        &mut self,
+        context: &Context,
+    ) -> Result<crate::request_context::PendingCancel, Error> {
+        let attempt = self.pending_write(context, &[crate::classify::Intent::Cancel])?;
+        Ok(crate::request_context::PendingCancel {
+            context: context.clone(),
+            attempt,
+        })
+    }
+
+    fn pending_write(
+        &mut self,
+        context: &Context,
+        allowed: &[crate::classify::Intent],
+    ) -> Result<RequestId, Error> {
         let core = self.core();
         let delivery = core.current_write_delivery(context)?;
-        if !matches!(
-            core.write_intent(context)?,
-            crate::classify::Intent::Place | crate::classify::Intent::Amend
-        ) {
+        if !allowed.contains(&core.write_intent(context)?) {
             return Err(Error::Invalid);
         }
         let request = delivery.attempt.request;
@@ -2199,10 +2228,26 @@ impl<P> Cx<'_, P> {
             .as_mut()
             .ok_or(Error::State)?
             .pending_placement(request)?;
-        Ok(crate::request_context::PendingPlacement {
-            context: context.clone(),
-            attempt: request,
-        })
+        Ok(request)
+    }
+
+    /// Confirm only this engine's still-live cancellation receipt after the
+    /// codec proves, from an authoritative read, that the exact order was cancelled.
+    pub fn confirm_pending_cancel(
+        &mut self,
+        receipt: crate::request_context::PendingCancel,
+    ) -> Result<(), Error> {
+        let registry = &mut self.io.core.request_contexts;
+        if registry.latest_write(&receipt.context)? != Some(receipt.attempt) {
+            return Err(Error::Revoked);
+        }
+        registry
+            .owner_entry_mut(receipt.context.owner())
+            .ok_or(Error::Revoked)?
+            .writes
+            .as_mut()
+            .ok_or(Error::State)?
+            .confirm_cancel(receipt.attempt)
     }
 
     /// Resolve only this engine's still-live receipt after the codec validates
@@ -4348,6 +4393,84 @@ mod write_tests {
             panic!("a refused amend cannot seal success");
         };
         assert_eq!(error.outcome, Some(Outcome::Rejected));
+    }
+
+    #[test]
+    fn only_a_cancel_ack_can_wait_for_cancel_proof() {
+        use crate::classify::Intent;
+        let released = |intent: Intent| {
+            let mut io = super::super::Io::<()>::default();
+            io.core.request_contexts.dispatch = Some((7, intent));
+            let context = io
+                .core
+                .request_contexts
+                .issue(1, Scope::Command(7), policy(), 0.)
+                .unwrap();
+            io.core.request_contexts.dispatch = None;
+            let _ = io
+                .core
+                .request_contexts
+                .register_attempt(&context, RequestId(11), 0.);
+            *io.core
+                .request_contexts
+                .release_flag(&context, RequestId(11))
+                .unwrap()
+                .unwrap() = true;
+            io.core.http_delivery = Some(delivery(&context, 11));
+            io.core.http_write_reply = Some((200, String::new()));
+            (io, context)
+        };
+        for intent in [Intent::Place, Intent::Amend] {
+            let (mut io, context) = released(intent);
+            let mut store = Store::default();
+            let mut cx = Cx {
+                now: 1.,
+                store: &mut store,
+                io: &mut io,
+            };
+            assert!(matches!(
+                cx.http_pending_cancel(&context),
+                Err(Error::Invalid)
+            ));
+        }
+
+        // TEAL-919: an unconfirmed cancel ACK stays Unknown.
+        let (mut io, context) = released(Intent::Cancel);
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            store: &mut store,
+            io: &mut io,
+        };
+        cx.http_pending_cancel(&context).unwrap();
+        let Seal::Failure(error, _) = cx.io.core.request_contexts.seal(
+            7,
+            Some(&delivery(&context, 11)),
+            Some(&context),
+            Some(VenueError::new("unconfirmed")),
+        ) else {
+            panic!("an unconfirmed cancel cannot seal success");
+        };
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+
+        let (mut io, context) = released(Intent::Cancel);
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            store: &mut store,
+            io: &mut io,
+        };
+        let receipt = cx.http_pending_cancel(&context).unwrap();
+        cx.confirm_pending_cancel(receipt).unwrap();
+        assert!(matches!(
+            cx.io.core.request_contexts.seal(
+                7,
+                Some(&delivery(&context, 11)),
+                Some(&context),
+                None,
+            ),
+            Seal::Success
+        ));
     }
 
     #[test]

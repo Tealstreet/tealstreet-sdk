@@ -1028,11 +1028,8 @@ fn retired_private_socket_cannot_prove_typeless_readback() {
 
 #[test]
 fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
+    // A matching receipt reads TP/SL history first (protection_cancel_confirmation.rs).
     for (status, body) in [
-        (
-            200,
-            r#"{"code":0,"data":{"orderId":"pos-tpsl"},"msg":"Success"}"#,
-        ),
         (
             200,
             r#"{"code":0,"data":{"failureList":[["pos-tpsl","Order not found",20007]]}}"#,
@@ -1335,5 +1332,59 @@ fn null_id_readback_is_one_bounded_read_and_its_failure_stays_unknown() {
                 if r.method == Method::Post || r.url.contains("/tpsl/get_pending_orders?"))),
             "{failure}: {actions:?}"
         );
+    }
+}
+
+#[test]
+fn kept_sibling_is_replaced_only_after_history_proves_the_cancel() {
+    for (history_status, proven) in [("CANCELED", true), ("NEW", false)] {
+        let (mut e, socket) = startup();
+        event(&mut e, socket, &WS_BOTH.replace("UPDATE", "CREATE"));
+        let actions = prepared_now(&mut e);
+        drive(&mut e, actions, BOTH);
+        e.handle(
+            101.0,
+            Event::Command(Command::CancelOrders {
+                command: 121,
+                ids: vec!["pos-tpsl__position-1__tp".into()],
+            }),
+        );
+        let actions = prepared_now(&mut e);
+        let cancel = drive(&mut e, actions, BOTH)
+            .into_iter()
+            .find(|r| r.url.ends_with("/tpsl/cancel_order"))
+            .unwrap();
+        reply(
+            &mut e,
+            cancel.id,
+            r#"{"code":0,"data":{"orderId":"pos-tpsl","clientId":null},"msg":"Success"}"#,
+        );
+        let read = requests(&mut e)
+            .into_iter()
+            .find(|r| r.url.contains("/tpsl/get_history_orders?"))
+            .expect("TP/SL history read");
+        reply(
+            &mut e,
+            read.id,
+            &format!(
+                r#"{{"code":0,"data":{{"total":"1","orderList":[{{"id":"pos-tpsl","positionId":"position-1","symbol":"BTCUSDT","status":"{history_status}"}}]}},"msg":"Success"}}"#
+            ),
+        );
+        let actions = prepared_now(&mut e);
+        let replaced = actions.iter().any(|a| {
+            matches!(a, Action::Http(r) if r.method == Method::Post && r.url.ends_with("place_order"))
+        });
+        assert_eq!(replaced, proven, "{history_status}: {actions:?}");
+        if !proven {
+            assert!(actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 121, error })
+                    if error.outcome == Some(safe_cex_engine::Outcome::Unknown)
+            )));
+            assert_eq!(
+                e.store().order("pos-tpsl__position-1__sl").unwrap().status,
+                OrderStatus::Open
+            );
+        }
     }
 }
