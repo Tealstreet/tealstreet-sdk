@@ -729,6 +729,7 @@ fn fence_refusal(message: &str, hold: Option<&str>) -> VenueError {
         None => VenueError::new(message),
     }
     .outcome(crate::Outcome::NotSent)
+    .cause_code(crate::ErrorCause::OrderFenced)
 }
 
 // Each warning and terminal detail owns its existing action; summary guidance is a fallback.

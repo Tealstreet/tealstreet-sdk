@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { BreakevenCommand } from './BreakevenCommand';
 import type { CommandContext } from '../Command';
 import {
@@ -265,6 +265,74 @@ describe('BreakevenCommand', () => {
     });
     await expect(cmd.execute(ctx(['be'], ex))).rejects.toThrow(/No old stop is listed as open now/);
     expect(ex.cancelOrders).toHaveBeenCalledWith([live]);
+  });
+
+  describe('when a gone stop leaves the symbol blocked', () => {
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+    const fenced = () => Object.assign(new Error('blocked'), { outcome: 'notSent', causeCode: 'ORDER_FENCED' });
+    const run = async (ex: ExchangeLike) => {
+      const settled = cmd.execute(ctx(['be'], ex)).then(
+        (value) => ({ value, error: undefined }),
+        (error) => ({ value: undefined, error }),
+      );
+      await vi.runAllTimersAsync();
+      return settled;
+    };
+
+    it('sends the new stop again once the block lifts', async () => {
+      const ex = makeExchange([pos()], twoStops());
+      const place = ex.placeOrder as ReturnType<typeof vi.fn>;
+      place.mockRejectedValueOnce(fenced()).mockRejectedValueOnce(fenced());
+      expect((await run(ex)).value?.success).toBe(true);
+      expect(place).toHaveBeenCalledTimes(3);
+      expect(ex.cancelOrders).toHaveBeenCalledTimes(1);
+    });
+
+    it('gives up after six seconds', async () => {
+      const ex = makeExchange([pos()], twoStops());
+      const place = ex.placeOrder as ReturnType<typeof vi.fn>;
+      place.mockImplementation(async () => Promise.reject(fenced()));
+      expect((await run(ex)).error.message).toMatch(/no stop is in place/);
+      expect(place).toHaveBeenCalledTimes(25);
+    });
+
+    it('does not send a late stop after the device was paused', async () => {
+      const ex = makeExchange([pos()], twoStops());
+      const place = ex.placeOrder as ReturnType<typeof vi.fn>;
+      place.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 60_000);
+        throw fenced();
+      });
+      place.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 60_000);
+        throw fenced();
+      });
+      expect((await run(ex)).error).toMatchObject({ outcome: 'notSent' });
+      expect(place).toHaveBeenCalledTimes(2);
+    });
+
+    it('stops when the account closes, keeping the proof that nothing was sent', async () => {
+      const ex = makeExchange([pos()], twoStops());
+      const place = ex.placeOrder as ReturnType<typeof vi.fn>;
+      place.mockImplementation(async () => {
+        ex.isDisposed = true;
+        throw fenced();
+      });
+      expect((await run(ex)).error).toMatchObject({
+        outcome: 'notSent',
+        message: expect.stringMatching(/no stop is in place/),
+      });
+      expect(place).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['unknown', 'rejected', 'notSent'])('never resends after another %s failure', async (outcome) => {
+      const ex = makeExchange([pos()], twoStops());
+      const place = ex.placeOrder as ReturnType<typeof vi.fn>;
+      place.mockRejectedValue(Object.assign(new Error('other'), { outcome }));
+      expect((await run(ex)).error).toMatchObject({ outcome });
+      expect(place).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('calls an underwater replacement a take-profit after a failed cancel', async () => {

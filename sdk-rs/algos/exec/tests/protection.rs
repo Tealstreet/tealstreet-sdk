@@ -180,7 +180,7 @@ fn failed_breakeven_cancel_sends_one_replacement_and_late_completion_is_ignored(
     );
     e.complete(t, Ok(json!([])), &mut p);
     assert_eq!(p.calls.len(), 2);
-    assert_eq!(p.calls[1].1, "placeOrder");
+    assert_eq!(p.calls[1].1, "placeReplacement");
     e.complete(p.calls[1].0, Ok(json!(["new"])), &mut p);
     e.complete(t, Err(json!({"message":"late"})), &mut p);
     assert_eq!(p.calls.len(), 2);
@@ -300,7 +300,7 @@ fn replacement_is_still_placed_after_a_failed_or_unknown_cancel_and_names_open_s
             &mut p,
         );
         assert_eq!(p.calls.len(), 2);
-        assert_eq!(p.calls[1].1, "placeOrder");
+        assert_eq!(p.calls[1].1, "placeReplacement");
         assert_eq!(p.calls[1].2[0]["type"], "stop_market");
         e.complete(p.calls[1].0, Ok(json!(["new"])), &mut p);
         assert_eq!(p.calls.len(), 2);

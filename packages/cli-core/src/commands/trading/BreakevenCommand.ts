@@ -143,7 +143,18 @@ export class BreakevenCommand extends TradingBaseCommand {
     // Placing first is not safe: with one stop per position, the later cancel would remove the new one.
     const cancels = existingStops.length > 0 && Boolean(exchange.cancelOrders);
     const cancelError = cancels ? await failureOf(async () => exchange.cancelOrders!(existingStops)) : undefined;
-    const placeError = await failureOf(async () => exchange.placeOrder!(replacement));
+    let placeError = await failureOf(async () => exchange.placeOrder!(replacement));
+    // An "order not found" cancel blocks the symbol until orders are read again. ORDER_FENCED
+    // proves nothing was sent, so only that refusal is tried again.
+    // Both clocks: one can stop while a device sleeps, the other can be set back, and
+    // neither may let an old price go out late.
+    const deadline = Date.now() + FENCED_WAIT_MS;
+    const monotonicDeadline = performance.now() + FENCED_WAIT_MS;
+    while (cancels && isFenced(placeError)) {
+      await sleep(FENCED_RETRY_MS);
+      if (exchange.isDisposed || Date.now() > deadline || performance.now() > monotonicDeadline) break;
+      placeError = await failureOf(async () => exchange.placeOrder!(replacement));
+    }
     if (cancelError) {
       const listed = new Set((exchange.store?.orders ?? []).filter(isLive).map((order: Order) => order.id));
       throw unconfirmedCancel(
@@ -174,6 +185,13 @@ export class BreakevenCommand extends TradingBaseCommand {
 
 // Some venues keep finished orders in the store; cancelling one can block new orders on the symbol.
 const isLive = (order: Order): boolean => order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled;
+
+// Same wait as the Rust exec; OKX and BloFin can need over 3 s on a slow connection.
+const FENCED_WAIT_MS = 6_000;
+const FENCED_RETRY_MS = 250;
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const isFenced = (error: Error | undefined): boolean =>
+  (error as { causeCode?: string } | undefined)?.causeCode === 'ORDER_FENCED';
 
 const failureOf = async (call: () => Promise<unknown>): Promise<Error | undefined> => {
   try {

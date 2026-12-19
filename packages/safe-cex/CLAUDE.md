@@ -2090,6 +2090,12 @@ message-only text) gets that kind only for a `fetch*`/`refresh*` op whose text i
 request (`Request timed out`, transport `disconnect`/`direct-fetch`/`timeout`), as the soft shape
 does. A typed kind stands, and writes stay unclassified (TEALSTREET-NEXT-EQV/EQZ).
 
+**A placement, amend or cancel-all the uncertain-order fence refuses carries
+`cause_code: ORDER_FENCED`** (engine `ErrorCause::OrderFenced`, TEAL-929). It is
+always `notSent`, and the same order may be sent again once orders are re-read.
+Match the code, not the message. Only break-even's replacement stop retries on it.
+A blocked placement emits no exchange `error`: its caller gets the rejection and reports it.
+
 **An edit or cancel of an order the venue says is already filled or cancelled carries
 `cause_code: ORDER_GONE`** (engine `ErrorCause::OrderGone`, set through
 `Fact::order_gone`, TEALSTREET-NEXT-ENQ). Only a proven refusal carries it: the write
