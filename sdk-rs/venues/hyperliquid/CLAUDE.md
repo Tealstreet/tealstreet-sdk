@@ -82,3 +82,6 @@ within those limits before the full namespace and leg marker are applied.
 settles `builder_approved` as refused at construction: no action carries `builder`, no
 `maxBuilderFee` read is issued (startup, recheck or first placement), nothing waits on the
 8 s approval timer, and a frame source's VENUE_STATE approval is ignored.
+
+`tests/trading.rs` checks builder omission on exempt taker orders and
+restoration on the same order when exemption is off (TEAL-571).
