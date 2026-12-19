@@ -5459,3 +5459,55 @@ reported tp/sl trigger types published by `map_orders`. Rule 17 adds the
 | module | measured B | cap before | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: |
 | BloFin | 2376314 | 2375680 | 2386944 | 10630 |
+
+## 2026-12-18 — TEAL-868 BloFin protective cancel fencing and chunk put-backs (#4432)
+
+Rust SDK run 50296606851 at PR head `f8ca924a9cf676189629044af9f7f12a130d5eb8`
+measured the BloFin family web and Node modules at 2,387,889 B (SHA-256
+`cbdbdc739f47209d0d90a62f130f5d2c99b515dcbfd0f6a787b1e01a15f33cce`) in the
+[family job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50296606851/job/155141058749)
+and the
+[replay measurement job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50296606851/job/155141061000),
+945 B over its 2,386,944 B cap. The growth is the kept-leg release check
+(`KeptProtection`), the per-chunk put-back ordering (`add_cancels_and_restores`) and
+the multi-opposite merge refusal. Rule 17 adds the 10,240 B reserve and rounds up to
+a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2387889 | 2386944 | 2398208 | 10319 |
+
+## 2026-12-18 — TEAL-868 combined cap after merging master (#4432)
+
+Rust SDK run 50306872299 at PR head `5d47461b99f0f46ff4df1ff2c6cd0cdbc4c8175b`
+(the TEAL-868 BloFin fencing merged with master `c00327e7`) measured the combined web and
+Node modules at 19,893,210 B (SHA-256
+`bf640cc89365512a60ce80e40ae8b552b018cb59908a08a65b7327231fb37dc8`) in the
+[replay combined consumers job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50306872299/job/155175924978),
+2,010 B over its 19,891,200 B cap. The growth is the BloFin kept-leg release check,
+per-chunk put-back ordering and split-merge refusal, which the BloFin family entry above
+already covers. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19893210 | 19891200 | 19903488 | 10278 |
+
+## 2026-12-18 — TEAL-868 owed put-backs on an early stop (#4432)
+
+Commit `2e2ab52bd1` (TEAL-868 Codex r5 and Claude r5 fixes) measured locally with the
+pinned binaryen 132 `wasm-opt` and `sdk-rs/harness/build.sh`. The BloFin family web and
+Node modules measured 2,404,055 B (SHA-256
+`c0f6253df03e2fdc1bd10783b0ee013108e3403d558474bb32fd460c65784970`), 5,847 B over its
+2,398,208 B cap. The combined web and Node modules measured 19,903,971 B (SHA-256
+`dc1dd37641808a28d1b8bddfc9a5b7ddf3ed6ffb131b2b1766579c8430ddac43`), 483 B over its
+19,903,488 B cap. The same local build of the previous head `c2f5636455` measured
+2,394,847 B and 19,895,834 B, so the growth is 9,208 B and 8,137 B. It comes from
+master-order chunk interleaving, split-prefix withholding, the withheld-symbol journal note
+and the put-backs still sent when the command stops early. Rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. The PR's CI family and combined jobs give the
+authoritative measurement.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2404055 | 2398208 | 2414592 | 10537 |
+| combined | 19903971 | 19903488 | 19914752 | 10781 |
