@@ -730,11 +730,12 @@ const httpTransport = (
     clearTimeout(timer);
     return Boolean(token);
   };
-  // The edge's 401 is our authorization, not the venue's verdict on the key: the
-  // engine would classify it as a refused key, so it fails as a transport error
-  // (retried by the venue's read policy) after asking for a fresh token.
+  // The edge's 401 (no token) or 403 (rejected token, TEALSTREET-NEXT-FB9) is our
+  // authorization, not the venue's verdict: the engine would classify it as a refused
+  // key, so it fails as a transport error (retried by the venue's read policy) after
+  // asking for a fresh token. The message carries only the edge's fixed refusal text.
   const checkProxyAuthorization = async (response: HttpResponse): Promise<HttpResponse> => {
-    if (response.status !== 401) {
+    if (response.status !== 401 && response.status !== 403) {
       proxyAuthorization?.accepted();
       return response;
     }
@@ -742,7 +743,7 @@ const httpTransport = (
     const text = new TextDecoder().decode(body);
     if (!isTealstreetProxyAuthFailureBody(text)) return { ...response, body };
     void withProxyTokenProvider(proxyTokenProvider, refreshProxyToken).catch(() => undefined);
-    const message = `[${exchange}] Tealstreet proxy refused our proxy authorization (HTTP 401: ${text}); refreshing the proxy token and retrying`;
+    const message = `[${exchange}] Tealstreet proxy refused our proxy authorization (HTTP ${response.status}: ${text}); refreshing the proxy token and retrying`;
     proxyAuthorization?.failed(message);
     throw new Error(message);
   };

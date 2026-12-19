@@ -30,7 +30,14 @@ afterEach(() => {
   setProxyToken('');
 });
 
-const proxied = (respond: () => { status: number; body: Uint8Array } = () => ({ status: 200, body: text('{}') })) => {
+const proxied = (
+  respond: () => { status: number; body: Uint8Array } = () => ({ status: 200, body: text('{}') }),
+  {
+    exchange = 'bybit',
+    url = ACCOUNT_INFO,
+    tealstreetProxy = true,
+  }: { exchange?: 'bybit' | 'okx'; url?: string; tealstreetProxy?: boolean } = {},
+) => {
   const raw = {
     now: () => 0,
     request: vi.fn<Transport['request']>(async () => respond()),
@@ -40,13 +47,13 @@ const proxied = (respond: () => { status: number; body: Uint8Array } = () => ({ 
   };
   const reports: string[] = [];
   const transport = createEngineTransport(
-    'bybit',
-    { key: 'k', secret: 's', transport: tealstreetTransport, tealstreetProxy: true, tealstreetTunnel: false },
+    exchange,
+    { key: 'k', secret: 's', transport: tealstreetTransport, tealstreetProxy, tealstreetTunnel: false },
     raw,
     undefined,
     (message) => reports.push(message),
   );
-  const send = () => transport.request({ method: 'GET', url: ACCOUNT_INFO, headers: {}, timeoutMs: 60_000 });
+  const send = () => transport.request({ method: 'GET', url, headers: {}, timeoutMs: 60_000 });
   return { raw, reports, send };
 };
 
@@ -135,5 +142,63 @@ describe('engine proxy authorization', () => {
     expect(response.status).toBe(401);
     expect(new TextDecoder().decode(response.body as Uint8Array)).toBe(venueRefusal);
     expect(reports).toEqual([]);
+  });
+
+  // TEALSTREET-NEXT-FB9: the deployed edge answers a well-formed but rejected
+  // token with 403 "Invalid JWT" (only an absent one is 401), and an OKX public
+  // read reported that as OKX refusing the request.
+  describe('edge 403 Invalid JWT', () => {
+    const OKX_TIME = 'https://www.okx.com/api/v5/public/time';
+
+    it('is our proxy authorization on a Tealstreet proxy route, not the venue, and refreshes the token', async () => {
+      const refresh = vi.fn(async () => TOKEN);
+      setTokenRefreshFunction(refresh);
+      const { raw, reports, send } = proxied(() => ({ status: 403, body: text('Invalid JWT') }), {
+        exchange: 'okx',
+        url: OKX_TIME,
+      });
+
+      await expect(send()).rejects.toThrow(
+        '[okx] Tealstreet proxy refused our proxy authorization (HTTP 403: Invalid JWT); refreshing the proxy token and retrying',
+      );
+      expect(raw.request.mock.calls[0][0].url).toBe(
+        `https://fsjnpy143pbz-tyo.tealstreet.io/api/exchange_proxy/${OKX_TIME}`,
+      );
+      expect(reports).toEqual([
+        expect.stringContaining('[okx] Tealstreet proxy refused our proxy authorization (HTTP 403'),
+      ]);
+      expect(reports.join()).not.toContain(TOKEN);
+      // The refusal asked for a fresh token beyond the one per-request lookup.
+      expect(refresh.mock.calls.length).toBeGreaterThan(1);
+      // Sent once: the transport never replays it.
+      expect(raw.request).toHaveBeenCalledTimes(1);
+    });
+
+    it("passes OKX's own 403 through a proxy route to the engine with its body", async () => {
+      setTokenRefreshFunction(async () => TOKEN);
+      const venueRefusal = '{"code":"50110","msg":"Your IP is not in the whitelist.","data":[]}';
+      const { reports, send } = proxied(() => ({ status: 403, body: text(venueRefusal) }), {
+        exchange: 'okx',
+        url: OKX_TIME,
+      });
+
+      const response = await send();
+      expect(response.status).toBe(403);
+      expect(new TextDecoder().decode(response.body as Uint8Array)).toBe(venueRefusal);
+      expect(reports).toEqual([]);
+    });
+
+    it('is the venue answering on a direct route, whatever its body says', async () => {
+      const { raw, reports, send } = proxied(() => ({ status: 403, body: text('Invalid JWT') }), {
+        exchange: 'okx',
+        url: OKX_TIME,
+        tealstreetProxy: false,
+      });
+
+      const response = await send();
+      expect(raw.request.mock.calls[0][0].url).toBe(OKX_TIME);
+      expect(response.status).toBe(403);
+      expect(reports).toEqual([]);
+    });
   });
 });
