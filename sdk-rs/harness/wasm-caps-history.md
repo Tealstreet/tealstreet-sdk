@@ -5546,3 +5546,12 @@ rounds up to a KiB. Families still under their caps are unchanged.
 | phemex | 2423695 | 2427101 | 2423808 | 2438144 | 11043 | `7f2ae7bb8c97317563cecf39d43e76e6826e2f07bca827594afd11b485a94d74` |
 | polymarket | 1896289 | 1899775 | 1896448 | 1910784 | 11009 | `69dc1b8ab55e41379a50601aed642682a279ee07c0cc33046bc4429be75ac86a` |
 | woo | 3136221 | 3140975 | 3138560 | 3151872 | 10897 | `a58b19966559736d8024a43e3de1a840de8d6262823c0acc0740281f5b42dcf0` |
+
+The review follow-up adds the unknown-outcome wording and keeps the venue details of a failed
+call. Bitget and Coinbase had 669 B and 755 B left at `c1ea017179`, too little for it, so they are
+raised from the same measurements.
+
+| module | master B | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| bitget | 3156019 | 3159395 | 3160064 | 3170304 | 10909 | `4a03a171091a37a57b32d997f2edc81f60a54aa0613e588032eec5258f6b95c2` |
+| coinbase | 2604907 | 2608397 | 2609152 | 2619392 | 10995 | `f9c05f28d373eb8480e7a0ed6c06abc2acddbd60457d824c1667610e4b7cf494` |
