@@ -174,7 +174,7 @@ fn a_builder_fee_exempt_page_engine_ignores_a_source_approval_and_never_reads_on
     let (mut e, _) = page_engine_options(Options {
         key: Some(ACCOUNT.into()),
         application_id: Some(ACCOUNT.into()),
-        builder_fee_exempt: true,
+        skip_builder_fee: true,
         ..Options::default()
     });
     let sent = place(&mut e);
@@ -189,7 +189,7 @@ fn a_builder_fee_exempt_page_engine_ignores_a_source_approval_and_never_reads_on
     let (mut e, _) = page_engine_options(Options {
         key: Some(ACCOUNT.into()),
         application_id: Some(ACCOUNT.into()),
-        builder_fee_exempt: true,
+        skip_builder_fee: true,
         ..Options::default()
     });
     e.apply_frame(1500.0, &frame, true).unwrap();
