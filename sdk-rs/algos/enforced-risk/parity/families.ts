@@ -480,10 +480,13 @@ export const CORE_FAMILIES: Record<string, Family> = {
         book,
         side,
         price: Math.round((scene.center * (1 + (sign * rng.range(0.2, 8)) / 100)) / scene.tick) * scene.tick,
+        options: autoStopOptions(rng, book, side),
       };
     },
-    run: ({ book, side, price }: { book: BookSpec; side: PositionSide; price: number }) =>
-      bookOut(autoStopBook(buildBook(book), side, price)),
+    run: ({ book, side, price, options }: { book: BookSpec; side: PositionSide; price: number; options: never }) => {
+      const built = buildBook(book);
+      return bookOut(autoStopBook(built, side, price, owned(built, options)));
+    },
   },
   autoStopOpening: {
     cases: 1500,

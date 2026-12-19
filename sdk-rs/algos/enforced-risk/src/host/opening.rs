@@ -132,7 +132,7 @@ pub fn tightened_book(
     price: f64,
     now: f64,
 ) -> Book {
-    let mut tightened = auto_stop_book(book, side, price);
+    let mut tightened = auto_stop_book(book, side, price, &AutoStopOptions::default());
     tightened.orders = tightened
         .orders
         .iter()
