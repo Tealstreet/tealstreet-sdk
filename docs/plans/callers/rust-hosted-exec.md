@@ -79,7 +79,7 @@ stops are still listed as open (TEAL-922). It fails as Unknown unless both calls
 definitely failed. Two guards can hold that send, and neither is bypassed. An
 "order not found" cancel reply fences the symbol until a fresh orders read; the
 engine refuses with `ORDER_FENCED`, which proves nothing was sent, so only that
-refusal is tried again, every 250 ms for up to 3 s (TEAL-929). An expired hosted
+refusal is tried again, every 250 ms for up to 6 s (TEAL-929). An expired hosted
 action (10 s) sends nothing further. Placing first is not safe:
 on venues with one position stop the later cancel would remove the new one. A
 replacement that cannot be prepared is refused before the cancel. After a confirmed cancel, any replacement

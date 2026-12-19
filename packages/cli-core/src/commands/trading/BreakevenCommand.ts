@@ -148,6 +148,7 @@ export class BreakevenCommand extends TradingBaseCommand {
     // proves nothing was sent, so only that refusal is tried again.
     for (let waited = 0; cancels && isFenced(placeError) && waited < FENCED_WAIT_MS; waited += FENCED_RETRY_MS) {
       await sleep(FENCED_RETRY_MS);
+      if (exchange.isDisposed) break;
       placeError = await failureOf(async () => exchange.placeOrder!(replacement));
     }
     if (cancelError) {
@@ -181,7 +182,8 @@ export class BreakevenCommand extends TradingBaseCommand {
 // Some venues keep finished orders in the store; cancelling one can block new orders on the symbol.
 const isLive = (order: Order): boolean => order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled;
 
-const FENCED_WAIT_MS = 3_000;
+// Same wait as the Rust exec; OKX and BloFin can need over 3 s on a slow connection.
+const FENCED_WAIT_MS = 6_000;
 const FENCED_RETRY_MS = 250;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const isFenced = (error: Error | undefined): boolean =>

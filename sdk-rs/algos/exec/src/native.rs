@@ -548,7 +548,8 @@ pub fn serialize_error(error: VenueError) -> Value {
 }
 
 /// How long a replacement stop waits for the orders read that lifts the symbol's block.
-const FENCED_REPLACEMENT_WAIT_MS: u64 = 3_000;
+/// OKX and BloFin page that read and repeat it after 2 s when a push overtakes it.
+const FENCED_REPLACEMENT_WAIT_MS: u64 = 6_000;
 const FENCED_REPLACEMENT_RETRY_MS: u64 = 250;
 
 impl Adapter {

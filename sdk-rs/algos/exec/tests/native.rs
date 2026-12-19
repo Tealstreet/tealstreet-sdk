@@ -862,15 +862,15 @@ async fn a_replacement_stop_is_never_resent_after_any_other_failure() {
         .await;
 }
 #[tokio::test(start_paused = true)]
-async fn a_replacement_stop_gives_up_after_three_seconds_and_stops_on_dispose() {
+async fn a_replacement_stop_gives_up_after_six_seconds_and_stops_on_dispose() {
     LocalSet::new()
         .run_until(async {
             let (port, cx, _factory) = be_after_cancel().await;
             while be_result(&port).is_none() {
-                assert!(port.commands.borrow().len() <= 14);
+                assert!(port.commands.borrow().len() <= 26);
                 answer_replacement(&port, Err(fenced())).await;
             }
-            assert_eq!(port.commands.borrow().len(), 14);
+            assert_eq!(port.commands.borrow().len(), 26);
             let result = be_result(&port).unwrap();
             assert_eq!(result["errorDetails"]["causeCode"], "ORDER_FENCED");
             assert!(
@@ -889,7 +889,7 @@ async fn a_replacement_stop_gives_up_after_three_seconds_and_stops_on_dispose() 
                 .unwrap();
             settle_exec().await;
             cx.scope.dispose();
-            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(7)).await;
             settle_exec().await;
             assert_eq!(port.commands.borrow().len(), 2);
         })

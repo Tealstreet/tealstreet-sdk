@@ -289,12 +289,26 @@ describe('BreakevenCommand', () => {
       expect(ex.cancelOrders).toHaveBeenCalledTimes(1);
     });
 
-    it('gives up after three seconds', async () => {
+    it('gives up after six seconds', async () => {
       const ex = makeExchange([pos()], twoStops());
       const place = ex.placeOrder as ReturnType<typeof vi.fn>;
       place.mockImplementation(async () => Promise.reject(fenced()));
       expect((await run(ex)).error.message).toMatch(/no stop is in place/);
-      expect(place).toHaveBeenCalledTimes(13);
+      expect(place).toHaveBeenCalledTimes(25);
+    });
+
+    it('stops when the account closes, keeping the proof that nothing was sent', async () => {
+      const ex = makeExchange([pos()], twoStops());
+      const place = ex.placeOrder as ReturnType<typeof vi.fn>;
+      place.mockImplementation(async () => {
+        ex.isDisposed = true;
+        throw fenced();
+      });
+      expect((await run(ex)).error).toMatchObject({
+        outcome: 'notSent',
+        message: expect.stringMatching(/no stop is in place/),
+      });
+      expect(place).toHaveBeenCalledTimes(1);
     });
 
     it.each(['unknown', 'rejected', 'notSent'])('never resends after another %s failure', async (outcome) => {

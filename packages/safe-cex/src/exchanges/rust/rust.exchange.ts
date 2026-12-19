@@ -3600,6 +3600,9 @@ export class RustEngineExchange extends BaseExchange {
     } catch (error) {
       // The web's placement failure names the order; a second raw report would only repeat it.
       const callerReports = command.op === 'placeOrders' && this.options.callerReportsPlacementFailures;
+      // Nothing was sent and the caller gets the rejection: break-even tries again and may still succeed.
+      const fencedPlacement =
+        command.op === 'placeOrders' && error instanceof ExchangeError && error.causeCode === 'ORDER_FENCED';
       // A history the venue cannot give (MEXC income other than funding) is no failure to show.
       const unsupportedHistory =
         PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
@@ -3616,6 +3619,8 @@ export class RustEngineExchange extends BaseExchange {
         markErrorReported(error);
         const label = candleKind === 'unsupported' ? 'candle read unavailable' : 'candle read rate limited';
         diagnosticConsole.warn(label, error);
+      } else if (fencedPlacement) {
+        diagnosticConsole.warn('placement waits for a fresh orders read', error);
       } else if (report && !callerReports && !unsupportedHistory) {
         if (cancelRequestId) this.reportCommandError(error, command.op, cancelRequestId);
         else this.reportCommandError(error, command.op);

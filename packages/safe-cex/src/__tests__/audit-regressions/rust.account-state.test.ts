@@ -1,4 +1,5 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineModule } from '../../exchanges/rust/rust.exchange';
 import type { ExchangeName, Market, Order, PlaceOrderOpts, Position, StoreData } from '../../types';
@@ -846,6 +847,19 @@ describe('Rust native current-account reads', () => {
       r.exchange.placeOrders([{ symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 }]),
     ).rejects.toThrow('Insufficient margin');
     expect(error).toHaveBeenCalledTimes(reports);
+  });
+
+  it('leaves a placement blocked until orders are re-read to its caller', async () => {
+    const r = fixture();
+    await r.start();
+    const message = 'An earlier order hasn’t been confirmed.';
+    const blocked = new ExchangeError(message, { message, outcome: 'notSent', causeCode: 'ORDER_FENCED' });
+    (r.exchange as any).host.command = vi.fn().mockRejectedValue(blocked);
+    const error = vi.fn();
+    r.exchange.on('error', error);
+    const opts = { symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 };
+    await expect(r.exchange.placeOrders([opts])).rejects.toBe(blocked);
+    expect(error).not.toHaveBeenCalled();
   });
 
   it('forces an algo error past the gates that drop errors on a down stream', async () => {
