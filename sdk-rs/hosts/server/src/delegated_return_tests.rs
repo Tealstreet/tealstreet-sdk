@@ -1558,3 +1558,42 @@ async fn nothing_holds_the_resident_key_after_a_cosigned_return() {
         })
         .await;
 }
+
+/// F1 at the Cosigned-choice site: the releasing session, resumed from the phone's park,
+/// is told through its own output, so only the laptop's park is owed the stop.
+#[tokio::test]
+async fn a_fee_release_claims_nothing_for_the_park_its_session_resumed_from() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let fixture = upgraded(&registry);
+            let account = fixture.account.clone();
+            account.hold(
+                8,
+                Live {
+                    outbox: Arc::new(|_| true),
+                    token: None,
+                },
+            );
+            registry.park("phone".into(), "A", vec![(account.clone(), 7)]);
+            registry.park("laptop".into(), "A", vec![(account.clone(), 8)]);
+            let _resumed = ResumedFromSocket::mark(&registry, 9, "phone".into());
+            assert!(
+                registry
+                    .release_delegated(
+                        &account,
+                        9,
+                        Arc::new(|_| true),
+                        BuilderFeePolicy::new(true, 40),
+                    )
+                    .unwrap()
+            );
+            let notices = registry.notices.lock().unwrap();
+            let record = notices.records.get(&account.fee_notice_key()).unwrap();
+            assert!(record.owed.contains_key("laptop"));
+            assert!(!record.owed.contains_key("phone"));
+            drop(notices);
+            drop(fixture);
+        })
+        .await;
+}

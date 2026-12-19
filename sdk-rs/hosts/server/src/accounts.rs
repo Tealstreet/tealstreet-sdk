@@ -5250,6 +5250,8 @@ impl Registry {
         if parked.is_empty() {
             return;
         }
+        let parking: Vec<Arc<Account>> =
+            parked.iter().map(|(account, _)| account.clone()).collect();
         self.parked.lock().unwrap().insert(
             resume_id.clone(),
             Parked {
@@ -5260,6 +5262,11 @@ impl Registry {
                 proof: None,
             },
         );
+        // A retirement claimed after this loop removed the holder but before this insert
+        // saw neither a live holder nor this park; the per-generation owe dedupes.
+        for account in &parking {
+            self.owe_parking_fee_stop(account, &resume_id);
+        }
         let registry = self.clone();
         let grace = self.resume_grace;
         tokio::spawn(async move {
