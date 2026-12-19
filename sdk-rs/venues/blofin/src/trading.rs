@@ -253,6 +253,10 @@ struct Owed {
     rows: Vec<Named>,
     /// Words for an unknown ending are staged with the engine, so each call restages them.
     staged: bool,
+    /// A cancelled TP/SL leg's sibling put back as a new order: (sibling store id, its client order id).
+    sibling_put_backs: Vec<(String, String)>,
+    /// A refused cancel row whose put-back was dropped: the order still rests (TEAL-892).
+    put_back_skipped: Option<String>,
 }
 /// A journal row the account can name: a placement by its symbol (from its caller identity),
 /// or a cancel by its reason. Other rows (an amend, a setting) have their own fallbacks.
@@ -2643,6 +2647,50 @@ impl Blofin {
         };
         Some((amend, verify))
     }
+    /// A refused cancel row leaves its TP/SL order resting: putting its kept leg
+    /// back would duplicate that protection, so the put-back is never sent.
+    fn skip_put_backs(job: &mut Job, target: &Target, message: &str) {
+        let skipped: Vec<&str> = job
+            .owed
+            .sibling_put_backs
+            .iter()
+            .filter(|(kept, _)| target.store_ids.contains(kept))
+            .map(|(_, client_order_id)| client_order_id.as_str())
+            .collect();
+        let is_skipped = |step: &Step| {
+            step.placement.as_ref().is_some_and(|write| {
+                write
+                    .payloads
+                    .iter()
+                    .all(|p| skipped.contains(&p.client_order_id.as_str()))
+            })
+        };
+        let (dropped, kept): (Vec<Step>, Vec<Step>) = std::mem::take(&mut job.steps)
+            .into_iter()
+            .partition(is_skipped);
+        job.steps = kept.into();
+        if dropped.is_empty() {
+            return;
+        }
+        let words = format!(
+            "BloFin didn’t cancel TP/SL order {} ({message}). It is still open, so its other leg was not placed again",
+            target.id
+        );
+        for step in dropped {
+            let error = Box::new(not_sent(words.clone()));
+            let count = step.element_count();
+            // It never left, so an account must not call it refused by BloFin.
+            if let Some(index) = step.write_index {
+                job.owed.unreleased.extend(index..index + count);
+            }
+            let results = vec![ElementResult::NotSent { error: Some(error) }; count];
+            job.settle_write(step.write_index, results);
+        }
+        job.owed.put_back_skipped = Some(match job.owed.put_back_skipped.take() {
+            Some(earlier) => format!("{earlier}; {words}"),
+            None => words,
+        });
+    }
     fn add_cancels(job: &mut Job, targets: Vec<Target>) {
         for family in 0..3 {
             let rows: Vec<_> = targets
@@ -3060,6 +3108,9 @@ impl Blofin {
                                     for (_, p, _) in &mut rows {
                                         p.protection.retain_leg(sibling.kind);
                                         p.attach_algo_orders.clear();
+                                        job.owed
+                                            .sibling_put_backs
+                                            .push((sibling.id.clone(), p.client_order_id.clone()));
                                     }
                                     kept.extend(rows.iter().map(|_| vec![sibling.id.clone()]));
                                     preserved.extend(rows);
@@ -3586,7 +3637,14 @@ impl Blofin {
             Some(plan) => {
                 if let Some((slot, context)) = current {
                     let finished = cx.finish_plan_call(plan, slot, context);
-                    debug_assert!(finished.is_ok(), "Plan call seal stranded");
+                    // As in `finish`: an oversized accepted ID leaves the call unsealable (State).
+                    debug_assert!(
+                        matches!(
+                            finished,
+                            Ok(()) | Err(safe_cex_engine::request_context::Error::State)
+                        ),
+                        "Plan call seal stranded"
+                    );
                 }
                 // Its row ended only because the cancel landed: nothing replaced it.
                 let order_gone = active
@@ -3657,6 +3715,10 @@ impl Blofin {
         }
         if let Some(refused) = &active.job.refused {
             let error = VenueError::new(format!("{refused} Check Open Orders."));
+            return self.end(cx, active, current, error);
+        }
+        if let Some(words) = active.job.owed.put_back_skipped.take() {
+            let error = VenueError::new(words).partial_ids(&active.job.ids);
             return self.end(cx, active, current, error);
         }
         self.cleanup_job(cx, &active.job);
@@ -4079,6 +4141,9 @@ impl Blofin {
         }
         if let Effect::VerifyTpsl { tpsl_id, kept, .. } = &request.step.effect {
             if !tpsl_keeps_leg(&response, tpsl_id, *kept) {
+                // The kept leg does not read as resting, so a refused cancel must not drop its
+                // put-back: a duplicate beats no stop, as on master (TEAL-892).
+                active.job.owed.sibling_put_backs.clear();
                 let fallback = std::mem::take(&mut active.job.amend_fallback);
                 for step in fallback.into_iter().rev() {
                     active.job.steps.push_front(step);
@@ -4470,6 +4535,7 @@ impl Blofin {
                     .as_ref()
                     .ok_or_else(|| unknown("BloFin cancellation lacks its effect description"))?;
                 let mut maybe_live = false;
+                let mut refused = Vec::new();
                 for (index, (target, row)) in targets.iter().zip(&matched).enumerate() {
                     let Some(row) = row else {
                         results.push(ElementResult::Unknown {
@@ -4516,7 +4582,8 @@ impl Blofin {
                         items.push(BatchItem::Native(native(&row.code, row.message())));
                     }
                     // An accepted row's held legs are cancelled even if the chunk is refused;
-                    // envelope 0 counts every row, as master's success path does.
+                    // envelope 0 counts every row, as master's success path does. A refused row's
+                    // own sibling put-back is dropped below, before any salvage (TEAL-892).
                     if accepted || reply.code == "0" {
                         job.owed.acked.extend(target.store_ids.iter().cloned());
                     }
@@ -4551,11 +4618,16 @@ impl Blofin {
                             self.account.sources.remove(id);
                         }
                     } else {
-                        maybe_live |= matches!(
+                        let unknown_row = matches!(
                             CODES.verdict(&native(&row.code, row.message()), Intent::Cancel),
                             Verdict::Unknown(_)
                         );
+                        maybe_live |= unknown_row;
                         error = Some(format!("BloFin cancellation rejected: {}", row.reason()));
+                        // Only a definite refusal proves the order still rests.
+                        if !unknown_row {
+                            refused.push((target, row.reason()));
+                        }
                     }
                 }
                 if unproven || maybe_live {
@@ -4568,6 +4640,9 @@ impl Blofin {
                     error = Some(unknown(error.clone().unwrap_or_default()).message);
                 }
                 job.settle_write(request.write_index, results);
+                for (target, message) in refused {
+                    Self::skip_put_backs(job, target, &message);
+                }
                 if unproven {
                     let message = error.clone().unwrap_or_default();
                     let _ = cx.http_write_unproven(context, message);

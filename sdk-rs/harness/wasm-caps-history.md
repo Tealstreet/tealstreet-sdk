@@ -5511,3 +5511,17 @@ authoritative measurement.
 | --- | ---: | ---: | ---: | ---: |
 | BloFin | 2404055 | 2398208 | 2414592 | 10537 |
 | combined | 19903971 | 19903488 | 19914752 | 10781 |
+
+## 2026-12-19 — TEAL-892 skipped put-backs after a refused cancel row (#4437)
+
+Commit `7f2b71bdb4` measured by its own CI (`Rust / replay combined consumers`, run
+50462004502, job 155704158241): the combined web and Node modules are 19,917,452 B, 2,700 B
+over the 19,914,752 B cap. Master `c5c059a607` measured 19,914,654 B in run 50432275291, 98 B
+under that cap, so this PR's growth is 2,798 B. It comes from tagging each put-back with its
+kept leg, dropping it when the cancel row is refused, and settling and naming the dropped
+write. BloFin measured 2,409,766 B (master 2,407,044 B), under its 2,414,592 B cap, so its cap
+is unchanged. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19917452 | 19914752 | 19928064 | 10612 |

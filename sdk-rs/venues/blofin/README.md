@@ -184,7 +184,8 @@ is sent. When the command stops early (a later chunk's kept leg changed, at issu
 release, or BloFin refuses a chunk or a placement outright), every queued placement that
 needs no unsent chunk still goes, in master's order: independent orders, and put-backs
 whose held legs BloFin acknowledged cancelling: every row of an envelope-0 answer, as
-master's success path reads it, and the accepted rows of a partly refused chunk. Only
+master's success path reads it (except a refused row's own sibling put-back, below), and
+the accepted rows of a partly refused chunk. Only
 placements needing an unsent or refused cancel are dropped. An unknown outcome sends
 nothing more. Every ending of a command that cancels held legs or withheld merges gives
 one account, composed from the job's own journal as it ends (`Job::account`): the withheld
@@ -198,6 +199,14 @@ engine-sealed unknown terminal (staged through `present_plan_failure`), BloFin's
 unknown and definite terminals and the preflight terminal all use it;
 `every_terminal_names_each_failed_and_unsent_order` checks it over each fault at each
 request attempt, against the terminal's journal.
+
+Cancelling one leg of a TP/SL order puts its other leg back as a new order. When BloFin
+definitely refuses that order's cancel row, even under envelope `0`, the order still rests,
+so its put-back is dropped, settled `NotSent`, and the command fails (TEAL-892). Put-backs
+for confirmed rows still go. An unknown row is not a refusal: it halts the job as unknown.
+Two cases keep master's put-back even after a refusal, since a duplicate beats no stop: an
+accepted `amend-tpsl` whose read-back does not show the kept leg, and a `PlaceOrders` merge,
+whose one row also carries the caller's new leg.
 
 This fencing and ordering keep a two-part invariant against the master it replaced
 (TEAL-868): every request is one master plans and sends on its success path for the
