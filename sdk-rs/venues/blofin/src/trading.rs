@@ -4141,6 +4141,9 @@ impl Blofin {
         }
         if let Effect::VerifyTpsl { tpsl_id, kept, .. } = &request.step.effect {
             if !tpsl_keeps_leg(&response, tpsl_id, *kept) {
+                // The kept leg does not read as resting, so a refused cancel must not drop its
+                // put-back: a duplicate beats no stop, as on master (TEAL-892).
+                active.job.owed.sibling_put_backs.clear();
                 let fallback = std::mem::take(&mut active.job.amend_fallback);
                 for step in fallback.into_iter().rev() {
                     active.job.steps.push_front(step);
@@ -4579,7 +4582,8 @@ impl Blofin {
                         items.push(BatchItem::Native(native(&row.code, row.message())));
                     }
                     // An accepted row's held legs are cancelled even if the chunk is refused;
-                    // envelope 0 counts every row, as master's success path does.
+                    // envelope 0 counts every row, as master's success path does. A refused row's
+                    // own sibling put-back is dropped below, before any salvage (TEAL-892).
                     if accepted || reply.code == "0" {
                         job.owed.acked.extend(target.store_ids.iter().cloned());
                     }

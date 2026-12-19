@@ -428,6 +428,49 @@ fn a_skipped_put_back_ends_cleanly_after_an_oversized_accepted_id() {
     assert_eq!(h.failures.len(), 1);
 }
 
+#[test]
+fn a_put_back_still_goes_when_the_read_back_shows_its_leg_gone() {
+    // TEAL-892: the amend landed but BloFin no longer lists the stop, so a refused cancel does
+    // not prove it rests. As on master the stop goes back: a duplicate beats no stop.
+    for listed in [
+        json!([]),
+        json!([{"tpslId":"91","tpTriggerPrice":"65000","slTriggerPrice":""}]),
+    ] {
+        let mut h = setup(5);
+        seed_siblings(&mut h);
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["91__take_profit".into()],
+            }),
+        );
+        h.collect();
+        h.reply(
+            "amend-tpsl",
+            r#"{"code":"0","msg":"success","data":{"tpslId":"91","code":"0"}}"#,
+        );
+        h.reply(
+            "orders-tpsl-pending",
+            &json!({"code":"0","data":listed}).to_string(),
+        );
+        h.reply(
+            "cancel-tpsl",
+            r#"{"code":"0","data":[{"tpslId":"91","code":"102014","msg":"refused"}]}"#,
+        );
+        pause(&mut h, 1000);
+        let request = h.take("order-tpsl");
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["slTriggerPrice"], "55000");
+        h.respond(
+            request,
+            r#"{"code":"0","data":{"tpslId":"300","code":"0"}}"#,
+        );
+        assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl", "order-tpsl"]);
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+    }
+}
+
 fn seed_trigger(h: &mut Harness, reference: &str) {
     h.ws(&json!({"arg":{"channel":"orders-algo"},"data":[{
         "instId":"BTC-USDT","algoId":"500","orderType":"trigger","side":"buy",
