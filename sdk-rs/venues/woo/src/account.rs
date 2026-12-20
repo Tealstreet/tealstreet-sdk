@@ -880,18 +880,17 @@ impl Woo {
         if quantity < 0.0 || filled < 0.0 {
             return None;
         }
+        // A root's own id is no parent: clients read any parent as "attached to another order" (TEAL-936).
         let parent_id = if algo {
-            Some(
-                parent
-                    .map(|p| p.root_algo_order_id.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        (!r.root_algo_order_id.is_empty()).then_some(r.root_algo_order_id.as_str())
-                    })
-                    .or_else(|| old.and_then(|o| o.parent_id.as_deref()))
-                    .unwrap_or(id)
-                    .into(),
-            )
+            parent
+                .map(|p| p.root_algo_order_id.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (!r.root_algo_order_id.is_empty()).then_some(r.root_algo_order_id.as_str())
+                })
+                .or_else(|| old.and_then(|o| o.parent_id.as_deref()))
+                .filter(|root| *root != id)
+                .map(Into::into)
         } else {
             None
         };
@@ -1812,14 +1811,22 @@ impl Woo {
                 };
                 let id = if algo { &r.algo_order_id } else { regular_id };
                 let id = if id.is_empty() { &r.id } else { id };
+                // A fill stands: a late cancel too sparse to read does not turn it into a cancel.
+                let filled = cx
+                    .store
+                    .order(id)
+                    .is_some_and(|o| o.status == OrderStatus::Closed);
                 if !id.is_empty() {
-                    self.account.terminal.insert(id.clone(), (status, cx.now));
-                    self.account_stamp(id);
+                    if !filled {
+                        self.account.terminal.insert(id.clone(), (status, cx.now));
+                        self.account_stamp(id);
+                    }
                     let children: Vec<_> = cx
                         .store
                         .orders()
                         .iter()
-                        .filter(|o| o.parent_id.as_deref() == Some(id.as_str()))
+                        .filter(|o| o.id == *id || o.parent_id.as_deref() == Some(id.as_str()))
+                        .filter(|o| o.status != OrderStatus::Closed)
                         .map(|o| o.id.clone())
                         .collect();
                     for child in children {
