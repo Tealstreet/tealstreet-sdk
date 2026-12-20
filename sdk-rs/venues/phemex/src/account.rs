@@ -30,9 +30,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 const CURRENCIES: [&str; 2] = ["USDT", "USDC"];
 const RETAINED_EVENTS: usize = 20_000;
 const SNAPSHOT_DEADLINE_MS: f64 = 20_000.;
-/// A list that crossed an order change is asked for again after the burst, and this often at most.
-const RELIST_DELAY_MS: f64 = 1_000.;
-const RELIST_INTERVAL_MS: f64 = 30_000.;
 const SOCKET: Config = Config {
     connect_timeout_ms: 15_000.,
     auth_timeout_ms: Some(SNAPSHOT_DEADLINE_MS),
@@ -258,9 +255,6 @@ pub struct State {
     uncertainty_overflow: bool,
     reconcile: HashMap<String, Reconcile>,
     reconcile_timer: Option<TimerId>,
-    /// Opens the stream again for a list an order change crossed (`RELIST_*`).
-    relist_timer: Option<TimerId>,
-    last_relist_at: Option<f64>,
     resting_timer: Option<TimerId>,
     amend_census: HashMap<String, AmendCensus>,
     /// Each accepted amend's price, until source evidence settles it or its deadline.
@@ -1796,7 +1790,6 @@ impl PhemexPerpetuals {
             self.wake_replacements(cx);
             if snapshot {
                 if !safe_snapshot {
-                    self.schedule_relist(cx);
                     cx.store.set_orders_part(cx.store.orders().to_vec(), None);
                 }
                 self.account.snapshot = true;
@@ -2086,18 +2079,6 @@ impl PhemexPerpetuals {
         if self.account.reconcile_timer.is_none() {
             self.orders_reconcile(cx);
         }
-    }
-
-    /// The list after a reconnect crossed an order change, so rows it left out were kept and
-    /// changes to known rows skipped. Phemex lists the whole account only on a new stream.
-    fn schedule_relist(&mut self, cx: &mut Cx<'_, Pending>) {
-        if !cx.store.loaded().orders_stale || self.account.relist_timer.is_some() {
-            return;
-        }
-        let wait = self.account.last_relist_at.map_or(RELIST_DELAY_MS, |at| {
-            (at + RELIST_INTERVAL_MS - cx.now).max(RELIST_DELAY_MS)
-        });
-        self.account.relist_timer = Some(cx.set_timer(wait));
     }
 
     /// Starts each owed read once it is due and no placement on that symbol is in flight.
@@ -2931,18 +2912,6 @@ impl PhemexPerpetuals {
         {
             self.account.replace_refresh.swap_remove(at);
             self.account_refresh(cx);
-            return true;
-        }
-        if self.account.relist_timer == Some(timer) {
-            self.account.relist_timer = None;
-            // A reconnect meanwhile may have listed the account already, or be about to.
-            if cx.store.loaded().orders_stale
-                && self.account.snapshot
-                && let Some(feed) = self.account.feed
-            {
-                self.account.last_relist_at = Some(cx.now);
-                cx.reopen_socket_feed(feed);
-            }
             return true;
         }
         if self.account.reconcile_timer == Some(timer) {
