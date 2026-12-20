@@ -518,6 +518,28 @@ fn adopts_the_older_builds_whole_stop_within_the_window() {
     assert!(!state.owns_auto_stop(&second[0], &second, "late", T0));
 }
 
+// TS: NO_LEGACY_ADOPTION_VENUES — a whole stop there is the trader's (TEAL-939)
+#[test]
+fn adopts_no_whole_stop_where_it_could_be_the_traders() {
+    for venue in [
+        "woofi", "kodiakfi", "mode", "what", "woo", "blofin", "bitunix",
+    ] {
+        let mut state = state();
+        let orders = rcs(vec![untagged(stop("traders", 57_000.0))]);
+        state.adopt_legacy_auto_stops(ACCOUNT, venue, &orders, true, T0);
+        assert!(
+            !state.owns_auto_stop(&orders[0], &orders, ACCOUNT, T0),
+            "{venue}"
+        );
+        // The account's one adoption is still spent, as on the web.
+        state.adopt_legacy_auto_stops(ACCOUNT, "mexc", &orders, true, T0);
+        assert!(
+            !state.owns_auto_stop(&orders[0], &orders, ACCOUNT, T0),
+            "{venue} adopted again"
+        );
+    }
+}
+
 // TS: markAutoStopOwnershipFresh — turned on in this build, nothing already there is adopted
 #[test]
 fn a_fresh_record_adopts_nothing() {
