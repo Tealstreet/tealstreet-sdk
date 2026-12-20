@@ -5592,3 +5592,14 @@ re-read. Modules over their cap, or with under 1 KiB left for those, are raised.
 | lighter | 2591950 | 2592768 | 2603008 | 11058 | `a8d95bee35f664ddf24563784e951af6d19eba76459508049e352e3f523eea6e` |
 | weex | 2298285 | 2298880 | 2309120 | 10835 | `e26393ecf0554e8b60cc96abf53f14e63cc5f82384b6e9eff47a62582e693731` |
 | combined | 19931946 | 19928064 | 19942400 | 10454 | `37b17bda1bffc2008db32e778f0e08eb39eeb0c734898bd81bec19e8d6beb8ef` |
+
+## 2026-12-20 — TEAL-939 whole-position stops on BloFin, Bitunix and WOO (#4451)
+
+Commit `b8b966ee07` measured by its own CI combined job (run 50615899768, job 156183024353), 274 B over
+the cap. TEAL-933 left 10,454 B under it when it was measured. Rule 17 adds the 10,240 B reserve and rounds
+up to a KiB. The WOO commit that follows is small and uses that reserve. Families are unchanged: woo,
+bitunix and blofin have 5,615 B, 6,097 B and 9,264 B left.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 19942674 | 19942400 | 19953664 | 10990 | `77d1f2e1a4fffd3f4903952fe103234e924b6fbbe06353be9c04812ec930d900` |

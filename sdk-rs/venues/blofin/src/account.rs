@@ -1035,7 +1035,14 @@ impl Blofin {
         } else {
             OrderSide::Buy
         };
-        let amount = clean(o.size.0 * m.contract_size.unwrap_or(1.0));
+        // BloFin sizes whole-position protection -1; it is listed at 0, as it is placed.
+        let whole_position =
+            o.size.0 == -1.0 && (o.order_type == "trigger" || !o.tpsl_id.is_empty());
+        let amount = if whole_position {
+            0.0
+        } else {
+            clean(o.size.0 * m.contract_size.unwrap_or(1.0))
+        };
         let filled = clean(o.filled_size.0 * m.contract_size.unwrap_or(1.0));
         let status = match o.state.as_ref() {
             "filled" | "effective" => OrderStatus::Closed,
@@ -1087,8 +1094,6 @@ impl Blofin {
         // Reduce-only triggers are Conditional too, keeping `reduce_only`; TP/SL
         // rows on this channel carry `tpslId` and orderType `conditional`.
         if o.order_type == "trigger" && !o.algo_id.is_empty() && o.trigger_price.0 > 0.0 {
-            let whole_position = o.size.0 == -1.0;
-            let amount = if whole_position { 0.0 } else { amount };
             return vec![Order {
                 id: o.algo_id.to_string(),
                 kind: OrderType::Conditional,

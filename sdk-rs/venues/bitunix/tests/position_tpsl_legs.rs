@@ -139,6 +139,138 @@ fn adding_a_full_tp_keeps_the_full_stop_after_a_typeless_rest_refresh() {
     }
 }
 
+/// The pending list gives a size and no reduce-only; the row still closes the whole position.
+/// An order never seen as the position's own keeps the size it is given (TEAL-939).
+#[test]
+fn a_known_position_stop_is_listed_whole_after_a_rest_refresh() {
+    let listed = |e: &TestEngine, id: &str| {
+        let store = e.store();
+        let row = store.orders().iter().find(|o| o.id == id).unwrap();
+        (row.amount, row.remaining, row.reduce_only)
+    };
+    for ws in [true, false] {
+        let (e, _) = with_full_stop(ws);
+        assert_eq!(listed(&e, "pos-tpsl"), (0.0, 0.0, true), "ws={ws}");
+    }
+    let (e, _) = startup();
+    let unknown = listed(&e, "protect__position-1__sl");
+    assert_eq!(unknown, (0.01, 0.01, false));
+}
+
+/// After a reload the first typed message is often an UPDATE: it lists the row whole, and so does
+/// every later read. A size in a live update never comes back onto a whole stop (TEAL-939).
+#[test]
+fn a_live_update_lists_a_position_stop_whole_whatever_size_it_carries() {
+    let listed = |e: &TestEngine, id: &str| {
+        let row = e.store().order(id).unwrap();
+        (row.amount, row.remaining, row.reduce_only, row.price)
+    };
+    let update = |id: &str, kind: &str, price: u32| {
+        format!(
+            r#"{{"ch":"tpsl","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"{id}","positionId":"position-1","side":"BUY","status":"NEW"{kind},"slQty":"0.01","slStopType":"MARK_PRICE","slPrice":"{price}"}}}}"#
+        )
+    };
+    let whole = r#","type":"POSITION_TPSL""#;
+
+    let (mut e, socket) = startup();
+    let sl = "protect__position-1__sl";
+    assert_eq!(
+        listed(&e, sl),
+        (0.01, 0.01, false, 100000.0),
+        "first seen on REST"
+    );
+    event(
+        &mut e,
+        socket,
+        &update("protect", r#","type":"TPSL""#, 101000),
+    );
+    assert_eq!(
+        listed(&e, sl),
+        (0.01, 0.01, false, 101000.0),
+        "a sized stop keeps its size"
+    );
+    event(&mut e, socket, &update("protect", whole, 102000));
+    assert_eq!(listed(&e, sl), (0.0, 0.0, true, 102000.0), "typed");
+    let actions = prepared_now(&mut e);
+    drive(&mut e, actions, TPSL);
+    assert_eq!(
+        listed(&e, sl),
+        (0.0, 0.0, true, 100000.0),
+        "after the next read"
+    );
+
+    let (mut e, socket) = with_full_stop(true);
+    for kind in [whole, ""] {
+        event(&mut e, socket, &update("pos-tpsl", kind, 103000));
+        assert_eq!(
+            listed(&e, "pos-tpsl"),
+            (0.0, 0.0, true, 103000.0),
+            "known, kind {kind:?}"
+        );
+    }
+}
+
+/// The two startup order reads are published together, so an update between them reaches no listed row.
+/// The rows already read must still be listed whole (TEAL-939).
+#[test]
+fn an_update_between_the_startup_reads_lists_the_position_stop_whole() {
+    let started = |update: Option<&str>| {
+        let mut e = engine(Options {
+            key: Some("replay-key".into()),
+            secret: Some("replay-secret".into()),
+            ..Options::default()
+        });
+        e.start(0.0);
+        let mut private = None;
+        let mut orders = None;
+        let mut tpsl_read = false;
+        for _ in 0..20 {
+            for action in prepared_now(&mut e) {
+                match action {
+                    Action::WsConnect { socket, url, .. } => {
+                        if url.contains("/private/") {
+                            private = Some(socket);
+                        }
+                        e.handle(0.0, Event::WsOpened { socket });
+                    }
+                    Action::Http(r) if r.url.contains("/trade/get_pending_orders") => {
+                        orders = Some(r.id)
+                    }
+                    Action::Http(r) => {
+                        tpsl_read |= r.url.contains("/tpsl/");
+                        let body = if r.url.ends_with("/trading_pairs") {
+                            PAIRS
+                        } else if r.url.ends_with("/tickers") {
+                            TICKERS
+                        } else if r.url.contains("get_pending_positions") {
+                            POSITIONS
+                        } else if r.url.contains("/tpsl/") {
+                            TPSL
+                        } else {
+                            ACCOUNT
+                        };
+                        reply(&mut e, r.id, body);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(tpsl_read && !e.store().loaded().orders, "one read is out");
+        if let Some(update) = update {
+            event(&mut e, private.unwrap(), update);
+        }
+        reply(&mut e, orders.unwrap(), ORDERS);
+        assert!(e.store().loaded().orders);
+        ["protect__position-1__sl", "protect__position-1__tp"].map(|id| {
+            let row = e.store().order(id).unwrap();
+            (row.amount, row.remaining, row.reduce_only)
+        })
+    };
+    assert_eq!(started(None), [(0.01, 0.01, false); 2], "nothing said so");
+    let update = r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"protect","positionId":"position-1","side":"BUY","status":"NEW","type":"POSITION_TPSL","slQty":"0.01","slStopType":"MARK_PRICE","slPrice":"100000"}}"#;
+    assert_eq!(started(Some(update)), [(0.0, 0.0, true); 2]);
+}
+
 #[test]
 fn a_position_tpsl_with_both_legs_lists_two_orders() {
     let (mut e, socket) = with_full_stop(false);
@@ -1375,7 +1507,21 @@ fn kept_sibling_is_replaced_only_after_history_proves_the_cancel() {
             matches!(a, Action::Http(r) if r.method == Method::Post && r.url.ends_with("place_order"))
         });
         assert_eq!(replaced, proven, "{history_status}: {actions:?}");
-        if !proven {
+        if proven {
+            let kept = actions
+                .iter()
+                .find_map(|a| match a {
+                    Action::Http(r) if r.method == Method::Post => Some(r),
+                    _ => None,
+                })
+                .unwrap();
+            // Back for the whole position, not at the size REST listed.
+            assert!(kept.url.ends_with("/tpsl/position/place_order"), "{kept:?}");
+            let body: serde_json::Value =
+                serde_json::from_str(kept.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["slPrice"], "100000", "{body}");
+            assert!(body.get("slQty").is_none(), "{body}");
+        } else {
             assert!(actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 121, error })
