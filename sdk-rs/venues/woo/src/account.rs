@@ -1811,14 +1811,22 @@ impl Woo {
                 };
                 let id = if algo { &r.algo_order_id } else { regular_id };
                 let id = if id.is_empty() { &r.id } else { id };
+                // A fill stands: a late cancel too sparse to read does not turn it into a cancel.
+                let filled = cx
+                    .store
+                    .order(id)
+                    .is_some_and(|o| o.status == OrderStatus::Closed);
                 if !id.is_empty() {
-                    self.account.terminal.insert(id.clone(), (status, cx.now));
-                    self.account_stamp(id);
+                    if !filled {
+                        self.account.terminal.insert(id.clone(), (status, cx.now));
+                        self.account_stamp(id);
+                    }
                     let children: Vec<_> = cx
                         .store
                         .orders()
                         .iter()
                         .filter(|o| o.id == *id || o.parent_id.as_deref() == Some(id.as_str()))
+                        .filter(|o| o.status != OrderStatus::Closed)
                         .map(|o| o.id.clone())
                         .collect();
                     for child in children {
