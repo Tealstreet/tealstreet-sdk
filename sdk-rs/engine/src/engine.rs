@@ -3998,6 +3998,12 @@ impl<P> Cx<'_, P> {
         (self.io.core.order_response_token == Some(epoch)).then_some(read)
     }
 
+    /// Orders are delivered again from now. A venue whose order topics come back only after its
+    /// socket opens says so, or a list read in between would end the stream gap too early.
+    pub fn orders_stream_resumed(&mut self) {
+        self.io.core.sockets.orders_stale = true;
+    }
+
     /// `commit_orders_read` for rows drawn from several independent reads: the
     /// cover and the refusals go by the earliest of `earliest` and this
     /// response's own release, never the last leg's alone (H9).

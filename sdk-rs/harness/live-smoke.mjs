@@ -20,6 +20,8 @@ import { venueMarketRules } from './live-smoke-rules.mjs';
 const BigNumber = createRequire(import.meta.url)('bignumber.js');
 // ORDERS_STALE is a warning, not a section to wait for.
 const REQUIRED = Object.values(LOADED_FLAG).reduce((mask, bit) => mask | bit, 0) & ~LOADED_FLAG.ORDERS_STALE;
+/** Every section loaded, and no order list that a stream gap may have left behind. */
+const accountReady = (loaded = 0) => (loaded & REQUIRED) === REQUIRED && !(loaded & LOADED_FLAG.ORDERS_STALE);
 const positive = (value) => Number.isFinite(value) && value > 0;
 class SmokeFailure extends Error {}
 const fail = (code) => { throw new SmokeFailure(code); };
@@ -214,7 +216,7 @@ export async function runLiveSmoke({ venue, profile, transport, write, symbol, t
     });
     host.start();
     flush = setInterval(() => host.flush(), 25);
-    await wait(() => ((snapshot().status?.loaded ?? 0) & REQUIRED) === REQUIRED);
+    await wait(() => accountReady(snapshot().status?.loaded));
     stage = 'account-snapshot';
     const initial = snapshot();
     if (initial.orders.length || initial.positions) fail('account-not-empty');
@@ -235,6 +237,7 @@ export async function runLiveSmoke({ venue, profile, transport, write, symbol, t
     await wait(() => books.has(selected.symbol));
     const rules = marketRules(recorder.records, selected, venue);
     const { amendPrice, ...order } = smokeOrder(selected, currentBook(), rules, profile.postOnly !== false);
+    await wait(() => accountReady(snapshot().status?.loaded));
     if (snapshot().orders.length || snapshot().positions) fail('account-changed-before-placement');
     healthy();
     stage = 'place';
@@ -342,7 +345,7 @@ export async function verifyLiveAccount({ venue, profile, transport, write, sele
     for (;;) {
       if (recorder.failure || filled) fail('verification-failed');
       const state = accountSnapshot(host.snapshot());
-      if (((state.status?.loaded ?? 0) & REQUIRED) === REQUIRED) {
+      if (accountReady(state.status?.loaded)) {
         const setting = state.settings.find((s) => s.symbol === selected.symbol);
         const leverage = setting?.leverage ?? (profile.leverage === 'fixed' ? 1 : NaN);
         if (state.orders.length || state.positions || state.status.hedged || leverage !== originalLeverage ||

@@ -292,6 +292,10 @@ mod repair {
                 self.snap,
                 Snap::Publish | Snap::ForeignReceipt | Snap::StaleAfterCommit
             );
+            // TEAL-933: one subject's repair never ends an account's stream gap.
+            cx.store.set_orders_loaded();
+            cx.store.mark_orders_stale(cx.now);
+            assert!(cx.store.loaded().orders_stale);
             let receipt = cx.commit_repair_snapshot(context, [token], |orders| {
                 let mut rows: Vec<Order> = orders
                     .iter()
@@ -303,6 +307,7 @@ mod repair {
                 }
                 rows
             });
+            assert!(cx.store.loaded().orders_stale);
             self.commits.push(receipt.is_some());
             let Some(receipt) = receipt else {
                 return;

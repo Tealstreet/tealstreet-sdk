@@ -310,7 +310,11 @@ impl<P> Cx<'_, P> {
         }
         let tokens: Vec<OrderSnapshotToken> = tokens.into_iter().collect();
         let began = tokens.iter().map(|token| token.1).min()?;
-        if !self.store.commit_orders_snapshot(tokens, publish) {
+        // One subject's rows merged into the rest: never the whole account listed again.
+        if !self
+            .store
+            .commit_orders_snapshot_part(tokens, Some(("", &["account"])), publish)
+        {
             return None;
         }
         let orders_revision = self.store.orders_revision();
