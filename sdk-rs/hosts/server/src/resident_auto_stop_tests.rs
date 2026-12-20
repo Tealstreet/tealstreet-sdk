@@ -1010,6 +1010,50 @@ async fn a_successor_moves_its_predecessors_stop_rather_than_placing_another() {
     set_current(previous);
 }
 
+// TEAL-936: Orderly answers a placement with its group's id and lists the stop under its own, with
+// the group as its parent. The resident takes that stop as its own and moves it.
+#[tokio::test]
+async fn a_stop_shown_under_its_answered_group_is_the_residents_own() {
+    use engine::StopScope::{Position, Standalone};
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    for (group, scope, own) in [
+        ("group-1", Some(Standalone), true),
+        ("group-2", Some(Standalone), false),
+        ("group-1", Some(Position), false),
+        ("group-1", None, false),
+    ] {
+        clock.0.set(1_000_000.0);
+        let mut world = world();
+        *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["group-1"]"#.to_owned())));
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        let mut leg = full_stop_at("leg-1", world.placed()[0].trigger_price.unwrap());
+        leg.parent_id = Some(group.into());
+        leg.extra = scope.map(|scope| engine::OrderExtra {
+            stop_scope: Some(scope),
+            ..Default::default()
+        });
+        world.venue.store.borrow_mut().orders.push(leg);
+        clock.0.set(1_001_000.0);
+        world.resident.round(true).await;
+        assert_eq!(world.resident.held().is_empty(), own, "{group} {scope:?}");
+        world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+        clock.0.set(1_200_000.0);
+        world.resident.round(true).await;
+        let moved = world
+            .venue
+            .sent
+            .borrow()
+            .iter()
+            .any(|command| matches!(command, Command::AmendOrder { id, .. } if id == "leg-1"));
+        assert_eq!(moved, own, "{group} {scope:?}: {:?}", world.writes());
+        assert_eq!(world.placed().len(), 1, "{group} {scope:?}");
+    }
+    set_current(previous);
+}
+
 // Codex r3 7 (#4417): the unresolved signal names no account, symbol or order: its journal line
 // and its Sentry event carry only the closed fields other server events do.
 #[tokio::test]

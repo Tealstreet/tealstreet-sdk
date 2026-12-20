@@ -347,8 +347,8 @@ pub struct Unresolved {
 
 /// How a held placement stands in an authoritative read of the account's orders.
 enum Reconciled {
-    /// Resting: a working protective stop of its symbol and side under one of its ids.
-    Resting,
+    /// Resting: the ids of the working protective stops of its symbol and side that are its own.
+    Resting(Vec<String>),
     /// Ended: a row of it closed or cancelled, or one of its ids filled, no row of it is live
     /// and the position it guarded is flat. A partial fill of a stop not yet shown stays held.
     Ended,
@@ -392,6 +392,19 @@ impl Unresolved {
             })
     }
 
+    /// `order` is this placement's: under one of its ids, or, on a venue that answers with the
+    /// group's id and lists the stop under its own (Orderly, TEAL-936), under that group. Only a
+    /// stop the venue marks standalone, as an entry's attached stop has the entry as its parent.
+    fn names(&self, order: &engine::Order) -> bool {
+        self.ids.contains(&order.id)
+            || order.extra.as_ref().and_then(|extra| extra.stop_scope)
+                == Some(engine::StopScope::Standalone)
+                && order
+                    .parent_id
+                    .as_ref()
+                    .is_some_and(|group| self.ids.contains(group))
+    }
+
     /// Its standing in `store`, or None while it may still be live and unseen: the orders read
     /// is not yet authoritative, or a row of it is in a transitional state (creating, updating,
     /// cancelling), which the maintainer would not count as protection. An id alone could be
@@ -408,14 +421,19 @@ impl Unresolved {
             .orders
             .iter()
             .filter(|order| {
-                self.ids.contains(&order.id)
+                self.names(order)
                     && order.side == self.side
                     && is_loss_stop_for(&order_of(order), &self.symbol, guards)
             })
             .collect();
         use engine::OrderStatus::{Canceled, Closed, Open};
-        if rows.iter().any(|order| order.status == Open) {
-            Some(Reconciled::Resting)
+        let resting: Vec<String> = rows
+            .iter()
+            .filter(|order| order.status == Open)
+            .map(|order| order.id.clone())
+            .collect();
+        if !resting.is_empty() {
+            Some(Reconciled::Resting(resting))
         } else if rows
             .iter()
             .any(|order| matches!(order.status, Closed | Canceled))
@@ -467,8 +485,8 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
     let now = executor::now_ms();
     held.retain(now, |placement| match placement.reconciled(store) {
         None => !placement.restored_gone(store, now),
-        Some(Reconciled::Resting) => {
-            for id in &placement.ids {
+        Some(Reconciled::Resting(shown)) => {
+            for id in placement.ids.iter().chain(&shown) {
                 match placement.restored {
                     // a record can be old enough for the trader to have taken the slot since
                     Some(at) => state.remember_restored_auto_stop(id, account, at, now),
