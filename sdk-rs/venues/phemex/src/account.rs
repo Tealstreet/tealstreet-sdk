@@ -742,7 +742,6 @@ impl PhemexPerpetuals {
         self.account.authenticated = false;
         self.account.open = false;
         self.account.snapshot = false;
-        self.account.snapshot_revision = self.account.order_revision;
         self.account.sequence = None;
         Ok(())
     }
@@ -1330,6 +1329,9 @@ impl PhemexPerpetuals {
             }
             LifecycleEvent::Authenticated { epoch, first: true } => {
                 self.account.authenticated = true;
+                // The list answers this subscription, so only a change after it makes the list
+                // unsafe. One while the stream was dialling is already in it (TEAL-933).
+                self.account.snapshot_revision = self.account.order_revision;
                 cx.set_socket_interests(
                     epoch.feed(),
                     vec![Interest::from_wire_args("aop_p.subscribe")],

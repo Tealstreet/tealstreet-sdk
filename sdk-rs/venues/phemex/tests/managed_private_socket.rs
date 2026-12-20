@@ -17,6 +17,8 @@ fn snapshot(sequence: u64) -> String {
     format!(r#"{{"type":"snapshot","sequence":{sequence},"orders_p":[{ORDER}]}}"#)
 }
 
+const CANCELLED: &str = r#"{"code":0,"data":{"orderID":"one","ordStatus":"Canceled"}}"#;
+
 struct Harness {
     e: Engine<PhemexPerpetuals>,
     now: f64,
@@ -450,4 +452,44 @@ fn retired_private_epoch_cannot_publish_into_a_fresh_snapshot() {
     assert_eq!(h.e.store().order("one").unwrap().price, 69000.);
     h.message(&snapshot(2).replace("69000", "70000"));
     assert_eq!(h.e.store().order("one").unwrap().price, 70000.);
+}
+
+/// TEAL-933: an order ended by this engine while the stream was coming back. The list is asked
+/// for after that, so it is whole: an order that is gone must not stay listed.
+#[test]
+fn an_order_change_before_the_subscription_does_not_spoil_the_list() {
+    for late in [false, true] {
+        let mut h = Harness::new();
+        h.advance(NOW + 4_000.);
+        h.open();
+        h.message(AUTHED);
+        h.message(&snapshot(1));
+        let old = h.socket();
+        h.event(Event::WsClosed {
+            socket: old,
+            code: 1006,
+        });
+        h.e.handle_command(
+            h.now,
+            safe_cex_engine::Command::CancelOrders {
+                command: 1,
+                ids: vec!["one".into()],
+            },
+            None,
+        )
+        .unwrap();
+        h.collect();
+        if !late {
+            h.respond("/g-orders/cancel", CANCELLED);
+        }
+        h.advance(h.now + 5_000.);
+        assert_ne!(h.socket(), old);
+        h.open();
+        h.message(AUTHED);
+        if late {
+            h.respond("/g-orders/cancel", CANCELLED);
+        }
+        h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+        assert_eq!(h.e.store().loaded().orders_stale, late);
+    }
 }
