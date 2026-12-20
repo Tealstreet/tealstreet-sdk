@@ -4995,6 +4995,15 @@ pub trait Venue {
         &[]
     }
 
+    /// Whether a Business socket carries account orders, so that losing it leaves the order list
+    /// stale as losing a Private one does.
+    fn business_carries_orders() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Whether this venue uses managed sockets. Engine<V> reads it statically,
     /// so a venue that does not declare it compiles every managed path out.
     #[inline]
@@ -5785,6 +5794,16 @@ fn new_core(
 }
 
 impl<V: Venue> Engine<V> {
+    /// `new`, held on the heap. The venue registry has one branch per venue, and a debug build
+    /// keeps every branch's engine in that one frame: by value they filled a 2 MiB test stack.
+    #[inline(never)]
+    pub fn boxed(
+        venue: V,
+        entropy: Option<crate::entropy::Entropy>,
+    ) -> Result<Box<Self>, VenueError> {
+        Ok(Box::new(Self::new(venue, entropy)?))
+    }
+
     pub fn new(venue: V, entropy: Option<crate::entropy::Entropy>) -> Result<Self, VenueError> {
         let http_release = V::http_release();
         let (store, mut core) = new_core(
@@ -5810,6 +5829,7 @@ impl<V: Venue> Engine<V> {
                 socket_capabilities: V::socket_capabilities(),
             },
         )?;
+        core.sockets.business_orders = V::business_carries_orders();
         core.independent_write_plans = V::independent_write_plans();
         core.native_independent_write_plans = V::native_independent_write_plans();
         core.write_failure_text = V::write_failure_text();
@@ -6581,8 +6601,7 @@ impl<V: Venue> Engine<V> {
             _ => {}
         }
         self.handle_received(now, event);
-        self.store
-            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
+        self.settle_store();
         if self.io.core.public_feed_watch.is_due(now) {
             let core = &mut self.io.core;
             core.actions
@@ -6631,8 +6650,7 @@ impl<V: Venue> Engine<V> {
             self.io.receive_command_wait(id, Some(deadline), now);
         }
         self.handle_received(now, Event::Command(command));
-        self.store
-            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
+        self.settle_store();
         self.io.core.command_waits.end_receipt();
         #[cfg(feature = "repair-mutations")]
         self.flush_repair_notices(now);
@@ -6675,8 +6693,20 @@ impl<V: Venue> Engine<V> {
         }
         self.io.core.visible_cancel_commands.extend(kept);
         self.flush_http_owner_retirements();
+        self.settle_store();
+    }
+
+    /// What an entry point owes the store once its event is handled.
+    fn settle_store(&mut self) {
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
+        self.settle_orders_gap();
+    }
+
+    fn settle_orders_gap(&mut self) {
+        if std::mem::take(&mut self.io.core.sockets.orders_stale) {
+            self.store.mark_orders_stale(self.io.core.dispatch_now);
+        }
     }
 
     fn handle_received(&mut self, now: f64, event: Event<'_>) {
@@ -9019,6 +9049,8 @@ impl<V: Venue> Engine<V> {
             self.fence_socket_actions(self.io.core.dispatch_now);
         }
         self.flush_preflight_readiness(self.io.core.dispatch_now);
+        // Draining can itself retire a socket.
+        self.settle_orders_gap();
         if self.store.take_rejected_empty_catalogue() {
             push_event(
                 &mut self.io.core.actions,
@@ -9625,6 +9657,12 @@ struct SocketRoles {
     private: Vec<SocketId>,
     /// Closes per role whose replacement connect has not happened yet.
     awaiting_reconnect: [u32; 3],
+    /// `V::business_carries_orders()`, copied once by `Engine::new`.
+    business_orders: bool,
+    /// Per role, sockets that closed, for any reason, and have not been reopened.
+    gaps: [u32; 3],
+    /// The store has yet to be told its orders may miss what a gap hid.
+    orders_stale: bool,
 }
 
 impl SocketRoles {
@@ -9645,6 +9683,23 @@ impl SocketRoles {
     fn opened(&mut self, socket: SocketId) {
         if let Some((_, _, opened)) = self.live.iter_mut().find(|(id, _, _)| *id == socket) {
             *opened = true;
+        }
+        self.end_gap(socket);
+    }
+
+    fn carries_orders(&self, role: u8) -> bool {
+        role == 1 || role == 2 && self.business_orders
+    }
+
+    /// A list read while the stream was down misses what changed before it came back, so the
+    /// reopened stream marks the orders stale again.
+    fn end_gap(&mut self, socket: SocketId) {
+        if let Some(role) = self.role_of(socket)
+            && self.carries_orders(role)
+            && self.gaps[role as usize] > 0
+        {
+            self.gaps[role as usize] -= 1;
+            self.orders_stale = true;
         }
     }
 
@@ -9679,6 +9734,10 @@ impl SocketRoles {
                 self.awaiting_reconnect[role as usize].saturating_add(1);
         }
         self.private.retain(|id| *id != socket);
+        if self.carries_orders(role) {
+            self.gaps[role as usize] = self.gaps[role as usize].saturating_add(1);
+            self.orders_stale = true;
+        }
         true
     }
 

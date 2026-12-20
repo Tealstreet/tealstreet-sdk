@@ -18,7 +18,8 @@ import { createPrivateRecorder } from './live-smoke-tape.mjs';
 import { venueMarketRules } from './live-smoke-rules.mjs';
 
 const BigNumber = createRequire(import.meta.url)('bignumber.js');
-const REQUIRED = Object.values(LOADED_FLAG).reduce((mask, bit) => mask | bit, 0);
+// ORDERS_STALE is a warning, not a section to wait for.
+const REQUIRED = Object.values(LOADED_FLAG).reduce((mask, bit) => mask | bit, 0) & ~LOADED_FLAG.ORDERS_STALE;
 const positive = (value) => Number.isFinite(value) && value > 0;
 class SmokeFailure extends Error {}
 const fail = (code) => { throw new SmokeFailure(code); };

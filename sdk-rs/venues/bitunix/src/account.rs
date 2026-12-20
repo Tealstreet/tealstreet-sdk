@@ -1513,10 +1513,16 @@ impl BitunixFutures {
             read.serial,
             read.epoch,
         );
-        if !cx
-            .store
-            .commit_orders_snapshot([token], |current| self.apply_orders_snapshot(current, read))
-        {
+        let part = match read.axis {
+            _ if read.partial_orders() => "",
+            Axis::Tpsl => "tpsl",
+            _ => "regular",
+        };
+        if !cx.store.commit_orders_snapshot_part(
+            [token],
+            Some((part, &["regular", "tpsl"])),
+            |current| self.apply_orders_snapshot(current, read),
+        ) {
             self.debounce(cx, Axis::Orders);
             return;
         }

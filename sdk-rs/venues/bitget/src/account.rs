@@ -851,7 +851,9 @@ impl BitgetFutures {
         }
         // An owed full census (an Unknown write, a refresh ask) is never answered
         // by the safety read's normal page alone, which proves no cover.
-        let virtual_only = virtual_only && !self.account.orders_dirty;
+        // Stop orders missed during a stream gap are only in the full read.
+        let virtual_only =
+            virtual_only && !self.account.orders_dirty && !cx.store.loaded().orders_stale;
         self.account.orders_in_flight = true;
         self.account.orders_dirty = false;
         self.order_page(

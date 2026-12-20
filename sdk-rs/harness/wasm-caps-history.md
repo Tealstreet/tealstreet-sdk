@@ -5573,3 +5573,22 @@ adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
 | kucoin | 2151923 | 2152448 | 2162688 | 10765 | `3f16e8939253fc523eb022e22fe4037cfffb78d58c8056be80e4923bf3e1b23d` |
 | mexc | 2234117 | 2234368 | 2244608 | 10491 | `60c80551644b4a511e2d12b9baa715c0040652afd552fc49e1b48510916a2b14` |
 | txflow | 2423782 | 2422784 | 2434048 | 10266 | `05e65e316d63ed50b79a6ef4fc8071be541d060328ee6bdb744c32ee95e1f268` |
+
+## 2026-12-20 — TEAL-933 order lists marked stale across a stream gap (#4447)
+
+Commit `c09f0f5828` measured by its own CI family artifacts and combined job (run 50551291153,
+job 155981444136). The growth is the shared engine's gap tracking: which sockets carry orders, and
+which parts of the account were listed since. Two later commits add a few conditions and a Bybit
+re-read. Modules over their cap, or with under 1 KiB left for those, are raised. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| apexomni | 2381118 | 2381824 | 2392064 | 10946 | `74e04344ead68c7ccc1828bb851c666c184d55b92302d0a0e224fed184d8f2a6` |
+| backpack | 2410906 | 2411520 | 2421760 | 10854 | `8f1e8c4832842df00fc9269f877db99ca848c5a6a8c61f4426e64d3f910d88b2` |
+| cryptocom | 2082908 | 2082816 | 2094080 | 11172 | `c433cdb846269c8e0c66eefc6c4137f035894471985c43d9f82e7a0b794f0aae` |
+| hyperliquid | 2658293 | 2658304 | 2668544 | 10251 | `1b9bd941362c9df62f770de7b0393ea1fddbf5ddc8c3d0f451394d9aa658b3d6` |
+| kraken | 2556064 | 2555904 | 2567168 | 11104 | `5aee21521462f2bd2eaaa796e5aa15677d4757f78eb1dbef90d927ad98a99e7a` |
+| lighter | 2591950 | 2592768 | 2603008 | 11058 | `a8d95bee35f664ddf24563784e951af6d19eba76459508049e352e3f523eea6e` |
+| weex | 2298285 | 2298880 | 2309120 | 10835 | `e26393ecf0554e8b60cc96abf53f14e63cc5f82384b6e9eff47a62582e693731` |
+| combined | 19931946 | 19928064 | 19942400 | 10454 | `37b17bda1bffc2008db32e778f0e08eb39eeb0c734898bd81bec19e8d6beb8ef` |
