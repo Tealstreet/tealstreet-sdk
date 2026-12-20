@@ -634,6 +634,25 @@ fn a_stop_is_marked_standalone_only_when_its_root_is_known_to_be_no_entry() {
             assert_eq!(scope(e.store()), streamed, "after a leaf alone: {rows}");
         }
     }
+    for (rows, scope) in [(bracket.as_str(), None), ("[]", None), (pair.as_str(), own)] {
+        for root in ["", r#""rootAlgoOrderId":0,"#] {
+            let (mut e, socket) = ready_with(ORDER, rows, POSITIONS);
+            let rootless = leaf.replace(r#""rootAlgoOrderId":100,"#, root);
+            for text in [
+                rootless.as_str(),
+                &leaf.replace(r#""seq":9"#, r#""seq":10"#),
+            ] {
+                ws(&mut e, socket, text);
+                let order = e.store().order("101").unwrap();
+                assert_eq!(order.price, 48000.0);
+                assert_eq!(
+                    order.extra.as_ref().and_then(|extra| extra.stop_scope),
+                    scope,
+                    "{rows} {text}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

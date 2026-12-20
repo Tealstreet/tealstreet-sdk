@@ -896,11 +896,12 @@ impl Orderly {
                     OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
                 )
                 && lineage.iter().all(|r| r.algo_type != "BRACKET")
-                && (lineage[0].algo_order_id.0 == parent
-                    || created.is_some()
-                    || cx.store.order(id).is_some_and(|old| {
-                        old.extra.as_ref().and_then(|e| e.stop_scope) == Some(StopScope::Standalone)
-                    }));
+                && (cx.store.order(id).is_some_and(|old| {
+                    old.extra.as_ref().and_then(|e| e.stop_scope) == Some(StopScope::Standalone)
+                })
+                    // an update that names no root falls back to its own id, which proves nothing
+                    || lineage.iter().any(|r| r.root_algo_order_id.0 == parent)
+                        && (lineage[0].algo_order_id.0 == parent || created.is_some()));
             out.push(MappedOrder {
                 order: Order {
                     id: id.clone(),
