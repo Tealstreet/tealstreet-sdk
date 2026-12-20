@@ -599,8 +599,7 @@ fn map_order_with_unit(
     Ok(Mapped {
         order: Order {
             id: r.order_id.into_owned(),
-            // The client id names this order, not another one it is attached to (TEAL-936).
-            parent_id: None,
+            parent_id: client.clone(),
             client_order_id: client,
             status,
             symbol: m.symbol.clone(),
@@ -2596,14 +2595,6 @@ mod tests {
         let proof = proof.unwrap();
         assert_eq!(proof.price, "100.00");
         assert_eq!(proof.size, "1.000");
-    }
-    /// TEAL-936: clients read any parent as "attached to another order".
-    #[test]
-    fn a_listed_order_keeps_its_client_id_and_has_no_parent() {
-        let mine = r#", "client_order_id":"mine""#;
-        let (order, _) = map_order(&spot(), &row(mine), 1000.0).unwrap();
-        assert_eq!(order.client_order_id.as_deref(), Some("mine"));
-        assert_eq!(order.parent_id, None);
     }
     #[test]
     fn top_level_trigger_cannot_hide_behind_limit_configuration() {

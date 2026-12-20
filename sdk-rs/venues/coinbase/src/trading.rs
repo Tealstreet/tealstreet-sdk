@@ -387,7 +387,7 @@ impl Coinbase {
             },
             order: Box::new(Order {
                 id: String::new(),
-                parent_id: None,
+                parent_id: Some(client.clone()),
                 client_order_id: Some(client),
                 status: OrderStatus::Open,
                 symbol: market.symbol.clone(),

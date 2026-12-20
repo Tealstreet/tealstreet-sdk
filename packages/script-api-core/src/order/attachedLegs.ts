@@ -6,8 +6,8 @@ import { OrderType } from '@tealstreet/safe-cex/src/types';
  * Bybit reports an entry's attached stop or take profit as its own row (`<entry>__stop_loss`), cloned from the
  * entry: not reduce-only, the same amount, the other side, `parentId` naming the entry (TEAL-563/564).
  *
- * `parentId` alone does not make a leg: Orderly sets it on every algo order, as WOO and Coinbase did on orders of
- * their own until TEAL-936. A leg is a stop or take profit, neither reduce-only nor close, the same size as its
+ * `parentId` alone does not make a leg: Coinbase sets it to the client id on every order, Orderly to the group's
+ * id on every algo order, and WOO set a lone stop's own id until TEAL-936. A leg is a stop or take profit, neither reduce-only nor close, the same size as its
  * entry, whose entry is in the same list on the same symbol and the other side. The web host's `enforcedRiskAttachedLegs.ts` reads legs by
  * this same rule; keep the two in step.
  */
