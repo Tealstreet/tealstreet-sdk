@@ -887,6 +887,20 @@ impl Orderly {
                     || prior.is_some_and(|p| p.mode == mode));
             let seq = lineage.iter().rev().find_map(|r| r.seq);
             let timestamp = lineage.iter().rev().find_map(|r| r.timestamp);
+            // Every algo row names its root, so the parent alone does not tell a position's own stop from one
+            // attached to a BRACKET entry (TEAL-936). Unmarked when no message has shown what the root is.
+            let standalone = algo
+                && reduce_only
+                && matches!(
+                    kind,
+                    OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
+                )
+                && lineage.iter().all(|r| r.algo_type != "BRACKET")
+                && (lineage[0].algo_order_id.0 == parent
+                    || created.is_some()
+                    || cx.store.order(id).is_some_and(|old| {
+                        old.extra.as_ref().and_then(|e| e.stop_scope) == Some(StopScope::Standalone)
+                    }));
             out.push(MappedOrder {
                 order: Order {
                     id: id.clone(),
@@ -907,7 +921,10 @@ impl Orderly {
                     trigger_type: triggered.then_some(StopTriggerType::MarkPrice),
                     take_profit: None,
                     stop_loss: None,
-                    extra: None,
+                    extra: standalone.then(|| OrderExtra {
+                        stop_scope: Some(StopScope::Standalone),
+                        ..Default::default()
+                    }),
                 },
                 row,
                 proof: Proof {

@@ -204,13 +204,13 @@ pub fn is_position_full_stop(order: &Order) -> bool {
 pub fn is_position_partial_stop(order: &Order) -> bool {
     order.extra.as_ref().and_then(|extra| extra.stop_scope) == Some(OrderStopScope::Position)
         && !is_full_stop(order)
-        && order.parent_id.is_none()
+        && !order.is_attached()
 }
 
 /// TS: isFullSlotStop.
 pub fn is_full_slot_stop(order: &Order, exchange_name: &str) -> bool {
     if exchange_name == "hyrotrader" {
-        order.parent_id.is_none() && is_full_stop(order)
+        !order.is_attached() && is_full_stop(order)
     } else {
         is_position_full_stop(order)
     }
@@ -262,7 +262,7 @@ fn utf16_cmp(a: &str, b: &str) -> Ordering {
 
 /// TS: mayBeUnrecordedAutoStop.
 fn may_be_unrecorded_auto_stop(order: &Order, exchange_name: &str) -> bool {
-    if order.parent_id.is_some() || is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
+    if order.is_attached() || is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
         return false;
     }
     if !is_loss_stop_for(order, &order.symbol, stop_guards_side(order)) {
@@ -587,7 +587,7 @@ impl AutoStopState {
             .client_order_id
             .as_deref()
             .is_some_and(|id| !id.is_empty())
-            || order.parent_id.is_some()
+            || order.is_attached()
         {
             return false;
         }
@@ -807,7 +807,7 @@ impl AutoStopState {
                 .iter()
                 .filter(|o| {
                     o.status == OrderStatus::Open
-                        && o.parent_id.is_none()
+                        && !o.is_attached()
                         && !is_auto_stop_client_order_id(o.client_order_id.as_deref())
                         && self.recorded_ownership(account, &o.id).is_none()
                         && is_loss_stop_for(o, &o.symbol, stop_guards_side(o))
@@ -876,7 +876,7 @@ impl AutoStopState {
             .find(|o| {
                 o.status == OrderStatus::Open
                     && is_loss_stop_for(o, symbol, side)
-                    && o.parent_id.is_none()
+                    && !o.is_attached()
                     && is_full_slot_stop(o, exchange_name)
                     && !self.owns_auto_stop(o, orders, account, now)
             })
@@ -898,7 +898,8 @@ impl AutoStopState {
         if is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
             return true;
         }
-        if let Some(parent_id) = &order.parent_id
+        if order.is_attached()
+            && let Some(parent_id) = &order.parent_id
             && *parent_id != order.id
         {
             return orders
@@ -1041,9 +1042,7 @@ impl AutoStopState {
         exchange_name: &str,
         now: f64,
     ) {
-        if order.parent_id.is_some()
-            || is_auto_stop_client_order_id(order.client_order_id.as_deref())
-        {
+        if order.is_attached() || is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
             return;
         }
         if !may_be_unrecorded_auto_stop(order, exchange_name) {
@@ -1106,7 +1105,7 @@ impl AutoStopState {
             .iter()
             .filter(|o| {
                 is_loss_stop_for(o, symbol, side)
-                    && o.parent_id.is_none()
+                    && !o.is_attached()
                     && (is_full_stop(o) || o.reduce_only)
                     && self.owns_auto_stop(o, orders, account, now)
             })
