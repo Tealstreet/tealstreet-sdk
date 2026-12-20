@@ -1466,3 +1466,36 @@ fn native_frame_preflight_allows_exact_limit_and_refuses_one_extra_byte_as_capac
         assert_eq!(h.engine.store().ticker(SYMBOL).unwrap().last, 105.);
     }
 }
+
+/// TEAL-933: its order list covers the whole account, so it ends a stream gap.
+#[test]
+fn the_order_list_after_a_private_reconnect_clears_the_stale_mark() {
+    let mut h = Harness::new(PublicFeedPolicy::Direct);
+    let old = h.open(SocketChannel::Private);
+    h.http.clear();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    assert!(h.engine.store().loaded().orders_stale);
+    h.advance(h.now + 2000.);
+    let new = h.socket(SocketChannel::Private);
+    assert_ne!(old, new);
+    h.http.clear();
+    h.open(SocketChannel::Private);
+    let list = h
+        .http
+        .iter()
+        .find(|request| request.url.ends_with("/orders"))
+        .expect("orders are listed at the reopen")
+        .id;
+    h.event(Event::HttpResponse {
+        request: list,
+        response: Response {
+            status: 200,
+            headers: "",
+            body: "[]",
+        },
+    });
+    assert!(!h.engine.store().loaded().orders_stale);
+}

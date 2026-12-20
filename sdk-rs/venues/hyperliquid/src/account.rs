@@ -1267,10 +1267,25 @@ impl Hyperliquid {
             self.refresh_orders_scope(cx, "");
             return;
         }
+        for dex in self.every_dex() {
+            self.refresh_account_scope(cx, &dex);
+        }
+    }
+    fn every_dex(&self) -> Vec<String> {
         let mut dexes = vec![String::new()];
         dexes.extend(self.dex_names.iter().cloned());
-        for dex in dexes {
-            self.refresh_account_scope(cx, &dex);
+        dexes
+    }
+    /// The private stream is back. An order list already out was asked for before that, proves
+    /// nothing about the gap and would absorb the new ask: another follows it.
+    pub(crate) fn owe_orders_behind_open_reads(&mut self, cx: &Cx<'_, Pending>) {
+        if self.spot || !cx.store.loaded().orders_stale {
+            return;
+        }
+        for dex in self.every_dex() {
+            if self.account.inflight.contains(&format!("orders:{dex}")) {
+                self.account.orders_refresh_due.insert(dex);
+            }
         }
     }
     pub(crate) fn refresh_account_scope(&mut self, cx: &mut Cx<'_, Pending>, dex: &str) {

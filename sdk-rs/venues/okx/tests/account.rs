@@ -1575,4 +1575,39 @@ fn losing_the_stop_order_socket_marks_loaded_orders_stale() {
         },
     );
     assert!(e.store().loaded().orders && e.store().loaded().orders_stale);
+
+    // Its topics come back only after the login: a list read before that ends nothing.
+    let mut timers: Vec<_> = prepared(&mut e, 6.)
+        .iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*at_ms, *timer)),
+            _ => None,
+        })
+        .collect();
+    timers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (business, at) = timers
+        .into_iter()
+        .find_map(|(at, timer)| {
+            e.handle(at, Event::TimerFired { timer });
+            prepared(&mut e, at).into_iter().find_map(|a| match a {
+                Action::WsConnect { socket, url, .. } if url.ends_with("/business") => {
+                    Some((socket, at))
+                }
+                _ => None,
+            })
+        })
+        .expect("replacement business socket");
+    e.handle(at, Event::WsOpened { socket: business });
+    prepared(&mut e, at);
+    e.store_mut().set_orders(Vec::new());
+    assert!(!e.store().loaded().orders_stale);
+    e.handle(
+        at,
+        Event::WsMessage {
+            socket: business,
+            text: r#"{"event":"login","code":"0","msg":""}"#,
+        },
+    );
+    handoff_actions(&mut e, at);
+    assert!(e.store().loaded().orders_stale);
 }

@@ -60,7 +60,10 @@ not at all after a failed read. An older source never sends the bit.
 - A Business socket counts only where `Venue::business_carries_orders` says so
   (OKX stop orders).
 - On venues without `commit_orders_read`, a list asked for before the reopen and
-  answered after it still ends the gap.
+  answered after it still ends the gap. So does a list with an unreadable row, on
+  most of them: a clear flag does not prove that an order nobody could read is absent.
+- A list read while the socket is still down clears the flag until the socket
+  reopens.
 
 ## Crates
 

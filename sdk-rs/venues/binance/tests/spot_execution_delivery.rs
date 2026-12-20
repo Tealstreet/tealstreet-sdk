@@ -657,3 +657,23 @@ fn a_rejected_row_keeps_only_a_stored_order_on_its_own_symbol() {
         .collect();
     assert_eq!(ids, ["a"]);
 }
+
+/// TEAL-933: the list asked for at the resubscription must be the one that counts.
+#[test]
+fn the_first_order_list_after_a_reconnect_is_kept() {
+    let mut h = ready("[]");
+    let old = h.socket("ws-api/v3").unwrap();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    h.advance(1000.0);
+    let socket = h.socket("ws-api/v3").unwrap();
+    assert_ne!(old, socket);
+    h.event(Event::WsOpened { socket });
+    subscribe(&mut h);
+    assert!(h.engine.store().loaded().orders_stale);
+    h.respond("/api/v3/openOrders", 200, &orders("2"));
+    assert!(h.engine.store().order("maker").is_some());
+    assert!(!h.engine.store().loaded().orders_stale);
+}

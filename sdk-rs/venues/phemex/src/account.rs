@@ -239,7 +239,9 @@ pub struct State {
     open: bool,
     authenticated: bool,
     snapshot: bool,
-    snapshot_revision: u64,
+    /// The order revision the coming list must still match; `None` when a write was unfinished
+    /// as the list was asked for, so the list may or may not show what it did.
+    snapshot_revision: Option<u64>,
     sequence: Option<u64>,
     next_id: Cell<u64>,
     terminals: HashMap<String, u64>,
@@ -742,7 +744,6 @@ impl PhemexPerpetuals {
         self.account.authenticated = false;
         self.account.open = false;
         self.account.snapshot = false;
-        self.account.snapshot_revision = self.account.order_revision;
         self.account.sequence = None;
         Ok(())
     }
@@ -1330,6 +1331,12 @@ impl PhemexPerpetuals {
             }
             LifecycleEvent::Authenticated { epoch, first: true } => {
                 self.account.authenticated = true;
+                // The list answers this subscription, so only a change after it makes the list
+                // unsafe. One while the stream was dialling is already in it (TEAL-933).
+                self.account.snapshot_revision = self
+                    .trading
+                    .settled()
+                    .then_some(self.account.order_revision);
                 cx.set_socket_interests(
                     epoch.feed(),
                     vec![Interest::from_wire_args("aop_p.subscribe")],
@@ -1672,7 +1679,7 @@ impl PhemexPerpetuals {
         }
         if let Some(rows) = orders {
             let safe_snapshot =
-                snapshot && self.account.snapshot_revision == self.account.order_revision;
+                snapshot && self.account.snapshot_revision == Some(self.account.order_revision);
             let mut staged = Vec::new();
             for row in &rows {
                 if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
@@ -2281,7 +2288,9 @@ impl PhemexPerpetuals {
         }
         let receipt = if self.has_late_subjects(&read.symbol) && cx.store.loaded().orders {
             read.snapshot.take().and_then(|token| {
-                cx.commit_repair_snapshot(context, [token], |current| {
+                // One symbol's rows: never the whole account listed again.
+                let part = Some(("", &["account"][..]));
+                cx.commit_repair_snapshot(context, [token], part, |current| {
                     let mut merged = current.to_vec();
                     for order in &published {
                         if let Some(old) = merged.iter_mut().find(|old| old.id == order.id) {
