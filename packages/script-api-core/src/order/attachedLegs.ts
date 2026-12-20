@@ -1,6 +1,6 @@
 import type { Order } from '@tealstreet/safe-cex/src/types';
 
-import { OrderType } from '@tealstreet/safe-cex/src/types';
+import { OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
 
 /**
  * Bybit reports an entry's attached stop or take profit as its own row (`<entry>__stop_loss`), cloned from the
@@ -14,6 +14,13 @@ import { OrderType } from '@tealstreet/safe-cex/src/types';
 const LEG_TYPES = new Set<string>([OrderType.StopLoss, OrderType.TakeProfit]);
 
 const isChildRow = (order: Order) => order.parentId !== undefined && order.parentId !== order.id;
+
+/**
+ * Attached to another order, so not the position's own stop. A venue can name a group as the parent of a stop that
+ * stands alone, and marks that stop (Orderly, TEAL-936). Whether a stop protects anything still counts any parent.
+ */
+export const isAttachedOrder = (order: Order): boolean =>
+  order.parentId !== undefined && order.extra?.stopScope !== OrderStopScope.Standalone;
 
 /** The entry `order` is attached to in `orders`, or undefined when it is not an attached leg there. */
 export const attachedLegEntry = <T extends Order>(order: Order, orders: readonly T[]): T | undefined => {

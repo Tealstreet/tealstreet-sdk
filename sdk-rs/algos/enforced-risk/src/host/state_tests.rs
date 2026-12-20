@@ -90,7 +90,33 @@ fn owns_only_tagged_stops() {
         parent_id: Some("entry".into()),
         ..sl
     };
-    assert_eq!(whole(vec![attached]), None);
+    assert_eq!(whole(vec![attached.clone()]), None);
+    // a venue that names a group as the parent marks the stop (Orderly, TEAL-936)
+    let marked = Order {
+        extra: Some(OrderExtra {
+            stop_scope: Some(crate::types::OrderStopScope::Standalone),
+            conditional_order_price: None,
+        }),
+        ..attached
+    };
+    assert_eq!(whole(vec![marked]), Some("stop".into()));
+}
+
+/// TEAL-936: ownership of a marked stop comes from its own history, not from a missing entry.
+#[test]
+fn a_marked_stop_is_not_read_as_an_entrys_leg() {
+    let marked = |scope| Order {
+        parent_id: Some("group".into()),
+        extra: Some(OrderExtra {
+            stop_scope: scope,
+            conditional_order_price: None,
+        }),
+        ..untagged(stop("stop", 59_000.0))
+    };
+    assert!(marked(None).is_attached());
+    assert!(marked(Some(crate::types::OrderStopScope::Position)).is_attached());
+    assert!(!marked(Some(crate::types::OrderStopScope::Standalone)).is_attached());
+    assert!(!untagged(stop("stop", 59_000.0)).is_attached());
 }
 
 // TS: "keeps the same Full stop on every device: the position slot, then the lowest venue id"

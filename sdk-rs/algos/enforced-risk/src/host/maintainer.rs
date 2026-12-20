@@ -605,7 +605,7 @@ impl MaintainerState {
                 continue;
             };
             seen.insert(stop.id.clone(), trigger);
-            if stop.parent_id.is_some() {
+            if stop.is_attached() {
                 attached.insert(stop.id.clone());
             }
             let was = before.and_then(|before| before.get(&stop.id)).copied();
@@ -740,7 +740,7 @@ impl MaintainerState {
             view.orders
                 .iter()
                 .find(|o| {
-                    o.parent_id.is_none()
+                    !o.is_attached()
                         && is_loss_stop_for(o, symbol, side)
                         && is_working(o)
                         && same_price(stop_trigger_of(o), sent.price, market)
@@ -806,7 +806,7 @@ impl MaintainerState {
             .iter()
             .filter(|o| {
                 o.id != kept.id
-                    && o.parent_id.is_none()
+                    && !o.is_attached()
                     && is_working(o)
                     && stop_trigger_of(o).is_some_and(|trigger| nearer_goes || !nearer(trigger))
                     && !self.consolidate_cancelled.contains(&side_entry(k, &o.id))
@@ -1623,7 +1623,7 @@ impl SidePass {
             && keeps_full_stop_on(ctx.view.exchange_name);
         if full_kept
             && plan.whole.as_ref().is_some_and(|whole| whole.id != stop.id)
-            && stop.parent_id.is_none()
+            && !stop.is_attached()
             && !is_full_stop(&stop)
         {
             return Ok(None);
@@ -1671,7 +1671,7 @@ impl SidePass {
             return Ok(None);
         }
         if places_before_cancel(ctx.view.exchange_name) {
-            if stop.parent_id.is_some() {
+            if stop.is_attached() {
                 return Err(PassError::Move(
                     messages::auto_attached_move_unsupported().into(),
                 ));
@@ -1728,7 +1728,7 @@ impl SidePass {
                 .stops
                 .iter()
                 .find(|o| {
-                    o.parent_id.is_none()
+                    !o.is_attached()
                         && !uncertain.before.contains(&o.id)
                         && !own.is_some_and(|own| own.contains(&o.id))
                         && !self.claimed.contains(&o.id)
@@ -1773,7 +1773,7 @@ impl SidePass {
             let before: BTreeSet<String> = view
                 .orders
                 .iter()
-                .filter(|o| o.parent_id.is_none())
+                .filter(|o| !o.is_attached())
                 .map(|o| o.id.clone())
                 .collect();
             ctx.maintainer.note_own_write(&k, price, ctx.now);
@@ -2042,7 +2042,7 @@ impl SidePass {
         let before: BTreeSet<String> = view
             .orders
             .iter()
-            .filter(|o| o.parent_id.is_none())
+            .filter(|o| !o.is_attached())
             .map(|o| o.id.clone())
             .collect();
         ctx.maintainer.note_own_write(&k, price, now);
@@ -2120,11 +2120,7 @@ impl SidePass {
         if ctx.maintainer.near_liquidation_noticed.contains(&self.m) {
             return;
         }
-        let standalone: Vec<&Rc<Order>> = plan
-            .stops
-            .iter()
-            .filter(|o| o.parent_id.is_none())
-            .collect();
+        let standalone: Vec<&Rc<Order>> = plan.stops.iter().filter(|o| !o.is_attached()).collect();
         if standalone.is_empty()
             || !standalone
                 .iter()
