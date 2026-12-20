@@ -698,6 +698,43 @@ fn minimal_parent_cancel_closes_both_existing_bracket_children() {
     assert_eq!(e.store().order("43").unwrap().status, OrderStatus::Canceled);
     assert_eq!(e.store().order("44").unwrap().status, OrderStatus::Canceled);
 }
+/// TEAL-936: clients read any parent as "attached to another order", so a stop of its own must not name itself.
+#[test]
+fn a_standalone_stop_has_no_parent_and_still_ends_on_a_cancel() {
+    for root in ["", r#""rootAlgoOrderId":52,"#] {
+        for cancel in [
+            r#"{"algoOrderId":52,"algoStatus":"CANCELLED"}"#,
+            r#"{"algoOrderId":52,"algoStatus":"CANCELLED","quantity":-1}"#,
+        ] {
+            let (mut e, socket, mut reads, _) = established_stream();
+            load(&mut e, &mut reads);
+            let mut send = |data: &str| {
+                ws(
+                    &mut e,
+                    socket,
+                    50.0,
+                    &format!(r#"{{"topic":"algoexecutionreportv2","data":{data}}}"#),
+                );
+                let order = e.store().order("52").unwrap();
+                (order.parent_id.clone(), order.kind, order.status)
+            };
+            let stop = format!(
+                r#"{{"symbol":"PERP_BTC_USDT","algoOrderId":52,{root}"algoType":"STOP","algoStatus":"NEW","side":"SELL","quantity":0.01,"triggerPrice":58000,"triggerPriceType":"MARKET_PRICE","reduceOnly":true}}"#
+            );
+            let open = (
+                None,
+                safe_cex_engine::model::OrderType::StopLoss,
+                OrderStatus::Open,
+            );
+            assert_eq!(send(&stop), open);
+            assert_eq!(
+                send(r#"{"algoOrderId":52,"algoStatus":"REPLACED","triggerPrice":58500}"#),
+                open
+            );
+            assert_eq!(send(cancel).2, OrderStatus::Canceled, "{cancel}");
+        }
+    }
+}
 #[test]
 fn auth_rejection_does_not_subscribe() {
     let (mut e, socket, _, _) = start();
@@ -1150,10 +1187,7 @@ fn rejected_algo_snapshot_cannot_change_later_amend_classification() {
             let second = take(&mut reads, "/v3/algo/orders?");
             response(&mut e, &second, retry_at + 30., &algos(""));
         }
-        assert_eq!(
-            e.store().order("92").unwrap().parent_id.as_deref(),
-            Some("92")
-        );
+        assert_eq!(e.store().order("92").unwrap().parent_id, None);
         e.drain_actions().for_each(drop);
         e.handle(
             retry_at + 40.,

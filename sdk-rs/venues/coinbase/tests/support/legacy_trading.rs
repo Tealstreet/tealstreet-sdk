@@ -1327,6 +1327,10 @@ fn stop_limit_uses_side_direction_and_one_percent_limit_offset() {
         r#"{"success":true,"success_response":{"order_id":"stop"}}"#,
     );
     assert!(s.done(3).is_ok());
+    // TEAL-936: a parent reads as "attached to another order", so its own client id is not one
+    let placed = s.e.store().order("stop").unwrap();
+    assert!(placed.client_order_id.is_some());
+    assert_eq!(placed.parent_id, None);
 }
 
 #[test]

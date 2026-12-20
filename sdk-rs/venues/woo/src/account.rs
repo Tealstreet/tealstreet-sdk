@@ -880,18 +880,17 @@ impl Woo {
         if quantity < 0.0 || filled < 0.0 {
             return None;
         }
+        // A root's own id is no parent: clients read any parent as "attached to another order" (TEAL-936).
         let parent_id = if algo {
-            Some(
-                parent
-                    .map(|p| p.root_algo_order_id.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        (!r.root_algo_order_id.is_empty()).then_some(r.root_algo_order_id.as_str())
-                    })
-                    .or_else(|| old.and_then(|o| o.parent_id.as_deref()))
-                    .unwrap_or(id)
-                    .into(),
-            )
+            parent
+                .map(|p| p.root_algo_order_id.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (!r.root_algo_order_id.is_empty()).then_some(r.root_algo_order_id.as_str())
+                })
+                .or_else(|| old.and_then(|o| o.parent_id.as_deref()))
+                .filter(|root| *root != id)
+                .map(Into::into)
         } else {
             None
         };
@@ -1819,7 +1818,7 @@ impl Woo {
                         .store
                         .orders()
                         .iter()
-                        .filter(|o| o.parent_id.as_deref() == Some(id.as_str()))
+                        .filter(|o| o.id == *id || o.parent_id.as_deref() == Some(id.as_str()))
                         .map(|o| o.id.clone())
                         .collect();
                     for child in children {
