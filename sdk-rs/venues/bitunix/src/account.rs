@@ -1620,6 +1620,20 @@ impl BitunixFutures {
                 *previous = baseline;
             }
         }
+        if tpsl {
+            // A live update may have named a whole-position order after this read was mapped (TEAL-939).
+            for (id, native) in &mut read.native {
+                if !native.full_position && self.account.full_position_ids.contains(&native.raw_id)
+                {
+                    native.full_position = true;
+                    for row in read.orders.iter_mut().filter(|row| row.id == *id) {
+                        row.amount = 0.0;
+                        row.remaining = 0.0;
+                        row.reduce_only = true;
+                    }
+                }
+            }
+        }
         orders.extend(read.orders);
         self.remember_full_positions(&read.native);
         self.account.native.extend(read.native);

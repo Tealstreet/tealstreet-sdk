@@ -210,6 +210,67 @@ fn a_live_update_lists_a_position_stop_whole_whatever_size_it_carries() {
     }
 }
 
+/// The two startup order reads are published together, so an update between them reaches no listed row.
+/// The rows already read must still be listed whole (TEAL-939).
+#[test]
+fn an_update_between_the_startup_reads_lists_the_position_stop_whole() {
+    let started = |update: Option<&str>| {
+        let mut e = engine(Options {
+            key: Some("replay-key".into()),
+            secret: Some("replay-secret".into()),
+            ..Options::default()
+        });
+        e.start(0.0);
+        let mut private = None;
+        let mut orders = None;
+        let mut tpsl_read = false;
+        for _ in 0..20 {
+            for action in prepared_now(&mut e) {
+                match action {
+                    Action::WsConnect { socket, url, .. } => {
+                        if url.contains("/private/") {
+                            private = Some(socket);
+                        }
+                        e.handle(0.0, Event::WsOpened { socket });
+                    }
+                    Action::Http(r) if r.url.contains("/trade/get_pending_orders") => {
+                        orders = Some(r.id)
+                    }
+                    Action::Http(r) => {
+                        tpsl_read |= r.url.contains("/tpsl/");
+                        let body = if r.url.ends_with("/trading_pairs") {
+                            PAIRS
+                        } else if r.url.ends_with("/tickers") {
+                            TICKERS
+                        } else if r.url.contains("get_pending_positions") {
+                            POSITIONS
+                        } else if r.url.contains("/tpsl/") {
+                            TPSL
+                        } else {
+                            ACCOUNT
+                        };
+                        reply(&mut e, r.id, body);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(tpsl_read && !e.store().loaded().orders, "one read is out");
+        if let Some(update) = update {
+            event(&mut e, private.unwrap(), update);
+        }
+        reply(&mut e, orders.unwrap(), ORDERS);
+        assert!(e.store().loaded().orders);
+        ["protect__position-1__sl", "protect__position-1__tp"].map(|id| {
+            let row = e.store().order(id).unwrap();
+            (row.amount, row.remaining, row.reduce_only)
+        })
+    };
+    assert_eq!(started(None), [(0.01, 0.01, false); 2], "nothing said so");
+    let update = r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"protect","positionId":"position-1","side":"BUY","status":"NEW","type":"POSITION_TPSL","slQty":"0.01","slStopType":"MARK_PRICE","slPrice":"100000"}}"#;
+    assert_eq!(started(Some(update)), [(0.0, 0.0, true); 2]);
+}
+
 #[test]
 fn a_position_tpsl_with_both_legs_lists_two_orders() {
     let (mut e, socket) = with_full_stop(false);

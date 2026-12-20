@@ -735,6 +735,56 @@ fn a_standalone_stop_has_no_parent_and_still_ends_on_a_cancel() {
         }
     }
 }
+/// TEAL-939: a positional pair names its root as parent, so the scope is what tells clients it is the
+/// position's own stop and not an entry's leg.
+#[test]
+fn positional_legs_are_marked_standalone_and_other_algos_are_not() {
+    use safe_cex_engine::model::{StopScope, StopTriggerType};
+    let (mut e, socket, mut reads, _) = established_stream();
+    load(&mut e, &mut reads);
+    let leg = |e: &TestEngine, id: &str| {
+        let o = e.store().order(id).unwrap();
+        let extra = o.extra.clone().unwrap();
+        (
+            o.parent_id.clone(),
+            extra.stop_scope,
+            extra.sl_trigger_type.or(extra.tp_trigger_type),
+        )
+    };
+    let marked = |trigger| {
+        (
+            Some("42".into()),
+            Some(StopScope::Standalone),
+            Some(trigger),
+        )
+    };
+    let sl = marked(StopTriggerType::MarkPrice);
+    assert_eq!(leg(&e, "43"), sl, "read");
+    assert_eq!(leg(&e, "44"), marked(StopTriggerType::LastPrice), "read");
+
+    // A sparse update names neither the pair nor the trigger source: both are kept.
+    for data in [
+        r#"{"algoOrderId":43,"algoStatus":"REPLACED","triggerPrice":58500}"#.to_string(),
+        ALGO.replace("\"algoOrderId\":4", "\"algoOrderId\":14"),
+        r#"{"symbol":"PERP_BTC_USDT","algoOrderId":52,"algoType":"STOP","algoStatus":"NEW","side":"SELL","quantity":0.01,"triggerPrice":58000,"triggerPriceType":"MARK_PRICE","reduceOnly":true}"#.to_string(),
+    ] {
+        ws(
+            &mut e,
+            socket,
+            70.0,
+            &format!(r#"{{"topic":"algoexecutionreportv2","data":{data}}}"#),
+        );
+    }
+    assert_eq!(e.store().order("43").unwrap().price, 58500.0);
+    assert_eq!(leg(&e, "43"), sl, "sparse update");
+    assert_eq!(leg(&e, "143"), sl, "first seen on the stream");
+    assert_eq!(
+        leg(&e, "52"),
+        (None, None, Some(StopTriggerType::MarkPrice)),
+        "a sized stop of its own"
+    );
+}
+
 #[test]
 fn a_late_cancel_too_sparse_to_read_does_not_undo_a_fill() {
     let (mut e, socket, mut reads, _) = established_stream();
