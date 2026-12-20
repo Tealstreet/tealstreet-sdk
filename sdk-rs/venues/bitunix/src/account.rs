@@ -1874,11 +1874,18 @@ impl BitunixFutures {
             row.id = id.clone();
             row.kind = kind;
             row.price = price;
-            row.amount = if tpsl { qty } else { amount };
+            // A position TP/SL closes whatever the position holds, so any size the list
+            // gives is dropped: 0 is how the stream lists it (TEAL-939).
+            let full = tpsl && native.full_position;
+            row.amount = match (full, tpsl) {
+                (true, _) => 0.0,
+                (_, true) => qty,
+                _ => amount,
+            };
             row.filled = 0.0;
             row.remaining = row.amount;
             row.side = if tpsl { side } else { side.opposite() };
-            row.reduce_only = if tpsl { !ws && reduce || ws } else { true };
+            row.reduce_only = !tpsl || ws || reduce || full;
             row.trigger_type = stop;
             // A caller ID names exactly one order: the parent, not its virtual legs.
             if !tpsl {

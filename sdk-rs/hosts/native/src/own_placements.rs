@@ -191,23 +191,28 @@ pub fn leg_kinds(orders: &[safe_cex_engine::model::PlaceOrderOpts]) -> LegKinds 
             attached(order.take_profit, "tp"),
         ];
         // OKX refuses a stop carrying attached legs (`stop_entry_legs_refusal`);
-        // BloFin sends a full stop with its attached TP as one order, whose
-        // rows are never full (size -1), so that group fits no full row.
+        // BloFin sends a full stop with its attached TP as one order, and lists
+        // both legs full (TEAL-939).
         let full = (matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
-            && order.amount == 0.0
-            && attached.iter().all(Option::is_none))
-        .then_some(order.side);
+            && order.amount == 0.0)
+            .then_some(order.side);
         let kinds: Vec<_> = std::iter::once(kind).chain(attached).flatten().collect();
         if !kinds.is_empty() {
-            let prices = kind
-                .filter(|_| full.is_some())
-                .map(|kind| LegPrice {
+            let prices = [
+                (kind, order.price),
+                (attached[0], order.stop_loss),
+                (attached[1], order.take_profit),
+            ]
+            .into_iter()
+            .filter(|_| full.is_some())
+            .filter_map(|(kind, price)| {
+                kind.map(|kind| LegPrice {
                     name: kind.into(),
-                    price: order.price,
+                    price,
                     side: full,
                 })
-                .into_iter()
-                .collect();
+            })
+            .collect();
             groups.push((
                 order.symbol.clone(),
                 LegGroup {
@@ -2747,7 +2752,7 @@ mod tests {
         let sl = sent(&format!("[{FULL_SL}]"));
         placements.record_completion(&symbols, &one, r#"["55"]"#, &[], sl.as_ref());
         // Review J (dc3bc4ab): BloFin sends a full SL with its TP as one order;
-        // its whole-position rows carry size -1, never 0.
+        // both its whole-position rows are listed at 0 (TEAL-939).
         let blofin = sent(
             r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":36000,"takeProfit":45000}]"#,
         );
@@ -2758,10 +2763,8 @@ mod tests {
         sized.amount = 1.0;
         let mut sized_tp = leg("66_tp");
         sized_tp.amount = 1.0;
-        let mut blofin_sl = leg("T1__stop_loss");
-        blofin_sl.amount = -1.0;
-        let mut blofin_tp = leg("T1__take_profit");
-        blofin_tp.amount = -1.0;
+        let blofin_sl = leg("T1__stop_loss");
+        let blofin_tp = leg("T1__take_profit");
         let mut trigger_row = leg("44_tp");
         trigger_row.amount = 1.0;
         let rows = [

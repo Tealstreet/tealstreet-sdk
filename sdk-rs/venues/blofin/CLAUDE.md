@@ -30,4 +30,4 @@ order-detail reads `filled` at the old price (live 2026-12-16, Sentry ETG). That
 protection field reads as stored, and never for a leg edit (it reads its entry). See README.
 
 BloFin sizes whole-position protection `-1`. Every row, TP/SL and trigger alike, lists it at amount 0, the
-amount it is placed with (TEAL-939); web knows a whole stop by that.
+amount it is placed with (TEAL-939); web knows a whole stop by that. `remaining_native` still carries the `-1`.

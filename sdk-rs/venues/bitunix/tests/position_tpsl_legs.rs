@@ -139,6 +139,24 @@ fn adding_a_full_tp_keeps_the_full_stop_after_a_typeless_rest_refresh() {
     }
 }
 
+/// The pending list gives a size and no reduce-only; the row still closes the whole position.
+/// An order never seen as the position's own keeps the size it is given (TEAL-939).
+#[test]
+fn a_known_position_stop_is_listed_whole_after_a_rest_refresh() {
+    let listed = |e: &TestEngine, id: &str| {
+        let store = e.store();
+        let row = store.orders().iter().find(|o| o.id == id).unwrap();
+        (row.amount, row.remaining, row.reduce_only)
+    };
+    for ws in [true, false] {
+        let (e, _) = with_full_stop(ws);
+        assert_eq!(listed(&e, "pos-tpsl"), (0.0, 0.0, true), "ws={ws}");
+    }
+    let (e, _) = startup();
+    let unknown = listed(&e, "protect__position-1__sl");
+    assert_eq!(unknown, (0.01, 0.01, false));
+}
+
 #[test]
 fn a_position_tpsl_with_both_legs_lists_two_orders() {
     let (mut e, socket) = with_full_stop(false);
