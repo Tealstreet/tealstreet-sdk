@@ -2079,6 +2079,15 @@ impl BitunixFutures {
                     } else if o.event != "CREATE"
                         || (!tpsl && execution_parent.is_some() && o.side.is_empty())
                     {
+                        // Only the type says an order covers the whole position, and an
+                        // UPDATE may be the first message to carry it (TEAL-939).
+                        if tpsl && o.kind.eq_ignore_ascii_case("POSITION_TPSL") {
+                            self.account.full_position_ids.insert(raw.to_owned());
+                            for n in self.account.native.values_mut().filter(|n| n.raw_id == raw) {
+                                n.full_position = true;
+                            }
+                        }
+                        let full = tpsl && self.account.full_position_ids.contains(raw);
                         if o.event == "CLOSE" {
                             self.account.terminal.insert(raw.to_owned(), cx.now);
                             self.account.full_position_ids.remove(raw);
@@ -2121,7 +2130,11 @@ impl BitunixFutures {
                                     } else {
                                         o.sl_qty.0
                                     };
-                                    if qty > 0.0 {
+                                    if full {
+                                        r.amount = 0.0;
+                                        r.remaining = 0.0;
+                                        r.reduce_only = true;
+                                    } else if qty > 0.0 {
                                         r.amount = qty;
                                         r.remaining = qty;
                                     }
