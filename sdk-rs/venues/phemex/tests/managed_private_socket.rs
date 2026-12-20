@@ -479,11 +479,11 @@ fn an_order_change_before_the_subscription_does_not_spoil_the_list() {
         )
         .unwrap();
         h.collect();
+        h.advance(h.now + 5_000.);
+        assert_ne!(h.socket(), old, "dialled");
         if !late {
             h.respond("/g-orders/cancel", CANCELLED);
         }
-        h.advance(h.now + 5_000.);
-        assert_ne!(h.socket(), old);
         h.open();
         h.message(AUTHED);
         if late {
