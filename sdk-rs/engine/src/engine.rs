@@ -5794,6 +5794,16 @@ fn new_core(
 }
 
 impl<V: Venue> Engine<V> {
+    /// `new`, held on the heap. The venue registry has one branch per venue, and a debug build
+    /// keeps every branch's engine in that one frame: by value they filled a 2 MiB test stack.
+    #[inline(never)]
+    pub fn boxed(
+        venue: V,
+        entropy: Option<crate::entropy::Entropy>,
+    ) -> Result<Box<Self>, VenueError> {
+        Ok(Box::new(Self::new(venue, entropy)?))
+    }
+
     pub fn new(venue: V, entropy: Option<crate::entropy::Entropy>) -> Result<Self, VenueError> {
         let http_release = V::http_release();
         let (store, mut core) = new_core(
