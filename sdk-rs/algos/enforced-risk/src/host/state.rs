@@ -56,6 +56,11 @@ pub const CORE_CREDITS_TRADER_STOPS: bool = false;
 
 const FULL_STOP_VENUES: [&str; 4] = ["bybit", "bybitinverse", "bybitdemo", "hyrotrader"];
 const SLOT_VENUES: [&str; 3] = ["bybit", "bybitinverse", "bybitdemo"];
+/// TS: NO_LEGACY_ADOPTION_VENUES. Their list cannot tell an older build's whole stop from the
+/// trader's, so it is taken as the trader's (TEAL-939).
+const NO_LEGACY_ADOPTION_VENUES: [&str; 7] = [
+    "woofi", "kodiakfi", "mode", "what", "woo", "blofin", "bitunix",
+];
 
 /// TS: AutoStopTradeState (`undefined` is `None` at the call).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -828,7 +833,7 @@ impl AutoStopState {
                         }
                     }
                 }
-            } else {
+            } else if !NO_LEGACY_ADOPTION_VENUES.contains(&exchange_name) {
                 for o in standalone.iter().filter(|o| is_full_stop(o)) {
                     adopt(&o.id);
                 }
