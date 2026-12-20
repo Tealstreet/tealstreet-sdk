@@ -2281,7 +2281,9 @@ impl PhemexPerpetuals {
         }
         let receipt = if self.has_late_subjects(&read.symbol) && cx.store.loaded().orders {
             read.snapshot.take().and_then(|token| {
-                cx.commit_repair_snapshot(context, [token], |current| {
+                // One symbol's rows: never the whole account listed again.
+                let part = Some(("", &["account"][..]));
+                cx.commit_repair_snapshot(context, [token], part, |current| {
                     let mut merged = current.to_vec();
                     for order in &published {
                         if let Some(old) = merged.iter_mut().find(|old| old.id == order.id) {

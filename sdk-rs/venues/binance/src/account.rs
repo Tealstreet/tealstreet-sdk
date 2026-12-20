@@ -3456,10 +3456,11 @@ impl BinanceFutures {
                     }
                 };
                 self.account.spot_subscription = Some(subscription.subscription_id);
-                self.private_ready(cx);
                 self.account.account_version += 1;
                 cx.store.invalidate_order_snapshots();
                 self.account.orders_stale = true;
+                // After the fence above, which would void the list this asks for.
+                self.private_ready(cx);
                 if !self.account.account_in_flight {
                     self.fetch_account(cx);
                 }

@@ -849,19 +849,20 @@ impl Backpack {
                     }
                     let complete = rows.rejected() == 0;
                     let account = &mut self.account;
-                    let accepted = cx.commit_repair_snapshot(read.context(), [token], |current| {
-                        if rows.rejected() == 0 {
-                            account.order_skips.clear();
-                        }
-                        for (id, pending) in unpriced {
-                            if pending {
-                                account.unpriced_triggers.insert(id);
-                            } else {
-                                account.unpriced_triggers.remove(&id);
+                    let accepted =
+                        cx.commit_repair_snapshot(read.context(), [token], None, |current| {
+                            if rows.rejected() == 0 {
+                                account.order_skips.clear();
                             }
-                        }
-                        rows.commit(current.iter().cloned(), |o| o.id.clone())
-                    });
+                            for (id, pending) in unpriced {
+                                if pending {
+                                    account.unpriced_triggers.insert(id);
+                                } else {
+                                    account.unpriced_triggers.remove(&id);
+                                }
+                            }
+                            rows.commit(current.iter().cloned(), |o| o.id.clone())
+                        });
                     if let Some(receipt) = accepted {
                         self.repair_snapshot(
                             cx,

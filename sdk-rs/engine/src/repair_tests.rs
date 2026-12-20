@@ -296,7 +296,7 @@ mod repair {
             cx.store.set_orders_loaded();
             cx.store.mark_orders_stale(cx.now);
             assert!(cx.store.loaded().orders_stale);
-            let receipt = cx.commit_repair_snapshot(context, [token], |orders| {
+            let receipt = cx.commit_repair_snapshot(context, [token], Some(("", &["all"])), |orders| {
                 let mut rows: Vec<Order> = orders
                     .iter()
                     .filter(|o| o.id != "old-1")
@@ -477,7 +477,7 @@ mod repair {
             self.failures += 1;
             if self.read.as_ref() == Some(&context) {
                 let token = self.token.take().expect("token begun before the read");
-                let receipt = cx.commit_repair_snapshot(&context, [token], |orders| orders.to_vec());
+                let receipt = cx.commit_repair_snapshot(&context, [token], None, |orders| orders.to_vec());
                 self.commits.push(receipt.is_some());
                 if let Some(first) = &self.first_receipt {
                     let minted = cx.mint_snapshot_repair(first, primary(), subject("old-1"), "BTCUSD");
