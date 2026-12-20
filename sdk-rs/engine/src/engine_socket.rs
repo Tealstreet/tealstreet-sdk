@@ -431,8 +431,13 @@ impl<P> Cx<'_, P> {
     /// Retires a feed that answers pings but carries no data, and reconnects it
     /// on the ordinary backoff; the next silence window doubles.
     pub(crate) fn reconnect_silent_feed(&mut self, feed: FeedId) {
+        self.with_socket_driver(|driver, _| driver.note_silent_reconnect(feed));
+        self.reopen_socket_feed(feed);
+    }
+    /// Retires a feed's live socket and reconnects it on the ordinary backoff: for a venue that
+    /// sends a full snapshot only on a new connection and could not use the one it got.
+    pub fn reopen_socket_feed(&mut self, feed: FeedId) {
         let effects = self.with_socket_driver(|driver, cx| {
-            driver.note_silent_reconnect(feed);
             driver
                 .retire(
                     cx,
