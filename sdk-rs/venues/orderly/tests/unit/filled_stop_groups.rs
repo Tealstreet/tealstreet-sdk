@@ -98,10 +98,72 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
 }
 
 #[test]
+fn orderly_stop_fill_retains_unsettled_children_and_suppresses_retired_replays() {
+    for settled in [false, true] {
+        let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
+        let trade = r#"{"topic":"algoexecutionreportv2","ts":3100,"data":{"algoOrderId":601,"rootAlgoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":700}}"#;
+        ws(&mut engine, socket, trade);
+        let trade_and_match = trade.replace(r#""tradeId":700"#, r#""tradeId":700,"match_id":701"#);
+        ws(&mut engine, socket, &trade_and_match);
+        let frame = engine.take_frame(3100.0).unwrap();
+        assert_eq!(safe_cex_engine::wire::fills(frame).unwrap().len(), 1);
+
+        if settled {
+            assert!(engine.store().loaded().orders);
+            assert!(!engine.store().loaded().orders_stale);
+            stream_position(&mut engine, socket, 3200, 0, 1);
+            assert_eq!(
+                engine.store().filled_stop_groups().unwrap()[0].group_id,
+                "600"
+            );
+        }
+        for group in 1000..1256 {
+            let child = group + 1000;
+            ws(
+                &mut engine,
+                socket,
+                &format!(
+                    r#"{{"topic":"algoexecutionreportv2","ts":3300,"data":{{"algoOrderId":{child},"rootAlgoOrderId":{group},"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL"}}}}"#
+                ),
+            );
+        }
+        if !settled {
+            // Every later delivery has a different primary key from the original stop.
+            for trade in 3000..7096 {
+                ws(
+                    &mut engine,
+                    socket,
+                    &format!(
+                        r#"{{"topic":"executionreport","ts":3150,"data":{{"orderId":9007199254740993,"symbol":"PERP_BTC_USDC","type":"LIMIT","side":"BUY","status":"PARTIAL_FILLED","price":50000,"quantity":5000,"executedQuantity":1,"executedPrice":100,"tradeId":{trade}}}}}"#
+                    ),
+                );
+                let frame = engine.take_frame(3150.0).unwrap();
+                assert_eq!(safe_cex_engine::wire::fills(frame).unwrap().len(), 1);
+            }
+            stream_position(&mut engine, socket, 3200, 0, 1);
+            assert_eq!(
+                engine.store().filled_stop_groups().unwrap()[0].group_id,
+                "600"
+            );
+        } else {
+            assert!(engine.store().filled_stop_groups().is_none());
+        }
+
+        let _ = engine.take_frame(3400.0);
+        ws(&mut engine, socket, trade);
+        let match_only = trade.replace(r#""tradeId":700"#, r#""match_id":701"#);
+        ws(&mut engine, socket, &match_only);
+        if let Some(frame) = engine.take_frame(3400.0) {
+            assert!(safe_cex_engine::wire::fills(frame).unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
 fn orderly_stop_fill_requires_consistent_terminal_evidence() {
     use Step::{
         Ack, CachedPartial, Check, DistinctMatchAndTrade, DropChild, Fill, MatchAndTrade,
-        MatchOnly, OrdinaryFill, Poll, Position, Snapshot, Unkeyed,
+        MatchOnly, MoreTerminalDeliveries, OrdinaryFill, Poll, Position, Snapshot, Unkeyed,
     };
     #[derive(Clone, Copy)]
     enum Step {
@@ -114,6 +176,7 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
         CachedPartial,
         DropChild,
         OrdinaryFill(u8, &'static str),
+        MoreTerminalDeliveries(usize),
         Poll,
         Snapshot(u64),
         Position(u64, u8),
@@ -243,6 +306,21 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
             ],
             true,
             2,
+        ),
+        (
+            "terminal match alias survives the old history cap and an in-flight poll",
+            &[
+                Ack,
+                Fill(3100, mapped),
+                MatchAndTrade(3100, mapped),
+                MoreTerminalDeliveries(8),
+                Poll,
+                MatchOnly(3100, mapped),
+                Snapshot(3200),
+                Position(3400, 2),
+            ],
+            true,
+            9,
         ),
         (
             "undated first with stale REST",
@@ -565,6 +643,19 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
                             r#"{{"topic":"algoexecutionreportv2"{time},"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED"{identity}{scope}{details}}}}}"#
                         ),
                     );
+                }
+                MoreTerminalDeliveries(count) => {
+                    for offset in 0..count {
+                        let trade = 900 + offset;
+                        let matched = 1900 + offset;
+                        ws(
+                            &mut engine,
+                            socket,
+                            &format!(
+                                r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED","symbol":"PERP_BTC_USDC","side":"SELL","tradeId":{trade},"match_id":{matched}{mapped}}}}}"#
+                            ),
+                        );
+                    }
                 }
                 CachedPartial => {
                     ws(

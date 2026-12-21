@@ -135,21 +135,23 @@ struct StopFill {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct TerminalDeliveries(VecDeque<[Option<String>; 2]>);
+struct TerminalDeliveries {
+    references: Vec<[Option<String>; 2]>,
+    identities: HashSet<String>,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl TerminalDeliveries {
     fn observe(&mut self, ids: [Option<String>; 2], delivered: bool) -> bool {
-        const MAX_REFERENCES: usize = 8;
         let trade = ids[0].as_ref().and_then(|trade| {
-            self.0
+            self.references
                 .iter()
                 .position(|prior| prior[0].as_ref() == Some(trade))
         });
         let matching = trade.or_else(|| {
             let matched = ids[1].as_ref()?;
             let mut candidates = self
-                .0
+                .references
                 .iter()
                 .enumerate()
                 .filter(|(_, prior)| prior[1].as_ref() == Some(matched));
@@ -158,7 +160,7 @@ impl TerminalDeliveries {
                 .then_some(index)
         });
         if let Some(index) = matching {
-            for (prior, incoming) in self.0[index].iter_mut().zip(ids) {
+            for (prior, incoming) in self.references[index].iter_mut().zip(ids) {
                 if prior.is_none() {
                     *prior = incoming;
                 }
@@ -166,10 +168,7 @@ impl TerminalDeliveries {
             return true;
         }
         if delivered && ids.iter().any(Option::is_some) {
-            if self.0.len() == MAX_REFERENCES {
-                self.0.pop_front();
-            }
-            self.0.push_back(ids);
+            self.references.push(ids);
         }
         false
     }
@@ -376,6 +375,8 @@ pub struct Account {
     #[cfg(not(target_arch = "wasm32"))]
     stop_fills: VecDeque<StopFill>,
     #[cfg(not(target_arch = "wasm32"))]
+    retired_stop_fills: HashSet<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     stop_side_closes: VecDeque<(String, PositionSide, NonZeroU64)>,
     authenticated: bool,
     inflight: [bool; 4],
@@ -410,6 +411,8 @@ impl Default for Account {
             created_pairs: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             stop_fills: VecDeque::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            retired_stop_fills: HashSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
             stop_side_closes: VecDeque::new(),
             authenticated: false,
@@ -1775,14 +1778,18 @@ impl Orderly {
                 .find(|stop| stop.leaf_id == order.id)
                 .expect("terminal observation recorded before delivery");
             let native_match = stop.execution_ids.iter().flatten().any(|id| *id == event);
-            let previously_delivered = !stop.deliveries.0.is_empty();
+            let previously_delivered = !stop.deliveries.identities.is_empty();
+            let already_delivered = duplicate || stop.deliveries.identities.contains(&event);
             // Only an unambiguous shared native reference links terminal deliveries for this child.
-            if stop.consistent
+            let alias = stop.consistent
                 && stop.deliveries.observe(
                     prepared.native_ids,
-                    duplicate || prepared.delivery.is_some(),
-                )
-            {
+                    already_delivered || prepared.delivery.is_some(),
+                );
+            if alias || already_delivered || prepared.delivery.is_some() {
+                stop.deliveries.identities.insert(event.clone());
+            }
+            if alias || already_delivered {
                 self.remember_fill_identity(event);
                 return;
             }
@@ -1903,9 +1910,13 @@ impl Orderly {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn record_stop_fill(&mut self, cx: &mut Cx<'_, Pending>, fill: StopFill) {
-        let fills = &mut self.account.stop_fills;
         // A child can end only once. Its sparse terminal report can precede the native fill ID.
-        if let Some(prior) = fills.iter_mut().find(|prior| prior.leaf_id == fill.leaf_id) {
+        if let Some(prior) = self
+            .account
+            .stop_fills
+            .iter_mut()
+            .find(|prior| prior.leaf_id == fill.leaf_id)
+        {
             prior.merge(fill);
         } else {
             if !fill
@@ -1916,12 +1927,47 @@ impl Orderly {
             {
                 self.account.positions_revision += 1;
             }
-            if fills.len() == 256 {
-                fills.pop_front();
-            }
-            fills.push_back(fill);
+            self.retire_settled_stop_fills(cx);
+            self.account.stop_fills.push_back(fill);
         }
         self.publish_stop_closures(cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retire_settled_stop_fills(&mut self, cx: &Cx<'_, Pending>) {
+        const RECENT_STOP_FILLS: usize = 256;
+        let mut excess = self
+            .account
+            .stop_fills
+            .len()
+            .saturating_add(1)
+            .saturating_sub(RECENT_STOP_FILLS);
+        let loaded = cx.store.loaded();
+        if excess == 0 || !loaded.orders || loaded.orders_stale {
+            return;
+        }
+        let retired = &mut self.account.retired_stop_fills;
+        self.account.stop_fills.retain(|fill| {
+            let settled = fill.consistent
+                && fill
+                    .at
+                    .zip(fill.closed_at)
+                    .is_some_and(|(at, close_at)| close_at >= at);
+            if excess == 0
+                || !settled
+                || cx.store.orders().iter().any(|order| {
+                    !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                        && (order.id == fill.leaf_id
+                            || order.parent_id.as_ref() == Some(&fill.group_id))
+                })
+            {
+                return true;
+            }
+            // The child ID survives retirement so a replay cannot recreate discarded history.
+            retired.insert(fill.leaf_id.clone());
+            excess -= 1;
+            false
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2247,6 +2293,9 @@ impl Orderly {
         let terminal_stop = false;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(fill) = prepared.sparse_stop_fill {
+            if self.account.retired_stop_fills.contains(&fill.leaf_id) {
+                return;
+            }
             self.record_stop_fill(cx, fill);
         }
         if let Some((parent, final_status, seq, timestamp)) = prepared.root {
@@ -2287,6 +2336,10 @@ impl Orderly {
                 timestamp,
             } => {
                 let SparseExecution { order, fill } = *execution;
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.account.retired_stop_fills.contains(&order.id) {
+                    return;
+                }
                 if let Some(fill) = fill {
                     self.commit_fill(cx, &order, fill, terminal_stop);
                 }
@@ -2303,6 +2356,10 @@ impl Orderly {
         };
         for (mapped, fill) in rows {
             let order = mapped.order;
+            #[cfg(not(target_arch = "wasm32"))]
+            if algo && self.account.retired_stop_fills.contains(&order.id) {
+                continue;
+            }
             let timestamp = mapped.timestamp.unwrap_or(ts);
             if let Some(fill) = fill {
                 #[cfg(target_arch = "wasm32")]

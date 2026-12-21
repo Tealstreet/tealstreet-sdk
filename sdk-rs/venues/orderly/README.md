@@ -50,6 +50,10 @@ parents fail before any write. SDK `cancelAllOrders`
 uses both native account-wide DELETE paths for every broker, including when
 the latest SDK store frame has no orders.
 
+Native terminal stop fill references stay with the child until a dated close
+confirms settlement and fresh orders show no live group leg. After retirement,
+the account keeps the child ID so later reports cannot deliver a fill again.
+
 Dispatched writes answered with HTTP 429, 408, or 5xx, or native rate code
 `-1003`, have an unknown outcome even if the body claims refusal. They are
 never resent or followed by a protective put-back. Check Open Orders before
