@@ -26,7 +26,8 @@ the order only opens (`opening`). The host runs the page's one reader of the
 stored ownership record and passes it to every engine (`ownershipReader`: its last successful read,
 last attempt, whether a read is out, and the records read); a plan answer says when to start the
 next read (`ownershipReadDue`), as the web's `readServerRecord` does. Auto SL's memory is the wasm module's, as the
-web keeps it per page, and a change of the signed-in `owner` forgets it. A protective stop is priced from its amend record and
+web keeps it per page, and a change of the signed-in `owner` forgets it. An opening waits for a complete order list
+(`ordersStale`) and a plan skips a stale one, counting the host's `orderStreamDown`. A protective stop is priced from its amend record and
 the venue's own row, never the host's row, and protects nothing with neither (nor with only
 its record once the order list is complete); a row the venue lists twice counts once, a closed or cancelled row never
 holds a leg, and a candidate names no hedge leg; and

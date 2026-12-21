@@ -141,6 +141,7 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         in_progress_orders: Vec::new(),
         ownership_reader: None,
         owner: None,
+        order_stream_down: false,
     }
 }
 
@@ -1166,6 +1167,54 @@ fn a_user_change_forgets_the_sessions_memory() {
 }
 
 #[test]
+fn an_opening_waits_for_a_complete_order_list() {
+    let marks: [fn(&mut AlgoStore, &mut OpeningRequest); 3] = [
+        |held, _| held.loaded.as_mut().unwrap().orders_stale = true,
+        |held, _| held.loaded.as_mut().unwrap().orders = false,
+        |_, request| request.order_stream_down = true,
+    ];
+    for mark in marks {
+        let mut held = store(Some(long(0.1)));
+        held.orders.push(owned_long_stop(59_800.0).0);
+        let mut request = opening(enforced(false), 0.01);
+        mark(&mut held, &mut request);
+        let wire = opening_wire(&held, &request);
+        assert_eq!(wire["kind"], "ordersStale", "{wire}");
+        assert_eq!(
+            wire["message"]["key"], "trade.enforced-risk-runtime-orders-stale",
+            "{wire}"
+        );
+        // an order that cannot open, or an account the mode leaves off, does not wait
+        request.candidate.reduce_only = Some(true);
+        assert_ne!(opening_wire(&held, &request)["kind"], "ordersStale");
+        request.candidate.reduce_only = None;
+        request.policy = policy(json!({ "enabled": false }));
+        assert_ne!(opening_wire(&held, &request)["kind"], "ordersStale");
+    }
+}
+
+#[test]
+fn auto_sl_plans_nothing_on_a_stale_order_list() {
+    let (stop, owned) = owned_long_stop(59_800.0);
+    let mut policy = enforced(true);
+    policy.owned = owned;
+    for stream_down in [false, true] {
+        let mut held = store(Some(long(0.1)));
+        held.orders.push(stop.clone());
+        held.loaded.as_mut().unwrap().orders_stale = !stream_down;
+        let mut request = auto_stop(policy.clone());
+        request.order_stream_down = stream_down;
+        let answer = plan_auto_stop(
+            &mut RiskSession::default(),
+            &held,
+            &StoreExtras::default(),
+            &request,
+        );
+        assert!(matches!(answer, AutoStopAnswer::NotPlanned), "{answer:?}");
+    }
+}
+
+#[test]
 fn a_stop_the_venue_lists_twice_counts_once() {
     let mut held = store(Some(long(0.1)));
     let (mut sl, _) = owned_long_stop(59_400.0);
@@ -1193,10 +1242,10 @@ fn an_amend_record_protects_nothing_once_a_complete_list_drops_its_stop() {
     let wire = opening_wire(&held, &request);
     assert!(!sends(&wire), "{wire}");
 
-    // an incomplete list may still hold it: the record prices it
+    // an incomplete list may still hold it, but no opening is decided on one (TS openOpening)
     held.loaded.as_mut().unwrap().orders = false;
     let wire = opening_wire(&held, &request);
-    assert!(sends(&wire), "{wire}");
+    assert_eq!(wire["kind"], "ordersStale", "{wire}");
 }
 
 #[test]

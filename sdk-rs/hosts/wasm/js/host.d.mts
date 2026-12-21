@@ -847,9 +847,13 @@ export type EnforcedRiskOpeningRequest = {
   ownershipReader?: EnforcedRiskOwnershipReader;
   /** As the Auto SL request's. */
   owner?: string;
+  /** As the Auto SL request's. */
+  orderStreamDown?: boolean;
 };
 export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }
+  /** The order list is not complete (`riskOrderListComplete`): not sent; try again once it refreshes. */
+  | { kind: 'ordersStale'; message: EnforcedRiskRuntimeMessage }
   | {
     kind: 'refuse';
     reason: EnforcedRiskAutoStopReason | 'stopLimit';
@@ -888,6 +892,11 @@ export type EnforcedRiskAutoStopRequest = {
   ownershipReader?: EnforcedRiskOwnershipReader;
   /** The signed-in owner: a change forgets Auto SL's memory, as the web's user change does. */
   owner?: string;
+  /**
+   * The venue's order stream is down where the store cannot show it (the web's `businessOrderStreamDown`: OKX's
+   * Business stream not initialized). With the store's own stale flag, it stops openings and plans.
+   */
+  orderStreamDown?: boolean;
 };
 /**
  * The page's one reader of the server's `trade.enforcedRiskAutoStopOwned` (the web's `readServerRecord`), which the
