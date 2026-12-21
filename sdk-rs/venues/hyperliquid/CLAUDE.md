@@ -78,7 +78,21 @@ native length and charset limits are unchanged. This guarantees bracket-local di
 not global uniqueness against arbitrary unrelated user-selected venue IDs. Short minted output is padded
 within those limits before the full namespace and leg marker are applied.
 
+**Every non-exempt order carries the builder, perp and spot alike, whatever
+`maxBuilderFee` says (TEAL-950).** Hyperliquid itself refuses an order whose builder the
+user has not approved at that rate (`Builder fee has not been approved.`, mainnet
+2026-12-21), so an account added before the add-account gate, a revoked approval or a CLI
+account can no longer fill fee-free. Do not reintroduce "attach only when approved": that
+read was the hole. Placements never read or wait on the approval. **A cancel-then-replace
+amend is the exception that still needs it**: its replacement would be refused only after
+the source is cancelled (a protective restore re-places the original as it was, with no
+builder), so unless `builder_approved` is `Some(true)`
+it asks for a fresh read beside its sizing read (a read issued from a reply callback is
+revoked), waits for it within the amend's own bound, and is refused unsent if the approval
+is still unconfirmed. The startup read and VENUE_STATE `[1, builder]` stay for that, and for
+page engines pinned before this change, which still decide placements from it.
+
 `Options::skip_builder_fee` (the registry's resolved builder-fee decision)
 settles `builder_approved` as refused at construction: no action carries `builder`, no
-`maxBuilderFee` read is issued (startup, recheck or first placement), nothing waits on the
-8 s approval timer, and a frame source's VENUE_STATE approval is ignored.
+`maxBuilderFee` read is issued (startup, recheck or amend), nothing waits on the
+approval, and a frame source's VENUE_STATE approval is ignored.

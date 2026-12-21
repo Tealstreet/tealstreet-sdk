@@ -319,7 +319,6 @@ pub struct Account {
     orders_retry: safe_cex_engine::startup::Backoff<String>,
     bootstrap_retry: safe_cex_engine::startup::Backoff<BootstrapRead>,
     pub(crate) last_failed_private_read_kind: Option<PrivateReadKind>,
-    pub(crate) builder_read_at: f64,
     state_time: HashMap<String, f64>,
     position_time: HashMap<String, f64>,
     snapshot_time: HashMap<String, f64>,
@@ -1084,7 +1083,6 @@ impl Hyperliquid {
             user: &'a str,
             builder: &'a str,
         }
-        self.account.builder_read_at = cx.now;
         let b = self.builder();
         self.read_body(
             cx,

@@ -566,9 +566,11 @@ fn queued_leverage_uses_margin_mode_from_preceding_command() {
     assert_eq!(b["action"]["leverage"], 5);
     assert!(!second.body.as_ref().unwrap().contains("5.0"));
 }
+// TEAL-950: the (50, approved 30) row used to place without a builder; every
+// configured pair now rides the order and Hyperliquid enforces the approved rate.
 #[test]
-fn configured_builder_pair_requires_the_configured_approval_rate() {
-    for (fee, expected) in [(30, true), (50, false)] {
+fn configured_builder_pair_rides_every_order_whatever_the_approved_rate() {
+    for fee in [30, 50] {
         let (mut e, _) = ready_custom(
             "disabled",
             false,
@@ -589,10 +591,7 @@ fn configured_builder_pair_requires_the_configured_approval_rate() {
         );
         let r = write(&mut e);
         let b = body(&r);
-        assert_eq!(!b["action"]["builder"].is_null(), expected);
-        if expected {
-            assert_eq!(b["action"]["builder"]["f"], fee);
-        }
+        assert_eq!(b["action"]["builder"]["f"], fee, "{b}");
     }
 }
 
@@ -617,8 +616,7 @@ fn an_account_without_a_current_approval_still_carries_the_builder() {
         let b = body(&write(&mut e));
         assert_eq!(b["action"]["builder"]["f"], 10, "{approval}: {b}");
         assert_eq!(
-            b["action"]["builder"]["b"],
-            "0xea629e1e8534b82f704a818643f2daf38cb7fd4d",
+            b["action"]["builder"]["b"], "0xea629e1e8534b82f704a818643f2daf38cb7fd4d",
             "{approval}"
         );
     }

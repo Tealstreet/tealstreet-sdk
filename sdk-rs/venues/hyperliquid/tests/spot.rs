@@ -78,6 +78,26 @@ fn take_http(e: &mut Engine<Hyperliquid>) -> HttpRequest {
         })
         .unwrap()
 }
+/// A cancel-then-replace amend sizes the order and, with no approval read yet on a
+/// spot account, confirms the builder approval beside it (TEAL-950).
+fn size_with_approval(e: &mut Engine<Hyperliquid>) {
+    let reads: Vec<_> = e
+        .drain_plain()
+        .filter_map(|a| match a {
+            Action::Http(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    let mut kinds: Vec<_> = reads.iter().map(support::kind).collect();
+    kinds.sort();
+    assert_eq!(kinds, ["maxBuilderFee", "orderStatus"]);
+    for read in &reads {
+        match support::kind(read).as_str() {
+            "maxBuilderFee" => support::reply(e, read, 200, "30"),
+            _ => support::answer_order_status(e, read),
+        }
+    }
+}
 fn take_prepared_http(e: &mut Engine<Hyperliquid>, now: f64) -> HttpRequest {
     safe_cex_engine::test_support::prepared_actions(e, now)
         .into_iter()
@@ -765,8 +785,7 @@ fn amend_waits_for_cancel_then_places_with_new_client_id() {
             amount: Some(6000.0),
         }),
     );
-    let read = take_http(&mut e);
-    support::answer_order_status(&mut e, &read);
+    size_with_approval(&mut e);
     let r = take_http(&mut e);
     acknowledge(
         &mut e,
@@ -805,8 +824,7 @@ fn fill_during_amend_cancel_stops_the_replacement_and_deduplicates_executions() 
             amount: None,
         }),
     );
-    let read = take_http(&mut e);
-    support::answer_order_status(&mut e, &read);
+    size_with_approval(&mut e);
     let r = take_http(&mut e);
     let fill = r#"{"channel":"userFills","data":{"isSnapshot":false,"fills":[{"coin":"@1","side":"B","px":"0.000937","sz":"1","time":5001,"tid":9,"oid":101}]}}"#;
     support::message(&mut e, s, 5001.0, fill);
@@ -2090,8 +2108,7 @@ fn spot_cancel_status_trace(status: serde_json::Value, unknown: bool) {
             amount: Some(6000.),
         }),
     );
-    let read = take_http(&mut e);
-    support::answer_order_status(&mut e, &read);
+    size_with_approval(&mut e);
     let cancel = take_http(&mut e);
     let body: serde_json::Value = serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["action"]["type"], "cancel");

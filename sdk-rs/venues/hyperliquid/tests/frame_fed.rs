@@ -487,10 +487,11 @@ fn refresh_settings_on_a_source_only_re_reads() {
     assert!(reads.contains(&"maxBuilderFee".to_string()), "{reads:?}");
 }
 
+// TEAL-950 replaced `the_page_engine_s_own_builder_approval_outlasts_a_source_that_has_not_read_it`:
+// a placement no longer reads or waits on the approval, before or after a source refusal.
 #[test]
-fn the_page_engine_s_own_builder_approval_outlasts_a_source_that_has_not_read_it() {
+fn a_page_engine_places_with_the_builder_before_and_after_a_source_refusal() {
     let (mut e, _) = page_engine();
-    // No source state yet: the first placement reads the approval once.
     let order: PlaceOrderOpts = serde_json::from_str(
         r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
     )
@@ -502,22 +503,8 @@ fn the_page_engine_s_own_builder_approval_outlasts_a_source_that_has_not_read_it
             orders: vec![order.clone()],
         }),
     );
-    // Answered within the builder wait: collect without advancing timers.
-    let read = prepared_now(&mut e)
-        .into_iter()
-        .filter_map(|a| match a {
-            Action::Http(r) => Some(r),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(read.len(), 1, "only the approval read before the write");
-    let builder = read
-        .iter()
-        .find(|r| kind(r) == "maxBuilderFee")
-        .expect("one approval read");
-    reply(&mut e, builder, 200, "30");
     let write = requests(&mut e);
-    assert_eq!(write.len(), 1);
+    assert_eq!(write.len(), 1, "only the write: {write:?}");
     assert!(write[0].url.ends_with("/exchange"));
     let body: Value = serde_json::from_str(write[0].body.as_deref().unwrap()).unwrap();
     assert!(body["action"]["builder"].is_object(), "{body}");
@@ -611,7 +598,8 @@ fn an_amend_with_no_application_id_resolves_the_account_before_its_read() {
 
 #[test]
 fn a_frame_fed_protective_amend_resolves_identity_and_size_before_cancellation() {
-    let (mut source, socket) = ready_custom("disabled", false, None, "null");
+    let (mut source, socket) = ready_custom("disabled", false, None, "30");
+    // TEAL-950: an approved source; an unconfirmed one confirms before cancelling.
     message(
         &mut source,
         socket,
@@ -719,13 +707,14 @@ fn a_frame_fed_protective_amend_resolves_identity_and_size_before_cancellation()
         );
         let body: Value = serde_json::from_str(writes[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["action"]["type"], "order");
-        assert!(body["action"].get("builder").is_none());
+        assert_eq!(body["action"]["builder"]["f"], 10, "{body}");
     }
 }
 
 #[test]
 fn a_retired_amend_role_cannot_resolve_or_release_its_successor() {
-    let (mut source, socket) = ready_custom("disabled", false, None, "null");
+    let (mut source, socket) = ready_custom("disabled", false, None, "30");
+    // TEAL-950: an approved source; an unconfirmed one confirms before cancelling.
     message(
         &mut source,
         socket,

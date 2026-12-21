@@ -527,38 +527,28 @@ fn a_fence_read_goes_ahead_of_queued_routine_reads() {
     assert_eq!(first, "frontendOpenOrders");
 }
 
+// TEAL-950 replaced `a_placement_re_reads_a_stale_unapproved_builder_without_waiting`:
+// a placement no longer reads the approval, because the builder rides every order.
 #[test]
-fn a_placement_re_reads_a_stale_unapproved_builder_without_waiting() {
+fn a_placement_after_a_stale_refusal_carries_the_builder_without_reading_it() {
     let mut engine = bootstrap(false);
     symbols(&mut engine, 2000., "builder_unapproved");
-    let builder_read = |actions: &[Action]| {
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/info") && kind(r) == "maxBuilderFee"))
-    };
-    let placed = |actions: &[Action]| {
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
-    };
     let actions = place(&mut engine, 120_000., 101, false);
-    assert!(builder_read(&actions), "stale: re-read");
-    assert!(placed(&actions), "the order is not held for it");
-    for action in actions {
-        if let Action::Http(request) = action {
-            if request.url.ends_with("/info") {
-                reply(&mut engine, &request, 120_001., "30");
-            } else {
-                reply(
-                    &mut engine,
-                    &request,
-                    120_001.,
-                    r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":5}}]}}}"#,
-                );
-            }
-        }
-    }
-    assert_eq!(engine.venue().inner.account.builder_approved, Some(true));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/info") && kind(r) == "maxBuilderFee")),
+        "no approval read"
+    );
+    let write = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+            _ => None,
+        })
+        .expect("the order is not held");
+    let body: serde_json::Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["action"]["builder"]["f"], 10, "{body}");
 }
 
 fn queued_census_uses_a_bounded_slot(spot: bool, refresh_ask: bool) {

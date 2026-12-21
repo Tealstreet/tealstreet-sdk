@@ -93,6 +93,7 @@ pub struct Trading {
     queue: VecDeque<Job>,
     active: Option<Job>,
     inflight: bool,
+    /// A cancel-then-replace amend's fresh approval read (`BUILDER_UNCONFIRMED`).
     builder_wait: Option<TimerId>,
     retry: Option<TimerId>,
     retry_step: usize,
@@ -146,9 +147,8 @@ struct Job {
     amend_quote: Option<modify::Quote>,
     /// Exclusive bound from the first sizing read through the first write release.
     amend_deadline: Option<f64>,
-    builder_checked: bool,
-    /// Optional fee decision captured before the amendment cancels anything.
-    amend_builder: Option<Builder>,
+    /// A cancel-then-replace amend's own approval read (`BUILDER_UNCONFIRMED`).
+    builder_read: ApprovalRead,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
     /// An amend cancelling this stop before placing its replacement.
@@ -166,6 +166,13 @@ struct Job {
     entry_link: Option<bool>,
     /// Queued plain placements sharing this job's one order action.
     batch: Option<custody::Batch>,
+}
+#[derive(Clone, Copy, Default, PartialEq)]
+enum ApprovalRead {
+    #[default]
+    NotAsked,
+    Pending,
+    Answered,
 }
 enum Step {
     ScheduleCancel {
@@ -306,8 +313,6 @@ impl Job {
         })
     }
 }
-/// How long an unapproved builder fee stays believed before a placement re-reads it.
-const BUILDER_RECHECK_MS: f64 = 60_000.0;
 const AMEND_READ_MS: f64 = 5_000.0;
 const AMEND_RETRY_MS: f64 = 1_000.0;
 /// The amend source status for Hyperliquid's `unknownOid`: the venue has no such order.
@@ -316,6 +321,10 @@ pub(crate) const UNKNOWN_OID: &str = "unknownOid";
 /// slightly older read can still call it open. Nothing was sent (DZG).
 pub(crate) const SOURCE_ENDED: &str =
     "the order is no longer open (it may have filled or been cancelled)";
+/// A cancel-then-replace amend's replacement carries the builder, which Hyperliquid
+/// would refuse without an approval only after the source is gone.
+const BUILDER_UNCONFIRMED: &str =
+    "the builder fee approval is not confirmed; approve the builder fee, then retry";
 /// Hyperliquid refuses an order worth less than this.
 const MIN_ORDER_VALUE: f64 = 10.0;
 /// Batched order actions weigh `1 + floor(n / 40)`, so 40 orders still cost one request.
@@ -840,8 +849,7 @@ impl Hyperliquid {
                 amend_mark_read: false,
                 amend_filled: false,
                 cancel_missed: false,
-                builder_checked: false,
-                amend_builder: None,
+                builder_read: ApprovalRead::NotAsked,
                 effective: false,
                 replacing_stop,
                 replacing_order,
@@ -1186,7 +1194,15 @@ impl Hyperliquid {
                 self.finish_trade(cx, Err(error));
                 return;
             }
+            // Asked beside the sizing read: a read issued from its reply would be revoked.
+            let confirm = self.unconfirmed_builder(self.trading.active.as_ref().unwrap());
+            if confirm {
+                self.check_builder(cx);
+            }
             let job = self.trading.active.as_mut().unwrap();
+            if confirm {
+                job.builder_read = ApprovalRead::Pending;
+            }
             job.amend_read = true;
             // FIFO time uses the caller's bound; only eligible sizing spends this budget.
             job.amend_deadline = Some(job.custody.as_ref().unwrap().amend_deadline(cx.now));
@@ -1197,41 +1213,27 @@ impl Hyperliquid {
             self.trading.amend_issuing = false;
             return;
         }
-        if job.releases_source() && job.amend_source.is_some() && !job.builder_checked {
-            let builder = self
-                .account
-                .builder_approved
-                .filter(|approved| *approved)
-                .map(|_| self.builder());
-            let job = self.trading.active.as_mut().unwrap();
-            job.amend_builder = builder;
-            job.builder_checked = true;
-        }
         let job = self.trading.active.as_ref().unwrap();
-        let placing = matches!(job.steps.front(), Some(Step::Place(_) | Step::Places(_)));
-        let standalone_place = placing && job.amend_source.is_none();
-        let needs_builder =
-            standalone_place && self.account.builder_approved.is_none() && !job.builder_checked;
-        // The fee may have been approved since: re-read without holding this order.
-        if standalone_place
-            && !self.spot
-            && self.account.builder_approved == Some(false)
-            && self.options.application_id.is_some()
-            && cx.now - self.account.builder_read_at >= BUILDER_RECHECK_MS
-        {
-            self.check_builder(cx);
-        }
-        if needs_builder {
-            if let Err(error) = self.park_trade_builder(cx) {
-                self.finish_trade(cx, Err(error));
+        if self.unconfirmed_builder(job) {
+            if job.builder_read == ApprovalRead::Pending {
+                // Its approval read is still out: wait within the amend's own bound.
+                let deadline = job.amend_deadline.unwrap_or(cx.now + AMEND_READ_MS);
+                if let Err(error) = self.park_trade_builder(cx) {
+                    self.finish_trade(cx, Err(error));
+                    return;
+                }
+                self.trading.builder_wait = Some(cx.set_timer((deadline - cx.now).max(0.)));
                 return;
             }
-            self.trading.active.as_mut().unwrap().builder_checked = true;
-            self.check_builder(cx);
-            self.trading.builder_wait = Some(cx.set_timer(8000.0));
+            self.finish_trade(
+                cx,
+                Err(not_sent(format!(
+                    "Hyperliquid amendment not sent: {BUILDER_UNCONFIRMED}"
+                ))
+                .kind(ErrorKind::Rejected)),
+            );
             return;
         }
-
         self.batch_queued_placements(cx);
         let step = self
             .trading
@@ -1592,25 +1594,24 @@ impl Hyperliquid {
             }
         }
     }
-    /// An amendment keeps the fee decision it captured before cancelling anything.
+    /// Every non-exempt order carries the builder, whatever the approval read says:
+    /// Hyperliquid refuses an unapproved one, so none fills fee-free (TEAL-950).
     fn placement_builder(&self) -> Option<Builder> {
-        if let Some(job) = self
-            .trading
-            .active
-            .as_ref()
-            .filter(|job| job.amend_source.is_some())
-        {
-            job.amend_builder
-                .clone()
-                .filter(|_| self.account.builder_approved == Some(true))
-        } else {
-            self.account
-                .builder_approved
-                .filter(|approved| *approved)
-                .map(|_| self.builder())
-        }
+        (!self.options.skip_builder_fee).then(|| self.builder())
+    }
+    /// A cancel-then-replace amend whose replacement would carry an unconfirmed builder.
+    fn unconfirmed_builder(&self, job: &Job) -> bool {
+        job.amend_source.is_some()
+            && matches!(job.steps.front(), Some(Step::Cancel(_)))
+            && !self.options.skip_builder_fee
+            && self.account.builder_approved != Some(true)
     }
     pub(crate) fn builder_result(&mut self, cx: &mut Cx<'_, Pending>) {
+        if let Some(job) = self.trading.active.as_mut()
+            && job.builder_read == ApprovalRead::Pending
+        {
+            job.builder_read = ApprovalRead::Answered;
+        }
         if let Some(timer) = self.trading.builder_wait.take() {
             cx.clear_timer(timer);
             self.release_trade_builder(cx);
@@ -1808,7 +1809,6 @@ impl Hyperliquid {
         match request.effect {
             Effect::ScheduleCancel | Effect::Modify { .. } => unreachable!(),
             Effect::Place(records) => {
-                self.trading.active.as_mut().unwrap().builder_checked = false;
                 if statuses.is_empty() {
                     self.schedule_orders(cx);
                     self.finish_trade(cx, Err(unproven("Invalid response from Hyperliquid API")));
@@ -2466,7 +2466,9 @@ impl Hyperliquid {
         }
         if self.trading.builder_wait == Some(timer) {
             self.trading.builder_wait = None;
-            self.account.builder_approved = Some(false);
+            if let Some(job) = self.trading.active.as_mut() {
+                job.builder_read = ApprovalRead::Answered;
+            }
             self.release_trade_builder(cx);
         }
         if self.trading.retry == Some(timer) {
