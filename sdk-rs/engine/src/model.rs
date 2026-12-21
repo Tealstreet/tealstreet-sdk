@@ -34,34 +34,13 @@ impl OrderSide {
     }
 }
 
-/// Native execution evidence for a stop whose placement acknowledged a group ID.
+/// A terminal stop execution and corroborating position close for an acknowledged group.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilledStopGroup {
     pub group_id: String,
     pub symbol: String,
     pub side: OrderSide,
-    /// An authoritative position update confirmed the guarded side closed.
-    pub position_closed: bool,
-    pub observation: StopFillObservation,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StopFillObservation {
-    pub at: u64,
-    pub positions_issued: u64,
-    pub positions_revision: u64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl FilledStopGroup {
-    pub fn guarded_side(&self) -> PositionSide {
-        match self.side {
-            OrderSide::Sell => PositionSide::Long,
-            OrderSide::Buy => PositionSide::Short,
-        }
-    }
 }
 
 /// A candle interval: the TS `AnyTimeframe` spellings, parsed once where a

@@ -5,6 +5,22 @@ use safe_cex_engine::model::OrderSide;
 use safe_cex_engine::{Action, Command, Event, Method, Notice};
 use support::{ORDER, POSITIONS, actions, ready_ticking, ready_with, reply, requests, ws};
 
+fn stream_position(
+    engine: &mut support::Driver,
+    socket: safe_cex_engine::SocketId,
+    at: u64,
+    qty: u8,
+    seq: u64,
+) {
+    ws(
+        engine,
+        socket,
+        &format!(
+            r#"{{"topic":"position","ts":{at},"data":{{"positions":[{{"symbol":"PERP_BTC_USDC","position_qty":{qty},"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":{seq}}}]}}}}"#
+        ),
+    );
+}
+
 #[test]
 fn orderly_stop_fill_evidence_requires_a_terminal_stop_execution() {
     let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
@@ -44,6 +60,7 @@ fn orderly_stop_fill_evidence_requires_a_terminal_stop_execution() {
             .is_none()
     );
     engine.store_mut().remove_orders(&["301", "401"]);
+    stream_position(&mut engine, socket, 3200, 0, 1);
     let groups = engine.store().filled_stop_groups().unwrap();
     assert_eq!(groups.len(), 2);
     for (group, expected) in groups.iter().zip(["300", "400"]) {
@@ -74,103 +91,268 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
     let fills = safe_cex_engine::wire::fills(frame).unwrap();
     assert_eq!(fills.len(), 1);
     assert_eq!(fills[0].order_id, "501");
+    stream_position(&mut engine, socket, 3200, 0, 1);
     let groups = engine.store().filled_stop_groups().unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].group_id, "500");
 }
 
 #[test]
-fn orderly_stop_fill_replay_keeps_one_fill_and_upgrades_closure() {
-    let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
-    ws(
-        &mut engine,
-        socket,
-        r#"{"topic":"position","ts":3200,"data":{"positions":[{"symbol":"PERP_BTC_USDC","position_qty":0,"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":1}]}}"#,
-    );
-    ws(
-        &mut engine,
-        socket,
-        r#"{"topic":"position","ts":3300,"data":{"positions":[{"symbol":"PERP_BTC_USDC","position_qty":2,"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":2}]}}"#,
-    );
+fn orderly_stop_fill_requires_consistent_terminal_evidence() {
+    use Step::{Ack, Check, Fill, Poll, Position, Snapshot};
+    #[derive(Clone, Copy)]
+    enum Step {
+        Ack,
+        Fill(u64, &'static str),
+        Poll,
+        Snapshot(u64),
+        Position(u64, u8),
+        Check(bool),
+    }
 
-    let dated = r#"{"topic":"algoexecutionreportv2","ts":3100,"data":{"algoOrderId":601,"rootAlgoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":700}}"#;
-    let undated = dated.replace(r#""ts":3100,"#, "");
-    ws(&mut engine, socket, &undated);
-    let frame = engine.take_frame(3300.0).unwrap();
-    let fills = safe_cex_engine::wire::fills(frame).unwrap();
-    assert_eq!(fills.len(), 1);
-    assert_eq!(fills[0].order_id, "601");
-    assert!(!engine.store().filled_stop_groups().unwrap()[0].position_closed);
-
-    ws(&mut engine, socket, dated);
-    let groups = engine.store().filled_stop_groups().unwrap();
-    assert_eq!(groups.len(), 1);
-    assert!(groups[0].position_closed);
-    let frame = engine
-        .take_frame(3300.0)
-        .expect("closure update wakes the resident");
-    assert!(safe_cex_engine::wire::fills(frame).unwrap().is_empty());
-
-    ws(&mut engine, socket, &undated);
-    assert!(engine.store().filled_stop_groups().unwrap()[0].position_closed);
-    assert!(engine.take_frame(3300.0).is_none());
-}
-
-#[test]
-fn orderly_stop_fill_requires_a_position_close_at_or_after_execution() {
-    let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
-    let position = |engine: &mut support::Driver, at, seq, amount| {
-        ws(
-            engine,
-            socket,
-            &format!(
-                r#"{{"topic":"position","ts":{at},"data":{{"positions":[{{"symbol":"PERP_BTC_USDC","position_qty":{amount},"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":{seq}}}]}}}}"#
-            ),
-        );
-    };
-    position(&mut engine, 3100, 1, 0);
-    ws(
-        &mut engine,
-        socket,
-        r#"{"topic":"algoexecutionreportv2","ts":3200,"data":{"algoOrderId":601,"rootAlgoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":700}}"#,
-    );
-    assert!(!engine.store().filled_stop_groups().unwrap()[0].position_closed);
-
-    position(&mut engine, 3150, 2, 0);
-    assert!(!engine.store().filled_stop_groups().unwrap()[0].position_closed);
-    position(&mut engine, 3250, 3, 0);
-    assert!(engine.store().filled_stop_groups().unwrap()[0].position_closed);
-}
-
-#[test]
-fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
-    for (
-        terminal_fields,
-        before_ack,
-        closes_before_report,
-        rest_closes,
-        undated_first,
-        reopen_first,
-    ) in [
+    let sparse = r#""#;
+    let mapped = r#","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000"#;
+    let partial = r#","quantity":1,"totalExecutedQuantity":0.25,"averageExecutedPrice":49000"#;
+    let mapped_partial = r#","triggerPrice":49000,"quantity":1,"totalExecutedQuantity":0.25,"averageExecutedPrice":49000"#;
+    let inconsistent_aliases = r#","quantity":1,"totalExecutedQuantity":1,"executed":0.25"#;
+    let cases: &[(&str, &[Step], bool, usize)] = &[
         (
-            r#","symbol":"PERP_BTC_USDC","side":"SELL","executedQuantity":1,"executedPrice":49000"#,
-            false,
-            false,
-            &[][..],
-            false,
-            false,
+            "dated replay during poll",
+            &[
+                Ack,
+                Fill(3100, sparse),
+                Poll,
+                Fill(3100, sparse),
+                Snapshot(3200),
+                Position(3400, 2),
+            ],
+            true,
+            0,
         ),
-        ("", false, false, &[], false, false),
-        ("", true, false, &[], false, false),
-        ("", false, true, &[], false, true),
-        ("", true, false, &[0], false, false),
-        ("", false, true, &[3200], false, true),
-        ("", false, true, &[3000], false, true),
-        ("", false, true, &[3000], false, false),
-        ("", false, true, &[3000, 3300], false, true),
-        (r#","tradeId":700"#, false, true, &[3200], true, true),
-    ] {
-        let (mut engine, socket, tick) = ready_ticking(ORDER, "[]", POSITIONS);
+        (
+            "undated replay during poll",
+            &[
+                Ack,
+                Fill(3100, sparse),
+                Poll,
+                Fill(0, sparse),
+                Snapshot(3200),
+                Position(3400, 2),
+            ],
+            true,
+            0,
+        ),
+        (
+            "first execution invalidates an older poll",
+            &[
+                Ack,
+                Poll,
+                Fill(3100, sparse),
+                Snapshot(3200),
+                Position(3400, 2),
+            ],
+            false,
+            0,
+        ),
+        (
+            "sparse to mapped replay during poll",
+            &[
+                Ack,
+                Fill(3100, sparse),
+                Poll,
+                Fill(3100, mapped),
+                Snapshot(3200),
+                Position(3400, 2),
+            ],
+            true,
+            1,
+        ),
+        (
+            "undated first with stale REST",
+            &[
+                Ack,
+                Fill(0, sparse),
+                Poll,
+                Snapshot(3000),
+                Position(3400, 2),
+                Fill(3100, sparse),
+            ],
+            false,
+            0,
+        ),
+        (
+            "dated first with stale REST",
+            &[
+                Ack,
+                Fill(3100, sparse),
+                Poll,
+                Snapshot(3000),
+                Position(3400, 2),
+                Fill(0, sparse),
+            ],
+            false,
+            0,
+        ),
+        (
+            "undated first with fresh REST",
+            &[
+                Ack,
+                Fill(0, sparse),
+                Poll,
+                Snapshot(3200),
+                Position(3400, 2),
+                Check(false),
+                Fill(3100, sparse),
+            ],
+            true,
+            0,
+        ),
+        (
+            "undated stream remains unordered",
+            &[Ack, Fill(3100, sparse), Position(0, 0), Position(3400, 2)],
+            false,
+            0,
+        ),
+        (
+            "undated snapshot remains unordered",
+            &[
+                Ack,
+                Fill(3100, sparse),
+                Poll,
+                Snapshot(0),
+                Position(3400, 2),
+            ],
+            false,
+            0,
+        ),
+        (
+            "undated mapped report with stale stream",
+            &[
+                Ack,
+                Fill(0, mapped),
+                Position(3000, 0),
+                Position(3400, 2),
+                Fill(3100, mapped),
+            ],
+            false,
+            1,
+        ),
+        (
+            "mapped replay confirms a historical close",
+            &[
+                Ack,
+                Position(3200, 0),
+                Position(3400, 2),
+                Fill(0, mapped),
+                Fill(3100, mapped),
+                Fill(0, mapped),
+            ],
+            true,
+            1,
+        ),
+        (
+            "refresh tracked flat REST scope",
+            &[
+                Ack,
+                Poll,
+                Snapshot(3000),
+                Poll,
+                Snapshot(3300),
+                Position(3400, 2),
+                Fill(3100, sparse),
+            ],
+            true,
+            0,
+        ),
+        (
+            "sparse partial declared filled",
+            &[
+                Ack,
+                Fill(3100, partial),
+                Position(3200, 0),
+                Position(3400, 2),
+            ],
+            false,
+            0,
+        ),
+        (
+            "mapped partial declared filled",
+            &[
+                Ack,
+                Fill(3100, mapped_partial),
+                Position(3200, 0),
+                Position(3400, 2),
+            ],
+            false,
+            1,
+        ),
+        (
+            "sparse replay cannot hide contradictory quantity",
+            &[
+                Ack,
+                Fill(0, partial),
+                Fill(3100, sparse),
+                Position(3200, 0),
+                Position(3400, 2),
+            ],
+            false,
+            0,
+        ),
+        (
+            "disagreeing cumulative fields cannot prove completion",
+            &[
+                Ack,
+                Fill(3100, inconsistent_aliases),
+                Position(3200, 0),
+                Position(3400, 2),
+            ],
+            false,
+            0,
+        ),
+        (
+            "contradictory child statuses cannot prove completion",
+            &[
+                Ack,
+                Fill(3100, r#","status":"PARTIAL_FILLED""#),
+                Position(3200, 0),
+                Position(3400, 2),
+            ],
+            false,
+            0,
+        ),
+        (
+            "stronger timestamp cannot borrow an earlier flat observation",
+            &[
+                Ack,
+                Fill(3100, sparse),
+                Fill(3300, sparse),
+                Position(3200, 0),
+                Position(3400, 2),
+            ],
+            false,
+            0,
+        ),
+        (
+            "terminal evidence before acknowledgement",
+            &[
+                Fill(0, sparse),
+                Fill(3100, sparse),
+                Position(3200, 0),
+                Position(3400, 2),
+                Ack,
+            ],
+            true,
+            0,
+        ),
+    ];
+    let group_settled = |engine: &support::Driver| {
+        engine
+            .store()
+            .filled_stop_groups()
+            .is_some_and(|groups| groups.iter().any(|group| group.group_id == "600"))
+    };
+    for (name, steps, confirmed, expected_fills) in cases {
+        let (mut engine, socket, mut timer) = ready_ticking(ORDER, "[]", POSITIONS);
         for read in requests(&mut engine) {
             let body = support::account_body(&read.url, ORDER, "[]", POSITIONS);
             reply(&mut engine, &read, 200, &body);
@@ -190,169 +372,107 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
             .find(|request| {
                 request.method == Method::Post && request.url.ends_with("/v1/algo/order")
             })
-            .expect("the sized stop reaches the Orderly adapter");
-        let terminal = format!(
-            r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED"{terminal_fields}}}}}"#
-        );
-        let close_and_reopen = |engine: &mut support::Driver| {
-            let mut timer = tick;
-            let mut poll_at = 3200.0;
-            for (index, timestamp) in rest_closes.iter().enumerate() {
-                engine.handle(poll_at, Event::TimerFired { timer });
-                let poll = actions(engine);
-                if index + 1 < rest_closes.len() {
-                    (timer, poll_at) = poll
-                        .iter()
-                        .find_map(|action| match action {
-                            Action::SetTimer { timer, at_ms } if *at_ms == poll_at + 2000.0 => {
-                                Some((*timer, *at_ms))
+            .expect("the stop reaches the native adapter");
+        let mut poll_at = 3200.0;
+        let mut position_read = None;
+        let mut seq = 0;
+        let mut fills = 0;
+        for step in *steps {
+            match *step {
+                Ack => {
+                    reply(
+                        &mut engine,
+                        &post,
+                        200,
+                        r#"{"success":true,"data":{"order_id":600}}"#,
+                    );
+                    ws(
+                        &mut engine,
+                        socket,
+                        r#"{"topic":"algoexecutionreportv2","ts":2500,"data":{"algoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"FILLED"}}"#,
+                    );
+                    let queued = actions(&mut engine);
+                    assert!(queued.iter().any(|action| {
+                        matches!(action, Action::Notice(Notice::CommandDone { command: 1, result }) if result == r#"["600"]"#)
+                    }), "{name}");
+                    for action in queued {
+                        if let Action::Http(read) = action {
+                            let positions = if seq > 0 {
+                                POSITIONS.replace(r#""position_qty":1"#, r#""position_qty":2"#)
+                            } else {
+                                POSITIONS.into()
+                            };
+                            let body = support::account_body(&read.url, ORDER, "[]", &positions);
+                            reply(&mut engine, &read, 200, &body);
+                        }
+                    }
+                }
+                Fill(at, details) => {
+                    let time = if at == 0 {
+                        String::new()
+                    } else {
+                        format!(r#","ts":{at}"#)
+                    };
+                    let scope = if details.contains("triggerPrice") {
+                        r#","symbol":"PERP_BTC_USDC","side":"SELL""#
+                    } else {
+                        ""
+                    };
+                    ws(
+                        &mut engine,
+                        socket,
+                        &format!(
+                            r#"{{"topic":"algoexecutionreportv2"{time},"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED","tradeId":700{scope}{details}}}}}"#
+                        ),
+                    );
+                }
+                Poll => {
+                    engine.handle(poll_at, Event::TimerFired { timer });
+                    for action in actions(&mut engine) {
+                        match action {
+                            Action::SetTimer { timer: next, at_ms }
+                                if at_ms == poll_at + 2000.0 =>
+                            {
+                                timer = next;
                             }
-                            _ => None,
-                        })
-                        .expect("the next account poll");
+                            Action::Http(read) if read.url.ends_with("/v1/positions") => {
+                                position_read = Some(read);
+                            }
+                            _ => {}
+                        }
+                    }
+                    poll_at += 2000.0;
+                    assert!(position_read.is_some(), "{name}");
                 }
-                let positions = poll
-                    .into_iter()
-                    .find_map(|action| match action {
-                        Action::Http(read) if read.url.ends_with("/v1/positions") => Some(read),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("position read for REST timestamp {timestamp}"));
-                reply(
-                    engine,
-                    &positions,
-                    200,
-                    &format!(
-                        r#"{{"success":true,"timestamp":{timestamp},"data":{{"rows":[],"total_collateral_value":10000,"free_collateral":10000}}}}"#
-                    ),
-                );
-                assert!(engine.store().positions_complete());
-                assert!(engine.store().position("BTCUSDC").is_none());
+                Snapshot(at) => {
+                    reply(
+                        &mut engine,
+                        &position_read.take().unwrap(),
+                        200,
+                        &format!(
+                            r#"{{"success":true,"timestamp":{at},"data":{{"rows":[],"total_collateral_value":10000,"free_collateral":10000}}}}"#
+                        ),
+                    );
+                }
+                Position(at, qty) => {
+                    seq += 1;
+                    stream_position(&mut engine, socket, at, qty, seq);
+                }
+                Check(expected) => assert_eq!(group_settled(&engine), expected, "{name}"),
             }
-            for (seq, at, position_qty) in [(1, 3200, 0), (2, 3400, 2)] {
-                if (!rest_closes.is_empty() && position_qty == 0)
-                    || (closes_before_report && !reopen_first && position_qty != 0)
-                {
-                    continue;
-                }
-                ws(
-                    engine,
-                    socket,
-                    &format!(
-                        r#"{{"topic":"position","ts":{at},"data":{{"positions":[{{"symbol":"PERP_BTC_USDC","position_qty":{position_qty},"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":{seq}}}]}}}}"#
-                    ),
-                );
+            if !confirmed {
+                assert!(!group_settled(&engine), "{name}");
             }
-        };
-        if before_ack {
-            ws(&mut engine, socket, &terminal);
-            ws(&mut engine, socket, &terminal.replace(r#""ts":3100,"#, ""));
-            close_and_reopen(&mut engine);
-            assert!(engine.store().filled_stop_groups().is_none());
-        }
-        reply(
-            &mut engine,
-            &post,
-            200,
-            r#"{"success":true,"data":{"order_id":600}}"#,
-        );
-        ws(
-            &mut engine,
-            socket,
-            r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"FILLED"}}"#,
-        );
-        let after_ack = actions(&mut engine);
-        assert!(after_ack.iter().any(|action| {
-            matches!(action, Action::Notice(Notice::CommandDone { command: 1, result }) if result == r#"["600"]"#)
-        }));
-        if closes_before_report {
-            for action in after_ack {
-                if let Action::Http(read) = action {
-                    let body = support::account_body(&read.url, ORDER, "[]", POSITIONS);
-                    reply(&mut engine, &read, 200, &body);
-                }
+            if let Some(frame) = engine.take_frame(3400.0) {
+                fills += safe_cex_engine::wire::fills(frame).unwrap().len();
             }
         }
-        if !before_ack {
-            let _ = engine.take_frame(3000.0);
-            assert!(engine.store().filled_stop_groups().is_none());
-
-            for (kind, status, details) in [
-                ("STOP_LOSS", "PARTIAL_FILLED", ""),
-                ("TAKE_PROFIT", "FILLED", ""),
-                ("STOP_LOSS", "FILLED", r#","reduceOnly":false"#),
-                ("STOP_LOSS", "FILLED", r#","side":"BUY"#),
-                (
-                    "STOP_LOSS",
-                    "FILLED",
-                    r#","executedQuantity":1,"executedPrice":0"#,
-                ),
-                (
-                    "STOP_LOSS",
-                    "FILLED",
-                    r#","totalExecutedQuantity":2,"averageExecutedPrice":1.7976931348623157e308"#,
-                ),
-            ] {
-                ws(
-                    &mut engine,
-                    socket,
-                    &format!(
-                        r#"{{"topic":"algoexecutionreportv2","ts":3000,"data":{{"algoOrderId":602,"rootAlgoOrderId":600,"algoType":"{kind}","algoStatus":"{status}"{details}}}}}"#
-                    ),
-                );
-                assert!(engine.store().filled_stop_groups().is_none());
-            }
-            let _ = engine.take_frame(3000.0);
-            if closes_before_report {
-                close_and_reopen(&mut engine);
-                let _ = engine.take_frame(3200.0);
-            }
-            if undated_first {
-                let undated = terminal.replace(r#""ts":3100,"#, "");
-                ws(&mut engine, socket, &undated);
-                assert!(!engine.store().filled_stop_groups().unwrap()[0].position_closed);
-                let _ = engine.take_frame(3200.0);
-            }
-            ws(&mut engine, socket, &terminal);
-        }
-
-        assert!(engine.store().order("601").is_none());
-        let groups = engine
-            .store()
-            .filled_stop_groups()
-            .expect("terminal group evidence");
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].group_id, "600");
-        assert_eq!(groups[0].symbol, "BTCUSDC");
-        assert_eq!(groups[0].side, OrderSide::Sell);
-        let confirmed = before_ack
-            || (closes_before_report
-                && (rest_closes.is_empty() || rest_closes.iter().any(|at| *at >= 3100)));
+        assert_eq!(group_settled(&engine), *confirmed, "{name}");
+        assert_eq!(fills, *expected_fills, "{name}");
         assert_eq!(
-            groups[0].position_closed, confirmed,
-            "REST timestamps {rest_closes:?}"
+            engine.store().position("BTCUSDC").unwrap().contracts,
+            2.0,
+            "{name}"
         );
-        let frame = engine.take_frame(3100.0).expect("native order wake");
-        assert!(
-            safe_cex_engine::wire::sections(frame)
-                .any(|(kind, _)| kind == safe_cex_engine::wire::section::ORDERS)
-        );
-        assert!(safe_cex_engine::wire::fills(frame).unwrap().is_empty());
-
-        if !before_ack && !closes_before_report {
-            close_and_reopen(&mut engine);
-        }
-        if closes_before_report && !reopen_first {
-            ws(
-                &mut engine,
-                socket,
-                r#"{"topic":"position","ts":3300,"data":{"positions":[{"symbol":"PERP_BTC_USDC","position_qty":2,"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":2}]}}"#,
-            );
-        }
-        assert_eq!(
-            engine.store().filled_stop_groups().unwrap()[0].position_closed,
-            confirmed || !closes_before_report
-        );
-        assert_eq!(engine.store().position("BTCUSDC").unwrap().contracts, 2.0);
     }
 }

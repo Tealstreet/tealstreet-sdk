@@ -1307,7 +1307,7 @@ impl Orderly {
                             .created_pairs
                             .insert(parent.clone(), (symbol.clone(), *side, *mode));
                         #[cfg(not(target_arch = "wasm32"))]
-                        self.bind_sparse_stop_fills(cx, &parent, symbol, *side);
+                        self.bind_stop_fills(cx, &parent, symbol, *side);
                         let mut own_legs = vec![];
                         for order in cx.store.orders().iter().filter(|o| {
                             o.parent_id.as_ref() == Some(&parent)

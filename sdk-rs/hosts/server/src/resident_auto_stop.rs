@@ -623,14 +623,14 @@ impl Unresolved {
                     .collect();
                 if !resting.is_empty() {
                     Some(Reconciled::Resting(resting))
-                } else if let Some(group) = store.filled_stop_groups.as_ref().and_then(|groups| {
-                    groups.iter().find(|fill| {
+                } else if store.filled_stop_groups.as_ref().is_some_and(|groups| {
+                    groups.iter().any(|fill| {
                         fill.symbol == self.symbol
                             && fill.side == self.side
                             && self.ids.contains(&fill.group_id)
                     })
                 }) {
-                    (group.position_closed && self.group_stop_gone(store, guards))
+                    self.group_stop_gone(store, guards)
                         .then_some(Reconciled::GroupFilled)
                 } else if rows
                     .iter()
@@ -674,7 +674,7 @@ impl Unresolved {
 
     fn terminal_row_ends_place(&self, store: &AlgoStore, order: &engine::Order) -> bool {
         use engine::OrderStatus::{Canceled, Closed};
-        // Orderly can inherit Closed from the root. A sized leg still needs its full cumulative fill.
+        // Orderly can inherit Closed from the root, even without a terminal child execution.
         let orderly_group = matches!(
             store.venue.as_str(),
             "orderly" | "woofi" | "kodiakfi" | "mode" | "what"
@@ -683,14 +683,11 @@ impl Unresolved {
                 .parent_id
                 .as_ref()
                 .is_some_and(|group| self.ids.contains(group));
-        order.status == Canceled
-            || (order.status == Closed
-                && (!orderly_group
-                    || (order.amount > 0.0
-                        && order.filled >= order.amount
-                        && order.remaining == 0.0
-                        && self.guards_nothing(store, guarded(self.side))
-                        && self.group_stop_gone(store, guarded(self.side)))))
+        if orderly_group {
+            order.status == Canceled && self.group_stop_gone(store, guarded(self.side))
+        } else {
+            matches!(order.status, Canceled | Closed)
+        }
     }
 
     /// A terminal Orderly fill still needs an authoritative view of the group's live legs.

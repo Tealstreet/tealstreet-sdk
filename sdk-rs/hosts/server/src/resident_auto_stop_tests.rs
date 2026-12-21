@@ -1354,21 +1354,13 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
             );
             world.venue.store.borrow_mut().orders.pop();
         }
-        let mut native = safe_cex_engine::Store::default();
-        native.set_positions(world.venue.store.borrow().positions.clone());
-        native.reconcile_positions(true);
-        native.note_filled_stop_group(
-            &leg,
-            false,
-            engine::StopFillObservation {
-                at: 3_100,
-                positions_issued: 0,
-                positions_revision: 0,
-            },
-        );
+        let group = engine::FilledStopGroup {
+            group_id: leg.parent_id.clone().unwrap(),
+            symbol: SYMBOL.into(),
+            side: engine::OrderSide::Sell,
+        };
         {
             let mut store = world.venue.store.borrow_mut();
-            store.filled_stop_groups = native.filled_stop_groups();
             if show_closed {
                 store.orders.push(leg);
             }
@@ -1395,9 +1387,8 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
             "no write against pre-fill exposure"
         );
 
-        native.set_positions(Vec::new());
-        native.reconcile_positions(true);
-        native.confirm_stop_group_positions(None, |fill| fill.at <= 3_200);
+        let mut native = safe_cex_engine::Store::default();
+        native.set_filled_stop_groups([group].into());
         {
             let mut store = world.venue.store.borrow_mut();
             store.filled_stop_groups = native.filled_stop_groups();
@@ -1442,7 +1433,7 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
 }
 
 #[test]
-fn orderly_group_row_closed_by_its_root_requires_a_complete_child_and_flat_side() {
+fn orderly_group_row_closed_by_its_root_requires_native_terminal_evidence() {
     let mut store = long_store();
     store.venue = "woofi".into();
     let held = Unresolved::new(
@@ -1464,7 +1455,7 @@ fn orderly_group_row_closed_by_its_root_requires_a_complete_child_and_flat_side(
 
     store.orders[0].filled = store.orders[0].amount;
     store.orders[0].remaining = 0.0;
-    assert!(matches!(held.reconciled(&store), Some(Reconciled::Ended)));
+    assert!(held.reconciled(&store).is_none());
 
     store.orders[0].filled = 0.0;
     store.orders[0].status = engine::OrderStatus::Canceled;
