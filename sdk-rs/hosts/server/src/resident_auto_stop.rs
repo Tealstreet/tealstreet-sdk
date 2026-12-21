@@ -396,6 +396,8 @@ enum Reconciled {
     /// Ended: a row of it closed or cancelled, or one of its ids filled, no row of it is live
     /// and the position it guarded is flat. A partial fill of a stop not yet shown stays held.
     Ended,
+    /// The stop's group filled even if no order row changed to wake maintenance.
+    GroupFilled,
 }
 
 impl Unresolved {
@@ -484,9 +486,10 @@ impl Unresolved {
             .iter()
             .any(|order| matches!(order.status, Closed | Canceled))
             || (self.filled && rows.is_empty() && self.guards_nothing(store, guards))
-            || self.group_stop_filled(store, guards)
         {
             Some(Reconciled::Ended)
+        } else if self.group_stop_filled(store, guards) {
+            Some(Reconciled::GroupFilled)
         } else {
             None
         }
@@ -542,7 +545,7 @@ fn side_key(symbol: &str, side: engine::OrderSide) -> String {
 
 /// Drops the holds an authoritative read of the orders reconciles: a resting one hands its ids to
 /// `state` as the resident's own first, so a successor that inherited the hold moves that stop
-/// rather than placing a second; an ended one leaves nothing live on its side.
+/// rather than placing a second. Returns true when group fill evidence settled a hold.
 fn settle_shown(
     holds: &Holds,
     store: &AlgoStore,
@@ -555,7 +558,7 @@ fn settle_shown(
     if held.is_empty() {
         return false;
     }
-    let changes = held.changes();
+    let mut group_filled = false;
     let now = executor::now_ms();
     held.retain(now, |placement| match placement.reconciled(store) {
         None => !placement.restored_gone(store, now),
@@ -570,8 +573,12 @@ fn settle_shown(
             false
         }
         Some(Reconciled::Ended) => false,
+        Some(Reconciled::GroupFilled) => {
+            group_filled = true;
+            false
+        }
     });
-    held.changes() != changes
+    group_filled
 }
 
 /// Reports a held placement with no id to correlate (`unresolved_report`).
@@ -862,7 +869,7 @@ impl Resident {
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
-        let settled = self.policy.as_mut().is_some_and(|policy| {
+        let group_filled = self.policy.as_mut().is_some_and(|policy| {
             settle_shown(
                 &self.unresolved,
                 &self.port.store(),
@@ -887,7 +894,7 @@ impl Resident {
         if writer == Writer::Resident && std::mem::take(&mut self.client_may_write) {
             self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
         }
-        if writer != Writer::Resident || !(woken || became || settled) {
+        if writer != Writer::Resident || !(woken || became || group_filled) {
             return;
         }
         if executor::now_ms() < self.settle_until {

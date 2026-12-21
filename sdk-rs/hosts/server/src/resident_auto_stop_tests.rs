@@ -1224,6 +1224,19 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
             assert!(!world.resident.held().is_empty());
             world.venue.store.borrow_mut().orders.pop();
         }
+        if own && !show_closed {
+            world.venue.store.borrow_mut().positions[0].contracts = 0.2;
+            *world.venue.answer.borrow_mut() =
+                Some(Box::new(|_| Ok(r#"["next-group"]"#.to_owned())));
+            clock.0.set(1_200_000.0);
+            world.resident.round(false).await;
+            assert_eq!(
+                world.placed().len(),
+                2,
+                "the grouped fill wakes maintenance"
+            );
+            continue;
+        }
         world.resident.round(true).await;
         assert_eq!(
             world.resident.held().is_empty(),
