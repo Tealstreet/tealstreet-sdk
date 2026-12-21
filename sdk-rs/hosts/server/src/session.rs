@@ -584,6 +584,11 @@ impl Session {
                         self.out.retire_account(&completed.account_name);
                     }
                     out = out.account(&completed.account_name);
+                    account.note_auto_stop_stand_down(
+                        self.socket,
+                        &completed.account_name,
+                        probe.init.auto_stop_stands_down == Some(true),
+                    );
                     if !self.commit_join_hold(
                         &account,
                         &out,
@@ -592,6 +597,7 @@ impl Session {
                     ) {
                         return Ok(());
                     }
+                    account.auto_stop_holders_changed();
                     if let Some(joined) = self.joined.get_mut(&completed.account_name)
                         && Arc::ptr_eq(&joined.account, &account)
                     {
@@ -1786,13 +1792,21 @@ impl Session {
             previous.retire_order_receipts();
             let account = joined.account.clone();
             if account.link.is_some() {
-                account.hold_registration(
+                account.note_auto_stop_stand_down(
+                    self.socket,
+                    &init.account_name,
+                    init.auto_stop_stands_down == Some(true),
+                );
+                if account.hold_registration(
                     self.socket,
                     out.outbox(),
                     self.identity.token.clone(),
                     &init.account_name,
                     requested_mode,
-                );
+                ) == crate::accounts::HoldOutcome::Held
+                {
+                    account.auto_stop_holders_changed();
+                }
             } else {
                 account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
             }

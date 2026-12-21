@@ -185,6 +185,8 @@ struct World {
     /// The account's newest delivered revision, as `Account::deliver_risk_policy` publishes it.
     delivered: Arc<std::sync::atomic::AtomicU64>,
     held: Rc<Cell<bool>>,
+    /// The holding client said it stands its maintainer down (TEAL-838).
+    stands_down: Rc<Cell<bool>>,
     stopped: Rc<Cell<bool>>,
     frames: Rc<RefCell<Vec<Value>>>,
     /// Command ids the resident marked as its own on the port.
@@ -230,6 +232,7 @@ fn world_holding(holds: Holds) -> World {
 fn world_gated(gate: Gate) -> World {
     let venue = venue();
     let held = Rc::new(Cell::new(false));
+    let stands_down = Rc::new(Cell::new(false));
     let frames = Rc::new(RefCell::new(Vec::new()));
     let stopped = Rc::new(Cell::new(false));
     let marked = Rc::new(RefCell::new(Vec::new()));
@@ -239,8 +242,11 @@ fn world_gated(gate: Gate) -> World {
         "user-1",
         gate,
         {
-            let held = held.clone();
-            Box::new(move || held.get())
+            let (held, stands_down) = (held.clone(), stands_down.clone());
+            Box::new(move || Presence {
+                live: held.get(),
+                writing: held.get() && !stands_down.get(),
+            })
         },
         {
             let frames = frames.clone();
@@ -262,6 +268,7 @@ fn world_gated(gate: Gate) -> World {
         delegated: Arc::default(),
         delivered: Arc::default(),
         held,
+        stands_down,
         stopped,
         frames,
         marked,
@@ -401,6 +408,101 @@ async fn yields_while_a_client_holds_the_account() {
     world.held.set(true);
     world.resident.round(true).await;
     assert_eq!(world.writers(), vec![json!("resident"), json!("client")]);
+}
+
+#[tokio::test]
+async fn keeps_writing_while_the_only_client_stands_down() {
+    let mut world = world();
+    world.held.set(true);
+    world.stands_down.set(true);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.take_input(Input::Joined);
+    world.resident.round(true).await;
+    assert_eq!(
+        world.placed().len(),
+        1,
+        "a standing-down client is no writer"
+    );
+    assert_eq!(world.writers(), vec![json!("resident")]);
+    // it still hears the holds record, like any live holder
+    world.resident.take_input(Input::Joined);
+    world.resident.round(false).await;
+    assert_eq!(world.writers(), vec![json!("resident"), json!("resident")]);
+}
+
+#[tokio::test]
+async fn a_joiner_hears_the_writer_even_when_it_did_not_change() {
+    let mut world = world();
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(world.writers(), vec![json!("resident")]);
+    world.resident.round(false).await;
+    assert_eq!(
+        world.writers(),
+        vec![json!("resident")],
+        "no join, no resend"
+    );
+    world.held.set(true);
+    world.stands_down.set(true);
+    world.resident.take_input(Input::Joined);
+    world.resident.round(false).await;
+    assert_eq!(world.writers(), vec![json!("resident"), json!("resident")]);
+    assert_eq!(world.placed().len(), 1);
+}
+
+#[tokio::test]
+async fn yields_when_a_client_that_maintains_joins_beside_one_that_stands_down() {
+    let mut world = world();
+    world.held.set(true);
+    world.stands_down.set(true);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    // an older build attaches: it maintains, so the resident yields and says so
+    world.stands_down.set(false);
+    world.resident.take_input(Input::Joined);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.writers(), vec![json!("resident"), json!("client")]);
+}
+
+// TEAL-838: a page that runs the account LOCAL never attaches, so the resident cannot see it and it
+// keeps its own maintainer. Its pre-entry tighten moves the resident's stop closer; the resident must
+// not loosen it back for 15 s, or the page's entry is priced against a stop that is no longer there.
+#[tokio::test]
+async fn a_tighten_by_a_page_it_cannot_see_holds_loosening_for_15_s() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(full_stop_at("auto-1", trigger));
+    clock.0.set(1_030_000.0);
+    world.resident.round(true).await;
+    let settled = world.venue.sent.borrow().len();
+    assert_eq!(settled, 1, "{:?}", world.venue.sent.borrow());
+
+    // the LOCAL page's tighten lands: the stop sits 300 closer to the market
+    world.venue.store.borrow_mut().orders[0].price = trigger + 300.0;
+    for at in [1_031_000.0, 1_038_000.0, 1_044_000.0] {
+        clock.0.set(at);
+        world.resident.round(true).await;
+        assert_eq!(
+            world.venue.sent.borrow().len(),
+            settled,
+            "loosened within the hold: {:?}",
+            world.venue.sent.borrow()
+        );
+    }
+    set_current(previous);
 }
 
 #[tokio::test]

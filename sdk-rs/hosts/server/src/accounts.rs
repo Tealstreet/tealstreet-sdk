@@ -452,6 +452,9 @@ struct Holders {
     detached_labels: std::collections::HashSet<(u64, String)>,
     /// The socket the signer and proxy token follow.
     signing: Option<u64>,
+    /// Registrations whose init said they stand their Auto SL maintainer down while the
+    /// resident writes (TEAL-838, §15.1): they never count as a writer.
+    auto_stop_stands_down: std::collections::HashSet<(u64, String)>,
 }
 
 impl Holders {
@@ -462,6 +465,27 @@ impl Holders {
                 .retention
                 .as_ref()
                 .is_some_and(|retention| retention.labels.contains(name))
+    }
+
+    /// Whether a live holder maintains Auto SL itself: one with a label whose init did not say it
+    /// stands down, or one holding no label at all. The resident writes only while none does.
+    fn client_writes_auto_stop(&self) -> bool {
+        self.by_id
+            .iter()
+            .filter(|(_, live)| live.is_some())
+            .any(|(id, _)| {
+                let mut live_labels = self
+                    .labels
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, live)| live.is_some())
+                    .peekable();
+                live_labels.peek().is_none()
+                    || live_labels.any(|(label, _)| {
+                        !self.auto_stop_stands_down.contains(&(*id, label.clone()))
+                    })
+            })
     }
 
     fn insert(&mut self, id: u64, live: Option<Live>) {
@@ -997,10 +1021,41 @@ impl Account {
         })
     }
 
+    /// TEAL-838: records whether this registration stands its Auto SL maintainer down. Called
+    /// before its hold, so it never counts as a writer for a moment; `auto_stop_holders_changed`
+    /// after the hold tells the resident.
+    pub(crate) fn note_auto_stop_stand_down(&self, socket: u64, label: &str, stands_down: bool) {
+        let Ok(mut holders) = self.holders.lock() else {
+            return;
+        };
+        let holders = &mut *holders;
+        let by_id = &holders.by_id;
+        holders
+            .auto_stop_stands_down
+            .retain(|(id, _)| *id == socket || by_id.get(id).is_some_and(Option::is_some));
+        let key = (socket, label.to_owned());
+        if stands_down {
+            holders.auto_stop_stands_down.insert(key);
+        } else {
+            holders.auto_stop_stands_down.remove(&key);
+        }
+    }
+
+    /// TEAL-838: a registration was held; the resident re-reads who writes and tells every live
+    /// holder, the new one included, who it is (`auto-stop-writer`).
+    pub(crate) fn auto_stop_holders_changed(&self) {
+        if let Some(algos) = &self.algos {
+            let _ = algos.send(crate::algos::AlgoInput::AutoStopHolders);
+        }
+    }
+
     /// Sends a frame, if given, to every live socket holding this account.
     fn reach_live(&self, text: Option<String>) -> crate::algos::Holding {
         let holders = self.holders.lock().unwrap();
-        let mut holding = crate::algos::Holding::default();
+        let mut holding = crate::algos::Holding {
+            client_writes_auto_stop: holders.client_writes_auto_stop(),
+            ..Default::default()
+        };
         for (id, holder) in &holders.by_id {
             match holder {
                 Some(live) => {
@@ -1134,7 +1189,7 @@ fn resident_auto_stop_gate_when(
             let holders = account.holders.lock().ok()?;
             if !is_current(&accounts, &account)
                 || holders.disposed
-                || holders.by_id.values().any(Option::is_some)
+                || holders.client_writes_auto_stop()
                 || account.running.risk_revision() > revision
             {
                 return None;

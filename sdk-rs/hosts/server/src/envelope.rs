@@ -43,6 +43,10 @@ pub struct InitPayload {
     /// every join rather than once per user. Connection-local, like `resume`.
     #[serde(default, skip_serializing)]
     pub server_notices_per_device: Option<bool>,
+    /// TEAL-838: this client stands its Auto SL maintainer down while the resident advertises
+    /// `autoStopWriter: "resident"`, so it does not count as a writer (§15.1). Connection-local.
+    #[serde(default, skip_serializing)]
+    pub auto_stop_stands_down: Option<bool>,
     /// The previous socket's in-band `resumeProof`; the URL's resume id alone is not enough.
     #[serde(default, skip_serializing)]
     pub resume_proof: Option<String>,

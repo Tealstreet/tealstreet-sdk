@@ -1697,10 +1697,15 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   the next round. `Account::deliver_risk_policy` is the one ingress (TEAL-656 wires its message
   to it): it publishes the revision on the account (`Running::risk_revision`) before the algo
   host reads it, so a round on an older revision yields, and stops before its next write, even
-  while the newer one still waits in the host's inbox. No client advertises standing down yet (TEAL-838), so a held account is the
-  client's. It never takes the TEAL-648 lease.
+  while the newer one still waits in the host's inbox. A client whose init carries
+  `autoStopStandsDown: true` (TEAL-838: web and mobile send it for a DELEGATED registration) does
+  not count as a writer (`Presence { live, writing }`); any other live holder makes the account
+  the client's. It never takes the TEAL-648 lease.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
-  `{autoStopWriter: "resident" | "client"}` to live holders.
+  `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
+  even when it did not change. A standing-down client stops its own maintainer while it reads
+  `resident`; an older box sends nothing and an older client sends no flag, so both fail toward the
+  client writing.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
@@ -1791,8 +1796,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     stops, while that page reads the resident's untagged stop as the trader's. Two Tealstreet
     users who register one venue key as DELEGATED get a resident each, and each reads the other's
     untagged stop as the trader's and places its own; only the tag prevents that doubling;
-  - clients standing down (TEAL-838), and the resident's stops recorded in the TEAL-648
-    ownership record;
+  - the resident's stops recorded in the TEAL-648 ownership record (clients standing down,
+    TEAL-838, is in place);
   - an unknown placement correlated through that tag (TEAL-871);
   - the engine send authority (TEAL-872, #4426): a queued resident write that outlives its
     signer hold (an AGT-383 return landing after `WRITE_ANSWER`) could otherwise be signed by the
@@ -1820,9 +1825,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     Bybit and HyroTrader, so on Orderly venues, WOO, BloFin, OKX, Bitunix and paper the resident
     could still place its own whole stop over the trader's. It only stops adopting the trader's
     whole stop as an older build's (`NO_LEGACY_ADOPTION_VENUES`; OKX adopts as the web does).
-- **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
-  SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
-  is what lets the resident keep writing beside such a client.
+- **Holders.** Any live socket that does not stand down makes the client the writer. A client that
+  stands down (TEAL-838) keeps the resident writing beside it; one that maintains no Auto SL and
+  sends no flag (an older mobile build) leaves nobody maintaining the account: it fails safe.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
   chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
   `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
