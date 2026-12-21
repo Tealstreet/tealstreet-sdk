@@ -46,6 +46,7 @@ export class ChaserOrderInstance {
   settlingForTwap = false;
   marketRemainderBlocked = false;
   readonly clientOrderIds = new Map<string, string>();
+  readonly finalCancelFills = new Map<string, number>();
 
   constructor(exchange: Exchange, options: ChaserOrderOptions) {
     exchange.syncAccountState?.();

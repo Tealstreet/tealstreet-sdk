@@ -10,8 +10,9 @@ The worker never does: its chases run in the engine's Rust algos (see
 `../CLAUDE.md` → "Chasers, TWAPs and exec run only in the Rust algos").
 
 A Phemex CLI TWAP market fallback waits for the placement and any outstanding
-cancel. It requires terminal order rows and sizes the remainder from their fills.
-A capacity refusal or an unconfirmed cancel leaves the slice without a fallback.
+cancel. It sizes the remainder from explicit cumulative fills in a terminal cancel
+reply or a matching terminal history row. A capacity refusal or missing fill
+confirmation leaves the slice without a fallback.
 
 Creation synchronizes the exchange's current native account state before
 capturing its starting position. A pending frame flush must not make the chase

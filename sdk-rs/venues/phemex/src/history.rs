@@ -3,7 +3,7 @@
 use crate::{Pending, PhemexPerpetuals};
 use safe_cex_engine::credential_selection::PrimaryReason;
 use safe_cex_engine::history::{ReadCompletion, ReadHistoryRows};
-use safe_cex_engine::model::{OrderStatus, OrderType};
+use safe_cex_engine::model::{Order, OrderStatus, OrderType};
 use safe_cex_engine::request_context::{Context, Operation, Owner, Policy, RetryPolicy};
 use safe_cex_engine::selected_read::{
     LocalRefusal, ReadLeg, ReadLegPolicy, ReadRequest, ReadRole, ReadRoot, SelectedRead,
@@ -79,7 +79,12 @@ enum Rows {
     Fills(Box<ReadHistoryRows<Execution>>),
     Orders(Box<ReadHistoryRows<HistoricalOrder>>),
     Trades(Box<ReadHistoryRows<Trade>>),
-    Lookup(Vec<safe_cex_engine::model::Order>),
+    Lookup(Vec<LookupRow>),
+}
+
+struct LookupRow {
+    order: Order,
+    cumulative_filled: Option<f64>,
 }
 
 /// The venue answers `{"code":0,"data":{"rows":[...]}}`; a bare array also reads.
@@ -701,18 +706,22 @@ impl PhemexPerpetuals {
         match request.rows {
             Rows::Lookup(rows) => {
                 #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
                 struct Lookup<'a> {
                     found: bool,
                     #[serde(skip_serializing_if = "Option::is_none")]
-                    order: Option<&'a safe_cex_engine::model::Order>,
+                    order: Option<&'a Order>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     definitive: Option<bool>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    cumulative_filled: Option<f64>,
                 }
                 let result = serde_json::to_string(&Lookup {
                     found: !rows.is_empty(),
-                    order: rows.first(),
+                    order: rows.first().map(|row| &row.order),
                     // Neither an empty search nor a refusal row is absence (TEAL-43).
                     definitive: rows.is_empty().then_some(false),
+                    cumulative_filled: rows.first().and_then(|row| row.cumulative_filled),
                 });
                 match result.map_err(|error| error.to_string()) {
                     Ok(data) => {
@@ -825,7 +834,15 @@ fn decode(cx: &Cx<'_, Pending>, request: &mut Request, text: &str) -> Option<()>
                     "rejected" | "expired" | "canceled" | "cancelled" | "deactivated"
                 );
             if !unplaced && let Rows::Lookup(rows) = &mut request.rows {
-                rows.push(order);
+                let cumulative_filled = row.cumulative().filter(|filled| {
+                    filled.is_finite()
+                        && *filled >= 0.
+                        && (order.status != OrderStatus::Closed || *filled > 0.)
+                });
+                rows.push(LookupRow {
+                    order,
+                    cumulative_filled,
+                });
             }
         }
         Rows::Fills(_) => {

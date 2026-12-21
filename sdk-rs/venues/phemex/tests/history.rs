@@ -646,9 +646,11 @@ fn lookup(id: &str) -> Query {
 #[test]
 fn direct_client_id_lookup_covers_closed_orders_without_mutating_store() {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Lookup {
         found: bool,
         order: FoundOrder,
+        cumulative_filled: Option<f64>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -676,6 +678,7 @@ fn direct_client_id_lookup_covers_closed_orders_without_mutating_store() {
             assert!(result.found);
             assert_eq!(result.order.client_order_id.as_deref(), Some(id));
             assert_eq!(result.order.status, status);
+            assert_eq!(result.cumulative_filled, Some(0.001));
             assert!(e.store().orders().is_empty());
         }
     }

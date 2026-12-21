@@ -42,8 +42,7 @@ const settledRefusal = (error: unknown): string | undefined => {
 
 const FILL_RECONCILED_VENUES = new Set(['hyperliquid', 'grvt', 'bybitdemo']);
 const terminalOrder = (order: Order | undefined): order is Order =>
-  !!order && (order.status === OrderStatus.Canceled || order.status === OrderStatus.Closed) &&
-  Number.isFinite(order.filled) && order.filled >= 0;
+  !!order && (order.status === OrderStatus.Canceled || order.status === OrderStatus.Closed);
 
 const CHASER_PRICE_CHECK_MIN_INTERVAL_MS = 50;
 const CHASER_MISSING_ORDER_CONFIRMATIONS = 2;
@@ -632,7 +631,7 @@ export class ChaserOrderManager {
             if (ordersToCancel.length > 0) {
               this.log('cancelling orders', instance);
               try {
-                const settled = exchange.cancelOrders(ordersToCancel);
+                const settled = this.cancelChaseOrders(instance, ordersToCancel);
                 instance.repricingCancel = { ids: ordersToCancel.map((order) => order.id), settled };
                 await settled;
                 if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
@@ -972,6 +971,20 @@ export class ChaserOrderManager {
   }
 
   /** Stop the slice and return only a remainder backed by terminal Phemex order rows. */
+  private async cancelChaseOrders(instance: ChaserOrderInstance, orders: Order[]): Promise<void> {
+    const exchange = instance.exchange;
+    if (exchange.name === 'phemex' && exchange.cancelOrdersWithFinalFills) {
+      const finalFills = await exchange.cancelOrdersWithFinalFills(orders);
+      for (const { id, filled } of finalFills) {
+        if (Number.isFinite(filled) && filled >= 0 && orders.some((order) => order.id === id)) {
+          instance.finalCancelFills.set(id, filled);
+        }
+      }
+    } else {
+      await exchange.cancelOrders(orders);
+    }
+  }
+
   async settlePhemexTwapSlice(instance: ChaserOrderInstance): Promise<number | undefined> {
     const exchange = instance.exchange;
     const ownsCompletion = instance.claimCompleteEmission();
@@ -1002,7 +1015,7 @@ export class ChaserOrderManager {
         const clientId = current?.clientOrderId ?? instance.clientOrderIds.get(id);
         if (!terminalOrder(current) && cancelIds.has(id) && !repricingCancel?.ids.includes(id)) {
           try {
-            await exchange.cancelOrders([current ?? ({ id, symbol } as Order)]);
+            await this.cancelChaseOrders(instance, [current ?? ({ id, symbol } as Order)]);
           } catch (error) {
             cancellationFailed = true;
             this.log(`TWAP chase cancellation failed: ${error}`, instance);
@@ -1011,12 +1024,19 @@ export class ChaserOrderManager {
         }
         if (exchange.isDisposed) return;
         exchange.syncAccountState?.();
-        let confirmed = exchange.store.orders.find((order) => order.id === id && order.symbol === symbol) ?? current;
-        if (!terminalOrder(confirmed) && clientId && exchange.findOrderByClientOrderId) {
-          const result = await exchange.findOrderByClientOrderId(symbol, clientId);
-          if (result.found && result.order.id === id && result.order.symbol === symbol) confirmed = result.order;
+        // A terminal cache row can come from a status-only cancel with stale fills.
+        let filled = instance.finalCancelFills.get(id);
+        if (filled === undefined && clientId && exchange.findOrderByClientOrderId) {
+          try {
+            const result = await exchange.findOrderByClientOrderId(symbol, clientId);
+            if (result.found && result.order.id === id && result.order.symbol === symbol && terminalOrder(result.order)) {
+              filled = result.cumulativeFilled;
+            }
+          } catch (error) {
+            this.log(`TWAP could not confirm chase fills: ${error}`, instance);
+          }
         }
-        if (terminalOrder(confirmed)) instance.setFilledAmount(id, placementFilled(confirmed));
+        if (filled !== undefined && Number.isFinite(filled) && filled >= 0) instance.setFilledAmount(id, filled);
         else cancellationFailed = true;
       }
       settled = !cancellationFailed && !instance.marketRemainderBlocked;

@@ -547,6 +547,8 @@ export interface Exchange {
   findOrderByClientOrderId: (symbol: string, clientOrderId: string) => Promise<ClientOrderLookup>;
   updateOrder: (opts: UpdateOrderOpts) => Promise<string[]>;
   cancelOrders: (orders: Order[], telemetry?: CancelTelemetry) => Promise<void>;
+  /** Phemex selective cancels can return terminal cumulative fills, including zero. */
+  cancelOrdersWithFinalFills?: (orders: Order[]) => Promise<readonly { id: string; filled: number }[]>;
   cancelSymbolOrders: (symbol: string) => Promise<void>;
   cancelAllOrders: () => Promise<void>;
   scheduleCancel: (time?: number | null) => Promise<void>;
