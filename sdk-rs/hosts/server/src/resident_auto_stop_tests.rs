@@ -3305,3 +3305,51 @@ async fn a_bitrue_stop_carries_the_tag_within_its_limit() {
     ));
     assert_eq!(sent("bybit").await, None, "control");
 }
+
+// #4464 review B1: a venue that amends a stop by cancelling it and placing a replacement (a
+// Bitget UTA whole stop; `CLIENT_ORDER_IDS.md`) answers the amend with the replacement's id. The
+// resident takes that id as its own and holds the side until it shows, so once the old stop is
+// gone it neither places a second stop nor reads the replacement as the trader's. The control is
+// an amend made in place, answered with no new id.
+#[tokio::test]
+async fn a_stop_replaced_by_its_amend_stays_the_residents_own() {
+    let placements_after = async |replaced: bool| {
+        let clock = ClockGuard::at(1_200_000.0);
+        let mut world = own_stop_to_move(Box::new(move |command| match command {
+            Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+            _ if replaced => Ok(r#"["auto-2"]"#.to_owned()),
+            _ => Ok("null".to_owned()),
+        }))
+        .await;
+        world.resident.round(true).await;
+        let amended = match &world.venue.sent.borrow()[1] {
+            Command::AmendOrder { price, .. } => price.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let shown = if replaced { "auto-2" } else { "auto-1" };
+        if replaced {
+            assert!(!world.resident.held().is_empty(), "held until it shows");
+        }
+        world.venue.store.borrow_mut().orders = vec![full_stop_at(shown, amended)];
+        for at in [1_201_000.0, 1_260_000.0, 1_400_000.0] {
+            clock.set(at);
+            world.resident.round(true).await;
+        }
+        assert!(
+            world.resident.held().is_empty(),
+            "shown: {:?}",
+            world.venue.sent.borrow()
+        );
+        world
+            .writes()
+            .iter()
+            .filter(|write| **write == "place")
+            .count()
+    };
+    assert_eq!(
+        placements_after(false).await,
+        1,
+        "control: amended in place"
+    );
+    assert_eq!(placements_after(true).await, 1);
+}
