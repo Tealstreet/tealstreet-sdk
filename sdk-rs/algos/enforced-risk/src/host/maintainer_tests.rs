@@ -1166,3 +1166,24 @@ fn arriving_by_id_never_owns_a_stop_at_the_sent_price() {
     assert!(!owned);
     assert!(amended.is_empty(), "{amended:?}");
 }
+
+// TS: "protects the side by itself when none comes" (TEAL-939): only its take profit was cancelled,
+// so Bitunix may place the trader's stop again; nothing of ours goes into that gap for 5 s
+#[test]
+fn bitunix_waits_for_the_traders_stop_to_be_put_back() {
+    let mut world = World::new();
+    world.exchange = "bitunix".into();
+    world.set_orders(vec![untagged(stop("77__9__sl", 55_000.0))]);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.set_orders(Vec::new());
+    world.pass();
+    assert!(world.placed().is_empty());
+    assert_eq!(world.recheck(), Some(PUT_BACK_MS));
+    world.advance(4_500.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+}

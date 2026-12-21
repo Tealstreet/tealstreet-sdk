@@ -821,3 +821,72 @@ fn owns_a_recorded_entrys_bracket_as_a_tagged_one_and_leaves_the_traders_alone()
     assert!((owns_stop.0)(&own_stop));
     assert!(!(owns_stop.0)(&traders_stop));
 }
+
+/// TS `slotStop('bitunix', id, price)`: the trader's whole stop, as Bitunix lists it.
+fn bitunix_slot(id: &str, price: f64) -> Order {
+    untagged(stop(id, price))
+}
+
+fn state_with(owned: serde_json::Value) -> AutoStopState {
+    AutoStopState::new(mode(), &owned, &json!({}), &json!({}))
+}
+
+// TS: "keeps its own stop on Bitunix when a take profit joins and leaves, and not one the trader then sets"
+#[test]
+fn bitunix_keeps_its_own_stop_under_both_names() {
+    let alone = Rc::new(bitunix_slot("77", 58_000.0));
+    let paired = Rc::new(bitunix_slot("77__9__sl", 58_000.0));
+    let mut state = state_with(json!({ "fresh": true, "ids": { ACCOUNT: { "77": 1 } } }));
+    assert!(keeps_full_stop_on("bitunix"));
+    assert!(is_full_slot_stop(&paired, "bitunix"));
+    assert!(state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0));
+    let leg_only = bitunix_slot("77__sl", 58_000.0);
+    assert!(!state.owns_auto_stop(&leg_only, &[], ACCOUNT, T0));
+    state.note_trader_full_stop(
+        ACCOUNT,
+        std::slice::from_ref(&paired),
+        SYMBOL,
+        PositionSide::Long,
+        "bitunix",
+        T0,
+    );
+    assert!(!state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0));
+    let mut state = state_with(json!({ "fresh": true, "ids": { ACCOUNT: { "77": 1 } } }));
+    state.note_trader_full_stop(ACCOUNT, &[alone], SYMBOL, PositionSide::Long, "bitunix", T0);
+    assert!(!state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0));
+}
+
+// TS: "never claims a whole stop on Bitunix by the price of its own entry's stop, which stays a sized one"
+#[test]
+fn bitunix_never_claims_a_whole_stop_by_an_entrys_price() {
+    let mut state = state();
+    let theirs = Rc::new(bitunix_slot("theirs", 58_000.0));
+    state.remember_own_auto_stop_leg(
+        ACCOUNT,
+        "bitunix",
+        SYMBOL,
+        PositionSide::Long,
+        58_000.0,
+        false,
+        T0,
+    );
+    assert!(!state.owns_auto_stop(&theirs, std::slice::from_ref(&theirs), ACCOUNT, T0));
+}
+
+/// TEAL-936: Orderly lists an own entry's stop under the group its send answered with.
+#[test]
+fn orderly_owns_a_stop_under_an_own_entrys_group() {
+    let grouped = Rc::new(Order {
+        parent_id: Some("g1".into()),
+        extra: Some(OrderExtra {
+            stop_scope: Some(crate::types::OrderStopScope::Standalone),
+            conditional_order_price: None,
+        }),
+        ..bitunix_slot("s1", 58_000.0)
+    });
+    let mut state = state();
+    assert!(!state.owns_auto_stop(&grouped, std::slice::from_ref(&grouped), ACCOUNT, T0));
+    state.remember_own_auto_stop_entries(&["g1".into()], ACCOUNT, T0);
+    assert!(state.owns_auto_stop(&grouped, std::slice::from_ref(&grouped), ACCOUNT, T0));
+    assert!(is_full_slot_stop(&grouped, "woofi"));
+}

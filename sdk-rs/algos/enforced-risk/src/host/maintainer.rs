@@ -14,8 +14,9 @@ use super::messages;
 use super::messages::{Param, RuntimeMessage};
 use super::opening::AutoStopRefusalReason;
 use super::state::{
-    AutoStopState, AutoStopTradeState, HostPosition, is_full_stop, is_loss_stop_for,
-    keeps_full_stop_on, stop_trigger_of,
+    AutoStopState, AutoStopTradeState, HostPosition, is_full_slot_stop, is_full_stop,
+    is_loss_stop_for, keeps_full_stop_on, shares_order_with_take_profit, stop_guards_side,
+    stop_trigger_of,
 };
 use crate::attached_legs::is_working_opening_row;
 use crate::currency::{native_position_size, risk_currency_of};
@@ -42,6 +43,11 @@ pub const FIRST_STOP_MAX_BACKOFF_MS: f64 = 180_000.0;
 pub const CONSOLIDATE_RETRY_MS: f64 = 10_000.0;
 /// TS: CONSOLIDATE_SETTLE_MS.
 pub const CONSOLIDATE_SETTLE_MS: f64 = 3_000.0;
+/// TS: PUT_BACK_MS. How long a side waits, once its stop is gone, for the venue's engine to place
+/// it again.
+pub const PUT_BACK_MS: f64 = 5_000.0;
+/// TS: PUT_BACK_LIMIT_MS. The whole wait, with the time that stop still shows as being cancelled.
+pub const PUT_BACK_LIMIT_MS: f64 = 20_000.0;
 
 /// The account's store as the pass reads it (`exchange.store`), one snapshot per call.
 #[derive(Clone, Copy)]
@@ -232,6 +238,14 @@ struct OwnWrite {
     until: f64,
 }
 
+/// TS: a `sharedStops` entry. Since when no stop works in the side's slot, and since when none
+/// shows there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SharedStop {
+    leaving_at: Option<f64>,
+    gone_at: Option<f64>,
+}
+
 /// The maintainer's page memory, keyed as TS keys it: venue key `k`
 /// (`owner\0account\0symbol\0side`) or memory key `m` (`lifetime\0k`).
 #[derive(Clone, Debug, Default)]
@@ -254,6 +268,8 @@ pub struct MaintainerState {
     consolidate_seen: BTreeMap<String, (String, f64)>,
     near_liquidation_noticed: BTreeSet<String>,
     warned: BTreeMap<String, String>,
+    /// Sides whose stop last shared its order with a take profit (Bitunix, TEAL-939).
+    shared_stops: BTreeMap<String, SharedStop>,
     events: Vec<Event>,
     /// A sent stop arrives only by an id its answer returned, never by its price: see
     /// [`MaintainerState::arriving_by_id`].
@@ -447,6 +463,17 @@ pub fn plan_side(
         .collect();
     state.keep_own_auto_stops_recorded(account, &stops, now);
     let whole = state.whole_stop_of(account, &working, symbol, side, now);
+    if trade == Some(AutoStopTradeState::Open) {
+        state.keep_own_slot_trigger_recorded(
+            account,
+            view.exchange_name,
+            orders,
+            symbol,
+            side,
+            whole.as_deref(),
+            now,
+        );
+    }
     // TS passes `book.positions`, this symbol's rows: another symbol's liquidation price must
     // never bound this stop
     let positions: Vec<HostPosition> = view
@@ -907,6 +934,101 @@ impl MaintainerState {
         symbols
     }
 
+    /// TS: noteSharedStops. Keeps `shared_stops` (Bitunix only) from the list as it is now, on
+    /// `owner`'s keys.
+    fn note_shared_stops(&mut self, owner: &str, account: &str, view: &StoreView<'_>, now: f64) {
+        if !view.orders_loaded {
+            return;
+        }
+        let key = |symbol: &str, side: PositionSide| {
+            let side = match side {
+                PositionSide::Long => "long",
+                PositionSide::Short => "short",
+            };
+            format!("{owner}\u{0}{account}\u{0}{symbol}\u{0}{side}")
+        };
+        for o in view.orders {
+            if is_working(o) && shares_order_with_take_profit(o, view.exchange_name) {
+                self.shared_stops
+                    .insert(key(&o.symbol, stop_guards_side(o)), SharedStop::default());
+            }
+        }
+        let mut forgotten = Vec::new();
+        for (k, shared) in &mut self.shared_stops {
+            let parts: Vec<&str> = k.split('\u{0}').collect();
+            let (Some(&symbol), Some(&side)) = (parts.get(2), parts.get(3)) else {
+                continue;
+            };
+            let side = if side == "short" {
+                PositionSide::Short
+            } else {
+                PositionSide::Long
+            };
+            if parts.get(1) != Some(&account) || key(symbol, side) != *k {
+                continue;
+            }
+            if side_open(view, symbol, side) == Some(false) {
+                forgotten.push(k.clone());
+                continue;
+            }
+            let slot: Vec<&Rc<Order>> = view
+                .orders
+                .iter()
+                .filter(|o| {
+                    o.status != OrderStatus::Canceled
+                        && o.status != OrderStatus::Closed
+                        && is_loss_stop_for(o, symbol, side)
+                        && is_full_slot_stop(o, view.exchange_name)
+                })
+                .collect();
+            let working: Vec<&&Rc<Order>> = slot.iter().filter(|o| is_working(o)).collect();
+            if !working.is_empty() {
+                if !working
+                    .iter()
+                    .any(|o| shares_order_with_take_profit(o, view.exchange_name))
+                {
+                    forgotten.push(k.clone());
+                }
+                continue;
+            }
+            shared.leaving_at.get_or_insert(now);
+            if slot.is_empty() {
+                shared.gone_at.get_or_insert(now);
+            }
+        }
+        for k in forgotten {
+            self.shared_stops.remove(&k);
+        }
+    }
+
+    /// TS: stopPutBackLeft. Ms left in which the side's stop may come back, after only its take
+    /// profit was cancelled. One of ours sent into that gap would take the one slot, or be
+    /// replaced in it. Bounded: cancelling both leaves the same empty side.
+    fn stop_put_back_left(
+        &mut self,
+        k: &str,
+        account: &str,
+        view: &StoreView<'_>,
+        now: f64,
+    ) -> f64 {
+        let owner = k.split('\u{0}').next().unwrap_or_default();
+        self.note_shared_stops(owner, account, view, now);
+        let Some(SharedStop {
+            leaving_at: Some(leaving_at),
+            gone_at,
+        }) = self.shared_stops.get(k).copied()
+        else {
+            return 0.0;
+        };
+        math_max(
+            0.0,
+            math_min(
+                gone_at.unwrap_or(now) + PUT_BACK_MS,
+                leaving_at + PUT_BACK_LIMIT_MS,
+            ) - now,
+        )
+    }
+
     /// TS: forgetAutoStopState with a user change: what `m` told the user goes with its lifetime.
     pub fn forget_memory(&mut self, m: &str) {
         self.first_stop_refusals.remove(m);
@@ -1153,6 +1275,9 @@ impl SidePass {
             ctx.state
                 .forget_auto_stop_exclusion(&account, &symbol, side);
         }
+        let owner = k.split('\u{0}').next().unwrap_or_default();
+        ctx.maintainer
+            .note_shared_stops(owner, &account, &view, now);
         let plan = plan_side(
             ctx.pricing,
             ctx.state,
@@ -2004,6 +2129,12 @@ impl SidePass {
                 .get(&m)
                 .is_some_and(|refusal| refusal.retry_at > now)
         {
+            return self.done(ctx);
+        }
+        // after the waits above: a recheck replaces any earlier one of the side, and this one would end theirs
+        let put_back_left = ctx.maintainer.stop_put_back_left(&k, &account, &view, now);
+        if put_back_left > 0.0 {
+            ctx.maintainer.recheck_after(&k, put_back_left);
             return self.done(ctx);
         }
         // a stop another session may have placed and not yet recorded: none is placed beside it

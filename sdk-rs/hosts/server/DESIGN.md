@@ -1828,10 +1828,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     positions read releases a hold; a confirmed stop turning Updating or Canceling, or the orders
     going unloaded, lets a second placement through; an unknown amend or cancel is resent; and
     the Hyperliquid/Bitrue place-then-cancel repricing;
-  - the web's one-whole-stop rules (TEAL-936, TEAL-939). The crate knows the single slot only on
-    Bybit and HyroTrader, so on Orderly venues, WOO, BloFin, OKX, Bitunix and paper the resident
-    could still place its own whole stop over the trader's. It only stops adopting the trader's
-    whole stop as an older build's (`NO_LEGACY_ADOPTION_VENUES`; OKX adopts as the web does).
+  - the rest of the web's one-whole-stop rules (TEAL-959). The crate keeps NX master's: the
+    single slot on Bybit, HyroTrader, Orderly venues, Bitunix and paper, and Bitunix's 5 s wait
+    for a stop it puts back (checked on each pass; the web also notes it on every frame). WOO,
+    BloFin and OKX follow NX #12009 once it merges; until then the resident could place its own
+    whole stop over the trader's there. None of them adopts the trader's whole stop as an older
+    build's (`NO_LEGACY_ADOPTION_VENUES`; OKX adopts as the web does).
 - **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
   SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
   is what lets the resident keep writing beside such a client.
