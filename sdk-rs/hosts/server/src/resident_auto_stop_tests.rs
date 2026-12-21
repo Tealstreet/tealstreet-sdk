@@ -3197,3 +3197,30 @@ async fn takes_over_from_a_client_that_left_only_after_the_settle() {
     world.resident.round(true).await;
     assert_eq!(world.placed().len(), 1, "after it");
 }
+
+// TEAL-871 (#4464 review item 3): Bitrue keeps a caller id on one unsplit stop and returns it on
+// the conditional row (`venues/bitrue/README.md` "Auto stop loss replacement"; NX tags its stops
+// the same way, TEAL-547), within its 31-character limit, so the resident's stop goes out tagged
+// there and an unknown placement resolves to the row carrying it. A stop Bitrue would split goes
+// untagged; Bybit, which has no caller id on a stop, is the control.
+#[tokio::test]
+async fn a_bitrue_stop_carries_the_tag_within_its_limit() {
+    use safe_cex_enforced_risk::host::client_order_id::is_auto_stop_client_order_id;
+    let tag = auto_stop_tag("bitrue", 0.1, 100.0);
+    assert!(is_auto_stop_client_order_id(tag.as_deref()), "{tag:?}");
+    assert!(tag.unwrap().chars().count() <= 31);
+    assert_eq!(
+        auto_stop_tag("bitrue", 200.0, 100.0),
+        None,
+        "it would split"
+    );
+    let sent = async |venue: &str| {
+        let mut world = world_on(venue, unknown_answer());
+        world.resident.round(true).await;
+        world.placed()[0].client_order_id.clone()
+    };
+    assert!(is_auto_stop_client_order_id(
+        sent("bitrue").await.as_deref()
+    ));
+    assert_eq!(sent("bybit").await, None, "control");
+}
