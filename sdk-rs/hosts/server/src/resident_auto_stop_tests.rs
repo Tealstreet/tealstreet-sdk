@@ -2772,14 +2772,14 @@ fn with_eth(world: &World) {
     store.positions.push(position);
 }
 
-// TEAL-871 (Codex r4 3): once the resident acknowledged its BTC stop `auto-1`, a trader's ETH stop
-// sharing that id (venue ids need not be unique across symbols) is not its own: no write touches
-// it. The control is the resident's own BTC stop, which it moves when the plan does.
+// TEAL-871 (Codex r4 3): once the resident confirmed its BTC stop `auto-1`, a trader's ETH stop
+// sharing that id (venue ids need not be unique across symbols) is not its own: when the trader
+// opens ETH, no write moves or cancels it. The control is the resident's own BTC stop, which it
+// moves when the plan does.
 #[tokio::test]
 async fn an_id_the_resident_placed_on_one_symbol_owns_no_other_symbols_stop() {
     let clock = ClockGuard::at(1_000_000.0);
     let mut world = world();
-    with_eth(&world);
     let mut traders = resting_stop("auto-1");
     traders.symbol = "ETHUSDT".into();
     traders.price = 2_900.0;
@@ -2808,21 +2808,41 @@ async fn an_id_the_resident_placed_on_one_symbol_owns_no_other_symbols_stop() {
         .push(full_stop_at("auto-1", trigger));
     clock.set(1_001_000.0);
     world.resident.round(true).await;
-    {
-        let mut store = world.venue.store.borrow_mut();
-        store.positions[0].entry_price = 59_500.0;
-        store.positions[1].entry_price = 2_950.0;
-    }
+    assert!(world.resident.held().is_empty(), "confirmed");
+    // the trader opens ETH, guarded by their own stop, and BTC's plan moves
+    with_eth(&world);
+    world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
     clock.set(1_200_000.0);
     world.resident.round(true).await;
-    let touched = touched(&world);
+    // `auto-1` names both stops, so each write is told apart by the price it moves to
+    let amends: Vec<(String, f64)> = world
+        .venue
+        .sent
+        .borrow()
+        .iter()
+        .filter_map(|command| match command {
+            Command::AmendOrder { id, price, .. } => Some((id.clone(), price.unwrap_or(0.0))),
+            _ => None,
+        })
+        .collect();
+    let eth = |price: f64| price < 10_000.0;
     assert!(
-        !touched.contains(&("ETHUSDT".to_owned(), "auto-1".to_owned())),
-        "{touched:?}"
+        !amends
+            .iter()
+            .any(|(id, price)| id == "auto-1" && eth(*price)),
+        "{amends:?}"
     );
+    let cancels = world
+        .writes()
+        .iter()
+        .filter(|write| **write == "cancel")
+        .count();
+    assert_eq!(cancels, 0, "{:?}", world.venue.sent.borrow());
     assert!(
-        touched.contains(&(SYMBOL.to_owned(), "auto-1".to_owned())),
-        "control: {touched:?}"
+        amends
+            .iter()
+            .any(|(id, price)| id == "auto-1" && !eth(*price)),
+        "control: {amends:?}"
     );
 }
 

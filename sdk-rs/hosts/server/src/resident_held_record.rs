@@ -10,7 +10,7 @@ use std::ops::Deref;
 
 use serde_json::{Value, json};
 
-use super::{Unresolved, engine, side_key};
+use super::{ScopedStop, Unresolved, engine, side_key};
 
 /// Sides kept per account. Only released ones are ever dropped to keep to it.
 const MAX_SIDES: usize = 200;
@@ -44,6 +44,9 @@ pub struct HeldSides {
     record: BTreeMap<Side, Entry>,
     /// Bumped on every change of `record`, so the resident republishes.
     changes: u64,
+    /// The resident's confirmed stops, for a rebuilt account's resident on this box (TEAL-871).
+    /// Memory only: unlike the holds they are not recorded.
+    confirmed: Vec<ScopedStop>,
 }
 
 impl Deref for HeldSides {
@@ -251,6 +254,15 @@ impl HeldSides {
         }
         self.prune();
         idless
+    }
+
+    /// The resident's confirmed stops (`Resident::keep_confirmed`).
+    pub(super) fn confirmed(&self) -> Vec<ScopedStop> {
+        self.confirmed.clone()
+    }
+
+    pub(super) fn keep_confirmed(&mut self, confirmed: Vec<ScopedStop>) {
+        self.confirmed = confirmed;
     }
 
     /// The record's change count, read to republish on a change.

@@ -21,7 +21,9 @@ use safe_cex_enforced_risk::host::maintainer::{
     Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
     StoreView, side_open,
 };
-use safe_cex_enforced_risk::host::state::{AutoStopState, HostPosition, is_loss_stop_for};
+use safe_cex_enforced_risk::host::state::{
+    AutoStopState, HostPosition, ScopedStop, is_loss_stop_for,
+};
 use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade, ticker_last};
 use safe_cex_enforced_risk::settings::{
     PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
@@ -157,7 +159,9 @@ impl Policy {
                 &delivery.owned,
                 &delivery.frozen,
                 &delivery.excluded,
-            ),
+            )
+            .resident(),
+
             planned: delivery.planned_stops.clone(),
         }
     }
@@ -650,11 +654,12 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
         match placement.learn_tagged_ids(store).reconciled(store) {
             None => !placement.restored_gone(store, now),
             Some(Reconciled::Resting(shown)) => {
+                let scope = (placement.symbol.as_str(), guarded(placement.side));
                 for id in placement.ids.iter().chain(&shown) {
                     match placement.restored {
                         // a record can be old enough for the trader to have taken the slot since
-                        Some(at) => state.remember_restored_auto_stop(id, account, at, now),
-                        None => state.remember_own_auto_stop(id, account, now),
+                        Some(at) => state.remember_restored_auto_stop(id, account, scope, at, now),
+                        None => state.remember_own_auto_stop_on(id, account, scope.0, scope.1, now),
                     }
                 }
                 false
@@ -770,7 +775,20 @@ impl Resident {
             Some(policy) => {
                 policy.take(delivery);
             }
-            None => self.policy = Some(Policy::of(delivery)),
+            None => {
+                // TEAL-871: an account rebuilt on this box keeps its predecessor's confirmed stops
+                let mut policy = Policy::of(delivery);
+                for stop in self.held().confirmed() {
+                    policy.state.remember_own_auto_stop_on(
+                        &stop.id,
+                        &self.account,
+                        &stop.symbol,
+                        stop.side,
+                        stop.at,
+                    );
+                }
+                self.policy = Some(policy);
+            }
         }
     }
 
@@ -933,6 +951,7 @@ impl Resident {
         };
         self.round_revision = policy.revision;
         self.maintain(&mut policy).await;
+        self.keep_confirmed(&policy.state);
         // the resident has no server record yet: its ownership stays in its own memory
         policy.state.take_owned_changes();
         policy.state.take_ownership_reads();
@@ -946,6 +965,31 @@ impl Resident {
             report_unresolved(&self.owner, &self.port.store().venue, PLACEMENT_UNRESOLVED);
         }
         self.held().hold(key, placed, executor::now_ms());
+    }
+
+    /// Keeps the resident's confirmed stops beside the holds, for a rebuilt account's resident on
+    /// this box (TEAL-871): those an authoritative orders read still lists, or all while none is.
+    fn keep_confirmed(&self, state: &AutoStopState) {
+        use engine::OrderStatus::{Canceled, Closed};
+        let store = self.port.store();
+        let listed: Option<BTreeSet<&str>> =
+            store.loaded.is_some_and(|loaded| loaded.orders).then(|| {
+                store
+                    .orders
+                    .iter()
+                    .filter(|order| !matches!(order.status, Closed | Canceled))
+                    .map(|order| order.id.as_str())
+                    .collect()
+            });
+        let confirmed: Vec<ScopedStop> = state
+            .scoped_own_stops(&self.account)
+            .filter(|stop| {
+                listed
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(stop.id.as_str()))
+            })
+            .collect();
+        self.held().keep_confirmed(confirmed);
     }
 
     /// Sends live holders the holds record when it changed since they last heard it, for the

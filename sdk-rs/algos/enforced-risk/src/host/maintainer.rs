@@ -1404,7 +1404,13 @@ impl SidePass {
                     }
                     SendResult::Done { ids } => {
                         for id in &ids {
-                            ctx.state.remember_own_auto_stop(id, &self.account, now);
+                            ctx.state.remember_own_auto_stop_on(
+                                id,
+                                &self.account,
+                                &self.symbol,
+                                self.side,
+                                now,
+                            );
                         }
                         ctx.maintainer.hold_for_frame(&k, &ids, now);
                         ctx.maintainer
@@ -1541,7 +1547,13 @@ impl SidePass {
                     };
                     ctx.maintainer.clear_first_stop_refusal(&k, &m);
                     for id in &ids {
-                        ctx.state.remember_own_auto_stop(id, &self.account, now);
+                        ctx.state.remember_own_auto_stop_on(
+                            id,
+                            &self.account,
+                            &self.symbol,
+                            self.side,
+                            now,
+                        );
                     }
                     ctx.maintainer.hold_for_frame(&k, &ids, now);
                     ctx.maintainer.stop_awaiting_frame.insert(
