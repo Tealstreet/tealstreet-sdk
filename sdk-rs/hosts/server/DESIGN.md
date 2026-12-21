@@ -1818,7 +1818,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     the Hyperliquid/Bitrue place-then-cancel repricing;
   - the web's one-whole-stop rules (TEAL-936, TEAL-939). The crate knows the single slot only on
     Bybit and HyroTrader, so on Orderly venues, WOO, BloFin, OKX, Bitunix and paper the resident
-    could still place its own whole stop over the trader's. It only stops adopting the trader's
+    could still place its own whole stop over the trader's. On Orderly venues that cancels the
+    trader's stop: since TEAL-956 the venue accepts an amount-0 stop and rebuilds the side's one
+    `POSITIONAL_TP_SL` at the resident's price, keeping only the take-profit. It only stops adopting the trader's
     whole stop as an older build's (`NO_LEGACY_ADOPTION_VENUES`; OKX adopts as the web does).
 - **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
   SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal

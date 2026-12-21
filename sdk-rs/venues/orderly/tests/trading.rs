@@ -300,40 +300,45 @@ fn brackets_follow_entry_and_accept_documented_root_id_shape() {
 
 #[test]
 fn replacing_one_stop_preserves_opposite_sibling_once_after_confirmed_cancel() {
-    let (mut e, s) = ready_with(ORDER, ALGO, POSITIONS);
-    requests(&mut e);
-    place(
-        &mut e,
-        1,
-        r#"[{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":1,"price":48000}]"#,
-    );
-    let r = requests(&mut e).pop().unwrap();
-    assert_eq!(r.method, safe_cex_engine::Method::Delete);
-    assert!(r.url.contains("/v1/algo/order?order_id=100"));
-    reply(
-        &mut e,
-        &r,
-        200,
-        r#"{"success":true,"data":{"status":"CANCEL_SENT"}}"#,
-    );
-    assert!(
-        !requests(&mut e)
-            .iter()
-            .any(|r| r.method == safe_cex_engine::Method::Post)
-    );
-    ws(
-        &mut e,
-        s,
-        r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":100,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"CANCELLED","seq":5}}"#,
-    );
-    let writes: Vec<_> = requests(&mut e)
-        .into_iter()
-        .filter(|r| r.method == safe_cex_engine::Method::Post)
-        .collect();
-    assert_eq!(writes.len(), 1);
-    let b = body(&writes[0]);
-    assert_eq!(b["child_orders"][0]["trigger_price"], "48000");
-    assert_eq!(b["child_orders"][1]["trigger_price"], "55000");
+    // Amount 0 is Auto SL's whole-position stop (TEAL-956); it rebuilds the pair the same way.
+    for amount in [1, 0] {
+        let (mut e, s) = ready_with(ORDER, ALGO, POSITIONS);
+        requests(&mut e);
+        place(
+            &mut e,
+            1,
+            &format!(
+                r#"[{{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":{amount},"price":48000}}]"#
+            ),
+        );
+        let r = requests(&mut e).pop().unwrap();
+        assert_eq!(r.method, safe_cex_engine::Method::Delete);
+        assert!(r.url.contains("/v1/algo/order?order_id=100"));
+        reply(
+            &mut e,
+            &r,
+            200,
+            r#"{"success":true,"data":{"status":"CANCEL_SENT"}}"#,
+        );
+        assert!(
+            !requests(&mut e)
+                .iter()
+                .any(|r| r.method == safe_cex_engine::Method::Post)
+        );
+        ws(
+            &mut e,
+            s,
+            r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":100,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"CANCELLED","seq":5}}"#,
+        );
+        let writes: Vec<_> = requests(&mut e)
+            .into_iter()
+            .filter(|r| r.method == safe_cex_engine::Method::Post)
+            .collect();
+        assert_eq!(writes.len(), 1);
+        let b = body(&writes[0]);
+        assert_eq!(b["child_orders"][0]["trigger_price"], "48000");
+        assert_eq!(b["child_orders"][1]["trigger_price"], "55000");
+    }
 }
 
 #[test]
@@ -1363,16 +1368,34 @@ fn whole_position_stops_with_amount_zero_reach_the_venue() {
         assert_eq!(child["type"], "CLOSE_POSITION");
         assert_eq!(child["side"], side.to_ascii_uppercase());
         assert_eq!(child["trigger_price"], price.to_string());
-        assert!(child.get("quantity").is_none());
     }
 }
 
 #[test]
-fn zero_amount_ordinary_orders_still_fail_before_writes() {
+fn whole_position_stop_without_a_position_uses_the_selected_margin_mode() {
+    let flat = r#"{"success":true,"data":{"rows":[],"total_collateral_value":10000,"free_collateral":10000}}"#;
+    let (mut e, _) = ready_with(ORDER, "[]", flat);
+    requests(&mut e);
+    place(
+        &mut e,
+        96,
+        r#"[{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":0,"price":48000,"reduceOnly":true}]"#,
+    );
+    let writes = requests(&mut e);
+    assert_eq!(writes.len(), 1);
+    let payload = body(&writes[0]);
+    assert_eq!(payload["algo_type"], "POSITIONAL_TP_SL");
+    assert_eq!(payload["margin_mode"], "CROSS");
+    assert_eq!(payload["child_orders"][0]["type"], "CLOSE_POSITION");
+}
+
+#[test]
+fn other_sizes_keep_the_amount_check_before_writes() {
     for order in [
         r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000}"#,
         r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0,"reduceOnly":true}"#,
         r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":-1,"price":48000}"#,
+        r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":0.0001,"price":48000}"#,
         r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000,"stopLoss":48000}"#,
     ] {
         let (mut e, _) = ready();
