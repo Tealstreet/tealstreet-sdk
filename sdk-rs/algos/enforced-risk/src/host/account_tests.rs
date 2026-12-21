@@ -137,6 +137,7 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         extra_entries: Vec::new(),
         farthest_brackets: PerSide::default(),
         stop_terms: Vec::new(),
+        reservations: None,
     }
 }
 
@@ -503,4 +504,67 @@ fn an_opening_only_order_is_never_credited_as_closing() {
     request.opening = true;
     let wire = opening_wire(&held, &request);
     assert!(!sends(&wire), "{wire}");
+}
+
+#[test]
+fn a_stop_not_yet_at_the_venue_protects_nothing() {
+    let mut held = store(Some(long(0.1)));
+    let (mut stop, _) = owned_long_stop(59_400.0);
+    stop.status = engine::OrderStatus::Creating;
+    held.orders.push(stop);
+    let mut request = opening(enforced(false), 0.01);
+    request.candidate.attached_stop = Some(59_400.0);
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
+
+    held.orders[0].status = engine::OrderStatus::Open;
+    assert!(
+        sends(&opening_wire(&held, &request)),
+        "an open stop covers the long"
+    );
+}
+
+#[test]
+fn an_entry_is_priced_at_every_bracket_the_hosts_ledger_knows() {
+    let mut held = store(Some(long(0.1)));
+    held.orders.push(owned_long_stop(59_400.0).0);
+    let mut entry = engine::CancelOrderRef {
+        id: "entry".into(),
+        symbol: SYMBOL.into(),
+    }
+    .limit_stand_in();
+    entry.side = engine::OrderSide::Buy;
+    entry.price = 59_900.0;
+    entry.amount = 0.01;
+    entry.remaining = 0.01;
+    entry.stop_loss = Some(59_400.0);
+    held.orders.push(entry);
+    let mut policy = enforced(false);
+    policy.planned_stops =
+        serde_json::from_value(json!({ "main": { SYMBOL: { "long": 59_400.0 } } })).unwrap();
+    let mut request = opening(policy, 0.01);
+    request.gate_mode = GateMode::Cap;
+    request.candidate.attached_stop = Some(59_400.0);
+    request.farthest_brackets.long = Some(59_180.0);
+    let wire = opening_wire(&held, &request);
+    assert_eq!(wire["outcome"]["nativeSize"], 0.01, "{wire}");
+
+    // the entry's leg was tightened from 59,180; until the venue proves it replaced it, both count
+    request.reservations = Some(
+        serde_json::from_value(json!({
+            "sends": [{
+                "price": 59_900.0, "nativeSize": 0.01, "marketFilled": false,
+                "sendId": "s1", "venueOrderIds": ["entry"], "clientIds": [],
+                "account": "main", "symbol": SYMBOL, "side": "buy", "leg": "net",
+                "bracketStop": 59_400.0, "knownBrackets": [59_180.0, 59_400.0],
+                "absorbedNative": 0.0,
+            }],
+            "journals": [],
+        }))
+        .unwrap(),
+    );
+    let wire = opening_wire(&held, &request);
+    let sent = wire["outcome"]["nativeSize"].as_f64().unwrap_or(0.0);
+    assert!(sent < 0.01, "{wire}");
+    assert!(wire["reservations"]["sends"].is_array(), "{wire}");
 }

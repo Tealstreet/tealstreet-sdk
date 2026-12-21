@@ -798,6 +798,8 @@ export type EnforcedRiskOutcomeWire =
   | { send: true; nativeSize: number; capped: boolean; decision: Record<string, unknown>; sends: Record<string, unknown>[] }
   | { send: false; decision: Record<string, unknown>; message: string; messageInfo?: Record<string, unknown> };
 export type EnforcedRiskAutoStopReason = 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation';
+/** script-api-core's `EnforcedRiskReservations`: the host's ledger for the account. */
+export type EnforcedRiskReservationsWire = { sends: unknown[]; journals: unknown[] };
 /** A stop row's terms while an amend of it is unsettled (`resolveUncertainStops`), keyed by the row's id. */
 export type EnforcedRiskStopTermsWire = { id: string; price: number; nativeSize: number; whole: boolean };
 /**
@@ -816,15 +818,23 @@ export type EnforcedRiskOpeningRequest = {
   opening?: boolean;
   /** Epoch ms. */
   now: number;
-  /** Opening size the store does not show: unobserved sends, running chases and unsent TWAP slices. */
+  /** Opening size neither the store nor the ledger shows: running chases and unsent TWAP slices. */
   extraEntries?: EnforcedRiskWorkingEntryWire[];
   /** The host's farthest-bracket record for this symbol (`readFarthestBrackets`), as it holds it: absent is unknown. */
   farthestBrackets?: { long?: number; short?: number };
   stopTerms?: EnforcedRiskStopTermsWire[];
+  /** The ledger after `withAdoptedSendRows`; the answer carries it back with the resting orders reserved. */
+  reservations?: EnforcedRiskReservationsWire;
 };
 export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }
-  | { kind: 'refuse'; reason: EnforcedRiskAutoStopReason | 'stopLimit'; message: EnforcedRiskRuntimeMessage }
+  | {
+    kind: 'refuse';
+    reason: EnforcedRiskAutoStopReason | 'stopLimit';
+    message: EnforcedRiskRuntimeMessage;
+    /** Present when the request carried a ledger: keep it. */
+    reservations?: EnforcedRiskReservationsWire;
+  }
   | {
     kind: 'decision';
     outcome: EnforcedRiskOutcomeWire;
@@ -836,6 +846,7 @@ export type EnforcedRiskOpeningAnswer =
       legs: EnforcedRiskLegWire[]; requestedSize: number; sentSize: number; minStopDistancePct?: number;
     } | null;
     autoSized: boolean;
+    reservations?: EnforcedRiskReservationsWire;
   };
 export type EnforcedRiskAutoStopRequest = {
   account: string;
@@ -848,6 +859,8 @@ export type EnforcedRiskAutoStopRequest = {
   extraEntries?: EnforcedRiskWorkingEntryWire[];
   farthestBrackets?: { long?: number; short?: number };
   stopTerms?: EnforcedRiskStopTermsWire[];
+  /** Read only. */
+  reservations?: EnforcedRiskReservationsWire;
 };
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }

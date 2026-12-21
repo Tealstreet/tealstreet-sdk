@@ -22,6 +22,7 @@ use super::opening::{
 use super::state::{AutoStopState, HostPosition};
 use crate::cli_gate::{build_cli_enforced_risk_book, reserve_store_book};
 use crate::port::{StoreExtras, TradeRead, order_of, position_of, read_trade};
+use crate::reservations::{Reservations, no_reservations};
 use crate::settings::{
     AccountPolicy, PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
 };
@@ -94,6 +95,9 @@ pub struct OpeningRequest {
     /// The host's terms for stops with an amend not yet settled (`resolveUncertainStops`).
     #[serde(default)]
     pub stop_terms: Vec<StopTerms>,
+    /// The host's reservation ledger for the account, after `withAdoptedSendRows`.
+    #[serde(default)]
+    pub reservations: Option<Reservations>,
 }
 
 /// What [`decide_opening`] answers, tagged by `kind`.
@@ -111,6 +115,9 @@ pub enum OpeningAnswer {
     Refuse {
         reason: AutoStopRefusalReason,
         message: RuntimeMessage,
+        /// The request's ledger with the resting orders reserved, for the host to keep.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reservations: Option<Reservations>,
     },
     /// The gate's outcome on the admitted candidate (its legs and attached stop as sent).
     Decision {
@@ -119,6 +126,9 @@ pub enum OpeningAnswer {
         candidate: Candidate,
         auto_stop: Option<AutoStopOpeningAt>,
         auto_sized: bool,
+        /// As on `Refuse`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reservations: Option<Reservations>,
     },
 }
 
@@ -140,6 +150,9 @@ pub struct AutoStopRequest {
     /// As [`OpeningRequest::stop_terms`].
     #[serde(default)]
     pub stop_terms: Vec<StopTerms>,
+    /// As [`OpeningRequest::reservations`], read only.
+    #[serde(default)]
+    pub reservations: Option<Reservations>,
 }
 
 /// A stop row's terms while an amend of it may or may not have landed: the farthest trigger, the
@@ -193,18 +206,28 @@ fn host_positions(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Vec<
         .collect()
 }
 
-/// `store` with each stop row priced at the host's terms, folded with the row so it is never
-/// nearer or larger than the venue shows it (TS resolveUncertainStops, pricedRow).
+/// `store` without stop rows still being created, and each stop row priced at the host's terms,
+/// folded with the row so it is never nearer or larger than the venue shows it (TS
+/// resolveUncertainStops, pricedRow).
 fn with_stop_terms<'a>(store: &'a AlgoStore, terms: &[StopTerms]) -> Cow<'a, AlgoStore> {
-    if terms.is_empty() {
+    let stop_like = |row: &engine::Order| {
+        matches!(
+            row.kind,
+            engine::OrderType::StopLoss | engine::OrderType::TrailingStopLoss
+        )
+    };
+    let creating =
+        |row: &engine::Order| stop_like(row) && row.status == engine::OrderStatus::Creating;
+    if terms.is_empty() && !store.orders.iter().any(creating) {
         return Cow::Borrowed(store);
     }
     let mut priced = store.clone();
     priced.orders.retain_mut(|row| {
-        let stop_like = matches!(
-            row.kind,
-            engine::OrderType::StopLoss | engine::OrderType::TrailingStopLoss
-        );
+        // a stop not yet at the venue protects nothing (TS resolveUncertainStops)
+        if creating(row) {
+            return false;
+        }
+        let stop_like = stop_like(row);
         let Some(terms) = terms.iter().find(|t| stop_like && t.id == row.id) else {
             return true;
         };
@@ -258,13 +281,14 @@ fn store_book(
     state: &AutoStopState,
     venue: &str,
     request: StoreBookRequest<'_>,
-) -> Book {
+) -> (Book, Reservations) {
     let StoreBookRequest {
         account,
         policy,
         extra_entries,
         farthest_brackets,
         conditional,
+        ledger,
         now,
     } = request;
     let policy_of_account = resolve_enforced_risk_account(&state.mode, account);
@@ -285,7 +309,8 @@ fn store_book(
     // bracket is unknown (TS readFarthestBrackets drops a record a new row invalidates)
     base.farthest_brackets = farthest;
     base.attached_stop_on_resting = attaches_stop_on_resting(venue, conditional);
-    reserve_store_book(&base, account, now)
+    let fresh = no_reservations();
+    reserve_store_book(&base, ledger.unwrap_or(&fresh), account, now)
 }
 
 /// What [`store_book`] reads from a request.
@@ -296,6 +321,8 @@ struct StoreBookRequest<'a> {
     farthest_brackets: PerSide,
     /// The order judged is a trigger, which no venue rests a stop on.
     conditional: bool,
+    /// The host's ledger; without one, a fresh one.
+    ledger: Option<&'a Reservations>,
     now: f64,
 }
 
@@ -320,7 +347,7 @@ pub fn decide_opening(
     // TS autoStopActiveForSide: an excluded side is the trader's own
     let auto_stop_loss = state.auto_stop_active(account, Some(&trade.market), exchange)
         && !state.is_auto_stop_excluded(account, &request.symbol, side);
-    let mut book = store_book(
+    let (mut book, ledger) = store_book(
         &trade,
         &state,
         exchange,
@@ -330,9 +357,11 @@ pub fn decide_opening(
             extra_entries: &request.extra_entries,
             farthest_brackets: request.farthest_brackets,
             conditional: candidate.legs.iter().any(|leg| leg.trigger.is_some()),
+            ledger: request.reservations.as_ref(),
             now: request.now,
         },
     );
+    let reservations = request.reservations.is_some().then_some(ledger);
     // without a reduce-only market the core credits no part of the order as closing
     if request.opening {
         book.reduce_only_market = false;
@@ -364,7 +393,11 @@ pub fn decide_opening(
         &positions,
         request.now,
     ) {
-        OpeningDecision::Refuse { reason, message } => OpeningAnswer::Refuse { reason, message },
+        OpeningDecision::Refuse { reason, message } => OpeningAnswer::Refuse {
+            reason,
+            message,
+            reservations,
+        },
         OpeningDecision::Decision {
             outcome,
             worded,
@@ -382,6 +415,7 @@ pub fn decide_opening(
             candidate,
             auto_stop,
             auto_sized,
+            reservations,
         },
     }
 }
@@ -415,9 +449,11 @@ pub fn plan_auto_stop(
             extra_entries: &request.extra_entries,
             farthest_brackets: request.farthest_brackets,
             conditional: false,
+            ledger: request.reservations.as_ref(),
             now: request.now,
         },
-    );
+    )
+    .0;
     let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
     let positions = host_positions(store, extras, &request.symbol);
     let native: HashMap<&str, f64> = store

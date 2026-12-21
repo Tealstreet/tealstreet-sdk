@@ -14,7 +14,7 @@ use crate::core::decide::enforce_opening_risk;
 use crate::currency::{RiskCurrencyContext, risk_currency_of};
 use crate::port::{StoreExtras, TradeRead, read_trade};
 use crate::reservations::{
-    RestingOptions, no_reservations, reserve_resting_entries, with_reservations,
+    Reservations, RestingOptions, no_reservations, reserve_resting_entries, with_reservations,
 };
 use crate::settings::{
     AccountPolicy, EnforcedPolicy, ModeSettings, PlannedStops, planned_stop_for,
@@ -513,18 +513,24 @@ pub fn read_store_book(
         PerSide::default(),
         extra_entries,
     );
-    reserve_store_book(&base, account, at)
+    reserve_store_book(&base, &no_reservations(), account, at).0
 }
 
-/// `base` with every resting opening order reserved on a fresh ledger stamped `at`.
-pub fn reserve_store_book(base: &Book, account: &str, at: f64) -> Book {
+/// `base` with every resting opening order `ledger` does not hold reserved on it, stamped `at`,
+/// and the ledger after that.
+pub fn reserve_store_book(
+    base: &Book,
+    ledger: &Reservations,
+    account: &str,
+    at: f64,
+) -> (Book, Reservations) {
     let symbol = base.ctx.market.symbol.as_str();
     let options = RestingOptions {
         at,
         hedged: is_hedged(base),
     };
-    let ledger = reserve_resting_entries(&no_reservations(), base, account, symbol, &options);
-    with_reservations(base, &ledger, account, symbol)
+    let ledger = reserve_resting_entries(ledger, base, account, symbol, &options);
+    (with_reservations(base, &ledger, account, symbol), ledger)
 }
 
 /// TS: Sizing. What a capped outcome reports.
