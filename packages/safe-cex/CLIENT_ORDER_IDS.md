@@ -32,7 +32,7 @@ caller IDs before any engine command.
 | BingX                        | 1–40, no uppercase       | `ts…` (lowercase)   | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
 | Bitrue                       | `.{1,31}`                | `ts` + 29 alnum     | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
 | WEEX                         | `[.A-Z:/a-z0-9_-]{1,36}` | `ts…`               | none                 | `info.clientOrderId` †                                    |
-| Coinbase (+spot)             | `\S+`                    | `tealstreet-…`      | none                 | `parentId`, `info.client_order_id`                        |
+| Coinbase (+spot)             | `\S+` ‡                  | `tealstreet-…` ‡    | none                 | `parentId`, `info.client_order_id`                        |
 | ApeX Omni                    | `\S+`                    | `ts…`               | body `brokerId`      | `info.clientOrderId` / `info.clientId`                    |
 | Bitunix                      | `\S+`                    | `ts…`               | none                 | **`Order.clientOrderId`**, `info.clientId`                |
 | Paradex                      | `.{1,64}`, not `close`   | `ts_…`              | header               | `info.client_id`                                          |
@@ -52,6 +52,11 @@ Hyperliquid is the one venue that honors (and mints for) every shape it places,
 stops and brackets included; only a trailing stop, which it does not support,
 mints nothing. It also puts a cloid on every order it sends, so the WS handler
 can identify its own orders — see `src/exchanges/hyperliquid/CLAUDE.md`.
+
+‡ Coinbase Advanced Trade takes no reduce-only flag and reports none, so the
+engine mints `tealstreet-ro-…` for a derivative reduce-only or close order and
+reads a row with that ID as reduce-only (TEAL-955). A caller ID with that
+prefix on any other order is refused before sending.
 
 **Refuse caller IDs** (`mintClientOrderId` → `undefined`): Lighter, Kraken
 (+spot), MEXC, AsterDEX, HyroTrader, Polymarket.

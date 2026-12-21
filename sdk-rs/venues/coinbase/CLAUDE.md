@@ -117,3 +117,18 @@ a label on a live store order or still queued unsent (`unsent`, released at send
 when its job ends); keep all three if the window changes. Releasing a
 label on a terminal event instead was rejected: an IOC is terminal in its own
 ACK, so a host resending that ID would get through, and a missed event leaks.
+
+## Reduce-only and stop scope (TEAL-955)
+
+Advanced Trade has no reduce-only field on create, order reads or the user
+feed. A derivative reduce-only or close order the engine mints gets the client
+ID prefix `tealstreet-ro-` (`trading::REDUCE_ONLY_ID_PREFIX`); every row with
+that ID reads `reduce_only`, so it survives stream updates and reloads. Spot
+never gets it. A caller ID with the prefix on a plain order is refused NotSent.
+A caller-ID reduce-only order keeps reduce-only only until its first row update.
+Every row names its client ID as `parent_id`; a reduce-only stop also carries
+`stop_scope: Standalone`, so Auto SL reads it as the position's own stop and the
+parent still marks it protective. Coinbase cannot edit a stop, so Auto SL's move
+is refused NotSent and shown as a warning. DRB rows report native reduce-only
+and take a parent only from `primary_order_id`/`trigger_order_id` (OTO and
+triggered children), so a lone DRB stop has none; not yet checked live.
