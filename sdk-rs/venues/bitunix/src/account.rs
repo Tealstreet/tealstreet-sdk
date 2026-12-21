@@ -1802,8 +1802,9 @@ impl BitunixFutures {
                     && o.kind.is_empty()
                     && (self.account.full_position_ids.contains(&raw)
                         || (!ws
-                            && ((o.tp_qty.is_some() && o.tp_price.is_none())
-                                || (o.sl_qty.is_some() && o.sl_price.is_none()))))),
+                            && ((o.tp_qty.is_some_and(|q| q.0 > 0.0) && o.tp_price.is_none())
+                                || (o.sl_qty.is_some_and(|q| q.0 > 0.0)
+                                    && o.sl_price.is_none()))))),
             attached: false,
             tp: o.tp_price.map(|n| n.0),
             sl: o.sl_price.map(|n| n.0),
@@ -2077,6 +2078,13 @@ impl BitunixFutures {
                             if o.sl_order_price.0 != 0.0 {
                                 n.sl_limit = o.sl_order_price.0;
                             }
+                        }
+                    }
+                    // A typed sized TP/SL push outranks a whole mark read from the list's shape.
+                    if tpsl && !o.kind.is_empty() && !o.kind.eq_ignore_ascii_case("POSITION_TPSL") {
+                        self.account.full_position_ids.remove(raw);
+                        for n in self.account.native.values_mut().filter(|n| n.raw_id == raw) {
+                            n.full_position = false;
                         }
                     }
                     if o.event == "CREATE"

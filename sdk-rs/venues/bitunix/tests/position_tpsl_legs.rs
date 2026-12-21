@@ -351,6 +351,24 @@ fn a_position_stop_is_listed_whole_after_a_reload() {
     );
 }
 
+/// Only a positive size proves a leg the order does not hold, and a push typed as a sized TP/SL
+/// outranks the shape: the row lists the size it carries. Bitunix was not seen to send both
+/// (live 2026-12-21, TEAL-960).
+#[test]
+fn a_zero_size_or_a_typed_sized_push_does_not_list_a_stop_whole() {
+    let zero = LIVE_PENDING.replacen(r#""tpQty":"0.01""#, r#""tpQty":"0""#, 1);
+    let (e, _) = reloaded(&zero);
+    assert_eq!(listed(&e, "whole").0, 0.01);
+
+    let (mut e, socket) = reloaded(LIVE_PENDING);
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"whole","positionId":"position-1","side":"BUY","status":"NEW","type":"TPSL","slQty":"0.004","slStopType":"MARK_PRICE","slPrice":"100500"}}"#,
+    );
+    assert_eq!(listed(&e, "whole").0, 0.004);
+}
+
 /// A live update after a reload, typed or not, never puts its size on the position stop (TEAL-960).
 #[test]
 fn a_sized_live_update_after_a_reload_keeps_the_position_stop_whole() {
