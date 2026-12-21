@@ -458,7 +458,10 @@ describe('settlement releases a reservation only on evidence', () => {
         .map((c) => (c.input.op as { ack: { venueOrderIds?: string[] } }).ack.venueOrderIds);
     };
     const released = () =>
-      calls.filter((c) => c.op === 'reservationOp').map((c) => (c.input.op as { op: string }).op).includes('releaseNotSent');
+      calls
+        .filter((c) => c.op === 'reservationOp')
+        .map((c) => (c.input.op as { op: string }).op)
+        .includes('releaseNotSent');
     // each order's own entry, by its client id
     expect(
       await answeredBy([

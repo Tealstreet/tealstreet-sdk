@@ -1948,6 +1948,78 @@ describe('Auto SL freezes behind a write a read already shows (review of #4355 a
   });
 });
 
+describe('Auto SL change sent while a round runs (review of #4355 at 391ecb25, Claude)', () => {
+  it.each(['during', 'after'] as const)(
+    'keeps a freeze built on a change queued when the round began, sent during it and answered %s it',
+    async (answered) => {
+      venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+      const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
+      persistFrozen = (change, base) => {
+        persisted.push(change);
+        persistedBases.push(base);
+        const next = deferred<FrozenWriteOutcome | 'refused'>();
+        writes.push(next);
+        return next.promise;
+      };
+      driver.start();
+      await run(4_500);
+      await driver.idle();
+      freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+      venue.change();
+      await run(2_000);
+      await driver.idle();
+      // the short side is frozen while that write is out: it waits, unsent
+      freezeInRun = freeze('main', 'BTCUSDT', 'short', record(400));
+      venue.change();
+      await run(2_000);
+      await driver.idle();
+      expect(writes).toHaveLength(1);
+      // the write lands at 1, another device writes another side (2), and a read at 2 is installed
+      const answer = serverWrite({ main: { BTCUSDT: { long: record(300) } } }, 0);
+      storedFrozen = { ...(storedFrozen as object), other: { ETHUSDT: { long: record(999) } } };
+      frozenCounter++;
+      landRead();
+      // the queued change, once sent, is answered by the server at once or held until after the round
+      const held: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
+      persistFrozen = (change, base) => {
+        if (answered === 'during') return persistOnServer(change, base);
+        persisted.push(change);
+        persistedBases.push(base);
+        const next = deferred<FrozenWriteOutcome | 'refused'>();
+        held.push(next);
+        return next.promise;
+      };
+      // a round over that read freezes the short side afresh; the write's answer arrives while it runs, so the queued
+      // short change goes then, on the answer's counter, and conflicts
+      freezeInRun = freeze('main', 'BTCUSDT', 'short', record(250));
+      venue.exchange.placeOrder.mockImplementationOnce(async () => {
+        holdReads = true;
+        writes[0].resolve(answer);
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        return ['stop-1'];
+      });
+      venue.change();
+      await run(2_000);
+      await driver.idle();
+      freezeInRun = undefined;
+      persistFrozen = persistOnServer;
+      if (answered === 'after') {
+        expect(held).toHaveLength(1);
+        held[0].resolve(serverWrite({ main: { BTCUSDT: { short: record(400) } } }, persistedBases.at(-1)!));
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      // another device writes again before the read after the conflict lands
+      storedFrozen = { ...(storedFrozen as object), other: { ETHUSDT: { short: record(888) } } };
+      frozenCounter++;
+      landRead();
+      venue.change();
+      await run(4_000);
+      await driver.idle();
+      expect((storedFrozen as { main: { BTCUSDT: { short?: unknown } } }).main.BTCUSDT.short).toEqual(record(250));
+    },
+  );
+});
+
 describe('Auto SL replaced account instance (review of #4355, S5)', () => {
   it("never sends or overlays the old instance's freeze on the replacement", async () => {
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
