@@ -53,7 +53,8 @@ History, income and public-trade reads share a 16-slot table. A read refused bec
 taken (`Too many active Phemex history|income queries`) is `rateLimited` / `notSent` (TEALSTREET-NEXT-FCS):
 nothing was sent, so callers back off and ask again instead of reporting an error. Before this it was
 untyped and reached Sentry at error level whenever ingestion piled reads up behind a stalled page.
-A duplicate command id answers the same way; it never sends a second request either.
+The venue's duplicate-id branch shares that refusal, but the engine refuses a repeated id first
+(`COMMAND_DUPLICATE`), so callers never see it.
 
 A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
