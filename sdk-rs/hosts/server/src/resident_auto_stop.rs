@@ -53,6 +53,8 @@ const WRITE_ANSWER: Duration = Duration::from_secs(60);
 const TAKEOVER_SETTLE: Duration = Duration::from_secs(2);
 /// The `rechecks` key that wakes the resident when its takeover settle ends; no venue key is empty.
 const TAKEOVER_RECHECK: &str = "";
+/// The `rechecks` key that wakes the resident to plan again a side whose hold ended mid-round.
+const REPLAN_RECHECK: &str = "\u{1}";
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
 /// the stored settings value.
@@ -401,6 +403,8 @@ pub(crate) struct Resident {
     maintainer: MaintainerState,
     /// Venue key `k` -> when its recheck is due (epoch ms).
     rechecks: BTreeMap<String, f64>,
+    /// The sides held when this round planned (#4464 review H, I).
+    planned_held: BTreeSet<String>,
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
@@ -819,6 +823,7 @@ impl Resident {
             delivered: false,
             maintainer: MaintainerState::arriving_by_id().cancelling_first(),
             rechecks: BTreeMap::new(),
+            planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
             writer: Writer::Client,
             acting: Writer::Client,
@@ -1280,6 +1285,8 @@ impl Resident {
             }
         }
         // TS applySide first awaits its lazy imports, so every side of a round plans before any applies
+        let planned_held = self.held().keys().cloned().collect();
+        self.planned_held = planned_held;
         let mut planned = Vec::with_capacity(passes.len());
         for (symbol, pass) in &mut passes {
             planned.push(self.step(policy, symbol, pass, |pass, ctx| pass.plan(ctx)));
@@ -1416,16 +1423,18 @@ impl Resident {
                 .collect(),
             Action::PlaceStop { symbol, side, .. } => vec![side_key(symbol, engine_side(*side))],
         };
-        let held_before: Vec<String> = {
+        settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
+        // #4464 review H, I: a hold that ended since the round planned, here or in another resident
+        // sharing the holds, may have shown a stop this write was planned without
+        let ended = {
             let held = self.held();
             sides
-                .into_iter()
-                .filter(|key| held.contains_key(key))
-                .collect()
+                .iter()
+                .any(|key| self.planned_held.contains(key) && !held.contains_key(key))
         };
-        settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
-        // #4464 review H: a hold that ended just now showed a stop this write was planned without
-        if held_before.iter().any(|key| !self.held().contains_key(key)) {
+        if ended {
+            self.rechecks
+                .insert(REPLAN_RECHECK.to_owned(), executor::now_ms());
             return SendResult::AccountChanged;
         }
         // the sides this write changes, each with the hold it takes until its outcome shows
