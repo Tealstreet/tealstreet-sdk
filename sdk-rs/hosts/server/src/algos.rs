@@ -935,21 +935,13 @@ impl AccountPort for ActionNukePort {
     }
 }
 
-impl AccountPort for Port {
-    fn store(&self) -> Ref<'_, AlgoStore> {
-        self.store.borrow()
-    }
-    fn subscribe(&self) -> mpsc::UnboundedReceiver<Change> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.subscribers.borrow_mut().push(tx);
-        rx
-    }
-    fn next_command_id(&self) -> CommandId {
-        let id = self.next.get().wrapping_add(1).max(1);
-        self.next.set(id);
-        id
-    }
-    fn command(&self, command: Command) -> CommandFuture {
+impl Port {
+    /// A command over the account handle; `authority` fences every request it owns (TEAL-872).
+    fn dispatch(
+        &self,
+        command: Command,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+    ) -> CommandFuture {
         if !self.running.io_allowed() {
             return Box::pin(async {
                 Err(
@@ -973,7 +965,13 @@ impl AccountPort for Port {
         if let Some(id) = id {
             self.pending.borrow_mut().insert(id, tx);
         }
-        let sent = self.handle.command(self.client.get(), command);
+        let sent = match authority {
+            Some(authority) => {
+                self.handle
+                    .command_with_authority(self.client.get(), command, authority)
+            }
+            None => self.handle.command(self.client.get(), command),
+        };
         if !sent && let Some(id) = id {
             self.pending.borrow_mut().remove(&id);
         }
@@ -997,6 +995,32 @@ impl AccountPort for Port {
             }
             result
         })
+    }
+}
+
+impl AccountPort for Port {
+    fn store(&self) -> Ref<'_, AlgoStore> {
+        self.store.borrow()
+    }
+    fn subscribe(&self) -> mpsc::UnboundedReceiver<Change> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.subscribers.borrow_mut().push(tx);
+        rx
+    }
+    fn next_command_id(&self) -> CommandId {
+        let id = self.next.get().wrapping_add(1).max(1);
+        self.next.set(id);
+        id
+    }
+    fn command(&self, command: Command) -> CommandFuture {
+        self.dispatch(command, None)
+    }
+    fn command_with_authority(
+        &self,
+        command: Command,
+        authority: safe_cex_engine::CommandAuthority,
+    ) -> CommandFuture {
+        self.dispatch(command, Some(authority))
     }
     fn emit(&self, op: &str, data: String) {
         self.running
@@ -2653,6 +2677,80 @@ mod tests {
                     (Some(Outcome::Rejected), true),
                     "another algo's decoding is unchanged"
                 );
+                account.handle.dispose();
+            })
+            .await;
+    }
+
+    /// TEAL-872 (Claude r1): the algo port hands a command's host authority to the account with
+    /// it, so a placement whose authority already ended is never handled; its control is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_port_sends_a_command_with_its_authority() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let placed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let (account, _inbox) = crate::accounts::testing::account_on(
+                    crate::accounts::testing::HeldLoad {
+                        placed: placed.clone(),
+                        load_after_ms: Some(0.),
+                        ticker: false,
+                    },
+                    ("A", "main", "bybit"),
+                    None,
+                    "fingerprint".into(),
+                    Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+                );
+                let mut link = account.handle.join(5, false).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let port = Port {
+                    handle: account.handle.clone(),
+                    client: Cell::new(5),
+                    store: RefCell::default(),
+                    subscribers: RefCell::default(),
+                    next: Cell::new(0),
+                    pending: RefCell::default(),
+                    resident_commands: RefCell::default(),
+                    name: "main".into(),
+                    who: crate::audit::Who {
+                        user: "A".into(),
+                        account: "main".into(),
+                        venue: "bybit".into(),
+                    },
+                    emit: Box::new(|_| {}),
+                    broadcast: Box::new(|_| Holding::default()),
+                    placed: account.placed.clone(),
+                    unheard: RefCell::default(),
+                    devices: RefCell::default(),
+                    errors: Cell::new(0),
+                    running: account.running.clone(),
+                    tap: None,
+                };
+                let place = |command| Command::PlaceOrders {
+                    command,
+                    orders: vec![
+                        serde_json::from_value(json!({"symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.001,"price":70000.0}))
+                            .unwrap(),
+                    ],
+                };
+                let ended: safe_cex_engine::CommandAuthority = Arc::new(|| None);
+                let holds: safe_cex_engine::CommandAuthority =
+                    Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard));
+                drop(port.command_with_authority(place(1), ended));
+                drop(port.command_with_authority(place(2), holds));
+                let handled = tokio::time::timeout(Duration::from_secs(5), async {
+                    while placed.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                assert!(handled.is_ok(), "control: the held one is handled");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    placed.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "the ended one never reaches the venue"
+                );
+                while link.outgoing.try_recv().is_ok() {}
                 account.handle.dispose();
             })
             .await;

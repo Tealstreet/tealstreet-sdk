@@ -91,6 +91,34 @@ impl AccountSigner {
     pub(super) fn clear_label_poison(&self) {
         self.resident.clear_poison();
     }
+    /// The authority a resident's command signs and sends under (TEAL-872). Each guard is a
+    /// signing lease taken under the signer lock while the resident key can still sign. Every
+    /// change of signer (`return_to_browser`) revokes that key under the same lock and refuses
+    /// `Busy` while a lease is held, so none lands between check and use. Once it returns,
+    /// nothing of the command is claimed or still signing (the native sign task keeps its
+    /// attempt's lease); a request claimed before may still reach the wire, as its transport
+    /// runs after the claim with no lease.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "#4417 merged on `hold_resident`; moving its writes to `command_with_authority` is the follow-up"
+        )
+    )]
+    pub(crate) fn resident_authority(&self) -> Option<safe_cex_engine::CommandAuthority> {
+        let resident = Arc::downgrade(self.resident.lock().unwrap().as_ref()?);
+        let state = Arc::downgrade(&self.state);
+        Some(Arc::new(move || {
+            let state = state.upgrade()?;
+            let mut held = state.lock().ok()?;
+            if !resident.upgrade()?.available() {
+                return None;
+            }
+            held.active += 1;
+            drop(held);
+            Some(Box::new(Lease(state)) as safe_cex_engine::AuthorityGuard)
+        }))
+    }
     pub(super) fn resident(&self) -> Option<Arc<ResidentCopy>> {
         self.resident.lock().unwrap().clone()
     }
