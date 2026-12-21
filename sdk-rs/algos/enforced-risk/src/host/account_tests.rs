@@ -815,3 +815,58 @@ fn a_side_whose_venue_entry_is_mid_replace_is_flat_for_its_frozen_record() {
         "no venue entry rests, so the record clears"
     );
 }
+
+/// The host's row of `sl` while its amend from 59,800 to 59,900 is unsettled, as the web sends it.
+fn amending_stop_row() -> Value {
+    json!({
+        "id": "sl", "status": "updating", "symbol": SYMBOL, "type": "stop_market", "side": "sell",
+        "price": 59_900.0, "amount": 0.0, "filled": 0.0, "remaining": 0.0,
+        "reduceOnly": true, "close": true, "lastUpdate": NOW,
+        "extra": { "stopScope": "position" },
+    })
+}
+
+fn amending_stop_terms() -> Value {
+    json!([{ "id": "sl", "price": 59_800.0, "nativeSize": 0.0, "whole": true }])
+}
+
+#[test]
+fn auto_sl_moves_the_stop_it_owns_while_the_order_list_misses_it() {
+    let mut held = store(Some(long(0.1)));
+    let (mut sl, owned) = owned_long_stop(59_800.0);
+    sl.amount = 0.0;
+    sl.remaining = 0.0;
+    held.orders.push(sl);
+    let mut policy = enforced(true);
+    policy.owned = owned;
+    let listed = planned_price(&held, &auto_stop(policy.clone()));
+
+    // a partial refresh drops `sl`; the host's row and its amend record still hold it
+    held.orders.clear();
+    held.loaded.as_mut().unwrap().orders = false;
+    let mut request = auto_stop(policy);
+    request.in_progress_orders = vec![serde_json::from_value(amending_stop_row()).unwrap()];
+    request.stop_terms = serde_json::from_value(amending_stop_terms()).unwrap();
+    assert_eq!(planned_price(&held, &request), listed);
+}
+
+#[test]
+fn a_hosts_position_stop_keeps_its_scope_when_the_venue_row_is_missing() {
+    let mut flat = store(None);
+    flat.loaded.as_mut().unwrap().orders = false;
+    let request: OpeningRequest = serde_json::from_value(json!({
+        "account": "main", "symbol": SYMBOL, "policy": {},
+        "candidate": { "side": "buy", "legs": [{ "price": 60_000.0, "nativeSize": 0.1, "marketFilled": true }] },
+        "gateMode": "refuse", "now": NOW,
+        "inProgressOrders": [amending_stop_row()],
+        "stopTerms": amending_stop_terms(),
+    }))
+    .unwrap();
+    let request = OpeningRequest {
+        policy: enforced(false),
+        ..request
+    };
+    // a position stop with no position covers nothing: the opening has no stop
+    let wire = opening_wire(&flat, &request);
+    assert!(!sends(&wire), "{wire}");
+}

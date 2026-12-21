@@ -59,6 +59,27 @@ fn null_as_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// The host's safe-cex order rows. The engine reads `extra.stopScope` only from its own frames,
+/// so it is restored here: a position stop with no position must not read as a standalone one.
+fn host_rows<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<engine::Order>, D::Error> {
+    let rows = Vec::<Value>::deserialize(deserializer)?;
+    rows.into_iter()
+        .map(|row| {
+            let scope = match row.pointer("/extra/stopScope").and_then(Value::as_str) {
+                Some("position") => Some(engine::StopScope::Position),
+                Some("standalone") => Some(engine::StopScope::Standalone),
+                _ => None,
+            };
+            let mut order: engine::Order =
+                serde_json::from_value(row).map_err(serde::de::Error::custom)?;
+            if let Some(scope) = scope {
+                order.extra.get_or_insert_with(Default::default).stop_scope = Some(scope);
+            }
+            Ok(order)
+        })
+        .collect()
+}
+
 impl PolicyRecord {
     fn state(&self) -> AutoStopState {
         AutoStopState::new(
@@ -100,7 +121,7 @@ pub struct OpeningRequest {
     pub reservations: Option<Reservations>,
     /// The host's in-progress rows as TS mergeOrdersWithInProgress keeps them (its `creating`
     /// and `rest`): placements, cancels and amends the store may not show yet.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "host_rows")]
     pub in_progress_orders: Vec<engine::Order>,
 }
 
@@ -158,7 +179,7 @@ pub struct AutoStopRequest {
     #[serde(default)]
     pub reservations: Option<Reservations>,
     /// As [`OpeningRequest::in_progress_orders`].
-    #[serde(default)]
+    #[serde(default, deserialize_with = "host_rows")]
     pub in_progress_orders: Vec<engine::Order>,
 }
 

@@ -1188,11 +1188,10 @@ impl AutoStopState {
         side: PositionSide,
         now: f64,
     ) -> AutoStopOptions {
-        let owned: Vec<String> = orders
-            .iter()
-            .filter(|o| self.owns_auto_stop(o, orders, account, now))
-            .map(|o| o.id.clone())
-            .collect();
+        // TS: ownsStop asks of the stop the core passes, which may be a host row `orders` lacks
+        let state = self.clone();
+        let rows = orders.to_vec();
+        let owner = account.to_owned();
         // TS: isTraderBracketedEntry, asked of the entry the core passes, its legs folded in: a
         // stop the venue keeps on a child row (Bybit) is the entry's too
         let recorded = self.owned.clone();
@@ -1208,7 +1207,7 @@ impl AutoStopState {
                 .map(|o| o.id.clone()),
             liquidation_price: liquidation_price_of(positions, side),
             owns_stop: Some(HostFn(Rc::new(move |order: &Order| {
-                owned.contains(&order.id)
+                state.owns_auto_stop(order, &rows, &owner, now)
             }))),
             owns_entry_bracket: Some(HostFn(Rc::new(
                 move |entry: BracketEntry<'_>| match entry {
