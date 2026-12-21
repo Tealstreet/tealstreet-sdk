@@ -322,10 +322,11 @@ export const dispatchAcknowledgedOrders = async ({
       .every((part) => (part.outcome === 'notSent' || part.outcome === 'rejected') && part.orderIds.length === 0);
     try {
       if (allAccepted && onlyOpenings && openingParts.every((part) => part.orderIds.length === 1)) {
-        settleBatch({ ids: orderIds });
+        settleBatch({ ids: orderIds, results: rows });
       } else {
         // A shared reservation cannot map split receipts to original legs; retain it until venue evidence.
         settleBatch({
+          results: rows,
           error: Object.assign(
             new Error(
               noEffects ? 'Opening orders were not accepted' : 'Batch parts dispatched; inspect per-order results',

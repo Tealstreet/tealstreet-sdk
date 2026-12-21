@@ -428,7 +428,7 @@ export const asAutoStopSend = (order: PlaceOrderOpts): PlaceOrderOpts => {
  */
 const traderFullStopOf = (exchange: ExchangeLike, order: PlaceOrderOpts): TraderFullStop | undefined => {
   if (order.type !== OrderType.StopLoss || !(order.amount === 0 || order.close === true)) return undefined;
-  if (autoStopSends.has(order)) return undefined;
+  if (autoStopSends.has(order) || handingOver.has(order)) return undefined;
   const host = cliEnforcedRiskHost();
   if (!host?.autoStop?.takeFullSlot) return undefined;
   const account = host.accountOf(exchange);
@@ -544,9 +544,15 @@ export const admitCliOpeningOrders = (
     ...(slots.some((slot) => slot?.deferred) ? { beforeSend: admitDeferred } : {}),
     reserve: () => (outcome) => {
       settled = true;
-      for (const [index, slot] of slots.entries())
-        if (slot && !slot.deferred)
-          settle(slot, outcome, batch, batch ? idOfOrder(outcome.ids, orders.length, index) : outcome.ids);
+      for (const [index, slot] of slots.entries()) {
+        if (!slot || slot.deferred) continue;
+        // an acknowledged dispatch names each order's own receipt: its opening settles on that, as a single send
+        const own = outcome.results?.find((row) => row.index === index)?.parts.find((part) => part.kind === 'opening');
+        if (own && own.outcome === 'accepted') settle(slot, { ids: own.orderIds }, false);
+        else if (own && (own.outcome === 'notSent' || own.outcome === 'rejected'))
+          settle(slot, { error: { outcome: own.outcome } }, false);
+        else settle(slot, outcome, batch, batch ? idOfOrder(outcome.ids, orders.length, index) : outcome.ids);
+      }
     },
   };
 };
@@ -647,40 +653,65 @@ const installed = new WeakSet<object>();
 const sendTraderFullStop = async <T>(
   exchange: ExchangeLike,
   stop: TraderFullStop,
+  order: PlaceOrderOpts,
   send: () => Promise<T>,
 ): Promise<T> => {
   const taken = takeFullSlot(exchange, stop);
+  // a venue whose placeOrder sends through its own placeOrders hands this order over once
+  handingOver.add(order);
   try {
-    return await send();
+    const ids = await send();
+    settleFullSlot(exchange, taken, true);
+    return ids;
   } catch (error) {
-    if (!mayHaveTakenEffect(error)) restoreFullSlot(exchange, taken);
+    settleFullSlot(exchange, taken, mayHaveTakenEffect(error));
     throw error;
+  } finally {
+    handingOver.delete(order);
   }
 };
 
+/** Trader stops whose hand-off is in progress: a nested send of the same order is not another hand-off. */
+const handingOver = new WeakSet<PlaceOrderOpts>();
+
+/**
+ * Each side's hand-offs still in flight. The slot goes back to Auto SL only once every overlapping trader stop on the
+ * side was refused for sure, with every id any of them took: one that may have been placed keeps it theirs.
+ */
+interface SlotHandoff {
+  readonly ids: Set<string>;
+  open: number;
+  kept: boolean;
+}
+const slotHandoffs = new Map<string, SlotHandoff>();
+
 interface TakenSlot {
   readonly stop: TraderFullStop;
-  readonly ids: readonly string[];
-  readonly generation: number;
+  readonly key: string;
 }
 
-/** Each side's hand-offs, counted: a refused stop hands the slot back only if no later stop took it since. */
-const slotGenerations = new Map<string, number>();
-const slotKey = ({ account, symbol, side }: TraderFullStop) => JSON.stringify([account, symbol, side]);
-
-/** The slot is the trader's from now on: the ids taken from Auto SL. Throws the refusal when it may not be. */
+/** The slot is the trader's from now on. Throws the refusal when it may not be. */
 const takeFullSlot = (exchange: ExchangeLike, stop: TraderFullStop): TakenSlot => {
   const handoff = cliEnforcedRiskHost()?.autoStop?.takeFullSlot?.(exchange, stop.account, stop.symbol, stop.side);
   if (handoff && 'refused' in handoff) return refuse(handoff.refused);
-  const generation = (slotGenerations.get(slotKey(stop)) ?? 0) + 1;
-  slotGenerations.set(slotKey(stop), generation);
-  return { stop, ids: handoff?.taken ?? [], generation };
+  const key = JSON.stringify([stop.account, stop.symbol, stop.side]);
+  const state = slotHandoffs.get(key) ?? { ids: new Set<string>(), open: 0, kept: false };
+  for (const id of handoff?.taken ?? []) state.ids.add(id);
+  state.open++;
+  slotHandoffs.set(key, state);
+  return { stop, key };
 };
 
-const restoreFullSlot = (exchange: ExchangeLike, { stop, ids, generation }: TakenSlot) => {
-  // a later trader stop on the side took the slot since: it is theirs, whatever happened to this one
-  if (ids.length === 0 || slotGenerations.get(slotKey(stop)) !== generation) return;
-  cliEnforcedRiskHost()?.autoStop?.restoreFullSlot?.(exchange, stop.account, ids);
+/** One hand-off settled: `placed` unless its send was refused for sure. */
+const settleFullSlot = (exchange: ExchangeLike, { stop, key }: TakenSlot, placed: boolean) => {
+  const state = slotHandoffs.get(key);
+  if (!state) return;
+  state.open--;
+  if (placed) state.kept = true;
+  if (state.open > 0) return;
+  slotHandoffs.delete(key);
+  if (!state.kept && state.ids.size > 0)
+    cliEnforcedRiskHost()?.autoStop?.restoreFullSlot?.(exchange, stop.account, [...state.ids]);
 };
 
 /**
@@ -698,7 +729,8 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
       const prepared = pendingSends.get(opts);
       pendingSends.delete(opts);
       const traderFullStop = traderFullStopOf(exchange, opts);
-      if (traderFullStop) return sendTraderFullStop(exchange, traderFullStop, () => placeOrder.call(exchange, opts));
+      if (traderFullStop)
+        return sendTraderFullStop(exchange, traderFullStop, opts, () => placeOrder.call(exchange, opts));
       const { order, pending } = await resolvePending(exchange, opts, prepared);
       try {
         const ids = await placeOrder.call(exchange, order);
@@ -714,9 +746,8 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
       const sends: PlaceOrderOpts[] = [];
       const pending: { readonly found: PendingSend; readonly index: number }[] = [];
       const taken: TakenSlot[] = [];
-      // nothing went: the trader's stops' slots go back to Auto SL
-      const handBack = () => {
-        for (const slot of taken) restoreFullSlot(exchange, slot);
+      const settleTaken = (placed: boolean) => {
+        for (const slot of taken) settleFullSlot(exchange, slot, placed);
       };
       try {
         for (const opt of opts) {
@@ -732,7 +763,7 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
           if (stop) taken.push(takeFullSlot(exchange, stop));
         }
       } catch (error) {
-        handBack();
+        settleTaken(false);
         // the batch will not go: what it admitted holds nothing, and the rest are never sent
         for (const { found } of pending) for (const sendId of found.sendIds) releaseCliSend(found.account!, sendId);
         // the legs after the refusal were reserved when prepared and will never reach the venue
@@ -741,11 +772,12 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
       }
       try {
         const ids = await placeOrders.call(exchange, sends);
+        settleTaken(true);
         for (const { found, index } of pending) settle(found, { ids }, true, idOfOrder(ids, sends.length, index));
         return ids;
       } catch (error) {
+        settleTaken(mayHaveTakenEffect(error));
         for (const { found } of pending) settle(found, { error }, true);
-        if (!mayHaveTakenEffect(error)) handBack();
         throw error;
       }
     };

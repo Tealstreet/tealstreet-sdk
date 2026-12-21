@@ -16,6 +16,7 @@ import type { StoreData } from '@tealstreet/safe-cex/src/generated/StoreData';
 import type { CommandOutcome } from '@tealstreet/safe-cex/src/commandOutcome';
 
 import type {
+  BatchOrderResult,
   ClosePositionResult,
   HistoricalPosition,
   OpeningOrderSizing,
@@ -123,7 +124,17 @@ export interface HostOpeningAdmission {
   readonly beforeSend?: (
     legs: readonly HostOpeningLeg[],
   ) => Promise<void | readonly (HostAdmittedOpening | undefined)[]>;
-  readonly reserve: () => (outcome: { readonly ids?: readonly string[]; readonly error?: unknown }) => void;
+  readonly reserve: () => (outcome: HostAdmissionOutcome) => void;
+}
+
+/**
+ * What the call's sends answered. `results`, from an acknowledged dispatch, is every original order's own receipt, so
+ * a host can settle each admitted opening on its part even where the shared `ids`/`error` cannot be mapped.
+ */
+export interface HostAdmissionOutcome {
+  readonly ids?: readonly string[];
+  readonly error?: unknown;
+  readonly results?: readonly BatchOrderResult[];
 }
 
 /** One opening part as the body split it: `index` is its order's place in the call. */

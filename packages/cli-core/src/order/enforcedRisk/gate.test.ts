@@ -677,6 +677,38 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
     expect(noteOwnEntry.mock.calls.map((call) => call[2].entryIds)).toEqual([[], []]);
   });
 
+  // review of a3c5ad6d (Codex 3): a mixed script batch settles each opening on its own receipt
+  it("settles each admitted opening of a script batch on its own part's receipt", () => {
+    const noteOwnEntry = vi.fn();
+    autoStopWith({ noteOwnEntry, active: vi.fn(() => false) });
+    const opening = admitting(1, { stopLoss: 59_000, autoStopLeg: { trigger: 59_000, restless: false } });
+    // as the crate: a reduce-only order is not governed (R3)
+    admit = (input) => ((input.order as { reduceOnly?: boolean }).reduceOnly ? { kind: 'ungoverned' } : opening(input));
+    const entry = { ...marketBuy(1), type: OrderType.Limit, price: 59_500 };
+    const close = marketBuy(1, { side: OrderSide.Sell, reduceOnly: true });
+    const admission = admitCliOpeningOrders(exchangeWith(), [close, entry, entry])!;
+    admission.reserve()({
+      error: Object.assign(new Error('Batch parts dispatched'), { outcome: 'unknown' }),
+      results: [
+        { index: 0, parts: [{ kind: 'closing', amount: 1, outcome: 'accepted', orderIds: ['close-1'] }] },
+        { index: 1, parts: [{ kind: 'opening', amount: 1, outcome: 'accepted', orderIds: ['entry-1'] }] },
+        { index: 2, parts: [{ kind: 'opening', amount: 1, outcome: 'notSent', orderIds: [] }] },
+      ],
+    });
+    expect(noteOwnEntry.mock.calls.map((call) => [call[2].entryIds, call[2].mayBePlaced])).toEqual([
+      [['entry-1'], true],
+      [[], false],
+    ]);
+    // the placed one is answered with its id, the refused one released
+    const steps = calls
+      .filter((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op !== 'absorbFills')
+      .map((c) => {
+        const step = c.input.op as { op: string; ack?: { venueOrderIds?: string[] } };
+        return step.op === 'acknowledgeSend' ? ['acknowledgeSend', step.ack?.venueOrderIds] : [step.op];
+      });
+    expect(steps).toEqual([['acknowledgeSend', ['entry-1']], ['releaseNotSent']]);
+  });
+
   // S8/A3: web createStopLossOrder's hand-off of the side's one Full slot
   describe("the trader's size-less stop", () => {
     const bybit = (placeOrder: ExchangeLike['placeOrder']) =>
@@ -810,6 +842,45 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
       takeFullSlot.mockReturnValue({ refused: 'Not sent. A resting order carries auto stop loss’s stop.' } as never);
       await expect(exchange.placeOrder!({ ...fullStop })).rejects.toThrow(EnforcedRiskRefusalError);
       expect(placeOrder).toHaveBeenCalledTimes(1);
+    });
+
+    // review of a3c5ad6d (Codex 1): the Rust exchange's placeOrder sends through its own placeOrders
+    it('hands the slot over once for a placement that goes through placeOrders, and back when it is refused', async () => {
+      const takeFullSlot = vi.fn(() => ({ taken: ['auto-1'] }));
+      const restoreFullSlot = vi.fn();
+      autoStopWith({ takeFullSlot, restoreFullSlot });
+      const exchange = bybit(vi.fn());
+      exchange.placeOrders = vi.fn(async () => {
+        throw Object.assign(new Error('rejected'), { outcome: 'rejected' });
+      });
+      exchange.placeOrder = function (this: ExchangeLike, order: PlaceOrderOpts) {
+        return this.placeOrders!([order]);
+      };
+      installCliEnforcedRiskSettlement(exchange);
+      await expect(exchange.placeOrder!({ ...fullStop })).rejects.toThrow('rejected');
+      expect(takeFullSlot).toHaveBeenCalledTimes(1);
+      expect(restoreFullSlot).toHaveBeenCalledWith(exchange, ACCOUNT, ['auto-1']);
+    });
+
+    it('hands the slot back once every overlapping stop on the side was refused, with every id they took', async () => {
+      const takeFullSlot = vi
+        .fn()
+        .mockReturnValueOnce({ taken: ['auto-1'] })
+        .mockReturnValueOnce({ taken: [] });
+      const restoreFullSlot = vi.fn();
+      autoStopWith({ takeFullSlot, restoreFullSlot });
+      const rejects: ((error: unknown) => void)[] = [];
+      const exchange = bybit(vi.fn(() => new Promise((_resolve, reject) => rejects.push(reject))));
+      installCliEnforcedRiskSettlement(exchange);
+      const first = exchange.placeOrder!({ ...fullStop });
+      const second = exchange.placeOrder!({ ...fullStop, price: 59_500, triggerPrice: 59_500 });
+      const rejected = Object.assign(new Error('rejected'), { outcome: 'rejected' });
+      rejects[0](rejected);
+      await expect(first).rejects.toThrow('rejected');
+      expect(restoreFullSlot).not.toHaveBeenCalled();
+      rejects[1](rejected);
+      await expect(second).rejects.toThrow('rejected');
+      expect(restoreFullSlot).toHaveBeenCalledWith(exchange, ACCOUNT, ['auto-1']);
     });
 
     // review of a3c5ad6d (Claude 1): Auto SL's own whole-position stop is never the trader's

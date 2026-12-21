@@ -254,7 +254,9 @@ describe('acknowledged program dispatch', () => {
     expect(f.sent).toEqual([[close()]]);
     expect(result.results?.[0].parts[0]).toMatchObject({ outcome: 'notSent', error: 'Shared fold refused' });
     expect(result.results?.[1].parts[0].outcome).toBe('accepted');
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: expect.objectContaining({ outcome: 'unknown' }) }),
+    );
   });
 
   it('settles an existing admission for an all-closing batch without awaiting its hook', async () => {
@@ -269,7 +271,9 @@ describe('acknowledged program dispatch', () => {
     expect(result.results?.[0].parts[0]).toEqual(part('closing', 2, 'accepted', ['venue-1']));
     expect(beforeSend).not.toHaveBeenCalled();
     expect(reserve).toHaveBeenCalledOnce();
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: expect.objectContaining({ outcome: 'unknown' }) }),
+    );
   });
 
   it.each([
@@ -283,15 +287,19 @@ describe('acknowledged program dispatch', () => {
     const result = await f.adapter.placeOrders([limit(), limit(3)], 'main');
     expect(result.results?.[0].parts[0].outcome).toBe(a.length ? 'accepted' : 'unknown');
     expect(result.results?.[1].parts[0]).toEqual(part('opening', 3, 'accepted', b));
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: expect.objectContaining({ outcome: 'unknown' }) }),
+    );
   });
 
   it('settles a shared reservation with proven one-ID-per-original-opening receipts', async () => {
     const settle = vi.fn();
     const f = fixture();
     f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => settle, beforeSend: async () => {} });
-    await f.adapter.placeOrders([limit(), limit(3)], 'main');
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ ids: ['venue-1', 'venue-2'] });
+    const result = await f.adapter.placeOrders([limit(), limit(3)], 'main');
+    expect(settle).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ids: ['venue-1', 'venue-2'] }));
+    // each original order's own receipt travels with the shared answer
+    expect(settle.mock.calls[0][0].results).toEqual(result.results);
   });
 
   it('keeps an empty individual native receipt unknown and retains its reservation', async () => {
@@ -304,7 +312,9 @@ describe('acknowledged program dispatch', () => {
       orderIds: [],
       error: 'No order receipt returned; order may still be open',
     });
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: expect.objectContaining({ outcome: 'unknown' }) }),
+    );
   });
 
   it('a synchronous existing admission refusal cannot hold a mixed close or a flip close', async () => {
@@ -452,7 +462,9 @@ describe('acknowledged program dispatch', () => {
     ack.resolve();
     await Promise.resolve();
     expect(f.sent).toEqual([[close()]]);
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'notSent' }) });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: expect.objectContaining({ outcome: 'notSent' }) }),
+    );
     expect(vi.getTimerCount()).toBe(0);
   });
 
