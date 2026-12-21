@@ -2130,6 +2130,49 @@ describe('Auto SL freeze held by a run after the queue dropped it (review of #43
   });
 });
 
+describe('Auto SL write base after a late answer (review of #4355 at b73a3a56)', () => {
+  it("sends a follow-up on the read's newer counter when another device wrote another side", async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
+    persistFrozen = (change, base) => {
+      persisted.push(change);
+      persistedBases.push(base);
+      const next = deferred<FrozenWriteOutcome | 'refused'>();
+      writes.push(next);
+      return next.promise;
+    };
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(250));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = undefined;
+    persistFrozen = persistOnServer;
+    // the write lands at 1; another device writes another side (2), and a read at 2 lands before the late answer
+    const answer = serverWrite({ main: { BTCUSDT: { long: record(300) } } }, 0);
+    storedFrozen = { ...(storedFrozen as object), other: { ETHUSDT: { long: record(999) } } };
+    frozenCounter++;
+    landRead();
+    holdReads = true;
+    writes[0].resolve(answer);
+    await vi.advanceTimersByTimeAsync(0);
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(persistedBases.at(-1)).toBe(2);
+    expect(storedFrozen).toEqual({
+      main: { BTCUSDT: { long: record(250) } },
+      other: { ETHUSDT: { long: record(999) } },
+    });
+  });
+});
+
 describe('Auto SL replaced account instance (review of #4355, S5)', () => {
   it("never sends or overlays the old instance's freeze on the replacement", async () => {
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));

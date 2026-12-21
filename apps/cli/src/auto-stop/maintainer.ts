@@ -663,16 +663,20 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   let frozenReadBarrier: number | undefined;
 
   /**
-   * The base a write names: the newer, by request number, of the installed read's counter and this process's last
-   * taken write's. A read sent before that write landed never rewinds it, so a follow-up behind it lands.
+   * The base a write names: the higher of the installed read's counter and this process's last taken write's, until
+   * the read after that write is installed. A read sent before the write landed never rewinds it, and a late answer
+   * never names a counter a read already passed; every change is checked against the read first (`movedSince`).
    */
   const frozenBase = (): number => {
-    if (lastFrozenWrite && lastFrozenWrite.seq >= env.settingsReadSeq()) return lastFrozenWrite.frozenRevision;
+    let installed = 0;
     try {
-      return env.readSettings()?.frozenRevision ?? 0;
+      installed = env.readSettings()?.frozenRevision ?? 0;
     } catch {
-      return 0;
+      installed = 0;
     }
+    if (lastFrozenWrite && lastFrozenWrite.seq >= env.settingsReadSeq())
+      return Math.max(installed, lastFrozenWrite.frozenRevision);
+    return installed;
   };
 
   /** The installed read's frozen record and counter, or undefined when it cannot be read. */
