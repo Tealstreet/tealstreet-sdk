@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
     let resident_limits = ResidentLimits::from_env()?;
     let host_notify = safe_cex_exchange_server::host_notify::Config::from_env()?;
+    let event_link = safe_cex_exchange_server::event_link::Config::from_env(host_notify.as_ref())?;
     // A malformed proxy or tunnel override refuses here, not on the first account.
     let bases = safe_cex_native::resolve::route_bases()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -34,6 +35,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .with_router_lease(config.router_lease.clone())
                 .with_host_notify(host_notifier),
         );
+        let _event_link = event_link.map(|event_link| {
+            Log::info(&format!("event link on: {event_link:?}"));
+            safe_cex_exchange_server::event_link::EventLink::start(event_link, registry.clone())
+        });
         let app = Arc::new(App {
             registry,
             metrics: Arc::new(Metrics::default()),

@@ -20,7 +20,7 @@ end-to-end walkthrough that ties them together.
 | Goal                                                         | Why pairing helps                                                                                                           |
 | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
 | Keep account WebSockets streaming on a dedicated machine     | Standalone is always-on; browser tabs can suspend, refresh, or close without dropping exchange connections.                 |
-| Leave hooks alive across browser sessions                    | Hooks live inside the standalone listener (see [Hooks & webhooks](./hooks-and-webhooks.md)). The web app doesn't host them. |
+| Leave hooks alive across browser sessions                    | Hooks live inside the standalone listener (see [Local hooks](./hooks-and-webhooks.md)). The web app doesn't host them. |
 | Survive browser backgrounding / tab suspension               | Backgrounded tabs throttle timers and may close sockets. A paired standalone keeps running regardless of what the tab does. |
 | Quick-fire trades from a phone but execute from a real shell | The phone web tab gets the touch UI; the desktop standalone gets the real terminal, full keyboard, and proper logs.         |
 | Run the recorder, watch modes, or chart panels               | All of those are standalone-only (see [Web CLI vs standalone](../reference/web-cli.md)).                                    |
@@ -82,12 +82,12 @@ connect and after every mutation. Hooks are managed from the REPL only
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | Socket closes with code **4001**               | `clientId` was revoked, or you denied the approval prompt.                                        | At the standalone REPL: `clients` to inspect, re-approve on next attempt. See [Trusted clients](./trusted-clients.md). |
 | `cmd:exec` returns an error frame              | `listener.remoteExec` is `false`.                                                                 | Edit `~/.tealstreet/config.json` → `listener.remoteExec = true`. Read fresh on every call, no restart needed.          |
-| Webhook fires return HTTP **423**              | Same kill switch — `listener.remoteExec` gates HTTP too.                                          | Same fix. See [Hooks & webhooks](./hooks-and-webhooks.md#http-fire-shape) for the status table.                        |
+| Local hook requests return HTTP **423**              | Same kill switch — `listener.remoteExec` gates HTTP too.                                          | Same fix. See [Local hooks](./hooks-and-webhooks.md#http-fire-shape) for the status table.                        |
 | WS upgrade refused / HTTP **503**              | `listener.enabled` is `false`, or the standalone isn't running.                                   | Start the CLI; if it's already running, flip `listener.enabled` back to `true` in `config.json`.                       |
 | Web prints "different CLI" warning             | The standalone's `listenerId` changed — different machine or wiped `~/.tealstreet/listener.json`. | Approve the new pairing, or restore the old `listener.json` if you wiped it by accident.                               |
 | Web stops reconnecting after a long disconnect | Web caps backoff at 60 s. Standalone prints a refresh hint after 75 s of no clients.              | Refresh the web tab.                                                                                                   |
 
 For the listener server itself (HTTP routes, kill switches, file paths),
 see [Listener](./listener.md). For revoking trust after pairing, see
-[Trusted clients](./trusted-clients.md). For the HTTP webhook variant of
-`cmd:exec`, see [Hooks & webhooks](./hooks-and-webhooks.md).
+[Trusted clients](./trusted-clients.md). For running a registered command
+through the listener's HTTP endpoint, see [Local hooks](./hooks-and-webhooks.md).

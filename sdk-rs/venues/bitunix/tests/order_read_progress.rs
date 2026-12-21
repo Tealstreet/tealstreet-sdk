@@ -620,7 +620,9 @@ fn overlap_coverage_overflow_holds_only_its_endpoint_and_emits_one_diagnostic() 
                 let row = if malformed {
                     format!(r#"{{"orderId":"bad-{n}","qty":{{}}}}"#)
                 } else {
-                    format!(r#"{{"event":"CLOSE","symbol":"BTCUSDT","orderId":"closed-{n}"}}"#)
+                    format!(
+                        r#"{{"event":"CLOSE","symbol":"BTCUSDT","orderId":"closed-{n}","status":"CANCELED"}}"#
+                    )
                 };
                 ws(
                     &mut e,
@@ -789,7 +791,7 @@ fn initial_newer_coverage_overflow_never_claims_complete_snapshot_authority() {
             }
             for n in 0..4097 {
                 let row = format!(
-                    r#"{{"event":"CLOSE","symbol":"BTCUSDT","orderId":"initial-closed-{n}"}}"#
+                    r#"{{"event":"CLOSE","symbol":"BTCUSDT","orderId":"initial-closed-{n}","status":"CANCELED"}}"#
                 );
                 ws(
                     &mut e,

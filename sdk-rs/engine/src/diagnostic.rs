@@ -1,4 +1,4 @@
-//! Native diagnostic text shared by journal, formatting and telemetry sinks.
+//! Diagnostic text shared by journal, formatting and telemetry sinks.
 use serde::Deserialize;
 /// Key names whose value is a credential, whatever follows them.
 const SENSITIVE_KEYS: &[&str] = &[
@@ -191,8 +191,9 @@ fn redact_named(text: &str) -> String {
     out
 }
 
-/// Scrubs diagnostic text; the captured authentication subject is separate.
-fn scrub_text(text: &str) -> String {
+/// Scrubs plain diagnostic text without parsing it as JSON, the smaller path
+/// for wasm callers; the captured authentication subject is separate.
+pub fn scrub_text(text: &str) -> String {
     if text.contains("PRIVATE KEY-----") {
         return "[redacted private key]".into();
     }

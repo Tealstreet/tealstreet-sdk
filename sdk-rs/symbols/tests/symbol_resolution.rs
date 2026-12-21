@@ -1,8 +1,8 @@
 //! Runs the shared symbol-resolution fixture (TEAL-569). The TS parity copy runs the
 //! same file in `packages/safe-cex/src/utils/symbolResolver.test.ts`.
 use safe_cex_symbols::{
-    MarketFacts, MatchStep, VENUES, base_quote, from_binance, resolve_market, to_binance,
-    tradingview_symbol,
+    MarketFacts, MatchStep, ResolveRefusal, VENUES, base_quote, from_binance, resolve_market,
+    to_binance, tradingview_symbol,
 };
 use serde_json::Value;
 
@@ -12,7 +12,11 @@ fn fixture() -> Value {
 
 fn exchange(row: &Value) -> &str {
     let venue = row["exchange"].as_str().unwrap();
-    assert!(VENUES.contains(&venue), "{row}");
+    // A `refused` row names an unknown exchange on purpose.
+    assert!(
+        VENUES.contains(&venue) != (row["refused"] == "unknownExchange"),
+        "{row}"
+    );
     venue
 }
 
@@ -82,12 +86,26 @@ fn resolve() {
     for row in rows(&fixture, "resolve") {
         let set = &fixture["marketSets"][row["markets"].as_str().unwrap()];
         let markets: Vec<MarketFacts<'_>> = set.as_array().unwrap().iter().map(facts).collect();
-        let actual = resolve_market(
-            row["input"].as_str().unwrap(),
-            exchange(row),
-            &markets,
-            row["defaultQuote"].as_str(),
+        let input = row["input"].as_str().unwrap();
+        let result = resolve_market(input, exchange(row), &markets, row["defaultQuote"].as_str());
+        let refused = result.as_ref().err().map(|refusal| match refusal {
+            ResolveRefusal::UnknownExchange { exchange } => {
+                assert_eq!(exchange, row["exchange"].as_str().unwrap(), "{row}");
+                "unknownExchange"
+            }
+            ResolveRefusal::NoMatch { input: named } => {
+                assert_eq!(named, input, "{row}");
+                "noMatch"
+            }
+        });
+        assert_eq!(
+            refused,
+            row["refused"]
+                .as_str()
+                .or(row["symbol"].is_null().then_some("noMatch")),
+            "{row}"
         );
+        let actual = result.ok();
         let symbol = actual.map(|r| markets[r.index].symbol);
         assert_eq!(symbol, row["symbol"].as_str(), "{row}");
         if let Some(id) = row["id"].as_str() {

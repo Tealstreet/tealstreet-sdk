@@ -755,6 +755,7 @@ impl Kucoin {
             sl_trigger_type: sl_trigger,
             client_order_id: None,
             close: parent.close,
+            attached_stop_scope: None,
         };
         preflight_native(std::slice::from_ref(&opts), stop_limit)?;
         Ok((parent.clone(), opts))

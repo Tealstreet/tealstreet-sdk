@@ -181,7 +181,7 @@ fn ready_identity_timers(
     vault: Option<String>,
     policy: safe_cex_engine::PublicFeedPolicy,
     hip3: Hip3<'_>,
-    builder_fee_exempt: bool,
+    skip_builder_fee: bool,
 ) -> (
     Engine<Hyperliquid>,
     SocketId,
@@ -200,7 +200,7 @@ fn ready_identity_timers(
         application_id: Some("0x14791697260e4c9a71f18484c9f997b308e59325".into()),
         builder,
         vault,
-        builder_fee_exempt,
+        skip_builder_fee,
         ..Options::default()
     }));
     e.set_signer(Some(signer)).unwrap();
@@ -233,7 +233,7 @@ fn ready_identity_timers(
                         continue;
                     }
                     assert!(
-                        !(builder_fee_exempt && kind(&r) == "maxBuilderFee"),
+                        !(skip_builder_fee && kind(&r) == "maxBuilderFee"),
                         "a builder-fee exempt account read its approval"
                     );
                     let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.into(),"metaAndAssetCtxs"=>META.to_owned(),"perpDexs"=>if hip{r#"[null,{"name":"xyz"}]"#.into()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),other=>panic!("unexpected read {other}")};

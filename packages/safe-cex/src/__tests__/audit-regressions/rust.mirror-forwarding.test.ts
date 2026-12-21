@@ -153,6 +153,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   routeAlgoOp: 'mirror',
   refreshAccountSettings: 'worker',
   refreshAccountOrders: 'worker',
+  requestOrdersRead: 'worker',
   ingestSourceFrame: 'mirror',
   setWorkerOwner: 'mirror',
   rememberSeenEndsFor: 'mirror',

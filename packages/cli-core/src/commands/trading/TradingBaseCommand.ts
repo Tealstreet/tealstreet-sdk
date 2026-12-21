@@ -11,6 +11,14 @@ import { nativeCloseSize, prepareCliAmendPrice } from '../../order/prepareCliOrd
 import type { Market } from '@tealstreet/safe-cex/src/types';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { roundPercentageCloseSize } from '@tealstreet/script-api-core/src/order/orderPricing';
+import {
+  isPriceToken,
+  isUsdSizeToken,
+  looksLikeNonSymbolToken,
+  parseOrderSize,
+  parsePriceToken,
+  usdSizeAmount,
+} from '../../order/orderTokens';
 
 // Preserve MEXC's original native intent until shared preparation can validate it.
 const roundParsedSize = (
@@ -125,13 +133,13 @@ export abstract class TradingBaseCommand extends BaseCommand {
    */
   protected looksLikePrice(str: string | number): boolean {
     // Optional `$` prefix, optional +/- prefix, a number with an optional
-    // decimal part, and an optional trailing `%`.
+    // decimal part, and an optional trailing `%` (`orderTokens.ts`).
     //
     // The percent used to be a separate `\d+%` alternative, which accepted `1%`
     // and rejected `0.1%` — and `stop at 0.1%` is StopCommand's own first
     // documented example, so it threw "Price 0.1% does not look like a price".
     // Fractional percentages are the normal case for a tight stop.
-    return /^\$?[+-]?\d+(\.\d+)?%?$/.test(String(str));
+    return isPriceToken(String(str));
   }
 
   /**
@@ -141,16 +149,15 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * like `buy 100` fails loud rather than coercing).
    */
   protected looksLikeSize(str: string | number): boolean {
-    const s = String(str);
-    return /^\$\d+(\.\d+)?$/.test(s) || /^\d+(\.\d+)?\$$/.test(s);
+    return isUsdSizeToken(String(str));
   }
 
   /** Strip the leading or trailing `$` and parse the number. Caller
    *  must have already verified `looksLikeSize`. */
   protected parseUsdAmount(size: string): number {
-    if (size.startsWith('$')) return parseFloat(size.slice(1));
-    if (size.endsWith('$')) return parseFloat(size.slice(0, -1));
-    throw new Error(`Invalid USD size: ${size}`);
+    const amount = usdSizeAmount(size);
+    if (amount === undefined || !Number.isFinite(amount)) throw new Error(`Invalid USD size: ${size}`);
+    return amount;
   }
 
   /**
@@ -165,19 +172,17 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * Process a price argument - handles percentages and relative prices
    */
   protected processPrice(price: string, currentPrice: number): string {
-    // Strip leading $ if present
-    const cleanPrice = price.startsWith('$') ? price.slice(1) : price;
-
-    if (!this.looksLikePrice(price)) {
+    const parsed = parsePriceToken(price);
+    if (!parsed) {
       throw new Error(`Price ${price} does not look like a price`);
     }
-    if (cleanPrice.endsWith('%')) {
-      return this.convertPercentageToPrice(cleanPrice, currentPrice).toString();
+    if (parsed.kind === 'percent') {
+      return this.convertPercentageToPrice(parsed.text, currentPrice).toString();
     }
-    if (cleanPrice.startsWith('+') || cleanPrice.startsWith('-')) {
-      return String(add(currentPrice, parseFloat(cleanPrice)));
+    if (parsed.kind === 'offset') {
+      return String(add(currentPrice, parsed.amount));
     }
-    return cleanPrice;
+    return parsed.text;
   }
 
   /**
@@ -215,26 +220,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
     sizeFraction = 1,
     roundDown = false,
   ): number {
-    const trimmed = size.trim();
+    const parsed = parseOrderSize(size, { allowPercent: allowPercentage, defaultPercentScope });
+    if (!parsed.ok) throw new Error(parsed.message);
 
-    // Percent forms (only when allowed)
-    if (allowPercentage && /^[+-]?\d+(\.\d+)?(%|%bal|%pos)$/.test(trimmed)) {
-      let scope: 'position' | 'balance' = defaultPercentScope;
-      let pctStr = trimmed;
-      if (trimmed.endsWith('%bal')) {
-        scope = 'balance';
-        pctStr = trimmed.slice(0, -4);
-      } else if (trimmed.endsWith('%pos')) {
-        scope = 'position';
-        pctStr = trimmed.slice(0, -4);
-      } else {
-        pctStr = trimmed.slice(0, -1);
-      }
-      const pct = parseFloat(pctStr);
-      if (!Number.isFinite(pct) || pct <= 0) {
-        throw new Error(`Invalid percentage: ${size}`);
-      }
-
+    if (parsed.size.kind === 'percent') {
+      const { percent: pct, scope } = parsed.size;
       const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
       if (!market) {
         throw new Error(`Market data not found for symbol ${symbol}`);
@@ -285,11 +275,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
       return roundParsedSize(exchange, market, baseToNativeContracts(market, notional / conversionPrice), roundDown);
     }
 
-    if (this.looksLikeSize(trimmed)) {
-      return this.notionalToSize(exchange, symbol, this.parseUsdAmount(trimmed) * sizeFraction, price, roundDown);
-    }
-
-    throw new Error(`Invalid size "${size}". Use $1000, 1000$, or NN% (or NN%bal / NN%pos).`);
+    return this.notionalToSize(exchange, symbol, parsed.size.usd * sizeFraction, price, roundDown);
   }
 
   /**
@@ -409,18 +395,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * ("orderQty is required").
    */
   protected tokenLooksLikeNonSymbol(token: string): boolean {
-    if (typeof token !== 'string') return false;
-    const t = token.trim();
-    if (!t) return false;
-    // Size-shaped: $N, N$, N%, N%bal, N%pos.
-    if (this.looksLikeSize(t)) return true;
-    if (/^\d+(?:\.\d+)?(?:%|%bal|%pos)$/.test(t)) return true;
-    // Pure-numeric / signed numeric — e.g. price-shaped tokens that
-    // someone might accidentally pass into the trailing-symbol scan.
-    if (/^[+-]?\d+(?:\.\d+)?$/.test(t)) return true;
-    // Percent without a markers — `5%`, `-1.1%`.
-    if (/^[+-]?\d+(?:\.\d+)?%$/.test(t)) return true;
-    return false;
+    return typeof token === 'string' && looksLikeNonSymbolToken(token);
   }
 
   /**

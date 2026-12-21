@@ -116,6 +116,7 @@ fn limit(symbol: &str, side: OrderSide, amount: f64, price: f64) -> PlaceOrderOp
         max_slippage_pct: None,
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
+        attached_stop_scope: None,
     }
 }
 
@@ -4515,6 +4516,89 @@ fn margin_noop_with_native_failure_reasons_cannot_claim_success() {
 }
 
 #[test]
+fn leverage_risk_limit_refuses_both_sides_of_one_setting_write() {
+    use safe_cex_engine::write_plan::ElementResult;
+    use safe_cex_engine::{ErrorKind, Method, Notice, Outcome};
+
+    const MESSAGE: &str = "cannot set leverage [6600] gt maxLeverage [5000] by risk limit";
+    for (http_status, expected_outcome) in [(200, Outcome::Rejected), (503, Outcome::Unknown)] {
+        let mut h = ready();
+        let before = h.engine.store().setting("BTCUSDT");
+        let before_position = h.engine.store().positions()[0].leverage;
+        assert_eq!(
+            h.engine
+                .store()
+                .market("BTCUSDT")
+                .unwrap()
+                .limits
+                .leverage
+                .max,
+            100.0,
+        );
+        h.command(Command::SetLeverage {
+            command: 701,
+            symbol: "BTCUSDT".into(),
+            leverage: 66.0,
+            side: None,
+        });
+        let request = h.take("/v5/position/set-leverage");
+        assert_eq!(
+            body(&request),
+            r#"{"category":"linear","symbol":"BTCUSDT","buyLeverage":"66","sellLeverage":"66"}"#,
+        );
+        h.reply(
+            request.id,
+            http_status,
+            &format!(
+                r#"{{"retCode":110013,"retMsg":"{MESSAGE}","result":{{}},"retExtInfo":{{}}}}"#
+            ),
+        );
+
+        let error = h
+            .notices
+            .iter()
+            .find_map(|notice| match notice {
+                Notice::CommandFailed {
+                    command: 701,
+                    error,
+                } => Some(error),
+                _ => None,
+            })
+            .expect("the leverage change did not succeed");
+        assert_eq!(error.outcome, Some(expected_outcome));
+        let [element] = &error.elements.as_deref().expect("the setting journal")[..] else {
+            panic!("both rails belong to one setting element");
+        };
+        assert_eq!(element.element.index, 0);
+        if expected_outcome == Outcome::Rejected {
+            let ElementResult::NotSent { error: Some(row) } = &element.result else {
+                panic!("expected a refused setting, got {:?}", element.result);
+            };
+            for error in [error, &**row] {
+                assert_eq!(error.kind, Some(ErrorKind::Rejected));
+                assert_eq!(error.outcome, Some(Outcome::Rejected));
+                assert_eq!(error.venue_code.as_deref(), Some("110013"));
+                assert_eq!(error.venue_message.as_deref(), Some(MESSAGE));
+                assert_eq!(error.message, MESSAGE);
+                assert!(error.partial.is_none());
+            }
+        } else {
+            let ElementResult::Unknown { error: row } = &element.result else {
+                panic!("expected an uncertain setting, got {:?}", element.result);
+            };
+            assert_eq!(row.outcome, Some(Outcome::Unknown));
+        }
+        assert_eq!(h.engine.store().setting("BTCUSDT"), before);
+        assert_eq!(h.engine.store().positions()[0].leverage, before_position);
+        assert!(
+            h.requests
+                .iter()
+                .all(|request| request.method == Method::Get)
+        );
+    }
+}
+
+#[test]
 fn review_3014_margin_code_must_not_satisfy_leverage() {
     let mut h = ready();
     let before = h.engine.store().setting("BTCUSDT");
@@ -5513,4 +5597,56 @@ fn a_wallet_reply_keeps_its_own_send_time_when_a_follow_up_read_goes_out() {
             .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
     );
     assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+/// TEAL-933: an order update during the list after a reconnect drops that market from the list.
+#[test]
+fn a_list_refused_for_one_market_after_a_reconnect_is_read_again() {
+    const SUBSCRIBED: &str = r#"{"success":true,"ret_msg":"","op":"subscribe"}"#;
+    let mut h = ready();
+    let answer = |h: &mut Harness| {
+        while !h.requests.is_empty() {
+            let request = h.requests.remove(0);
+            let body = if request.url.contains("wallet-balance") {
+                WALLET
+            } else {
+                EMPTY_LIST
+            };
+            h.reply(request.id, 200, body);
+        }
+    };
+    h.message("/v5/private", SUBSCRIBED);
+    answer(&mut h);
+    let old = h.socket("/v5/private").unwrap();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    h.advance(2_000.);
+    answer(&mut h);
+    let socket = h.socket("/v5/private").unwrap();
+    assert_ne!(socket, old);
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"auth"}"#,
+    );
+    h.message("/v5/private", SUBSCRIBED);
+    assert!(h.has_request("/v5/order/realtime"));
+    h.message(
+        "/v5/private",
+        &order_frame("New", "0", "0.002", "EC_NoError"),
+    );
+    answer(&mut h);
+    assert!(h.engine.store().loaded().orders_stale);
+    for _ in 0..4 {
+        h.message(
+            "/v5/private",
+            r#"{"success":true,"ret_msg":"pong","op":"ping"}"#,
+        );
+        h.advance(5_000.);
+        answer(&mut h);
+    }
+    assert_eq!(h.socket("/v5/private"), Some(socket), "never reconnected");
+    assert!(!h.engine.store().loaded().orders_stale);
 }

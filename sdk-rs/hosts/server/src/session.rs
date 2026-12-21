@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 pub(crate) mod bounds;
 mod history_completeness;
 mod order_actions;
-mod order_frames;
+pub(crate) mod order_frames;
 mod settings;
 #[cfg(test)]
 use bounds::EARLY_TOPICS;
@@ -54,6 +54,8 @@ pub struct Identity {
     pub resumable: bool,
     /// The verified proxy token's `builderFeeExempt` claim; never from init fields.
     pub builder_fee_exempt: bool,
+    /// The verified proxy token's `blofinBrokerId` claim (TEAL-634); never from init fields.
+    pub blofin_broker_id: Option<String>,
 }
 
 /// One engine command waiting on its done notice.
@@ -79,6 +81,17 @@ struct Audit {
 struct Group {
     remaining: usize,
     failures: Vec<String>,
+    unknown_cause: Result<Option<String>, ()>,
+}
+
+impl Group {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            failures: Vec::new(),
+            unknown_cause: Ok(None),
+        }
+    }
 }
 
 /// One joined client of an account. Dropping its `ClientLink` (by aborting the
@@ -141,6 +154,7 @@ pub struct Session {
     taken_over: Arc<tokio::sync::Notify>,
     /// Marks this socket's builds builder-fee exempt while the session lives.
     _builder_fee_exempt: Option<crate::accounts::BuilderFeeExemptSocket>,
+    _blofin_broker: Option<crate::accounts::BlofinBrokerSocket>,
     /// Settings refusals already sent per account and registration, so backoff
     /// retries are quiet; cleared before an init proceeds to account obtain.
     refused: HashMap<String, RefusalNotifications>,
@@ -282,6 +296,11 @@ impl Session {
         let socket = registry.next_id();
         let builder_fee_exempt = (identity.builder_fee_exempt && identity.user.is_some())
             .then(|| crate::accounts::BuilderFeeExemptSocket::mark(&registry, socket));
+        let blofin_broker = identity
+            .user
+            .as_ref()
+            .and(identity.blofin_broker_id.clone())
+            .map(|id| crate::accounts::BlofinBrokerSocket::mark(&registry, socket, id));
         let (loaded, loaded_rx) = tokio::sync::mpsc::unbounded_channel();
         let (dropped, dropped_rx) = tokio::sync::mpsc::unbounded_channel();
         let (verified, verified_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -307,6 +326,7 @@ impl Session {
             rejoined_at: HashMap::new(),
             taken_over: Arc::new(tokio::sync::Notify::new()),
             _builder_fee_exempt: builder_fee_exempt,
+            _blofin_broker: blofin_broker,
             refused: HashMap::new(),
             early: HashMap::new(),
             early_journal: bounds::EarlyJournal::default(),
@@ -572,6 +592,7 @@ impl Session {
                     ) {
                         return Ok(());
                     }
+                    account.auto_stop_holders_changed();
                     if let Some(joined) = self.joined.get_mut(&completed.account_name)
                         && Arc::ptr_eq(&joined.account, &account)
                     {
@@ -650,7 +671,7 @@ impl Session {
                 }
                 Err(refusal) => {
                     if let Some(diagnostic) = &probe.diagnostic {
-                        diagnostic.refused(refusal);
+                        diagnostic.refused(refusal.clone());
                     }
                     self.drop_early(&completed.account_name);
                     out.send(if let Some(conflict) = refusal.settings {
@@ -871,7 +892,7 @@ impl Session {
         let permit = match self.registry.probe_permit(self.user(), &init) {
             Ok(permit) => permit,
             Err(refusal) => {
-                diagnostic.refused(refusal.at(RefusalStage::Permit));
+                diagnostic.refused(refusal.clone().at(RefusalStage::Permit));
                 self.handovers.forget(&init.account_name);
                 self.drop_early(&init.account_name);
                 self.refuse_handover(&init.account_name, refusal.at(RefusalStage::Permit));
@@ -1766,15 +1787,39 @@ impl Session {
             previous.retire_order_receipts();
             let account = joined.account.clone();
             if account.link.is_some() {
-                account.hold_registration(
+                let stood_down = account.note_auto_stop_stand_down(
+                    self.socket,
+                    &init.account_name,
+                    init.auto_stop_stands_down,
+                    requested_mode,
+                );
+                if account.hold_registration(
                     self.socket,
                     out.outbox(),
                     self.identity.token.clone(),
                     &init.account_name,
                     requested_mode,
-                );
+                ) == crate::accounts::HoldOutcome::Held
+                {
+                    account.auto_stop_holders_changed();
+                } else {
+                    // a refused re-init leaves the socket's existing hold counted as it was
+                    account.restore_auto_stop_stand_down(
+                        self.socket,
+                        &init.account_name,
+                        stood_down,
+                    );
+                }
             } else {
+                // a re-init may flip `autoStopStandsDown`: the resident re-reads it and answers
+                account.note_auto_stop_stand_down(
+                    self.socket,
+                    &init.account_name,
+                    init.auto_stop_stands_down,
+                    requested_mode,
+                );
                 account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
+                account.auto_stop_holders_changed();
             }
             previous.finish_registration(&out);
             if self
@@ -2896,12 +2941,7 @@ impl Session {
                 }
             }
         }
-        let group = (plans.len() > 1).then(|| {
-            Arc::new(Mutex::new(Group {
-                remaining: plans.len(),
-                failures: Vec::new(),
-            }))
-        });
+        let group = (plans.len() > 1).then(|| Arc::new(Mutex::new(Group::new(plans.len()))));
         for plan in plans {
             match plan {
                 Plan::Reply(result) => {
@@ -3548,6 +3588,13 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
                 group
                     .failures
                     .push(error["message"].as_str().unwrap_or("failed").to_owned());
+                if let Some(code) = crate::order_contract::unknown_cause(error) {
+                    match &group.unknown_cause {
+                        Ok(None) => group.unknown_cause = Ok(Some(code.to_owned())),
+                        Ok(Some(previous)) if previous != code => group.unknown_cause = Err(()),
+                        _ => {}
+                    }
+                }
             }
             if group.remaining > 0 {
                 return false;
@@ -3555,7 +3602,7 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             if group.failures.is_empty() {
                 Ok(Value::Null)
             } else {
-                Err(failure_detail(
+                let mut detail = failure_detail(
                     "Error",
                     &format!(
                         "{name} {} failed: {}",
@@ -3567,7 +3614,14 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
                         group.failures.join("; ")
                     ),
                     false,
-                ))
+                );
+                if matches!(pending.reply, methods::Reply::Action { .. })
+                    && let Ok(Some(code)) = &group.unknown_cause
+                {
+                    detail["outcome"] = "unknown".into();
+                    detail["causeCode"] = code.as_str().into();
+                }
+                Err(detail)
             }
         }
     };
@@ -4134,6 +4188,7 @@ mod tests {
                 resume_from: None,
                 resumable: false,
                 builder_fee_exempt: false,
+                blofin_broker_id: None,
             },
             out,
         );
@@ -4445,6 +4500,7 @@ mod tests {
             resume_from: None,
             resumable: true,
             builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let session = Session::new(
             registry.clone(),
@@ -4468,6 +4524,7 @@ mod tests {
             resume_from: None,
             resumable: false,
             builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let public = Session::new(registry.clone(), Arc::new(Metrics::default()), public, out);
         assert_eq!(
@@ -4485,6 +4542,7 @@ mod tests {
             resume_from: None,
             resumable: true,
             builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
@@ -4502,6 +4560,7 @@ mod tests {
                 resume_from: None,
                 resumable: false,
                 builder_fee_exempt: exempt,
+                blofin_broker_id: None,
             };
             Session::new(
                 registry.clone(),
@@ -4519,6 +4578,41 @@ mod tests {
         let socket = exempt.socket;
         drop(exempt);
         assert!(!registry.builder_fee_exempt(socket));
+    }
+
+    #[tokio::test]
+    async fn a_proxy_token_broker_id_marks_only_its_own_authenticated_session_while_it_lives() {
+        let registry = crate::accounts::tests::registry();
+        let session = |user: Option<&str>, broker: Option<&str>| {
+            let (out, _, _) = Out::channel(8);
+            let identity = Identity {
+                user: user.map(str::to_owned),
+                chat_handle: None,
+                token: user.map(|_| ("t".into(), u64::MAX)),
+                resume_from: None,
+                resumable: false,
+                builder_fee_exempt: false,
+                blofin_broker_id: broker.map(str::to_owned),
+            };
+            Session::new(
+                registry.clone(),
+                Arc::new(Metrics::default()),
+                identity,
+                out,
+            )
+        };
+        let routed = session(Some("u"), Some("SyntheticAffil02"));
+        let plain = session(Some("u"), None);
+        let public = session(None, Some("SyntheticAffil02"));
+        assert_eq!(
+            registry.blofin_broker_id(routed.socket).as_deref(),
+            Some("SyntheticAffil02")
+        );
+        assert_eq!(registry.blofin_broker_id(plain.socket), None);
+        assert_eq!(registry.blofin_broker_id(public.socket), None);
+        let socket = routed.socket;
+        drop(routed);
+        assert_eq!(registry.blofin_broker_id(socket), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -5429,6 +5523,7 @@ mod tests {
             resume_from: None,
             resumable: false,
             builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         Session::new(registry, Arc::new(Metrics::default()), identity, out)
     }
@@ -5671,6 +5766,7 @@ mod tests {
                     resume_from: Some("r1".into()),
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
@@ -5790,6 +5886,7 @@ mod tests {
                     resume_from: Some("r1".into()),
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry.clone(), Arc::new(Metrics::default()), identity, out);
@@ -5846,6 +5943,7 @@ mod tests {
             resume_from: None,
             resumable: true,
             builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let mut session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         session
@@ -5907,6 +6005,7 @@ mod tests {
             resume_from: Some("r1".into()),
             resumable: true,
             builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
@@ -6145,6 +6244,7 @@ mod tests {
                     resume_from: Some("r1".into()),
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
@@ -6207,6 +6307,7 @@ mod tests {
                     resume_from: Some(from.into()),
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let errors = |sent: &mut crate::out::Receiver| {
                     let mut count = 0;
@@ -6268,6 +6369,7 @@ mod tests {
                         resume_from: from.map(str::to_owned),
                         resumable: from.is_some(),
                         builder_fee_exempt: false,
+                        blofin_broker_id: None,
                     };
                     let mut session = Session::new(
                         registry.clone(),
@@ -6330,6 +6432,7 @@ mod tests {
                     resume_from: Some("r1".into()),
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session = Session::new(
                     registry.clone(),
@@ -6409,6 +6512,7 @@ mod tests {
                     resume_from: Some(owner),
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut next = Session::new(
                     registry.clone(),
@@ -6484,6 +6588,7 @@ mod tests {
                     resume_from: None,
                     resumable: false,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 let other = InitPayload {
@@ -6607,6 +6712,7 @@ mod tests {
             resume_from: None,
             resumable: false,
             builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let mut session = Session::new(
             crate::accounts::tests::registry(),
@@ -7201,6 +7307,25 @@ mod tests {
             sent.try_recv().unwrap();
             assert!(sent.try_recv().is_err(), "{event}");
         }
+    }
+
+    #[test]
+    fn a_mid_session_auth_expiry_keeps_the_classified_venue_reason() {
+        let (out, mut sent, _) = Out::channel(16);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let notice = json!({
+            "type":"event", "code":"auth.rejected", "level":"error",
+            "message":"Bybit rejected the API key (33004): Your api key has expired.",
+            "fields":{"kind":"authExpired", "venueCode":"33004", "venueMessage":"Your api key has expired."},
+        });
+
+        notice_to_msg(&out, "acct", &notice, &pending);
+
+        let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            frame["d"],
+            json!({"op":"engine-event", "accountName":"acct", "data":notice})
+        );
     }
 
     #[test]

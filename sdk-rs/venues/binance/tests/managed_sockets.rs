@@ -224,6 +224,171 @@ fn a_rejected_spot_user_data_subscription_retires_for_authentication_and_resubsc
     assert!(sent[0].contains("\"id\":\"tealstreet-user-data-11\""));
 }
 
+/// A spot account whose private WS API socket has just sent its subscription.
+fn spot_subscribing() -> (Harness, SocketId) {
+    let mut h = Harness::started(Options {
+        variant: Variant::Spot,
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    h.respond(
+        "/api/v3/exchangeInfo",
+        200,
+        r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","baseAssetPrecision":8,"quoteAssetPrecision":8,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.00001","minQty":"0.00001","maxQty":"9000"}]}]}"#,
+    );
+    h.respond("/api/v3/ticker/24hr", 200, r#"[{"symbol":"BTCUSDT","lastPrice":"100","bidPrice":"99","askPrice":"101","priceChangePercent":"2","volume":"10","quoteVolume":"1000"}]"#);
+    let private = h.socket("ws-api/v3").unwrap();
+    h.event(Event::WsOpened { socket: private });
+    (h, private)
+}
+
+fn subscription_errors(h: &Harness) -> Vec<String> {
+    h.errors
+        .iter()
+        .filter(|e| e.starts_with("Binance Spot user-data subscription"))
+        .cloned()
+        .collect()
+}
+
+const CLOCK_AHEAD: &str = r#""status":400,"error":{"code":-1021,"msg":"Timestamp for this request was 1000ms ahead of the server's time."}}"#;
+
+/// TEALSTREET-NEXT-EFC: the error said only "rejected", hiding Binance's cause.
+#[test]
+fn a_rejected_spot_user_data_subscription_reports_the_venue_cause() {
+    let rejected = |reply: &str| {
+        let (mut h, private) = spot_subscribing();
+        h.message("ws-api/v3", reply);
+        assert!(h.closed.contains(&private), "{reply} must still retire");
+        assert!(
+            !h.has_request("/api/v3/time"),
+            "{reply} is not a clock fault"
+        );
+        subscription_errors(&h)
+    };
+    assert_eq!(
+        rejected(
+            r#"{"id":"tealstreet-user-data-10","status":401,"error":{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}}"#
+        ),
+        [
+            "Binance Spot user-data subscription rejected: -2015 Invalid API-key, IP, or permissions for action."
+        ]
+    );
+    // The caller's IP identifies the account holder; never forward it.
+    assert_eq!(
+        rejected(
+            r#"{"id":"tealstreet-user-data-10","status":401,"error":{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action, request ip: 203.0.113.7"}}"#
+        ),
+        [
+            "Binance Spot user-data subscription rejected: -2015 Invalid API-key, IP, or permissions for action"
+        ]
+    );
+    assert_eq!(
+        rejected(r#"{"id":"tealstreet-user-data-10","status":503}"#),
+        ["Binance Spot user-data subscription rejected: status 503 without a Binance error"]
+    );
+    assert_eq!(
+        rejected(
+            r#"{"id":"tealstreet-user-data-10","status":200,"result":{"subscriptionId":"wrong"}}"#
+        ),
+        ["Binance Spot user-data subscription rejected: status 200 without a subscription id"]
+    );
+}
+
+/// A device waking from sleep signs with a drifted clock; one server-time read
+/// and one resubscribe on the same socket recover without an error.
+#[test]
+fn a_spot_subscription_clock_rejection_resyncs_server_time_and_retries_once() {
+    let (mut h, private) = spot_subscribing();
+    h.message(
+        "ws-api/v3",
+        &format!(r#"{{"id":"tealstreet-user-data-10",{CLOCK_AHEAD}"#),
+    );
+    assert!(h.closed.is_empty(), "{:?}", h.logs);
+    h.respond("/api/v3/time", 200, r#"{"serverTime":1700000000000}"#);
+    let sent = sent_on(&h, private);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent[1].contains("\"id\":\"tealstreet-user-data-11\""),
+        "{sent:?}"
+    );
+    assert!(
+        sent[1].contains("\"timestamp\":1700000000000,"),
+        "{}",
+        sent[1]
+    );
+    h.message(
+        "ws-api/v3",
+        r#"{"id":"tealstreet-user-data-11","status":200,"result":{"subscriptionId":0}}"#,
+    );
+    assert!(h.closed.is_empty());
+    assert!(subscription_errors(&h).is_empty(), "{:?}", h.errors);
+}
+
+#[test]
+fn a_repeated_spot_subscription_clock_rejection_retires_with_its_cause() {
+    let (mut h, private) = spot_subscribing();
+    h.message(
+        "ws-api/v3",
+        &format!(r#"{{"id":"tealstreet-user-data-10",{CLOCK_AHEAD}"#),
+    );
+    h.respond("/api/v3/time", 200, r#"{"serverTime":1700000000000}"#);
+    h.message(
+        "ws-api/v3",
+        &format!(r#"{{"id":"tealstreet-user-data-11",{CLOCK_AHEAD}"#),
+    );
+    assert!(h.closed.contains(&private));
+    assert!(!h.has_request("/api/v3/time"), "only one resync per socket");
+    assert_eq!(
+        subscription_errors(&h),
+        [
+            "Binance Spot user-data subscription rejected: -1021 Timestamp for this request was 1000ms ahead of the server's time."
+        ]
+    );
+}
+
+#[test]
+fn a_failed_spot_server_time_read_retires_with_the_clock_rejection() {
+    let (mut h, private) = spot_subscribing();
+    h.message(
+        "ws-api/v3",
+        &format!(r#"{{"id":"tealstreet-user-data-10",{CLOCK_AHEAD}"#),
+    );
+    h.respond("/api/v3/time", 200, r#"{"serverTime":"soon"}"#);
+    assert!(h.closed.contains(&private));
+    assert_eq!(
+        subscription_errors(&h),
+        [
+            "Binance Spot user-data subscription rejected: -1021 Timestamp for this request was 1000ms ahead of the server's time.; Binance server time was unreadable"
+        ]
+    );
+}
+
+/// The server-time failure text is Binance's or a proxy's, so it is scrubbed
+/// like the WebSocket refusal it extends.
+#[test]
+fn a_refused_spot_server_time_read_scrubs_its_failure_text() {
+    let (mut h, private) = spot_subscribing();
+    h.message(
+        "ws-api/v3",
+        &format!(r#"{{"id":"tealstreet-user-data-10",{CLOCK_AHEAD}"#),
+    );
+    h.respond(
+        "/api/v3/time",
+        502,
+        "upstream failed for https://api.binance.com/api/v3/time?signature=0f3a9c&apiKey=leaked",
+    );
+    assert!(h.closed.contains(&private));
+    let errors = subscription_errors(&h);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("https://api.binance.com/api/v3/time?[redacted]"),
+        "{errors:?}"
+    );
+    assert!(!errors[0].contains("leaked"), "{errors:?}");
+    assert!(!errors[0].contains("0f3a9c"), "{errors:?}");
+}
+
 #[test]
 fn public_data_only_streams_live_bid_and_ask() {
     let mut h = Harness::started(Options {

@@ -62,6 +62,7 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         delegated_order_frames_from_env()?;
+        resident_auto_stop_from_env()?;
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let number = |name: &str, default: usize| -> Result<usize, String> {
             var(name).map_or(Ok(default), |value| {
@@ -129,10 +130,32 @@ pub(crate) fn delegated_order_frames_from_env() -> Result<bool, String> {
 }
 
 fn parse_delegated_order_frames(value: Option<&str>) -> Result<bool, String> {
+    parse_switch("TEALSTREET_DELEGATED_ORDER_FRAMES", value)
+}
+
+/// TEAL-835: whether a DELEGATED resident may maintain Auto SL itself. Startup-only, like
+/// `TEALSTREET_DELEGATED_ORDER_FRAMES`; on by default (Sam, 2026-12-18), `0` turns it off. It is
+/// inert until TEAL-656 delivers a risk policy.
+pub(crate) fn resident_auto_stop_from_env() -> Result<bool, String> {
+    parse_resident_auto_stop(
+        std::env::var("TEALSTREET_RESIDENT_AUTO_STOP")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_resident_auto_stop(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None | Some("") => Ok(true),
+        value => parse_switch("TEALSTREET_RESIDENT_AUTO_STOP", value),
+    }
+}
+
+fn parse_switch(name: &str, value: Option<&str>) -> Result<bool, String> {
     match value {
         None | Some("" | "0") => Ok(false),
         Some("1") => Ok(true),
-        Some(_) => Err("TEALSTREET_DELEGATED_ORDER_FRAMES must be 0 or 1".into()),
+        Some(_) => Err(format!("{name} must be 0 or 1")),
     }
 }
 
@@ -147,7 +170,9 @@ fn release_label(value: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResidentLimits, parse_delegated_order_frames, release_label};
+    use super::{
+        ResidentLimits, parse_delegated_order_frames, parse_resident_auto_stop, release_label,
+    };
 
     #[test]
     fn resident_limits_use_defaults_or_strict_positive_overrides() {
@@ -195,6 +220,25 @@ mod tests {
         }
         for value in ["true", "false", "on", "off", " 1", "1 ", "2"] {
             assert!(parse_delegated_order_frames(Some(value)).is_err());
+        }
+    }
+
+    #[test]
+    fn resident_auto_stop_is_default_on_and_strict() {
+        const NAME: &str = "TEALSTREET_RESIDENT_AUTO_STOP";
+        for (value, expected) in [
+            (None, true),
+            (Some(""), true),
+            (Some("0"), false),
+            (Some("1"), true),
+        ] {
+            assert_eq!(parse_resident_auto_stop(value), Ok(expected), "{value:?}");
+        }
+        for value in ["true", "off", " 0", "2"] {
+            assert_eq!(
+                parse_resident_auto_stop(Some(value)),
+                Err(format!("{NAME} must be 0 or 1"))
+            );
         }
     }
 

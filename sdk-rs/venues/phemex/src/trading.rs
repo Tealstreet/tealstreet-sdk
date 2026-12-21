@@ -39,6 +39,10 @@ pub(crate) struct State {
     repair: repair::State,
 }
 impl State {
+    /// No command, nor any late cancel, still waits for its answer.
+    pub(crate) fn settled(&self) -> bool {
+        self.jobs.is_empty() && self.late.is_empty() && !self.repair.cancelling()
+    }
     pub(crate) fn placing(&self, symbol: &str) -> bool {
         self.jobs
             .values()
@@ -1324,6 +1328,7 @@ impl PhemexPerpetuals {
             bybit_bbo: None,
             bybit_slippage_tolerance_ticks: None,
             implied_volatility: None,
+            attached_stop_scope: None,
         };
         let stop = self.stop_protect(cx, &opts, parent, child, original_tp, original_sl)?;
         let mut replacement = self.place_plan(cx, vec![opts])?;

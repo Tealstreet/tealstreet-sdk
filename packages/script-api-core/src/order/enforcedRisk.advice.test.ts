@@ -459,7 +459,7 @@ describe('actionable risk advice', () => {
       ).toMatchObject({
         send: false,
         message:
-          'Not sent. A resting entry needs a stop loss strictly past its limit. Not even one lot fits within the max loss.',
+          'Not sent. A resting entry needs a stop loss strictly past its limit. Even the smallest size would take this trade past its max loss.',
       });
     },
   );
@@ -577,7 +577,7 @@ describe('actionable risk advice', () => {
     expect(enforceOpeningRisk(book, candidate, 'cap')).toMatchObject({
       send: false,
       message:
-        'Not sent. A resting entry needs a stop loss strictly past its limit. Not even one lot fits within the max loss.',
+        'Not sent. A resting entry needs a stop loss strictly past its limit. Even the smallest size would take this trade past its max loss.',
     });
     expect(enforceOpeningRisk({ ...book, positions: [], orders: [] }, candidate, 'cap')).toMatchObject({
       send: false,
@@ -609,7 +609,7 @@ describe('actionable risk advice', () => {
         send: false,
         decision: { reason: 'exceedsMaxLoss' },
         message:
-          'Not sent. A resting entry needs a stop loss strictly past its limit. Not even one lot fits within the max loss.',
+          'Not sent. A resting entry needs a stop loss strictly past its limit. Even the smallest size would take this trade past its max loss.',
       });
       expect(
         enforceOpeningRisk({ ...book, positions: [], orders: [] }, { ...candidate, attachedStop: bracket }, 'cap').send,

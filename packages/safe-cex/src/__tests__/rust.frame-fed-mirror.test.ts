@@ -9,6 +9,7 @@ import type { ExchangeMetadataWorkerType } from '../webworker/ExchangeMetadataWo
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
+import { SECTION } from '@tealstreet/safe-cex-wasm/wire';
 import visibleCancelOrder from '../../../../sdk-rs/engine/tests/fixtures/visible-cancel-order.json';
 import {
   PAGE_MARKETS_LOADING,
@@ -800,6 +801,27 @@ describe('frame-fed main-thread mirror', () => {
     expect(fake.commands).toEqual([]);
   });
 
+  it('carries monotonic page tokens across the source refresh boundary', async () => {
+    const mirror = mirrorWith(fakeEngine());
+    exchange = mirror.exchange;
+    await exchange.frameFedReady;
+    const first = await exchange.requestOrdersRead(['BTCUSDT']);
+    const second = await exchange.requestOrdersRead();
+    expect(second > first).toBe(true);
+    expect(mirror.orderAsks).toEqual([
+      [['BTCUSDT'], null, first],
+      [null, null, second],
+    ]);
+
+    Object.defineProperty(exchange, 'routesToWorker', { get: () => false });
+    const command = vi.spyOn(exchange as any, 'command').mockResolvedValue(null);
+    await exchange.refreshAccountOrders(['BTCUSDT'], undefined, first);
+    expect(command).toHaveBeenCalledWith(
+      { op: 'refreshOrders', symbols: ['BTCUSDT'], readToken: first },
+      { report: false },
+    );
+  });
+
   it('still requests an ordinary source read when target registration refuses', async () => {
     exchange = mirrorWith(fakeEngine()).exchange;
     await exchange.frameFedReady;
@@ -1026,7 +1048,60 @@ describe('frame-fed main-thread mirror', () => {
     expect(fake.applied.at(-1)).toEqual({ snapshot: false, bytes: delta.byteLength });
   });
 
-  it('re-requests stale recovery snapshots before either the UI or page engine consumes them', async () => {
+  it('retries a recovery snapshot accepted by display but refused by the page engine', async () => {
+    vi.useFakeTimers();
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    const snapshot = consumerFrame({
+      markets: [],
+      orders: [],
+      balance: { used: 0, free: 42, total: 42, upnl: 0 },
+    });
+    const request = vi.spyOn(exchange, 'callMethodInWorker')
+      .mockImplementationOnce(async () => {
+        fake.refuseNext = true;
+        return { frame: snapshot } as never;
+      })
+      .mockResolvedValue({ frame: snapshot } as never);
+    try {
+      expect(exchange.ingestSourceFrame(consumerFrame({ orders: [] }), true)).toBe(true);
+      expect(exchange.ingestSourceFrame(new ArrayBuffer(0), false)).toBe(false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(request).toHaveBeenCalledOnce();
+      expect(exchange.store.hasMarketIdentity).toBe(true);
+      expect(exchange.store.balance.total).toBe(42);
+      expect(exchange.store.needsOrdersProofSnapshot).toBe(true);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(exchange.store.needsOrdersProofSnapshot).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('delivers fills from later deltas while both mirror baselines are unavailable', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    const request = vi.spyOn(exchange, 'callMethodInWorker').mockRejectedValue(new Error('snapshot unavailable'));
+    const fill = vi.fn();
+    exchange.on('fill', fill);
+    expect(exchange.ingestSourceFrame(consumerFrame({ orders: [restingOrder] }), true)).toBe(true);
+    expect(exchange.ingestSourceFrame(new ArrayBuffer(0), false)).toBe(false);
+    const delta = consumerFrame({ orders: [] }, undefined, { fillId: 'during-gap', fillSymbol: 'BTCUSDT' });
+    expect(exchange.ingestSourceFrame(delta, false)).toBe(false);
+    expect(fill).toHaveBeenCalledOnce();
+    expect(exchange.store.orders).toHaveLength(1);
+    expect(exchange.store.needsOrdersProofSnapshot).toBe(true);
+    expect(fake.applied).toHaveLength(1);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+    expect(fill).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('re-requests stale recovery snapshots even if both consumers drop the delta (%s)', async (pageRefuses) => {
     vi.useFakeTimers();
     const timed = (time: number, orders: Order[]) => {
       const bytes = consumerFrame({ orders });
@@ -1053,10 +1128,11 @@ describe('frame-fed main-thread mirror', () => {
         ingest(frame, options);
         throw new FrameApplyError('Order book snapshot required for BTCUSDT', true);
       });
+      fake.refuseNext = pageRefuses;
       exchange.ingestSourceFrame(timed(10, [restingOrder]), false);
       await vi.advanceTimersByTimeAsync(0);
       expect(rpc).toHaveBeenCalledTimes(1);
-      // The UI lost its baseline, but the page engine still consumes this newer delta.
+      // The newer delta supersedes recovery even when neither consumer has a baseline.
       exchange.ingestSourceFrame(timed(20, []), false);
       const applied = fake.applied.length;
       const uiOrders = store.orders;
@@ -1071,6 +1147,59 @@ describe('frame-fed main-thread mirror', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([
+    ['stream', 'malformed capabilities'],
+    ['recovery', 'malformed capabilities'],
+    ['stream', 'duplicate capabilities'],
+    ['recovery', 'duplicate capabilities'],
+    ['stream', 'duplicate status'],
+    ['recovery', 'duplicate status'],
+    ['stream', 'malformed account marker'],
+    ['recovery', 'malformed account marker'],
+    ['stream', 'duplicate account marker'],
+    ['recovery', 'duplicate account marker'],
+    ['stream', 'non-finite time'],
+    ['recovery', 'non-finite time'],
+  ])('rejects %s frames with %s before either consumer applies rows', async (path, defect) => {
+    const fake = fakeEngine();
+    const original = consumerFrame({ orders: [restingOrder] });
+    const duplicate = defect.startsWith('duplicate');
+    const metadataKind = defect.endsWith('account marker')
+      ? SECTION.ACCOUNT_READ
+      : defect === 'duplicate status'
+        ? SECTION.STATUS
+        : SECTION.CAPABILITIES;
+    const payloadLength = metadataKind === SECTION.STATUS ? 16 : defect === 'duplicate account marker' ? 0 : 8;
+    const sectionLength = 8 + payloadLength;
+    const count = defect === 'non-finite time' ? 0 : duplicate ? 2 : 1;
+    const bytes = new Uint8Array(original.byteLength + count * sectionLength);
+    bytes.set(new Uint8Array(original));
+    const view = new DataView(bytes.buffer);
+    view.setUint16(6, view.getUint16(6, true) + count, true);
+    if (count === 0) view.setFloat64(8, NaN, true);
+    for (let index = 0; index < count; index++) {
+      const offset = original.byteLength + index * sectionLength;
+      view.setUint16(offset, metadataKind, true);
+      view.setUint32(offset + 4, payloadLength, true);
+      if (defect === 'malformed capabilities') view.setUint32(offset + 12, 0xffffffff, true);
+      else if (index === 1 && payloadLength > 0) view.setUint32(offset + 8, 1, true);
+    }
+    exchange = mirrorWith(fake, undefined, { fetchEngineSnapshot: { frame: bytes.buffer } }).exchange;
+    await exchange.frameFedReady;
+    const needsSnapshot = vi.fn();
+    exchange.on('frameFed:needsSnapshot', needsSnapshot);
+    if (path === 'recovery') {
+      expect(exchange.ingestSourceFrame(consumerFrame({ orders: [] }), true)).toBe(true);
+      expect(exchange.ingestSourceFrame(new ArrayBuffer(0), false)).toBe(false);
+      await vi.waitFor(() => expect(needsSnapshot).toHaveBeenCalledTimes(2));
+      expect(fake.applied).toHaveLength(1);
+    } else {
+      expect(exchange.ingestSourceFrame(bytes.buffer, true)).toBe(false);
+      expect(fake.applied).toHaveLength(0);
+    }
+    expect(exchange.store.orders).toEqual([]);
   });
 
   // TEAL-290: a cancel waits, bounded, for the page engine's orders rather than being

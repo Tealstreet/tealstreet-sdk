@@ -64,7 +64,7 @@ fn boot_capturing_public_route(
     open_orders: &str,
     hosted: bool,
     session_proxy: bool,
-    builder_fee_exempt: bool,
+    skip_builder_fee: bool,
 ) -> (Engine<Grvt>, SocketId, Option<HttpRequest>, SocketId) {
     let mut private_socket = None;
     let mut public_socket = None;
@@ -74,7 +74,7 @@ fn boot_capturing_public_route(
         secret: Some(format!("0x{}", "01".repeat(32))),
         trading_account_id: Some("9007199254740993".into()),
         session_proxy,
-        builder_fee_exempt,
+        skip_builder_fee,
         ..Options::default()
     };
     let mut e = if hosted {
@@ -229,6 +229,7 @@ fn opts() -> PlaceOrderOpts {
         implied_volatility: None,
         close: None,
         stp_mode: None,
+        attached_stop_scope: None,
     }
 }
 fn command(e: &mut Engine<Grvt>, c: Command) -> Vec<Action> {
