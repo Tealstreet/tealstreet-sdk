@@ -295,7 +295,9 @@ fn unproven_status(response: &Response<'_>, intent: Intent) -> Option<Verdict> {
         return None;
     }
     match crate::request_context::ResponseProof::from_status(response.status) {
-        crate::request_context::ResponseProof::Unproven(kind) => Some(Verdict::Unknown(Some(kind))),
+        crate::request_context::ResponseProof::Unproven(kind, _) => {
+            Some(Verdict::Unknown(Some(kind)))
+        }
         crate::request_context::ResponseProof::NativeCodec => None,
     }
 }
@@ -396,6 +398,14 @@ impl Fact {
         shape: Option<crate::error::bingx_write_shape::BingxWriteShape>,
     ) -> Self {
         self.error.bingx_write_shape = shape;
+        self
+    }
+
+    /// Attach a closed diagnostic to an already unproven reply.
+    pub fn with_unknown_cause(mut self, cause: Option<crate::ErrorCause>) -> Self {
+        if matches!(self.verdict, Verdict::Unknown(_)) {
+            self.error.cause_code = cause;
+        }
         self
     }
 
@@ -564,6 +574,7 @@ pub(crate) fn batch(
         let error = VenueError::new(message)
             .kind(ErrorKind::Internal)
             .outcome(Outcome::Unknown)
+            .cause_code(crate::ErrorCause::WriteDecodeUnproven)
             .partial_ids(&ids);
         return Ok(WriteResult::Failed(error));
     }

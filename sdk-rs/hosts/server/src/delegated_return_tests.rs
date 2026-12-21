@@ -993,6 +993,7 @@ async fn a_barred_resume_carrying_claim_delegated_is_still_told_mode_released() 
                     resume_from: Some("phone-resume".into()),
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 },
                 out,
             );
@@ -1042,6 +1043,7 @@ async fn a_delegated_resume_whose_token_expires_mid_join_releases_its_hold_and_a
                     resume_from: Some("phone-resume".into()),
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 },
                 out,
             );
@@ -1114,6 +1116,7 @@ async fn a_refused_post_join_hold_releases_obtains_hold_and_the_stopped_account_
                     resume_from: None,
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 },
                 out,
             );
@@ -1191,7 +1194,8 @@ async fn a_delegated_confirmation_says_whether_a_cosigned_choice_returns_the_acc
                 signing_modes(&frames),
                 vec![
                     json!({"version":1,"requestedMode":"delegated","actualMode":"delegated",
-                    "attached":true,"reason":"requested","returnsInPlace":true})
+                    "attached":true,"reason":"requested","returnsInPlace":true,
+                    "accountDigest":f.account.notify_scope().account_digest})
                 ]
             );
 
@@ -1215,10 +1219,9 @@ async fn a_delegated_confirmation_says_whether_a_cosigned_choice_returns_the_acc
             let after = signing_modes(&tab);
             assert!(!after.is_empty());
             assert!(
-                after
-                    .iter()
-                    .all(|data| data["actualMode"] == "cosigned"
-                        && data.get("returnsInPlace").is_none()),
+                after.iter().all(|data| data["actualMode"] == "cosigned"
+                    && data.get("returnsInPlace").is_none()
+                    && data["accountDigest"] == joined.notify_scope().account_digest),
                 "a Cosigned confirmation carries no returnsInPlace: {after:?}"
             );
             registry.dispose(&joined, Disposal::PageDisposed);
@@ -1264,7 +1267,8 @@ async fn an_account_built_delegated_says_a_cosigned_choice_does_not_return_it_in
                 signing_modes(&frames),
                 vec![
                     json!({"version":1,"requestedMode":"delegated","actualMode":"delegated",
-                    "attached":true,"reason":"requested","returnsInPlace":false})
+                    "attached":true,"reason":"requested","returnsInPlace":false,
+                    "accountDigest":account.notify_scope().account_digest})
                 ]
             );
             registry.dispose(&account, Disposal::PageDisposed);
@@ -1353,6 +1357,27 @@ async fn an_in_place_only_release_still_returns_an_upgraded_account_in_place() {
             assert!(Arc::ptr_eq(&joined, &f.account));
             assert!(joined.delegated().is_none());
             assert!(f.inbox.try_recv().is_err(), "its algos keep running");
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// Claude r2 N11: a return to COSIGNED in place erases the resident key, so nothing can hold it
+// for a resident write afterwards, though the account stays published.
+#[tokio::test]
+async fn nothing_holds_the_resident_key_after_a_cosigned_return() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            assert!(
+                f.account.signing.hold_resident().is_some(),
+                "control: the resident key is held for a write"
+            );
+            let (joined, _browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(Arc::ptr_eq(&joined, &f.account), "returned in place");
+            assert!(f.account.signing.hold_resident().is_none());
             registry.dispose(&joined, Disposal::PageDisposed);
         })
         .await;

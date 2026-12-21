@@ -1,5 +1,9 @@
 # Hyperliquid agent notes
 
+Perp accounts use one `openOrders` subscription (`ALL_DEXS`) for native trailing
+triggers. `orderUpdates` still owns terminal events and `frontendOpenOrders`
+still owns the REST order census. See the README's order stream guidance.
+
 Hyperliquid candle reads retain their original deadline while a requested public
 catalogue row is pending and its discovery is reading or retrying; stalled
 discovery refuses at once as unavailable. Known markets stay immediate; settled
@@ -74,7 +78,7 @@ native length and charset limits are unchanged. This guarantees bracket-local di
 not global uniqueness against arbitrary unrelated user-selected venue IDs. Short minted output is padded
 within those limits before the full namespace and leg marker are applied.
 
-`Options::builder_fee_exempt` (set only by the registry's `builderFeeExempt`, TEAL-571)
+`Options::skip_builder_fee` (the registry's resolved builder-fee decision)
 settles `builder_approved` as refused at construction: no action carries `builder`, no
 `maxBuilderFee` read is issued (startup, recheck or first placement), nothing waits on the
 8 s approval timer, and a frame source's VENUE_STATE approval is ignored.

@@ -40,6 +40,7 @@ pub mod num;
 pub mod option_chains;
 #[cfg(any(test, feature = "command-options"))]
 pub mod option_interest;
+pub mod option_listing;
 #[cfg(feature = "order-locks")]
 mod order_locks;
 pub mod order_minimum;
@@ -131,5 +132,4 @@ pub mod store_frame_wire;
 mod test_alloc;
 
 /// Diagnostic-only copies; never apply to a live transport packet.
-#[cfg(not(target_arch = "wasm32"))]
 pub mod diagnostic;

@@ -151,6 +151,9 @@ pub struct Okx {
     /// for their position or order. They stream as before; their relisting
     /// releases what OKX refused meanwhile.
     unlisted_instruments: HashSet<String>,
+    /// Instrument ids and underlyings a catalogue removed. OKX's refusals of
+    /// their topics, still in flight, name nothing we stream (TEALSTREET-NEXT-E76).
+    departed_instruments: HashSet<String>,
     /// When a retired topic last asked for a catalogue refresh.
     retired_refresh_at: Option<f64>,
     /// A retirement inside the refresh window reads the catalogue at its end.
@@ -282,6 +285,7 @@ impl Okx {
             skipped_instruments: HashSet::new(),
             refused_public_topics: HashMap::new(),
             unlisted_instruments: HashSet::new(),
+            departed_instruments: HashSet::new(),
             retired_refresh_at: None,
             retired_refresh_timer: None,
             skipping_instruments: HashSet::new(),
@@ -952,6 +956,10 @@ impl Venue for Okx {
     ) -> Result<(), safe_cex_engine::VenueError> {
         self.trailing_release_veto(store, pending, release)
     }
+    /// `orders-algo` and `algo-advance`, its stop orders, are Business channels.
+    fn business_carries_orders() -> bool {
+        true
+    }
     fn managed_sockets() -> bool {
         true
     }
@@ -1206,6 +1214,9 @@ impl Venue for Okx {
             return;
         };
         if message.event == "error" {
+            if channel == PUBLIC && self.dropped_topic_unsubscribe_refused(cx.store, &message) {
+                return;
+            }
             let missing = if channel == PUBLIC {
                 self.retire_missing_public_topic(cx, &message)
             } else {
@@ -1214,9 +1225,13 @@ impl Venue for Okx {
             let level = match missing {
                 // Already reported: a reconnect race or the unsubscribe's own refusal.
                 Some(MissingTopic::Repeat) => return,
-                Some(MissingTopic::Retired) => {
+                Some(MissingTopic::Retired { reported }) => {
                     self.subscribe(cx, PUBLIC);
                     self.refresh_for_retired(cx);
+                    // One warning per instrument, however many of its channels OKX refuses.
+                    if reported {
+                        return;
+                    }
                     Level::Warn
                 }
                 None => Level::Error,
@@ -1786,6 +1801,12 @@ impl Venue for Okx {
                 let mut skipped = std::mem::take(&mut self.skipping_instruments);
                 skipped.retain(|id| cx.store.market_by_id(id).is_none());
                 self.skipped_instruments = skipped;
+                let known: Vec<String> = self
+                    .products
+                    .keys()
+                    .chain(self.underlying_products.keys())
+                    .cloned()
+                    .collect();
                 self.products.extend(products);
                 self.products
                     .retain(|id, _| cx.store.market_by_id(id).is_some());
@@ -1799,6 +1820,12 @@ impl Venue for Okx {
                             .push(market.id.clone());
                     }
                 }
+                let present = |id: &str| {
+                    cx.store.market_by_id(id).is_some() || self.underlying_products.contains_key(id)
+                };
+                self.departed_instruments.retain(|id| !present(id));
+                self.departed_instruments
+                    .extend(known.into_iter().filter(|id| !present(id)));
                 // A held instrument OKX omits keeps streaming; only what OKX refuses
                 // retires. Its relisting, or its leaving the store, releases those.
                 // A superseded chain's listing is stale and relists nothing.

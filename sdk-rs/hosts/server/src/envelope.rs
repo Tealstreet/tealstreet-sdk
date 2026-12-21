@@ -625,8 +625,11 @@ impl AccountSigningMode {
 /// An attachment acknowledgement, never a requested-mode or pending-proof hint.
 /// A Delegated one also says whether a Cosigned choice would return the account in
 /// place with its algos running (`returnsInPlace`, AGT-383) or release and rebuild it.
+/// `accountDigest` is the account's host-notify digest, the id realtime events name it
+/// by (REALTIME_EVENTS_v1 §6.1, the Phase 0 account join); clients keep it with the account.
 pub fn account_signing_mode(
     account_name: &str,
+    account_digest: &str,
     requested: AccountSigningMode,
     actual: AccountSigningMode,
     returns_in_place: bool,
@@ -638,6 +641,16 @@ pub fn account_signing_mode(
         "attached": true,
         "reason": if requested == actual { "requested" } else { "delegated-enabled-elsewhere" },
     });
+    // The join's fields are the events crate's `AccountJoinV1`, so web and
+    // mobile read them through its generated type (REALTIME_EVENTS_v1 §6.1).
+    let join = tealstreet_events::v1::AccountJoinV1 {
+        account_digest: account_digest.to_owned(),
+    };
+    if let (Some(data), Ok(Value::Object(join))) =
+        (data.as_object_mut(), serde_json::to_value(join))
+    {
+        data.extend(join);
+    }
     if actual == AccountSigningMode::Delegated {
         data["returnsInPlace"] = returns_in_place.into();
     }
@@ -815,11 +828,22 @@ pub enum InitRefusalStage {
     KeyOffer,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct InitRefusalMetadata {
     pub error_kind: Option<safe_cex_engine::ErrorKind>,
     pub venue_code: Option<i64>,
+    pub venue_message: Option<String>,
     pub stage: Option<InitRefusalStage>,
+}
+
+impl std::fmt::Debug for InitRefusalMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitRefusalMetadata")
+            .field("error_kind", &self.error_kind)
+            .field("venue_code", &self.venue_code)
+            .field("stage", &self.stage)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -880,6 +904,9 @@ pub fn init_unverified(
         .filter(|code| code.unsigned_abs() <= 9_007_199_254_740_991)
     {
         options["venue_code"] = json!(code);
+    }
+    if let Some(message) = metadata.venue_message {
+        options["venue_message"] = json!(message);
     }
     if let Some(stage) = metadata.stage {
         options["stage"] = json!(stage);
@@ -1185,6 +1212,7 @@ mod tests {
                 InitRefusalMetadata {
                     error_kind: Some(safe_cex_engine::ErrorKind::AuthInvalid),
                     venue_code: Some(-2015),
+                    venue_message: None,
                     stage: Some(InitRefusalStage::PrivateRead),
                 },
             ),
@@ -1241,6 +1269,7 @@ mod tests {
                 InitRefusalMetadata {
                     error_kind: Some(safe_cex_engine::ErrorKind::Network),
                     venue_code: Some(code),
+                    venue_message: None,
                     stage: Some(InitRefusalStage::ProbeTimeout),
                 },
             ))
@@ -1306,6 +1335,39 @@ mod tests {
     }
 }
 
+/// `KeyRefusedT0.reasonClass` restates this vocabulary for the events crate's
+/// self-contained gateway copy. Both directions are exhaustive, so a variant
+/// added on either side fails to compile, and a respelling fails here.
+#[cfg(test)]
+#[test]
+fn key_reason_classes_are_the_events_crates() {
+    use tealstreet_events::v1::KeyReasonClass as Theirs;
+    let forward = |ours: InitRefusalReasonClass| match ours {
+        InitRefusalReasonClass::KeyRejectedIpOrPermissions => Theirs::KeyRejectedIpOrPermissions,
+        InitRefusalReasonClass::KeyInvalid => Theirs::KeyInvalid,
+        InitRefusalReasonClass::VenueUnavailable => Theirs::VenueUnavailable,
+        InitRefusalReasonClass::Unknown => Theirs::Unknown,
+    };
+    let backward = |theirs: Theirs| match theirs {
+        Theirs::KeyRejectedIpOrPermissions => InitRefusalReasonClass::KeyRejectedIpOrPermissions,
+        Theirs::KeyInvalid => InitRefusalReasonClass::KeyInvalid,
+        Theirs::VenueUnavailable => InitRefusalReasonClass::VenueUnavailable,
+        Theirs::Unknown => InitRefusalReasonClass::Unknown,
+    };
+    for ours in [
+        InitRefusalReasonClass::KeyRejectedIpOrPermissions,
+        InitRefusalReasonClass::KeyInvalid,
+        InitRefusalReasonClass::VenueUnavailable,
+        InitRefusalReasonClass::Unknown,
+    ] {
+        assert_eq!(
+            serde_json::to_value(ours).unwrap(),
+            serde_json::to_value(forward(ours)).unwrap()
+        );
+        assert_eq!(backward(forward(ours)), ours);
+    }
+}
+
 #[cfg(test)]
 mod mode_state_tests {
     use super::*;
@@ -1314,7 +1376,13 @@ mod mode_state_tests {
     fn a_mode_confirmation_is_bound_to_the_attached_registration() {
         for requested in [AccountSigningMode::Cosigned, AccountSigningMode::Delegated] {
             let frame: Value = serde_json::from_str(&with_instance_id(
-                account_signing_mode("alias", requested, AccountSigningMode::Delegated, false),
+                account_signing_mode(
+                    "alias",
+                    "digest",
+                    requested,
+                    AccountSigningMode::Delegated,
+                    false,
+                ),
                 "current-registration",
             ))
             .unwrap();
@@ -1324,7 +1392,7 @@ mod mode_state_tests {
             assert_eq!(frame["d"]["instanceId"], "current-registration");
             assert_eq!(
                 frame["d"]["data"],
-                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"},"returnsInPlace":false})
+                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"},"accountDigest":"digest","returnsInPlace":false})
             );
         }
     }

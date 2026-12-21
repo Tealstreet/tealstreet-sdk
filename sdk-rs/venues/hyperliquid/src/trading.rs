@@ -112,6 +112,15 @@ pub struct AmendRead {
     owner: safe_cex_engine::request_context::Owner,
     deadline: f64,
 }
+#[cfg(test)]
+impl AmendRead {
+    pub(crate) fn unowned() -> Self {
+        Self {
+            owner: safe_cex_engine::request_context::Owner::Background { generation: 0 },
+            deadline: 0.,
+        }
+    }
+}
 
 struct Job {
     custody: Option<custody::Custody>,
@@ -694,6 +703,7 @@ impl Hyperliquid {
                     bybit_bbo: None,
                     bybit_slippage_tolerance_ticks: None,
                     implied_volatility: None,
+                    attached_stop_scope: None,
                 };
                 if opts.kind == OrderType::TakeProfit
                     && let Some(reference) = cx

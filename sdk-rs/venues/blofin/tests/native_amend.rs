@@ -724,6 +724,29 @@ fn an_attached_entry_move_whose_leg_reads_another_trigger_type_is_unknown() {
     unconfirmed(&h, "slTriggerPriceType reads \"mark\"");
 }
 
+/// A leg source carried over a row that omitted it (TEAL-755) is not proof material: a
+/// read that omits it too confirms the edit, as master did once the row dropped it.
+#[test]
+fn an_attached_entry_move_confirms_when_the_read_omits_a_carried_source() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let row = |sources: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"{sources}}}]}}"#
+        )
+    };
+    h.ws(&row(
+        r#","tpTriggerPriceType":"last","slTriggerPriceType":"mark""#,
+    ));
+    h.ws(&row(""));
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+}
+
 /// A read that lists the legs under `attachAlgoOrders`, as a census row can, confirms too.
 #[test]
 fn an_attached_entry_move_reads_legs_listed_as_attachments() {
@@ -1601,4 +1624,238 @@ fn a_read_back_that_never_shows_the_edit_is_unconfirmed_after_bounded_reads() {
     assert!(!h.pending.iter().any(|r| r.url.contains("order-detail")));
     assert_eq!(limit_status(&h), safe_cex_engine::model::OrderStatus::Open);
     assert_eq!(h.e.store().order("12").unwrap().price, 60000.0);
+}
+
+/// Sentry F97: an accepted stop edit whose tpsl order left `orders-tpsl-pending` (it
+/// triggered, or was cancelled) is read once from `orders-tpsl-history` before the
+/// edit is called unconfirmed.
+fn tpsl_edit_leaves_pending(h: &mut Harness) -> safe_cex_engine::HttpRequest {
+    bracket(h);
+    amend(h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    for _ in 0..3 {
+        h.reply("orders-tpsl-pending", r#"{"code":"0","data":[]}"#);
+        if h.pending
+            .iter()
+            .any(|r| r.url.contains("orders-tpsl-history"))
+        {
+            break;
+        }
+        assert!(failure(h).is_none(), "{:?}", failure(h).map(|e| e.message));
+        fire_next_timer(h);
+    }
+    let read = h.take("orders-tpsl-history");
+    assert!(
+        read.url.ends_with("instId=BTC-USDT&tpslId=500"),
+        "{}",
+        read.url
+    );
+    read
+}
+
+#[test]
+fn a_tpsl_edit_that_then_triggered_reads_as_edited_from_history() {
+    let mut h = Harness::new();
+    let read = tpsl_edit_leaves_pending(&mut h);
+    h.pending.clear();
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"effective"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(!destructive(&h));
+    assert!(
+        h.pending
+            .iter()
+            .any(|r| r.url.contains("/api/v1/trade/orders-pending")),
+        "the order list is refreshed: {:?}",
+        h.pending.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_tpsl_edit_whose_order_was_then_cancelled_says_it_is_no_longer_open() {
+    let mut h = Harness::new();
+    let read = tpsl_edit_leaves_pending(&mut h);
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","instId":"BTC-USDT","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"canceled"}]}"#);
+    let error = failure(&h).expect("the order ended");
+    assert!(
+        error.message.contains("no longer open") && error.message.contains("canceled"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
+    assert_eq!(error.outcome, None, "the accepted edit still took effect");
+    assert!(!destructive(&h));
+}
+
+#[test]
+fn a_tpsl_edit_missing_from_pending_and_history_keeps_the_warning() {
+    let mut h = Harness::new();
+    let read = tpsl_edit_leaves_pending(&mut h);
+    h.respond(read, r#"{"code":"0","data":[]}"#);
+    let error = failure(&h).expect("genuinely missing");
+    assert!(
+        error.message.contains("does not read as edited")
+            && error.message.contains("tpslId 500 is not listed"),
+        "{}",
+        error.message
+    );
+    assert!(!destructive(&h));
+}
+
+/// Sentry ETG, captured live 2026-12-16 on BTC-USDT: a buy resting at the bid filled as its
+/// move was sent. BloFin answered the amend "Order modified" (code 0), then failed it on the
+/// orders channel (`amendResult` -1); order-detail reads the order filled at its old price.
+const FILLED_AT_60000: &str = r#"{"code":"0","msg":"success","data":{"orderId":"12","clientOrderId":"","instId":"BTC-USDT","marginMode":"cross","positionSide":"net","side":"buy","orderType":"limit","price":"60000.000000000000000000","size":"10.000000000000000000","reduceOnly":"false","state":"filled","filledSize":"10.000000000000000000","averagePrice":"60000.000000000000000000"}}"#;
+const LIVE_RACE_ACK: &str = r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","clientOrderId":"","requestId":"","msg":"Order modified","code":"0","ts":"1797439460610"}}"#;
+
+/// A fill that beat the edit is final: it is not read again, and it is said plainly, not
+/// as an unconfirmed edit to check.
+#[test]
+fn a_move_that_lost_to_a_fill_says_the_order_filled() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.reply("order-detail", FILLED_AT_60000);
+    let error = failure(&h).expect("the fill ends the edit at once");
+    assert!(
+        error
+            .message
+            .contains("BTCUSDT limit order filled before BloFin applied the edit")
+            && error.message.contains("nothing was edited"),
+        "{}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("Check Open Orders"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, None, "the accepted edit is never NotSent");
+    // The accepted amend keeps its journal element.
+    let outcomes = error.elements.as_ref().expect("applied edit outcome");
+    assert!(matches!(
+        &outcomes[0].result,
+        safe_cex_engine::write_plan::ElementResult::Applied { .. }
+    ));
+    assert!(!h.pending.iter().any(|r| r.url.contains("order-detail")));
+    assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+    assert!(!destructive(&h));
+    assert_eq!(h.e.store().order("12").unwrap().price, 60000.0);
+    // The census picks the fill up.
+    assert!(h.pending.iter().any(|r| r.url.contains("orders-pending")));
+}
+
+/// A move that filled at its new price is the edit, proven.
+#[test]
+fn a_move_that_filled_at_its_new_price_is_proven() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.reply(
+        "order-detail",
+        &FILLED_AT_60000.replace("60000.0", "61000.0"),
+    );
+    assert_eq!(
+        result(&h).as_deref(),
+        Some(r#"["12"]"#),
+        "{:?}",
+        failure(&h).map(|e| e.message)
+    );
+}
+
+/// A partial fill at the old price leaves the rest open: it is never called filled, and
+/// stays an unconfirmed edit to check after the bounded reads.
+#[test]
+fn a_move_after_a_partial_fill_at_the_old_price_is_not_called_filled() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    every_read(
+        &mut h,
+        "order-detail",
+        200,
+        &FILLED_AT_60000
+            .replace(r#""state":"filled""#, r#""state":"partially_filled""#)
+            .replace(r#""filledSize":"10.0"#, r#""filledSize":"4.0"#),
+    );
+    unconfirmed(&h, "price reads 60000, expected 61000");
+    assert!(!failure(&h).unwrap().message.contains("filled before"));
+}
+
+/// An attached stop is edited through its entry and read back from it: the entry filling
+/// is not the stop filling. The stop may still protect the position, so it stays an
+/// unconfirmed edit to check (review of #4371).
+#[test]
+fn an_attached_stop_edit_whose_entry_filled_is_not_called_filled() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    every_read(
+        &mut h,
+        "order-detail",
+        200,
+        r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","filledSize":"10","state":"filled","tpTriggerPrice":"65000","slTriggerPrice":"55000"}}"#,
+    );
+    unconfirmed(&h, "slTriggerPrice reads 55000, expected 56000");
+    assert!(!failure(&h).unwrap().message.contains("filled before"));
+    assert!(failure(&h).unwrap().message.contains("Check Open Orders"));
+}
+
+/// An entry with attached legs that filled before its move applied, legs as stored, says so.
+#[test]
+fn an_attached_entry_move_that_lost_to_a_fill_says_the_entry_filled() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", LIVE_RACE_ACK);
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","filledSize":"10","state":"filled","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}}"#);
+    let error = failure(&h).expect("the fill ends the edit at once");
+    assert!(
+        error
+            .message
+            .contains("BTCUSDT limit order filled before BloFin applied the edit"),
+        "{}",
+        error.message
+    );
+}
+
+/// A filled entry whose protection does not read as stored keeps the warning to check, at
+/// the old price or the new one (review of #4371): its stop may be missing or altered.
+#[test]
+fn a_filled_entry_whose_protection_reads_otherwise_stays_unconfirmed() {
+    for (price, sl) in [
+        ("61000", ""),
+        ("60000", ""),
+        ("61000", "54000"),
+        ("60000", "54000"),
+    ] {
+        let mut h = Harness::new();
+        attached(&mut h, "0", "live");
+        amend(&mut h, OrderType::Limit, Some(61000.0), None);
+        h.reply("amend-order", LIVE_RACE_ACK);
+        every_read(
+            &mut h,
+            "order-detail",
+            200,
+            &format!(
+                r#"{{"code":"0","data":{{"orderId":"12","price":"{price}","size":"10","filledSize":"10","state":"filled","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"{sl}","slOrderPrice":"-1"}}}}"#
+            ),
+        );
+        let error = failure(&h).expect("an unconfirmed edit");
+        assert!(
+            error.message.contains("does not read as edited")
+                && error.message.contains("slTriggerPrice reads")
+                && error.message.contains("Check Open Orders"),
+            "{price}/{sl}: {}",
+            error.message
+        );
+        assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
+    }
 }

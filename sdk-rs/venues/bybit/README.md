@@ -129,12 +129,49 @@ market again, so a dropped contract is never refused once per refresh.
 
 Before publishing a catalogue or synchronizing public interests (including after
 sleep/reconnect), native derivative `deliveryTime` expiry removes delivered dated
-futures and options from the market and ticker tables and cached ticker seeds.
+futures from the market and ticker tables and cached ticker seeds. A delivered
+option instead goes inactive in its market slot (see Option listing below) and
+leaves the listed catalogue, so it no longer streams.
 Open book, candle and trade views therefore cannot restore those subscriptions.
-A stale refresh still listing the delivered row cannot reintroduce it. Expiry uses
+A stale refresh still listing the delivered row cannot reintroduce or reactivate it. Expiry uses
 the existing calibrated protocol clock; no polling or additional requests are added.
 Contracts without usable native expiry keep the unknown-topic retirement behavior
 above. Perpetuals and contracts whose delivery time is still ahead keep streaming.
+
+## Option listing (TEAL-425)
+
+With options enabled, the option listing refreshes while the account runs, with no
+restart of the account or the shared public feed:
+
+- at startup; two minutes after the next listed expiry; at most an hour after the
+  last listing; and when `fetchOptionChain` opens a chain on a listing older than a
+  minute (at most once a minute while listings keep failing). The schedule uses
+  the calibrated protocol clock for expiries.
+- It walks only `category=option`, as a background read. Perp, spot and inverse rows,
+  their metadata and the explicit `refreshMarkets` contract are untouched, so a
+  `Shared` public-feed account runs it too; `refreshMarkets` still refuses there.
+  A frame-fed engine (the page engine that signs LOCAL and COSIGNED writes) keeps
+  its own market rows from its own instrument read, so it runs it as well.
+- A scheduled refresh that finds a `refreshMarkets` walk in flight retries a minute
+  later; that walk re-arms the schedule when it commits.
+- A walk that expires before HTTP preparation finishes releases its context;
+  option discovery retries a minute later, including after a retired full refresh.
+  Expiry removes public interests before the listing completes, even if it fails.
+- Each listed option turns inactive at its own expiry on a separate wake that sends
+  no request, so a failed listing's one-minute retry never delays it.
+- An option-only walk leaves delivered dated futures in place: they leave on the
+  interest syncs and reconnects above, as before, because removing a non-option
+  row would close every shared-feed client on the option schedule.
+- Rows merge in place (`safe_cex_engine::option_listing`): a listed row keeps its
+  slot, a new one appends, and a row the listing dropped, or whose expiry passed,
+  stays inactive with its terms, so positions, orders and history keep resolving
+  it. Slots are never reused in a session. Chain listings skip inactive rows,
+  including when a ticker response still contains an expired symbol.
+- An empty or failed listing changes nothing and retries a minute later; `refreshMarkets`
+  likewise refuses an empty option listing once the session has listed any option,
+  even an already expired one, rather than expire every option. A catalogue with
+  options but no other rows still lists options. A
+  `refreshMarkets` arriving mid-walk supersedes it and lists every category.
 
 ## Balance between wallet events
 
@@ -331,19 +368,34 @@ do not change requests, deadlines, retry policy, pacing or writes.
 
 ## Private auth refusal without a code
 
-Bybit refuses a private-WS `auth` whose `expires` has lapsed with
-`success:false` and no code (`ret_msg` "Params Error"). An auth signed before a
-frozen page or a stalled relay arrives that way (TEALSTREET-NEXT-ERM: an iOS
-freeze held it ~20 s against a 10 s expiry). A code-less refusal is therefore
-`stream.unavailable` at warn while the existing clock read and reconnect re-auth.
-It becomes `auth.rejected` only when the read after the previous refusal answered
-with Bybit's time (each refusal consumes that read, whichever product's traffic
-was selected when it settled), or on the third code-less refusal in a row whatever
-the reads did: a failed read re-auths on the same clock, which is no evidence
-against the key, but a private stream must never go silent. An accepted auth
-resets both.
-A refusal carrying a code stays `auth.rejected` at once, with its `venueCode`.
-HyroTrader keeps its own handshake rules below.
+Bybit refuses every private-WS `auth` with `success:false` and no code, live and
+Demo alike, so its words decide (probed 2026-12-16):
+
+- "Params Error" means the `expires` lapsed. Bybit checks it before reading the
+  key, so it says nothing about the key, even on a re-auth signed on Bybit's own
+  clock. An auth signed before a frozen page or a stalled relay arrives that way
+  (TEALSTREET-NEXT-ERM: an iOS freeze held it ~20 s against a 10 s expiry;
+  TEALSTREET-NEXT-ERT: Demo pages waking from sleep). It is
+  `stream.unavailable` at warn while the clock read and reconnect re-auth. The
+  third refusal in a row is reported once at error, still as
+  `stream.unavailable`, so a stream that stays down is never silent. A key that
+  is truly bad is still refused by REST with its code (10003).
+- "API key is invalid." is `auth.rejected` at once, with kind `authInvalid` and
+  no `venueCode`.
+- Any other code-less refusal is `stream.unavailable` at warn until it becomes
+  `auth.rejected`. That happens when the read after the previous refusal answered
+  with Bybit's time (each refusal consumes that read, whichever product's traffic
+  was selected when it settled), or on the third such refusal in a row whatever
+  the reads did: a failed read re-auths on the same clock, which is no evidence
+  against the key.
+
+Each code-less refusal's event carries `authRefusal` (`lapsed`, `keyInvalid` or
+`unrecognised`), never the key or account. safe-cex tags it `auth_refusal`, so
+Sentry tells the cases apart without reading the venue's words.
+
+An accepted auth resets the count. A refusal carrying a code stays
+`auth.rejected` at once, with its `venueCode`. HyroTrader keeps its own
+handshake rules below.
 
 ## HyroTrader auth refusal during admission
 
@@ -398,6 +450,11 @@ stop path (`plan_partial_stop_amend`; TEAL-159).
 Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
 the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.
 
+A caller can ask for the opposite with `attachedStopScope: 'position'` (TEAL-644, Auto stop
+loss): the legs then go without `tpslMode`, so Bybit applies them Full and each fill replaces the
+side's one whole-position stop, and a split brackets only the first lot and the remainder, as
+HyroTrader does. Absent or `'order'` keeps the Partial legs above; spot and HyroTrader ignore it.
+
 ## Normalized stop scope (TEAL-528)
 
 Protective derivatives orders carry `extra.stopScope` as their lifetime: both
@@ -413,3 +470,22 @@ walk, so a position stop cannot protect an entry that fills after a sized stop
 has flattened the position. See Bybit's [trading-stop contract](https://bybit-exchange.github.io/docs/v5/position/trading-stop).
 The TS reference adapters (`bybitStopScopes` in `packages/safe-cex/src/__tests__/reference/bybit`)
 normalize the same scopes, and `enforcedRisk.bybitStopScope.test.ts` feeds their rows to the gate.
+
+Measured live 2026-12-14 (XRPUSDT, one-way, TEAL-575/TEAL-587): a reduce-only market close
+larger than the position flattened it, and in the same millisecond Bybit deactivated with
+`cancelType: CancelByTpSlTsClear` the `PartialStopLoss` a filled market add's attached stop
+became, a Partial stop set through trading-stop and the Full `StopLoss`. A standalone
+reduce-only `Stop` survived, as did both resting limit buys, one of them still carrying its
+attached Partial stop: an unfilled entry's stop is an order attribute until it fills.
+
+## No stop-loss on an order (TEAL-963)
+
+Bybit sends an order's `stopLoss` as `""` or `"0"` when it has none. The mapper marks
+that row `OrderExtra::stop_loss_absent` (ORDERS trigger-word bit 19), and the frame
+reader publishes it as an own `stopLoss: undefined`, which Max loss per trade's venue
+read takes as "this entry has no stop" rather than "not reported". An absent field, a
+priced stop (which becomes the `__stop_loss` leg) and every HyroTrader row stay unmarked.
+The writer never sends the bit beside a stop price or a working `__stop_loss` leg: a
+clearing frame may be an older one, and only a census removes the leg. It covers Bybit linear, inverse, spot, Demo and
+the `paper` venue, which share this mapper. Web's `orderWithStopEvidence` read the same
+fact from `info.stopLoss`, which Rust rows do not carry.

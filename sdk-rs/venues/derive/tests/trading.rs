@@ -242,7 +242,8 @@ fn limit_order_is_signed_and_its_reply_id_completes_the_command() {
     // 2 × 0.0003 × 3000 (index above limit) + 0.01 / 0.5
     assert_eq!(body["max_fee"], "1.82");
     assert_eq!(body["label"], "caller-7");
-    assert_eq!(body["referral_code"], safe_cex_venue_derive::REFERRAL_CODE);
+    assert_eq!(body["referral_code"], "tealstreet");
+    assert!(body.get("extra_fee").is_none());
     assert!(
         body["signer"]
             .as_str()
@@ -558,6 +559,8 @@ fn amend_replaces_the_open_size_guarded_by_its_fill() {
     );
     assert_eq!(body["time_in_force"], "post_only");
     assert_eq!(body["label"], "caller-7");
+    assert_eq!(body["referral_code"], safe_cex_venue_derive::REFERRAL_CODE);
+    assert!(body.get("extra_fee").is_none());
     assert!(body["signature"].as_str().unwrap().starts_with("0x"));
     let replaced = PLACED
         .replace(r#""order_id":"o-7""#, r#""order_id":"o-9""#)
@@ -652,6 +655,7 @@ fn stop_loss_is_a_mark_trigger_with_a_band_scaled_limit() {
         (&"stoploss".into(), &"mark".into(), &"2800".into())
     );
     assert_eq!(body["order_type"], "market");
+    assert_eq!(body["referral_code"], safe_cex_venue_derive::REFERRAL_CODE);
     // minp / mark scaled to the trigger: 2800 × 2940.004 / 3000, rounded up to the tick.
     assert_eq!(body["limit_price"], "2744.01");
     assert_eq!(body["reduce_only"], true);

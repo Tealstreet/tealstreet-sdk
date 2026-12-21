@@ -84,7 +84,8 @@ async fn proof_queue_serializes_modes_across_sockets_and_labels() {
         vec![json!({"t":"msg","d":{
             "op":"account-signing-mode", "accountName":"renamed", "instanceId":"second",
             "data":{"version":1,"requestedMode":"cosigned","actualMode":"delegated",
-                "attached":true,"reason":"delegated-enabled-elsewhere","returnsInPlace":false}
+                "attached":true,"reason":"delegated-enabled-elsewhere","returnsInPlace":false,
+                "accountDigest":resident.notify_scope().account_digest}
         }})]
     );
     assert_eq!(f.private_writes.load(Ordering::SeqCst), 0);

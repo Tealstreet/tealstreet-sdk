@@ -80,6 +80,8 @@ const unsupportedAliases: ExchangeName[] = [
   'okxeu',
   'okxdemo',
   'okxeudemo',
+  // Tealstreet Demo's paper service has no identity endpoint (TEAL-590).
+  'paper',
   'txflow',
 ];
 const identity: ExchangeAccount = {
@@ -207,7 +209,7 @@ function fixture(name: ExchangeName, options: Partial<ExchangeOptions> = {}) {
 it('retains remaining historical identity cases and covers the beta alias subset', () => {
   const inventory = [...commandAliases, ...coinbaseAliases, ...orderlyAliases, ...unsupportedAliases];
   // Retired venues leave the remaining identity and beta coverage intact.
-  expect(new Set(inventory).size).toBe(48);
+  expect(new Set(inventory).size).toBe(49);
   expect(inventory.filter((name) => RUST_VENUES.has(name)).sort()).toEqual([...RUST_VENUES].sort());
   expect(commandAliases.length + coinbaseAliases.length + orderlyAliases.length).toBe(31);
 });

@@ -939,6 +939,7 @@ async fn init_unverified_native_cosigned_classification_reaches_registration() {
         (10004, false),
         (10010, false),
         (10006, true),
+        (33004, false),
     ] {
         let f = fixture_with_auth(true).await;
         f.code.store(code, Ordering::SeqCst);

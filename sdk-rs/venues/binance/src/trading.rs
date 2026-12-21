@@ -5348,6 +5348,7 @@ impl BinanceFutures {
             implied_volatility: None,
             close: Some(order.close.unwrap_or(false)),
             stp_mode: None,
+            attached_stop_scope: None,
         };
         // A replacement below the value minimum would be refused after the old order is gone.
         let left = (replacement.amount - order.filled).max(0.0);
@@ -6921,6 +6922,7 @@ mod audit_tests {
             implied_volatility: None,
             close: None,
             stp_mode: None,
+            attached_stop_scope: None,
         }
     }
 

@@ -46,6 +46,7 @@ export interface WebSocketLike {
  */
 export interface ExchangeLike {
   name: string;
+  readonly bitgetAccountMode?: 'classic' | 'uta';
   /** Synchronize native private state before making a store-based decision. */
   syncAccountState?: () => void;
   store?: {
@@ -81,6 +82,7 @@ export interface ExchangeLike {
     emit: (event: string, ...args: unknown[]) => void;
   };
   // Order management methods (optional, for trading commands)
+  isDisposed?: boolean;
   placeOrder?: (opts: PlaceOrderOpts) => Promise<string[]>;
   placeOrders?: (opts: PlaceOrderOpts[]) => Promise<string[]>;
   updateOrder?: (opts: UpdateOrderOpts) => Promise<string[]>;

@@ -75,6 +75,33 @@ function marketCalls(exchange: Exchange) {
     .filter((o: { type: string }) => o.type === OrderType.Market);
 }
 
+describe('TwapInstance: an order blocked until orders are re-read', () => {
+  const blocked = Object.assign(new Error('An earlier order hasn’t been confirmed.'), { causeCode: 'ORDER_FENCED' });
+  const errors = (exchange: Exchange) =>
+    (exchange.emitter.emit as ReturnType<typeof vi.fn>).mock.calls.filter(([event]) => event === 'error');
+  const run = async (failure: Error, callerReportsPlacementFailures: boolean, remainder: boolean) => {
+    const exchange = makeExchange();
+    Object.assign(exchange, { options: { callerReportsPlacementFailures } });
+    (exchange.placeOrder as ReturnType<typeof vi.fn>).mockRejectedValue(failure);
+    const twap = new TwapInstance(exchange, makeWorker(), baseOptions({ useChaserOrders: false }), vi.fn());
+    if (remainder) await (twap as unknown as { fireMarketRemainder(n: number): Promise<void> }).fireMarketRemainder(1);
+    else await twap.start();
+    twap.terminate();
+    return errors(exchange);
+  };
+
+  it.each([true, false])('is reported as an error once (leftover order %s)', async (remainder) => {
+    expect(await run(blocked, false, remainder)).toEqual([
+      ['error', 'TWAP BTCUSDT order was not sent: An earlier order hasn’t been confirmed.'],
+    ]);
+  });
+
+  it('is left to a host that reports placements itself, and other failures are not repeated', async () => {
+    expect(await run(blocked, true, true)).toEqual([]);
+    expect(await run(new Error('Insufficient margin'), false, true)).toEqual([]);
+  });
+});
+
 describe('TwapInstance — twap chase timeout/fail policy', () => {
   beforeEach(() => {
     vi.useFakeTimers();

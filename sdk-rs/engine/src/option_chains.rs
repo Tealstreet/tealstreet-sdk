@@ -98,6 +98,15 @@ fn is_option(product: &DerivativeProduct) -> bool {
     matches!(product.kind, ProductKind::Call | ProductKind::Put)
 }
 
+/// An option still listed: its market row is active. An expired row stays in the
+/// catalogue for the positions that hold it, but no chain lists it.
+fn is_listed(product: &DerivativeProduct, markets: &[Market]) -> bool {
+    is_option(product)
+        && markets
+            .get(product.market as usize)
+            .is_none_or(|market| market.active)
+}
+
 /// The terms of a complete option product; `None` for a future or an option whose
 /// venue mapping left any term unknown, which is never invented here.
 pub fn terms<'a>(product: &'a DerivativeProduct, market: &'a Market) -> Option<OptionTerms<'a>> {
@@ -123,9 +132,15 @@ pub fn terms<'a>(product: &'a DerivativeProduct, market: &'a Market) -> Option<O
 
 /// Every chain the catalogue lists, by underlying then chain, each with its
 /// distinct expiries ascending.
-pub fn option_chains(products: &[DerivativeProduct]) -> Vec<OptionChainSummary> {
+pub fn option_chains(
+    products: &[DerivativeProduct],
+    markets: &[Market],
+) -> Vec<OptionChainSummary> {
     let mut chains: Vec<OptionChainSummary> = Vec::new();
-    for product in products.iter().filter(|product| is_option(product)) {
+    for product in products
+        .iter()
+        .filter(|product| is_listed(product, markets))
+    {
         let (Some(chain), Some(index), Some(premium), Some(settle), Some(expiry)) = (
             product.chain.as_deref(),
             product.index.as_deref(),
@@ -164,6 +179,7 @@ pub fn option_chains(products: &[DerivativeProduct]) -> Vec<OptionChainSummary> 
 /// sent, a query whose underlying lists no chain yet or several.
 pub fn resolve_chain(
     products: Option<&[DerivativeProduct]>,
+    markets: &[Market],
     query: &mut OptionChainQuery,
 ) -> Result<(), VenueError> {
     if query.chain.is_some() {
@@ -172,7 +188,7 @@ pub fn resolve_chain(
     let mut chains: Vec<&str> = products
         .unwrap_or_default()
         .iter()
-        .filter(|product| is_option(product) && product.underlying == query.underlying)
+        .filter(|product| is_listed(product, markets) && product.underlying == query.underlying)
         .filter_map(|product| product.chain.as_deref())
         .collect();
     chains.sort_unstable();
@@ -304,7 +320,7 @@ mod tests {
             incomplete,
         ];
         assert_eq!(
-            serde_json::to_value(option_chains(&products)).unwrap(),
+            serde_json::to_value(option_chains(&products, &[])).unwrap(),
             serde_json::json!([
                 {"chain":"BTCUSDC","underlying":"BTC","index":"BTCUSDC","premiumAsset":"USDC","settleAsset":"USDC","expiries":[3.0]},
                 {"chain":"BTCUSDT","underlying":"BTC","index":"BTCUSDT","premiumAsset":"USDT","settleAsset":"USDT","expiries":[1.0,2.0]},
@@ -316,7 +332,7 @@ mod tests {
     fn a_query_resolves_to_the_sole_chain_or_is_refused() {
         let resolved = |products: Option<&[DerivativeProduct]>, json: &str| {
             let mut query = query(json);
-            resolve_chain(products, &mut query).map(|()| query.chain)
+            resolve_chain(products, &[], &mut query).map(|()| query.chain)
         };
         let single = [option(0, ProductKind::Call, "BTCUSDT", "USDT", 1.)];
         assert_eq!(

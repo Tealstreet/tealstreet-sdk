@@ -372,3 +372,6 @@ reader rejects absent keys while allowing explicit null. Regenerate with the
 scoped `history` Cargo example and `history-generate.cjs`; run `history_fixtures`
 and `tests/history-contract.cjs`. Native projection has its own missing-value
 matrix and actual JSON fixture consumed through the SDK host and worker paths.
+
+Symbol conversion and resolution live in `../symbols` (`safe-cex-symbols`), below
+the engine. Tests here reach them as a dev-dependency only.

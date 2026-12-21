@@ -684,7 +684,8 @@ it('covers every disabled-delegation beta venue', () => {
   expect(venues).toContain('mexc');
   expect(disabledDelegation.map(({ label }) => label).sort()).toEqual(
     // derive left when its hosted statement signing enabled remote signing (TEAL-229).
-    ['kodiakfi', 'krakenspot', 'mode', 'what', 'woofi'].sort(),
+    // paper is LOCAL only: its construction rule declares no remote signing (TEAL-590).
+    ['kodiakfi', 'krakenspot', 'mode', 'paper', 'what', 'woofi'].sort(),
   );
 });
 
@@ -913,6 +914,7 @@ it.each<ExchangeName>(['apexomni'])('%s disposed public-only setup cannot constr
 it('refuses a private Derive RemoteSigner until its adapter can sign (TEAL-492)', () => {
   const { remoteSigner } = unusedSigners();
   const keyed: Partial<ExchangeOptions> = {
+    applicationId: '0x2222222222222222222222222222222222222222',
     key: '0x1111111111111111111111111111111111111111',
     secret: '',
     remoteSigner,

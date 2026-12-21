@@ -189,6 +189,7 @@ mod tests {
                 tickers: true,
                 positions: true,
                 positions_complete: true,
+                orders_stale: false,
             },
             coins: None,
             order_minimums: Vec::new(),

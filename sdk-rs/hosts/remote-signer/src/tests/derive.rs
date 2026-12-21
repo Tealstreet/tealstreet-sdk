@@ -114,7 +114,8 @@ fn answer(
         "derive",
         ids,
         &hosted_wallet::Account {
-            key: Some(OWNER.into()),
+            key: Some(ADDRESS.into()),
+            application_id: Some(OWNER.into()),
             testnet,
             ..Default::default()
         },
@@ -350,9 +351,9 @@ async fn derive_native_roundtrip_preserves_statement_receipt_and_signature_order
         let (remote, options) = account(
             link,
             "derive",
-            json!({"key":OWNER, "wallet":OWNER, "testnet":testnet}),
+            json!({"key":ADDRESS, "applicationId":OWNER, "testnet":testnet}),
         );
-        assert_eq!(options["wallet"], OWNER);
+        assert_eq!(options["applicationId"], OWNER);
         let (_, key, _) = refs(&options);
         let setup = remote
             .provider
@@ -393,7 +394,11 @@ async fn derive_native_roundtrip_preserves_statement_receipt_and_signature_order
 #[tokio::test]
 async fn derive_native_refuses_wrong_keys_algorithms_shapes_and_malformed_replies() {
     let (link, seen) = device(Box::new(|_| panic!("invalid graph reached device")));
-    let (remote, options) = account(link, "derive", json!({"key":OWNER}));
+    let (remote, options) = account(
+        link,
+        "derive",
+        json!({"key":ADDRESS, "applicationId":OWNER}),
+    );
     let (credential, key, _) = refs(&options);
     let valid = work(&key, &login(), vec![login_digest()]);
     let mut invalid = vec![vec![], valid.operations[1..].to_vec()];
@@ -443,7 +448,11 @@ async fn derive_native_refuses_wrong_keys_algorithms_shapes_and_malformed_replie
         json!({"error":"declined"}),
     ] {
         let (link, _) = device(Box::new(move |_| reply.clone()));
-        let (remote, options) = account(link, "derive", json!({"key":OWNER}));
+        let (remote, options) = account(
+            link,
+            "derive",
+            json!({"key":ADDRESS, "applicationId":OWNER}),
+        );
         let (_, key, _) = refs(&options);
         assert!(
             remote
@@ -474,7 +483,11 @@ async fn derive_native_refuses_a_reply_from_a_different_session_address() {
         }
         json!({"wsAuthSignature":output})
     }));
-    let (remote, options) = account(link, "derive", json!({"key":OWNER}));
+    let (remote, options) = account(
+        link,
+        "derive",
+        json!({"key":ADDRESS, "applicationId":OWNER}),
+    );
     let (_, key, _) = refs(&options);
     remote
         .provider

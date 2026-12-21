@@ -12,8 +12,10 @@ instrument is a perp.
 Book listeners are held by symbol. One registered before markets load subscribes when the
 socket opens, after the ticker frame; the instrument id is resolved from the store then.
 
-`key` is the owner wallet, not a credential. The registry's local signer setup must leave it
-in the options for the venue; only `secret` (the session key) goes to the provider.
+The owner wallet arrives as `applicationId`, which is NX's "main wallet address" field.
+`key` is the session key's address, which startup checks against the verified signing
+address. The registry's local signer setup must leave `key` in the options; only `secret`
+(the session key) goes to the provider.
 
 Order bodies are signed at dispatch: the nonce and expiry exist only once the engine
 releases the request, so tests and tapes compute them from the dispatch clock. The engine
@@ -30,5 +32,6 @@ come from that statement. A keyless server's device rebuilds them from the same 
 change a digest only in `statement.rs`, never beside it. Result values are
 `[sha256, address, signature...]`; `auth::signature` reads the address at index 1.
 
-`REFERRAL_CODE` in `src/lib.rs` is the only copy of Tealstreet's referral wallet. Derive has
-not confirmed it yet.
+`REFERRAL_CODE` in `src/lib.rs` carries Tealstreet's case-sensitive registered code
+from Derive's public referral registry. Order and replacement bodies send it
+as `referral_code`, and omit the optional `extra_fee`.

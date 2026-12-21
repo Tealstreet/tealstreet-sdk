@@ -491,6 +491,7 @@ pub fn settle(
                 .collect();
             data["error"] =
                 json!({"message":message,"outcome":if not_sent {"notSent"} else {"unknown"}});
+            crate::order_contract::copy_unknown_cause(&error, &mut data["error"]);
         }
     }
     out.action_outcome(name, data)
@@ -753,7 +754,7 @@ mod tests {
             ),
             (
                 "cancelAll",
-                Err(json!({"message":"ambiguous","outcome":"unknown"})),
+                Err(json!({"message":"ambiguous","outcome":"unknown","causeCode":"WRITE_TIMEOUT"})),
                 "unknown",
             ),
             (
@@ -770,6 +771,9 @@ mod tests {
             if expected == "unknown" {
                 assert_eq!(frame["d"]["error"]["outcome"], "unknown");
                 assert!(frame["d"]["result"].is_null());
+                if kind == "cancelAll" {
+                    assert_eq!(frame["d"]["error"]["causeCode"], "WRITE_TIMEOUT");
+                }
             }
         }
     }

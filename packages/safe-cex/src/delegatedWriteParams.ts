@@ -35,6 +35,7 @@ const orderFields = [
   'bybitBbo',
   'bybitSlippageToleranceTicks',
   'impliedVolatility',
+  'attachedStopScope',
 ] as const;
 
 export function isDelegatedOrderParams(value: unknown, close = false): value is DelegatedOrderParams {
@@ -68,6 +69,7 @@ export function isDelegatedOrderParams(value: unknown, close = false): value is 
     ['tpTriggerType', ['mark_price', 'last_price', 'index_price']],
     ['slTriggerType', ['mark_price', 'last_price', 'index_price']],
     ['stpMode', ['EXPIRE_TAKER', 'EXPIRE_MAKER', 'EXPIRE_BOTH']],
+    ['attachedStopScope', ['position', 'order']],
   ] as const)
     if (key in value && (typeof value[key] !== 'string' || !values.includes(value[key] as never))) return false;
   if ('clientOrderId' in value && !delegatedTarget(value.clientOrderId)) return false;

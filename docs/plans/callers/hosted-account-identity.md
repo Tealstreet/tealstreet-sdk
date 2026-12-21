@@ -24,6 +24,7 @@ the public credential used by its signer:
 | Backpack | `key`, a valid base64 Ed25519 public key |
 | Hyperliquid and Hyperliquid spot | the existing `hyperliquidSignerAddress` for the agent (see `public-key-admission.md`) and optional `vault`. `key` is the API-wallet field, a setting rather than identity: the venue binds the agent to one master. |
 | GRVT | existing `grvtTradingAccountId` and `grvtSignerAddress` |
+| Derive | `key`, the session key's address, under `applicationId`, the owner wallet, and optional `subaccount`: one session key covers every subaccount of its wallet. Both addresses may omit `0x`. `subaccount` is read as the venue reads it (trimmed, a decimal uint64). |
 | Paradex | existing `paradexAddress` and `subkeyAddress` (the subkey's Stark public key, as in `/auth/{subkey}`) |
 
 Ethereum addresses use their canonical lowercase 20-byte form. GRVT's trading
@@ -33,8 +34,8 @@ These fields are public values; no additional secret enters a COSIGNED init.
 The device obtains signer public values through its existing local provider.
 
 A DELEGATED init seals the signing secret, so trusted construction derives the
-signer (Hyperliquid, GRVT) or Stark public key (Paradex) from it and refuses an
-init whose claimed field differs. A claim therefore cannot select another key's
+signer (Hyperliquid, GRVT), session key address (Derive) or Stark public key
+(Paradex) from it and refuses an init whose claimed field differs. A claim therefore cannot select another key's
 actor. COSIGNED binds the same fields through its possession proof.
 
 Lighter and Lighter Robinhood keep their existing `(userId, accountName)` label
@@ -95,6 +96,7 @@ Wallet tuples are ordered as follows:
 
 - Hyperliquid: signer address, vault (empty for the main wallet).
 - GRVT: decimal trading account, signer address.
+- Derive: session key address, owner wallet, decimal subaccount (empty when unset).
 - Paradex: account address, subkey Stark public key.
 
 The additive native `remote_account_with_key_id` constructor accepts that hint.
