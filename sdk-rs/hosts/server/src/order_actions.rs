@@ -548,18 +548,23 @@ impl ActionGuard {
         }
     }
     pub(crate) fn check(&self) -> Result<(), &'static str> {
-        crate::auth::Verifier::check_expiry(self.token_expires_at_ms, crate::accounts::now_ms())?;
-        if self.deadline.expired() {
-            Err(
-                "This action expired before it could finish. Check your open orders and positions before trying again.",
-            )
-        } else if !self.registration.action_active() {
-            Err(
+        self.exec_fence()
+            .map_err(safe_cex_exec::native::ActionFenceError::message)
+    }
+
+    pub(crate) fn exec_fence(&self) -> Result<(), safe_cex_exec::native::ActionFenceError> {
+        use safe_cex_exec::native::ActionFenceError;
+        crate::auth::Verifier::check_expiry(self.token_expires_at_ms, crate::accounts::now_ms())
+            .map_err(ActionFenceError::Closed)?;
+        if !self.registration.action_active() {
+            return Err(ActionFenceError::Closed(
                 "The account connection changed before this action could finish. Check your open orders and positions before trying again.",
-            )
-        } else {
-            Ok(())
+            ));
         }
+        if self.deadline.expired() {
+            return Err(ActionFenceError::Deadline);
+        }
+        Ok(())
     }
 }
 

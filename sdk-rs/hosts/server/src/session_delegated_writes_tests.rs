@@ -226,7 +226,7 @@ impl Transport for Tape {
                 result["result"]["list"][0]["side"] = "Sell".into();
                 result["result"]["list"][0]["reduceOnly"] = true.into();
             }
-            if self.full_stop {
+            if self.full_stop && request.url.contains("settleCoin=USDT") {
                 // Bybit's Full position stop: a position setting with no own order quantity.
                 result["result"]["list"]
                     .as_array_mut()

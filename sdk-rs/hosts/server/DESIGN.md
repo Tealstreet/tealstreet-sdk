@@ -2016,6 +2016,15 @@ Retirement fences new legs and drops stale outcomes; already handed-off work
 remains uncertain. An aborted/abandoned nuke settles unknown on
 its captured output, never another owner's registration.
 
+Hosted typed EXEC uses the same 10-second dispatch deadline. It can still
+report the venue's reply to a request handed off before expiry while the
+initiating registration and token are valid. The outcome notice and correlated
+EXEC reply describe the known effects and any skipped steps. Partial order IDs
+are retained as reconciliation evidence. Break-even warns
+of missing protection if the old stops may have been removed and the new stop
+was unsent or unconfirmed. The deadline blocks replacement attempts and later
+command steps. The typed action receipt still reports admission separately.
+
 Typed action outcomes are `applied`, `refused` with a proven `notSent`, or
 `unknown`. Multi-leg failures and errors lacking no-dispatch proof are unknown.
 An engine `rejected` error (every released leg definitively refused by the venue)
