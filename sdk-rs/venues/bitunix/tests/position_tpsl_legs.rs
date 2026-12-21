@@ -271,6 +271,134 @@ fn an_update_between_the_startup_reads_lists_the_position_stop_whole() {
     assert_eq!(started(Some(update)), [(0.0, 0.0, true); 2]);
 }
 
+/// The pending list as Bitunix answered it live on 2026-12-21 (TEAL-960), scaled to the fixture
+/// position. A position TP/SL with one leg still sizes the leg it does not hold; a sized TP/SL,
+/// an entry's attached legs included, leaves that size null. A sized TP/SL given a second leg
+/// by an edit sizes both, as a position TP/SL with both legs does, so neither is told apart.
+const LIVE_PENDING: &str = r#"{"code":0,"data":[{"id":"whole","positionId":"position-1","symbol":"BTCUSDT","base":"BTC","quote":"USDT","tpPrice":null,"tpStopType":"LAST_PRICE","slPrice":"100000","slStopType":"MARK_PRICE","tpOrderType":null,"tpOrderPrice":null,"slOrderType":"MARKET","slOrderPrice":null,"tpQty":"0.01","slQty":"0.01"},{"id":"part","positionId":"position-1","symbol":"BTCUSDT","base":"BTC","quote":"USDT","tpPrice":null,"tpStopType":"LAST_PRICE","slPrice":"101000","slStopType":"MARK_PRICE","tpOrderType":null,"tpOrderPrice":null,"slOrderType":"MARKET","slOrderPrice":null,"tpQty":null,"slQty":"0.004"},{"id":"sized","positionId":"position-1","symbol":"BTCUSDT","base":"BTC","quote":"USDT","tpPrice":"90000","tpStopType":"MARK_PRICE","slPrice":null,"slStopType":"LAST_PRICE","tpOrderType":"MARKET","tpOrderPrice":null,"slOrderType":null,"slOrderPrice":null,"tpQty":"0.01","slQty":null},{"id":"edited","positionId":"position-1","symbol":"BTCUSDT","base":"BTC","quote":"USDT","tpPrice":"89500","tpStopType":"MARK_PRICE","slPrice":"102000","slStopType":"MARK_PRICE","tpOrderType":"MARKET","tpOrderPrice":null,"slOrderType":"MARKET","slOrderPrice":null,"tpQty":"0.004","slQty":"0.004"}]}"#;
+
+/// A fresh engine, as after a page reload, whose first TP/SL read is `tpsl`.
+fn reloaded(tpsl: &str) -> (TestEngine, SocketId) {
+    let mut e = engine(Options {
+        key: Some("replay-key".into()),
+        secret: Some("replay-secret".into()),
+        ..Options::default()
+    });
+    e.start(0.0);
+    let mut private = None;
+    for _ in 0..20 {
+        for action in prepared_now(&mut e) {
+            match action {
+                Action::WsConnect { socket, url, .. } => {
+                    if url.contains("/private/") {
+                        private = Some(socket);
+                    }
+                    e.handle(0.0, Event::WsOpened { socket });
+                }
+                Action::Http(r) => {
+                    let body = if r.url.ends_with("/trading_pairs") {
+                        PAIRS
+                    } else if r.url.ends_with("/tickers") {
+                        TICKERS
+                    } else if r.url.contains("get_pending_positions") {
+                        POSITIONS
+                    } else if r.url.contains("/tpsl/") {
+                        tpsl
+                    } else if r.url.contains("get_pending_orders") {
+                        r#"{"code":0,"data":{"orderList":[]}}"#
+                    } else {
+                        ACCOUNT
+                    };
+                    reply(&mut e, r.id, body);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(e.store().loaded().orders);
+    (e, private.unwrap())
+}
+
+fn listed(e: &TestEngine, id: &str) -> (f64, f64, bool, f64) {
+    let row = e.store().order(id).unwrap();
+    (row.amount, row.remaining, row.reduce_only, row.price)
+}
+
+/// After a reload nothing typed has named the position TP/SL yet; its shape in the pending list
+/// still says it covers the whole position, and a sized TP/SL keeps its size (TEAL-960).
+#[test]
+fn a_position_stop_is_listed_whole_after_a_reload() {
+    let (mut e, _) = reloaded(LIVE_PENDING);
+    assert_eq!(listed(&e, "whole"), (0.0, 0.0, true, 100000.0));
+    assert_eq!(listed(&e, "part"), (0.004, 0.004, false, 101000.0));
+    assert_eq!(listed(&e, "sized"), (0.01, 0.01, false, 90000.0));
+    assert_eq!(
+        listed(&e, "edited__position-1__sl"),
+        (0.004, 0.004, false, 102000.0)
+    );
+    // The engine treats it as the position's own: a whole TP keeps the trader's stop on it.
+    let write = place(
+        &mut e,
+        3,
+        protection(OrderType::TakeProfit, 89000.0),
+        LIVE_PENDING,
+    );
+    let p: serde_json::Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (&p["tpPrice"], &p["slPrice"]),
+        (&"89000".into(), &"100000".into()),
+        "{p}"
+    );
+}
+
+/// Only a positive size proves a leg the order does not hold (TEAL-960).
+#[test]
+fn a_zero_size_does_not_list_a_stop_whole() {
+    let zero = LIVE_PENDING.replacen(r#""tpQty":"0.01""#, r#""tpQty":"0""#, 1);
+    let (e, _) = reloaded(&zero);
+    assert_eq!(listed(&e, "whole").0, 0.01);
+}
+
+/// Only the pending list is proven to null the unpriced leg's size, so a typeless push never
+/// proves a position TP/SL by shape (TEAL-960).
+#[test]
+fn a_typeless_push_with_an_unpriced_size_keeps_its_size() {
+    let (mut e, socket) = reloaded(NO_TPSL);
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"CREATE","symbol":"BTCUSDT","orderId":"pushed","positionId":"position-1","side":"BUY","status":"NEW","tpQty":"0.004","slQty":"0.004","slStopType":"MARK_PRICE","slPrice":"101000"}}"#,
+    );
+    assert_eq!(listed(&e, "pushed"), (0.004, 0.004, true, 101000.0));
+}
+
+/// A live update after a reload, typed or not, never puts its size on the position stop (TEAL-960).
+#[test]
+fn a_sized_live_update_after_a_reload_keeps_the_position_stop_whole() {
+    for kind in ["", r#","type":"POSITION_TPSL""#] {
+        let (mut e, socket) = reloaded(LIVE_PENDING);
+        event(
+            &mut e,
+            socket,
+            &format!(
+                r#"{{"ch":"tpsl","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"whole","positionId":"position-1","side":"BUY","status":"NEW"{kind},"slQty":"0.01","slStopType":"MARK_PRICE","slPrice":"100500"}}}}"#
+            ),
+        );
+        assert_eq!(
+            listed(&e, "whole"),
+            (0.0, 0.0, true, 100500.0),
+            "kind {kind:?}"
+        );
+        let actions = prepared_now(&mut e);
+        drive(&mut e, actions, LIVE_PENDING);
+        assert_eq!(
+            listed(&e, "whole").0,
+            0.0,
+            "kind {kind:?}, after the next read"
+        );
+    }
+}
+
 #[test]
 fn a_position_tpsl_with_both_legs_lists_two_orders() {
     let (mut e, socket) = with_full_stop(false);

@@ -411,6 +411,16 @@ impl Replay {
                     T0 + self.now,
                 );
             }
+            // the group an own Orderly entry's send answered with, recorded as the gate records it
+            if let Some(entries) = event.opt("entries") {
+                let ids: Vec<String> = entries
+                    .arr()
+                    .iter()
+                    .map(|id| id.str().to_string())
+                    .collect();
+                self.state
+                    .remember_own_auto_stop_entries(&ids, ACCOUNT, T0 + self.now);
+            }
             self.orders = orders_of(event.get("orders"));
             self.positions = event.get("positions").clone();
             self.schedule();

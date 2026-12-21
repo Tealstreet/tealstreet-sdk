@@ -1173,6 +1173,54 @@ async fn a_stop_shown_under_its_answered_group_is_the_residents_own() {
     set_current(previous);
 }
 
+// TEAL-959: Bitunix lists the resident's stop as `<order>__<position>__sl` once a take profit
+// joins it; the hold its placement left ends on that name too, so the side is maintained again.
+#[tokio::test]
+async fn a_bitunix_stop_shown_beside_a_take_profit_settles_its_hold() {
+    let mut world = world();
+    world.venue.store.borrow_mut().venue = "bitunix".into();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["77"]"#.to_owned())));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert!(!world.resident.held().is_empty());
+    let shown = full_stop_at("77__9__sl", world.placed()[0].trigger_price.unwrap());
+    world.venue.store.borrow_mut().orders.push(shown);
+    world.resident.round(true).await;
+    assert!(world.resident.held().is_empty());
+    assert_eq!(world.placed().len(), 1);
+}
+
+// TEAL-959 (review of #4463): the trader cancels only the take profit sharing their Bitunix stop's
+// order while a client writes, then leaves; the resident taking over in the gap still waits 5 s
+// for the venue to put that stop back, as the web notes it on every frame.
+#[tokio::test]
+async fn a_resident_taking_over_waits_for_a_bitunix_stop_put_back() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.venue.store.borrow_mut().venue = "bitunix".into();
+    world.held.set(true);
+    world.resident.deliver(&delivery(1, true));
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(full_stop_at("R__9__sl", 57_000.0));
+    world.resident.round(true).await;
+    world.venue.store.borrow_mut().orders.clear();
+    world.resident.round(true).await;
+    world.held.set(false);
+    clock.0.set(1_001_000.0);
+    world.resident.round(true).await;
+    assert!(world.placed().is_empty(), "{:?}", world.writes());
+    clock.0.set(1_005_500.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    set_current(previous);
+}
+
 // Codex r3 7 (#4417): the unresolved signal names no account, symbol or order: its journal line
 // and its Sentry event carry only the closed fields other server events do.
 #[tokio::test]
@@ -2571,5 +2619,56 @@ async fn a_client_joining_during_a_write_hears_client_after_the_hold_then_settle
     world.venue.sent.borrow_mut().clear();
     world.resident.round(true).await;
     assert!(world.venue.sent.borrow().is_empty(), "within the settle");
+    set_current(previous);
+}
+
+#[tokio::test]
+async fn places_the_auto_stop_on_mark_where_the_venue_offers_it() {
+    for (venue, source) in [
+        ("bybit", Some(engine::StopTriggerType::MarkPrice)),
+        ("blofin", Some(engine::StopTriggerType::MarkPrice)),
+        ("apexomni", None),
+        ("hyperliquid", None),
+        ("kucoin", None),
+    ] {
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = venue.into();
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        let placed = world.placed();
+        assert_eq!(placed.len(), 1, "{venue}: {:?}", world.venue.sent.borrow());
+        assert_eq!(placed[0].sl_trigger_type, source, "{venue}");
+        assert_eq!(placed[0].trigger_type, None, "{venue}");
+        assert_eq!(placed[0].tp_trigger_type, None, "{venue}");
+    }
+}
+
+// #4464 review: a maintaining page that joins and leaves inside one resident write (told
+// "resident", since the write waits) may have placed its own stop: the resident waits out the
+// settle before its next write, though it never stopped acting as the writer.
+#[tokio::test]
+async fn a_client_joining_and_leaving_inside_one_write_still_costs_the_settle() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.resident.deliver(&delivery(1, false));
+    world.resident.round(true).await;
+    assert_eq!(world.writers(), vec![json!("resident")]);
+    // a write waits; a maintaining page joins, is told "resident", and leaves before it settles
+    world.resident.writing_out = true;
+    world.held.set(true);
+    world.resident.take_input(Input::Joined);
+    world.held.set(false);
+    world.resident.writing_out = false;
+    world.resident.after_write();
+    assert_eq!(world.writers(), vec![json!("resident"), json!("resident")]);
+    clock.0.set(1_000_100.0);
+    world.resident.deliver(&delivery(2, true));
+    world.resident.round(true).await;
+    assert!(world.placed().is_empty(), "within the settle");
+    clock.0.set(1_002_200.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
     set_current(previous);
 }
