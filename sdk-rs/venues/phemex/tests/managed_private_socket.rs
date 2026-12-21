@@ -509,19 +509,146 @@ fn an_unmatched_replace_row_cannot_cover_the_order_book() {
 
 #[test]
 fn a_working_successor_in_the_same_snapshot_covers_the_replace() {
-    let mut h = Harness::new();
-    h.open();
-    h.message(AUTHED);
     let replaced = replaced_out_order();
     let successor = ORDER.replace(
         r#""ordStatus":"New""#,
         r#""ordStatus":"New","execStatus":"ReAdded""#,
     );
+    for rows in [
+        format!("{replaced},{successor}"),
+        format!("{successor},{replaced}"),
+    ] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(AUTHED);
+        h.message(&format!(
+            r#"{{"type":"snapshot","sequence":1,"orders_p":[{rows}]}}"#
+        ));
+        assert!(h.e.store().loaded().orders && !h.e.store().loaded().orders_stale);
+        assert!(h.e.store().order("one").is_some());
+    }
+}
+
+#[test]
+fn an_ordinary_cancel_at_the_replace_timestamp_is_ambiguous() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let replaced = replaced_out_order();
+    let cancel = ORDER.replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
     h.message(&format!(
-        r#"{{"type":"snapshot","sequence":1,"orders_p":[{replaced},{successor}]}}"#
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{replaced},{cancel}]}}"#
     ));
-    assert!(h.e.store().loaded().orders && !h.e.store().loaded().orders_stale);
-    assert!(h.e.store().order("one").is_some());
+    assert!(h.e.store().loaded().orders_stale);
+}
+
+#[test]
+fn a_replacement_marker_outlives_a_retry_that_only_lists_its_predecessor() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(NOW + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    let replaced = replaced_out_order().replace("1700000000000000001", "1700000000000000002");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{replaced}]}}"#
+    ));
+    assert!(h.e.store().loaded().orders_stale);
+    let second = h.socket();
+    h.advance(NOW + 20_000.);
+    assert_ne!(h.socket(), second);
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    assert!(
+        h.e.store().loaded().orders_stale,
+        "the retry must remember the replacement marker"
+    );
+    let third = h.socket();
+    h.advance(NOW + 34_000.);
+    assert_ne!(h.socket(), third);
+    h.open();
+    h.message(AUTHED);
+    let confirmed = snapshot(1)
+        .replace("1700000000000000001", "1700000000000000003")
+        .replace("69000", "69100");
+    h.message(&confirmed);
+    assert!(!h.e.store().loaded().orders_stale);
+    assert_eq!(h.e.store().order("one").unwrap().price, 69100.);
+}
+
+#[test]
+fn a_versionless_reconnect_row_cannot_replace_a_known_native_order() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(NOW + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    let canceled = ORDER
+        .replace(r#","transactTimeNs":1700000000000000001"#, "")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"snapshot","timestamp":1700000000000000005,"sequence":1,"orders_p":[{canceled}]}}"#
+    ));
+    assert!(h.e.store().loaded().orders_stale);
+    assert_eq!(h.e.store().order("one").unwrap().status, OrderStatus::Open);
+}
+
+#[test]
+fn an_incremental_replace_marker_still_guards_the_next_snapshot() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let replaced = replaced_out_order().replace("1700000000000000001", "1700000000000000002");
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{replaced}]}}"#
+    ));
+    assert!(h.e.store().loaded().orders_stale);
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(NOW + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    assert!(h.e.store().loaded().orders_stale);
+    assert_eq!(h.e.store().order("one").unwrap().price, 69000.);
+}
+
+#[test]
+fn an_incremental_packet_time_does_not_outrank_a_native_order_version() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let row = ORDER.replace(r#","transactTimeNs":1700000000000000001"#, "");
+    h.message(&format!(
+        r#"{{"type":"incremental","timestamp":1700000000000000005,"sequence":2,"orders_p":[{row}]}}"#
+    ));
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(NOW + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    assert!(!h.e.store().loaded().orders_stale);
+    assert_eq!(h.e.store().order("one").unwrap().status, OrderStatus::Open);
 }
 
 #[test]

@@ -250,6 +250,7 @@ pub struct State {
     terminal_queue: VecDeque<(String, u64)>,
     terminal_floor: u64,
     order_versions: HashMap<String, u64>,
+    order_replacements: HashMap<String, ReplacementEvidence>,
     position_versions: HashMap<String, u64>,
     position_absent: HashSet<String>,
     fills: HashSet<String>,
@@ -1459,8 +1460,13 @@ impl PhemexPerpetuals {
                 .orders_p
                 .map(|r| serde_json::from_str::<Vec<OrderRow<'_>>>(r.get()))
             {
-                retain_latest_replacement_rows(&mut rows, &self.account.order_versions);
-                forget_finished(cx, &rows);
+                let mut replacements = self.account.order_replacements.clone();
+                retain_snapshot_replacements(
+                    &mut rows,
+                    &self.account.order_versions,
+                    &mut replacements,
+                );
+                forget_finished(cx, &rows, &self.account);
             }
             cx.notice(
                 Level::Warn,
@@ -1515,9 +1521,12 @@ impl PhemexPerpetuals {
                 return true;
             }
         };
-        let mut unproven_orders = snapshot
-            && orders.as_mut().is_some_and(|rows| {
-                retain_latest_replacement_rows(rows, &self.account.order_versions)
+        let mut snapshot_replacements = snapshot.then(|| self.account.order_replacements.clone());
+        let mut unproven_orders = orders
+            .as_mut()
+            .zip(snapshot_replacements.as_mut())
+            .is_some_and(|(rows, replacements)| {
+                retain_snapshot_replacements(rows, &self.account.order_versions, replacements)
             });
         let mut covered_versions = HashMap::<&str, bool>::new();
         for row in orders.iter().flatten() {
@@ -1526,11 +1535,8 @@ impl PhemexPerpetuals {
             }
             if snapshot && let Some(&known) = self.account.order_versions.get(row.order_id.as_ref())
             {
-                let version = order_row_version(row, message.timestamp);
                 let covered = covered_versions.entry(row.order_id.as_ref()).or_default();
-                *covered |= (version == 0 || version >= known)
-                    && !row.replaced_out()
-                    && !row.unrecognized();
+                *covered |= row.version() >= known && !row.replaced_out() && !row.unrecognized();
             }
             if !row.unrecognized() {
                 continue;
@@ -1709,11 +1715,21 @@ impl PhemexPerpetuals {
             self.account.sequence = Some(sequence);
         }
         if let Some(rows) = orders {
+            if let Some(replacements) = snapshot_replacements {
+                self.account.order_replacements = replacements;
+            } else {
+                note_replacement_markers(
+                    &rows,
+                    &self.account.order_versions,
+                    &mut self.account.order_replacements,
+                );
+            }
             let safe_snapshot = snapshot
                 && !unproven_orders
                 && self.account.snapshot_revision == Some(self.account.order_revision)
                 && self.trading.settled();
             let mut staged = Vec::new();
+            let mut resolved_replacements = HashSet::new();
             for row in &rows {
                 if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
                     continue;
@@ -1723,6 +1739,16 @@ impl PhemexPerpetuals {
                     // does through a replace until the same id's `ReAdded` row.
                     if !snapshot {
                         let version = order_row_version(row, message.timestamp);
+                        if row.unrecognized()
+                            && let Some(evidence) = self
+                                .account
+                                .order_replacements
+                                .get_mut(row.order_id.as_ref())
+                            && row.version() >= evidence.observed
+                        {
+                            evidence.observed = row.version();
+                            resolved_replacements.remove(row.order_id.as_ref());
+                        }
                         self.account_fill(cx, row, version);
                     } else if safe_snapshot && let Some(order) = cx.store.order(&row.order_id) {
                         staged.push(order.clone());
@@ -1753,17 +1779,32 @@ impl PhemexPerpetuals {
                 {
                     continue;
                 }
+                let native_version = row.version();
                 if self
                     .account
                     .order_versions
                     .get(row.order_id.as_ref())
-                    .is_some_and(|last| version > 0 && version < *last)
+                    .is_some_and(|last| native_version > 0 && native_version < *last)
                 {
                     continue;
                 }
-                self.account
-                    .order_versions
-                    .insert(row.order_id.to_string(), version);
+                if !snapshot
+                    && let Some(evidence) = self
+                        .account
+                        .order_replacements
+                        .get_mut(row.order_id.as_ref())
+                {
+                    evidence.observed = evidence.observed.max(native_version);
+                    if !evidence.resolved_by(row) {
+                        continue;
+                    }
+                    resolved_replacements.insert(row.order_id.as_ref());
+                }
+                if native_version > 0 {
+                    self.account
+                        .order_versions
+                        .insert(row.order_id.to_string(), native_version);
+                }
                 if matches!(row.pos_side.as_ref(), "Long" | "Short" | "Merged") {
                     self.account
                         .order_sides
@@ -1794,6 +1835,9 @@ impl PhemexPerpetuals {
                     }
                 }
             }
+            for id in resolved_replacements {
+                self.account.order_replacements.remove(id);
+            }
             if safe_snapshot {
                 // Execution events share the frame: a later Filled ends an earlier partial row,
                 // and the newest row of an order wins.
@@ -1809,6 +1853,7 @@ impl PhemexPerpetuals {
                 self.account.order_versions.retain(|id, _| {
                     active.contains(id.as_str()) || self.account.terminals.contains_key(id)
                 });
+                self.account.order_replacements.clear();
                 self.account
                     .order_sides
                     .retain(|id, _| active.contains(id.as_str()));
@@ -1821,7 +1866,7 @@ impl PhemexPerpetuals {
                 self.account.uncertainty_overflow = false;
             }
             // An order the frame reports finished, a snapshot then dropping it, is not lost.
-            forget_finished(cx, &rows);
+            forget_finished(cx, &rows, &self.account);
             self.account.order_revision += 1;
             self.wake_replacements(cx);
             if snapshot {
@@ -1832,6 +1877,9 @@ impl PhemexPerpetuals {
                 }
                 self.account.snapshot = true;
                 self.orders_reconcile(cx);
+            } else if !self.account.order_replacements.is_empty() {
+                cx.hold_order_coverage();
+                self.arm_order_snapshot_retry(cx);
             }
             let owed: Vec<_> = self
                 .account
@@ -3097,67 +3145,129 @@ fn order_row_version(row: &OrderRow<'_>, timestamp: u64) -> u64 {
     if version > 0 { version } else { timestamp }
 }
 
-/// Keeps the latest native row of each replacement, preserving unreadable evidence.
-/// Returns true when a replacement cannot be resolved from the snapshot's rows.
-fn retain_latest_replacement_rows(
-    rows: &mut Vec<OrderRow<'_>>,
-    known_versions: &HashMap<String, u64>,
-) -> bool {
-    let mut latest = HashMap::<String, Option<(u64, usize)>>::new();
-    for (index, row) in rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row.replaced_out())
-    {
-        let stamp = (row.version(), index);
-        let newest = latest
-            .entry(row.order_id.to_string())
-            .or_insert(Some(stamp));
-        if let Some(newest) = newest {
-            *newest = (*newest).max(stamp);
-        }
-    }
-    if latest.is_empty() {
-        return false;
-    }
-    for (index, row) in rows.iter().enumerate() {
-        let Some(newest) = latest.get_mut(row.order_id.as_ref()) else {
-            continue;
-        };
+#[derive(Clone, Copy)]
+struct ReplacementEvidence {
+    marker: u64,
+    observed: u64,
+}
+
+impl ReplacementEvidence {
+    fn resolved_by(self, row: &OrderRow<'_>) -> bool {
         let version = row.version();
-        if version == 0 {
-            *newest = None;
-            continue;
-        }
-        if row.replaced_out()
+        let readded = row.exec_status == "ReAdded" && row.status() == Some(OrderStatus::Open);
+        !row.unrecognized()
+            && !row.replaced_out()
+            && version > 0
+            && version >= self.observed
+            && (self.marker > 0 && version > self.marker || readded)
+    }
+}
+
+fn note_replacement_marker(
+    row: &OrderRow<'_>,
+    replacements: &mut HashMap<String, ReplacementEvidence>,
+) {
+    let version = row.version();
+    let evidence = replacements
+        .entry(row.order_id.to_string())
+        .or_insert(ReplacementEvidence {
+            marker: version,
+            observed: version,
+        });
+    evidence.observed = evidence.observed.max(version);
+    evidence.marker = if evidence.marker == 0 || version == 0 {
+        0
+    } else {
+        evidence.marker.max(version)
+    };
+}
+
+fn note_replacement_markers(
+    rows: &[OrderRow<'_>],
+    known_versions: &HashMap<String, u64>,
+    replacements: &mut HashMap<String, ReplacementEvidence>,
+) {
+    for row in rows.iter().filter(|row| row.replaced_out()) {
+        let version = row.version();
+        if version == 0
             || known_versions
                 .get(row.order_id.as_ref())
-                .is_some_and(|last| version < *last)
+                .is_none_or(|&known| version >= known)
         {
-            continue;
+            note_replacement_marker(row, replacements);
         }
-        if let Some(newest) = newest {
-            *newest = (*newest).max((version, index));
+    }
+}
+
+/// Keeps only unambiguous snapshots of replacements. A packet timestamp cannot order their rows.
+fn retain_snapshot_replacements(
+    rows: &mut Vec<OrderRow<'_>>,
+    known_versions: &HashMap<String, u64>,
+    replacements: &mut HashMap<String, ReplacementEvidence>,
+) -> bool {
+    for row in rows.iter().filter(|row| row.replaced_out()) {
+        note_replacement_marker(row, replacements);
+    }
+    if replacements.is_empty() {
+        return false;
+    }
+    let mut groups = HashMap::<&str, Vec<usize>>::new();
+    for (index, row) in rows.iter().enumerate() {
+        if replacements.contains_key(row.order_id.as_ref()) {
+            groups.entry(row.order_id.as_ref()).or_default().push(index);
+        }
+    }
+    let mut keep = vec![true; rows.len()];
+    let mut unresolved = false;
+    for (id, group) in groups {
+        let evidence = replacements.get_mut(id).expect("grouped replacement");
+        let mut untimed = false;
+        for &index in &group {
+            keep[index] = false;
+            let version = rows[index].version();
+            evidence.observed = evidence.observed.max(version);
+            untimed |= version == 0;
+        }
+        let known = known_versions.get(id).copied().unwrap_or_default();
+        let mut newest = group.into_iter().filter(|&index| {
+            let row = &rows[index];
+            !row.replaced_out() && row.version() == evidence.observed
+        });
+        if let Some(index) = newest.next()
+            && !untimed
+            && evidence.observed >= known
+            && newest.next().is_none()
+            && evidence.resolved_by(&rows[index])
+        {
+            keep[index] = true;
+        } else {
+            unresolved = true;
         }
     }
     let mut index = 0;
-    let mut unresolved = latest.values().any(Option::is_none);
-    rows.retain(|row| {
-        let replacement = latest.get(row.order_id.as_ref());
-        let keep =
-            replacement.is_none_or(|newest| newest.is_some_and(|(_, newest)| index == newest));
-        unresolved |= keep && replacement.is_some() && (row.replaced_out() || row.unrecognized());
+    rows.retain(|_| {
+        let retain = keep[index];
         index += 1;
-        keep
+        retain
     });
     unresolved
 }
 
 /// Ends the kept lost copy of each order, and its legs, that `rows` report finished.
-fn forget_finished(cx: &mut Cx<'_, Pending>, rows: &[OrderRow<'_>]) {
+fn forget_finished(cx: &mut Cx<'_, Pending>, rows: &[OrderRow<'_>], account: &State) {
     let finished: Vec<String> = rows
         .iter()
-        .filter(|row| !row.unrecognized() && row.terminal())
+        .filter(|row| {
+            !row.unrecognized()
+                && row.terminal()
+                && !account
+                    .order_replacements
+                    .contains_key(row.order_id.as_ref())
+                && account
+                    .order_versions
+                    .get(row.order_id.as_ref())
+                    .is_none_or(|&known| row.version() == 0 || row.version() >= known)
+        })
         .flat_map(|row| {
             let id = row.order_id.to_string();
             [format!("{id}__stop_loss"), format!("{id}__take_profit"), id]
