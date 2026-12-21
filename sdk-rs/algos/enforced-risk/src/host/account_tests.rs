@@ -1203,3 +1203,29 @@ fn a_candidate_cannot_name_the_hedge_leg_it_closes() {
     let wire = opening_wire(&held, &request);
     assert!(!sends(&wire), "{wire}");
 }
+
+#[test]
+fn a_stop_the_host_shows_open_is_priced_from_its_venue_row_while_that_row_reads_creating() {
+    let mut held = store(Some(long(0.1)));
+    held.venue = "hyperliquid".into();
+    let mut whole = owned_long_stop(59_400.0).0;
+    whole.id = "101".into();
+    whole.amount = 0.0;
+    whole.remaining = 0.0;
+    let mut farther = owned_long_stop(58_000.0).0;
+    farther.id = "102".into();
+    farther.close = Some(false);
+    let mut acknowledged = farther.clone();
+    farther.status = engine::OrderStatus::Creating;
+    held.orders = vec![whole, farther];
+    let mut request = opening(enforced(false), 0.01);
+    request.candidate = serde_json::from_value(json!({
+        "side": "buy",
+        "legs": [{ "price": 59_990.0, "nativeSize": 0.01, "marketFilled": false }],
+    }))
+    .unwrap();
+    acknowledged.status = engine::OrderStatus::Open;
+    request.in_progress_orders = vec![acknowledged];
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
+}

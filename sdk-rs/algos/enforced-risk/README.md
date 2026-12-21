@@ -24,7 +24,8 @@ unsettled amend (`stopTerms`, matched by id and symbol), its in-progress order r
 the web's open-order list merges them) and whether
 the order only opens (`opening`). A protective stop is priced from its amend record and
 the venue's own row, never the host's row, and protects nothing with neither (nor with only
-its record once the order list is complete); a row the venue lists twice counts once; and
+its record once the order list is complete); a row the venue lists twice counts once, a closed or cancelled row never
+holds a leg, and a candidate names no hedge leg; and
 a one-way flip gets closing credit only on the venues where the web sends reduce-only
 markets. Outside Auto SL the order's
 own stop folds into the side's plan, as `withOrderStop` does. The caller keeps the

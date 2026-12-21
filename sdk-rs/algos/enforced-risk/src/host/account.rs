@@ -310,7 +310,7 @@ fn with_host_rows<'a>(
         let venue = store
             .orders
             .iter()
-            .find(|v| v.id == row.id && v.symbol == row.symbol && !creating(v));
+            .find(|v| v.id == row.id && v.symbol == row.symbol);
         let protective = row.reduce_only || covers_whole(row);
         // a protective stop is priced from its amend record and the venue's own row, never the
         // host's row; with neither it protects nothing
