@@ -172,6 +172,10 @@ fn merge_maps(a: Option<&OwnedTimes>, b: Option<&OwnedTimes>) -> Option<OwnedTim
 
 /// TS: readAutoStopOwned. The record as stored, normalised; anything unreadable is empty.
 pub fn read_auto_stop_owned(value: &Value) -> AutoStopOwned {
+    read_auto_stop_owned_for(value, None)
+}
+
+pub(super) fn read_auto_stop_owned_for(value: &Value, account: Option<&str>) -> AutoStopOwned {
     let Some(record) = value.as_object() else {
         return AutoStopOwned::default();
     };
@@ -181,10 +185,13 @@ pub fn read_auto_stop_owned(value: &Value) -> AutoStopOwned {
             continue;
         };
         let mut times = OwnedTimes::new();
-        for (account, value) in accounts {
+        for (name, value) in accounts
+            .iter()
+            .filter(|(name, _)| account.is_none_or(|only| name.as_str() == only))
+        {
             let ids = newest(account_times(Some(value)));
             if !ids.is_empty() {
-                times.insert(account.clone(), ids);
+                times.insert(name.clone(), ids);
             }
         }
         if !times.is_empty() {
@@ -194,7 +201,9 @@ pub fn read_auto_stop_owned(value: &Value) -> AutoStopOwned {
     if let Some(adopted) = record.get("adopted").and_then(Value::as_object) {
         let accounts: BTreeMap<String, bool> = adopted
             .iter()
-            .filter(|(_, flag)| **flag == Value::Bool(true))
+            .filter(|(name, flag)| {
+                **flag == Value::Bool(true) && account.is_none_or(|only| name.as_str() == only)
+            })
             .map(|(account, _)| (account.clone(), true))
             .collect();
         if !accounts.is_empty() {

@@ -171,23 +171,25 @@ struct Policy {
 }
 
 impl Policy {
-    fn of(delivery: &Delivery) -> Self {
+    fn of(delivery: &Delivery, account: &str) -> Self {
+        let mut state = AutoStopState::new(
+            with_enforced_risk_defaults(&delivery.mode),
+            &Value::Null,
+            &delivery.frozen,
+            &delivery.excluded,
+        );
+        state.merge_stored_owned(&delivery.owned, account);
         Policy {
             revision: delivery.revision,
-            state: AutoStopState::new(
-                with_enforced_risk_defaults(&delivery.mode),
-                &delivery.owned,
-                &delivery.frozen,
-                &delivery.excluded,
-            ),
+            state,
             planned: delivery.planned_stops.clone(),
         }
     }
 
     /// Ownership copies merge independently of policy revisions. A newer revision also
     /// replaces the policy, planned stops, exclusions and frozen max loss.
-    fn take(&mut self, delivery: &Delivery) {
-        self.state.merge_stored_owned(&delivery.owned);
+    fn take(&mut self, delivery: &Delivery, account: &str) {
+        self.state.merge_stored_owned(&delivery.owned, account);
         if delivery.revision <= self.revision {
             return;
         }
@@ -655,9 +657,9 @@ impl Resident {
         }
         match &mut self.policy {
             Some(policy) => {
-                policy.take(delivery);
+                policy.take(delivery, &self.account);
             }
-            None => self.policy = Some(Policy::of(delivery)),
+            None => self.policy = Some(Policy::of(delivery, &self.account)),
         }
     }
 

@@ -1784,7 +1784,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `{autoStopOwned: {holds}}`; the client merges it into its ownership record and saves it.
   A delivered policy's `owned` is merged into the box's record (the box's own later releases win,
   so a stale copy never revives a hold) and every side it holds that the box does not is held
-  again. Ownership merges on every delivery, including repeated and older policy revisions.
+  again. The resident merges its account's ownership on every delivery, including repeated and
+  older policy revisions.
   The policy settings, planned stops, frozen loss and exclusions still require a newer revision.
   TEAL-656 must forward ownership updates through ingress even when the policy revision is repeated.
   What copies may carry is bounded: they never take the account past 200 held
@@ -1796,10 +1797,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   release so a saved copy keeps it. The new record carries no ids that a successor could claim
   before it receives the trader's ownership update. When another box later held a different
   placement on the same side, either order may rest. The side stays held without ids until an
-  authoritative read shows no live stop on it. When any held stop is
-  found resting, a trader claim (`disowned`) takes precedence over the hold and its acknowledgement.
-  The client and server clocks cannot order those facts reliably. This can leave a reused slot with
-  the trader when its old claim is still recorded.
+  authoritative read shows no live stop on it. A trader claim (`disowned`) takes precedence over
+  a held stop's acknowledgement or confirmation, including claims delivered after the hold settles.
+  The client and server clocks cannot order those facts reliably. This can leave a reused slot
+  with the trader when its old claim is still recorded.
   An account whose last hold ended loses its release times with the registry entry, so a stale
   copy can hold a side again after a rebuild; that fails closed and ends as above.
   **The gap:** the record reaches

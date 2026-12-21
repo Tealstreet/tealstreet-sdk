@@ -2255,8 +2255,23 @@ async fn repeated_or_older_revisions_merge_ownership_without_replacing_policy() 
     for revision in [1, 2] {
         let mut world = world();
         world.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
-        world.resident.deliver(&delivery(2, true));
-        let record = held_and_disowned(&world, 1_000.0, 2_000.0);
+        world.resident.deliver(&Delivery {
+            owned: json!({ "ids": { "another-account": { "slot-1": 3_000 } } }),
+            ..delivery(2, true)
+        });
+        assert!(
+            world
+                .resident
+                .policy
+                .as_ref()
+                .unwrap()
+                .state
+                .owned()
+                .ids
+                .is_none()
+        );
+        let mut record = held_and_disowned(&world, 1_000.0, 2_000.0);
+        record["disowned"]["another-account"] = json!({ "slot-1": 3_000 });
         world.resident.deliver(&Delivery {
             owned: record,
             ..delivery(revision, false)
@@ -2265,6 +2280,7 @@ async fn repeated_or_older_revisions_merge_ownership_without_replacing_policy() 
         let policy = world.resident.policy.as_ref().unwrap();
         assert_eq!(policy.revision, 2);
         assert!(policy.state.mode.auto_stop_loss);
+        assert_eq!(policy.state.owned().disowned.as_ref().unwrap().len(), 1);
         world.resident.deliver(&delivery(3, true)); // a copy without the claim cannot erase it
         world.resident.round(true).await;
         assert!(
@@ -2305,6 +2321,36 @@ async fn a_slow_browser_claim_beats_a_remembered_hold_and_its_acknowledgement() 
             .values()
             .all(|hold| !hold.ids().contains("slot-1"))
     );
+    assert!(
+        world.writes().iter().all(|write| *write == "place"),
+        "{:?}",
+        world.writes()
+    );
+}
+
+#[tokio::test]
+async fn a_slow_browser_claim_after_hold_settlement_still_protects_the_traders_stop() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.held.set(true);
+    world.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
+    let mut hold = held_and_disowned(&world, 999_000.0, 700_000.0);
+    let claim = json!({ "disowned": hold.as_object_mut().unwrap().remove("disowned").unwrap() });
+    world.resident.deliver(&delivery_with(&hold));
+    world.resident.round(true).await;
+    assert!(world.resident.held().is_empty(), "the hold already settled");
+    assert!(world.writes().is_empty(), "the client is still the writer");
+
+    world.resident.deliver(&delivery_with(&claim));
+    world.held.set(false);
+    world.resident.round(true).await;
+    clock
+        .0
+        .set(1_000_000.0 + TAKEOVER_SETTLE.as_millis() as f64);
+    world.resident.round(true).await;
+    set_current(previous);
     assert!(
         world.writes().iter().all(|write| *write == "place"),
         "{:?}",
