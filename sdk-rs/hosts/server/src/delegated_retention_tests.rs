@@ -2927,6 +2927,12 @@ async fn a_queued_resident_write_is_fenced_by_its_authority() {
             park(&account, 7);
             assert!(authority().is_some(), "control: parked again");
 
+            // #4464 review J2: a maintaining client held the account since and left again
+            account.holders.lock().unwrap().maintaining_holds += 1;
+            assert!(authority().is_none(), "a maintaining client came and went");
+            let authority = (gate.authority)(2).unwrap();
+            assert!(authority().is_some(), "control: a write authorized after it");
+
             let guard = authority().unwrap();
             assert!(
                 crate::accounts::testing::signer_busy(&account),
