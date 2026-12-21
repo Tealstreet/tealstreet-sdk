@@ -517,14 +517,19 @@ fn side_key(symbol: &str, side: engine::OrderSide) -> String {
     format!("{symbol}\0{side:?}")
 }
 
-/// Drops the holds an authoritative read of the orders reconciles: a resting one hands its ids to
-/// `state` for ownership reconciliation first. An ended one leaves nothing live on its side.
-fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut AutoStopState) {
+/// Releases reconciled holds and returns their sides so an action planned before settlement can
+/// be discarded. A resting stop's ids are handed to the ownership state before releasing.
+fn settle_shown(
+    holds: &Holds,
+    store: &AlgoStore,
+    account: &str,
+    state: &mut AutoStopState,
+) -> Vec<String> {
     let mut held = holds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if held.is_empty() {
-        return;
+        return Vec::new();
     }
     let now = executor::now_ms();
     held.retain(now, |placement| match placement.reconciled(store) {
@@ -536,7 +541,7 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
             false
         }
         Some(Reconciled::Ended) => false,
-    });
+    })
 }
 
 /// Reports a held placement with no id to correlate (`unresolved_report`).
@@ -828,7 +833,7 @@ impl Resident {
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
         if let Some(policy) = self.policy.as_mut() {
-            settle_shown(
+            let _ = settle_shown(
                 &self.unresolved,
                 &self.port.store(),
                 &self.account,
@@ -1137,7 +1142,13 @@ impl Resident {
                 .insert(TAKEOVER_RECHECK.to_owned(), self.settle_until);
             return SendResult::AccountChanged;
         }
-        settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
+        let settled = settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
+        if !settled.is_empty() {
+            let now = executor::now_ms();
+            self.rechecks
+                .extend(settled.iter().cloned().map(|side| (side, now)));
+            self.publish_holds();
+        }
         // a placement that may rest unseen holds its side: nothing there is moved or cancelled,
         // since a stop it cannot tell from its own may be the trader's (Codex r3 2)
         let touched: Vec<(&str, engine::OrderSide)> = match &action {
@@ -1148,15 +1159,18 @@ impl Resident {
                 .collect(),
             Action::PlaceStop { .. } => Vec::new(),
         };
-        if touched
-            .iter()
-            .any(|(symbol, side)| self.held().contains_key(&side_key(symbol, *side)))
-        {
+        if touched.iter().any(|(symbol, side)| {
+            let key = side_key(symbol, *side);
+            settled.contains(&key) || self.held().contains_key(&key)
+        }) {
             return SendResult::AccountChanged;
         }
         let placement = match &action {
             Action::PlaceStop { symbol, side, .. } => {
                 let key = side_key(symbol, engine_side(*side));
+                if settled.contains(&key) {
+                    return SendResult::AccountChanged;
+                }
                 if self.held().contains_key(&key) {
                     if self.warned.insert(key.clone()) {
                         crate::state::Log::warn(&format!(

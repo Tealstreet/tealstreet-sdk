@@ -307,7 +307,7 @@ impl World {
     /// The round's own settle of its shown holds, on the resident's policy.
     fn settle_shown(&mut self) {
         let resident = &mut self.resident;
-        settle_shown(
+        let _ = settle_shown(
             &resident.unresolved,
             &resident.port.store(),
             &resident.account,
@@ -2365,6 +2365,65 @@ async fn a_slow_browser_claim_survives_settlement_and_out_of_order_ownership() {
         );
     }
     set_current(previous);
+}
+
+#[tokio::test]
+async fn settling_a_claimed_stop_during_write_preflight_discards_the_amend() {
+    let mut world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.markets.insert(
+            "ETHUSDT".into(),
+            engine::Market {
+                id: "ETHUSDT".into(),
+                symbol: "ETHUSDT".into(),
+                base: "ETH".into(),
+                ..market()
+            },
+        );
+        let mut ticker = store.tickers[SYMBOL].clone();
+        ticker.symbol = "ETHUSDT".into();
+        store.tickers.insert(ticker.symbol.clone(), ticker);
+        let mut position = store.positions[0].clone();
+        position.id = "ETHUSDT:long".into();
+        position.symbol = "ETHUSDT".into();
+        store.positions.insert(0, position);
+        let mut stop = full_stop_at("slot-1", 57_000.0);
+        stop.extra = Some(engine::OrderExtra {
+            stop_scope: Some(engine::StopScope::Position),
+            ..Default::default()
+        });
+        store.orders = vec![stop];
+        store.loaded.as_mut().unwrap().orders = false;
+    }
+    let venue = Rc::downgrade(&world.venue);
+    *world.venue.after_send.borrow_mut() = Some(Box::new(move || {
+        venue
+            .upgrade()
+            .unwrap()
+            .store
+            .borrow_mut()
+            .loaded
+            .as_mut()
+            .unwrap()
+            .orders = true;
+    }));
+    let mut record = held_and_disowned(&world, 1_000.0, 500.0);
+    record["ids"] = json!({ world.resident.account.as_str(): { "slot-1": 1_001.0 } });
+    world.resident.deliver(&delivery_with(&record));
+    world.resident.round(true).await;
+    assert_eq!(world.placed()[0].symbol, "ETHUSDT");
+    assert!(
+        !world
+            .resident
+            .held()
+            .contains_key(&side_key(SYMBOL, engine::OrderSide::Sell))
+    );
+    assert_eq!(
+        world.writes(),
+        ["place"],
+        "the other symbol can still place its stop"
+    );
 }
 
 #[tokio::test]

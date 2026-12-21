@@ -188,16 +188,21 @@ impl HeldSides {
         Some(placement)
     }
 
-    /// Ends every hold `keep` refuses.
-    pub(super) fn retain(&mut self, now: f64, mut keep: impl FnMut(&mut Unresolved) -> bool) {
+    /// Ends every hold `keep` refuses and returns the released sides.
+    pub(super) fn retain(
+        &mut self,
+        now: f64,
+        mut keep: impl FnMut(&mut Unresolved) -> bool,
+    ) -> Vec<String> {
         let ended: Vec<String> = self
             .sides
             .iter_mut()
             .filter_map(|(side, placement)| (!keep(placement)).then(|| side.clone()))
             .collect();
-        for side in ended {
-            self.release(&side, now);
+        for side in &ended {
+            self.release(side, now);
         }
+        ended
     }
 
     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Unresolved> {

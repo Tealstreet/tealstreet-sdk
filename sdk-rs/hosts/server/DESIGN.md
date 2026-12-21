@@ -1797,7 +1797,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   release so a saved copy keeps it. The new record carries no ids that a successor could claim
   before it receives the trader's ownership update. When another box later held a different
   placement on the same side, either order may rest. The side stays held without ids until an
-  authoritative read shows no live stop on it. A trader claim (`disowned`) takes precedence over
+  authoritative read shows no live stop on it. When write preflight settles a hold, it discards
+  any action planned before settlement and schedules a fresh pass. A trader claim (`disowned`) takes precedence over
   a held stop's acknowledgement or confirmation, including claims delivered after the hold settles.
   The client and server clocks cannot order those facts reliably. This can leave a reused slot
   with the trader when its old claim is still recorded.
