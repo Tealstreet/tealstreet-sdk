@@ -214,6 +214,8 @@ pub enum AutoStopAnswer {
         whole_stop_id: Option<String>,
         /// The frozen max loss record after this plan (`trade.enforcedRiskAutoStopFrozen`).
         frozen: Value,
+        /// The ownership record after this plan (`trade.enforcedRiskAutoStopOwned`).
+        owned: Value,
     },
 }
 
@@ -609,6 +611,7 @@ pub fn plan_auto_stop(
             open: plan.open,
             whole_stop_id: plan.whole.map(|o| o.id.clone()),
             frozen: state.frozen().clone(),
+            owned: state.owned().to_json(),
         },
         None => AutoStopAnswer::NotPlanned,
     }

@@ -886,4 +886,6 @@ export type EnforcedRiskAutoStopAnswer =
     wholeStopId: string | null;
     /** The frozen max loss record after this plan, for `trade.enforcedRiskAutoStopFrozen`. */
     frozen: unknown;
+    /** The ownership record after this plan, for `trade.enforcedRiskAutoStopOwned`: write it back before the next plan. */
+    owned: unknown;
   };

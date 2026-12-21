@@ -933,3 +933,31 @@ fn a_stop_the_trader_took_under_one_name_stays_theirs_under_its_paired_name() {
     };
     assert_eq!(whole_stop_id, None);
 }
+
+#[test]
+fn the_ownership_a_plan_records_carries_to_the_next_plan() {
+    let mut held = store(Some(long(0.1)));
+    let mut first = auto_stop(enforced(true));
+    let AutoStopAnswer::Plan { frozen, owned, .. } =
+        plan_auto_stop(&held, &StoreExtras::default(), &first)
+    else {
+        panic!("the long is planned");
+    };
+
+    // a minute later the trader places their own whole stop at the venue
+    let mut manual = traders_whole_stop("manual", 59_800.0);
+    manual.extra = Some(engine::OrderExtra {
+        stop_scope: Some(engine::StopScope::Position),
+        ..engine::OrderExtra::default()
+    });
+    held.orders.push(manual);
+    first.now = NOW + 60_000.0;
+    first.policy.frozen = frozen;
+    first.policy.owned = owned;
+    let AutoStopAnswer::Plan { whole_stop_id, .. } =
+        plan_auto_stop(&held, &StoreExtras::default(), &first)
+    else {
+        panic!("the long is planned");
+    };
+    assert_eq!(whole_stop_id, None, "the trader's stop is theirs");
+}
