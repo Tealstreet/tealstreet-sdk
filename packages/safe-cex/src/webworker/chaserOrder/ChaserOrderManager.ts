@@ -1022,12 +1022,16 @@ export class ChaserOrderManager {
     if (instance.exchange.name !== 'phemex') return this.cleanupOrders(instance);
     const existing = this.phemexCleanups.get(instance);
     if (existing) return existing;
-    const cleanup = Promise.withResolvers<void>();
-    this.phemexCleanups.set(instance, cleanup.promise);
-    void this.cleanupOrders(instance).then(cleanup.resolve, cleanup.reject).finally(() => {
+    let resolveCleanup!: (work: Promise<void>) => void;
+    const cleanup = new Promise<void>((resolve) => {
+      resolveCleanup = resolve;
+    }).finally(() => {
       this.phemexCleanups.delete(instance);
     });
-    return cleanup.promise;
+    // Register before cleanup synchronously detaches the chase.
+    this.phemexCleanups.set(instance, cleanup);
+    resolveCleanup(this.cleanupOrders(instance));
+    return cleanup;
   }
 
   private async cleanupOrders(instance: ChaserOrderInstance) {
