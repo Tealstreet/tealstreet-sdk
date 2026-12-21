@@ -23,7 +23,7 @@ host's algo starts never fold either (`enforcedRiskGate.ts` drops `beforeSend` f
 
 The opening goes only once every label answered. Any other outcome refuses it `notSent` with
 reason `bracketUnacknowledged`, as an unacknowledged fold refuses it on the client host; an
-envelope already expired before the request is refused `expired`. After the answer
+envelope or intent already dead before the request is refused `expired`. After the answer
 (`automation::admit_governed`) the box checks again, since the round trip can use most of the
 envelope's life: the envelope's expiry and the intent's age (`expired`), the drain (`draining`),
 that the account is still DELEGATED, not returned to a Cosigned choice meanwhile (`noSession`),
@@ -45,6 +45,12 @@ openings down instead of refusing them. TEAL-835 then owns:
 - **Governed, per market.** The step's condition today is the account-level `enforced` flag of the
   interim's report. TEAL-835 replaces it with the per-account, per-market decision
   (`isEnforcedRiskGoverned`: overrides and exemptions).
+- **Chases.** A governed chase start never asks: the web host's algo starts skip the fold, though
+  they still decide on the records the page holds, and this route serves order openings only. Until
+  the route also takes a read for a chase envelope, TEAL-835 refuses governed automated chase
+  starts rather than decide them with no record.
+- **Nothing to fold.** When TEAL-835's decision leaves no stop to fold, it skips this step's
+  request: its own read already answered, and a second read would be a different body.
 - **Both sides.** Every answer carries both sides for every label: `Folded::farthest` for the
   opening's side and `Folded::opposite`, read and never folded, for the other, as the web host
   loads both before deciding.
@@ -75,7 +81,8 @@ openings down instead of refusing them. TEAL-835 then owns:
   These are the existing route's bounds as zod counts them (UTF-16 units), which also keeps within
   the table's character checks. Past them the box refuses rather than ask for a subset.
 
-The box waits at most 5 s (the web host's fold timeout), never past the envelope's `expiresAtMs`.
+The box waits at most 5 s (the web host's fold timeout), never past the envelope's `expiresAtMs`
+or the intent's 10 s life, whichever ends first.
 
 ## What the route must check
 
@@ -113,7 +120,8 @@ holds it with the same care:
 
 `200` with two records per label, in request order. First comes the request's side, as
 `fn_fold_enforced_risk_farthest_bracket` (fold) or `fn_read_enforced_risk_farthest_bracket` (read)
-returns it. Then comes the other side, always read. Each record carries the identity it answers:
+returns it. Then comes the other side, always read. The RPCs return only price and counters, so the
+route echoes the identity each record answers, and the box checks it:
 
 ```json
 { "records": [
@@ -154,6 +162,9 @@ so that errs toward a tighter risk budget, never a looser one.
 
 ## Labels the box keeps
 
+A device whose label never joined this box keeps its own record unfolded, and its gate does not see
+the automation's stop, as two labels never share a record today (§14).
+
 Labels are read once, before the request: a label a holder attaches during the round trip is not
 folded for this opening, as one attached just after it is not.
 
@@ -170,8 +181,9 @@ It carries the dispatch line's own `user`, `account` and `venue` plus:
 
 - `op: automation.bracketFold`, `triggerId`, `intentId`;
 - `fold` (true when it folded a stop, false for a read) and `labels`;
-- a timeout clipped to the envelope's remaining life is `timeout` (refused `bracketUnacknowledged`);
-  only an envelope already expired before the request is `expired`;
+- a timeout clipped to the envelope's or intent's remaining life is `timeout` (refused
+  `bracketUnacknowledged`); only an envelope or intent already dead before the request is
+  `expired`;
 - when answered, `round_trip_us` (request sent to answer read); otherwise `cause`
   (`unconfigured`, `noLabels`, `tooManyLabels`, `expired`, `timeout`, `transport`, `status` with
   `status`, `malformed`);

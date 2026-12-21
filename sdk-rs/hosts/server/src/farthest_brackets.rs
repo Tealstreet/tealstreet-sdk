@@ -89,7 +89,7 @@ pub enum Unacknowledged {
     Unconfigured,
     NoLabels,
     TooManyLabels,
-    /// The envelope expires before the route could answer.
+    /// The envelope or its intent was already dead when the box would have asked.
     Expired,
     Timeout,
     Transport,

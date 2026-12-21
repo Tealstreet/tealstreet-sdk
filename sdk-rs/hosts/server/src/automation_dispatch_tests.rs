@@ -272,6 +272,8 @@ async fn what_the_round_trip_outlived_refuses_the_opening_after_an_acknowledgeme
 
             // The intent ages out before the envelope does: during the round trip, then before it.
             let old = body_aged("A", &account.notify_scope().account_digest, buy(), 8_000);
+            // The clock starts after the intent was minted, so it is at least 8 s old from here.
+            let start = crate::accounts::now_ms();
             let (aged, _) = crate::automation::verify(&old, &key(), start).unwrap();
             assert!(aged.expires_at_ms > start + 2_500);
             let asked = std::sync::atomic::AtomicBool::new(false);

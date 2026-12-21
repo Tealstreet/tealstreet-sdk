@@ -156,6 +156,7 @@ async fn every_label_answers_in_one_request_and_the_farthest_record_governs() {
     let (transport, seen) = route(&[
         ("Main", Side::Long, 85_000.0),
         ("Main", Side::Short, 120_000.0),
+        ("Phone", Side::Short, 125_000.0),
     ]);
     let folded = fold(
         transport,
@@ -166,7 +167,8 @@ async fn every_label_answers_in_one_request_and_the_farthest_record_governs() {
     .unwrap();
     // `Main` already held a farther stop than this opening carries; the other side is read too.
     assert_eq!(folded.farthest, Some(85_000.0));
-    assert_eq!(folded.opposite, Some(120_000.0));
+    // The other side keeps its own direction: the highest short stop across labels.
+    assert_eq!(folded.opposite, Some(125_000.0));
     assert_eq!((folded.labels, folded.side), (2, Side::Long));
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "one round trip");
