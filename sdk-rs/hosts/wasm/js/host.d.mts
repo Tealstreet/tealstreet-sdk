@@ -925,7 +925,7 @@ export type EnforcedRiskAutoStopAnswer =
     /**
      * Start the page reader's read now: `attemptAt` is this request's `now` and it is in flight. A success raises
      * `foldedStartedAt` to that `now` and merges its record; a failure only ends the flight. The maintainer around the
-     * plan (the web's flat marker after a flat plan, the writes) stays the host's.
+     * plan (the web's flat marker after a flat plan, its wait for a fresh order list, the writes) stays the host's.
      */
     ownershipReadDue: boolean;
   };
