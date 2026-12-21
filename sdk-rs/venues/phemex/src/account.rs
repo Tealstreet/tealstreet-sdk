@@ -1459,11 +1459,7 @@ impl PhemexPerpetuals {
                 .orders_p
                 .map(|r| serde_json::from_str::<Vec<OrderRow<'_>>>(r.get()))
             {
-                retain_latest_replacement_rows(
-                    &mut rows,
-                    &self.account.order_versions,
-                    message.timestamp,
-                );
+                retain_latest_replacement_rows(&mut rows, &self.account.order_versions);
                 forget_finished(cx, &rows);
             }
             cx.notice(
@@ -1519,19 +1515,27 @@ impl PhemexPerpetuals {
                 return true;
             }
         };
-        if snapshot && let Some(rows) = orders.as_mut() {
-            retain_latest_replacement_rows(rows, &self.account.order_versions, message.timestamp);
-        }
-        let mut skipped_working_order = false;
+        let mut unproven_orders = snapshot
+            && orders.as_mut().is_some_and(|rows| {
+                retain_latest_replacement_rows(rows, &self.account.order_versions)
+            });
+        let mut covered_versions = HashMap::<&str, bool>::new();
         for row in orders.iter().flatten() {
             if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
                 continue;
             }
-            skipped_working_order |= row.replaced_out();
+            if snapshot && let Some(&known) = self.account.order_versions.get(row.order_id.as_ref())
+            {
+                let version = order_row_version(row, message.timestamp);
+                let covered = covered_versions.entry(row.order_id.as_ref()).or_default();
+                *covered |= (version == 0 || version >= known)
+                    && !row.replaced_out()
+                    && !row.unrecognized();
+            }
             if !row.unrecognized() {
                 continue;
             }
-            skipped_working_order |= !row.terminal();
+            unproven_orders |= !row.terminal();
             cx.notice(
                 Level::Warn,
                 code::ROW_SKIPPED,
@@ -1541,6 +1545,12 @@ impl PhemexPerpetuals {
                 ),
             );
         }
+        unproven_orders |= covered_versions.into_iter().any(|(id, covered)| {
+            !covered
+                && cx.store.order(id).is_some_and(|order| {
+                    !matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed)
+                })
+        });
         if orders.as_ref().is_some_and(|rows| {
             rows.iter().any(|row| {
                 let symbol = row.symbol.to_ascii_uppercase();
@@ -1700,7 +1710,7 @@ impl PhemexPerpetuals {
         }
         if let Some(rows) = orders {
             let safe_snapshot = snapshot
-                && !skipped_working_order
+                && !unproven_orders
                 && self.account.snapshot_revision == Some(self.account.order_revision)
                 && self.trading.settled();
             let mut staged = Vec::new();
@@ -3087,50 +3097,60 @@ fn order_row_version(row: &OrderRow<'_>, timestamp: u64) -> u64 {
     if version > 0 { version } else { timestamp }
 }
 
-/// An order being replaced has a single latest row, even across out-of-order snapshot entries.
-/// A replace-out row is never terminal; only an admissible newer row can supersede it.
+/// Keeps the latest native row of each replacement, preserving unreadable evidence.
+/// Returns true when a replacement cannot be resolved from the snapshot's rows.
 fn retain_latest_replacement_rows(
     rows: &mut Vec<OrderRow<'_>>,
     known_versions: &HashMap<String, u64>,
-    timestamp: u64,
-) {
-    let mut latest = HashMap::new();
+) -> bool {
+    let mut latest = HashMap::<String, Option<(u64, usize)>>::new();
     for (index, row) in rows
         .iter()
         .enumerate()
         .filter(|(_, row)| row.replaced_out())
     {
-        let stamp = (order_row_version(row, timestamp), index);
-        let newest = latest.entry(row.order_id.to_string()).or_insert(stamp);
-        *newest = (*newest).max(stamp);
+        let stamp = (row.version(), index);
+        let newest = latest
+            .entry(row.order_id.to_string())
+            .or_insert(Some(stamp));
+        if let Some(newest) = newest {
+            *newest = (*newest).max(stamp);
+        }
     }
     if latest.is_empty() {
-        return;
+        return false;
     }
     for (index, row) in rows.iter().enumerate() {
         let Some(newest) = latest.get_mut(row.order_id.as_ref()) else {
             continue;
         };
-        if row.replaced_out() || row.unrecognized() {
+        let version = row.version();
+        if version == 0 {
+            *newest = None;
             continue;
         }
-        let version = order_row_version(row, timestamp);
-        if known_versions
-            .get(row.order_id.as_ref())
-            .is_some_and(|last| version > 0 && version < *last)
+        if row.replaced_out()
+            || known_versions
+                .get(row.order_id.as_ref())
+                .is_some_and(|last| version < *last)
         {
             continue;
         }
-        *newest = (*newest).max((version, index));
+        if let Some(newest) = newest {
+            *newest = (*newest).max((version, index));
+        }
     }
     let mut index = 0;
+    let mut unresolved = latest.values().any(Option::is_none);
     rows.retain(|row| {
-        let keep = latest
-            .get(row.order_id.as_ref())
-            .is_none_or(|&(_, newest)| index == newest);
+        let replacement = latest.get(row.order_id.as_ref());
+        let keep =
+            replacement.is_none_or(|newest| newest.is_some_and(|(_, newest)| index == newest));
+        unresolved |= keep && replacement.is_some() && (row.replaced_out() || row.unrecognized());
         index += 1;
         keep
     });
+    unresolved
 }
 
 /// Ends the kept lost copy of each order, and its legs, that `rows` report finished.

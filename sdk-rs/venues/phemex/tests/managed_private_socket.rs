@@ -568,6 +568,88 @@ fn an_out_of_order_snapshot_uses_the_latest_native_revision_of_a_replacement() {
 }
 
 #[test]
+fn a_newer_unreadable_row_keeps_the_replacement_unproven() {
+    for previous_status in ["New", "Canceled"] {
+        for details in [
+            r#""ordType":"Stop","ordStatus":"UntriggeredV2""#,
+            r#""ordType":"FutureStop","ordStatus":"Canceled""#,
+        ] {
+            let mut h = Harness::new();
+            h.open();
+            h.message(AUTHED);
+            let replaced = replaced_out_order();
+            let successor = ORDER
+                .replace("1700000000000000001", "1700000000000000002")
+                .replace(
+                    r#""ordStatus":"New""#,
+                    &format!(r#""ordStatus":"{previous_status}""#),
+                );
+            let unreadable = ORDER
+                .replace("1700000000000000001", "1700000000000000003")
+                .replace(r#""ordType":"Limit","ordStatus":"New""#, details);
+            h.message(&format!(
+                r#"{{"type":"snapshot","sequence":1,"orders_p":[{replaced},{successor},{unreadable}]}}"#
+            ));
+            assert!(h.e.store().loaded().orders_stale);
+            assert!(h.e.store().order("one").is_none());
+        }
+    }
+}
+
+#[test]
+fn the_snapshot_timestamp_does_not_prove_which_replacement_row_is_newer() {
+    let replaced = replaced_out_order();
+    let replaced_without_version = replaced.replace(r#","transactTimeNs":1700000000000000001"#, "");
+    let successor_without_version = ORDER.replace(r#","transactTimeNs":1700000000000000001"#, "");
+    for (marker, successor) in [
+        (replaced.as_str(), successor_without_version.as_str()),
+        (replaced_without_version.as_str(), ORDER),
+    ] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(AUTHED);
+        h.message(&format!(
+            r#"{{"type":"snapshot","timestamp":1700000000000000005,"sequence":1,"orders_p":[{marker},{successor}]}}"#
+        ));
+        assert!(h.e.store().loaded().orders_stale);
+        assert!(h.e.store().order("one").is_none());
+    }
+}
+
+#[test]
+fn an_older_snapshot_cannot_drop_a_known_newer_order() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let current = snapshot(1).replace("1700000000000000001", "1700000000000000002");
+    h.message(&current);
+    assert!(!h.e.store().loaded().orders_stale);
+    let first = h.socket();
+    h.event(Event::WsClosed {
+        socket: first,
+        code: 1006,
+    });
+    h.advance(NOW + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1).replace("69000", "68900"));
+    assert!(h.e.store().loaded().orders_stale);
+    assert_eq!(h.e.store().order("one").unwrap().price, 69000.);
+    let second = h.socket();
+    h.advance(NOW + 20_000.);
+    assert_ne!(h.socket(), second);
+    h.open();
+    h.message(AUTHED);
+    h.message(
+        &current
+            .replace("1700000000000000002", "1700000000000000003")
+            .replace("69000", "69100"),
+    );
+    assert!(!h.e.store().loaded().orders_stale);
+    assert_eq!(h.e.store().order("one").unwrap().price, 69100.);
+}
+
+#[test]
 fn account_ping_and_aop_require_accepted_login() {
     let mut h = Harness::new();
     let socket = h.socket();
