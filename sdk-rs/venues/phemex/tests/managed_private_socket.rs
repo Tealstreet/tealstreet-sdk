@@ -525,6 +525,49 @@ fn a_working_successor_in_the_same_snapshot_covers_the_replace() {
 }
 
 #[test]
+fn an_older_same_order_row_cannot_cover_a_later_replacement() {
+    for status in ["New", "Canceled"] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(AUTHED);
+        let replaced = replaced_out_order().replace("1700000000000000001", "1700000000000000002");
+        let older = ORDER.replace(
+            r#""ordStatus":"New""#,
+            &format!(r#""ordStatus":"{status}""#),
+        );
+        h.message(&format!(
+            r#"{{"type":"snapshot","sequence":1,"orders_p":[{replaced},{older}]}}"#
+        ));
+        assert!(
+            h.e.store().loaded().orders_stale,
+            "the older {status} row cannot prove the replacement settled"
+        );
+        assert!(h.e.store().order("one").is_none());
+    }
+}
+
+#[test]
+fn an_out_of_order_snapshot_uses_the_latest_native_revision_of_a_replacement() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let older_terminal = ORDER.replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    let replaced = replaced_out_order().replace("1700000000000000001", "1700000000000000002");
+    let successor = ORDER
+        .replace("1700000000000000001", "1700000000000000003")
+        .replace(
+            r#""ordStatus":"New""#,
+            r#""ordStatus":"New","execStatus":"ReAdded""#,
+        )
+        .replace("69000", "69100");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{older_terminal},{successor},{replaced}]}}"#
+    ));
+    assert!(h.e.store().loaded().orders && !h.e.store().loaded().orders_stale);
+    assert_eq!(h.e.store().order("one").unwrap().price, 69100.);
+}
+
+#[test]
 fn account_ping_and_aop_require_accepted_login() {
     let mut h = Harness::new();
     let socket = h.socket();
