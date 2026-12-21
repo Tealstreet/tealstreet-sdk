@@ -61,6 +61,8 @@ pub struct StoreView<'a> {
     pub positions_complete: bool,
     /// `store.loaded?.orders !== false`.
     pub orders_loaded: bool,
+    /// A retained order view cannot prove that a venue's stop slot cleared.
+    pub orders_stale: bool,
     /// `store.marketsBySymbol[symbol]`.
     pub market: Option<&'a Market>,
     /// `readEnforcedRiskBookForEngine(account, symbol, exchange)?.book`.
@@ -128,6 +130,7 @@ pub enum SendResult {
     Failed {
         message: String,
         may_have_taken_effect: bool,
+        venue_code: Option<String>,
     },
     /// TS AccountBindingChangedError, or the owner's lifetime ended: the pass stops quietly.
     AccountChanged,
@@ -263,6 +266,8 @@ pub struct MaintainerState {
     awaiting_frame: BTreeMap<String, BTreeSet<String>>,
     stop_awaiting_frame: BTreeMap<String, SentStop>,
     first_stop_refusals: BTreeMap<String, Backoff>,
+    /// After a definite duplicate refusal, whether a blocker has been seen in the order view.
+    blofin_stop_slot_occupied: BTreeMap<String, bool>,
     consolidate_cancelled: BTreeSet<String>,
     consolidate_retry: BTreeMap<String, Backoff>,
     consolidate_seen: BTreeMap<String, (String, f64)>,
@@ -326,6 +331,15 @@ fn keeps_standing_stop(side: PositionSide, at: Option<f64>, price: f64) -> bool 
 
 fn is_working(order: &Order) -> bool {
     order.status == OrderStatus::Open
+}
+
+fn has_whole_stop(view: StoreView<'_>, symbol: &str, side: PositionSide) -> bool {
+    view.orders.iter().any(|order| {
+        !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+            && !order.is_attached()
+            && is_full_stop(order)
+            && is_loss_stop_for(order, symbol, side)
+    })
 }
 
 /// TS: sideOpen. Open, flat or unproven, from the store rows.
@@ -692,6 +706,25 @@ impl MaintainerState {
         }
     }
 
+    fn wait_for_blofin_stop_slot(
+        &mut self,
+        m: &str,
+        view: StoreView<'_>,
+        symbol: &str,
+        side: PositionSide,
+    ) -> bool {
+        let Some(seen_occupied) = self.blofin_stop_slot_occupied.get_mut(m) else {
+            return false;
+        };
+        let occupied = has_whole_stop(view, symbol, side);
+        *seen_occupied |= occupied;
+        if *seen_occupied && !occupied && view.orders_loaded && !view.orders_stale {
+            self.blofin_stop_slot_occupied.remove(m);
+            return false;
+        }
+        true
+    }
+
     fn forget_consolidation(&mut self, m: &str) {
         self.consolidate_retry.remove(m);
         self.consolidate_seen.remove(m);
@@ -882,6 +915,7 @@ impl MaintainerState {
                 && parts.get(at + 1).is_some_and(|symbol| !held(symbol))
         };
         if positions_loaded && positions_complete && orders_loaded {
+            self.blofin_stop_slot_occupied.retain(|m, _| !gone(m, 2));
             let live: BTreeSet<String> = symbols.iter().cloned().collect();
             state.forget_frozen_max_loss_beyond(account, &live);
             // a side seen open whose symbol now holds nothing: its trade ended
@@ -1039,6 +1073,7 @@ impl MaintainerState {
     /// TS: forgetAutoStopState with a user change: what `m` told the user goes with its lifetime.
     pub fn forget_memory(&mut self, m: &str) {
         self.first_stop_refusals.remove(m);
+        self.blofin_stop_slot_occupied.remove(m);
         self.consolidate_retry.remove(m);
         self.consolidate_seen.remove(m);
         self.near_liquidation_noticed.remove(m);
@@ -1171,6 +1206,7 @@ enum Stage {
         before: BTreeSet<String>,
         price: f64,
         amount: f64,
+        whole_stop_visible: bool,
     },
     /// applySide returned with nothing to say.
     Finish,
@@ -1352,6 +1388,7 @@ impl SidePass {
         if plan.open == Some(false) {
             ctx.maintainer.near_liquidation_noticed.remove(&m);
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
+            ctx.maintainer.blofin_stop_slot_occupied.remove(&m);
             ctx.maintainer.forget_consolidation(&m);
         }
         match &plan.result {
@@ -1604,10 +1641,12 @@ impl SidePass {
                 before,
                 price,
                 amount,
+                whole_stop_visible,
             } => match result {
                 SendResult::Failed {
                     message,
                     may_have_taken_effect,
+                    venue_code,
                 } => {
                     if may_have_taken_effect {
                         ctx.maintainer.hold_for_frame(&k, &[], now);
@@ -1619,6 +1658,16 @@ impl SidePass {
                                 size: amount,
                             },
                         );
+                    } else if ctx.view.exchange_name == "blofin"
+                        && amount == 0.0
+                        && venue_code.as_deref() == Some("102114")
+                    {
+                        ctx.maintainer.clear_first_stop_refusal(&k, &m);
+                        let occupied =
+                            whole_stop_visible || has_whole_stop(ctx.view, &self.symbol, self.side);
+                        ctx.maintainer
+                            .blofin_stop_slot_occupied
+                            .insert(m.clone(), occupied);
                     } else {
                         let delay = math_min(
                             ctx.maintainer
@@ -2144,7 +2193,10 @@ impl SidePass {
         let (k, m, now) = (self.k.clone(), self.m.clone(), ctx.now);
         let (account, symbol, side) = (self.account.clone(), self.symbol.clone(), self.side);
         let view = ctx.view;
-        if ctx.maintainer.whole_pending(&k, now)
+        if ctx
+            .maintainer
+            .wait_for_blofin_stop_slot(&m, view, &symbol, side)
+            || ctx.maintainer.whole_pending(&k, now)
             || ctx
                 .maintainer
                 .first_stop_refusals
@@ -2203,6 +2255,9 @@ impl SidePass {
             before,
             price,
             amount: sized,
+            whole_stop_visible: view.exchange_name == "blofin"
+                && sized == 0.0
+                && has_whole_stop(view, &symbol, side),
         };
         Ok(Some(Action::PlaceStop {
             symbol,
@@ -2254,6 +2309,7 @@ impl SidePass {
             Ok(None) => {
                 // a backed-off side returned early with no stop: keep its refusal warning up
                 if ctx.maintainer.first_stop_refusals.contains_key(&m)
+                    || ctx.maintainer.blofin_stop_slot_occupied.contains_key(&m)
                     || ctx.maintainer.consolidate_retry.contains_key(&m)
                 {
                     return;

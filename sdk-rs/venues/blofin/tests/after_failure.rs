@@ -223,6 +223,39 @@ fn duplicate_whole_position_stop_does_not_hide_an_accepted_child() {
     assert_ne!(error.outcome, Some(Outcome::NotSent));
 }
 
+#[test]
+fn contradictory_duplicate_stop_acknowledges_only_the_confirmed_child() {
+    let mut h = setup(5);
+    place(
+        &mut h,
+        json!([
+            {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":1,"price":55000},
+            {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":54000}
+        ]),
+    );
+    h.reply(
+        "order-tpsl",
+        r#"{"code":"0","data":{"tpslId":"100","code":"0"}}"#,
+    );
+    pause(&mut h, 350);
+    h.reply(
+        "order-tpsl",
+        r#"{"code":"102114","data":{"tpslId":"123","code":"0"}}"#,
+    );
+    assert_unknown_halt(&mut h, &["order-tpsl", "order-tpsl"], 1, &["100".into()]);
+
+    h.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["123".into()],
+        }),
+    );
+    h.collect();
+    assert_eq!(writes(&h), ["order-tpsl", "order-tpsl"]);
+    assert_eq!(h.failures.last().unwrap().outcome, Some(Outcome::NotSent));
+}
+
 /// A plain limit's price move and resize are native amend-order edits, so the
 /// normal cancel-replacement is reached through a partly filled entry's attached
 /// stop, whose native cancel target is the entry itself.

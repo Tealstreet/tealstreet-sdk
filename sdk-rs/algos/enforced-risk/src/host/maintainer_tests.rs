@@ -22,6 +22,7 @@ fn fail(message: &str) -> SendResult {
     SendResult::Failed {
         message: message.into(),
         may_have_taken_effect: false,
+        venue_code: None,
     }
 }
 
@@ -632,6 +633,28 @@ fn backs_off_first_stop_refusals_capped_at_three_minutes() {
     }
 }
 
+#[test]
+fn blofin_duplicate_stop_waits_for_the_order_view_to_show_the_slot_free() {
+    let mut world = World::new();
+    world.exchange = "blofin".into();
+    world.positions = vec![long(1.0)];
+    world.set_orders(vec![full("trader", 57_000.0)]);
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "TP/SL orders for the entire position are already set.".into(),
+        may_have_taken_effect: false,
+        venue_code: Some("102114".into()),
+    });
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.recheck(), None);
+    world.advance(FIRST_STOP_MAX_BACKOFF_MS * 3.0);
+    world.pass();
+    assert_eq!(world.sent.len(), 1);
+    world.set_orders(Vec::new());
+    world.pass();
+    assert_eq!(world.placed().len(), 2);
+}
+
 // TS: "does not loosen a stop another session has just tightened for an add it cannot see"
 #[test]
 fn holds_loosening_after_another_session_tightens() {
@@ -1043,6 +1066,7 @@ fn view_of<'a>(
         positions_loaded: true,
         positions_complete: true,
         orders_loaded: true,
+        orders_stale: false,
         market: Some(market),
         live_book: None,
         remaining_native,
@@ -1140,6 +1164,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         positions_loaded: true,
         positions_complete: true,
         orders_loaded: true,
+        orders_stale: false,
         market: Some(&world.market),
         live_book: Some(&book),
         remaining_native: &remaining_native,
@@ -1206,6 +1231,7 @@ fn arriving_by_id_never_owns_a_stop_at_the_sent_price() {
             Action::PlaceStop { .. } => SendResult::Failed {
                 message: "timed out".into(),
                 may_have_taken_effect: true,
+                venue_code: None,
             },
             _ => SendResult::Done { ids: Vec::new() },
         });

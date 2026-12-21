@@ -212,6 +212,7 @@ struct Snapshot {
     positions_loaded: bool,
     positions_complete: bool,
     orders_loaded: bool,
+    orders_stale: bool,
     market: Option<Market>,
     book: Option<Book>,
 }
@@ -263,6 +264,7 @@ impl Snapshot {
             positions_loaded: loaded.positions,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
+            orders_stale: loaded.orders_stale,
             market: trade.map(|trade| trade.market),
             book,
         }
@@ -963,6 +965,7 @@ impl Resident {
             positions_loaded: loaded.positions,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
+            orders_stale: loaded.orders_stale,
             market: None,
             live_book: None,
             remaining_native: &remaining,
@@ -1051,6 +1054,7 @@ impl Resident {
             positions_loaded: snapshot.positions_loaded,
             positions_complete: snapshot.positions_complete,
             orders_loaded: snapshot.orders_loaded,
+            orders_stale: snapshot.orders_stale,
             market: snapshot.market.as_ref(),
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
@@ -1173,6 +1177,7 @@ impl Resident {
                     return SendResult::Failed {
                         message: "an earlier stop on this side may rest".into(),
                         may_have_taken_effect: true,
+                        venue_code: None,
                     };
                 }
                 Some((key, symbol.clone(), engine_side(*side)))
@@ -1283,6 +1288,7 @@ impl Resident {
             return SendResult::Failed {
                 message: "no answer; the write may still complete".into(),
                 may_have_taken_effect: true,
+                venue_code: None,
             };
         };
         let result = match answer {
@@ -1292,6 +1298,7 @@ impl Resident {
                 Err(_) => SendResult::Failed {
                     message: "the placement's answer could not be read".into(),
                     may_have_taken_effect: true,
+                    venue_code: None,
                 },
             },
             Ok(_) => SendResult::Done { ids: Vec::new() },
@@ -1303,6 +1310,7 @@ impl Resident {
                 SendResult::Failed {
                     may_have_taken_effect: may_have_taken_effect(&error),
                     message: error.message,
+                    venue_code: error.venue_code,
                 }
             }
         };

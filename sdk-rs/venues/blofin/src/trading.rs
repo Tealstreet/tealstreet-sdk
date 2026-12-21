@@ -4377,7 +4377,35 @@ impl Blofin {
         let is_batch_write = matches!(effect, Effect::Place { .. } | Effect::Cancel(_));
         let envelope = native(&reply.code, &reply.msg);
         let intent = request.step.intent();
-        let codes = if request.step.is_tpsl_place() {
+        let duplicate = NativeCode::Int(DUPLICATE_POSITION_TPSL);
+        let codes = if request.step.is_tpsl_place()
+            && (envelope.code == duplicate
+                || rows
+                    .iter()
+                    .any(|row| native(&row.code, row.message()).code == duplicate))
+        {
+            let whole_position = request.step.placement.as_ref().is_some_and(
+                |write| matches!(write.payloads.as_slice(), [payload] if payload.size == "-1"),
+            );
+            let proven =
+                whole_position
+                    && match rows.as_slice() {
+                        [] => reply.code == "102114",
+                        [row] => {
+                            matches!(&*reply.code, "0" | "1" | "102114")
+                                && row.code == "102114"
+                                && matches!(&*row.tpsl_id, "" | "0")
+                                && (row.client_order_id.is_empty()
+                                    || request.step.receipts.first().is_some_and(|receipt| {
+                                        receipt.identity == row.client_order_id
+                                    }))
+                        }
+                        _ => false,
+                    };
+            if !proven {
+                let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
+                return Err(unknown(UNKNOWN_WRITE));
+            }
             &TPSL_PLACEMENT_CODES
         } else {
             &CODES
@@ -4458,15 +4486,9 @@ impl Blofin {
                     let gone = matches!(&*row.code, "1000" | "102068");
                     let odd = row.has_unproven_error();
                     let mut row_native = native(&row.code, row.message());
-                    let duplicate_tpsl =
-                        *family == 1 && row_native.code == NativeCode::Int(DUPLICATE_POSITION_TPSL);
-                    // A TP/SL row can carry two legs. A partial-success envelope
-                    // or a native order ID prevents proving that neither was placed.
-                    let unproven_duplicate =
-                        duplicate_tpsl && (reply.code == "2" || (!id.is_empty() && id != "0"));
-                    if refused && !gone && !unproven_duplicate {
-                        if duplicate_tpsl
-                            && row_native.code == envelope.code
+                    if refused && !gone {
+                        if row_native.code == duplicate
+                            && envelope.code == duplicate
                             && row_native.message.trim().is_empty()
                         {
                             row_native.message = envelope.message;
@@ -4554,6 +4576,7 @@ impl Blofin {
                 let contradiction = reply.code != "0" && !refused;
                 unproven |= contradiction;
                 if contradiction {
+                    accepted.clear();
                     for result in &mut results {
                         *result = ElementResult::Unknown {
                             error: Box::new(unknown(message.clone())),

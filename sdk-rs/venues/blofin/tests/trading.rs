@@ -1476,6 +1476,12 @@ fn duplicate_whole_position_stop_code_cannot_override_unproven_placement() {
     let accepted_row = json!({"tpslId":"123","code":"0","msg":"success"});
     for (status, envelope, data) in [
         (200, "102114", accepted_row.clone()),
+        (200, "102114", json!({"tpslId":"123","code":"102014"})),
+        (
+            200,
+            "0",
+            json!({"tpslId":"0","code":"102114","clientOrderId":"another-order"}),
+        ),
         (
             200,
             "0",
@@ -1507,7 +1513,41 @@ fn duplicate_whole_position_stop_code_cannot_override_unproven_placement() {
         let elements = error.elements.as_deref().unwrap();
         assert_eq!(elements.len(), 1);
         assert!(matches!(elements[0].result, ElementResult::Unknown { .. }));
+        assert!(
+            error
+                .partial
+                .as_ref()
+                .is_none_or(|p| p.order_ids.is_empty()),
+            "{status} {body}"
+        );
+        assert!(!h.actions.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::Event(event))
+                if event.code == "order.outcome_unknown"
+                    && event.fields.iter().any(|(key, value)| *key == "placedOrderIds"
+                        && value.as_str().is_some_and(|ids| !ids.is_empty()))
+        )));
     }
+}
+
+#[test]
+fn duplicate_whole_position_code_does_not_prove_a_sized_stop_was_refused() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    place(
+        &mut h,
+        r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":1,"price":54000}]"#,
+    );
+    let request = h.take("order-tpsl");
+    h.respond(
+        request,
+        r#"{"code":"102114","msg":"TP/SL orders for the entire position are already set.","data":null}"#,
+    );
+    assert_eq!(
+        h.failures.last().unwrap().outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
 }
 
 const COMBINED_TPSL_91: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"54900","state":"live"}]}"#;

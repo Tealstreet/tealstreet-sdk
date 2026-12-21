@@ -638,6 +638,60 @@ async fn a_rejected_stop_backs_off_instead_of_retrying_every_round() {
 }
 
 #[tokio::test]
+async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    for visible_at_refusal in [true, false] {
+        let mut world = world();
+        let trader_stop = full_stop_at("91", 57_000.0);
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.venue = "blofin".into();
+            if visible_at_refusal {
+                store.orders = vec![trader_stop.clone()];
+            }
+        }
+        *world.venue.answer.borrow_mut() = Some(Box::new(|_| {
+            Err(refusal(Some(Outcome::Rejected), &[]).venue_code("102114"))
+        }));
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        assert_eq!(world.placed().len(), 1);
+        assert_eq!(world.placed()[0].amount, 0.0);
+        assert!(world.resident.rechecks.is_empty(), "no timed retry");
+
+        for _ in 0..8 {
+            clock.0.set(clock.0.get() + 180_001.0);
+            world.resident.round(true).await;
+            assert_eq!(world.venue.sent.borrow().len(), 1);
+        }
+        world.venue.store.borrow_mut().orders = vec![trader_stop];
+        world.resident.round(true).await;
+        assert_eq!(world.venue.sent.borrow().len(), 1, "keep the trader's stop");
+
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.orders.clear();
+            store.loaded.as_mut().unwrap().orders_stale = true;
+        }
+        world.resident.round(true).await;
+        assert_eq!(world.placed().len(), 1, "a stale empty list proves nothing");
+        world
+            .venue
+            .store
+            .borrow_mut()
+            .loaded
+            .as_mut()
+            .unwrap()
+            .orders_stale = false;
+        *world.venue.answer.borrow_mut() = None;
+        world.resident.round(true).await;
+        assert_eq!(world.placed().len(), 2, "resume once the slot is free");
+    }
+    executor::set_current(previous);
+}
+
+#[tokio::test]
 async fn an_unreadable_placement_answer_is_not_a_placement_with_no_ids() {
     use safe_cex_algos::executor::set_current;
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
