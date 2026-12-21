@@ -771,6 +771,19 @@ export type EnforcedRiskPolicyRecord = {
   owned?: unknown;
 };
 export type EnforcedRiskLegWire = { price: number; nativeSize: number; marketFilled: boolean; trigger?: number };
+/** script-api-core's `EnforcedRiskWorkingEntry`, which is assignable to it. */
+export type EnforcedRiskWorkingEntryWire = EnforcedRiskLegWire & {
+  side: 'buy' | 'sell';
+  id?: string;
+  stop?: number | null;
+  knownStops?: readonly number[];
+  bracketUnread?: boolean;
+  closeOnly?: boolean;
+  filled?: boolean;
+  worstFill?: { price: number; marketFilled: boolean };
+  latestRest?: number;
+  alternateTerms?: boolean;
+};
 export type EnforcedRiskCandidateWire = {
   side: 'buy' | 'sell';
   legs: EnforcedRiskLegWire[];
@@ -794,8 +807,10 @@ export type EnforcedRiskOpeningRequest = {
   preview?: boolean;
   /** Epoch ms. */
   now: number;
-  /** Openings the host sent that the store does not show yet, reserved like resting ones: script-api-core's `EnforcedRiskWorkingEntry`. */
-  extraEntries?: Record<string, unknown>[];
+  /** Openings the host sent that the store does not show yet, reserved like resting ones. */
+  extraEntries?: EnforcedRiskWorkingEntryWire[];
+  /** The host's farthest-bracket record for this symbol (`readFarthestBrackets`). */
+  farthestBrackets?: { long?: number; short?: number };
 };
 export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }
@@ -819,6 +834,9 @@ export type EnforcedRiskAutoStopRequest = {
   policy: EnforcedRiskPolicyRecord;
   /** Epoch ms. */
   now: number;
+  /** As the opening request's: the side is priced with them. */
+  extraEntries?: EnforcedRiskWorkingEntryWire[];
+  farthestBrackets?: { long?: number; short?: number };
 };
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }

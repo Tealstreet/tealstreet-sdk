@@ -9,10 +9,14 @@ resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md
 "Resident Auto SL"). Every venue family's wasm links it with the algos
 (TEAL-836): `host/account.rs` decides an opening and prices a side's Auto SL on
 the store the algos' port reads, through the same `read_trade` and
-`cli_gate::read_store_book` the CLI gate and the resident use (an opening also
-reserves the host's sends the store does not show yet, `extraEntries`), and the engine
+`cli_gate` book the CLI gate and the resident use, and the engine
 exports them as `enforcedRiskOpening` and `enforcedRiskAutoStop`
-(`hosts/wasm/js/host.d.mts`). Switching web and mobile to them, and deleting the
+(`hosts/wasm/js/host.d.mts`). They decide as the web gate's `planOpening` and the
+maintainer do: Auto SL only on a side it is active for and not excluded, an add held
+to the side's frozen max loss, a trader's own stop in the auto stop's place, and the
+venue's rule for a stop riding a resting limit. What only the host holds comes in the
+request: its sends not in the store yet (`extraEntries`) and its farthest-bracket
+record (`farthestBrackets`). Switching web and mobile to them, and deleting the
 TypeScript, happen in later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                      |

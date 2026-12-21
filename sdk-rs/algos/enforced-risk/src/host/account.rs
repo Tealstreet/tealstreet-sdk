@@ -7,22 +7,26 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::maintainer::{CorePricing, StoreView, plan_side};
 use super::messages::RuntimeMessage;
 use super::opening::{
-    AutoStopRefusalReason, OpeningDecision, OpeningOptions, decide_enforced_risk_opening,
+    AutoStopRefusalReason, OpeningDecision, OpeningOptions, auto_stop_worded,
+    decide_enforced_risk_opening,
 };
 use super::state::{AutoStopState, HostPosition};
-use crate::cli_gate::read_store_book;
+use crate::cli_gate::{build_cli_enforced_risk_book, reserve_store_book};
 use crate::port::{StoreExtras, TradeRead, order_of, position_of, read_trade};
-use crate::settings::{PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults};
-use crate::types::{
-    AutoStopOpeningAt, AutoStopOrRefused, Book, Candidate, GateMode, Order, Outcome, PositionSide,
-    WorkingEntry,
+use crate::settings::{
+    AccountPolicy, PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
 };
+use crate::types::{
+    AutoStopOpeningAt, AutoStopOrRefused, Book, Candidate, GateMode, Order, OrderSide, Outcome,
+    PerSide, PositionSide, WorkingEntry,
+};
+use crate::venues::attaches_stop_on_resting;
 
 /// The account's synced policy record: each member is the stored `trade.*` settings value.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -31,8 +35,8 @@ pub struct PolicyRecord {
     /// `trade.enforcedRiskMode`.
     #[serde(default)]
     pub mode: Value,
-    /// `trade.enforcedRiskPlannedStops`.
-    #[serde(default)]
+    /// `trade.enforcedRiskPlannedStops`; `null` reads as none.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub planned_stops: PlannedStops,
     /// `trade.enforcedRiskAutoStopFrozen`.
     #[serde(default)]
@@ -43,6 +47,12 @@ pub struct PolicyRecord {
     /// `trade.enforcedRiskAutoStopOwned`.
     #[serde(default)]
     pub owned: Value,
+}
+
+fn null_as_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl PolicyRecord {
@@ -71,6 +81,9 @@ pub struct OpeningRequest {
     /// The host's openings sent but not in the store yet, which the gate reserves like resting ones.
     #[serde(default)]
     pub extra_entries: Vec<WorkingEntry>,
+    /// The host's record of each side's farthest entry bracket (`readFarthestBrackets`).
+    #[serde(default)]
+    pub farthest_brackets: PerSide,
 }
 
 /// What [`decide_opening`] answers, tagged by `kind`.
@@ -108,6 +121,12 @@ pub struct AutoStopRequest {
     pub side: PositionSide,
     pub policy: PolicyRecord,
     pub now: f64,
+    /// As [`OpeningRequest::extra_entries`]: the side is priced with them.
+    #[serde(default)]
+    pub extra_entries: Vec<WorkingEntry>,
+    /// As [`OpeningRequest::farthest_brackets`].
+    #[serde(default)]
+    pub farthest_brackets: PerSide,
 }
 
 /// What [`plan_auto_stop`] answers, tagged by `kind`.
@@ -153,19 +172,44 @@ fn host_positions(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Vec<
 fn store_book(
     trade: &TradeRead,
     state: &AutoStopState,
-    account: &str,
-    policy: &PolicyRecord,
-    extra_entries: &[WorkingEntry],
-    now: f64,
+    venue: &str,
+    request: StoreBookRequest<'_>,
 ) -> Book {
-    read_store_book(
+    let StoreBookRequest {
+        account,
+        policy,
+        extra_entries,
+        farthest_brackets,
+        conditional,
+        now,
+    } = request;
+    let policy_of_account = resolve_enforced_risk_account(&state.mode, account);
+    // TS buildEnforcedRiskBook: the host's farthest-bracket record counts only under enforcement
+    let farthest = match policy_of_account {
+        AccountPolicy::Enforced(_) => farthest_brackets,
+        _ => PerSide::default(),
+    };
+    let mut base = build_cli_enforced_risk_book(
         trade,
         account,
-        resolve_enforced_risk_account(&state.mode, account),
+        policy_of_account,
         Some(&policy.planned_stops),
+        farthest,
         extra_entries.iter().cloned().map(Rc::new).collect(),
-        now,
-    )
+    );
+    base.attached_stop_on_resting = attaches_stop_on_resting(venue, conditional);
+    reserve_store_book(&base, account, now)
+}
+
+/// What [`store_book`] reads from a request.
+struct StoreBookRequest<'a> {
+    account: &'a str,
+    policy: &'a PolicyRecord,
+    extra_entries: &'a [WorkingEntry],
+    farthest_brackets: PerSide,
+    /// The order judged is a trigger, which no venue rests a stop on.
+    conditional: bool,
+    now: f64,
 }
 
 /// TS: decideEnforcedRiskOpening, on the account as its store shows it.
@@ -180,15 +224,35 @@ pub fn decide_opening(
     let state = request.policy.state();
     let account = request.account.as_str();
     let exchange = store.venue.as_str();
-    let auto_stop_loss = state.auto_stop_active(account, Some(&trade.market), exchange);
+    let candidate = &request.candidate;
+    let side = match candidate.side {
+        OrderSide::Buy => PositionSide::Long,
+        OrderSide::Sell => PositionSide::Short,
+    };
+    // TS autoStopActiveForSide: an excluded side is the trader's own
+    let auto_stop_loss = state.auto_stop_active(account, Some(&trade.market), exchange)
+        && !state.is_auto_stop_excluded(account, &request.symbol, side);
     let book = store_book(
         &trade,
         &state,
-        account,
-        &request.policy,
-        &request.extra_entries,
-        request.now,
+        exchange,
+        StoreBookRequest {
+            account,
+            policy: &request.policy,
+            extra_entries: &request.extra_entries,
+            farthest_brackets: request.farthest_brackets,
+            conditional: candidate.legs.iter().any(|leg| leg.trigger.is_some()),
+            now: request.now,
+        },
     );
+    // TS planOpening: under Auto SL the add is held to the side's frozen max loss, and the
+    // trader's own stop on the order takes the auto stop's place for it (TEAL-478)
+    let own_stop_under_auto = auto_stop_loss && candidate.attached_stop.is_some();
+    let book = if auto_stop_loss {
+        state.with_frozen_max_loss(&book, account, &request.symbol, false)
+    } else {
+        book
+    };
     let positions = host_positions(store, extras, &request.symbol);
     let options = OpeningOptions {
         preview: request.preview,
@@ -198,9 +262,9 @@ pub fn decide_opening(
     match decide_enforced_risk_opening(
         &state,
         &book,
-        &request.candidate,
+        candidate,
         request.gate_mode,
-        auto_stop_loss,
+        auto_stop_loss && !own_stop_under_auto,
         options,
         &positions,
         request.now,
@@ -213,7 +277,12 @@ pub fn decide_opening(
             auto_stop,
             auto_sized,
         } => OpeningAnswer::Decision {
-            outcome,
+            // priced without the auto stop, its refusal is still auto stop loss's
+            outcome: if own_stop_under_auto {
+                auto_stop_worded(outcome)
+            } else {
+                outcome
+            },
             worded,
             candidate,
             auto_stop,
@@ -233,7 +302,26 @@ pub fn plan_auto_stop(
     };
     let mut state = request.policy.state();
     let account = request.account.as_str();
-    let book = store_book(&trade, &state, account, &request.policy, &[], request.now);
+    let exchange = store.venue.as_str();
+    // the maintainer's own checks before it plans a side; an excluded side stays the trader's
+    if !state.auto_stop_active(account, Some(&trade.market), exchange)
+        || state.is_auto_stop_excluded(account, &request.symbol, request.side)
+    {
+        return AutoStopAnswer::NotPlanned;
+    }
+    let book = store_book(
+        &trade,
+        &state,
+        exchange,
+        StoreBookRequest {
+            account,
+            policy: &request.policy,
+            extra_entries: &request.extra_entries,
+            farthest_brackets: request.farthest_brackets,
+            conditional: false,
+            now: request.now,
+        },
+    );
     let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
     let positions = host_positions(store, extras, &request.symbol);
     let native: HashMap<&str, f64> = store
@@ -244,7 +332,7 @@ pub fn plan_auto_stop(
     let remaining_native = |order: &Order| native.get(order.id.as_str()).copied();
     let loaded = store.loaded.unwrap_or_default();
     let view = StoreView {
-        exchange_name: store.venue.as_str(),
+        exchange_name: exchange,
         orders: &orders,
         positions: &positions,
         positions_loaded: loaded.positions,

@@ -134,6 +134,8 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         side: PositionSide::Long,
         policy,
         now: NOW,
+        extra_entries: Vec::new(),
+        farthest_brackets: PerSide::default(),
     }
 }
 
@@ -292,4 +294,150 @@ fn a_send_the_store_does_not_show_yet_counts_against_the_opening() {
     ))
     .unwrap();
     assert_eq!(answer["outcome"]["send"], false, "{answer}");
+}
+
+/// The owned whole stop for a held long: a reduce-only sell stop at `price`, on the owned record.
+fn owned_long_stop(price: f64) -> (engine::Order, Value) {
+    let mut stop = engine::CancelOrderRef {
+        id: "sl".into(),
+        symbol: SYMBOL.into(),
+    }
+    .limit_stand_in();
+    stop.kind = engine::OrderType::StopLoss;
+    stop.side = engine::OrderSide::Sell;
+    stop.price = price;
+    stop.amount = 0.1;
+    stop.remaining = 0.1;
+    stop.reduce_only = true;
+    stop.close = Some(true);
+    (
+        stop,
+        json!({ "ids": { "main": { "sl": NOW - 60_000.0 } }, "fresh": true }),
+    )
+}
+
+fn opening_wire(store: &AlgoStore, request: &OpeningRequest) -> Value {
+    serde_json::to_value(decide_opening(store, &StoreExtras::default(), request)).unwrap()
+}
+
+fn sends(wire: &Value) -> bool {
+    wire["kind"] == "decision" && wire["outcome"]["send"] == true
+}
+
+#[test]
+fn an_add_is_held_to_the_max_loss_frozen_when_the_side_opened() {
+    let mut held = store(Some(long(0.1)));
+    let (stop, owned) = owned_long_stop(59_400.0);
+    held.orders.push(stop);
+    let mut policy = enforced(true);
+    policy.owned = owned;
+    let mut request = opening(policy.clone(), 0.01);
+    assert!(
+        sends(&opening_wire(&held, &request)),
+        "the live 100 USDT budget admits the add"
+    );
+
+    request.policy.frozen = json!({ "main": { SYMBOL: { "long": {
+        "value": 50.0,
+        "from": { "kind": "percentOfAdjustedBalance", "value": 1 },
+    } } } });
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
+}
+
+#[test]
+fn an_unread_bracket_is_priced_at_the_hosts_farthest_record() {
+    let mut held = store(Some(long(0.1)));
+    held.orders.push(owned_long_stop(59_400.0).0);
+    let mut resting = engine::CancelOrderRef {
+        id: "entry".into(),
+        symbol: SYMBOL.into(),
+    }
+    .limit_stand_in();
+    resting.side = engine::OrderSide::Buy;
+    resting.price = 59_900.0;
+    resting.amount = 0.01;
+    resting.remaining = 0.01;
+    held.orders.push(resting);
+    let mut policy = enforced(false);
+    policy.planned_stops =
+        serde_json::from_value(json!({ "main": { SYMBOL: { "long": 59_400.0 } } })).unwrap();
+    let mut request = opening(policy, 0.01);
+    request.candidate.attached_stop = Some(59_400.0);
+    let wire = opening_wire(&held, &request);
+    assert!(sends(&wire), "priced at the plan, the add fits: {wire}");
+
+    request.farthest_brackets.long = Some(58_000.0);
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
+}
+
+#[test]
+fn an_excluded_side_gets_no_auto_stop() {
+    let mut policy = enforced(true);
+    policy.excluded = json!({ "main": { SYMBOL: { "long": true } } });
+    let wire = opening_wire(&store(None), &opening(policy.clone(), 0.01));
+    assert!(wire["autoStop"].is_null(), "{wire}");
+    assert!(wire["candidate"]["attachedStop"].is_null(), "{wire}");
+
+    let held = store(Some(long(0.1)));
+    assert_eq!(
+        plan_auto_stop(&held, &StoreExtras::default(), &auto_stop(policy)),
+        AutoStopAnswer::NotPlanned
+    );
+    // enforcement on, Auto SL off: the maintainer does not run
+    assert_eq!(
+        plan_auto_stop(&held, &StoreExtras::default(), &auto_stop(enforced(false))),
+        AutoStopAnswer::NotPlanned
+    );
+}
+
+#[test]
+fn a_limit_entry_carries_the_planned_stop_where_the_venue_rests_it() {
+    let mut flat = store(None);
+    flat.venue = "hyperliquid".into();
+    let mut policy = enforced(false);
+    policy.planned_stops =
+        serde_json::from_value(json!({ "main": { SYMBOL: { "long": 59_400.0 } } })).unwrap();
+    let mut request = opening(policy, 0.01);
+    request.candidate.legs[0].price = 59_900.0;
+    request.candidate.legs[0].market_filled = false;
+    let wire = opening_wire(&flat, &request);
+    assert!(sends(&wire), "{wire}");
+    assert_eq!(
+        wire["outcome"]["sends"][0]["bracketStop"], 59_400.0,
+        "{wire}"
+    );
+}
+
+#[test]
+fn auto_sl_prices_a_side_with_the_hosts_sends_not_in_the_store_yet() {
+    let held = store(Some(long(0.05)));
+    let price =
+        |request: &AutoStopRequest| match plan_auto_stop(&held, &StoreExtras::default(), request) {
+            AutoStopAnswer::Plan {
+                result: AutoStopOrRefused::Price(at),
+                ..
+            } => at.price,
+            other => panic!("the held long is priced: {other:?}"),
+        };
+    let alone = price(&auto_stop(enforced(true)));
+    let mut request = auto_stop(enforced(true));
+    request.extra_entries = vec![
+        serde_json::from_value(json!({
+            "price": 60_000.0, "nativeSize": 0.05, "marketFilled": true, "side": "buy",
+        }))
+        .unwrap(),
+    ];
+    let with_send = price(&request);
+    assert!(
+        with_send > alone,
+        "twice the size sits nearer: {with_send} vs {alone}"
+    );
+}
+
+#[test]
+fn a_null_planned_stops_record_reads_as_none() {
+    let policy: PolicyRecord = serde_json::from_value(json!({ "plannedStops": null })).unwrap();
+    assert!(policy.planned_stops.is_empty());
 }

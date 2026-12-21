@@ -505,7 +505,6 @@ pub fn read_store_book(
     extra_entries: Vec<Rc<WorkingEntry>>,
     at: f64,
 ) -> Book {
-    let symbol = trade.market.symbol.as_str();
     let base = build_cli_enforced_risk_book(
         trade,
         account,
@@ -514,12 +513,18 @@ pub fn read_store_book(
         PerSide::default(),
         extra_entries,
     );
+    reserve_store_book(&base, account, at)
+}
+
+/// `base` with every resting opening order reserved on a fresh ledger stamped `at`.
+pub fn reserve_store_book(base: &Book, account: &str, at: f64) -> Book {
+    let symbol = base.ctx.market.symbol.as_str();
     let options = RestingOptions {
         at,
-        hedged: is_hedged(&base),
+        hedged: is_hedged(base),
     };
-    let ledger = reserve_resting_entries(&no_reservations(), &base, account, symbol, &options);
-    with_reservations(&base, &ledger, account, symbol)
+    let ledger = reserve_resting_entries(&no_reservations(), base, account, symbol, &options);
+    with_reservations(base, &ledger, account, symbol)
 }
 
 /// TS: Sizing. What a capped outcome reports.
