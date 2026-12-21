@@ -281,6 +281,7 @@ pub(super) struct ContextRegistry {
     /// generation of the command entry its command created. Boxed so the engine keeps its size:
     /// debug builds hold many engines at once in one venue-dispatch stack frame (TEAL-872).
     #[cfg(not(target_arch = "wasm32"))]
+    #[expect(clippy::box_collection, reason = "keeps the engine's size; see above")]
     authorities: Box<std::collections::HashMap<CommandId, BoundAuthority>>,
     sessions: session::Sessions,
     /// (leg, Session generation) for each Bearer-bound leg; same-leg retries

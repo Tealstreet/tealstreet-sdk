@@ -1109,8 +1109,9 @@ fn resident_auto_stop_gate_when(
             .ok()
             .and_then(|owner| owner.as_ref().and_then(std::sync::Weak::upgrade))
     };
-    let (current, delivered) = (account.clone(), account.clone());
-    let admitting = signing.clone();
+    let (current, delivered, sending) = (account.clone(), account.clone(), account.clone());
+    let (admitting, authorizing) = (signing.clone(), signing.clone());
+    let fencing = registry.clone();
     Some(crate::resident_auto_stop::Gate {
         may_write: Arc::new(move || {
             current().is_some_and(|account| {
@@ -1127,32 +1128,49 @@ fn resident_auto_stop_gate_when(
                 .is_some_and(|signing| signing.resident_available())
         }),
         admit: Arc::new(move |revision, enqueue| {
-            let account = account()?;
-            // the accounts lock before the holders lock, as `stop` takes them
-            let entries = registry.upgrade()?;
-            let accounts = entries.lock().ok()?;
-            let holders = account.holders.lock().ok()?;
-            if !is_current(&accounts, &account)
-                || holders.disposed
-                || holders.by_id.values().any(Option::is_some)
-                || account.running.risk_revision() > revision
-            {
-                return None;
-            }
-            let hold = admitting.upgrade()?.hold_resident()?;
-            enqueue();
-            Some(hold)
+            resident_may_send(&account, &registry, revision, || {
+                let hold = admitting.upgrade()?.hold_resident()?;
+                enqueue();
+                Some(hold)
+            })
         }),
         delivered: Arc::new(move || {
             delivered().map_or(0, |account| account.running.risk_revision())
         }),
-        authority: Arc::new(|_| {
-            Some(Arc::new(|| {
-                Some(Box::new(()) as safe_cex_algos::AuthorityGuard)
+        authority: Arc::new(move |revision| {
+            let lease = authorizing.upgrade()?.resident_authority()?;
+            let (account, registry) = (sending.clone(), fencing.clone());
+            Some(Arc::new(move || {
+                resident_may_send(&account, &registry, revision, || lease())
             }))
         }),
         holds,
     })
+}
+
+/// Runs `take` while the resident may send on `revision`: the account is still the registry's
+/// current entry, its holders not disposed, no client holds it live and no newer revision was
+/// delivered. It runs under the registry's `accounts` lock, then the account's holders lock, the
+/// order `stop` and a return to the browser take them, so none of those lands between the checks
+/// and what `take` holds (the resident signer or a signing lease, under the signer lock last).
+fn resident_may_send<T>(
+    account: &impl Fn() -> Option<Arc<Account>>,
+    registry: &std::sync::Weak<LabelState<AccountEntries>>,
+    revision: u64,
+    take: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let account = account()?;
+    let entries = registry.upgrade()?;
+    let accounts = entries.lock().ok()?;
+    let holders = account.holders.lock().ok()?;
+    if !is_current(&accounts, &account)
+        || holders.disposed
+        || holders.by_id.values().any(Option::is_some)
+        || account.running.risk_revision() > revision
+    {
+        return None;
+    }
+    take()
 }
 
 /// Whether `account` is still the registry's entry for its key: a replacement installs its

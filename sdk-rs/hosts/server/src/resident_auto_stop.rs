@@ -1330,6 +1330,11 @@ impl Resident {
             ),
         };
         let keys: Vec<String> = changes.keys().cloned().collect();
+        // TEAL-872..874: what may still send it once it is queued, read again by the engine
+        let Some(authority) = (self.gate.authority)(self.round_revision) else {
+            return SendResult::AccountChanged;
+        };
+        let mut marked = None;
         let (admit, port, account, mark) = (
             self.gate.admit.clone(),
             self.port.clone(),
@@ -1356,14 +1361,18 @@ impl Resident {
                 held.hold(key, placement, now);
             }
             drop(held);
-            mark(id);
-            queued = command.take().map(|command| port.command(command));
+            marked = Some(mark(id));
+            queued = command
+                .take()
+                .map(|command| port.command_with_authority(command, authority.clone()));
         }) else {
             return SendResult::AccountChanged;
         };
         let Some(queued) = queued else {
             return SendResult::AccountChanged;
         };
+        // the command stays marked as the resident's until this write is over (TEAL-898)
+        let _marked = marked;
         let summary = if placement.is_some() {
             PLACEMENT_UNRESOLVED
         } else {

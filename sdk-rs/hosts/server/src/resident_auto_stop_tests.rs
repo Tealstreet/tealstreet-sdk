@@ -13,6 +13,8 @@ type Answer = Box<dyn Fn(&Command) -> Result<String, VenueError>>;
 
 /// An account that records every command; a placement gets one id unless `answer` says otherwise.
 struct Venue {
+    /// Itself, for a command whose authority is read once it is awaited.
+    me: std::rc::Weak<Venue>,
     store: RefCell<AlgoStore>,
     sent: RefCell<Vec<Command>>,
     next: Cell<CommandId>,
@@ -62,12 +64,16 @@ impl AccountPort for Venue {
         command: Command,
         authority: safe_cex_algos::CommandAuthority,
     ) -> CommandFuture {
-        match authority() {
-            Some(_guard) => self.command(command),
-            None => Box::pin(async {
-                Err(VenueError::new("authority ended").outcome(Outcome::NotSent))
-            }),
-        }
+        // read once the write is awaited, as the engine reads it after the command is queued:
+        // the admission step that queues it holds the locks a real authority takes
+        let me = self.me.clone();
+        Box::pin(async move {
+            let venue = me.upgrade().expect("the fixture's venue");
+            match authority() {
+                Some(_guard) => venue.command(command).await,
+                None => Err(VenueError::new("authority ended").outcome(Outcome::NotSent)),
+            }
+        })
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities::BASE
@@ -113,7 +119,8 @@ fn market() -> engine::Market {
 
 /// A long of 0.1 BTC at 60,000 with no stop, the market at 60,000, on Bybit.
 fn venue() -> Rc<Venue> {
-    Rc::new(Venue {
+    Rc::new_cyclic(|me| Venue {
+        me: me.clone(),
         store: RefCell::new(long_store()),
         sent: RefCell::default(),
         next: Cell::new(0),

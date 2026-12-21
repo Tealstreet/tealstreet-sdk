@@ -98,13 +98,6 @@ impl AccountSigner {
     /// nothing of the command is claimed or still signing (the native sign task keeps its
     /// attempt's lease); a request claimed before may still reach the wire, as its transport
     /// runs after the claim with no lease.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "#4417 merged on `hold_resident`; moving its writes to `command_with_authority` is the follow-up"
-        )
-    )]
     pub(crate) fn resident_authority(&self) -> Option<safe_cex_engine::CommandAuthority> {
         let resident = Arc::downgrade(self.resident.lock().unwrap().as_ref()?);
         let state = Arc::downgrade(&self.state);

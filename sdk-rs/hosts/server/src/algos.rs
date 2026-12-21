@@ -2463,8 +2463,21 @@ fn resident_marker(port: &Rc<Port>) -> Box<dyn Fn(CommandId) -> crate::resident_
     let port = port.clone();
     Box::new(move |id| {
         port.resident_commands.borrow_mut().insert(id);
-        Box::new(())
+        Box::new(Unmark(Rc::downgrade(&port), id))
     })
+}
+
+/// A resident command's mark: dropped once its write is over (answered, refused before the port
+/// queued it, timed out or drained on a rejoin), it unmarks the id, so none stays marked for a
+/// later chaser, TWAP or exec command reusing it (TEAL-898).
+struct Unmark(std::rc::Weak<Port>, CommandId);
+
+impl Drop for Unmark {
+    fn drop(&mut self) {
+        if let Some(port) = self.0.upgrade() {
+            port.resident_commands.borrow_mut().remove(&self.1);
+        }
+    }
 }
 
 /// A chase's or TWAP's own end: without it a page reads the vanished row as lost.

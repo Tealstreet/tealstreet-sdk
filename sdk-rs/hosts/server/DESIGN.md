@@ -1704,7 +1704,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
-  amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. A journal
+  amount 0 for a Full stop, carrying the auto stop tag where the venue keeps it (below) and no
+  caller id elsewhere; the resident remembers the ids it placed. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
   backs off); anything else, an unreadable placement answer included, may rest. A placement that
@@ -1769,11 +1770,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   **The gap:** the record reaches
   durable storage only through a client, and the resident writes only while none is attached, so a
   hold made and then lost to a restart before any client joined is gone; the restored resident then
-  relies on the store, where any stop that rests reads as the trader's (TEAL-871).
-  A rebuild does not carry confirmed ownership: once a predecessor saw
-  its stop and dropped the hold, its successor reads that stop as the trader's (TEAL-871).
-  A placement cut short before its answer (its task ended mid-write) is reported as unresolved
-  too. **Amends and cancels hold too (TEAL-898 3).** Each takes a hold on the sides it changes
+  relies on the store, where any untagged stop that rests reads as the trader's; a tagged one is
+  still claimed by its tag. **A rebuild on this box keeps confirmed ownership (TEAL-871):** the
+  stops the resident confirmed as its own are kept beside the holds (`HeldSides::confirmed`,
+  memory only, pruned to those an authoritative orders read still lists), and a rebuilt account's
+  resident takes them as its own at the time each was remembered, so a trader's later disown
+  still wins. **Amends and cancels hold too (TEAL-898 3).** Each takes a hold on the sides it changes
   inside the admission step, under the ids it targets; a proven no-effect or applied answer drops
   it, and anything else keeps it (unknown, partial, no answer in `WRITE_ANSWER`, or a task cut short),
   reported as `resident_auto_stop.unresolved` with its own summary. Nothing on that side is written
@@ -1790,12 +1792,21 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   resident's maintainer (`MaintainerState::cancelling_first`) cancels the old stop first and
   places the new one only once that cancel is answered and the store no longer shows the old stop.
   The side is unprotected between the two, never doubled. A refused cancel keeps the old stop and
-  places nothing; an unknown one holds the side as above.
-  On a tagged venue the tag closes that gap: the crate's `owns_auto_stop` claims the tagged stop
-  for the successor. An untagged placement cut short before its answer (its task ended mid-write)
-  is reported as unresolved too; a tagged one is not, since its tag still finds it. The algo port settles the account's pre-dispatch refusals and keeps partial-effect
-  evidence only for the resident's own commands; other algos' answers are unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
+  places nothing; an unknown one holds the side as above. An untagged placement cut short before
+  its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
+  its tag still finds it. The algo port settles the account's pre-dispatch refusals and keeps
+  partial-effect evidence only for the resident's own commands, each marked for as long as the
+  resident awaits its write (answered, refused before it was queued, timed out or drained on a
+  rejoin), so no id stays marked for another algo's later command; other algos' answers are
+  unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
   reduce-only orders.
+- **Ownership (TEAL-871).** The resident's crate state is `AutoStopState::resident()`. An id it
+  remembers (an answered placement or amend, a shown hold) is scoped to the symbol and side it was
+  placed on, so another symbol's or side's order sharing that id (venue ids need not be unique
+  across symbols) is not its own; ids a client recorded, unscoped, stay account-wide, so the
+  TEAL-648 record format is unchanged. It adopts no stop by its shape or price: no older build's
+  whole stop (`adopt_legacy_auto_stops`) and no leg after its fill (HyroTrader
+  `is_own_leg_after_fill`). The page's state is unchanged.
 - **Admission and signer hold.** Each write is admitted in one step under the registry's
   `accounts` lock, then the account's holders lock, the order `stop` takes them. It checks that
   the account is still the registry's current entry for its key (a replacement is installed
@@ -1807,7 +1818,19 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   hold lasts until the write settles, so an AGT-383 return to COSIGNED in place refuses
   `mode_transition_busy` meanwhile rather than the browser signing a resident write. Its answer
   is awaited at most 60 s (`WRITE_ANSWER`), so a write the account never answers cannot keep that
-  return busy for good; past the bound the write may still rest and its side stays held. The algo
+  return busy for good; past the bound the write may still rest and its side stays held.
+  **Queued writes are fenced (TEAL-872..874).** The command goes out under a send authority
+  (`Gate::authority`, `AccountPort::command_with_authority`) that the engine reads again before
+  each signature and IO handoff it owns (`Engine::set_command_authority`, #4426). It runs the same
+  checks as admission under the same locks, for the round's revision, and then takes a signing
+  lease on the resident key (`AccountSigner::resident_authority`). So a write already queued is
+  refused `notSent` once the account was replaced or retired, a client holds it live, a newer
+  revision was delivered (TEAL-873), or the key was returned to the browser or erased (TEAL-872);
+  a held lease keeps a return to the browser `mode_transition_busy` for one signature or claim.
+  A request already claimed may still reach the wire. On a venue whose command writes the engine
+  cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
+  orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
+  resident writes nothing there. The algo
   port settles the native host's own pre-dispatch refusals (`pending command limit reached`,
   `account command IDs exhausted`) as `notSent` at once; `command ID already pending` names an
   earlier command still in flight and settles nothing.
@@ -1817,35 +1840,21 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   policy and the maintainer writes nothing; it only wakes every 5 s. This merges as inert
   infrastructure (lead, 2026-12-18): #4425 must not deliver a policy until every gate below
   closes. They must land before TEAL-656 ships, because once a policy arrives two writers can act
-  on one side, and the resident's own hold can still let a second stop through (TEAL-898):
+  on one side:
   - the auto stop caller-id tag on every venue. It is sent where the adapter keeps it (above); on
     the other venues the crate's `owns_auto_stop` still claims every auto-stop-tagged order, so
     the resident may amend, cancel or consolidate a LOCAL page's or a parked tab's tagged stops,
     while that page reads the resident's untagged stop as the trader's. Two Tealstreet users who
     register one venue key as DELEGATED get a resident each, and each reads the other's untagged
-    stop as the trader's and places its own;
+    stop as the trader's and places its own. There an unknown placement's side stays held until a
+    restart or move;
   - clients standing down (TEAL-838), and the resident's stops recorded in the TEAL-648
     ownership record;
-  - an unknown placement correlated through that tag where it is sent (in place, TEAL-871);
-    elsewhere its side stays held until a restart or move;
-  - the engine send authority (TEAL-872, #4426): a queued resident write that outlives its
-    signer hold (an AGT-383 return landing after `WRITE_ANSWER`) could otherwise be signed by the
-    browser, and a retired incarnation's queued write could still dispatch;
-  - TEAL-656's delivery calling `deliver_risk_policy`, the fence TEAL-873 asked for (in place);
-  - queued writes fenced at native dispatch by account incarnation, since native
-    `begin_disposal` still permits I/O, including the legacy owner-less writes of 11 venues
-    (TEAL-874);
   - clients saving `auto-stop-owned` into the ownership record, and the settings route
     and SQL merge keeping its `holds` map (TEAL-918; the box half, TEAL-875, is in place). Until then an
     unknown placement's side is free again after a full **box restart**, and its stop may be sent
-    a second time;
-  - the resident's confirmed ownership kept across an **account rebuild** (TEAL-871): once the
-    predecessor has seen its stop and dropped the hold, a successor reads it as the trader's and,
-    on a plan move, places beside it (Codex r4 1);
-  - ownership records scoped by symbol, side and id (`recorded_ownership` keys account and id
-    alone, so the resident can move another symbol's stop sharing an id; Codex r4 3), and the
-    crate's other price-based adoption paths (the Bybit Full-slot legacy match, HyroTrader
-    `is_own_leg_after_fill`) turned off for the resident (Codex r4 4), both TEAL-871;
+    a second time; confirmed ownership is not recorded at all, so after a restart an untagged
+    resident stop reads as the trader's;
   - the web's one-whole-stop rules (TEAL-936, TEAL-939). The crate knows the single slot only on
     Bybit and HyroTrader, so on Orderly venues, WOO, BloFin, OKX, Bitunix and paper the resident
     could still place its own whole stop over the trader's. It only stops adopting the trader's
