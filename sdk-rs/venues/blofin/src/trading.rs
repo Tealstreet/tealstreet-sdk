@@ -35,6 +35,7 @@ const UNKNOWN_WRITE: &str =
 /// can follow an earlier delivery that executed, so the write stays Unknown.
 const STALE_WRITE_DETAIL: &str =
     "the request reached BloFin more than 60 seconds after it was signed (152405)";
+const DUPLICATE_POSITION_TPSL: i64 = 102114;
 
 fn unknown_write_text(native: Option<&Native<'_>>) -> String {
     match native {
@@ -63,7 +64,7 @@ const TPSL_PLACEMENT_CODES: CodeTable = CodeTable {
     rows: &[
         // TEAL-969: a second whole-position TP/SL was refused with no new stop.
         // This first row is only used for a successful HTTP response to order-tpsl.
-        refused(Key::Int(102114), ErrorKind::Rejected),
+        refused(Key::Int(DUPLICATE_POSITION_TPSL), ErrorKind::Rejected),
         Row {
             key: Key::Int(429),
             verdict: Verdict::Unknown(Some(ErrorKind::RateLimited)),
@@ -4456,15 +4457,26 @@ impl Blofin {
                     let refused = !row.code.is_empty() && row.code != "0";
                     let gone = matches!(&*row.code, "1000" | "102068");
                     let odd = row.has_unproven_error();
-                    // A duplicate-stop refusal carrying a native order ID is contradictory.
-                    let duplicate_with_id =
-                        *family == 1 && row.code == "102114" && !id.is_empty() && id != "0";
-                    if refused && !gone && !duplicate_with_id {
-                        let native = native(&row.code, row.message());
-                        results.push(failed_element(cx, context, codes, &native, &row.reason()));
-                        maybe_live |= matches!(codes.verdict(&native, intent), Verdict::Unknown(_));
-                        items.push(BatchItem::Native(native));
-                        error = Some(format!("BloFin placement rejected: {}", row.reason()));
+                    let mut row_native = native(&row.code, row.message());
+                    let duplicate_tpsl =
+                        *family == 1 && row_native.code == NativeCode::Int(DUPLICATE_POSITION_TPSL);
+                    // A TP/SL row can carry two legs. A partial-success envelope
+                    // or a native order ID prevents proving that neither was placed.
+                    let unproven_duplicate =
+                        duplicate_tpsl && (reply.code == "2" || (!id.is_empty() && id != "0"));
+                    if refused && !gone && !unproven_duplicate {
+                        if duplicate_tpsl
+                            && row_native.code == envelope.code
+                            && row_native.message.trim().is_empty()
+                        {
+                            row_native.message = envelope.message;
+                        }
+                        let reason = venue_reason(row_native.message, &row.code);
+                        results.push(failed_element(cx, context, codes, &row_native, &reason));
+                        maybe_live |=
+                            matches!(codes.verdict(&row_native, intent), Verdict::Unknown(_));
+                        items.push(BatchItem::Native(row_native));
+                        error = Some(format!("BloFin placement rejected: {reason}"));
                     } else if refused
                         || id.is_empty()
                         || id == "0"

@@ -1407,6 +1407,7 @@ fn duplicate_whole_position_stop_is_definitively_refused() {
 
     for (envelope, data) in [
         ("102114", json!(null)),
+        ("102114", json!({"tpslId":"0","code":"102114"})),
         (
             "0",
             json!({"tpslId":"0","code":"102114","msg":WHOLE_POSITION_TPSL_REFUSAL}),
@@ -1479,6 +1480,12 @@ fn duplicate_whole_position_stop_code_cannot_override_unproven_placement() {
             200,
             "0",
             json!({"tpslId":"123","code":"102114","msg":WHOLE_POSITION_TPSL_REFUSAL}),
+        ),
+        (200, "2", refused_row.clone()),
+        (
+            200,
+            "2",
+            json!({"tpslId":"0","code":"\"102114\"","msg":WHOLE_POSITION_TPSL_REFUSAL}),
         ),
         (200, "2", json!([accepted_row, refused_row])),
         (200, "103013", refused_row),
