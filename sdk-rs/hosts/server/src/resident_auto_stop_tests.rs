@@ -1179,6 +1179,47 @@ async fn a_stop_shown_under_its_answered_group_is_the_residents_own() {
     set_current(previous);
 }
 
+#[tokio::test]
+async fn orderly_stop_filled_before_listing_releases_its_side() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    for own in [false, true] {
+        clock.0.set(1_000_000.0);
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = "woofi".into();
+        *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["group-1"]"#.to_owned())));
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        assert_eq!(world.placed().len(), 1);
+        assert!(!world.resident.held().is_empty());
+
+        let mut leg = full_stop_at("leg-1", world.placed()[0].trigger_price.unwrap());
+        leg.parent_id = Some(if own { "group-1" } else { "trader-group" }.into());
+        leg.status = engine::OrderStatus::Closed;
+        let mut store = world.venue.store.borrow_mut();
+        store.orders.push(leg);
+        store.positions[0].contracts = 0.0;
+        drop(store);
+        world.resident.settle_filled(&[Fill {
+            id: None,
+            order_id: "leg-1".into(),
+            symbol: SYMBOL.into(),
+            side: engine::OrderSide::Sell,
+            price: 57_000.0,
+            amount: 0.1,
+        }]);
+        world.resident.round(true).await;
+        assert_eq!(world.resident.held().is_empty(), own);
+
+        world.venue.store.borrow_mut().positions[0].contracts = 0.2;
+        clock.0.set(1_200_000.0);
+        world.resident.round(true).await;
+        assert_eq!(world.placed().len(), if own { 2 } else { 1 });
+    }
+    set_current(previous);
+}
+
 // TEAL-959: Bitunix lists the resident's stop as `<order>__<position>__sl` once a take profit
 // joins it; the hold its placement left ends on that name too, so the side is maintained again.
 #[tokio::test]
