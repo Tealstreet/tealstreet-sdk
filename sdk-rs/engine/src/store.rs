@@ -15,6 +15,17 @@ use crate::order_read_cover::{Covers, OrderReadMark, OrderReadScope};
 use crate::wire::market_flag;
 use crate::wire::{self, FrameWriter, loaded_flag, section};
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+
+/// Execution evidence for a stop whose placement acknowledged a group ID.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilledStopGroup {
+    pub group_id: String,
+    pub symbol: String,
+    pub side: crate::model::OrderSide,
+}
 
 /// Captured provider rows retain receive time, so snapshots do not freshen their age.
 type PublicMessageStats = std::collections::BTreeMap<(u8, String), (bool, bool, Option<f64>)>;
@@ -71,6 +82,8 @@ pub struct Store {
     ticker_revision: u64,
     ticker_by_symbol: HashMap<Box<str>, u32>,
     orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    filled_stop_groups: Arc<VecDeque<FilledStopGroup>>,
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
@@ -718,6 +731,40 @@ impl Store {
         &self.orders
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn filled_stop_groups(&self) -> Arc<VecDeque<FilledStopGroup>> {
+        self.filled_stop_groups.clone()
+    }
+
+    /// Keep terminal execution evidence when a later order snapshot drops the closed row.
+    /// Only call this after accepting an execution with a venue-validated group identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn note_filled_stop_group(&mut self, order: &Order) {
+        const MAX_FILLED_STOP_GROUPS: usize = 256;
+        if let Some(group_id) = &order.parent_id
+            && group_id != &order.id
+            && order.kind == crate::model::OrderType::StopLoss
+            && order.reduce_only
+            && order.status == OrderStatus::Closed
+            && order.filled.is_finite()
+            && order.filled > 0.0
+        {
+            let group = FilledStopGroup {
+                group_id: group_id.clone(),
+                symbol: order.symbol.clone(),
+                side: order.side,
+            };
+            if self.filled_stop_groups.contains(&group) {
+                return;
+            }
+            let groups = Arc::make_mut(&mut self.filled_stop_groups);
+            if groups.len() == MAX_FILLED_STOP_GROUPS {
+                groups.pop_front();
+            }
+            groups.push_back(group);
+        }
+    }
+
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
     }
@@ -1121,6 +1168,10 @@ impl Store {
     /// Frame ingest: a data source's snapshot replaces every account section,
     /// so they start empty and unloaded (markets and tickers stay).
     pub fn reset_account(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.filled_stop_groups = Arc::default();
+        }
         let before = std::mem::take(&mut self.orders);
         // Failed snapshots may leave candidates from an earlier reset. Bound
         // their combined list by the larger batch, never by the number of resets.

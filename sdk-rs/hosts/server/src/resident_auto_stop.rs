@@ -484,11 +484,33 @@ impl Unresolved {
             .iter()
             .any(|order| matches!(order.status, Closed | Canceled))
             || (self.filled && rows.is_empty() && self.guards_nothing(store, guards))
+            || self.group_stop_filled(store, guards)
         {
             Some(Reconciled::Ended)
         } else {
             None
         }
+    }
+
+    /// Orderly may report a terminal stop fill before listing its leg. The group ID in the
+    /// execution must match the acknowledgement, even when the closed row was never seen.
+    fn group_stop_filled(&self, store: &AlgoStore, guards: PositionSide) -> bool {
+        use engine::OrderStatus::{Canceled, Closed};
+        store.loaded.is_some_and(|loaded| !loaded.orders_stale)
+            && store.filled_stop_groups.iter().any(|fill| {
+                fill.symbol == self.symbol
+                    && fill.side == self.side
+                    && self.ids.contains(&fill.group_id)
+            })
+            && !store.orders.iter().any(|order| {
+                !matches!(order.status, Closed | Canceled)
+                    && (self.names(order)
+                        || order
+                            .parent_id
+                            .as_ref()
+                            .is_some_and(|group| self.ids.contains(group)))
+                    && is_loss_stop_for(&order_of(order), &self.symbol, guards)
+            })
     }
 
     /// An authoritative read of the positions shows its side flat.
@@ -521,13 +543,19 @@ fn side_key(symbol: &str, side: engine::OrderSide) -> String {
 /// Drops the holds an authoritative read of the orders reconciles: a resting one hands its ids to
 /// `state` as the resident's own first, so a successor that inherited the hold moves that stop
 /// rather than placing a second; an ended one leaves nothing live on its side.
-fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut AutoStopState) {
+fn settle_shown(
+    holds: &Holds,
+    store: &AlgoStore,
+    account: &str,
+    state: &mut AutoStopState,
+) -> bool {
     let mut held = holds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if held.is_empty() {
-        return;
+        return false;
     }
+    let changes = held.changes();
     let now = executor::now_ms();
     held.retain(now, |placement| match placement.reconciled(store) {
         None => !placement.restored_gone(store, now),
@@ -543,6 +571,7 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
         }
         Some(Reconciled::Ended) => false,
     });
+    held.changes() != changes
 }
 
 /// Reports a held placement with no id to correlate (`unresolved_report`).
@@ -833,14 +862,14 @@ impl Resident {
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
-        if let Some(policy) = self.policy.as_mut() {
+        let settled = self.policy.as_mut().is_some_and(|policy| {
             settle_shown(
                 &self.unresolved,
                 &self.port.store(),
                 &self.account,
                 &mut policy.state,
-            );
-        }
+            )
+        });
         let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
         self.warned.retain(|key| held.contains(key));
         self.publish_holds();
@@ -858,7 +887,7 @@ impl Resident {
         if writer == Writer::Resident && std::mem::take(&mut self.client_may_write) {
             self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
         }
-        if writer != Writer::Resident || !(woken || became) {
+        if writer != Writer::Resident || !(woken || became || settled) {
             return;
         }
         if executor::now_ms() < self.settle_until {

@@ -1820,6 +1820,8 @@ impl Orderly {
                 self.account.order_revisions[1] += 1;
                 self.terminal_order(&order.id);
                 self.account.proofs.remove(&order.id);
+                #[cfg(not(target_arch = "wasm32"))]
+                cx.store.note_filled_stop_group(&order);
                 cx.store.upsert_order(*order);
                 return;
             }
@@ -1852,6 +1854,10 @@ impl Orderly {
                 self.terminal_order(&order.id);
             }
             self.account.proofs.insert(order.id.clone(), mapped.proof);
+            #[cfg(not(target_arch = "wasm32"))]
+            if algo {
+                cx.store.note_filled_stop_group(&order);
+            }
             cx.store.upsert_order(order);
         }
     }

@@ -15,6 +15,9 @@ pub struct AlgoStore {
     /// The venue name, for the few venue-specific rules ported from TS.
     pub venue: String,
     pub orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub filled_stop_groups:
+        std::sync::Arc<std::collections::VecDeque<safe_cex_engine::store::FilledStopGroup>>,
     pub positions: Vec<Position>,
     pub tickers: HashMap<String, Ticker>,
     pub markets: HashMap<String, Market>,
