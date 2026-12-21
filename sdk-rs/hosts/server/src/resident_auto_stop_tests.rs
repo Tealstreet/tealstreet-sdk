@@ -2089,3 +2089,23 @@ async fn a_hold_another_box_wrote_after_can_end_here() {
     }
     set_current(previous);
 }
+
+#[tokio::test]
+async fn places_the_auto_stop_on_mark_where_the_venue_offers_it() {
+    for (venue, source) in [
+        ("bybit", Some(engine::StopTriggerType::MarkPrice)),
+        ("blofin", Some(engine::StopTriggerType::MarkPrice)),
+        ("apexomni", None),
+        ("hyperliquid", None),
+    ] {
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = venue.into();
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        let placed = world.placed();
+        assert_eq!(placed.len(), 1, "{venue}: {:?}", world.venue.sent.borrow());
+        assert_eq!(placed[0].sl_trigger_type, source, "{venue}");
+        assert_eq!(placed[0].trigger_type, None, "{venue}");
+        assert_eq!(placed[0].tp_trigger_type, None, "{venue}");
+    }
+}
