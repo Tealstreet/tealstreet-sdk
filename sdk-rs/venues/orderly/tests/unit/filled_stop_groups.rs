@@ -3,7 +3,7 @@ mod support;
 
 use safe_cex_engine::model::OrderSide;
 use safe_cex_engine::{Action, Command, Event, Method, Notice};
-use support::{ORDER, POSITIONS, actions, ready_with, reply, requests, ws};
+use support::{ORDER, POSITIONS, actions, ready_ticking, ready_with, reply, requests, ws};
 
 #[test]
 fn orderly_stop_fill_evidence_requires_a_terminal_stop_execution() {
@@ -81,18 +81,23 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
 
 #[test]
 fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
-    for (terminal_fields, before_ack, closes_before_report) in [
+    for (terminal_fields, before_ack, closes_before_report, rest_close) in [
         (
             r#","symbol":"PERP_BTC_USDC","side":"SELL","executedQuantity":1,"executedPrice":49000"#,
             false,
             false,
+            false,
         ),
-        ("", false, false),
-        ("", true, false),
-        ("", false, true),
+        ("", false, false, false),
+        ("", true, false, false),
+        ("", false, true, false),
+        ("", true, false, true),
     ] {
-        let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
-        actions(&mut engine);
+        let (mut engine, socket, tick) = ready_ticking(ORDER, "[]", POSITIONS);
+        for read in requests(&mut engine) {
+            let body = support::account_body(&read.url, ORDER, "[]", POSITIONS);
+            reply(&mut engine, &read, 200, &body);
+        }
         engine.handle(
             2000.0,
             Event::Command(Command::PlaceOrders {
@@ -113,7 +118,25 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
             r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED"{terminal_fields}}}}}"#
         );
         let close_and_reopen = |engine: &mut support::Driver| {
+            if rest_close {
+                engine.handle(3200.0, Event::TimerFired { timer: tick });
+                let positions = requests(engine)
+                    .into_iter()
+                    .find(|request| request.url.ends_with("/v1/positions"))
+                    .expect("position read issued after the sparse fill");
+                reply(
+                    engine,
+                    &positions,
+                    200,
+                    r#"{"success":true,"data":{"rows":[],"total_collateral_value":10000,"free_collateral":10000}}"#,
+                );
+                assert!(engine.store().positions_complete());
+                assert!(engine.store().position("BTCUSDC").is_none());
+            }
             for (seq, position_qty) in [(1, 0), (2, 2)] {
+                if rest_close && position_qty == 0 {
+                    continue;
+                }
                 ws(
                     engine,
                     socket,
@@ -125,6 +148,7 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         };
         if before_ack {
             ws(&mut engine, socket, &terminal);
+            ws(&mut engine, socket, &terminal.replace(r#""ts":3100,"#, ""));
             close_and_reopen(&mut engine);
             assert!(engine.store().filled_stop_groups().is_none());
         }

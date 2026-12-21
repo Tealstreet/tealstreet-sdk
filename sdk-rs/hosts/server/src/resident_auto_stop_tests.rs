@@ -1433,6 +1433,26 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
     set_current(previous);
 }
 
+#[test]
+fn orderly_group_row_closed_by_its_root_requires_a_flat_side() {
+    let mut store = long_store();
+    store.venue = "woofi".into();
+    let held = Unresolved::new(
+        SYMBOL,
+        engine::OrderSide::Sell,
+        BTreeSet::from(["root".into()]),
+    );
+    let mut child = full_stop_at("child", 57_000.0);
+    child.parent_id = Some("root".into());
+    child.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Standalone);
+    child.status = engine::OrderStatus::Closed;
+    store.orders.push(child);
+    assert!(held.reconciled(&store).is_none());
+
+    store.positions.clear();
+    assert!(matches!(held.reconciled(&store), Some(Reconciled::Ended)));
+}
+
 // TEAL-959: Bitunix lists the resident's stop as `<order>__<position>__sl` once a take profit
 // joins it; the hold its placement left ends on that name too, so the side is maintained again.
 #[tokio::test]
