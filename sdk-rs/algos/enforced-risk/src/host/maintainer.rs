@@ -63,6 +63,8 @@ pub struct StoreView<'a> {
     pub orders_loaded: bool,
     /// A retained order view cannot prove that a venue's stop slot cleared.
     pub orders_stale: bool,
+    /// Earliest send in the current complete account order read, in wall-clock milliseconds.
+    pub account_orders_read_at: Option<f64>,
     /// `store.marketsBySymbol[symbol]`.
     pub market: Option<&'a Market>,
     /// `readEnforcedRiskBookForEngine(account, symbol, exchange)?.book`.
@@ -228,6 +230,12 @@ struct Backoff {
     retry_at: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BlofinStopSlotHold {
+    refused_at: f64,
+    seen_occupied: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct SentStop {
     before: BTreeSet<String>,
@@ -266,8 +274,7 @@ pub struct MaintainerState {
     awaiting_frame: BTreeMap<String, BTreeSet<String>>,
     stop_awaiting_frame: BTreeMap<String, SentStop>,
     first_stop_refusals: BTreeMap<String, Backoff>,
-    /// After a definite duplicate refusal, whether a blocker has been seen in the order view.
-    blofin_stop_slot_occupied: BTreeMap<String, bool>,
+    blofin_stop_slot_holds: BTreeMap<String, BlofinStopSlotHold>,
     consolidate_cancelled: BTreeSet<String>,
     consolidate_retry: BTreeMap<String, Backoff>,
     consolidate_seen: BTreeMap<String, (String, f64)>,
@@ -706,6 +713,10 @@ impl MaintainerState {
         }
     }
 
+    pub fn has_blofin_stop_slot_hold(&self) -> bool {
+        !self.blofin_stop_slot_holds.is_empty()
+    }
+
     fn wait_for_blofin_stop_slot(
         &mut self,
         m: &str,
@@ -713,13 +724,17 @@ impl MaintainerState {
         symbol: &str,
         side: PositionSide,
     ) -> bool {
-        let Some(seen_occupied) = self.blofin_stop_slot_occupied.get_mut(m) else {
+        let Some(hold) = self.blofin_stop_slot_holds.get_mut(m) else {
             return false;
         };
         let occupied = has_whole_stop(view, symbol, side);
-        *seen_occupied |= occupied;
-        if *seen_occupied && !occupied && view.orders_loaded && !view.orders_stale {
-            self.blofin_stop_slot_occupied.remove(m);
+        hold.seen_occupied |= occupied;
+        let relisted = view
+            .account_orders_read_at
+            .is_some_and(|sent| sent > hold.refused_at);
+        if !occupied && view.orders_loaded && !view.orders_stale && (hold.seen_occupied || relisted)
+        {
+            self.blofin_stop_slot_holds.remove(m);
             return false;
         }
         true
@@ -915,7 +930,7 @@ impl MaintainerState {
                 && parts.get(at + 1).is_some_and(|symbol| !held(symbol))
         };
         if positions_loaded && positions_complete && orders_loaded {
-            self.blofin_stop_slot_occupied.retain(|m, _| !gone(m, 2));
+            self.blofin_stop_slot_holds.retain(|m, _| !gone(m, 2));
             let live: BTreeSet<String> = symbols.iter().cloned().collect();
             state.forget_frozen_max_loss_beyond(account, &live);
             // a side seen open whose symbol now holds nothing: its trade ended
@@ -1073,7 +1088,7 @@ impl MaintainerState {
     /// TS: forgetAutoStopState with a user change: what `m` told the user goes with its lifetime.
     pub fn forget_memory(&mut self, m: &str) {
         self.first_stop_refusals.remove(m);
-        self.blofin_stop_slot_occupied.remove(m);
+        self.blofin_stop_slot_holds.remove(m);
         self.consolidate_retry.remove(m);
         self.consolidate_seen.remove(m);
         self.near_liquidation_noticed.remove(m);
@@ -1388,7 +1403,7 @@ impl SidePass {
         if plan.open == Some(false) {
             ctx.maintainer.near_liquidation_noticed.remove(&m);
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
-            ctx.maintainer.blofin_stop_slot_occupied.remove(&m);
+            ctx.maintainer.blofin_stop_slot_holds.remove(&m);
             ctx.maintainer.forget_consolidation(&m);
         }
         match &plan.result {
@@ -1663,11 +1678,14 @@ impl SidePass {
                         && venue_code.as_deref() == Some("102114")
                     {
                         ctx.maintainer.clear_first_stop_refusal(&k, &m);
-                        let occupied =
-                            whole_stop_visible || has_whole_stop(ctx.view, &self.symbol, self.side);
-                        ctx.maintainer
-                            .blofin_stop_slot_occupied
-                            .insert(m.clone(), occupied);
+                        ctx.maintainer.blofin_stop_slot_holds.insert(
+                            m.clone(),
+                            BlofinStopSlotHold {
+                                refused_at: now,
+                                seen_occupied: whole_stop_visible
+                                    || has_whole_stop(ctx.view, &self.symbol, self.side),
+                            },
+                        );
                     } else {
                         let delay = math_min(
                             ctx.maintainer
@@ -2309,7 +2327,7 @@ impl SidePass {
             Ok(None) => {
                 // a backed-off side returned early with no stop: keep its refusal warning up
                 if ctx.maintainer.first_stop_refusals.contains_key(&m)
-                    || ctx.maintainer.blofin_stop_slot_occupied.contains_key(&m)
+                    || ctx.maintainer.blofin_stop_slot_holds.contains_key(&m)
                     || ctx.maintainer.consolidate_retry.contains_key(&m)
                 {
                     return;

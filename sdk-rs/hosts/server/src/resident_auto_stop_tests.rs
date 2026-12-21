@@ -700,6 +700,85 @@ async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
 }
 
 #[tokio::test]
+async fn blofin_reconnect_relist_releases_an_unseen_duplicate_stop() {
+    let refused_at = 1_000_000.0;
+    let clock = Rc::new(Clock(Cell::new(refused_at)));
+    let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.venue = "blofin".into();
+        store.account_orders_read_at = Some(refused_at - 20.0);
+        assert!(store.orders.is_empty());
+    }
+    *world.venue.answer.borrow_mut() = Some(Box::new(|_| {
+        Err(refusal(Some(Outcome::Rejected), &[]).venue_code("102114"))
+    }));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+
+    // The blocked order never appeared locally. Aging a retained empty view
+    // or receiving a late answer for a read started before the refusal is insufficient.
+    clock.0.set(refused_at + 180_001.0);
+    world.resident.round(true).await;
+    world.venue.store.borrow_mut().account_orders_read_at = Some(refused_at - 1.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+
+    // The trader cancels the stop during the stream gap. The reconnect may
+    // carry the same empty rows before the account relist finishes.
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .orders_stale = true;
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.account_orders_read_at = Some(clock.0.get());
+        let loaded = store.loaded.as_mut().unwrap();
+        loaded.orders = false;
+        loaded.orders_stale = false;
+    }
+    world.resident.round(true).await;
+    assert_eq!(
+        world.placed().len(),
+        1,
+        "an incomplete view cannot release the hold"
+    );
+
+    let change = Change {
+        orders_read: true,
+        ..Change::default()
+    };
+    clock.0.set(clock.0.get() + 1.0);
+    {
+        let mut store = world.venue.store.borrow_mut();
+        assert!(store.orders.is_empty(), "the blocker never appeared");
+        store.loaded.as_mut().unwrap().orders = true;
+        store.account_orders_read_at = Some(clock.0.get());
+    }
+    *world.venue.answer.borrow_mut() = None;
+    assert!(
+        world.resident.wakes(&change),
+        "relist coverage wakes unchanged rows"
+    );
+    world.resident.round(world.resident.wakes(&change)).await;
+    assert_eq!(
+        world.placed().len(),
+        2,
+        "resume after the complete post-refusal relist"
+    );
+    assert_eq!(world.venue.sent.borrow().len(), 2);
+    executor::set_current(previous);
+}
+
+#[tokio::test]
 async fn an_unreadable_placement_answer_is_not_a_placement_with_no_ids() {
     use safe_cex_algos::executor::set_current;
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
@@ -880,6 +959,7 @@ async fn a_newer_delivery_replaces_the_frozen_max_loss() {
 fn tickers_only() -> Change {
     Change {
         orders: false,
+        orders_read: false,
         positions: false,
         tickers: true,
         fills: Vec::new(),

@@ -1748,8 +1748,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
   backs off); anything else, an unreadable placement answer included, may rest. After a definite
-  BloFin whole-stop refusal with `102114`, the maintainer waits for a fresh order view showing
-  that the side's previously observed whole stop has gone (TEAL-969). A placement that
+  BloFin whole-stop refusal with `102114`, a current order view must show the side's whole stop
+  gone, or a complete account relist sent after the refusal must show the slot empty. A new read
+  cover wakes a held side even if the order rows are unchanged (TEAL-969). A placement that
   is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
   the command is queued, so a task cut short mid-write leaves it held; only a proven no-effect
   answer frees it. Nothing on a held side is maintained (no placement, amend or cancel), past the
