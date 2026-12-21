@@ -883,10 +883,10 @@ export type EnforcedRiskAutoStopRequest = {
   ownershipRead?: EnforcedRiskOwnershipReadAnswer;
 };
 /**
- * The host's read of the stored `trade.enforcedRiskAutoStopOwned`: when it began (epoch ms) and whether it failed. On
- * success, the request's `policy.owned` is the record it read.
+ * The host's read of the server's `trade.enforcedRiskAutoStopOwned`: when it began (epoch ms) and the record it read,
+ * absent when the read failed. `policy.owned` stays the settings' record; the engine merges the read over it.
  */
-export type EnforcedRiskOwnershipReadAnswer = { startedAt: number; failed?: boolean };
+export type EnforcedRiskOwnershipReadAnswer = { startedAt: number; record?: unknown };
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }
   | { kind: 'none'; reason: EnforcedRiskAutoStopReason; minStopDistancePct?: number }

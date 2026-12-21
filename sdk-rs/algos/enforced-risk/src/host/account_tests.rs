@@ -1233,6 +1233,15 @@ fn a_stop_the_host_shows_open_is_priced_from_its_venue_row_while_that_row_reads_
 
 #[test]
 fn a_read_the_host_answers_settles_ownership_before_the_give_up() {
+    settles_ownership_on_the_hosts_read(false);
+}
+
+#[test]
+fn a_read_stays_owed_across_calls_that_do_not_answer_it() {
+    settles_ownership_on_the_hosts_read(true);
+}
+
+fn settles_ownership_on_the_hosts_read(call_between: bool) {
     let mut held = store(Some(long(0.1)));
     held.venue = "bitunix".into();
     let mut theirs = traders_whole_stop("201", 59_600.0);
@@ -1262,12 +1271,16 @@ fn a_read_the_host_answers_settles_ownership_before_the_give_up() {
     };
     let (_, due) = plan_with(&mut session, &mut plan, &held);
     assert!(due, "201's owner is due a read");
+    if call_between {
+        plan.now = NOW + 500.0;
+        plan_with(&mut session, &mut plan, &held);
+    }
 
     // the host's read, begun at NOW, returned the same record
     plan.now = NOW + 1_000.0;
     plan.ownership_read = Some(OwnershipReadAnswer {
         started_at: NOW,
-        failed: false,
+        record: Some(plan.policy.owned.clone()),
     });
     plan_with(&mut session, &mut plan, &held);
 
@@ -1279,4 +1292,51 @@ fn a_read_the_host_answers_settles_ownership_before_the_give_up() {
     held.orders = vec![replaced];
     let (whole, _) = plan_with(&mut session, &mut plan, &held);
     assert_eq!(whole, None, "202 is the trader's");
+}
+
+#[test]
+fn an_older_server_record_never_overrides_the_settings_record() {
+    let mut held = store(Some(long(0.1)));
+    held.venue = "bitunix".into();
+    // 201's owner is unknown, so the plan asks for a read
+    let mut unknown = traders_whole_stop("201", 59_600.0);
+    unknown.last_update = NOW - 60_000.0;
+    held.orders = vec![unknown, traders_whole_stop("202", 59_800.0)];
+    let taken = json!({ "fresh": true, "ids": { "main": { "202": NOW - 60_000.0 } } });
+    let mut policy = enforced(true);
+    policy.owned = json!({
+        "fresh": true,
+        "ids": { "main": { "202": NOW - 60_000.0 } },
+        "disowned": { "main": { "202": NOW - 10_000.0 } },
+    });
+    let mut session = RiskSession::default();
+    let mut plan = auto_stop(policy);
+    let plan_of = |session: &mut RiskSession, plan: &AutoStopRequest| {
+        let AutoStopAnswer::Plan {
+            whole_stop_id,
+            ownership_read_due,
+            ..
+        } = plan_auto_stop(session, &held, &StoreExtras::default(), plan)
+        else {
+            panic!("the long is planned");
+        };
+        (whole_stop_id, ownership_read_due)
+    };
+    assert_eq!(
+        plan_of(&mut session, &plan),
+        (None, true),
+        "the trader took 202 back"
+    );
+
+    // a read begun before the trader took it back answers with the older record
+    plan.now = NOW + 1_000.0;
+    plan.ownership_read = Some(OwnershipReadAnswer {
+        started_at: NOW - 20_000.0,
+        record: Some(taken),
+    });
+    assert_eq!(
+        plan_of(&mut session, &plan).0,
+        None,
+        "202 stays the trader's"
+    );
 }

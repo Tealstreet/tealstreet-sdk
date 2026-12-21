@@ -101,14 +101,14 @@ pub struct RiskSession {
 }
 
 /// The host's answer to the ownership read an answer asked for (`ownershipReadDue`): when its
-/// read of the stored record began, and whether it failed. On success, the request's
-/// `policy.owned` is the record it read.
-#[derive(Clone, Copy, Debug, Deserialize)]
+/// read of the server's record began, and the record it read (`None` when the read failed).
+/// `policy.owned` stays the settings' record, as the web's reader merges into page memory.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnershipReadAnswer {
     pub started_at: f64,
     #[serde(default)]
-    pub failed: bool,
+    pub record: Option<Value>,
 }
 
 impl RiskSession {
@@ -117,7 +117,7 @@ impl RiskSession {
     fn state(
         &mut self,
         policy: &PolicyRecord,
-        answered: Option<OwnershipReadAnswer>,
+        answered: Option<&OwnershipReadAnswer>,
     ) -> &mut AutoStopState {
         let state = self.state.get_or_insert_with(|| {
             let mut state = policy.state();
@@ -133,12 +133,14 @@ impl RiskSession {
         if let Some(read) = state.take_ownership_reads().pop() {
             self.read = Some(read);
         }
-        if let (Some(answer), Some(read)) = (answered, self.read.take()) {
+        if let Some(answer) = answered
+            && let Some(read) = self.read.take()
+        {
             let read = OwnershipRead {
                 started_at: answer.started_at,
                 ..read
             };
-            state.fold_server_record(read, (!answer.failed).then_some(&policy.owned));
+            state.fold_server_record(read, answer.record.as_ref());
         }
         state
     }
@@ -545,7 +547,7 @@ pub fn decide_opening(
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return OpeningAnswer::NoMarket;
     };
-    let state = &*session.state(&request.policy, request.ownership_read);
+    let state = &*session.state(&request.policy, request.ownership_read.as_ref());
     let account = request.account.as_str();
     let exchange = store.venue.as_str();
     let candidate = &request.candidate;
@@ -645,7 +647,7 @@ pub fn plan_auto_stop(
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return AutoStopAnswer::NoMarket;
     };
-    let state = session.state(&request.policy, request.ownership_read);
+    let state = session.state(&request.policy, request.ownership_read.as_ref());
     let account = request.account.as_str();
     let exchange = store.venue.as_str();
     // the maintainer's own checks before it plans a side; an excluded side stays the trader's
