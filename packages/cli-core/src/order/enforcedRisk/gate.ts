@@ -715,15 +715,29 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
     exchange.placeOrders = async function wrappedPlaceOrders(opts: PlaceOrderOpts[]) {
       const sends: PlaceOrderOpts[] = [];
       const pending: { readonly found: PendingSend; readonly index: number }[] = [];
+      const fullStops: { readonly opt: PlaceOrderOpts; readonly prepared: PendingSend }[] = [];
+      const taken: { readonly stop: TraderFullStop; readonly ids: readonly string[] }[] = [];
+      // nothing went: the trader's stops' slots go back to Auto SL, and the same orders hand them over again
+      const handBack = () => {
+        for (const { stop, ids } of taken) restoreFullSlot(exchange, stop, ids);
+        for (const { opt, prepared } of fullStops) pendingSends.set(opt, prepared);
+      };
       try {
         for (const opt of opts) {
           const prepared = pendingSends.get(opt);
           pendingSends.delete(opt);
+          if (prepared?.traderFullStop) fullStops.push({ opt, prepared });
           const resolved = await resolvePending(exchange, opt, prepared);
           if (resolved.pending) pending.push({ found: resolved.pending, index: sends.length });
           sends.push(resolved.order);
         }
+        // as a single stop's: the slot is the trader's just before the send
+        for (const { prepared } of fullStops) {
+          const stop = prepared.traderFullStop!;
+          taken.push({ stop, ids: takeFullSlot(exchange, stop) });
+        }
       } catch (error) {
+        handBack();
         // the batch will not go: what it admitted holds nothing, and the rest are never sent
         for (const { found } of pending) for (const sendId of found.sendIds) releaseCliSend(found.account!, sendId);
         // the legs after the refusal were reserved when prepared and will never reach the venue
@@ -736,6 +750,7 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
         return ids;
       } catch (error) {
         for (const { found } of pending) settle(found, { error }, true);
+        if (!mayHaveTakenEffect(error)) handBack();
         throw error;
       }
     };

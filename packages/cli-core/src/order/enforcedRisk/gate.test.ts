@@ -775,6 +775,25 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
       expect(restoreFullSlot).toHaveBeenCalledTimes(1);
     });
 
+    // review of 71a50e05 (Claude 2): a size-less stop sent in a batch hands the slot over as a single one does
+    it('hands the slot over for a stop sent in a batch, and back when the batch is refused for sure', async () => {
+      const takeFullSlot = vi.fn(() => ({ taken: ['auto-1'] }));
+      const restoreFullSlot = vi.fn();
+      autoStopWith({ takeFullSlot, restoreFullSlot });
+      let sends = 0;
+      const placeOrders = vi.fn(async () => {
+        if (++sends === 1) throw Object.assign(new Error('rejected'), { outcome: 'rejected' });
+        return ['stop-1'];
+      });
+      const exchange = { ...bybit(vi.fn()), placeOrders } as ExchangeLike;
+      const sent = prepareCliOrder(exchange, fullStop);
+      await expect(exchange.placeOrders!([sent])).rejects.toThrow('rejected');
+      expect(restoreFullSlot).toHaveBeenCalledWith(exchange, ACCOUNT, ['auto-1']);
+      await expect(exchange.placeOrders!([sent])).resolves.toEqual(['stop-1']);
+      expect(takeFullSlot).toHaveBeenCalledTimes(2);
+      expect(restoreFullSlot).toHaveBeenCalledTimes(1);
+    });
+
     // review of 71a50e05 (Codex 3): a script's size-less stop goes through the admission, not the wrapper
     it("hands a script's stop the slot when its send is reserved, and back on a definitive refusal", () => {
       const takeFullSlot = vi.fn(() => ({ taken: ['auto-1'] }));
