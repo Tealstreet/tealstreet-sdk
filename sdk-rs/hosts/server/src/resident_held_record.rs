@@ -125,7 +125,9 @@ fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
         // two placements may rest: no id of either proves the side free, so it waits for a side
         // with no live stop at all. Nor does a fill of the old one.
         own.ids.clear();
-        own.filled = false;
+        if let super::Pending::Place { filled } = &mut own.write {
+            *filled = false;
+        }
         own.restored = Some(entry.at);
     } else {
         own.restored.get_or_insert(held_at);
@@ -480,13 +482,18 @@ mod tests {
         for own in [&["old"][..], &[]] {
             let mut sides = HeldSides::default();
             held(&mut sides, "BTCUSDT", own, 1_000.0);
-            sides.values_mut().for_each(|hold| hold.filled = true);
+            sides
+                .values_mut()
+                .for_each(|hold| hold.write = super::super::Pending::Place { filled: true });
             let changes = sides.changes();
             let idless = sides.restore(&other_box(3_000.0, true, &["new"]), "main", NOW);
             assert_eq!(idless, !own.is_empty(), "reported once it loses its ids");
             assert!(sides[&key].ids.is_empty(), "{own:?}");
             assert!(
-                !sides[&key].filled,
+                matches!(
+                    sides[&key].write,
+                    super::super::Pending::Place { filled: false }
+                ),
                 "the old placement's fill proves nothing now"
             );
             assert_eq!(sides[&key].restored, Some(3_000.0));

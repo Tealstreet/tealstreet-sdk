@@ -18,7 +18,7 @@ use safe_cex_algos::{AccountPort, AlgoStore, Change, amend_command, cancel_comma
 use safe_cex_enforced_risk::cli_gate::read_store_book;
 use safe_cex_enforced_risk::host::maintainer::{
     Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
-    StoreView,
+    StoreView, side_open,
 };
 use safe_cex_enforced_risk::host::state::{AutoStopState, HostPosition, is_loss_stop_for};
 use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade, ticker_last};
@@ -328,21 +328,36 @@ pub(crate) struct Resident {
     published: Option<u64>,
 }
 
-/// A placement that is or may be resting but the store has not shown: an acknowledged one by
-/// the ids its answer returned, an unknown one (or an empty acknowledgement) by none. It never
-/// lapses on time, since the engine's uncertain-placement fence admits enforced reduce-only
-/// orders. With no ids nothing correlates a later row to it, so it holds that side for the
-/// client; the caller-id tag is what lets it end sooner. A rebuilt account on this box keeps it,
-/// and a restart or move restores it from the ownership record (`restored`).
+/// A write that is or may be in effect but the store has not shown (TEAL-898: amends and cancels
+/// as well as placements). A placement is held by the ids its answer returned, an unknown one (or
+/// an empty acknowledgement) by none; an amend or cancel by the ids it targets. It never lapses on
+/// time, since the engine's uncertain-placement fence admits enforced reduce-only orders, and
+/// nothing on its side is written meanwhile, so an unknown write is never resent. With no ids
+/// nothing correlates a later row to it, so it holds that side for the client; the caller-id tag
+/// is what lets it end sooner. A rebuilt account on this box keeps it, and a restart or move
+/// restores it from the ownership record (`restored`).
 pub struct Unresolved {
     symbol: String,
     side: engine::OrderSide,
     ids: BTreeSet<String>,
-    /// One of its ids filled: once no row of it is live and its position side is flat, it ended.
-    filled: bool,
+    write: Pending,
     /// Restored from the ownership record, or released in it by another box (TEAL-875): when it
     /// was recorded held.
     restored: Option<f64>,
+}
+
+/// The write a hold waits on.
+enum Pending {
+    /// One of its ids filled: once no row of it is live and its position side is flat, it ended.
+    Place { filled: bool },
+    /// In effect once a working row of it shows the amended trigger or amount. A row at the old
+    /// values proves nothing: the amend may still land.
+    Amend {
+        price: Option<f64>,
+        amount: Option<f64>,
+    },
+    /// In effect once no row of it is live.
+    Cancel,
 }
 
 /// How a held placement stands in an authoritative read of the account's orders.
@@ -356,11 +371,15 @@ enum Reconciled {
 
 impl Unresolved {
     fn new(symbol: &str, side: engine::OrderSide, ids: BTreeSet<String>) -> Self {
+        Self::of(symbol, side, ids, Pending::Place { filled: false })
+    }
+
+    fn of(symbol: &str, side: engine::OrderSide, ids: BTreeSet<String>, write: Pending) -> Self {
         Unresolved {
             symbol: symbol.to_owned(),
             side,
             ids,
-            filled: false,
+            write,
             restored: None,
         }
     }
@@ -413,10 +432,7 @@ impl Unresolved {
         if !store.loaded.is_some_and(|loaded| loaded.orders) {
             return None;
         }
-        let guards = match self.side {
-            engine::OrderSide::Sell => PositionSide::Long,
-            engine::OrderSide::Buy => PositionSide::Short,
-        };
+        let guards = guarded(self.side);
         let rows: Vec<&engine::Order> = store
             .orders
             .iter()
@@ -427,34 +443,82 @@ impl Unresolved {
             })
             .collect();
         use engine::OrderStatus::{Canceled, Closed, Open};
-        let resting: Vec<String> = rows
-            .iter()
-            .filter(|order| order.status == Open)
-            .map(|order| order.id.clone())
-            .collect();
-        if !resting.is_empty() {
-            Some(Reconciled::Resting(resting))
-        } else if rows
-            .iter()
-            .any(|order| matches!(order.status, Closed | Canceled))
-            || (self.filled && rows.is_empty() && self.guards_nothing(store, guards))
-        {
-            Some(Reconciled::Ended)
-        } else {
-            None
+        let live = |order: &&engine::Order| !matches!(order.status, Closed | Canceled);
+        let ended = || !rows.iter().any(live) && self.guards_nothing(store, guards);
+        match self.write {
+            Pending::Place { filled } => {
+                let resting: Vec<String> = rows
+                    .iter()
+                    .filter(|order| order.status == Open)
+                    .map(|order| order.id.clone())
+                    .collect();
+                if !resting.is_empty() {
+                    Some(Reconciled::Resting(resting))
+                } else if rows
+                    .iter()
+                    .any(|order| matches!(order.status, Closed | Canceled))
+                    || (filled && rows.is_empty() && self.guards_nothing(store, guards))
+                {
+                    Some(Reconciled::Ended)
+                } else {
+                    None
+                }
+            }
+            Pending::Amend { price, amount } => {
+                let tick = store
+                    .markets
+                    .get(&self.symbol)
+                    .map_or(0.0, |market| market.precision.price);
+                let near = |at: f64, to: f64, within: f64| {
+                    (at - to).abs() <= within + 1e-9 * to.abs().max(1.0)
+                };
+                let amended = |order: &&&engine::Order| {
+                    order.status == Open
+                        && price.is_none_or(|price| near(order.price, price, tick / 2.0))
+                        && amount.is_none_or(|amount| {
+                            near(order.amount, amount, 0.0) || near(order.remaining, amount, 0.0)
+                        })
+                };
+                let resting: Vec<String> = rows
+                    .iter()
+                    .filter(|order| amended(order))
+                    .map(|order| order.id.clone())
+                    .collect();
+                if !resting.is_empty() {
+                    Some(Reconciled::Resting(resting))
+                } else {
+                    ended().then_some(Reconciled::Ended)
+                }
+            }
+            Pending::Cancel => (!rows.iter().any(live)).then_some(Reconciled::Ended),
         }
     }
 
-    /// An authoritative read of the positions shows its side flat.
+    /// A positions read proves its side flat, by the risk crate's `side_open`: an incomplete read
+    /// with no row of it, or a row of zero contracts with notional left, proves nothing.
     fn guards_nothing(&self, store: &AlgoStore, guards: PositionSide) -> bool {
-        let side = match guards {
-            PositionSide::Long => engine::PositionSide::Long,
-            PositionSide::Short => engine::PositionSide::Short,
-        };
-        store.loaded.is_some_and(|loaded| loaded.positions)
-            && !store.positions.iter().any(|position| {
-                position.symbol == self.symbol && position.side == side && position.contracts != 0.0
+        let loaded = store.loaded.unwrap_or_default();
+        let positions: Vec<HostPosition> = store
+            .positions
+            .iter()
+            .map(|position| HostPosition {
+                position: position_of(position, None),
+                liquidation_price: None,
             })
+            .collect();
+        let remaining_native = |_: &Order| None;
+        let view = StoreView {
+            exchange_name: &store.venue,
+            orders: &[],
+            positions: &positions,
+            positions_loaded: loaded.positions,
+            positions_complete: loaded.positions_complete,
+            orders_loaded: loaded.orders,
+            market: None,
+            live_book: None,
+            remaining_native: &remaining_native,
+        };
+        side_open(&view, &self.symbol, guards) == Some(false)
     }
 
     #[cfg(test)]
@@ -464,6 +528,19 @@ impl Unresolved {
 
     fn filled_by(&self, fill: &Fill) -> bool {
         self.ids.contains(&fill.order_id) && fill.symbol == self.symbol && fill.side == self.side
+    }
+
+    /// Whether its outcome has no id to correlate a row to, so only a restart or move ends it.
+    fn uncorrelated(&self) -> bool {
+        self.ids.is_empty()
+    }
+}
+
+/// The side a stop of `side` guards.
+fn guarded(side: engine::OrderSide) -> PositionSide {
+    match side {
+        engine::OrderSide::Sell => PositionSide::Long,
+        engine::OrderSide::Buy => PositionSide::Short,
     }
 }
 
@@ -499,9 +576,14 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
     });
 }
 
-/// Reports a held placement with no id to correlate (`unresolved_report`).
-fn report_unresolved(owner: &str, venue: &str) {
-    let report = unresolved_report(owner, venue);
+/// The report's summary for a held placement.
+const PLACEMENT_UNRESOLVED: &str = "resident auto stop placement unresolved; its side is held";
+/// The report's summary for a held amend or cancel (TEAL-898).
+const CHANGE_UNRESOLVED: &str = "resident auto stop amend or cancel unresolved; its side is held";
+
+/// Reports a held write (`unresolved_report`).
+fn report_unresolved(owner: &str, venue: &str, summary: &'static str) {
+    let report = unresolved_report(owner, venue, summary);
     crate::state::Log::error(
         &format!(
             "{} user_tag={} venue={venue}",
@@ -512,25 +594,29 @@ fn report_unresolved(owner: &str, venue: &str) {
     );
 }
 
-/// A queued placement awaiting its answer: dropped before the answer (its task cut short, as a
-/// same-box rebuild does), its side stays held with no id, so it is reported as unresolved.
-/// Holds the owner and venue to report, None once answered.
-struct Unanswered(Option<(String, String)>);
+/// A queued write awaiting its answer: dropped before the answer (its task cut short, as a
+/// same-box rebuild does), its side stays held, so it is reported as unresolved. Holds the owner,
+/// venue and summary to report, None once answered.
+struct Unanswered(Option<(String, String, &'static str)>);
 
 impl Drop for Unanswered {
     fn drop(&mut self) {
-        if let Some((owner, venue)) = self.0.take() {
-            report_unresolved(&owner, &venue);
+        if let Some((owner, venue, summary)) = self.0.take() {
+            report_unresolved(&owner, &venue, summary);
         }
     }
 }
 
 /// The resident-unresolved report: closed fields only. The journal line and Sentry event never
 /// carry the account name, symbol or an order id (Codex r3 7, #4417).
-fn unresolved_report<'a>(owner: &'a str, venue: &'a str) -> crate::telemetry::Report<'a> {
+fn unresolved_report<'a>(
+    owner: &'a str,
+    venue: &'a str,
+    summary: &'static str,
+) -> crate::telemetry::Report<'a> {
     crate::telemetry::Report {
         kind: "resident_auto_stop.unresolved",
-        summary: "resident auto stop placement unresolved; its side is held",
+        summary,
         user_id: Some(owner),
         user_tag: Some(crate::accounts::user_tag(owner)),
         venue: Some(venue),
@@ -561,7 +647,7 @@ impl Resident {
             stopped,
             policy: None,
             delivered: false,
-            maintainer: MaintainerState::arriving_by_id(),
+            maintainer: MaintainerState::arriving_by_id().cancelling_first(),
             rechecks: BTreeMap::new(),
             unpriced: BTreeSet::new(),
             writer: Writer::Client,
@@ -590,7 +676,7 @@ impl Resident {
             .held()
             .restore(&delivery.owned, &self.account, executor::now_ms());
         if idless {
-            report_unresolved(&self.owner, &self.port.store().venue);
+            report_unresolved(&self.owner, &self.port.store().venue, PLACEMENT_UNRESOLVED);
         }
         match &mut self.policy {
             Some(policy) => {
@@ -768,8 +854,8 @@ impl Resident {
     /// Holds `key`'s side. With no id to correlate, the side stays the client's, so it is
     /// reported (throttled per box by the Sentry fingerprint).
     fn hold(&self, key: String, placed: Unresolved) {
-        if placed.ids.is_empty() {
-            report_unresolved(&self.owner, &self.port.store().venue);
+        if placed.uncorrelated() {
+            report_unresolved(&self.owner, &self.port.store().venue, PLACEMENT_UNRESOLVED);
         }
         self.held().hold(key, placed, executor::now_ms());
     }
@@ -799,6 +885,19 @@ impl Resident {
         }
     }
 
+    /// TEAL-898 2: no stop is placed while the orders read is not authoritative, or while a stop
+    /// on that side is settling (creating, updating, cancelling): it may still rest.
+    fn placement_unsettled(&self, symbol: &str, side: engine::OrderSide) -> bool {
+        use engine::OrderStatus::{Canceling, Creating, Updating};
+        let store = self.port.store();
+        !store.loaded.is_some_and(|loaded| loaded.orders)
+            || store.orders.iter().any(|order| {
+                order.side == side
+                    && matches!(order.status, Creating | Updating | Canceling)
+                    && is_loss_stop_for(&order_of(order), symbol, guarded(side))
+            })
+    }
+
     fn held(&self) -> std::sync::MutexGuard<'_, HeldSides> {
         self.unresolved
             .lock()
@@ -813,7 +912,10 @@ impl Resident {
         }
         // a partial fill leaves the stop resting: the hold ends only on an authoritative read
         for placement in held.values_mut() {
-            placement.filled |= fills.iter().any(|fill| placement.filled_by(fill));
+            let filled_now = fills.iter().any(|fill| placement.filled_by(fill));
+            if let Pending::Place { filled } = &mut placement.write {
+                *filled |= filled_now;
+            }
         }
     }
 
@@ -941,20 +1043,46 @@ impl Resident {
             return SendResult::AccountChanged;
         }
         settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
-        // a placement that may rest unseen holds its side: nothing there is moved or cancelled,
-        // since a stop it cannot tell from its own may be the trader's (Codex r3 2)
-        let touched: Vec<(&str, engine::OrderSide)> = match &action {
-            Action::Amend { order, .. } => vec![(order.symbol.as_str(), engine_side(order.side))],
-            Action::Cancel { orders } => orders
-                .iter()
-                .map(|order| (order.symbol.as_str(), engine_side(order.side)))
-                .collect(),
-            Action::PlaceStop { .. } => Vec::new(),
-        };
-        if touched
-            .iter()
-            .any(|(symbol, side)| self.held().contains_key(&side_key(symbol, *side)))
-        {
+        // the sides this write changes, each with the hold it takes until its outcome shows
+        // (TEAL-898 3: an amend or cancel too, so an unknown one is never resent)
+        let mut changes: BTreeMap<String, Unresolved> = BTreeMap::new();
+        match &action {
+            Action::Amend {
+                order,
+                price,
+                amount,
+            } => {
+                let side = engine_side(order.side);
+                changes.insert(
+                    side_key(&order.symbol, side),
+                    Unresolved::of(
+                        &order.symbol,
+                        side,
+                        BTreeSet::from([order.id.clone()]),
+                        Pending::Amend {
+                            price: *price,
+                            amount: *amount,
+                        },
+                    ),
+                );
+            }
+            Action::Cancel { orders } => {
+                for order in orders {
+                    let side = engine_side(order.side);
+                    changes
+                        .entry(side_key(&order.symbol, side))
+                        .or_insert_with(|| {
+                            Unresolved::of(&order.symbol, side, BTreeSet::new(), Pending::Cancel)
+                        })
+                        .ids
+                        .insert(order.id.clone());
+                }
+            }
+            Action::PlaceStop { .. } => {}
+        }
+        // a write that may be in effect unseen holds its side: nothing there is moved or
+        // cancelled, since a stop it cannot tell from its own may be the trader's (Codex r3 2)
+        if changes.keys().any(|key| self.held().contains_key(key)) {
             return SendResult::AccountChanged;
         }
         let placement = match &action {
@@ -972,6 +1100,13 @@ impl Resident {
                         may_have_taken_effect: true,
                     };
                 }
+                if self.placement_unsettled(symbol, engine_side(*side)) {
+                    return SendResult::AccountChanged;
+                }
+                changes.insert(
+                    key.clone(),
+                    Unresolved::new(symbol, engine_side(*side), BTreeSet::new()),
+                );
                 Some((key, symbol.clone(), engine_side(*side)))
             }
             _ => None,
@@ -1021,6 +1156,7 @@ impl Resident {
                 ),
             ),
         };
+        let keys: Vec<String> = changes.keys().cloned().collect();
         let (admit, port, account, mark) = (
             self.gate.admit.clone(),
             self.port.clone(),
@@ -1028,22 +1164,25 @@ impl Resident {
             &self.mark,
         );
         let (mut command, mut queued) = (Some(command), None);
-        let (holds, provisional) = (self.unresolved.clone(), placement.clone());
+        let (holds, mut provisional) = (self.unresolved.clone(), Some(changes));
         let Some(_hold) = admit(self.round_revision, &mut || {
+            let mut held = holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // checked again under the locks admission takes: another resident on this account
+            // (a successor built before publication) may have taken the side since (Claude r5)
+            if keys.iter().any(|key| held.contains_key(key)) {
+                return;
+            }
             // the order audit line that follows is this write's: it names the account, not the writer
             crate::state::Log::info(&format!("{account}: resident auto stop {kind}"));
             // held before it is queued: a task cut short mid-write (a same-box rebuild) leaves its
             // side held for the next resident, never free
-            if let Some((key, symbol, side)) = &provisional {
-                holds
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .hold(
-                        key.clone(),
-                        Unresolved::new(symbol, *side, BTreeSet::new()),
-                        executor::now_ms(),
-                    );
+            let now = executor::now_ms();
+            for (key, placement) in provisional.take().into_iter().flatten() {
+                held.hold(key, placement, now);
             }
+            drop(held);
             mark(id);
             queued = command.take().map(|command| port.command(command));
         }) else {
@@ -1052,12 +1191,14 @@ impl Resident {
         let Some(queued) = queued else {
             return SendResult::AccountChanged;
         };
+        let summary = if placement.is_some() {
+            PLACEMENT_UNRESOLVED
+        } else {
+            CHANGE_UNRESOLVED
+        };
+        let venue = self.port.store().venue.clone();
         let mut placed_ids: Option<BTreeSet<String>> = None;
-        let mut unanswered = Unanswered(
-            placement
-                .as_ref()
-                .map(|_| (self.owner.clone(), self.port.store().venue.clone())),
-        );
+        let mut unanswered = Unanswered(Some((self.owner.clone(), venue.clone(), summary)));
         let answer = tokio::time::timeout(WRITE_ANSWER, queued).await;
         // answered, or timed out and reported below: either way not cut short
         unanswered.0 = None;
@@ -1067,8 +1208,12 @@ impl Resident {
                 self.account,
                 WRITE_ANSWER.as_secs()
             ));
-            if let Some((key, symbol, side)) = placement {
-                self.hold(key, Unresolved::new(&symbol, side, BTreeSet::new()));
+            match placement {
+                Some((key, symbol, side)) => {
+                    self.hold(key, Unresolved::new(&symbol, side, BTreeSet::new()));
+                }
+                // its provisional holds stay
+                None => report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED),
             }
             return SendResult::Failed {
                 message: "no answer; the write may still complete".into(),
@@ -1096,14 +1241,18 @@ impl Resident {
                 }
             }
         };
+        let uncertain = matches!(
+            result,
+            SendResult::Failed {
+                may_have_taken_effect: true,
+                ..
+            }
+        );
         // a placement that is or may be resting holds its side until the store shows it
         if let Some((key, symbol, side)) = placement {
             let ids = match &result {
                 SendResult::Done { ids } => Some(ids.iter().cloned().collect()),
-                SendResult::Failed {
-                    may_have_taken_effect: true,
-                    ..
-                } => Some(placed_ids.unwrap_or_default()),
+                _ if uncertain => Some(placed_ids.unwrap_or_default()),
                 _ => None,
             };
             match ids {
@@ -1112,6 +1261,15 @@ impl Resident {
                 None => {
                     self.held().release(&key, executor::now_ms());
                 }
+            }
+        } else if uncertain {
+            // an amend or cancel that may be in effect keeps its holds until the store shows it
+            report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED);
+        } else {
+            // answered, or proven to have taken no effect: nothing of it is pending
+            let (mut held, now) = (self.held(), executor::now_ms());
+            for key in &keys {
+                held.release(key, now);
             }
         }
         result

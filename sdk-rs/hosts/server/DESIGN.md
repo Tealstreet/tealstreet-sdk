@@ -1715,8 +1715,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   orders (`loaded.orders`) shows a working (`Open`) protective stop of its symbol and side under
   one of the ids its answer returned (an id alone could be another symbol's order; a row still
   creating, updating or cancelling keeps it held), or shows such a row closed or cancelled, or
-  one of its ids filled with no row of it live and its position side flat (a partial fill keeps
-  it held). Its ids are handed to the maintainer as its own before the hold goes, so a successor
+  one of its ids filled with no row of it live and its position side proven flat by the crate's
+  `side_open` (a partial fill, an incomplete positions read with no row, or zero contracts with
+  notional left keep it held; TEAL-898 1). Its ids are handed to the maintainer as its own before the hold goes, so a successor
   that inherited the hold moves that stop rather than placing a second. The resident's maintainer takes a sent stop as arrived only
   by an id (`MaintainerState::arriving_by_id`; the page adopts one by its trigger price), so a
   trader's untagged stop at that price is never owned or moved. An unknown one, or an empty acknowledgement,
@@ -1761,7 +1762,24 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   A rebuild does not carry confirmed ownership: once a predecessor saw
   its stop and dropped the hold, its successor reads that stop as the trader's (TEAL-871).
   A placement cut short before its answer (its task ended mid-write) is reported as unresolved
-  too. The algo port settles the account's pre-dispatch refusals and keeps partial-effect
+  too. **Amends and cancels hold too (TEAL-898 3).** Each takes a hold on the sides it changes
+  inside the admission step, under the ids it targets; a proven no-effect or applied answer drops
+  it, and anything else keeps it (unknown, partial, no answer in `WRITE_ANSWER`, or a task cut short),
+  reported as `resident_auto_stop.unresolved` with its own summary. Nothing on that side is written
+  meanwhile, so an unknown amend or cancel is never resent. An amend's hold ends once an
+  authoritative read shows a working row of it at the amended trigger or amount, or no row of it
+  live with the side proven flat; a row at the old values proves nothing, since the amend may
+  still land. A cancel's ends once no row of it is live. **No placement while a stop may settle
+  (TEAL-898 2):** no stop is placed while the orders read is not authoritative, or while a
+  protective stop on that side is creating, updating or cancelling. **Held sides are checked again
+  under the locks (Claude r5):** admission refuses a write whose side another resident on the
+  account (a successor built before publication) held after the outside check, rather than
+  overwriting that hold. **No second stop on a reprice (TEAL-898 4):** Hyperliquid and Bitrue
+  reprice by placing the new stop before cancelling the old one (TS `placesBeforeCancel`); the
+  resident's maintainer (`MaintainerState::cancelling_first`) cancels the old stop first and
+  places the new one only once that cancel is answered and the store no longer shows the old stop.
+  The side is unprotected between the two, never doubled. A refused cancel keeps the old stop and
+  places nothing; an unknown one holds the side as above. The algo port settles the account's pre-dispatch refusals and keeps partial-effect
   evidence only for the resident's own commands; other algos' answers are unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
   reduce-only orders.
 - **Admission and signer hold.** Each write is admitted in one step under the registry's
@@ -1785,7 +1803,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   policy and the maintainer writes nothing; it only wakes every 5 s. This merges as inert
   infrastructure (lead, 2026-12-18): #4425 must not deliver a policy until every gate below
   closes. They must land before TEAL-656 ships, because once a policy arrives two writers can act
-  on one side, and the resident's own hold can still let a second stop through (TEAL-898):
+  on one side:
   - the auto stop caller-id tag. The crate's `owns_auto_stop` claims every auto-stop-tagged order,
     so the resident may amend, cancel or consolidate a LOCAL page's or a parked tab's tagged
     stops, while that page reads the resident's untagged stop as the trader's. Two Tealstreet
@@ -1812,10 +1830,6 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     alone, so the resident can move another symbol's stop sharing an id; Codex r4 3), and the
     crate's other price-based adoption paths (the Bybit Full-slot legacy match, HyroTrader
     `is_own_leg_after_fill`) turned off for the resident (Codex r4 4), both TEAL-871;
-  - the hold and uncertainty gaps Codex r5 found (TEAL-898): a partial fill or an incomplete
-    positions read releases a hold; a confirmed stop turning Updating or Canceling, or the orders
-    going unloaded, lets a second placement through; an unknown amend or cancel is resent; and
-    the Hyperliquid/Bitrue place-then-cancel repricing;
   - the web's one-whole-stop rules (TEAL-936, TEAL-939). The crate knows the single slot only on
     Bybit and HyroTrader, so on Orderly venues, WOO, BloFin, OKX, Bitunix and paper the resident
     could still place its own whole stop over the trader's. It only stops adopting the trader's
