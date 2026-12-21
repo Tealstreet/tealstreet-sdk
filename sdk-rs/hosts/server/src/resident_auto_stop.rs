@@ -463,6 +463,8 @@ pub struct Unresolved {
     restored: Option<f64>,
     /// When this box held it: a trader's disown after it wins over the stop showing (#4464 review).
     since: f64,
+    /// Names the write that took it: a write's answer settles only its own holds (#4464 review J1).
+    token: u64,
 }
 
 /// The write a hold waits on.
@@ -515,6 +517,10 @@ impl Unresolved {
             write,
             restored: None,
             since: executor::now_ms(),
+            token: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         }
     }
 
@@ -1100,11 +1106,12 @@ impl Resident {
 
     /// Holds `key`'s side. With no id or tag to correlate, the side stays the client's, so it is
     /// reported (throttled per box by the Sentry fingerprint).
-    fn hold(&self, key: String, placed: Unresolved) {
+    /// Settles the write holding `key` under `ours` into `placed`, unless another write holds it now.
+    fn hold(&self, key: String, ours: u64, placed: Unresolved) {
         if placed.uncorrelated() {
             report_unresolved(&self.owner, &self.port.store().venue, PLACEMENT_UNRESOLVED);
         }
-        self.held().hold(key, placed, executor::now_ms());
+        self.held().hold_for(key, ours, placed, executor::now_ms());
     }
 
     /// TEAL-871: an account rebuilt on this box keeps its predecessor's confirmed stops, each once
@@ -1580,7 +1587,10 @@ impl Resident {
                 ),
             ),
         };
-        let keys: Vec<String> = changes.keys().cloned().collect();
+        let ours: BTreeMap<String, u64> = changes
+            .iter()
+            .map(|(key, placement)| (key.clone(), placement.token))
+            .collect();
         // TEAL-872..874: what may still send it once it is queued, read again by the engine
         let Some(authority) = (self.gate.authority)(self.round_revision) else {
             return SendResult::AccountChanged;
@@ -1600,7 +1610,7 @@ impl Resident {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // checked again under the locks admission takes: another resident on this account
             // (a successor built before publication) may have taken the side since (Claude r5)
-            if keys.iter().any(|key| held.contains_key(key)) {
+            if ours.keys().any(|key| held.contains_key(key)) {
                 return;
             }
             // the order audit line that follows is this write's: it names the account, not the writer
@@ -1647,7 +1657,12 @@ impl Resident {
             ));
             match placement {
                 Some((key, symbol, side, tag)) => {
-                    self.hold(key, Unresolved::placed(&symbol, side, BTreeSet::new(), tag));
+                    let token = ours[&key];
+                    self.hold(
+                        key,
+                        token,
+                        Unresolved::placed(&symbol, side, BTreeSet::new(), tag),
+                    );
                 }
                 // its provisional holds stay
                 None => report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED),
@@ -1697,10 +1712,15 @@ impl Resident {
                 _ => None,
             };
             match ids {
-                Some(ids) => self.hold(key, Unresolved::placed(&symbol, side, ids, tag)),
+                Some(ids) => self.hold(
+                    key.clone(),
+                    ours[&key],
+                    Unresolved::placed(&symbol, side, ids, tag),
+                ),
                 // proven to have taken no effect: its provisional hold goes
                 None => {
-                    self.held().release(&key, executor::now_ms());
+                    self.held()
+                        .release_for(&key, ours[&key], executor::now_ms());
                 }
             }
         } else if uncertain {
@@ -1719,12 +1739,13 @@ impl Resident {
             for id in &ids {
                 state.remember_own_auto_stop_on(id, &self.account, &symbol, guarded(side), now);
             }
-            self.hold(key, Unresolved::new(&symbol, side, ids));
+            let token = ours[&key];
+            self.hold(key, token, Unresolved::new(&symbol, side, ids));
         } else {
             // answered, or proven to have taken no effect: nothing of it is pending
             let (mut held, now) = (self.held(), executor::now_ms());
-            for key in &keys {
-                held.release(key, now);
+            for (key, token) in &ours {
+                held.release_for(key, *token, now);
             }
         }
         self.after_write();

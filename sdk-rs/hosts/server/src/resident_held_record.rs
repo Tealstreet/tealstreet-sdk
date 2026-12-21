@@ -192,6 +192,21 @@ impl HeldSides {
         self.sides.insert(side, placement);
     }
 
+    /// Settles the write that took `side`'s hold under `token` into `placement`: kept as it is when
+    /// another write holds the side now (#4464 review J1).
+    pub(super) fn hold_for(&mut self, side: String, token: u64, placement: Unresolved, now: f64) {
+        if self.sides.get(&side).is_none_or(|held| held.token == token) {
+            self.hold(side, placement, now);
+        }
+    }
+
+    /// Ends `side`'s hold if the write that took it under `token` still holds it.
+    pub(super) fn release_for(&mut self, side: &str, token: u64, now: f64) {
+        if self.sides.get(side).is_some_and(|held| held.token == token) {
+            self.release(side, now);
+        }
+    }
+
     /// Ends `side`'s hold.
     pub(super) fn release(&mut self, side: &str, now: f64) -> Option<Unresolved> {
         let placement = self.sides.remove(side)?;
