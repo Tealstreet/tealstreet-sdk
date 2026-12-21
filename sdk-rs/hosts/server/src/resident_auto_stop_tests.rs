@@ -1200,13 +1200,14 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
         leg.filled = 0.1;
         let mut native = safe_cex_engine::Store::default();
         native.note_filled_stop_group(&leg, leg.filled);
-        let mut store = world.venue.store.borrow_mut();
-        store.filled_stop_groups = native.filled_stop_groups();
-        if show_closed {
-            store.orders.push(leg);
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.filled_stop_groups = native.filled_stop_groups();
+            if show_closed {
+                store.orders.push(leg);
+            }
+            store.positions[0].contracts = 0.0;
         }
-        store.positions[0].contracts = 0.0;
-        drop(store);
         world.resident.settle_filled(&[Fill {
             id: None,
             order_id: "leg-1".into(),

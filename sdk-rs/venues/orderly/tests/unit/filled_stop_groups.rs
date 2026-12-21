@@ -36,7 +36,7 @@ fn orderly_stop_fill_evidence_requires_a_terminal_stop_execution() {
             .is_none()
     );
     engine.store_mut().remove_orders(&["301", "401"]);
-    let groups = engine.store().filled_stop_groups();
+    let groups = engine.store().filled_stop_groups().unwrap();
     assert_eq!(groups.len(), 2);
     for (group, expected) in groups.iter().zip(["300", "400"]) {
         assert_eq!(group.group_id, expected);
@@ -66,7 +66,7 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
     let fills = safe_cex_engine::wire::fills(frame).unwrap();
     assert_eq!(fills.len(), 1);
     assert_eq!(fills[0].order_id, "501");
-    let groups = engine.store().filled_stop_groups();
+    let groups = engine.store().filled_stop_groups().unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].group_id, "500");
 }

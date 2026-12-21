@@ -2,6 +2,8 @@
 //! the changes with [`Store::take_pending`] and writes them into the flush
 //! frame with [`Store::write`].
 use crate::fence::{Epoch, Stamp};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::FilledStopGroup;
 use crate::model::{
     Balance, CoinBalance, CurrencyBalance, Loaded, MarginType, Market, Order, OrderStatus,
     Position, StopTriggerType, Ticker,
@@ -17,15 +19,6 @@ use crate::wire::{self, FrameWriter, loaded_flag, section};
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
-
-/// Execution evidence for a stop whose placement acknowledged a group ID.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FilledStopGroup {
-    pub group_id: String,
-    pub symbol: String,
-    pub side: crate::model::OrderSide,
-}
 
 /// Captured provider rows retain receive time, so snapshots do not freshen their age.
 type PublicMessageStats = std::collections::BTreeMap<(u8, String), (bool, bool, Option<f64>)>;
@@ -83,7 +76,7 @@ pub struct Store {
     ticker_by_symbol: HashMap<Box<str>, u32>,
     orders: Vec<Order>,
     #[cfg(not(target_arch = "wasm32"))]
-    filled_stop_groups: Arc<VecDeque<FilledStopGroup>>,
+    filled_stop_groups: Option<Arc<VecDeque<FilledStopGroup>>>,
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
@@ -732,7 +725,7 @@ impl Store {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn filled_stop_groups(&self) -> Arc<VecDeque<FilledStopGroup>> {
+    pub fn filled_stop_groups(&self) -> Option<Arc<VecDeque<FilledStopGroup>>> {
         self.filled_stop_groups.clone()
     }
 
@@ -754,10 +747,11 @@ impl Store {
                 symbol: order.symbol.clone(),
                 side: order.side,
             };
-            if self.filled_stop_groups.contains(&group) {
+            let groups = self.filled_stop_groups.get_or_insert_default();
+            if groups.contains(&group) {
                 return;
             }
-            let groups = Arc::make_mut(&mut self.filled_stop_groups);
+            let groups = Arc::make_mut(groups);
             if groups.len() == MAX_FILLED_STOP_GROUPS {
                 groups.pop_front();
             }
@@ -1170,7 +1164,7 @@ impl Store {
     pub fn reset_account(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.filled_stop_groups = Arc::default();
+            self.filled_stop_groups = None;
         }
         let before = std::mem::take(&mut self.orders);
         // Failed snapshots may leave candidates from an earlier reset. Bound

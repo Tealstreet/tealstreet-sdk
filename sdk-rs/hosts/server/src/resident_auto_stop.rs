@@ -500,10 +500,12 @@ impl Unresolved {
     fn group_stop_filled(&self, store: &AlgoStore, guards: PositionSide) -> bool {
         use engine::OrderStatus::{Canceled, Closed};
         store.loaded.is_some_and(|loaded| !loaded.orders_stale)
-            && store.filled_stop_groups.iter().any(|fill| {
-                fill.symbol == self.symbol
-                    && fill.side == self.side
-                    && self.ids.contains(&fill.group_id)
+            && store.filled_stop_groups.as_ref().is_some_and(|groups| {
+                groups.iter().any(|fill| {
+                    fill.symbol == self.symbol
+                        && fill.side == self.side
+                        && self.ids.contains(&fill.group_id)
+                })
             })
             && !store.orders.iter().any(|order| {
                 !matches!(order.status, Closed | Canceled)

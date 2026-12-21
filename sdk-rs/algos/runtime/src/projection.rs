@@ -18,7 +18,7 @@ pub struct Snapshot {
     pub orders: Vec<Order>,
     #[cfg(not(target_arch = "wasm32"))]
     pub filled_stop_groups:
-        std::sync::Arc<std::collections::VecDeque<safe_cex_engine::store::FilledStopGroup>>,
+        Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
     pub tickers: Vec<Ticker>,
     pub markets: Vec<Market>,
