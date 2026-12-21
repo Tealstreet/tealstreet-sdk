@@ -870,3 +870,66 @@ fn a_hosts_position_stop_keeps_its_scope_when_the_venue_row_is_missing() {
     let wire = opening_wire(&flat, &request);
     assert!(!sends(&wire), "{wire}");
 }
+
+/// An untagged reduce-only sell stop at `price` covering the whole long: the trader's own.
+fn traders_whole_stop(id: &str, price: f64) -> engine::Order {
+    let (mut stop, _) = owned_long_stop(price);
+    stop.id = id.into();
+    stop.amount = 0.0;
+    stop.remaining = 0.0;
+    stop.close = None;
+    stop
+}
+
+#[test]
+fn an_opening_beside_the_traders_full_slot_stop_is_priced_with_it() {
+    let mut held = store(Some(long(0.1)));
+    held.venue = "bitunix".into();
+    held.orders.push(traders_whole_stop("sl", 59_200.0));
+    let mut policy = enforced(true);
+    policy.owned = json!({ "fresh": true });
+    let mut request = opening(policy, 0.05);
+    request.gate_mode = GateMode::Cap;
+    let wire = opening_wire(&held, &request);
+    let sent = wire["outcome"]["nativeSize"].as_f64().unwrap_or(0.0);
+    assert!(sent <= 0.019 + 1e-9, "{wire}");
+}
+
+#[test]
+fn an_unshown_sent_stop_stops_matching_the_traders_stop_after_its_wait() {
+    let mut held = store(Some(long(0.1)));
+    held.venue = "woofi".into();
+    held.orders.push(traders_whole_stop("sl", 59_800.0));
+    let mut policy = enforced(true);
+    let at = NOW - 60_000.0;
+    policy.owned = json!({ "fresh": true, "legs": { "main": {
+        format!("{SYMBOL}|long|59800"): at,
+        format!("{SYMBOL}|long|sent|59800"): at,
+    } } });
+    let AutoStopAnswer::Plan { whole_stop_id, .. } =
+        plan_auto_stop(&held, &StoreExtras::default(), &auto_stop(policy))
+    else {
+        panic!("the long is planned");
+    };
+    assert_eq!(whole_stop_id, None);
+}
+
+#[test]
+fn a_stop_the_trader_took_under_one_name_stays_theirs_under_its_paired_name() {
+    let mut held = store(Some(long(0.1)));
+    held.venue = "bitunix".into();
+    held.orders
+        .push(traders_whole_stop("100__200__sl", 59_800.0));
+    let mut policy = enforced(true);
+    policy.owned = json!({
+        "fresh": true,
+        "ids": { "main": { "100__200__sl": NOW - 60_000.0, "100": NOW - 60_000.0 } },
+        "disowned": { "main": { "100": NOW - 10_000.0 } },
+    });
+    let AutoStopAnswer::Plan { whole_stop_id, .. } =
+        plan_auto_stop(&held, &StoreExtras::default(), &auto_stop(policy))
+    else {
+        panic!("the long is planned");
+    };
+    assert_eq!(whole_stop_id, None);
+}
