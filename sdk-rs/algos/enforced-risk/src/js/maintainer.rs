@@ -1152,6 +1152,27 @@ impl Maintainer {
                         if !self.still_wanted(run, data) {
                             return Step::Finished;
                         }
+                        // the slot may have become the trader's while an earlier placement was confirmed: theirs
+                        // stays, and the admission that follows reads it
+                        let theirs = self.state.trader_holds_full_slot(
+                            &run.account,
+                            &data.orders,
+                            &run.symbol,
+                            side,
+                            &data.exchange_name,
+                            now,
+                        ) || side_ownership_pending(
+                            &mut self.state,
+                            &run.account,
+                            &view,
+                            &run.symbol,
+                            side,
+                            now,
+                        )
+                        .is_some();
+                        if theirs {
+                            return Step::Finished;
+                        }
                         let before = data
                             .orders
                             .iter()

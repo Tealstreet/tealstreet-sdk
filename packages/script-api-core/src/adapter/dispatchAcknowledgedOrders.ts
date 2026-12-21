@@ -107,25 +107,26 @@ export const dispatchAcknowledgedOrders = async ({
 
   /**
    * An admitted opening keeps its identity, never grows past its part, and is already rounded. Sizes are compared
-   * past float noise: a split part (`0.1 - 0.07`) and a host's lot arithmetic (`3 * 0.1`) differ from the rounded
-   * size in the last bits, and refusing over that would withhold an opening whose close already went.
+   * as the venue sees them, rounded to the lot: a split part (`0.1 - 0.07`, or a large close subtracted from its
+   * order) and a host's lot arithmetic (`3 * 0.1`) differ from the lot only in the last bits, and refusing over that
+   * would withhold an opening whose close already went, while one more lot is still an increase.
    */
   const checkAdmitted = (admitted: PlaceOrderOpts, part: Part): PlaceOrderOpts => {
-    const larger = (amount: number) => amount > part.order.amount && !sameSize(amount, part.order.amount);
     if (
       admitted.symbol !== part.order.symbol ||
       admitted.side !== part.order.side ||
       admitted.type !== part.order.type ||
       admitted.reduceOnly ||
-      admitted.close ||
-      larger(admitted.amount)
+      admitted.close
     ) {
       throw notSent('Opening admission changed the order identity or increased its size');
     }
     const order = prepare(admitted);
-    if (larger(order.amount)) throw notSent('Opening admission increased the order size');
+    const partLots = prepare({ ...admitted, amount: part.order.amount }).amount;
+    if (order.amount > partLots) throw notSent('Opening admission changed the order identity or increased its size');
     if (
-      !sameSize(order.amount, admitted.amount) ||
+      // a host answers whole lots: one that answered its unrounded part is the part, rounded here
+      (!sameSize(order.amount, admitted.amount) && admitted.amount !== part.order.amount) ||
       ['price', 'triggerPrice', 'stopLoss', 'takeProfit'].some(
         (field) => order[field as keyof PlaceOrderOpts] !== admitted[field as keyof PlaceOrderOpts],
       )

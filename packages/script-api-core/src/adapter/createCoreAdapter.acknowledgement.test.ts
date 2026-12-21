@@ -741,6 +741,28 @@ describe('acknowledged program dispatch', () => {
     ]);
   });
 
+  // review of #4355 at f8d62d42: one more lot is an increase at any size, noise in a split part is not
+  it('refuses one more lot however large the order, and sends a noisy split part as its lot', async () => {
+    const grown = fixture(policy((orders) => orders.map((order) => allowed({ ...order, amount: order.amount + 0.1 }))));
+    const refused = await grown.adapter.placeOrders([limit(1_000_000_000)], 'main');
+    expect(refused.results?.[0].parts[0]).toMatchObject({ outcome: 'notSent' });
+    expect(grown.sent).toEqual([]);
+
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => () => {}, beforeSend: async () => {} });
+    f.host.classifyExposure = () => ({
+      reducingSize: 10_000_000,
+      openingSize: 0.09999999962747097,
+      openingSide: 'long',
+      unknown: false,
+    });
+    const result = await f.adapter.placeOrders([limit(10_000_000.1)], 'main');
+    expect(result.results?.[0].parts.map((p) => [p.kind, p.outcome, p.amount])).toEqual([
+      ['closing', 'accepted', 10_000_000],
+      ['opening', 'accepted', 0.1],
+    ]);
+  });
+
   it('retains an accepted receipt and settles once if its reservation publication throws', async () => {
     const settle = vi.fn(() => {
       throw new Error('Ledger publication failed');

@@ -1551,6 +1551,34 @@ describe('Auto SL takeover read against unsent freezes (review of #4355, S4/A6)'
   });
 });
 
+describe('Auto SL failed freeze write against a newer read (review of #4355 at f8d62d42)', () => {
+  it('drops it when a newer read shows another device changed the side', async () => {
+    const save = persistFrozen;
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    persistFrozen = async () => {
+      throw new Error('the server answered 503');
+    };
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    freezeInRun = undefined;
+    persistFrozen = save;
+    // another device saves a tighter freeze meanwhile, and the next reads carry it
+    storedFrozen = { main: { BTCUSDT: { long: record(250) } } };
+    frozenCounter++;
+    // the CLI's periodic settings read lands with it before the retry
+    readSeq = ++sentSeq;
+    installedFrozenRevision = frozenCounter;
+    venue.change();
+    await run(6_000);
+    await driver.idle();
+    expect(persisted).not.toContainEqual({ main: { BTCUSDT: { long: record(500) } } });
+    expect(storedFrozen).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+    expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+  });
+});
+
 describe('Auto SL replaced account instance (review of #4355, S5)', () => {
   it("never sends or overlays the old instance's freeze on the replacement", async () => {
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));

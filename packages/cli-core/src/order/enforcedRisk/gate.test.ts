@@ -422,6 +422,23 @@ describe('settlement releases a reservation only on evidence', () => {
     expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['venue-1']);
   });
 
+  // review of #4355 at f8d62d42: an entry placed beside a failed stop leg binds its fills to the send
+  it('binds the entry a failed bracket placed to its reservation, and keeps it in flight', async () => {
+    admit = admitting(0.5);
+    const elements = [
+      { role: 'entry', status: 'placed', orderIds: ['entry-1'] },
+      { role: 'stopLoss', status: 'rejected' },
+    ];
+    const exchange = exchangeWith(
+      vi.fn(async () => {
+        throw Object.assign(new Error('stop leg failed'), { outcome: 'unknown', elements });
+      }),
+    );
+    const sent = prepareCliOrder(exchange, marketBuy(1));
+    await expect(exchange.placeOrder!(sent)).rejects.toThrow('stop leg failed');
+    expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['entry-1']);
+  });
+
   it('releases every admitted script order when a later one refuses', () => {
     let n = 0;
     admit = (input) =>
@@ -739,8 +756,8 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
         const step = c.input.op as { op: string; ack?: { venueOrderIds?: string[] } };
         return step.op === 'acknowledgeSend' ? ['acknowledgeSend', step.ack?.venueOrderIds] : [step.op];
       });
-    // the partly placed one waits for its venue read
-    expect(steps).toEqual([['acknowledgeSend', ['entry-1']], ['releaseNotSent'], ['acknowledgeSend', undefined]]);
+    // the partly placed one is bound to its entry and waits for its venue read
+    expect(steps).toEqual([['acknowledgeSend', ['entry-1']], ['releaseNotSent'], ['acknowledgeSend', ['entry-3']]]);
   });
 
   // S8/A3: web createStopLossOrder's hand-off of the side's one Full slot

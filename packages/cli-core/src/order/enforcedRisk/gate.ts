@@ -653,7 +653,7 @@ const settle = (
     if (result.error !== undefined) {
       // a refusal that placed part of the order still holds what it placed
       if (!mayHaveTakenEffect(result.error)) releaseCliSend(account, sendId);
-      else unansweredCliSend(account, sendId);
+      else unansweredCliSend(account, sendId, placedEntryIds(result.error));
     } else if (ownIds && ownIds.length > 0) answerCliSend(account, sendId, ownIds);
     // a batch answer that cannot be mapped to its orders: each waits for a venue read
     else unansweredCliSend(account, sendId);

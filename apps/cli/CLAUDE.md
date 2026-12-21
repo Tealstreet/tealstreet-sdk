@@ -346,7 +346,8 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   names each previous write's counter in turn. If the record moved since the base (anyone's write, web's included),
   the server writes nothing and names every side: they are all dropped, the returned counter is NOT adopted, and no
   frozen write goes out until the read requested after it is installed (`frozenReadBarrier`). A failed write keeps
-  its changes and recomputes the base when it is retried on the next run. The core's record is the stored one with
+  its changes and recomputes the base when it is retried on the next run, unless a newer read shows the side moved
+  from what the change started from (`movedSince`): then the read decides. The core's record is the stored one with
   the unconfirmed sides over it, so another device's side on the same account stays; an acknowledged side is kept
   over it until a read sent after the write is installed. No read resets the record while a round or tighten is
   running. **When the grant's read is installed, an unsent change from before it is checked against the side it

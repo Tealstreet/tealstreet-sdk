@@ -92,10 +92,17 @@ export const answerCliSend = (account: string, sendId: string, venueOrderIds: re
 /** A timed-out request can still reach the venue inside its receive window; a read must be issued after that. */
 const UNANSWERED_READ_MARGIN_MS = 10_000;
 
-/** No usable answer (a timeout, an unknown outcome): the send stays in flight until a read issued past the window. */
-export const unansweredCliSend = (account: string, sendId: string): void => {
+/**
+ * No usable answer (a timeout, an unknown outcome): the send stays in flight until a read issued past the window.
+ * `venueOrderIds` are what it is known to have placed (a bracket's entry beside a failed leg), so its fills bind.
+ */
+export const unansweredCliSend = (account: string, sendId: string, venueOrderIds: readonly string[] = []): void => {
   const at = now() + UNANSWERED_READ_MARGIN_MS;
-  stepCliLedger(account, { op: 'acknowledgeSend', id: sendId, ack: { readAfter: at } });
+  stepCliLedger(account, {
+    op: 'acknowledgeSend',
+    id: sendId,
+    ack: { ...(venueOrderIds.length > 0 ? { venueOrderIds } : {}), readAfter: at },
+  });
   const flight = flights.get(sendId);
   if (flight) flight.readAfter = at;
   scheduleCliVenueReads(account);

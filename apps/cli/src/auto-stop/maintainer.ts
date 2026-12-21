@@ -107,6 +107,12 @@ interface FrozenSideChange {
   /** What the side held when this process changed it (null: none). Local only: a takeover's read is checked
    * against it. The server fences writes by the record's counter (`frozenRevision`), never by side. */
   readonly changedFrom: unknown;
+  /**
+   * The installed settings read it was made over. Where `changedFrom` is the stored side (not this process's own write
+   * still on its way), a newer read showing the side moved from it decides.
+   */
+  readonly readSeq: number;
+  readonly fromStore: boolean;
   readonly grant: number | 'send';
   /** The tracked account a round's change was made for: a replacement instance under the same name never sends it. */
   readonly entry?: Tracked;
@@ -562,7 +568,20 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
                 ? existing.record
                 : existing.changedFrom
               : (sideOf(before, account, symbol, side) ?? null);
-          frozenChanges.set(key, { account, symbol, side, record, changedFrom, grant, ...(entry ? { entry } : {}) });
+          // built on this process's own write (out, or acknowledged and not read back yet): the store need not show it
+          const fromStore =
+            existing === undefined || (existing.ackedUntilSeq === undefined && !existing.sent && existing.fromStore);
+          frozenChanges.set(key, {
+            account,
+            symbol,
+            side,
+            record,
+            changedFrom,
+            readSeq: env.settingsReadSeq(),
+            fromStore,
+            grant,
+            ...(entry ? { entry } : {}),
+          });
         }
       }
     }
@@ -597,6 +616,20 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
   };
 
+  const movedSince = (change: FrozenSideChange): boolean => {
+    if (!change.fromStore || env.settingsReadSeq() <= change.readSeq) return false;
+    let stored: unknown;
+    try {
+      stored = env.readSettings()?.frozen;
+    } catch {
+      return false;
+    }
+    return (
+      canonical(sideOf(stored, change.account, change.symbol, change.side) ?? null) !==
+      canonical(change.changedFrom ?? null)
+    );
+  };
+
   /** One write at a time; changes made while it is out are sent after it settles, never dropped. */
   const flushFrozen = (): void => {
     if (frozenSending || !env.sessionCurrent()) return;
@@ -605,6 +638,12 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     const batch: [string, FrozenSideChange][] = [];
     for (const [key, change] of frozenChanges) {
       if (change.sent || change.ackedUntilSeq !== undefined) continue;
+      // a read newer than the change shows its side moved (another device, or this change's own failed write that
+      // landed after all): the read decides, and the change never goes over it
+      if (movedSince(change)) {
+        frozenChanges.delete(key);
+        continue;
+      }
       const sendable = frozenSendable(change);
       if (sendable === 'drop') frozenChanges.delete(key);
       if (sendable !== 'send') continue;
