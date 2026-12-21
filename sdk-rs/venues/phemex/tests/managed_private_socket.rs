@@ -777,6 +777,71 @@ fn an_older_snapshot_cannot_drop_a_known_newer_order() {
 }
 
 #[test]
+fn competing_incremental_successors_do_not_finish_an_order() {
+    let replaced = replaced_out_order().replace("1700000000000000001", "1700000000000000002");
+    let working = ORDER.replace("1700000000000000001", "1700000000000000003");
+    let canceled = working.replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    let fill = ORDER.replace(
+        r#""ordStatus":"New""#,
+        r#""ordStatus":"PartiallyFilled","execStatus":"MakerFill","execID":"replacement-fill","execQty":"0.1","execPriceRp":"69000""#,
+    );
+    for rows in [
+        format!("{replaced},{fill},{canceled},{working}"),
+        format!("{replaced},{fill},{working},{canceled}"),
+    ] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(AUTHED);
+        h.message(&snapshot(1));
+        h.message(&format!(
+            r#"{{"type":"incremental","sequence":2,"orders_p":[{rows}]}}"#
+        ));
+        assert!(h.e.store().loaded().orders_stale);
+        assert_eq!(h.e.store().order("one").unwrap().status, OrderStatus::Open);
+        let fills = safe_cex_engine::wire::fills(h.e.take_frame(h.now).unwrap()).unwrap();
+        assert_eq!(fills[0].id.as_deref(), Some("replacement-fill"));
+    }
+}
+
+#[test]
+fn a_newer_unreadable_incremental_order_cannot_apply_an_older_cancel() {
+    let replaced = replaced_out_order().replace("1700000000000000001", "1700000000000000002");
+    let canceled = ORDER
+        .replace("1700000000000000001", "1700000000000000003")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    let unreadable = canceled
+        .replace("1700000000000000003", "1700000000000000004")
+        .replace(r#""ordType":"Limit""#, r#""ordType":"FutureStop""#);
+    for rows in [
+        format!("{replaced},{canceled},{unreadable}"),
+        format!("{replaced},{unreadable},{canceled}"),
+    ] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(AUTHED);
+        h.message(&snapshot(1));
+        h.message(&format!(
+            r#"{{"type":"incremental","sequence":2,"orders_p":[{rows}]}}"#
+        ));
+        assert!(h.e.store().loaded().orders_stale);
+        assert_eq!(h.e.store().order("one").unwrap().status, OrderStatus::Open);
+        h.event(Event::WsClosed {
+            socket: h.socket(),
+            code: 1006,
+        });
+        h.advance(NOW + 10_000.);
+        h.open();
+        h.message(AUTHED);
+        let successor = snapshot(1)
+            .replace("1700000000000000001", "1700000000000000005")
+            .replace("69000", "69100");
+        h.message(&successor);
+        assert!(!h.e.store().loaded().orders_stale);
+        assert_eq!(h.e.store().order("one").unwrap().price, 69100.);
+    }
+}
+
+#[test]
 fn account_ping_and_aop_require_accepted_login() {
     let mut h = Harness::new();
     let socket = h.socket();

@@ -1456,17 +1456,19 @@ impl PhemexPerpetuals {
         let snapshot = message.kind == "snapshot";
         if snapshot && self.account.snapshot {
             // A finished order is final even in an ignored frame: it must not stay lost.
-            if let Some(Ok(mut rows)) = message
+            if let Some(Ok(rows)) = message
                 .orders_p
                 .map(|r| serde_json::from_str::<Vec<OrderRow<'_>>>(r.get()))
             {
                 let mut replacements = self.account.order_replacements.clone();
-                retain_snapshot_replacements(
-                    &mut rows,
+                let selection = select_replacement_rows(
+                    &rows,
                     &self.account.order_versions,
                     &mut replacements,
+                    snapshot,
+                    cx.now,
                 );
-                forget_finished(cx, &rows, &self.account);
+                forget_finished(cx, &rows, &self.account, &selection);
             }
             cx.notice(
                 Level::Warn,
@@ -1488,7 +1490,7 @@ impl PhemexPerpetuals {
             .accounts_p
             .map(|r| serde_json::from_str::<Vec<AccountRow<'_>>>(r.get()))
             .transpose();
-        let mut orders = match orders {
+        let orders = match orders {
             Ok(rows) => rows,
             Err(error) => {
                 cx.notice(
@@ -1499,6 +1501,21 @@ impl PhemexPerpetuals {
                 return true;
             }
         };
+        let replacement_rows = orders
+            .as_ref()
+            .map_or_else(ReplacementRows::default, |rows| {
+                select_replacement_rows(
+                    rows,
+                    &self.account.order_versions,
+                    &mut self.account.order_replacements,
+                    snapshot,
+                    cx.now,
+                )
+            });
+        if replacement_rows.unresolved {
+            cx.hold_order_coverage();
+            self.arm_order_snapshot_retry(cx);
+        }
         let positions = match positions {
             Ok(rows) => rows,
             Err(error) => {
@@ -1521,15 +1538,12 @@ impl PhemexPerpetuals {
                 return true;
             }
         };
-        let mut snapshot_replacements = snapshot.then(|| self.account.order_replacements.clone());
-        let mut unproven_orders = orders
-            .as_mut()
-            .zip(snapshot_replacements.as_mut())
-            .is_some_and(|(rows, replacements)| {
-                retain_snapshot_replacements(rows, &self.account.order_versions, replacements)
-            });
+        let mut unproven_orders = replacement_rows.unresolved;
         let mut covered_versions = HashMap::<&str, bool>::new();
-        for row in orders.iter().flatten() {
+        for (index, row) in orders.iter().flatten().enumerate() {
+            if replacement_rows.skipped.contains(&index) {
+                continue;
+            }
             if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
                 continue;
             }
@@ -1558,9 +1572,10 @@ impl PhemexPerpetuals {
                 })
         });
         if orders.as_ref().is_some_and(|rows| {
-            rows.iter().any(|row| {
+            rows.iter().enumerate().any(|(index, row)| {
                 let symbol = row.symbol.to_ascii_uppercase();
-                (symbol.ends_with("USDT") || symbol.ends_with("USDC"))
+                !replacement_rows.skipped.contains(&index)
+                    && (symbol.ends_with("USDT") || symbol.ends_with("USDC"))
                     && (row.replaced_out()
                         || matches!(row.status(), None | Some(OrderStatus::Open)))
                     && cx.store.market(&symbol).is_none()
@@ -1571,11 +1586,14 @@ impl PhemexPerpetuals {
                 code::SNAPSHOT_DISCARDED,
                 "Phemex working order market unavailable; preserving previous orders",
             );
+            cx.hold_order_coverage();
+            self.arm_order_snapshot_retry(cx);
             return true;
         }
         if orders.as_ref().is_some_and(|rows| {
-            rows.iter().any(|row| {
-                cx.store.market(&row.symbol.to_ascii_uppercase()).is_some()
+            rows.iter().enumerate().any(|(index, row)| {
+                !replacement_rows.skipped.contains(&index)
+                    && cx.store.market(&row.symbol.to_ascii_uppercase()).is_some()
                     && !row.unrecognized()
                     && row.orders(cx.now).is_none()
             })
@@ -1715,23 +1733,19 @@ impl PhemexPerpetuals {
             self.account.sequence = Some(sequence);
         }
         if let Some(rows) = orders {
-            if let Some(replacements) = snapshot_replacements {
-                self.account.order_replacements = replacements;
-            } else {
-                note_replacement_markers(
-                    &rows,
-                    &self.account.order_versions,
-                    &mut self.account.order_replacements,
-                );
-            }
             let safe_snapshot = snapshot
                 && !unproven_orders
                 && self.account.snapshot_revision == Some(self.account.order_revision)
                 && self.trading.settled();
             let mut staged = Vec::new();
-            let mut resolved_replacements = HashSet::new();
-            for row in &rows {
+            for (index, row) in rows.iter().enumerate() {
                 if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
+                    continue;
+                }
+                if replacement_rows.skipped.contains(&index) {
+                    if !snapshot {
+                        self.account_fill(cx, row, order_row_version(row, message.timestamp));
+                    }
                     continue;
                 }
                 if row.unrecognized() || row.replaced_out() {
@@ -1739,16 +1753,6 @@ impl PhemexPerpetuals {
                     // does through a replace until the same id's `ReAdded` row.
                     if !snapshot {
                         let version = order_row_version(row, message.timestamp);
-                        if row.unrecognized()
-                            && let Some(evidence) = self
-                                .account
-                                .order_replacements
-                                .get_mut(row.order_id.as_ref())
-                            && row.version() >= evidence.observed
-                        {
-                            evidence.observed = row.version();
-                            resolved_replacements.remove(row.order_id.as_ref());
-                        }
                         self.account_fill(cx, row, version);
                     } else if safe_snapshot && let Some(order) = cx.store.order(&row.order_id) {
                         staged.push(order.clone());
@@ -1788,17 +1792,10 @@ impl PhemexPerpetuals {
                 {
                     continue;
                 }
-                if !snapshot
-                    && let Some(evidence) = self
-                        .account
+                if !snapshot {
+                    self.account
                         .order_replacements
-                        .get_mut(row.order_id.as_ref())
-                {
-                    evidence.observed = evidence.observed.max(native_version);
-                    if !evidence.resolved_by(row) {
-                        continue;
-                    }
-                    resolved_replacements.insert(row.order_id.as_ref());
+                        .remove(row.order_id.as_ref());
                 }
                 if native_version > 0 {
                     self.account
@@ -1835,9 +1832,6 @@ impl PhemexPerpetuals {
                     }
                 }
             }
-            for id in resolved_replacements {
-                self.account.order_replacements.remove(id);
-            }
             if safe_snapshot {
                 // Execution events share the frame: a later Filled ends an earlier partial row,
                 // and the newest row of an order wins.
@@ -1866,7 +1860,7 @@ impl PhemexPerpetuals {
                 self.account.uncertainty_overflow = false;
             }
             // An order the frame reports finished, a snapshot then dropping it, is not lost.
-            forget_finished(cx, &rows, &self.account);
+            forget_finished(cx, &rows, &self.account, &replacement_rows);
             self.account.order_revision += 1;
             self.wake_replacements(cx);
             if snapshot {
@@ -3182,34 +3176,40 @@ fn note_replacement_marker(
     };
 }
 
-fn note_replacement_markers(
+#[derive(Default)]
+struct ReplacementRows {
+    skipped: HashSet<usize>,
+    unresolved: bool,
+}
+
+/// A packet timestamp cannot order replacement rows. Select their evidence before applying any of it.
+fn select_replacement_rows(
     rows: &[OrderRow<'_>],
     known_versions: &HashMap<String, u64>,
     replacements: &mut HashMap<String, ReplacementEvidence>,
-) {
-    for row in rows.iter().filter(|row| row.replaced_out()) {
+    snapshot: bool,
+    now: f64,
+) -> ReplacementRows {
+    let mut selection = ReplacementRows::default();
+    for (index, row) in rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.replaced_out())
+    {
         let version = row.version();
-        if version == 0
+        if snapshot
+            || version == 0
             || known_versions
                 .get(row.order_id.as_ref())
                 .is_none_or(|&known| version >= known)
         {
             note_replacement_marker(row, replacements);
+        } else {
+            selection.skipped.insert(index);
         }
     }
-}
-
-/// Keeps only unambiguous snapshots of replacements. A packet timestamp cannot order their rows.
-fn retain_snapshot_replacements(
-    rows: &mut Vec<OrderRow<'_>>,
-    known_versions: &HashMap<String, u64>,
-    replacements: &mut HashMap<String, ReplacementEvidence>,
-) -> bool {
-    for row in rows.iter().filter(|row| row.replaced_out()) {
-        note_replacement_marker(row, replacements);
-    }
     if replacements.is_empty() {
-        return false;
+        return selection;
     }
     let mut groups = HashMap::<&str, Vec<usize>>::new();
     for (index, row) in rows.iter().enumerate() {
@@ -3217,13 +3217,11 @@ fn retain_snapshot_replacements(
             groups.entry(row.order_id.as_ref()).or_default().push(index);
         }
     }
-    let mut keep = vec![true; rows.len()];
-    let mut unresolved = false;
     for (id, group) in groups {
         let evidence = replacements.get_mut(id).expect("grouped replacement");
         let mut untimed = false;
         for &index in &group {
-            keep[index] = false;
+            selection.skipped.insert(index);
             let version = rows[index].version();
             evidence.observed = evidence.observed.max(version);
             untimed |= version == 0;
@@ -3238,27 +3236,29 @@ fn retain_snapshot_replacements(
             && evidence.observed >= known
             && newest.next().is_none()
             && evidence.resolved_by(&rows[index])
+            && rows[index].orders(now).is_some()
         {
-            keep[index] = true;
+            selection.skipped.remove(&index);
         } else {
-            unresolved = true;
+            selection.unresolved = true;
         }
     }
-    let mut index = 0;
-    rows.retain(|_| {
-        let retain = keep[index];
-        index += 1;
-        retain
-    });
-    unresolved
+    selection
 }
 
 /// Ends the kept lost copy of each order, and its legs, that `rows` report finished.
-fn forget_finished(cx: &mut Cx<'_, Pending>, rows: &[OrderRow<'_>], account: &State) {
+fn forget_finished(
+    cx: &mut Cx<'_, Pending>,
+    rows: &[OrderRow<'_>],
+    account: &State,
+    replacement_rows: &ReplacementRows,
+) {
     let finished: Vec<String> = rows
         .iter()
-        .filter(|row| {
-            !row.unrecognized()
+        .enumerate()
+        .filter(|(index, row)| {
+            !replacement_rows.skipped.contains(index)
+                && !row.unrecognized()
                 && row.terminal()
                 && !account
                     .order_replacements
@@ -3268,7 +3268,7 @@ fn forget_finished(cx: &mut Cx<'_, Pending>, rows: &[OrderRow<'_>], account: &St
                     .get(row.order_id.as_ref())
                     .is_none_or(|&known| row.version() == 0 || row.version() >= known)
         })
-        .flat_map(|row| {
+        .flat_map(|(_, row)| {
             let id = row.order_id.to_string();
             [format!("{id}__stop_loss"), format!("{id}__take_profit"), id]
         })
