@@ -674,7 +674,7 @@ impl Unresolved {
 
     fn terminal_row_ends_place(&self, store: &AlgoStore, order: &engine::Order) -> bool {
         use engine::OrderStatus::{Canceled, Closed};
-        // Orderly may close a displayed child from its root's status, even after a partial fill.
+        // Orderly can inherit Closed from the root. A sized leg still needs its full cumulative fill.
         let orderly_group = matches!(
             store.venue.as_str(),
             "orderly" | "woofi" | "kodiakfi" | "mode" | "what"
@@ -683,7 +683,14 @@ impl Unresolved {
                 .parent_id
                 .as_ref()
                 .is_some_and(|group| self.ids.contains(group));
-        order.status == Canceled || (order.status == Closed && !orderly_group)
+        order.status == Canceled
+            || (order.status == Closed
+                && (!orderly_group
+                    || (order.amount > 0.0
+                        && order.filled >= order.amount
+                        && order.remaining == 0.0
+                        && self.guards_nothing(store, guarded(self.side))
+                        && self.group_stop_gone(store, guarded(self.side)))))
     }
 
     /// A terminal Orderly fill still needs an authoritative view of the group's live legs.

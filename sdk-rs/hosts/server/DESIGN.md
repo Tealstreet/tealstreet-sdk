@@ -1763,7 +1763,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   that group. The stop child must report `FILLED` itself. The position feed must confirm the
   guarded side flat at or after the fill. Sparse reports can establish terminal state without
   trigger or fill economics. The native store retains the closure through a reopen and accepts
-  stronger evidence when Orderly replays a fill with its timestamp.
+  stronger evidence when Orderly replays a fill with its timestamp. A displayed sized leg closed
+  by its root can settle the hold when its full quantity filled, its side is flat, and the group
+  has no live stop.
   A resting stop’s ids are handed to the maintainer as its own before the hold goes, so a successor
   that inherited the hold moves that stop rather than placing a second. The resident's maintainer takes a sent stop as arrived only
   by an id (`MaintainerState::arriving_by_id`; the page adopts one by its trigger price), so a

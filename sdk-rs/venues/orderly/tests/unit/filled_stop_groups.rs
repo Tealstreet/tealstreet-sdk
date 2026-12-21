@@ -148,7 +148,7 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         terminal_fields,
         before_ack,
         closes_before_report,
-        rest_close,
+        rest_closes,
         undated_first,
         reopen_first,
     ) in [
@@ -156,18 +156,19 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
             r#","symbol":"PERP_BTC_USDC","side":"SELL","executedQuantity":1,"executedPrice":49000"#,
             false,
             false,
-            None,
+            &[][..],
             false,
             false,
         ),
-        ("", false, false, None, false, false),
-        ("", true, false, None, false, false),
-        ("", false, true, None, false, true),
-        ("", true, false, Some(0), false, false),
-        ("", false, true, Some(3200), false, true),
-        ("", false, true, Some(3000), false, true),
-        ("", false, true, Some(3000), false, false),
-        (r#","tradeId":700"#, false, true, Some(3200), true, true),
+        ("", false, false, &[], false, false),
+        ("", true, false, &[], false, false),
+        ("", false, true, &[], false, true),
+        ("", true, false, &[0], false, false),
+        ("", false, true, &[3200], false, true),
+        ("", false, true, &[3000], false, true),
+        ("", false, true, &[3000], false, false),
+        ("", false, true, &[3000, 3300], false, true),
+        (r#","tradeId":700"#, false, true, &[3200], true, true),
     ] {
         let (mut engine, socket, tick) = ready_ticking(ORDER, "[]", POSITIONS);
         for read in requests(&mut engine) {
@@ -194,12 +195,25 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
             r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED"{terminal_fields}}}}}"#
         );
         let close_and_reopen = |engine: &mut support::Driver| {
-            if let Some(timestamp) = rest_close {
-                engine.handle(3200.0, Event::TimerFired { timer: tick });
-                let positions = requests(engine)
+            let mut timer = tick;
+            let mut poll_at = 3200.0;
+            for timestamp in rest_closes {
+                engine.handle(poll_at, Event::TimerFired { timer });
+                let poll = actions(engine);
+                (timer, poll_at) = poll
+                    .iter()
+                    .find_map(|action| match action {
+                        Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                        _ => None,
+                    })
+                    .expect("the next account poll");
+                let positions = poll
                     .into_iter()
-                    .find(|request| request.url.ends_with("/v1/positions"))
-                    .expect("position read issued after the sparse fill");
+                    .find_map(|action| match action {
+                        Action::Http(read) if read.url.ends_with("/v1/positions") => Some(read),
+                        _ => None,
+                    })
+                    .expect("position read issued by the account poll");
                 reply(
                     engine,
                     &positions,
@@ -211,8 +225,8 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
                 assert!(engine.store().positions_complete());
                 assert!(engine.store().position("BTCUSDC").is_none());
             }
-            for (seq, position_qty) in [(1, 0), (2, 2)] {
-                if (rest_close.is_some() && position_qty == 0)
+            for (seq, at, position_qty) in [(1, 3200, 0), (2, 3400, 2)] {
+                if (!rest_closes.is_empty() && position_qty == 0)
                     || (closes_before_report && !reopen_first && position_qty != 0)
                 {
                     continue;
@@ -221,7 +235,7 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
                     engine,
                     socket,
                     &format!(
-                        r#"{{"topic":"position","ts":3200,"data":{{"positions":[{{"symbol":"PERP_BTC_USDC","position_qty":{position_qty},"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":{seq}}}]}}}}"#
+                        r#"{{"topic":"position","ts":{at},"data":{{"positions":[{{"symbol":"PERP_BTC_USDC","position_qty":{position_qty},"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":{seq}}}]}}}}"#
                     ),
                 );
             }
@@ -307,11 +321,12 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         assert_eq!(groups[0].group_id, "600");
         assert_eq!(groups[0].symbol, "BTCUSDC");
         assert_eq!(groups[0].side, OrderSide::Sell);
-        let confirmed =
-            before_ack || (closes_before_report && rest_close.is_none_or(|at| at >= 3100));
+        let confirmed = before_ack
+            || (closes_before_report
+                && (rest_closes.is_empty() || rest_closes.iter().any(|at| *at >= 3100)));
         assert_eq!(
             groups[0].position_closed, confirmed,
-            "REST timestamp {rest_close:?}"
+            "REST timestamps {rest_closes:?}"
         );
         let frame = engine.take_frame(3100.0).expect("native order wake");
         assert!(

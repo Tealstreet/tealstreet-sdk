@@ -1442,7 +1442,7 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
 }
 
 #[test]
-fn orderly_group_row_closed_by_its_root_does_not_prove_a_fill() {
+fn orderly_group_row_closed_by_its_root_requires_a_complete_child_and_flat_side() {
     let mut store = long_store();
     store.venue = "woofi".into();
     let held = Unresolved::new(
@@ -1450,17 +1450,23 @@ fn orderly_group_row_closed_by_its_root_does_not_prove_a_fill() {
         engine::OrderSide::Sell,
         BTreeSet::from(["root".into()]),
     );
-    let mut child = full_stop_at("child", 57_000.0);
+    let mut child = resting_stop("child");
     child.parent_id = Some("root".into());
     child.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Standalone);
     child.status = engine::OrderStatus::Closed;
     child.filled = child.amount / 4.0;
+    child.remaining = child.amount - child.filled;
     store.orders.push(child);
     assert!(held.reconciled(&store).is_none());
 
     store.positions.clear();
     assert!(held.reconciled(&store).is_none());
 
+    store.orders[0].filled = store.orders[0].amount;
+    store.orders[0].remaining = 0.0;
+    assert!(matches!(held.reconciled(&store), Some(Reconciled::Ended)));
+
+    store.orders[0].filled = 0.0;
     store.orders[0].status = engine::OrderStatus::Canceled;
     assert!(matches!(held.reconciled(&store), Some(Reconciled::Ended)));
 }

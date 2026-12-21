@@ -138,6 +138,29 @@ impl StopSideCloseSource {
             Self::Snapshot { issued, .. } => issued > fill.positions_issued,
         }
     }
+
+    fn supersedes(self, previous: Self) -> bool {
+        match (self, previous) {
+            (
+                Self::Stream { revision, at },
+                Self::Stream {
+                    revision: prior,
+                    at: prior_at,
+                },
+            )
+            | (
+                Self::Snapshot {
+                    issued: revision,
+                    at,
+                },
+                Self::Snapshot {
+                    issued: prior,
+                    at: prior_at,
+                },
+            ) => revision >= prior && at >= prior_at && (at == 0) == (prior_at == 0),
+            _ => false,
+        }
+    }
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl SparseStopFill {
@@ -1341,7 +1364,7 @@ impl Orderly {
                     merge_stamp(&mut self.account.position_stamps, id, new);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                let closed: HashSet<_> = cx
+                let mut closed: HashSet<_> = cx
                     .store
                     .positions()
                     .iter()
@@ -1368,6 +1391,13 @@ impl Orderly {
                         let source = StopSideCloseSource::Snapshot { issued, at };
                         cx.store
                             .confirm_stop_group_positions(None, |fill| source.corroborates(fill));
+                        // A subsequent poll can prove the side is still flat without dropping a row.
+                        closed.extend(
+                            self.account
+                                .stop_side_closes
+                                .iter()
+                                .map(|(symbol, side, _)| (symbol.clone(), *side)),
+                        );
                         for (symbol, side) in closed {
                             self.record_stop_side_close(cx, symbol, side, source);
                         }
@@ -1839,6 +1869,9 @@ impl Orderly {
         cx.store
             .confirm_stop_group_positions(Some((&symbol, side)), |fill| source.corroborates(fill));
         let closes = &mut self.account.stop_side_closes;
+        closes.retain(|(prior_symbol, prior_side, prior_source)| {
+            prior_symbol != &symbol || *prior_side != side || !source.supersedes(*prior_source)
+        });
         if closes.len() == 256 {
             closes.pop_front();
         }
