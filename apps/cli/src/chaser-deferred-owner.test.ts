@@ -359,6 +359,29 @@ it.each(['ticker', 'orders'] as const)('drops a queued %s check when its owner r
   }
 });
 
+it('surfaces a pending Phemex cancel refusal before disconnect disposes the account', async () => {
+  const s = await session('phemex');
+  await s.startResting();
+  const cancel = deferred<void>();
+  vi.mocked(s.a.cancelOrders).mockReturnValueOnce(cancel.promise);
+  const emit = vi.spyOn(s.a.emitter, 'emit');
+  s.a.store.apply(nativeFixture(
+    { tickers: [ticker(6)] },
+    s.a.store.markets.map((row) => row.symbol),
+  ));
+  await vi.advanceTimersByTimeAsync(50);
+  expect(s.a.cancelOrders).toHaveBeenCalledTimes(1);
+  const disconnect = createStandalonePlatformAdapter().stopExchange(s.a);
+  expect(s.a.isDisposed).toBe(false);
+  cancel.reject(Object.assign(new Error('Phemex trading is busy'), {
+    kind: 'rateLimited', outcome: 'notSent', causeCode: 'PHEMEX_TRADING_CAPACITY',
+  }));
+  await disconnect;
+  expect(s.a.isDisposed).toBe(true);
+  expect(s.a.cancelOrders).toHaveBeenCalledTimes(1);
+  expect(emit).toHaveBeenCalledWith('warning', expect.stringMatching(/A-order may still be open/));
+});
+
 it.each(['cleanup', 'late-placement'] as const)('fences the multi-ID %s cancel continuation', async (phase) => {
   for (const retire of [false, true]) {
     const s = await session();

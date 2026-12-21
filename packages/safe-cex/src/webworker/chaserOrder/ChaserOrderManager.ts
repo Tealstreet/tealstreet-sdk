@@ -363,7 +363,7 @@ export class ChaserOrderManager {
       for (const orderId of orderIds) {
         if (exchange.isDisposed) break;
         try {
-          await exchange.cancelOrders([{ id: orderId, symbol: instance.options.symbol } as Order]);
+          await this.cancelChaseOrders(instance, [{ id: orderId, symbol: instance.options.symbol } as Order]);
         } catch {
           // already cancelled / filled / never made it — fine
         }
@@ -603,25 +603,27 @@ export class ChaserOrderManager {
             );
             if (ordersToCancel.length > 0) {
               this.log('cancelling orders', instance);
+              const tracksPendingCancel = exchange.name === 'phemex';
+              const cancel = tracksPendingCancel
+                ? Promise.resolve().then(() => this.cancelChaseOrders(instance, ordersToCancel))
+                : this.cancelChaseOrders(instance, ordersToCancel);
+              if (tracksPendingCancel) {
+                instance.repricingCancel = {
+                  ids: ordersToCancel.map((order) => order.id),
+                  succeeded: cancel.then(() => true, () => false),
+                };
+              }
               try {
-                await exchange?.cancelOrders(ordersToCancel);
+                await cancel;
                 if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
               } catch (cancelError: any) {
+                if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
                 if (isPhemexTradingCapacityRefusal(cancelError)) {
-                  // These orders may still rest. Cleanup must not send their refused cancel again.
-                  const refusedIds = new Set(ordersToCancel.map((order) => order.id));
-                  instance.currentOrderIds = instance.currentOrderIds.filter((id) => !refusedIds.has(id));
-                  if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
                   instance.markComplete(cancelError.message);
                   cleanup();
-                  exchange.emitter.emit(
-                    'warning',
-                    `The chase stopped. ${instance.options.symbol} orders ${[...refusedIds].join(', ')} may still be open. Cancel them from your open orders.`,
-                  );
                   await this.cleanupInstance(instance);
                   return;
                 }
-                if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
                 // For Hyperliquid: "already canceled, or filled" is expected when order was filled
                 // before we could cancel it - check fills via REST to confirm
                 const errorMsg = String(cancelError?.message || cancelError || '');
@@ -640,6 +642,8 @@ export class ChaserOrderManager {
                   this.log('failed to cancel orders', instance);
                   throw new Error('Failed to cancel orders');
                 }
+              } finally {
+                instance.repricingCancel = undefined;
               }
             }
 
@@ -948,6 +952,27 @@ export class ChaserOrderManager {
     }
   }
 
+  private async cancelChaseOrders(instance: ChaserOrderInstance, orders: Order[]) {
+    const exchange = instance.exchange;
+    const pending = orders.filter((order) => !instance.capacityRefusedCancelIds.has(order.id));
+    if (!pending.length || exchange.isDisposed) return;
+    try {
+      await exchange.cancelOrders(pending);
+    } catch (error) {
+      if (isPhemexTradingCapacityRefusal(error)) {
+        const ids = pending.map((order) => order.id);
+        for (const id of ids) instance.capacityRefusedCancelIds.add(id);
+        if (!exchange.isDisposed) {
+          exchange.emitter.emit(
+            'warning',
+            `The chase stopped. ${instance.options.symbol} orders ${ids.join(', ')} may still be open. Cancel them from your open orders.`,
+          );
+        }
+      }
+      throw error;
+    }
+  }
+
   async cleanupInstance(instance: ChaserOrderInstance) {
     const exchange = instance.exchange;
     // Claimed on entry: a second, concurrent cleanup finds no ids left to
@@ -980,22 +1005,19 @@ export class ChaserOrderManager {
       // the old filter-then-cancel form would skip it and the user
       // would see an "orphan" resting order after STOP.
       const idsToCancel = [...instance.currentOrderIds];
+      const repricingCancel = instance.repricingCancel;
       instance.currentOrderIds = [];
       try {
         for (const orderId of idsToCancel) {
+          // Let the repricing request record any refusal before checking this snapshot ID.
+          if (repricingCancel?.ids.includes(orderId) && (await repricingCancel.succeeded)) continue;
           if (exchange.isDisposed) break;
           const order =
             exchange.store.orders.find((o) => o.id === orderId) ||
             ({ id: orderId, symbol: instance.options.symbol } as Order);
           try {
-            await exchange.cancelOrders([order]);
-          } catch (error) {
-            if (isPhemexTradingCapacityRefusal(error)) {
-              exchange.emitter.emit(
-                'warning',
-                `The chase could not cancel ${order.symbol} order ${orderId}. It may still be open. Cancel it from your open orders.`,
-              );
-            }
+            await this.cancelChaseOrders(instance, [order]);
+          } catch {
             // already cancelled / filled / never placed — fine
           }
         }
@@ -1074,9 +1096,9 @@ export class ChaserOrderManager {
     return Math.min(instance.options.size, Math.max(0, delta));
   }
 
-  cleanupExchange(exchange: Exchange, reason = 'Exchange disposed while chase was active') {
+  async cleanupExchange(exchange: Exchange, reason = 'Exchange disposed while chase was active') {
     const instances = this._chaserOrderInstances.filter((instance) => instance.exchange === exchange);
-    for (const instance of instances) {
+    await Promise.all(instances.map((instance) => {
       if (!instance.isStopped) {
         instance.markComplete(reason);
         exchange.emitter.emit(
@@ -1084,10 +1106,9 @@ export class ChaserOrderManager {
           `Chaser for ${instance.options.symbol} was stopped because the exchange connection was disposed`,
         );
       }
-      // cleanupInstance detaches and splices synchronously before its first
-      // cancellation await, so callers can dispose the exchange immediately.
-      void this.cleanupInstance(instance);
-    }
+      // Detach and splice synchronously, then let callers await the cancellations.
+      return this.cleanupInstance(instance);
+    }));
   }
 
   /**

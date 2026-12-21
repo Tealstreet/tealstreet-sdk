@@ -327,6 +327,9 @@ background task — list with [`chasers`](#chasers), kill with `kill <id>`.
 | `chase cancel`                       | Stop newest active chaser + cancel rest order |
 | `chase cancel keep`                  | Stop chaser but leave the order in book       |
 
+If Phemex refuses a cancel because trading is busy, the CLI shows the affected
+order IDs. Check Open Orders and cancel any that are still resting.
+
 Source: `ChaseCommand.ts`.
 
 ---

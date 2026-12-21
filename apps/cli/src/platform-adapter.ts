@@ -330,9 +330,11 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
     },
 
     async stopExchange(exchange: ExchangeLike): Promise<void> {
-      chaserOrderManagerInstance.cleanupExchange(exchange as Exchange);
-      if (exchange.dispose) {
-        exchange.dispose();
+      const cleanup = chaserOrderManagerInstance.cleanupExchange(exchange as Exchange);
+      try {
+        if (exchange.name === 'phemex') await cleanup;
+      } finally {
+        exchange.dispose?.();
       }
     },
 

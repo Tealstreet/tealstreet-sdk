@@ -161,6 +161,8 @@ struct State {
     cancels_claimed: Vec<String>,
     /// Orders whose stop cancel the venue refused while the store still had them open.
     cancel_refused: Vec<(String, String, VenueError)>,
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    capacity_refused_cancels: HashSet<String>,
     outcome_told: bool,
     /// A stop cancel ended without proof the order is gone.
     order_may_be_open: bool,
@@ -184,6 +186,9 @@ pub struct Chase {
     pub end_watch: Scope,
     /// Wakes the supervisor: a change arrived or the chase stopped.
     pub wake: Notify,
+    /// Serialize Phemex cancellation admission so cleanup sees a pending cancel's refusal.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub phemex_cancel_lock: tokio::sync::Mutex<()>,
     pub dirty: Cell<Dirty>,
     /// A feed rejoin lost fill events; reconcile before the next replacement.
     pub needs_reconcile: Cell<bool>,
@@ -244,6 +249,8 @@ impl Chase {
             tickers_seen: Cell::new(0),
             placing: Cell::new(false),
             placing_ended: Notify::new(),
+            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            phemex_cancel_lock: tokio::sync::Mutex::new(()),
             placements: Cell::new(0),
             state: RefCell::new(State {
                 remaining: options.size,
@@ -398,6 +405,18 @@ impl Chase {
                 .cancel_refused
                 .push((order_id.to_owned(), symbol.to_owned(), error));
         }
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn record_capacity_refused_cancel(&self, id: &str) -> bool {
+        let mut state = self.state.borrow_mut();
+        state.current.retain(|current| current != id);
+        state.capacity_refused_cancels.insert(id.to_owned())
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn capacity_refused_cancel(&self, id: &str) -> bool {
+        self.state.borrow().capacity_refused_cancels.contains(id)
     }
 
     pub fn note_outcome_told(&self) {

@@ -53,7 +53,8 @@ The 32-job trading cap refuses new writes before any position-mode read or mutat
 It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this
 placement refusal. Once a slot frees, a new explicit request can proceed.
 If a repricing cancel hits the cap, the chaser stops and warns that the refused
-orders may still be open. Cleanup does not send those cancels again.
+orders may still be open. Each leg records its refusal as soon as it answers.
+Cleanup waits for an in-flight Phemex cancel before checking which IDs to send.
 DELEGATED receipts preserve the classification on a proven whole-command refusal.
 The Rust chaser's capacity handling links into the Phemex WASM family.
 

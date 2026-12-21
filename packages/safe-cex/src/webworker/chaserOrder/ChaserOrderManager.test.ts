@@ -453,6 +453,45 @@ describe('ChaserOrderManager', () => {
     expect(exchange.emitter.emit).toHaveBeenCalledWith('warning', expect.stringMatching(/still be open/i));
   });
 
+  it.each(['stop', 'teardown'] as const)('does not resend a Phemex split cancel during %s', async (exit) => {
+    const { emit, exchange, order, store } = createMockExchange();
+    Object.assign(exchange, { name: 'phemex' });
+    const second = createOrder('order-2', 100);
+    store.orders.push(second);
+    vi.mocked(exchange.placeOrder).mockReset().mockResolvedValue(['order-1', 'order-2']);
+    const repricing = Promise.withResolvers<void>();
+    const cleanupCancel = Promise.withResolvers<void>();
+    vi.mocked(exchange.cancelOrders).mockReturnValueOnce(repricing.promise).mockReturnValueOnce(cleanupCancel.promise);
+    const manager = new ChaserOrderManager();
+    const instance = new ChaserOrderInstance(exchange, {
+      symbol: 'BTCUSDT', size: 2, side: OrderSide.Buy, maxAttempts: 10, reduceOnly: false, delay: 5000,
+    });
+    manager.add(instance);
+    await vi.advanceTimersByTimeAsync(1000);
+    await emit('update', store);
+    Object.assign(store.tickersBySymbol.BTCUSDT, { bid: 101, ask: 102 });
+    store.updateIds.orders += 1;
+    const update = emit('update', store);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([order, second]);
+
+    const teardown = exit === 'teardown' ? manager.cleanupExchange(exchange) : undefined;
+    if (exit === 'stop') manager.remove(instance.id);
+    repricing.reject(Object.assign(new Error('Phemex trading is busy'), {
+      kind: 'rateLimited', outcome: 'notSent', causeCode: 'PHEMEX_TRADING_CAPACITY',
+    }));
+    await update;
+    cleanupCancel.resolve();
+    await vi.advanceTimersByTimeAsync(1000);
+    await teardown;
+
+    expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([order, second]);
+    expect(exchange.placeOrder).toHaveBeenCalledTimes(1);
+    expect(exchange.emitter.emit).toHaveBeenCalledWith(
+      'warning', expect.stringMatching(/order-1, order-2 may still be open/),
+    );
+  });
+
   it('rate-limits the follow-up check queued during an in-flight order update', async () => {
     const { emit, exchange, store } = createMockExchange();
     const manager = new ChaserOrderManager();

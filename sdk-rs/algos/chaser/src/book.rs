@@ -797,9 +797,31 @@ impl ChaserBook {
     /// The refusal of each cancel command that failed, with its ids. A row the store
     /// lost (a stale snapshot, a reconnect) may still rest, so it goes in its own command
     /// and cannot get the listed ones refused: by symbol where the venue plans that, else by id.
-    async fn cancel(&self, symbol: &str, ids: &[String]) -> Vec<(Vec<String>, VenueError)> {
+    async fn cancel(
+        &self,
+        chase: &Chase,
+        symbol: &str,
+        ids: &[String],
+    ) -> Vec<(Vec<String>, VenueError)> {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+        let phemex = self.store().venue == "phemex";
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+        let _cancel_guard = if phemex {
+            Some(chase.phemex_cancel_lock.lock().await)
+        } else {
+            None
+        };
+        #[cfg(not(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity")))]
+        let _ = chase;
         let (listed, lost): (Vec<String>, Vec<String>) = ids
             .iter()
+            .filter(|_id| {
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+                if phemex {
+                    return !chase.capacity_refused_cancel(_id) && !self.known_closed(chase, _id);
+                }
+                true
+            })
             .cloned()
             .partition(|id| self.store().order(id).is_some());
         let capabilities = self.cx.port.capabilities();
@@ -839,14 +861,26 @@ impl ChaserBook {
                     .outcome(Outcome::Unknown))
                 });
             if let Err(error) = answer {
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+                if phemex_capacity_refusal(&error) {
+                    // Record this leg before awaiting the other leg of a split cancel.
+                    let newly_refused: Vec<_> = ids
+                        .iter()
+                        .filter(|id| chase.record_capacity_refused_cancel(id))
+                        .cloned()
+                        .collect();
+                    if self.cancel_failed(chase, symbol, &newly_refused, &error) {
+                        chase.note_order_may_be_open();
+                    }
+                }
                 refusals.push((ids, error));
             }
         }
         refusals
     }
 
-    async fn cancel_one(&self, symbol: &str, id: &str) -> Result<(), VenueError> {
-        match self.cancel(symbol, &[id.to_owned()]).await.pop() {
+    async fn cancel_one(&self, chase: &Chase, symbol: &str, id: &str) -> Result<(), VenueError> {
+        match self.cancel(chase, symbol, &[id.to_owned()]).await.pop() {
             Some((_, error)) => Err(error),
             None => Ok(()),
         }
@@ -1209,26 +1243,16 @@ impl ChaserBook {
         }));
         if !to_cancel.is_empty() {
             self.log(chase, "cancelling orders");
-            let refusals = self.cancel(&chase.options.symbol, &to_cancel).await;
+            let refusals = self.cancel(chase, &chase.options.symbol, &to_cancel).await;
             #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            if refusals
+                .iter()
+                .any(|(_, error)| phemex_capacity_refusal(error))
             {
-                let mut capacity_refused = false;
-                for (ids, error) in &refusals {
-                    if phemex_capacity_refusal(error) {
-                        capacity_refused = true;
-                        for id in ids {
-                            // Keep the refusal for completion and remove its ID from cleanup.
-                            chase.note_cancel_refused(id, &chase.options.symbol, error.clone());
-                            chase.drop_current(id);
-                        }
-                    }
+                if !chase.is_stopped() {
+                    chase.mark_complete("Phemex was too busy to cancel the chase orders");
                 }
-                if capacity_refused {
-                    if !chase.is_stopped() {
-                        chase.mark_complete("Phemex was too busy to cancel the chase orders");
-                    }
-                    return Ok(());
-                }
+                return Ok(());
             }
             for (ids, error) in refusals {
                 if stop_twap_unknown_cancel(chase, &error) {
@@ -1771,10 +1795,14 @@ impl ChaserBook {
         for id in chase.take_current() {
             if !self.known_closed(&chase, &id) {
                 let symbol = self.order_symbol(&chase, &id);
-                if let Err(error) = self.cancel_one(&symbol, &id).await
-                    && self.cancel_failed(&chase, &symbol, std::slice::from_ref(&id), &error)
-                {
-                    chase.note_order_may_be_open();
+                if let Err(error) = self.cancel_one(&chase, &symbol, &id).await {
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+                    if phemex_capacity_refusal(&error) {
+                        continue;
+                    }
+                    if self.cancel_failed(&chase, &symbol, std::slice::from_ref(&id), &error) {
+                        chase.note_order_may_be_open();
+                    }
                 }
             }
         }
@@ -1829,7 +1857,7 @@ impl ChaserBook {
                 }
                 break;
             }
-            let error = match self.cancel_one(&symbol, id).await {
+            let error = match self.cancel_one(chase, &symbol, id).await {
                 Ok(_) => {
                     if retrying {
                         ended = self.tell_retried_end(chase, &symbol, id, None).await;
@@ -1838,6 +1866,10 @@ impl ChaserBook {
                 }
                 Err(error) => error,
             };
+            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            if phemex_capacity_refusal(&error) {
+                break;
+            }
             if stop_twap_unknown_cancel(chase, &error) {
                 break;
             }
