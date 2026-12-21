@@ -139,3 +139,16 @@ clamps to the floor. An add that fits its max loss at the floor, but whose
 floor lies past the liquidation buffer, answers `liquidation` and is not sized
 down. An add too large for its max loss at the floor is a `noFit` first and is
 capped as usual.
+
+### Auto SL resize amounts
+
+`host::maintainer::placement_amount_of` converts a sized stop's native target back to the amount
+its amend sends. On KuCoin Futures that amount is the replacement's total contracts, so the
+order's filled contracts (`filled / contract_size`, as the venue's replacement subtracts them) are
+added back. A stop with fills and no known multiplier refuses the resize (TEAL-866). The web's
+`placementAmountOf` can still convert there from `filledInPlacementUnits`, which the crate's
+`Order` does not carry. Every other venue scales by the row's own native ratio.
+
+KuCoin auto stops are Whole today, so the maintainer never computes this amount for KuCoin. If
+they become Sized, the venue's protective preflight still refuses to replace a partly filled stop
+before cancelling it; this keeps the amount right for the stops it does replace.

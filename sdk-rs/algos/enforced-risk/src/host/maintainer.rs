@@ -1091,15 +1091,32 @@ pub fn side_ownership_pending(
     wait
 }
 
+/// TS: kucoinFilledContracts. Converted as KuCoin's own replacement converts them.
+fn kucoin_filled_contracts(view: &StoreView<'_>, order: &Order) -> Option<f64> {
+    if order.filled == 0.0 {
+        return Some(0.0);
+    }
+    let multiplier = view.market?.contract_size?;
+    if !multiplier.is_finite() || multiplier <= 0.0 {
+        return None;
+    }
+    let filled = order.filled / multiplier;
+    (filled.is_finite() && filled >= 0.0).then_some(filled)
+}
+
 /// TS: placementAmountOf. `nativeSize` in the order's own amount unit.
 // ports JS `!(a > b)`, which NaN satisfies
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
-pub fn placement_amount_of(
-    order: &Order,
-    remaining_native: Option<f64>,
-    native_size: f64,
-) -> Option<f64> {
-    let current_native = remaining_native.unwrap_or(order.remaining);
+pub fn placement_amount_of(view: &StoreView<'_>, order: &Order, native_size: f64) -> Option<f64> {
+    if !native_size.is_finite() || native_size < 0.0 {
+        return None;
+    }
+    if view.exchange_name == "kucoin" {
+        // KuCoin Futures stores base amounts but its replacement takes a total in contracts (TEAL-866).
+        let total = native_size + kucoin_filled_contracts(view, order)?;
+        return total.is_finite().then_some(total);
+    }
+    let current_native = (view.remaining_native)(order).unwrap_or(order.remaining);
     if !(current_native > 0.0) || !(order.remaining > 0.0) {
         return None;
     }
@@ -2054,9 +2071,7 @@ impl SidePass {
         if sized > 0.0 && !is_full_stop(&kept) {
             let current = view.remaining_of(&kept);
             if (current - sized).abs() > 1e-12 {
-                let Some(amount) =
-                    placement_amount_of(&kept, (view.remaining_native)(&kept), sized)
-                else {
+                let Some(amount) = placement_amount_of(&view, &kept, sized) else {
                     return Err(PassError::Move(messages::auto_size_conversion().into()));
                 };
                 if places_before_cancel(view.exchange_name) {
