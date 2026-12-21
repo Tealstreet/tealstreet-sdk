@@ -604,6 +604,13 @@ fn reject(cx: &mut Cx<'_, Pending>, preflight: &Preflight, error: VenueError) {
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(safe_cex_engine::Outcome::NotSent)
 }
+
+fn trading_capacity_refusal() -> VenueError {
+    not_sent("Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.")
+        .kind(ErrorKind::RateLimited)
+        .cause_code(safe_cex_engine::error::ErrorCause::PhemexTradingCapacity)
+}
+
 fn query(pairs: Vec<(&str, String)>) -> String {
     pairs
         .into_iter()
@@ -1793,7 +1800,9 @@ impl PhemexPerpetuals {
         resume: Option<Preflight>,
         tried: Vec<String>,
     ) -> Option<Command> {
-        let command = if !self.options.public_data_only
+        let trading_full = self.trading.jobs.len() >= 32;
+        let command = if !trading_full
+            && !self.options.public_data_only
             && !cx.frame_fed()
             && self.credentials.is_some()
             && let Some(symbol) = self.unread_symbol(cx, &command, &tried)
@@ -1995,8 +2004,8 @@ impl PhemexPerpetuals {
             .as_ref()
             .map(|(selection, identity)| selection.credential(identity.credential.clone()));
         if credential.is_none() {
-            let error = if self.trading.jobs.len() >= 32 {
-                not_sent("Phemex too many active trading commands")
+            let error = if trading_full {
+                trading_capacity_refusal()
             } else {
                 not_sent("Phemex private credentials are required").kind(ErrorKind::AuthInvalid)
             };
@@ -2026,12 +2035,8 @@ impl PhemexPerpetuals {
                 preflight
             }
         };
-        if self.trading.jobs.len() >= 32 {
-            reject(
-                cx,
-                &preflight,
-                not_sent("Phemex too many active trading commands"),
-            );
+        if trading_full {
+            reject(cx, &preflight, trading_capacity_refusal());
             return None;
         }
         if self.options.public_data_only || self.credentials.is_none() {
@@ -3390,8 +3395,153 @@ impl PhemexPerpetuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use safe_cex_engine::model::Market;
+    use safe_cex_engine::request_context::HttpAction;
     use safe_cex_engine::signing::{Identities, Identity, KeyRef};
-    use safe_cex_engine::{Action, CredentialSlot, Event, Notice, SocketId, TimerId, Venue};
+    use safe_cex_engine::{
+        Action, CredentialSlot, Event, Notice, Outcome, SocketId, TimerId, Venue,
+    };
+
+    fn assert_full_trading_table_refuses_placement(symbol: &str) {
+        let primary = Identity::new(KeyRef("fixture".into()), Some(KeyRef("signing".into())));
+        let mut venue = PhemexPerpetuals::new(crate::Options {
+            credentials: Some(primary.clone()),
+            ..Default::default()
+        });
+        venue
+            .account
+            .apply_settings("BTCUSDT", None, None, None, Some(PositionMode::Oneway));
+        let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+        engine
+            .set_identities(Identities {
+                primary: Some(primary),
+                secondary: None,
+            })
+            .unwrap();
+        engine.store_mut().set_markets(
+            ["BTC", "ETH"]
+                .map(|base| {
+                    serde_json::from_value::<Market>(serde_json::json!({
+                        "id": format!("{base}/USDT:USDT"),
+                        "symbol": format!("{base}USDT"),
+                        "base": base,
+                        "quote": "USDT",
+                        "active": true,
+                        "precision": {"price": 0.1, "amount": 0.001},
+                        "limits": {"amount": {"min": 0.001, "max": 1.0}, "leverage": {"min": 1.0, "max": 100.0}}
+                    }))
+                    .unwrap()
+                })
+                .into(),
+        );
+        let placement = |command, symbol, client_order| {
+            Command::PlaceOrders {
+            command,
+            orders: vec![
+                serde_json::from_value(serde_json::json!({
+                    "symbol": symbol, "type": "limit", "side": "buy",
+                    "amount": 0.01, "price": 69000.0, "clientOrderId": format!("fixture-{client_order}")
+                }))
+                .unwrap(),
+            ],
+        }
+        };
+        let mut held = Vec::new();
+        for id in 1..=32 {
+            engine.handle(1000., Event::Command(placement(id, "BTCUSDT", id)));
+            engine.prepare_dispatch(1000.);
+            let preparations: Vec<_> = engine
+                .drain_actions()
+                .filter_map(|action| match action {
+                    Action::ManagedHttp(action) => match *action {
+                        HttpAction::Prepare {
+                            preparation,
+                            request,
+                            ..
+                        } if request.url.contains("/g-orders/create") => Some(preparation),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(preparations.len(), 1);
+            held.extend(preparations);
+        }
+
+        engine.handle(1001., Event::Command(placement(33, symbol, 33)));
+        engine.prepare_dispatch(1001.);
+        let actions: Vec<_> = engine.drain_actions().collect();
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Http(_) | Action::ManagedHttp(_) | Action::SetTimer { .. }
+            )),
+            "a refused placement must emit no HTTP or retry timer"
+        );
+        assert_eq!(engine.venue().trading.jobs.len(), 32);
+        let terminal: Vec<_> = actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    Action::Notice(
+                        Notice::CommandDone { command: 33, .. }
+                            | Notice::CommandFailed { command: 33, .. }
+                    )
+                )
+            })
+            .collect();
+        let [Action::Notice(Notice::CommandFailed { error, .. })] = terminal.as_slice() else {
+            panic!("expected one terminal refusal, got {terminal:?}");
+        };
+        assert_eq!(error.kind, Some(ErrorKind::RateLimited));
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert_eq!(
+            error.cause_code,
+            Some(safe_cex_engine::error::ErrorCause::PhemexTradingCapacity)
+        );
+        assert_eq!(
+            error.message,
+            "Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly."
+        );
+
+        engine.http_preparation_failed(
+            1002.,
+            held[0],
+            safe_cex_engine::request_context::Error::Invalid,
+            VenueError::new("Fixture route refused before sending"),
+        );
+        engine.prepare_dispatch(1002.);
+        assert_eq!(engine.venue().trading.jobs.len(), 31);
+        let after_release: Vec<_> = engine.drain_actions().collect();
+        assert!(!after_release.iter().any(|action| matches!(action,
+            Action::ManagedHttp(action) if matches!(action.as_ref(),
+                HttpAction::Prepare { request, .. } if engine.http_command_owner(request.id) == Some(33))
+        )));
+
+        engine.handle(1003., Event::Command(placement(34, symbol, 33)));
+        engine.prepare_dispatch(1003.);
+        let path = if symbol == "BTCUSDT" {
+            "/g-orders/create"
+        } else {
+            "/g-accounts/accountPositions"
+        };
+        let retry_actions: Vec<_> = engine.drain_actions().collect();
+        assert!(retry_actions.iter().any(|action| matches!(action,
+            Action::ManagedHttp(action) if matches!(action.as_ref(),
+                HttpAction::Prepare { request, .. } if request.url.contains(path) && engine.http_command_owner(request.id) == Some(34))
+        )));
+    }
+
+    #[test]
+    fn full_trading_table_refuses_placement_without_dispatch() {
+        assert_full_trading_table_refuses_placement("BTCUSDT");
+    }
+
+    #[test]
+    fn full_trading_table_refuses_placement_before_position_mode_read() {
+        assert_full_trading_table_refuses_placement("ETHUSDT");
+    }
 
     // Fault injection only: a real admitted Plan whose venue-local slot was lost.
     // No test-only hook is exposed to production or integration consumers.

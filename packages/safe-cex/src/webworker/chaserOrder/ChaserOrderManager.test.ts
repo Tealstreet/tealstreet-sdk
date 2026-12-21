@@ -1415,6 +1415,23 @@ describe('ChaserOrderManager lost placement', () => {
   const venueError = (message: string, kind: string, outcome: string) =>
     Object.assign(new Error(message), { kind, outcome });
 
+  it('stops on a Phemex trading cap refusal without retrying placement', async () => {
+    const { exchange } = withLostResponse();
+    const message = 'Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.';
+    const refusal = Object.assign(venueError(message, 'rateLimited', 'notSent'), {
+      causeCode: 'PHEMEX_TRADING_CAPACITY',
+    });
+    exchange.placeOrder = vi.fn().mockRejectedValueOnce(refusal).mockResolvedValueOnce(['order-1']);
+
+    const instance = startChase(exchange);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(exchange.placeOrder).toHaveBeenCalledTimes(1);
+    expect(exchange.findOrderByClientOrderId).not.toHaveBeenCalled();
+    expect(instance.isStopped).toBe(true);
+    expect(exchange.emitter.emit).toHaveBeenCalledWith('warning', message);
+  });
+
   it('a reduce-only refused for position ends the chase on its first placement, saying so once', async () => {
     const { exchange } = withLostResponse();
     exchange.placeOrder = vi

@@ -57,6 +57,10 @@ Sentry at error level whenever ingestion piled reads up behind a stalled page. A
 while the venue still holds it answers the same way; a live duplicate is refused earlier by the
 engine (`COMMAND_DUPLICATE`).
 
+The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
+It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. The caller can try again
+after a slot frees. The SDK does not queue the refused order, and a chaser stops on that placement refusal.
+
 A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
 failure, and live (2026-12-16) `6012 invalid login token` answered a wrong key, a wrong secret AND an

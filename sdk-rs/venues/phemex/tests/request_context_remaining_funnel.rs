@@ -1182,8 +1182,8 @@ fn unsupported_trading_keeps_native_thirty_two_job_precedence() {
     assert_refusal(
         &output,
         950,
-        "Phemex too many active trading commands",
-        None,
+        "Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.",
+        Some(ErrorKind::RateLimited),
     );
 }
 #[test]

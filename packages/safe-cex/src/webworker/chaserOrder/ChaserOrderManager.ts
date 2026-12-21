@@ -1,6 +1,7 @@
 import type { Exchange } from '../../exchanges/base';
 
 import { sleep } from '@tealstreet/sleep/src/sleep';
+import { isErrorReported, isPhemexTradingCapacityRefusal } from '../../commandOutcome';
 import {
   Order,
   OrderFillEvent,
@@ -292,6 +293,15 @@ export class ChaserOrderManager {
       this.log(`placeOrder returned: ${JSON.stringify(orderIds)}`, instance);
     } catch (e) {
       if (exchange.isDisposed) return [];
+      if (isPhemexTradingCapacityRefusal(e)) {
+        if (!instance.isStopped) {
+          if (!isErrorReported(e)) exchange.emitter.emit('warning', e.message);
+          instance.markComplete(e.message);
+          this.checkAndMarkIfComplete(instance);
+          void this.cleanupInstance(instance);
+        }
+        return [];
+      }
       placementError = e;
       diagnosticConsole.error(e);
       this.log(`placeOrder exception: ${e}`, instance);

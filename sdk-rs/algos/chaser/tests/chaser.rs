@@ -10,7 +10,7 @@ use safe_cex_chaser::{
     ChaserFactory, MAX_CHASES_PER_ACCOUNT, Progress, UNCONFIRMED_ORDER_STOP_REASON,
 };
 use safe_cex_engine::engine::{Command, CommandId, Fill};
-use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::{
     Limits, Market, MinMax, Order, OrderSide, OrderStatus, OrderType, Position, PositionSide,
     Precision, Ticker,
@@ -978,6 +978,31 @@ async fn a_binance_post_only_cross_retries_to_its_bound() {
         assert_eq!(tries.get(), 19);
         assert_eq!(port.errors().len(), 1, "{:?}", port.errors());
         assert!(port.errors()[0].contains("after 20 tries"), "{:?}", port.errors());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_phemex_trading_table_stops_placement_without_retry() {
+    local(async {
+        let port = FakePort::new("phemex");
+        let message = "Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.";
+        let tries = refuse_placements(
+            &port,
+            VenueError::new(message)
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        let _chase = start(&port, BUY_ONE);
+        settle(30_000).await;
+        assert_eq!(tries.get(), 1);
+        assert_eq!(port.completes().len(), 1);
+        assert!(port.errors().is_empty());
+        assert_eq!(
+            warnings(&port),
+            [format!(r#""Chaser for BTCUSDT stopped: {message}""#)]
+        );
     })
     .await;
 }

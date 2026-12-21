@@ -5,7 +5,7 @@ use std::rc::Rc;
 use safe_cex_algos::executor::Instant;
 use safe_cex_algos::{AlgoCx, AlgoStore, Change};
 use safe_cex_engine::engine::{Command, Query};
-use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::{
     CancelOrderRef, Order, OrderSide, OrderStatus, PlaceOrderOpts, RejectReason,
 };
@@ -202,6 +202,9 @@ fn post_only_reject(order: &Order) -> bool {
 }
 
 fn cancel_retryable(error: &VenueError) -> bool {
+    if error.cause_code == Some(ErrorCause::PhemexTradingCapacity) {
+        return false;
+    }
     matches!(
         error.kind,
         Some(
@@ -1544,6 +1547,19 @@ impl ChaserBook {
             chase.set_placement_unknown(lost || placed.as_ref().is_err_and(has_unknown_outcome));
             if let Err(error) = &placed {
                 last_refusal = Some(error.message.clone());
+                if error.cause_code == Some(ErrorCause::PhemexTradingCapacity)
+                    && error.outcome == Some(Outcome::NotSent)
+                    && ids.is_empty()
+                    && !lost
+                {
+                    self.warn(&format!(
+                        "Chaser for {} stopped: {}",
+                        chase.options.symbol, error.message
+                    ));
+                    chase.mark_complete(&error.message);
+                    self.check_and_mark_if_complete(chase);
+                    return Vec::new();
+                }
                 if let Some((reason, refused)) = settled_refusal(error)
                     && ids.is_empty()
                     && !lost
