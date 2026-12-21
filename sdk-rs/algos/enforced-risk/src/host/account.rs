@@ -96,6 +96,8 @@ impl PolicyRecord {
 #[derive(Default)]
 pub struct RiskSession {
     state: Option<AutoStopState>,
+    /// The signed-in owner the memory belongs to.
+    owner: Option<String>,
 }
 
 /// The page's one reader of the server's ownership record, which the host runs for every engine
@@ -125,14 +127,22 @@ impl RiskSession {
     /// the page's reader as the host runs it (TS setAutoStopOwnedReader's reader).
     fn state(
         &mut self,
+        owner: Option<&str>,
         policy: &PolicyRecord,
         reader: Option<&OwnershipReader>,
     ) -> &mut AutoStopState {
+        let started = self.state.is_some();
+        let owner_changed = self.owner.as_deref() != owner;
+        self.owner = owner.map(str::to_owned);
         let state = self.state.get_or_insert_with(|| {
             let mut state = policy.state();
             state.set_auto_stop_owned_reader(true);
             state
         });
+        // TS forgetAutoStopState: a user change forgets the page's memory (account names repeat)
+        if started && owner_changed {
+            state.forget_own_auto_stops();
+        }
         state.mode = with_enforced_risk_defaults(&policy.mode);
         state.set_stored_owned(&policy.owned);
         state.set_frozen_max_loss(&policy.frozen);
@@ -190,6 +200,9 @@ pub struct OpeningRequest {
     /// The page's ownership reader as the host runs it; absent, it has never read.
     #[serde(default)]
     pub ownership_reader: Option<OwnershipReader>,
+    /// The signed-in owner: a change forgets the session's memory, as the web's user change does.
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 /// What [`decide_opening`] answers, tagged by `kind`.
@@ -251,6 +264,9 @@ pub struct AutoStopRequest {
     /// As [`OpeningRequest::ownership_reader`].
     #[serde(default)]
     pub ownership_reader: Option<OwnershipReader>,
+    /// As [`OpeningRequest::owner`].
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 /// A stop row's terms while an amend of it may or may not have landed: the farthest trigger, the
@@ -541,7 +557,11 @@ pub fn decide_opening(
     request: &OpeningRequest,
 ) -> OpeningAnswer {
     let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
-    let state = &*session.state(&request.policy, request.ownership_reader.as_ref());
+    let state = &*session.state(
+        request.owner.as_deref(),
+        &request.policy,
+        request.ownership_reader.as_ref(),
+    );
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return OpeningAnswer::NoMarket;
     };
@@ -641,7 +661,11 @@ pub fn plan_auto_stop(
     // on the host's book
     let venue_rows = store;
     let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
-    let state = session.state(&request.policy, request.ownership_reader.as_ref());
+    let state = session.state(
+        request.owner.as_deref(),
+        &request.policy,
+        request.ownership_reader.as_ref(),
+    );
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return AutoStopAnswer::NoMarket;
     };

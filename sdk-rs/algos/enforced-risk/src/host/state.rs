@@ -1361,6 +1361,11 @@ impl AutoStopState {
         ))
     }
 
+    /// Whether any own attached leg's trigger is remembered (the page memory a user change forgets).
+    pub fn remembers_own_leg_triggers(&self) -> bool {
+        !self.own_leg_triggers.is_empty()
+    }
+
     /// TS: forgetOwnAutoStops. Page memory only: the synced record belongs to the settings.
     pub fn forget_own_auto_stops(&mut self) {
         self.page = AutoStopOwned::default();

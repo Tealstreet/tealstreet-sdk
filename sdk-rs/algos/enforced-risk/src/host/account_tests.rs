@@ -140,6 +140,7 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         reservations: None,
         in_progress_orders: Vec::new(),
         ownership_reader: None,
+        owner: None,
     }
 }
 
@@ -1126,6 +1127,42 @@ fn a_session_remembers_an_own_entrys_stop_trigger_across_calls() {
     ))
     .unwrap();
     assert!(!sends(&wire), "{wire}");
+}
+
+#[test]
+fn a_user_change_forgets_the_sessions_memory() {
+    let mut held = store(Some(long(0.1)));
+    let mut entry = engine::CancelOrderRef {
+        id: "entry".into(),
+        symbol: SYMBOL.into(),
+    }
+    .limit_stand_in();
+    entry.side = engine::OrderSide::Buy;
+    entry.price = 59_900.0;
+    entry.amount = 0.01;
+    entry.remaining = 0.01;
+    let mut leg = entry.clone();
+    leg.id = "entry__stop_loss".into();
+    leg.parent_id = Some("entry".into());
+    leg.kind = engine::OrderType::StopLoss;
+    leg.side = engine::OrderSide::Sell;
+    leg.price = 59_800.0;
+    held.orders = vec![entry, leg];
+    let mut policy = enforced(true);
+    policy.owned = json!({ "fresh": true, "entries": { "main": { "entry": NOW - 60_000.0 } } });
+    let mut session = RiskSession::default();
+    let mut plan = auto_stop(policy);
+    plan.owner = Some("a".into());
+    plan_auto_stop(&mut session, &held, &StoreExtras::default(), &plan);
+    assert!(session.state.as_ref().unwrap().remembers_own_leg_triggers());
+
+    // another user signs in on the same page: account names repeat across logins
+    plan.owner = Some("b".into());
+    plan.policy.owned = json!({ "fresh": true });
+    plan.now = NOW + 1_000.0;
+    held.orders.clear();
+    plan_auto_stop(&mut session, &held, &StoreExtras::default(), &plan);
+    assert!(!session.state.as_ref().unwrap().remembers_own_leg_triggers());
 }
 
 #[test]
