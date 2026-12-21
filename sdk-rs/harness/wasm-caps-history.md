@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-21 — #4421 raises WEEX after the owner-lifetime reset
+
+`e692afd` resets Auto SL's session on a change of the owner's lifetime. Run
+[50925418237](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50925418237) at `e692afd`
+passed every other family and both combined consumers jobs. WEEX failed its byte ceiling by 75 B;
+the size is the web module its `Rust / wasm family` job reported. Rule 17 adds the 10,240 B reserve
+and rounds up to a KiB. Other caps are unchanged.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| weex | 2946123 | 2946048 | 2957312 |
+
 ## 2026-12-21 — #4421 raises Bybit and Bitget after the module-wide session
 
 `06e1dda` keeps Auto SL's session once per wasm module and `22eca85` resets it on a change of

@@ -896,7 +896,7 @@ export type EnforcedRiskAutoStopRequest = {
  * The page's one reader of the server's `trade.enforcedRiskAutoStopOwned` (the web's `readServerRecord`), which the
  * host runs and passes to every engine alike: when its latest successful read began, when it last tried (epoch ms,
  * absent when never), whether a read is out, and every successful read's record merged (absent while none is stored).
- * Reset it when the signed-in owner changes. `policy.owned` stays the settings' record; the engine merges the read over
+ * Reset it when `ownerLifetime` changes. `policy.owned` stays the settings' record; the engine merges the read over
  * it.
  */
 export type EnforcedRiskOwnershipReader = {
