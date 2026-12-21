@@ -100,6 +100,11 @@ struct Upgraded {
 
 /// A COSIGNED account with a running TWAP, upgraded in place to DELEGATED by socket 7.
 fn upgraded(registry: &Registry) -> Upgraded {
+    upgraded_with(registry, false)
+}
+
+/// `upgraded`, with a resident Auto SL maintainer listening for departures when asked.
+fn upgraded_with(registry: &Registry, resident_auto_stop: bool) -> Upgraded {
     let request = init(false);
     let link = SignerLink::new(7, Arc::new(|_| true));
     let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
@@ -134,6 +139,7 @@ fn upgraded(registry: &Registry) -> Upgraded {
         .clone();
     let inner = Arc::get_mut(&mut account).unwrap();
     inner.public_only = false;
+    inner.resident_auto_stop = resident_auto_stop;
     inner.signing = AccountSigner::new(Some(remote.provider), identities, Some(link.clone()), None);
     testing::bind_identity(&mut account, &request);
     testing::register(registry, &account);
@@ -1558,6 +1564,113 @@ async fn interleaved_standing_down_joins_both_stand_down() {
                 !writes_auto_stop(&f.account),
                 "both joiners said they stand down"
             );
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+fn maintaining_holds(account: &Account) -> u64 {
+    account.holders.lock().unwrap().maintaining_holds
+}
+
+fn stands_down(account: &Account, socket: u64) -> bool {
+    account
+        .holders
+        .lock()
+        .unwrap()
+        .auto_stop_stands_down
+        .contains(&(socket, account.name.clone()))
+}
+
+// TEAL-838: the resident's count of maintaining holds rises for a hold that maintains and for
+// a held socket that stops standing down, and never for a hold that stands down.
+#[tokio::test]
+async fn the_maintaining_count_follows_holds_and_flips() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let name = f.account.name.clone();
+            let (out, _seen) = capture();
+            let start = maintaining_holds(&f.account);
+            f.account
+                .note_auto_stop_stand_down(40, &name, Some(true), Delegated);
+            assert_eq!(
+                f.account
+                    .hold_registration(40, out.clone(), None, &name, Delegated),
+                HoldOutcome::Held
+            );
+            assert_eq!(maintaining_holds(&f.account), start, "it stands down");
+            f.account
+                .note_auto_stop_stand_down(41, &name, None, Delegated);
+            assert_eq!(
+                f.account
+                    .hold_registration(41, out.clone(), None, &name, Delegated),
+                HoldOutcome::Held
+            );
+            assert_eq!(maintaining_holds(&f.account), start + 1, "it maintains");
+            // socket 40 re-inits without the flag, with no new hold (a link-less re-init)
+            f.account
+                .note_auto_stop_stand_down(40, &name, Some(false), Delegated);
+            assert_eq!(
+                maintaining_holds(&f.account),
+                start + 2,
+                "the flip counts before the socket can leave unseen"
+            );
+            assert!(writes_auto_stop(&f.account));
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// TEAL-838: a hold refused after its note leaves the socket counted as it was: a refused
+// stand-down re-init does not stop a maintaining hold from counting as a writer, and a refused
+// join leaves no entry behind.
+#[tokio::test]
+async fn a_refused_hold_restores_the_stand_down_note() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let name = f.account.name.clone();
+            let (out, _seen) = capture();
+            f.account
+                .note_auto_stop_stand_down(7, &name, None, Delegated);
+            assert!(writes_auto_stop(&f.account), "socket 7 maintains");
+            registry.dispose(&f.account, Disposal::PageDisposed);
+            for socket in [7, 50] {
+                let stood_down =
+                    f.account
+                        .note_auto_stop_stand_down(socket, &name, Some(true), Delegated);
+                assert_ne!(
+                    f.account
+                        .hold_registration(socket, out.clone(), None, &name, Delegated),
+                    HoldOutcome::Held,
+                    "a disposed account refuses"
+                );
+                f.account
+                    .restore_auto_stop_stand_down(socket, &name, stood_down);
+                assert!(!stands_down(&f.account, socket));
+            }
+        })
+        .await;
+}
+
+// TEAL-838: a socket leaving an account with a resident maintainer wakes it, so its takeover
+// settle starts at once.
+#[tokio::test]
+async fn a_release_tells_the_resident_the_holder_left() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut f = upgraded_with(&registry, true);
+            while f.inbox.try_recv().is_ok() {}
+            registry.release(&f.account, 7, Disposal::SocketClosed);
+            let mut told = false;
+            while let Ok(input) = f.inbox.try_recv() {
+                told |= matches!(input, crate::algos::AlgoInput::AutoStopHolderLeft);
+            }
+            assert!(told, "the resident hears the holder left");
             registry.dispose(&f.account, Disposal::PageDisposed);
         })
         .await;

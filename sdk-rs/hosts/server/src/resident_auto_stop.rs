@@ -825,7 +825,8 @@ impl Resident {
             client_may_write: false,
             settle_until: 0.0,
             writing_out: false,
-            maintaining_seen: None,
+            // from zero: a maintaining client that came and went before the first read still counts
+            maintaining_seen: Some(0),
             readvertise: false,
             inputs: None,
             queued: Vec::new(),

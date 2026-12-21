@@ -1787,7 +1787,7 @@ impl Session {
             previous.retire_order_receipts();
             let account = joined.account.clone();
             if account.link.is_some() {
-                account.note_auto_stop_stand_down(
+                let stood_down = account.note_auto_stop_stand_down(
                     self.socket,
                     &init.account_name,
                     init.auto_stop_stands_down,
@@ -1802,6 +1802,13 @@ impl Session {
                 ) == crate::accounts::HoldOutcome::Held
                 {
                     account.auto_stop_holders_changed();
+                } else {
+                    // a refused re-init leaves the socket's existing hold counted as it was
+                    account.restore_auto_stop_stand_down(
+                        self.socket,
+                        &init.account_name,
+                        stood_down,
+                    );
                 }
             } else {
                 // a re-init may flip `autoStopStandsDown`: the resident re-reads it and answers
