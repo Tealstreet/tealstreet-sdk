@@ -1199,14 +1199,15 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
         leg.status = engine::OrderStatus::Closed;
         leg.filled = 0.1;
         let mut native = safe_cex_engine::Store::default();
-        native.note_filled_stop_group(&leg, leg.filled);
+        native.set_positions(world.venue.store.borrow().positions.clone());
+        native.reconcile_positions(true);
+        native.note_filled_stop_group(&leg);
         {
             let mut store = world.venue.store.borrow_mut();
             store.filled_stop_groups = native.filled_stop_groups();
             if show_closed {
                 store.orders.push(leg);
             }
-            store.positions[0].contracts = 0.0;
         }
         if show_closed {
             world.resident.settle_filled(&[Fill {
@@ -1217,6 +1218,26 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
                 price: 57_000.0,
                 amount: 0.1,
             }]);
+        }
+        clock.0.set(1_100_000.0);
+        world.resident.round(true).await;
+        assert!(
+            !world.resident.held().is_empty(),
+            "the position still reads open"
+        );
+        assert_eq!(
+            world.placed().len(),
+            1,
+            "no write against pre-fill exposure"
+        );
+
+        native.set_positions(Vec::new());
+        native.reconcile_positions(true);
+        native.confirm_stop_group_positions(None);
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.filled_stop_groups = native.filled_stop_groups();
+            store.positions[0].contracts = 0.0;
         }
         if own {
             let mut pending = full_stop_at("other-leg", 57_000.0);

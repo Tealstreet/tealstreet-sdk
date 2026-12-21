@@ -2,7 +2,7 @@ use crate::{Connection, Orderly, Pending, Seed, sign, symbol, wire::*};
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::{RowAdmission, SnapshotBuilder};
-use safe_cex_engine::execution::{Arithmetic, Cursor};
+use safe_cex_engine::execution::{Arithmetic, Cursor, PreparedObservation};
 use safe_cex_engine::fence::StaleGuard;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
@@ -112,11 +112,28 @@ struct PreparedFill {
     total: Option<(String, Cursor)>,
     fill: Option<(String, Fill, Cursor)>,
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(PartialEq, Eq)]
+struct SparseStopFill {
+    group_id: String,
+    symbol: Option<String>,
+    side: Option<OrderSide>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl SparseStopFill {
+    fn matches(&self, symbol: &str, side: OrderSide) -> bool {
+        self.symbol
+            .as_deref()
+            .is_none_or(|reported| reported == symbol)
+            && self.side.is_none_or(|reported| reported == side)
+    }
+}
+
 struct PreparedExecution<'r, 'a> {
     root: Option<(String, OrderStatus, Option<u64>, u64)>,
     rows: PreparedRows<'r, 'a>,
     #[cfg(not(target_arch = "wasm32"))]
-    sparse_stop_fill: Option<FilledStopGroup>,
+    sparse_stop_fill: Option<SparseStopFill>,
 }
 enum PreparedRows<'r, 'a> {
     Sparse {
@@ -127,6 +144,12 @@ enum PreparedRows<'r, 'a> {
     },
     Mapped(Vec<(MappedOrder<'r, 'a>, Option<PreparedFill>)>),
     StaleSparse,
+    #[cfg(not(target_arch = "wasm32"))]
+    SparseTerminalLeaf {
+        id: String,
+        seq: Option<u64>,
+        timestamp: u64,
+    },
 }
 
 /// Stored positions carry the unified symbol, which keeps any broker suffix.
@@ -234,6 +257,8 @@ pub struct Account {
     // A confirmed POST of our typed full-position payload is also provenance
     // when a later child-only stream omits immutable parent/type fields.
     pub created_pairs: HashMap<String, (String, OrderSide, MarginType)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_sparse_stop_fills: VecDeque<SparseStopFill>,
     authenticated: bool,
     inflight: [bool; 4],
     loaded: [bool; 2],
@@ -265,6 +290,8 @@ impl Default for Account {
             proofs: HashMap::new(),
             uncertain_placements: HashSet::new(),
             created_pairs: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_sparse_stop_fills: VecDeque::new(),
             authenticated: false,
             inflight: [false; 4],
             loaded: [false; 2],
@@ -1292,6 +1319,8 @@ impl Orderly {
                 cx.store.set_positions(rows);
                 cx.store
                     .reconcile_positions(coverage.rejected() == 0 && skipped.is_empty());
+                #[cfg(not(target_arch = "wasm32"))]
+                cx.store.confirm_stop_group_positions(None);
                 if let Some(balance) = balance {
                     cx.store.set_balance(balance);
                 }
@@ -1503,18 +1532,20 @@ impl Orderly {
             self.account.totals.remove(&id);
         }
     }
-    fn prepare_fill(&self, r: &OrderRow<'_>, order: &Order) -> Result<PreparedFill, String> {
+    fn prepare_fill_economics(
+        &self,
+        r: &OrderRow<'_>,
+        id: &str,
+    ) -> Result<PreparedObservation, String> {
         let filled = r
             .total_executed_quantity
             .or(r.executed)
             .map_or(0.0, |n| n.0);
-        let previous = self
-            .account
+        self.account
             .totals
-            .get(&order.id)
+            .get(id)
             .copied()
-            .unwrap_or_default();
-        let prepared = previous
+            .unwrap_or_default()
             .prepare_observed_average(
                 filled,
                 r.executed_quantity.map(|n| n.0),
@@ -1522,7 +1553,11 @@ impl Orderly {
                 r.executed_price.map(|n| n.0),
                 Arithmetic::Binary,
             )
-            .map_err(|_| "Orderly invalid execution quantity or price".to_string())?;
+            .map_err(|_| "Orderly invalid execution quantity or price".to_string())
+    }
+
+    fn prepare_fill(&self, r: &OrderRow<'_>, order: &Order) -> Result<PreparedFill, String> {
+        let prepared = self.prepare_fill_economics(r, &order.id)?;
         let total = prepared
             .observation()
             .map(|total| (order.id.clone(), total));
@@ -1534,6 +1569,10 @@ impl Orderly {
         } else if !r.match_id.0.is_empty() {
             format!("match:{}:{}", order.id, r.match_id.0)
         } else {
+            let filled = r
+                .total_executed_quantity
+                .or(r.executed)
+                .map_or(0.0, |n| n.0);
             format!("cumulative:{}:{}", order.id, filled)
         };
         Ok(PreparedFill {
@@ -1553,15 +1592,6 @@ impl Orderly {
         })
     }
     fn commit_fill(&mut self, cx: &mut Cx<'_, Pending>, order: &Order, prepared: PreparedFill) {
-        // Execution evidence can arrive after the sequence fence has seen the order row.
-        #[cfg(not(target_arch = "wasm32"))]
-        cx.store.note_filled_stop_group(
-            order,
-            prepared
-                .fill
-                .as_ref()
-                .map_or(order.filled, |(_, fill, _)| fill.amount),
-        );
         if let Some((id, total)) = prepared.total {
             self.account.totals.insert(id, total);
         }
@@ -1587,7 +1617,7 @@ impl Orderly {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn sparse_stop_fill(&self, r: &OrderRow<'_>, known: Option<&Order>) -> Option<FilledStopGroup> {
+    fn sparse_stop_fill(&self, r: &OrderRow<'_>, known: Option<&Order>) -> Option<SparseStopFill> {
         let loss_stop = match known {
             Some(order) => {
                 order.kind == OrderType::StopLoss
@@ -1612,27 +1642,72 @@ impl Orderly {
         let symbol = if r.symbol.is_empty() {
             known
                 .map(|order| order.symbol.clone())
-                .or_else(|| created.map(|pair| pair.0.clone()))?
+                .or_else(|| created.map(|pair| pair.0.clone()))
         } else {
-            symbol(&r.symbol)?
+            Some(symbol(&r.symbol)?)
         };
         let side = if r.side.is_empty() {
             known
                 .map(|order| order.side)
-                .or_else(|| created.map(|pair| pair.1))?
+                .or_else(|| created.map(|pair| pair.1))
         } else {
-            side(&r.side).ok()?
+            Some(side(&r.side).ok()?)
         };
-        if created.is_some_and(|(expected_symbol, expected_side, _)| {
-            *expected_symbol != symbol || *expected_side != side
-        }) {
-            return None;
-        }
-        Some(FilledStopGroup {
+        let proof = SparseStopFill {
             group_id: group.into(),
             symbol,
             side,
-        })
+        };
+        if created.is_some_and(|(symbol, side, _)| !proof.matches(symbol, *side)) {
+            return None;
+        }
+        Some(proof)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_sparse_stop_fill(&mut self, cx: &mut Cx<'_, Pending>, proof: SparseStopFill) {
+        if let (Some(symbol), Some(side)) = (&proof.symbol, proof.side) {
+            cx.store.note_terminal_stop_group(FilledStopGroup {
+                group_id: proof.group_id,
+                symbol: symbol.clone(),
+                side,
+                position_closed: false,
+            });
+        } else {
+            let pending = &mut self.account.pending_sparse_stop_fills;
+            if !pending.contains(&proof) {
+                if pending.len() == 256 {
+                    pending.pop_front();
+                }
+                pending.push_back(proof);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn bind_sparse_stop_fills(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        group: &str,
+        symbol: &str,
+        side: OrderSide,
+    ) {
+        let mut filled = false;
+        self.account.pending_sparse_stop_fills.retain(|proof| {
+            if proof.group_id != group {
+                return true;
+            }
+            filled |= proof.matches(symbol, side);
+            false
+        });
+        if filled {
+            cx.store.note_terminal_stop_group(FilledStopGroup {
+                group_id: group.into(),
+                symbol: symbol.into(),
+                side,
+                position_closed: false,
+            });
+        }
     }
 
     fn prepare_execution<'r, 'a>(
@@ -1696,6 +1771,12 @@ impl Orderly {
         let known = sparse.then(|| cx.store.order(&r.algo_order_id.0)).flatten();
         #[cfg(not(target_arch = "wasm32"))]
         let sparse_stop_fill = sparse.then(|| self.sparse_stop_fill(r, known)).flatten();
+        #[cfg(not(target_arch = "wasm32"))]
+        if sparse_stop_fill.is_some()
+            && (r.executed_price.is_some() || r.average_executed_price.is_some())
+        {
+            self.prepare_fill_economics(r, &r.algo_order_id.0)?;
+        }
         // A sparse terminal leaf/BRACKET-entry report may omit the trigger and
         // immutable economic fields. It finalizes only that known native ID;
         // absence of children/trigger never proves completion of its whole root.
@@ -1747,7 +1828,11 @@ impl Orderly {
         if sparse_stop_fill.is_some() {
             return Ok(PreparedExecution {
                 root,
-                rows: PreparedRows::Mapped(Vec::new()),
+                rows: PreparedRows::SparseTerminalLeaf {
+                    id: r.algo_order_id.0.clone(),
+                    seq: r.seq,
+                    timestamp: r.timestamp.unwrap_or(ts),
+                },
                 sparse_stop_fill,
             });
         }
@@ -1859,7 +1944,7 @@ impl Orderly {
     ) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(group) = prepared.sparse_stop_fill {
-            cx.store.note_terminal_stop_group(group);
+            self.record_sparse_stop_fill(cx, group);
         }
         if let Some((parent, final_status, seq, timestamp)) = prepared.root {
             let key = format!("root:{parent}");
@@ -1882,6 +1967,17 @@ impl Orderly {
         }
         let rows = match prepared.rows {
             PreparedRows::StaleSparse => return,
+            #[cfg(not(target_arch = "wasm32"))]
+            PreparedRows::SparseTerminalLeaf { id, seq, timestamp } => {
+                if stamp_newer(self.account.order_stamps.get(&id), seq, timestamp) {
+                    self.account
+                        .order_stamps
+                        .insert(id.clone(), (seq, timestamp));
+                    self.account.order_revisions[1] += 1;
+                    self.terminal_order(&id);
+                }
+                return;
+            }
             PreparedRows::Sparse {
                 order,
                 fill,
@@ -1905,6 +2001,11 @@ impl Orderly {
         for (mapped, fill) in rows {
             let order = mapped.order;
             if let Some(fill) = fill {
+                // The root can close displayed rows. Only the executing child proves its fill.
+                #[cfg(not(target_arch = "wasm32"))]
+                if algo && raw_order_status(mapped.row, true) == "FILLED" {
+                    cx.store.note_filled_stop_group(&order);
+                }
                 self.commit_fill(cx, &order, fill);
             }
             let timestamp = mapped.timestamp.unwrap_or(ts);
@@ -2074,11 +2175,20 @@ impl Orderly {
                     ) {
                         let ts = r.timestamp.unwrap_or(env.ts);
                         if stamp_newer(self.account.position_stamps.get(&p.id), r.seq, ts) {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let closed = cx.store.position(&p.id).and_then(|old| {
+                                (p.contracts == 0.0 || p.side != old.side)
+                                    .then(|| (p.symbol.clone(), old.side))
+                            });
                             self.account
                                 .position_stamps
                                 .insert(p.id.clone(), (r.seq, ts));
                             self.account.positions_revision += 1;
                             cx.store.upsert_position(p);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some((symbol, side)) = closed {
+                                cx.store.confirm_stop_group_positions(Some((&symbol, side)));
+                            }
                         }
                     }
                 }

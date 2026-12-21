@@ -12,6 +12,13 @@ fn orderly_stop_fill_evidence_requires_a_terminal_stop_execution() {
     let last_only = r#""executedQuantity":1,"executedPrice":49000,"tradeId":401"#;
     for (group, leg, kind, status, execution) in [
         (100, 101, "STOP_LOSS", "PARTIAL_FILLED", cumulative),
+        (
+            150,
+            151,
+            "STOP_LOSS",
+            "PARTIAL_FILLED",
+            r#""totalExecutedQuantity":0.25,"averageExecutedPrice":49000,"rootAlgoStatus":"FILLED""#,
+        ),
         (200, 201, "TAKE_PROFIT", "FILLED", cumulative),
         (300, 301, "STOP_LOSS", "FILLED", cumulative),
         (400, 401, "STOP_LOSS", "FILLED", last_only),
@@ -74,9 +81,13 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
 
 #[test]
 fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
-    for terminal_fields in [
-        r#","symbol":"PERP_BTC_USDC","side":"SELL","executedQuantity":1,"executedPrice":49000"#,
-        "",
+    for (terminal_fields, before_ack) in [
+        (
+            r#","symbol":"PERP_BTC_USDC","side":"SELL","executedQuantity":1,"executedPrice":49000"#,
+            false,
+        ),
+        ("", false),
+        ("", true),
     ] {
         let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
         actions(&mut engine);
@@ -96,6 +107,13 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
                 request.method == Method::Post && request.url.ends_with("/v1/algo/order")
             })
             .expect("the sized stop reaches the Orderly adapter");
+        let terminal = format!(
+            r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED"{terminal_fields}}}}}"#
+        );
+        if before_ack {
+            ws(&mut engine, socket, &terminal);
+            assert!(engine.store().filled_stop_groups().is_none());
+        }
         reply(
             &mut engine,
             &post,
@@ -110,33 +128,39 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         assert!(actions(&mut engine).iter().any(|action| {
             matches!(action, Action::Notice(Notice::CommandDone { command: 1, result }) if result == r#"["600"]"#)
         }));
-        let _ = engine.take_frame(3000.0);
-        assert!(engine.store().filled_stop_groups().is_none());
-
-        for (kind, status, details) in [
-            ("STOP_LOSS", "PARTIAL_FILLED", ""),
-            ("TAKE_PROFIT", "FILLED", ""),
-            ("STOP_LOSS", "FILLED", r#","reduceOnly":false"#),
-            ("STOP_LOSS", "FILLED", r#","side":"BUY"#),
-        ] {
-            ws(
-                &mut engine,
-                socket,
-                &format!(
-                    r#"{{"topic":"algoexecutionreportv2","ts":3000,"data":{{"algoOrderId":602,"rootAlgoOrderId":600,"algoType":"{kind}","algoStatus":"{status}"{details}}}}}"#
-                ),
-            );
+        if !before_ack {
+            let _ = engine.take_frame(3000.0);
             assert!(engine.store().filled_stop_groups().is_none());
-        }
-        let _ = engine.take_frame(3000.0);
 
-        ws(
-            &mut engine,
-            socket,
-            &format!(
-                r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED"{terminal_fields}}}}}"#
-            ),
-        );
+            for (kind, status, details) in [
+                ("STOP_LOSS", "PARTIAL_FILLED", ""),
+                ("TAKE_PROFIT", "FILLED", ""),
+                ("STOP_LOSS", "FILLED", r#","reduceOnly":false"#),
+                ("STOP_LOSS", "FILLED", r#","side":"BUY"#),
+                (
+                    "STOP_LOSS",
+                    "FILLED",
+                    r#","executedQuantity":1,"executedPrice":0"#,
+                ),
+                (
+                    "STOP_LOSS",
+                    "FILLED",
+                    r#","totalExecutedQuantity":2,"averageExecutedPrice":1.7976931348623157e308"#,
+                ),
+            ] {
+                ws(
+                    &mut engine,
+                    socket,
+                    &format!(
+                        r#"{{"topic":"algoexecutionreportv2","ts":3000,"data":{{"algoOrderId":602,"rootAlgoOrderId":600,"algoType":"{kind}","algoStatus":"{status}"{details}}}}}"#
+                    ),
+                );
+                assert!(engine.store().filled_stop_groups().is_none());
+            }
+            let _ = engine.take_frame(3000.0);
+            ws(&mut engine, socket, &terminal);
+        }
+
         assert!(engine.store().order("601").is_none());
         let groups = engine
             .store()
@@ -146,11 +170,24 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         assert_eq!(groups[0].group_id, "600");
         assert_eq!(groups[0].symbol, "BTCUSDC");
         assert_eq!(groups[0].side, OrderSide::Sell);
+        assert!(!groups[0].position_closed);
         let frame = engine.take_frame(3100.0).expect("native order wake");
         assert!(
             safe_cex_engine::wire::sections(frame)
                 .any(|(kind, _)| kind == safe_cex_engine::wire::section::ORDERS)
         );
         assert!(safe_cex_engine::wire::fills(frame).unwrap().is_empty());
+
+        for (seq, position_qty) in [(1, 0), (2, 2)] {
+            ws(
+                &mut engine,
+                socket,
+                &format!(
+                    r#"{{"topic":"position","ts":3200,"data":{{"positions":[{{"symbol":"PERP_BTC_USDC","position_qty":{position_qty},"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":{seq}}}]}}}}"#
+                ),
+            );
+            assert!(engine.store().filled_stop_groups().unwrap()[0].position_closed);
+        }
+        assert_eq!(engine.store().position("BTCUSDC").unwrap().contracts, 2.0);
     }
 }

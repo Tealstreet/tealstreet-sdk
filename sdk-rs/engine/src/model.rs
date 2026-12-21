@@ -41,6 +41,18 @@ pub struct FilledStopGroup {
     pub group_id: String,
     pub symbol: String,
     pub side: OrderSide,
+    /// An authoritative position update confirmed the guarded side closed.
+    pub position_closed: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FilledStopGroup {
+    pub fn guarded_side(&self) -> PositionSide {
+        match self.side {
+            OrderSide::Sell => PositionSide::Long,
+            OrderSide::Buy => PositionSide::Short,
+        }
+    }
 }
 
 /// A candle interval: the TS `AnyTimeframe` spellings, parsed once where a

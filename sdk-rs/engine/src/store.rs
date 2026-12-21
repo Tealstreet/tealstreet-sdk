@@ -732,29 +732,34 @@ impl Store {
     /// Keep terminal execution evidence when a later order snapshot drops the closed row.
     /// Only call this after accepting an execution with a venue-validated group identity.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn note_filled_stop_group(&mut self, order: &Order, executed: f64) {
+    pub fn note_filled_stop_group(&mut self, order: &Order) {
         if let Some(group_id) = &order.parent_id
             && group_id != &order.id
             && order.kind == crate::model::OrderType::StopLoss
             && order.reduce_only
             && order.status == OrderStatus::Closed
-            && executed.is_finite()
-            && executed > 0.0
         {
             self.note_terminal_stop_group(FilledStopGroup {
                 group_id: group_id.clone(),
                 symbol: order.symbol.clone(),
                 side: order.side,
+                position_closed: false,
             });
         }
     }
 
     /// Record a venue-validated terminal stop with an exact group, symbol and side.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn note_terminal_stop_group(&mut self, group: FilledStopGroup) {
+    pub fn note_terminal_stop_group(&mut self, mut group: FilledStopGroup) {
         const MAX_FILLED_STOP_GROUPS: usize = 256;
+        group.position_closed =
+            self.positions_complete() && Self::stop_group_side_flat(&self.positions, &group);
         let groups = self.filled_stop_groups.get_or_insert_default();
-        if groups.contains(&group) {
+        if groups.iter().any(|prior| {
+            prior.group_id == group.group_id
+                && prior.symbol == group.symbol
+                && prior.side == group.side
+        }) {
             return;
         }
         let groups = Arc::make_mut(groups);
@@ -764,6 +769,41 @@ impl Store {
         groups.push_back(group);
         // Native algo hosts read this evidence after a frame, even without a row or fill.
         self.changes.orders = true;
+    }
+
+    /// Remember a confirmed close even if the position reopens before the host reads the frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn confirm_stop_group_positions(
+        &mut self,
+        closed: Option<(&str, crate::model::PositionSide)>,
+    ) {
+        let complete = self.positions_complete();
+        let Some(groups) = &mut self.filled_stop_groups else {
+            return;
+        };
+        let positions = &self.positions;
+        let confirmed = |group: &FilledStopGroup| {
+            !group.position_closed
+                && (complete || closed == Some((group.symbol.as_str(), group.guarded_side())))
+                && Self::stop_group_side_flat(positions, group)
+        };
+        if groups.iter().any(confirmed) {
+            for group in Arc::make_mut(groups)
+                .iter_mut()
+                .filter(|group| confirmed(group))
+            {
+                group.position_closed = true;
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_group_side_flat(positions: &[Position], group: &FilledStopGroup) -> bool {
+        !positions.iter().any(|position| {
+            position.symbol == group.symbol
+                && position.side == group.guarded_side()
+                && (position.contracts != 0.0 || position.notional != 0.0)
+        })
     }
 
     pub fn order(&self, id: &str) -> Option<&Order> {

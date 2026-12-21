@@ -482,31 +482,30 @@ impl Unresolved {
             .collect();
         if !resting.is_empty() {
             Some(Reconciled::Resting(resting))
+        } else if let Some(group) = store.filled_stop_groups.as_ref().and_then(|groups| {
+            groups.iter().find(|fill| {
+                fill.symbol == self.symbol
+                    && fill.side == self.side
+                    && self.ids.contains(&fill.group_id)
+            })
+        }) {
+            (group.position_closed && self.group_stop_gone(store, guards))
+                .then_some(Reconciled::GroupFilled)
         } else if rows
             .iter()
             .any(|order| matches!(order.status, Closed | Canceled))
             || (self.filled && rows.is_empty() && self.guards_nothing(store, guards))
         {
             Some(Reconciled::Ended)
-        } else if self.group_stop_filled(store, guards) {
-            Some(Reconciled::GroupFilled)
         } else {
             None
         }
     }
 
-    /// Orderly may report a terminal stop fill before listing its leg. The group ID in the
-    /// execution must match the acknowledgement, even when the closed row was never seen.
-    fn group_stop_filled(&self, store: &AlgoStore, guards: PositionSide) -> bool {
+    /// A terminal Orderly fill still needs an authoritative view of the group's live legs.
+    fn group_stop_gone(&self, store: &AlgoStore, guards: PositionSide) -> bool {
         use engine::OrderStatus::{Canceled, Closed};
         store.loaded.is_some_and(|loaded| !loaded.orders_stale)
-            && store.filled_stop_groups.as_ref().is_some_and(|groups| {
-                groups.iter().any(|fill| {
-                    fill.symbol == self.symbol
-                        && fill.side == self.side
-                        && self.ids.contains(&fill.group_id)
-                })
-            })
             && !store.orders.iter().any(|order| {
                 !matches!(order.status, Closed | Canceled)
                     && (self.names(order)
