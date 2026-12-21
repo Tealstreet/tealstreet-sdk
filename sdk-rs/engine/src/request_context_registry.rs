@@ -258,6 +258,42 @@ struct BoundAuthority {
     generation: Option<u64>,
 }
 
+/// The authorities map, allocated only once a host binds one: one pointer in the engine, since
+/// debug builds hold many engines in one venue-dispatch stack frame, and no allocation for an
+/// engine whose host never fences a command (the managed-socket allocation budget).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Authorities(Option<Box<std::collections::HashMap<CommandId, BoundAuthority>>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Authorities {
+    fn get(&self, command: &CommandId) -> Option<&BoundAuthority> {
+        self.0.as_ref()?.get(command)
+    }
+
+    fn get_mut(&mut self, command: &CommandId) -> Option<&mut BoundAuthority> {
+        self.0.as_mut()?.get_mut(command)
+    }
+
+    fn contains_key(&self, command: &CommandId) -> bool {
+        self.get(command).is_some()
+    }
+
+    fn insert(&mut self, command: CommandId, bound: BoundAuthority) {
+        self.0.get_or_insert_default().insert(command, bound);
+    }
+
+    fn remove(&mut self, command: &CommandId) {
+        if let Some(map) = &mut self.0 {
+            map.remove(command);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// The host authority guards a send holds (TEAL-872); nothing on wasm.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) type SendGuards = Vec<super::AuthorityGuard>;
@@ -278,11 +314,9 @@ pub(super) struct ContextRegistry {
     contexts: crate::IdMap<u64, Context>,
     commands: std::collections::HashMap<CommandId, CommandOwner>,
     /// Host send authorities by command (`Engine::set_command_authority`), each bound to the
-    /// generation of the command entry its command created. Boxed so the engine keeps its size:
-    /// debug builds hold many engines at once in one venue-dispatch stack frame (TEAL-872).
+    /// generation of the command entry its command created (TEAL-872).
     #[cfg(not(target_arch = "wasm32"))]
-    #[expect(clippy::box_collection, reason = "keeps the engine's size; see above")]
-    authorities: Box<std::collections::HashMap<CommandId, BoundAuthority>>,
+    authorities: Authorities,
     sessions: session::Sessions,
     /// (leg, Session generation) for each Bearer-bound leg; same-leg retries
     /// and resends inherit it. Leg identities are never reused. Bounded by
