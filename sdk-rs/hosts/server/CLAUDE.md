@@ -643,6 +643,12 @@ existing DELEGATED resident, found by owner and account digest; it never builds 
 Access is not enough: verify the Ed25519 envelope first. Market, allowlist, size, cap, then the
 enforced-risk interim, in that order; placements use the socket's translator and its receipt
 builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
+A governed opening that carries a stop folds it into the farthest-bracket record under every
+label the box knows for the account (`Account::known_labels`) through the web app's box route,
+forwarding the router's envelope unchanged, and is refused `bracketUnacknowledged` unless every
+fold is acknowledged (`src/farthest_brackets.rs`, TEAL-837). The interim refuses governed openings
+first, so the fold runs once TEAL-835 sizes them instead. Contract:
+`docs/plans/callers/teal-837-farthest-bracket-fold.md`.
 
 ## Algo outcome notices
 

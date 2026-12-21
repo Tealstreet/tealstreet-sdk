@@ -49,6 +49,8 @@ pub enum Reason {
     AmbiguousClose,
     RiskPolicyStale,
     EnforcedRiskOn,
+    /// A governed opening's farthest-bracket fold was not acknowledged (§14, TEAL-837).
+    BracketUnacknowledged,
     Busy,
 }
 
@@ -75,6 +77,7 @@ impl Reason {
             Self::AmbiguousClose => "ambiguousClose",
             Self::RiskPolicyStale => "riskPolicyStale",
             Self::EnforcedRiskOn => "enforcedRiskOn",
+            Self::BracketUnacknowledged => "bracketUnacknowledged",
             Self::Busy => "busy",
         }
     }
@@ -89,6 +92,9 @@ impl Reason {
             Self::OverSizeCap => "The order is larger than this automation's size cap",
             Self::RiskPolicyStale => "Enforced risk settings haven't reached the cloud yet",
             Self::EnforcedRiskOn => "Automations can't open positions while enforced risk is on",
+            Self::BracketUnacknowledged => {
+                "The risk record couldn't be saved, so the order wasn't sent"
+            }
             Self::NoPosition => "There is no position to size this from",
             Self::AmbiguousClose => "Both sides are open: name long or short to close a size",
             Self::Draining | Self::Fenced => "The cloud server is moving this account",
@@ -393,6 +399,59 @@ pub fn risk_gate(reported: Option<(u64, bool)>, newest: u64) -> Result<(), Reaso
 /// no report reaches a resident yet, so every automated opening refuses `riskPolicyStale`.
 pub fn reported_risk_policy(_account: &crate::accounts::Account) -> Option<(u64, bool)> {
     None
+}
+
+/// §14: a governed opening folds the stops it carries into the trader's farthest-bracket record
+/// under every label the box knows for the account, forwarding the router's own envelope, and
+/// goes only once every fold is acknowledged (TEAL-837). `Ok(None)`: it carries no stop, so
+/// nothing folds. Contract: `docs/plans/callers/teal-837-farthest-bracket-fold.md`.
+pub async fn fold_brackets(
+    folder: Option<&crate::farthest_brackets::Folder>,
+    body: &[u8],
+    dispatch: &Dispatch,
+    labels: &[String],
+    work: &Work,
+    who: &crate::audit::Who,
+    now_ms: u64,
+) -> Result<Option<crate::farthest_brackets::Folded>, Reason> {
+    use crate::farthest_brackets::{Unacknowledged, audit_fields, brackets};
+    let Work::Orders(orders) = work else {
+        return Ok(None);
+    };
+    let brackets = brackets(orders);
+    if brackets.is_empty() {
+        return Ok(None);
+    }
+    let started = std::time::Instant::now();
+    let result = match (folder, serde_json::from_slice::<Signed>(body)) {
+        (None, _) => Err(Unacknowledged::Unconfigured),
+        (Some(_), Err(_)) => Err(Unacknowledged::Malformed),
+        (Some(folder), Ok(signed)) => {
+            folder
+                .fold(
+                    &signed.envelope,
+                    &signed.signature,
+                    labels,
+                    &brackets,
+                    dispatch.expires_at_ms,
+                    now_ms,
+                )
+                .await
+        }
+    };
+    let mut fields = audit_fields(&result, labels.len() * brackets.len(), started.elapsed());
+    fields.insert("triggerId".into(), dispatch.trigger_id.clone().into());
+    fields.insert("intentId".into(), dispatch.intent_id.clone().into());
+    let outcome = if result.is_ok() {
+        "ok"
+    } else {
+        "unacknowledged"
+    };
+    println!(
+        "{}",
+        crate::audit::line(who, "automation", &fields, outcome.into())
+    );
+    result.map(Some).map_err(|_| Reason::BracketUnacknowledged)
 }
 
 /// What the store holds for planning, read in one engine turn.
@@ -1183,10 +1242,29 @@ pub async fn run(
         market: planned.market.as_ref(),
         ..receipt
     };
-    if planned.opening
-        && let Err(reason) = risk_gate(reported_risk_policy(&account), dispatch.risk_revision)
-    {
-        return refuse(&who, &receipt, reason);
+    if planned.opening {
+        let reported = reported_risk_policy(&account);
+        if let Err(reason) = risk_gate(reported, dispatch.risk_revision) {
+            return refuse(&who, &receipt, reason);
+        }
+        // The interim refuses every governed opening above. Once TEAL-835 sizes them down
+        // instead, this fold is the last step before the order goes (§14).
+        if reported.is_some_and(|(_, enforced)| enforced) {
+            let labels: Vec<String> = account.known_labels().into_iter().collect();
+            if let Err(reason) = fold_brackets(
+                crate::farthest_brackets::folder(),
+                body,
+                &dispatch,
+                &labels,
+                &planned.work,
+                &who,
+                crate::accounts::now_ms(),
+            )
+            .await
+            {
+                return refuse(&who, &receipt, reason);
+            }
+        }
     }
     if planned.work == Work::Nothing {
         let data = receipt.nothing();

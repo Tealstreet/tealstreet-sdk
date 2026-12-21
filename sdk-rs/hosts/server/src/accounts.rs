@@ -464,6 +464,19 @@ impl Holders {
                 .is_some_and(|retention| retention.labels.contains(name))
     }
 
+    /// Every label `has_label` answers for, enumerated.
+    fn known_labels(&self, into: &mut std::collections::BTreeSet<String>) {
+        into.extend(self.departed_labels.iter().cloned());
+        into.extend(
+            self.labels
+                .values()
+                .flat_map(|labels| labels.keys().cloned()),
+        );
+        if let Some(retention) = &self.retention {
+            into.extend(retention.labels.iter().cloned());
+        }
+    }
+
     fn insert(&mut self, id: u64, live: Option<Live>) {
         self.init_order.retain(|holder| *holder != id);
         if live.is_some() {
@@ -923,6 +936,15 @@ impl Account {
         }
         let holders = self.holders.lock().unwrap();
         holders.has_label(name)
+    }
+
+    /// Every label the box knows for this account, the set `has_label` tests: its name, its
+    /// holders' labels and those kept after they left and through retention. The resident folds
+    /// its farthest-bracket record under each (REALTIME_EVENTS_v1 §14).
+    pub(crate) fn known_labels(&self) -> std::collections::BTreeSet<String> {
+        let mut labels = std::collections::BTreeSet::from([self.name.clone()]);
+        self.holders.lock().unwrap().known_labels(&mut labels);
+        labels
     }
 
     /// Labels a park holder keeps; an unlabeled park holder holds the account name.

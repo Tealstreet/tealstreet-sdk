@@ -73,7 +73,8 @@ Refusals carry `error.outcome: "notSent"` and a closed `error.reason`: `noSessio
 resident for the owner), `accountNotFound` (residents, none with that digest), `noMarket`,
 `symbolNotAllowed`, `overSizeCap`, `sizeUnavailable`, `invalidSize`, `invalidPrice`,
 `noPosition`, `ambiguousClose`, `notLoaded`, `riskPolicyStale` (with `revision`, the DO's),
-`enforcedRiskOn`, `draining`, `fenced`, `busy`, `unavailable`.
+`enforcedRiskOn`, `bracketUnacknowledged` (a governed opening's farthest-bracket fold, TEAL-837:
+`teal-837-farthest-bracket-fold.md`), `draining`, `fenced`, `busy`, `unavailable`.
 
 ## What the resident checks, in order
 
