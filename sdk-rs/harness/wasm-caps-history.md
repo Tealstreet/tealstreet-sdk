@@ -7,6 +7,20 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-21 — #4421 raises Bybit and Bitget after the module-wide session
+
+`06e1dda` keeps Auto SL's session once per wasm module and `22eca85` resets it on a change of
+signed-in owner. Run
+[50920608884](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50920608884) at `76eb053`
+passed every other family and both combined consumers jobs. Bybit and Bitget failed their byte
+ceilings; the sizes are the web modules their `Rust / wasm family` jobs reported. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other caps are unchanged.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 3874833 | 3873792 | 3886080 |
+| bybit | 3626150 | 3625984 | 3637248 |
+
 ## 2026-12-21 — #4421 raises WOO and KuCoin Spot after the review fixes
 
 `9d78895` through `0b50f98` fix the exports' review findings: stop rows match by market, a
