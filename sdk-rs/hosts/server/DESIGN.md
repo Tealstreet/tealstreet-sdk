@@ -1828,7 +1828,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   a replacement's id** (a venue that amends a stop by cancelling and re-placing, as Bitget does a
   UTA whole stop) hands that id to the resident as its own and holds the side as a placement under
   it until the store shows it, so the resident neither places beside the replacement nor reads it
-  as the trader's. **Amends and cancels hold too (TEAL-898 3).** Each takes a hold on the sides it changes
+  as the trader's. **A write's answer settles only the holds it took**, by a token each hold carries, so a
+  predecessor's late answer never releases or replaces a successor's hold on the same side. **A side
+  held when a round planned** is planned again, not written, once its hold has ended, wherever
+  it ended: the plan was made without the stop that ended it. **Amends and cancels hold too (TEAL-898 3).** Each takes a hold on the sides it changes
   inside the admission step, under the ids it targets; a proven no-effect or applied answer drops
   it, and anything else keeps it (unknown, partial, no answer in `WRITE_ANSWER`, or a task cut short),
   reported as `resident_auto_stop.unresolved` with its own summary. Nothing on that side is written
@@ -1911,7 +1914,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     takeover settle is a timer, not a wait for the departing page's own writes to settle;
   - a page that maintains Auto SL itself and joins after a resident write was claimed. While a
     resident write is in flight it is told `resident`, and `client` once that write settles
-    (TEAL-838); a write still queued is refused by its send authority; but it learns of the claimed one only from
+    (TEAL-838); a write still queued is refused by its send authority, which also refuses once
+    any maintaining client held the account after the write was authorized, live or gone; but it learns of the claimed one only from
     `auto-stop-owned`, which clients do not read yet (TEAL-918). On an untagged venue with no
     optimistic row (Bybit, Binance) it can place a second stop until that stop shows;
   - a departing page's own placement past the takeover settle. The resident sees only store
