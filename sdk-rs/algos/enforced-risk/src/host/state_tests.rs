@@ -842,6 +842,17 @@ fn bitunix_keeps_its_own_stop_under_both_names() {
     assert!(state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0));
     let leg_only = bitunix_slot("77__sl", 58_000.0);
     assert!(!state.owns_auto_stop(&leg_only, &[], ACCOUNT, T0));
+    // newer placements do not push it out of the record while it rests under its other name
+    let mut ids = serde_json::Map::from_iter([("77".to_owned(), json!(1))]);
+    for i in 0..MAX_RECORDED_PER_ACCOUNT - 1 {
+        ids.insert(format!("n{i}"), json!(i + 2));
+    }
+    let mut renewed = state_with(json!({ "fresh": true, "ids": { ACCOUNT: ids } }));
+    renewed.keep_own_auto_stops_recorded(ACCOUNT, std::slice::from_ref(&paired), T0);
+    assert_eq!(
+        recorded_at(renewed.owned(), OwnedMap::Ids, ACCOUNT, "77"),
+        Some(T0)
+    );
     state.note_trader_full_stop(
         ACCOUNT,
         std::slice::from_ref(&paired),
@@ -905,4 +916,90 @@ fn a_restored_hold_never_retakes_a_bitunix_stop_the_trader_took() {
     state.disown_auto_stops(&["77".into()], ACCOUNT, T0 - 10.0);
     state.remember_restored_auto_stop("77__9__sl", ACCOUNT, T0, T0 + 20.0);
     assert!(state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0));
+}
+
+fn legs_of(state: &AutoStopState) -> BTreeMap<String, f64> {
+    state
+        .owned()
+        .legs
+        .as_ref()
+        .and_then(|legs| legs.get(ACCOUNT))
+        .cloned()
+        .unwrap_or_default()
+}
+
+// TS: keepOwnSlotTriggerRecorded (TEAL-936, TEAL-940): an open Orderly side's own stop keeps only
+// its current trigger, a sent entry's price unshown within the wait, and marks a sent price shown
+#[test]
+fn keeps_only_the_own_slot_trigger_and_a_pending_send() {
+    let own = stop("own", 58_000.0);
+    let key = |rest: &str| format!("{SYMBOL}|long|{rest}");
+    // an entry sent at 57,000 a second ago: its stop may still show there
+    let mut state = state_with(json!({ "legs": { ACCOUNT: {
+        key("57000"): T0 - 1_000.0, key("sent|57000"): T0 - 1_000.0,
+    } } }));
+    state.keep_own_slot_trigger_recorded(
+        ACCOUNT,
+        "woofi",
+        &[],
+        SYMBOL,
+        PositionSide::Long,
+        Some(&own),
+        T0,
+    );
+    let legs = legs_of(&state);
+    assert_eq!(legs[&key("flat")], T0 - 1.0);
+    assert_eq!(legs[&key("58000")], T0);
+    assert_eq!(legs[&key("57000")], T0);
+
+    // past the wait, and stamped by a clock 5 s ahead: the flat mark lands past it, so it is forgotten
+    let mut state = state_with(json!({ "legs": { ACCOUNT: {
+        key("57000"): T0 + 5_000.0, key("sent|57000"): T0 - 40_000.0,
+    } } }));
+    state.keep_own_slot_trigger_recorded(
+        ACCOUNT,
+        "woofi",
+        &[],
+        SYMBOL,
+        PositionSide::Long,
+        Some(&own),
+        T0,
+    );
+    let legs = legs_of(&state);
+    assert_eq!(legs[&key("flat")], T0 + 5_001.0);
+    assert_eq!(legs[&key("58000")], T0 + 5_002.0);
+    assert_eq!(legs[&key("57000")], T0 + 5_000.0);
+
+    // its own stop seen at the price an entry was sent with: that send is shown
+    let mut state = state_with(json!({ "legs": { ACCOUNT: {
+        key("58000"): T0 - 1_000.0, key("sent|58000"): T0 - 1_000.0,
+    } } }));
+    state.keep_own_slot_trigger_recorded(
+        ACCOUNT,
+        "woofi",
+        &[],
+        SYMBOL,
+        PositionSide::Long,
+        Some(&own),
+        T0,
+    );
+    let legs = legs_of(&state);
+    assert_eq!(legs[&key("shown|58000")], T0);
+    assert_eq!(
+        legs[&key("58000")],
+        T0 - 1_000.0,
+        "nothing else is rewritten"
+    );
+    // Bybit's slot keeps its id: nothing is recorded there
+    let mut state = state_with(json!({}));
+    state.keep_own_slot_trigger_recorded(
+        ACCOUNT,
+        "bybit",
+        &[],
+        SYMBOL,
+        PositionSide::Long,
+        Some(&own),
+        T0,
+    );
+    assert!(legs_of(&state).is_empty());
 }
