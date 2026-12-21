@@ -226,10 +226,11 @@ batches stop on a non-success row message; TP/SL children and normal/TP-SL
 cancels continue after definite row refusals under envelope `0`. Trigger row
 failures and failing envelopes stop. A TP/SL row refused under envelope `0` (code
 `102014`, `tpslId:"0"`) still lets the rest go, then fails the command with BloFin's
-reason instead of an empty success (TEAL-954). A put-back BloFin definitely refuses, in
-either shape, after cancelling its held leg leaves that leg gone unless another accepted
-put-back carried it: every definite terminal then keeps its account, adds the gone note
-and marks the error unprotected; an unknown one adds the note only.
+reason instead of an empty success (TEAL-954). A put-back definitely refused (a row under
+envelope `0`, an error envelope or HTTP refusal, or refused before release) after BloFin
+cancelled its held leg leaves that leg gone unless another accepted put-back carried it.
+Every definite terminal then keeps its account, adds the gone note once and marks the error
+unprotected; an unknown one, engine-sealed or not, adds the note only.
 `WritePlan::record` only reports outcomes; it neither validates payloads nor grants or
 refuses dispatch.
 

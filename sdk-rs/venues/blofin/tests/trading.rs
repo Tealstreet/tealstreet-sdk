@@ -1398,38 +1398,75 @@ fn a_refused_tpsl_placement_row_fails_the_command() {
     }
 }
 
-/// A put-back after an acknowledged cancel refused, as a row under envelope `0` or as
-/// BloFin's error envelope: the kept leg is gone, and the command says so beside its
-/// account and marks the position unprotected (TEAL-954).
+const COMBINED_TPSL_91: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"54900","state":"live"}]}"#;
+
+/// Cancels `ids` and answers each call in turn: the TP/SL amend refused, the TP/SL cancel
+/// acknowledged, the stop's put-back with `put_back`, and any other call with `other`.
+fn cancel_with_refused_put_back(
+    ids: &[&str],
+    put_back: (u16, &str),
+    other: (u16, &str),
+) -> Harness {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(COMBINED_TPSL_91);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"78","orderType":"trigger","side":"buy","size":"3","triggerPrice":"61000","orderPrice":"60900","triggerPriceType":"mark","marginMode":"isolated","positionSide":"long","state":"live"}]}"#);
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        }),
+    );
+    h.collect();
+    for _ in 0..20 {
+        let Some(index) = h
+            .pending
+            .iter()
+            .position(|r| r.method == safe_cex_engine::Method::Post)
+        else {
+            let pause = h.actions.iter().rev().find_map(|a| match a {
+                Action::SetTimer { at_ms, .. } if *at_ms > h.now => Some(*at_ms - h.now),
+                _ => None,
+            });
+            match pause {
+                Some(pause) if pause <= 1000.0 => {
+                    resume_after(&mut h, pause);
+                    continue;
+                }
+                _ => break,
+            }
+        };
+        let request = h.pending.remove(index);
+        let (status, body) = if request.url.contains("amend-tpsl") {
+            (
+                200,
+                r#"{"code":"102014","msg":"amend refused","data":null}"#,
+            )
+        } else if request.url.contains("cancel-tpsl") {
+            (
+                200,
+                r#"{"code":"0","data":[{"tpslId":"91","code":"0","msg":null}]}"#,
+            )
+        } else if request.url.contains("order-tpsl") {
+            put_back
+        } else {
+            other
+        };
+        h.respond_status(request, status, body);
+    }
+    h
+}
+
+/// A put-back after an acknowledged cancel refused, as a row under envelope `0`, as
+/// BloFin's error envelope or as an HTTP 400: the kept leg is gone, and the command says
+/// so once beside its account and marks the position unprotected (TEAL-954).
 #[test]
 fn a_refused_put_back_after_an_acknowledged_cancel_reports_the_leg_gone() {
-    for reply in [
-        REFUSED_TPSL_ROW,
-        r#"{"code":"102014","msg":"Order size is below the minimum","data":null}"#,
-    ] {
-        let mut h = Harness::new();
-        h.open_private();
-        h.seed();
-        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"54900","state":"live"}]}"#);
-        h.handle(
-            1.0,
-            Event::Command(Command::CancelOrders {
-                command: 7,
-                ids: vec!["91__take_profit".into()],
-            }),
-        );
-        h.collect();
-        h.reply(
-            "amend-tpsl",
-            r#"{"code":"102014","msg":"amend refused","data":null}"#,
-        );
-        h.reply(
-            "cancel-tpsl",
-            r#"{"code":"0","data":[{"tpslId":"91","code":"0","msg":null}]}"#,
-        );
-        resume_after(&mut h, 1000.0);
-        let request = h.take("order-tpsl");
-        h.respond(request, reply);
+    let refused = r#"{"code":"102014","msg":"Order size is below the minimum","data":null}"#;
+    for put_back in [(200, REFUSED_TPSL_ROW), (200, refused), (400, refused)] {
+        let h = cancel_with_refused_put_back(&["91__take_profit"], put_back, (200, ""));
         let error = assert_refused_tpsl_row(&h);
         let message = &error.message;
         assert!(
@@ -1445,7 +1482,45 @@ fn a_refused_put_back_after_an_acknowledged_cancel_reports_the_leg_gone() {
         );
         assert_eq!(
             error.protection,
-            Some(safe_cex_engine::error::Protection::Unprotected)
+            Some(safe_cex_engine::error::Protection::Unprotected),
+            "{message}"
+        );
+    }
+}
+
+/// A later call of unknown outcome, sealed by the engine or by BloFin's own Unknown,
+/// still names the refused put-back's leg gone, once and as declined (TEAL-954).
+#[test]
+fn a_refused_put_back_is_named_gone_on_an_unknown_ending() {
+    for other in [
+        (500, "Internal Server Error"),
+        (
+            200,
+            r#"{"code":"0","data":[{"algoId":"78","code":"103013","msg":"internal failure"}]}"#,
+        ),
+    ] {
+        let h = cancel_with_refused_put_back(
+            &["91__take_profit", "78"],
+            (200, REFUSED_TPSL_ROW),
+            other,
+        );
+        let error = h.failures.last().expect("the command fails");
+        let message = &error.message;
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{message}"
+        );
+        assert_eq!(
+            message
+                .matches("Your BTCUSDT long position has no stop: the previous stop was cancelled and its replacement was declined")
+                .count(),
+            1,
+            "{message}"
+        );
+        assert!(
+            !message.contains("replacement wasn’t confirmed"),
+            "{message}"
         );
     }
 }
@@ -3782,8 +3857,6 @@ fn a_refused_chunk_or_placement_still_sends_due_put_backs() {
     }
 }
 
-/// Answers cancels and placements in turn, firing their pauses, until `placements` have been
-/// answered; the next pause is left unfired. Returns each placement's instId.
 /// A put-back refused under envelope `0` after its cancel was acknowledged stays named as
 /// gone and unprotected when a later refusal stops the command (TEAL-954).
 #[test]
@@ -3855,6 +3928,8 @@ fn a_refused_put_back_stays_unprotected_when_a_later_refusal_ends_the_command() 
     }
 }
 
+/// Answers cancels and placements in turn, firing their pauses, until `placements` have been
+/// answered; the next pause is left unfired. Returns each placement's instId.
 fn answer_placements(h: &mut Harness, placements: usize) -> Vec<String> {
     let mut placed = Vec::new();
     for n in 0..100 {

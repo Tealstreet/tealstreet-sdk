@@ -1207,7 +1207,8 @@ impl Job {
     /// the engine seals itself (staged before each call), the engine's. None while there is
     /// nothing to name and nothing was staged before.
     fn unknown_words(&self, base: Option<&str>) -> Option<String> {
-        let parts = self.account();
+        let mut parts = self.account();
+        parts.extend(self.owed.put_back_gone.iter().map(|(_, text)| text.clone()));
         if parts.is_empty() && !self.owed.staged {
             return None;
         }
@@ -3712,12 +3713,15 @@ impl Blofin {
                                 .is_none_or(|order| order.status == OrderStatus::Canceled)
                     })
                     .map(|(_, symbol)| safe_cex_engine::error::order_gone_text(symbol, unknown));
+                // Legs a refused put-back left cancelled, whatever else ended the command.
+                let gone = std::mem::take(&mut active.job.owed.put_back_gone);
                 let stop_gone = active
                     .job
                     .replacing_stop
                     .as_ref()
                     .filter(|(id, ..)| {
-                        active.job.ids.is_empty()
+                        !gone.iter().any(|(leg, _)| leg == id)
+                            && active.job.ids.is_empty()
                             && cx
                                 .store
                                 .order(id)
@@ -3727,8 +3731,6 @@ impl Blofin {
                         safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, unknown)
                     })
                     .or(order_gone);
-                // Legs a refused put-back left cancelled, whatever else ended the command.
-                let gone = std::mem::take(&mut active.job.owed.put_back_gone);
                 if !gone.is_empty() && !unknown && error.outcome != Some(Outcome::Unknown) {
                     error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
                     // Protection presents the error's own words: keep the command's account.
@@ -4053,6 +4055,9 @@ impl Blofin {
                     error.venue_code.as_deref().unwrap_or_default(),
                 );
                 active.job.settle_unreleased(&error);
+                if matches!(request.step.effect, Effect::Place { family: 1, .. }) {
+                    active.job.put_back_refused(cx.store, &request.step);
+                }
                 // Refused before release (the release check): the Plan still carries the
                 // placements owed, on this call's slot (TEAL-868).
                 if active.job.salvage(&error) {
@@ -4238,6 +4243,11 @@ impl Blofin {
             if request.step.is_place() {
                 cx.store.invalidate_order_snapshots();
             }
+            if matches!(request.step.effect, Effect::Place { family: 1, .. })
+                && definite_refusal(&error)
+            {
+                active.job.put_back_refused(cx.store, &request.step);
+            }
             // Only a definite refusal proves no replacement exists: put the original back once.
             if request.step.is_place()
                 && !active.job.restoring
@@ -4392,9 +4402,6 @@ impl Blofin {
                             Some(native(&reply.code, &reply.msg)),
                             &mut error,
                         );
-                        if *family == 1 && definite_refusal(&error) {
-                            job.put_back_refused(cx.store, &request.step);
-                        }
                         return Err(error);
                     }
                     let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
