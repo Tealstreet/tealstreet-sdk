@@ -1235,6 +1235,50 @@ async fn hold_ended_mid_round(elsewhere: bool) {
     );
 }
 
+// #4464 review J1: a write's answer settles only the holds it took. Here another resident sharing
+// the holds saw the amend show, ended its hold and took the side for its own write before the
+// answer came: that hold stays. The control is the write's own hold, which the answer ends.
+#[tokio::test]
+async fn a_late_answer_leaves_another_writes_hold_on_its_side() {
+    for replaced in [false, true] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let holds = Holds::default();
+        let trigger = confirmed_auto_1(&holds, &clock).await;
+        clock.set(1_200_000.0);
+        let mut world = world_holding(holds.clone());
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.orders.push(full_stop_at("auto-1", trigger));
+            store.positions[0].entry_price = 59_500.0;
+        }
+        let key = side_key(SYMBOL, engine::OrderSide::Sell);
+        let shared = holds.clone();
+        let answered = key.clone();
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |_| {
+            if replaced {
+                let mut held = shared.lock().unwrap();
+                held.release(&answered, executor::now_ms());
+                let other = Unresolved::new(SYMBOL, engine::OrderSide::Sell, ids(&["b-1"]));
+                held.hold(answered.clone(), other, executor::now_ms());
+            }
+            Ok("null".to_owned())
+        }));
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        assert_eq!(world.writes(), ["amend"], "{replaced}");
+        let held = holds.lock().unwrap();
+        assert_eq!(
+            held.get(&key).map(|placement| placement.ids.clone()),
+            replaced.then(|| ids(&["b-1"])),
+            "{replaced}"
+        );
+    }
+}
+
+fn ids(ids: &[&str]) -> BTreeSet<String> {
+    ids.iter().map(|id| (*id).to_owned()).collect()
+}
+
 // TEAL-936: Orderly answers a placement with its group's id and lists the stop under its own, with
 // the group as its parent. The resident takes that stop as its own and moves it.
 #[tokio::test]
