@@ -221,12 +221,19 @@ const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0
   mint: () => mintTsClientOrderId(32),
   isHonorableShape: isStandaloneStopClientOrderShape,
 });
+// Coinbase stores no reduce-only flag, so the engine reads it back from this prefix (TEAL-955).
+// The engine refuses a caller ID on a close and mints its own.
 const coinbaseClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {
+  mint: (opts) => `${opts.reduceOnly ? 'tealstreet-ro-' : 'tealstreet-'}${uuid()}`,
+  isHonorableShape: (opts) => isRegularClientOrderShape(opts) && opts.close !== true,
+});
+const coinbaseSpotClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {
   mint: () => `tealstreet-${uuid()}`,
+  isHonorableShape: (opts) => isRegularClientOrderShape(opts) && opts.close !== true,
 });
 const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
   coinbase: coinbaseClientOrderIdRule,
-  coinbasespot: coinbaseClientOrderIdRule,
+  coinbasespot: coinbaseSpotClientOrderIdRule,
   phemex: patternClientOrderIdRule('Phemex', /^.{1,40}$/, { mint: () => `${PHEMEX_BROKER_ID}_${uuid()}` }),
   apexomni: patternClientOrderIdRule('ApeX Omni', /^\S+$/),
   binance: patternClientOrderIdRule('Binance', /^[.A-Z:/a-z0-9_-]{1,36}$/, { mint: () => `x-s3vFFRQp${uuid()}` }),
