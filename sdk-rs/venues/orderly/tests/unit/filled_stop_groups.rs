@@ -100,8 +100,8 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
 #[test]
 fn orderly_stop_fill_requires_consistent_terminal_evidence() {
     use Step::{
-        Ack, CachedPartial, Check, Fill, MatchAndTrade, MatchOnly, Poll, Position, Snapshot,
-        Unkeyed,
+        Ack, CachedPartial, Check, DropChild, Fill, MatchAndTrade, MatchOnly, OrdinaryFill, Poll,
+        Position, Snapshot, Unkeyed,
     };
     #[derive(Clone, Copy)]
     enum Step {
@@ -111,6 +111,8 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
         MatchOnly(u64, &'static str),
         MatchAndTrade(u64, &'static str),
         CachedPartial,
+        DropChild,
+        OrdinaryFill(u8, &'static str),
         Poll,
         Snapshot(u64),
         Position(u64, u8),
@@ -347,6 +349,32 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
             1,
         ),
         (
+            "sparse total cannot regress after the cached row is dropped",
+            &[
+                CachedPartial,
+                Ack,
+                DropChild,
+                Fill(3100, r#","totalExecutedQuantity":0.25"#),
+                Position(3200, 0),
+                Position(3400, 2),
+            ],
+            false,
+            1,
+        ),
+        (
+            "ordinary trade and match keys remain independent",
+            &[
+                Ack,
+                OrdinaryFill(10, r#""tradeId":7,"match_id":8,"totalExecutedQuantity":1"#),
+                OrdinaryFill(9, r#""tradeId":8,"match_id":8,"totalExecutedQuantity":2"#),
+                OrdinaryFill(8, r#""match_id":8,"totalExecutedQuantity":3"#),
+                OrdinaryFill(7, r#""match_id":8,"totalExecutedQuantity":4"#),
+                Position(3400, 2),
+            ],
+            false,
+            3,
+        ),
+        (
             "sparse replay cannot hide contradictory quantity",
             &[
                 Ack,
@@ -504,6 +532,19 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
                     let child = engine.store().order("601").expect("working stop row");
                     assert_eq!(child.amount, 0.0);
                     assert_eq!(child.filled, 0.8);
+                }
+                DropChild => {
+                    engine.store_mut().remove_orders(&["601"]);
+                    assert!(engine.store().order("601").is_none(), "{name}");
+                }
+                OrdinaryFill(seq, fields) => {
+                    ws(
+                        &mut engine,
+                        socket,
+                        &format!(
+                            r#"{{"topic":"executionreport","ts":3000,"data":{{"orderId":9007199254740993,"symbol":"PERP_BTC_USDC","type":"LIMIT","side":"BUY","status":"PARTIAL_FILLED","price":50000,"quantity":100,"seq":{seq},"executedQuantity":1,"executedPrice":100,"averageExecutedPrice":100,{fields}}}}}"#
+                        ),
+                    );
                 }
                 Poll => {
                     engine.handle(poll_at, Event::TimerFired { timer });

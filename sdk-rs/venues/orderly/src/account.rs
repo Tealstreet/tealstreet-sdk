@@ -112,14 +112,9 @@ fn validate_execution_numbers(r: &OrderRow<'_>) -> Result<(), String> {
 
 struct PreparedFill {
     total: Option<(String, Cursor)>,
-    identity: FillIdentity,
+    execution_id: String,
     delivery: Option<(Fill, Cursor)>,
 }
-struct FillIdentity {
-    primary: String,
-    alias: Option<String>,
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 struct StopFill {
     leaf_id: String,
@@ -133,6 +128,7 @@ struct StopFill {
     last: Option<f64>,
     consistent: bool,
     closed_at: Option<NonZeroU64>,
+    delivered: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1671,27 +1667,20 @@ impl Orderly {
         let total = prepared
             .observation()
             .map(|total| (order.id.clone(), total));
-        let [trade, matched] = Self::native_fill_ids(r, &order.id);
-        let identity = match (trade, matched) {
-            (Some(primary), alias) => FillIdentity { primary, alias },
-            (None, Some(primary)) => FillIdentity {
-                primary,
-                alias: None,
-            },
-            (None, None) => {
+        let execution_id = Self::native_fill_ids(r, &order.id)
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap_or_else(|| {
                 let filled = r
                     .total_executed_quantity
                     .or(r.executed)
                     .map_or(0.0, |n| n.0);
-                FillIdentity {
-                    primary: format!("cumulative:{}:{}", order.id, filled),
-                    alias: None,
-                }
-            }
-        };
+                format!("cumulative:{}:{}", order.id, filled)
+            });
         Ok(PreparedFill {
             total,
-            identity,
+            execution_id,
             delivery: prepared.delivery().map(|delivery| {
                 (
                     Fill {
@@ -1714,45 +1703,52 @@ impl Orderly {
         [key("trade", &row.trade_id.0), key("match", &row.match_id.0)]
     }
 
-    fn commit_fill(&mut self, cx: &mut Cx<'_, Pending>, order: &Order, prepared: PreparedFill) {
+    fn commit_fill(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        order: &Order,
+        prepared: PreparedFill,
+        terminal_stop: bool,
+    ) {
         if let Some((id, total)) = prepared.total {
             self.account.totals.insert(id, total);
         }
-        let identity = prepared.identity;
+        let event = prepared.execution_id;
+        let duplicate = self.account.executions.contains(&event);
+        let position_observed = terminal_stop && event.starts_with("cumulative:");
         #[cfg(not(target_arch = "wasm32"))]
-        let position_observed = self.account.stop_fills.iter().any(|stop| {
-            stop.execution_ids
-                .iter()
-                .flatten()
-                .any(|id| *id == identity.primary || identity.alias.as_ref() == Some(id))
-                || (identity.primary.starts_with("cumulative:") && stop.leaf_id == order.id)
-        });
-        #[cfg(target_arch = "wasm32")]
-        let position_observed = false;
-        let keys = [Some(identity.primary), identity.alias];
-        let duplicate = keys
-            .iter()
-            .flatten()
-            .any(|key| self.account.executions.contains(key));
-        if !duplicate && prepared.delivery.is_none() {
+        let position_observed = if terminal_stop {
+            let stop = self
+                .account
+                .stop_fills
+                .iter_mut()
+                .find(|stop| stop.leaf_id == order.id)
+                .expect("terminal observation recorded before delivery");
+            let native_match = stop.execution_ids.iter().flatten().any(|id| *id == event);
+            // Only terminal copies of this child can share its trade and match reference.
+            if native_match && stop.consistent {
+                if stop.delivered {
+                    return;
+                }
+                stop.delivered = duplicate || prepared.delivery.is_some();
+            }
+            position_observed || native_match
+        } else {
+            false
+        };
+        let Some((fill, next)) = prepared.delivery else {
+            return;
+        };
+        if duplicate {
             return;
         }
-        for key in keys.into_iter().flatten() {
-            if self.account.executions.insert(key.clone()) {
-                self.account.execution_order.push_back(key);
-            }
-        }
-        while self.account.execution_order.len() > 4096 {
+        self.account.executions.insert(event.clone());
+        self.account.execution_order.push_back(event);
+        if self.account.execution_order.len() > 4096 {
             self.account
                 .executions
                 .remove(&self.account.execution_order.pop_front().unwrap());
         }
-        if duplicate {
-            return;
-        }
-        let Some((fill, next)) = prepared.delivery else {
-            return;
-        };
         if !position_observed {
             self.account.positions_revision += 1;
         }
@@ -1821,6 +1817,7 @@ impl Orderly {
             last: r.executed_quantity.map(|value| value.0),
             consistent: matches!(r.status.as_ref(), "" | "FILLED"),
             closed_at: None,
+            delivered: false,
         };
         proof.consistent &=
             StopFill::merge_quantity(&mut proof.cumulative, r.executed.map(|value| value.0));
@@ -1833,8 +1830,13 @@ impl Orderly {
         if let Some((symbol, side, _)) = created {
             proof.bind(symbol, *side);
         }
-        if let Some((order, total)) = cached.zip(proof.cumulative) {
-            proof.consistent &= order.filled <= total;
+        if let Some(total) = proof.cumulative {
+            proof.consistent &= cached.is_none_or(|order| order.filled <= total)
+                && self
+                    .account
+                    .totals
+                    .get(leaf)
+                    .is_none_or(|cursor| cursor.quantity() <= total);
         }
         proof.consistent &= proof.quantities_agree();
         Some(proof)
@@ -2182,6 +2184,10 @@ impl Orderly {
         ts: u64,
     ) {
         #[cfg(not(target_arch = "wasm32"))]
+        let terminal_stop = prepared.sparse_stop_fill.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let terminal_stop = false;
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(fill) = prepared.sparse_stop_fill {
             self.record_stop_fill(cx, fill);
         }
@@ -2224,7 +2230,7 @@ impl Orderly {
                 timestamp,
             } => {
                 if let Some(fill) = fill {
-                    self.commit_fill(cx, &order, fill);
+                    self.commit_fill(cx, &order, fill, terminal_stop);
                 }
                 self.account
                     .order_stamps
@@ -2241,18 +2247,22 @@ impl Orderly {
             let order = mapped.order;
             let timestamp = mapped.timestamp.unwrap_or(ts);
             if let Some(fill) = fill {
+                #[cfg(target_arch = "wasm32")]
+                let terminal_stop = false;
                 #[cfg(not(target_arch = "wasm32"))]
-                if algo
+                let terminal_stop = if algo
                     && let Some(proof) = self.terminal_stop_fill(
                         mapped.row,
                         Some(&order),
                         cx.store.order(&order.id),
                         timestamp,
-                    )
-                {
+                    ) {
                     self.record_stop_fill(cx, proof);
-                }
-                self.commit_fill(cx, &order, fill);
+                    true
+                } else {
+                    false
+                };
+                self.commit_fill(cx, &order, fill, terminal_stop);
             }
             if !stamp_newer(
                 self.account.order_stamps.get(&order.id),
