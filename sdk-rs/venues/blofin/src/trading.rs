@@ -59,8 +59,11 @@ pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     }
 }
 
-const CODES: CodeTable = CodeTable {
+const TPSL_PLACEMENT_CODES: CodeTable = CodeTable {
     rows: &[
+        // TEAL-969: a second whole-position TP/SL was refused with no new stop.
+        // This first row is only used for a successful HTTP response to order-tpsl.
+        refused(Key::Int(102114), ErrorKind::Rejected),
         Row {
             key: Key::Int(429),
             verdict: Verdict::Unknown(Some(ErrorKind::RateLimited)),
@@ -127,6 +130,11 @@ const CODES: CodeTable = CodeTable {
         (403, Verdict::Refused(ErrorKind::AuthPermission)),
         (429, Verdict::Refused(ErrorKind::RateLimited)),
     ],
+};
+
+const CODES: CodeTable = CodeTable {
+    rows: TPSL_PLACEMENT_CODES.rows.split_at(1).1,
+    ..TPSL_PLACEMENT_CODES
 };
 
 /// Whether a failed place proves no order exists. A 429 may have placed it.
@@ -843,13 +851,6 @@ fn venue_reason(message: &str, code: &str) -> String {
         ("", code) => format!("code {code}"),
         (text, _) => text.to_owned(),
     }
-}
-/// A code the table cannot call a refusal (busy, internal, unlisted): the write may be live.
-fn outcome_unknown(code: &str, message: &str) -> bool {
-    matches!(
-        CODES.verdict(&native(code, message), Intent::Place),
-        Verdict::Unknown(_)
-    )
 }
 fn native_side(side: OrderSide) -> &'static str {
     if side == OrderSide::Buy {
@@ -4358,7 +4359,7 @@ impl Blofin {
             } else {
                 http_failure(response.status, response.body)
             };
-            self.record_failed(cx, context, native, &mut error);
+            self.record_failed(cx, context, &CODES, native, &mut error);
             return Err(error);
         }
         let reply = match parsed {
@@ -4375,14 +4376,20 @@ impl Blofin {
         let is_batch_write = matches!(effect, Effect::Place { .. } | Effect::Cancel(_));
         let envelope = native(&reply.code, &reply.msg);
         let intent = request.step.intent();
+        let codes = if request.step.is_tpsl_place() {
+            &TPSL_PLACEMENT_CODES
+        } else {
+            &CODES
+        };
         if is_batch_write
             && !matches!(&*reply.code, "0" | "1" | "2")
-            && matches!(CODES.verdict(&envelope, intent), Verdict::Unknown(_))
+            && matches!(codes.verdict(&envelope, intent), Verdict::Unknown(_))
         {
             let mut error = unknown(UNKNOWN_WRITE);
             self.record_failed(
                 cx,
                 context,
+                codes,
                 Some(native(&reply.code, &reply.msg)),
                 &mut error,
             );
@@ -4422,6 +4429,7 @@ impl Blofin {
                         self.record_failed(
                             cx,
                             context,
+                            codes,
                             Some(native(&reply.code, &reply.msg)),
                             &mut error,
                         );
@@ -4448,15 +4456,14 @@ impl Blofin {
                     let refused = !row.code.is_empty() && row.code != "0";
                     let gone = matches!(&*row.code, "1000" | "102068");
                     let odd = row.has_unproven_error();
-                    if refused && !gone {
-                        items.push(BatchItem::Native(native(&row.code, row.message())));
-                        results.push(failed_element(
-                            cx,
-                            context,
-                            native(&row.code, row.message()),
-                            &row.reason(),
-                        ));
-                        maybe_live |= outcome_unknown(&row.code, row.message());
+                    // A duplicate-stop refusal carrying a native order ID is contradictory.
+                    let duplicate_with_id =
+                        *family == 1 && row.code == "102114" && !id.is_empty() && id != "0";
+                    if refused && !gone && !duplicate_with_id {
+                        let native = native(&row.code, row.message());
+                        results.push(failed_element(cx, context, codes, &native, &row.reason()));
+                        maybe_live |= matches!(codes.verdict(&native, intent), Verdict::Unknown(_));
+                        items.push(BatchItem::Native(native));
                         error = Some(format!("BloFin placement rejected: {}", row.reason()));
                     } else if refused
                         || id.is_empty()
@@ -4556,7 +4563,7 @@ impl Blofin {
                     let _ = cx.http_write_unproven(context, message);
                 } else {
                     let message = error.clone().unwrap_or_default();
-                    let _ = cx.http_write_batch(context, &CODES, *count, &items, message, None);
+                    let _ = cx.http_write_batch(context, codes, *count, &items, message, None);
                 }
                 let any_accepted = !accepted.is_empty();
                 for id in accepted {
@@ -4615,6 +4622,7 @@ impl Blofin {
                     self.record_failed(
                         cx,
                         context,
+                        codes,
                         Some(native(&reply.code, &reply.msg)),
                         &mut error,
                     );
@@ -4696,7 +4704,8 @@ impl Blofin {
                         results.push(failed_element(
                             cx,
                             context,
-                            native(&row.code, row.message()),
+                            codes,
+                            &native(&row.code, row.message()),
                             &format!("BloFin cancellation rejected: {}", row.reason()),
                         ));
                     }
@@ -4822,7 +4831,7 @@ impl Blofin {
                         Some((code, message)),
                         refused.is_none(),
                     );
-                    self.record_failed(cx, context, Some(native(code, message)), &mut error);
+                    self.record_failed(cx, context, codes, Some(native(code, message)), &mut error);
                     return Err(error);
                 }
                 job.settle_applied(request)?;
@@ -4853,13 +4862,14 @@ impl Blofin {
                         .expect("failed TP/SL answer");
                 let message = format!("BloFin TP/SL amend {code}: {msg}");
                 let mut error = VenueError::new(message);
-                self.record_failed(cx, context, Some(native(code, msg)), &mut error);
+                self.record_failed(cx, context, codes, Some(native(code, msg)), &mut error);
                 job.settle_write(
                     request.write_index,
                     vec![failed_element(
                         cx,
                         context,
-                        native(code, msg),
+                        codes,
+                        &native(code, msg),
                         &error.message,
                     )],
                 );
@@ -4906,7 +4916,7 @@ impl Blofin {
                     format!("Your {symbol} is unchanged: BloFin refused the edit ({code}: {msg})")
                 };
                 let mut error = VenueError::new(message.clone());
-                self.record_failed(cx, context, Some(native(code, msg)), &mut error);
+                self.record_failed(cx, context, codes, Some(native(code, msg)), &mut error);
                 if gone {
                     *reconcile = true;
                     error.message = format!("{}; {message}", error.message);
@@ -5263,11 +5273,12 @@ fn native<'a>(code: &'a str, message: &'a str) -> Native<'a> {
 fn failed_element(
     cx: &mut Cx<'_, Pending>,
     context: &Context,
-    native: Native<'_>,
+    codes: &CodeTable,
+    native: &Native<'_>,
     message: &str,
 ) -> ElementResult {
     let error = cx
-        .classify_write(context, &CODES, Some(&native), message.to_owned())
+        .classify_write(context, codes, Some(native), message.to_owned())
         .map(|fact| unknown_guidance(fact.error().clone()))
         .unwrap_or_else(|_| unknown(message));
     if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
@@ -5287,6 +5298,7 @@ impl Blofin {
         &self,
         cx: &mut Cx<'_, Pending>,
         context: &Context,
+        codes: &CodeTable,
         native: Option<Native<'_>>,
         error: &mut VenueError,
     ) {
@@ -5296,9 +5308,9 @@ impl Blofin {
         // Unknown guidance must be in the journal, not only in the later terminal.
         let unknown_text = unknown_write_text(native.as_ref());
         let classified =
-            match cx.classify_write(context, &CODES, native.as_ref(), unknown_text.clone()) {
+            match cx.classify_write(context, codes, native.as_ref(), unknown_text.clone()) {
                 Ok(fact) if !matches!(fact.verdict(), Verdict::Unknown(_)) => {
-                    cx.classify_write(context, &CODES, native.as_ref(), error.message.clone())
+                    cx.classify_write(context, codes, native.as_ref(), error.message.clone())
                 }
                 other => other,
             };
@@ -5375,6 +5387,7 @@ mod tests {
     #[test]
     fn the_code_table_holds_the_shared_invariants() {
         safe_cex_engine::classify::assert_table(&CODES);
+        safe_cex_engine::classify::assert_table(&TPSL_PLACEMENT_CODES);
     }
 
     #[test]

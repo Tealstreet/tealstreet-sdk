@@ -1398,6 +1398,111 @@ fn a_refused_tpsl_placement_row_fails_the_command() {
     }
 }
 
+const WHOLE_POSITION_TPSL_REFUSAL: &str = "TP/SL orders for the entire position are already set";
+
+#[test]
+fn duplicate_whole_position_stop_is_definitively_refused() {
+    use safe_cex_engine::{ErrorKind, Outcome, write_plan::ElementResult};
+    use serde_json::json;
+
+    for (envelope, data) in [
+        ("102114", json!(null)),
+        (
+            "0",
+            json!({"tpslId":"0","code":"102114","msg":WHOLE_POSITION_TPSL_REFUSAL}),
+        ),
+        (
+            "1",
+            json!([{"tpslId":"0","code":"102114","msg":WHOLE_POSITION_TPSL_REFUSAL}]),
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}]}"#);
+        let before = h.e.store().orders().to_vec();
+        assert_eq!(before.len(), 1);
+        place(
+            &mut h,
+            r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"reduceOnly":true,"price":54000}]"#,
+        );
+        let request = h.take("order-tpsl");
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["size"], "-1");
+        let message = if envelope == "102114" {
+            WHOLE_POSITION_TPSL_REFUSAL
+        } else {
+            ""
+        };
+        h.respond(
+            request,
+            &json!({"code":envelope,"msg":message,"data":data}).to_string(),
+        );
+
+        let [error] = h.failures.as_slice() else {
+            panic!("expected one placement refusal: {:?}", h.failures);
+        };
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+        assert_eq!(error.kind, Some(ErrorKind::Rejected));
+        assert_eq!(error.venue_code.as_deref(), Some("102114"));
+        assert!(error.message.contains(WHOLE_POSITION_TPSL_REFUSAL));
+        assert!(!error.message.contains("confirm this change"));
+        let elements = error.elements.as_deref().unwrap();
+        assert_eq!(elements.len(), 1);
+        assert!(matches!(elements[0].result, ElementResult::NotSent { .. }));
+        assert!(!h.actions.iter().any(
+            |action| matches!(action, Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown")
+        ));
+        assert_eq!(
+            serde_json::to_value(h.e.store().orders()).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+        assert!(
+            h.pending
+                .iter()
+                .all(|r| r.method == safe_cex_engine::Method::Get)
+        );
+    }
+}
+
+#[test]
+fn duplicate_whole_position_stop_code_cannot_override_unproven_placement() {
+    use safe_cex_engine::{Outcome, write_plan::ElementResult};
+    use serde_json::json;
+
+    let refused_row = json!({"tpslId":"0","code":"102114","msg":WHOLE_POSITION_TPSL_REFUSAL});
+    let accepted_row = json!({"tpslId":"123","code":"0","msg":"success"});
+    for (status, envelope, data) in [
+        (200, "102114", accepted_row.clone()),
+        (
+            200,
+            "0",
+            json!({"tpslId":"123","code":"102114","msg":WHOLE_POSITION_TPSL_REFUSAL}),
+        ),
+        (200, "2", json!([accepted_row, refused_row])),
+        (200, "103013", refused_row),
+        (429, "102114", json!(null)),
+        (503, "102114", json!(null)),
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        place(
+            &mut h,
+            r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":54000}]"#,
+        );
+        let request = h.take("order-tpsl");
+        let body = json!({"code":envelope,"msg":WHOLE_POSITION_TPSL_REFUSAL,"data":data});
+        h.respond_status(request, status, &body.to_string());
+        let error = h.failures.last().unwrap();
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{status} {body}");
+        let elements = error.elements.as_deref().unwrap();
+        assert_eq!(elements.len(), 1);
+        assert!(matches!(elements[0].result, ElementResult::Unknown { .. }));
+    }
+}
+
 const COMBINED_TPSL_91: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"54900","state":"live"}]}"#;
 
 /// Cancels `ids` and answers each call in turn: the TP/SL amend refused, the TP/SL cancel

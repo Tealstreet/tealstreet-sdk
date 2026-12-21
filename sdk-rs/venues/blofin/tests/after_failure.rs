@@ -184,6 +184,45 @@ fn protective_children_continue_after_a_row_refusal_but_stop_on_envelope_failure
     }
 }
 
+#[test]
+fn duplicate_whole_position_stop_does_not_hide_an_accepted_child() {
+    use safe_cex_engine::write_plan::ElementResult;
+
+    let mut h = setup(5);
+    place(
+        &mut h,
+        json!([
+            {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":1,"price":55000},
+            {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":54000}
+        ]),
+    );
+    h.reply(
+        "order-tpsl",
+        r#"{"code":"0","data":{"tpslId":"100","code":"0"}}"#,
+    );
+    pause(&mut h, 350);
+    h.reply(
+        "order-tpsl",
+        r#"{"code":"102114","msg":"TP/SL orders for the entire position are already set.","data":null}"#,
+    );
+
+    let [error] = h.failures.as_slice() else {
+        panic!("expected one terminal failure: {:?}", h.failures);
+    };
+    assert_eq!(error.partial.as_ref().unwrap().order_ids, ["100"]);
+    let elements = error.elements.as_deref().unwrap();
+    assert_eq!(elements.len(), 2);
+    assert!(matches!(
+        &elements[0].result,
+        ElementResult::Placed { order_ids } if order_ids == &["100"]
+    ));
+    assert!(matches!(
+        &elements[1].result,
+        ElementResult::NotSent { error: Some(error) } if error.venue_code.as_deref() == Some("102114")
+    ));
+    assert_ne!(error.outcome, Some(Outcome::NotSent));
+}
+
 /// A plain limit's price move and resize are native amend-order edits, so the
 /// normal cancel-replacement is reached through a partly filled entry's attached
 /// stop, whose native cancel target is the entry itself.
