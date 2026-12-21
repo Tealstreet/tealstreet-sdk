@@ -1158,6 +1158,67 @@ async fn a_successor_moves_its_predecessors_stop_rather_than_placing_another() {
     set_current(previous);
 }
 
+// #4464 review H: an inherited hold's stop that shows while the round waits on another side's
+// write ends the hold at the next send, and the placement planned before it showed is planned
+// again, not sent beside it. ADA's position is listed first, so its write goes first.
+#[tokio::test]
+async fn a_hold_ended_mid_round_replans_its_side_rather_than_placing_beside_it() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let holds = Holds::default();
+    let mut first = world_holding(holds.clone());
+    *first.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    first.resident.deliver(&delivery(1, true));
+    first.resident.round(true).await;
+    let trigger = first.placed()[0].trigger_price.unwrap();
+
+    clock.set(1_200_000.0);
+    let mut successor = world_holding(holds);
+    {
+        let mut store = successor.venue.store.borrow_mut();
+        let mut ada = market();
+        ada.id = "ADAUSDT".into();
+        ada.symbol = "ADAUSDT".into();
+        ada.base = "ADA".into();
+        store.markets.insert("ADAUSDT".into(), ada);
+        let mut ticker = store.tickers[SYMBOL].clone();
+        ticker.symbol = "ADAUSDT".into();
+        store.tickers.insert("ADAUSDT".into(), ticker);
+        let mut position = store.positions[0].clone();
+        position.id = "ADAUSDT:long".into();
+        position.symbol = "ADAUSDT".into();
+        store.positions.insert(0, position);
+    }
+    let venue = Rc::downgrade(&successor.venue);
+    *successor.venue.answer.borrow_mut() = Some(Box::new(move |command| match command {
+        Command::PlaceOrders { orders, .. } if orders[0].symbol == "ADAUSDT" => {
+            if let Some(venue) = venue.upgrade() {
+                venue
+                    .store
+                    .borrow_mut()
+                    .orders
+                    .push(full_stop_at("auto-1", trigger));
+            }
+            Ok(r#"["ada-own"]"#.to_owned())
+        }
+        _ => Ok(r#"["auto-2"]"#.to_owned()),
+    }));
+    successor.resident.deliver(&delivery(1, true));
+    successor.resident.round(true).await;
+    let symbols: Vec<String> = successor
+        .placed()
+        .iter()
+        .map(|order| order.symbol.clone())
+        .collect();
+    assert_eq!(symbols, ["ADAUSDT"], "no BTC stop beside auto-1");
+    assert!(
+        !successor
+            .resident
+            .held()
+            .contains_key(&side_key(SYMBOL, engine::OrderSide::Sell)),
+        "the shown stop ended its hold"
+    );
+}
+
 // TEAL-936: Orderly answers a placement with its group's id and lists the stop under its own, with
 // the group as its parent. The resident takes that stop as its own and moves it.
 #[tokio::test]
