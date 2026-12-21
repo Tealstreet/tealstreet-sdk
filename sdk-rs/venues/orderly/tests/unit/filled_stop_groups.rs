@@ -2,7 +2,8 @@
 mod support;
 
 use safe_cex_engine::model::OrderSide;
-use support::{ORDER, POSITIONS, ready_with, ws};
+use safe_cex_engine::{Action, Command, Event, Method, Notice};
+use support::{ORDER, POSITIONS, actions, ready_with, reply, requests, ws};
 
 #[test]
 fn orderly_stop_fill_evidence_requires_a_terminal_stop_execution() {
@@ -69,4 +70,66 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
     let groups = engine.store().filled_stop_groups().unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].group_id, "500");
+}
+
+#[test]
+fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
+    for terminal_fields in [
+        r#","symbol":"PERP_BTC_USDC","side":"SELL","executedQuantity":1,"executedPrice":49000"#,
+        "",
+    ] {
+        let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
+        actions(&mut engine);
+        engine.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: serde_json::from_str(
+                    r#"[{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":1,"price":49000,"reduceOnly":true}]"#,
+                )
+                .unwrap(),
+            }),
+        );
+        let post = requests(&mut engine)
+            .into_iter()
+            .find(|request| {
+                request.method == Method::Post && request.url.ends_with("/v1/algo/order")
+            })
+            .expect("the sized stop reaches the Orderly adapter");
+        reply(
+            &mut engine,
+            &post,
+            200,
+            r#"{"success":true,"data":{"order_id":600}}"#,
+        );
+        ws(
+            &mut engine,
+            socket,
+            r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"FILLED"}}"#,
+        );
+        assert!(actions(&mut engine).iter().any(|action| {
+            matches!(action, Action::Notice(Notice::CommandDone { command: 1, result }) if result == r#"["600"]"#)
+        }));
+        let _ = engine.take_frame(3000.0);
+        assert!(engine.store().filled_stop_groups().is_none());
+
+        ws(
+            &mut engine,
+            socket,
+            &format!(
+                r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED"{terminal_fields}}}}}"#
+            ),
+        );
+        assert!(engine.store().order("601").is_none());
+        let groups = engine
+            .store()
+            .filled_stop_groups()
+            .expect("terminal group evidence");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].group_id, "600");
+        assert_eq!(groups[0].symbol, "BTCUSDC");
+        assert_eq!(groups[0].side, OrderSide::Sell);
+        let frame = engine.take_frame(3100.0).expect("native order wake");
+        assert!(safe_cex_engine::wire::fills(frame).unwrap().is_empty());
+    }
 }
