@@ -2976,6 +2976,23 @@ async fn a_delivered_policy_publishes_its_revision_before_the_host_reads_it() {
         .await;
 }
 
+/// #4464 review A3/B3: an entry whose resident confirmed stops is kept for a rebuild that disposes
+/// the old account before building the new one, when no account holds the entry meanwhile. Its
+/// control is an entry with nothing held or confirmed, which is dropped.
+#[test]
+fn an_entry_with_confirmed_stops_outlives_its_accounts() {
+    let registry = tests::registry();
+    crate::resident_auto_stop::tests::confirm(&registry.resident_holds("A", "key"), "auto-1");
+    drop(registry.resident_holds("B", "key"));
+    let _ = registry.resident_holds("C", "key");
+    let kept = registry.resident_holds.lock().unwrap();
+    assert!(kept.contains_key(&("A".to_owned(), "key".to_owned())));
+    assert!(
+        !kept.contains_key(&("B".to_owned(), "key".to_owned())),
+        "control"
+    );
+}
+
 /// TEAL-875 (e, same box): every account built for one identity shares its resident's holds;
 /// an entry nothing uses and that holds nothing is dropped.
 #[test]

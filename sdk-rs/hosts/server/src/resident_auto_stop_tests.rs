@@ -3353,3 +3353,107 @@ async fn a_stop_replaced_by_its_amend_stays_the_residents_own() {
     );
     assert_eq!(placements_after(true).await, 1);
 }
+
+/// Keeps `id` as a confirmed stop of the fixture's symbol on `holds`, as a resident does.
+pub(crate) fn confirm(holds: &Holds, id: &str) {
+    holds.lock().unwrap().keep_confirmed(vec![ScopedStop {
+        id: id.to_owned(),
+        symbol: SYMBOL.to_owned(),
+        side: PositionSide::Long,
+        at: 1.0,
+    }]);
+}
+
+/// The fixture's resident with its own stop `auto-1` confirmed at 1,001,000 ms on `holds`, as a
+/// predecessor on this box leaves it, and the trigger it sent.
+async fn confirmed_auto_1(holds: &Holds, clock: &ClockGuard) -> f64 {
+    let mut first = world_holding(holds.clone());
+    *first.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    first.resident.deliver(&delivery(1, true));
+    first.resident.round(true).await;
+    let trigger = first.placed()[0].trigger_price.unwrap();
+    first
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(full_stop_at("auto-1", trigger));
+    clock.set(1_001_000.0);
+    first.resident.round(true).await;
+    assert!(first.resident.held().is_empty(), "confirmed");
+    trigger
+}
+
+// #4464 review A1: a trader's disown recorded after the predecessor confirmed its stop wins over
+// the confirmed stops a rebuilt account's resident takes on, so it never moves the trader's stop.
+// The control is a disown older than the confirmation, which the confirmation overrides.
+#[tokio::test]
+async fn a_later_disown_wins_over_a_predecessors_confirmed_stop() {
+    let touched_after = async |disowned_at: f64| {
+        let clock = ClockGuard::at(1_000_000.0);
+        let holds = Holds::default();
+        let trigger = confirmed_auto_1(&holds, &clock).await;
+        clock.set(1_200_000.0);
+        let mut world = world_holding(holds);
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.orders.push(full_stop_at("auto-1", trigger));
+            store.positions[0].entry_price = 59_500.0;
+        }
+        world.resident.deliver(&delivery_with(&json!({
+            "disowned": { ACCOUNT: { "auto-1": disowned_at } },
+        })));
+        world.resident.round(true).await;
+        touched(&world)
+    };
+    assert_eq!(
+        touched_after(900_000.0).await,
+        [(SYMBOL.to_owned(), "auto-1".to_owned())],
+        "control"
+    );
+    assert_eq!(
+        touched_after(1_100_000.0).await,
+        Vec::<(String, String)>::new()
+    );
+}
+
+// #4464 review A5: a predecessor that is no longer the writer (its successor published, its
+// `Dispose` not yet read) can still see a shared hold's stop show and end that hold. Its
+// confirmation reaches the successor, which moves the stop rather than placing a second.
+#[tokio::test]
+async fn a_hold_a_non_writing_predecessor_ends_stays_confirmed_for_its_successor() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let holds = Holds::default();
+    let mut first = world_holding(holds.clone());
+    *first.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    first.resident.deliver(&delivery(1, true));
+    first.resident.round(true).await;
+    let trigger = first.placed()[0].trigger_price.unwrap();
+    first
+        .delegated
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    first
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(full_stop_at("auto-1", trigger));
+    clock.set(1_001_000.0);
+    first.resident.round(true).await;
+    assert!(holds.lock().unwrap().is_empty(), "the predecessor ended it");
+
+    clock.set(1_200_000.0);
+    let mut successor = world_holding(holds);
+    {
+        let mut store = successor.venue.store.borrow_mut();
+        store.orders.push(full_stop_at("auto-1", trigger));
+        store.positions[0].entry_price = 59_500.0;
+    }
+    successor.resident.deliver(&delivery(1, true));
+    successor.resident.round(true).await;
+    assert!(
+        !successor.writes().contains(&"place"),
+        "{:?}",
+        successor.writes()
+    );
+}

@@ -924,3 +924,37 @@ fn a_residents_scoped_stops_read_back_for_its_successor() {
     }
     assert!(successor.owns_auto_stop(&own, &[], ACCOUNT, T0));
 }
+
+// Rust only (#4464 review A6): a resident stop still resting keeps its scope however many ids the
+// resident remembers after it, as its account-wide record is kept fresh, so another symbol's order
+// sharing its id never becomes its own once the scoped map is full. The control is the same stop
+// before the map fills.
+#[test]
+fn a_resting_resident_stop_keeps_its_scope_past_the_cap() {
+    let mut resident = state().resident();
+    resident.remember_own_auto_stop_on("auto-1", ACCOUNT, SYMBOL, PositionSide::Long, T0);
+    let own = untagged(stop("auto-1", 57_000.0));
+    let elsewhere = Order {
+        symbol: "ETHUSDT".into(),
+        ..own.clone()
+    };
+    assert!(
+        !resident.owns_auto_stop(&elsewhere, &[], ACCOUNT, T0),
+        "control"
+    );
+    let resting = rcs(vec![own.clone()]);
+    for i in 0..MAX_RECORDED_PER_ACCOUNT {
+        let at = T0 + 1.0 + i as f64;
+        resident.remember_own_auto_stop_on(
+            &format!("n{i}"),
+            ACCOUNT,
+            SYMBOL,
+            PositionSide::Long,
+            at,
+        );
+        resident.keep_own_auto_stops_recorded(ACCOUNT, &resting, at);
+    }
+    let now = T0 + 1.0 + MAX_RECORDED_PER_ACCOUNT as f64;
+    assert!(resident.owns_auto_stop(&own, &resting, ACCOUNT, now));
+    assert!(!resident.owns_auto_stop(&elsewhere, &[], ACCOUNT, now));
+}
