@@ -32,7 +32,7 @@ caller IDs before any engine command.
 | BingX                        | 1–40, no uppercase       | `ts…` (lowercase)   | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
 | Bitrue                       | `.{1,31}`                | `ts` + 29 alnum     | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
 | WEEX                         | `[.A-Z:/a-z0-9_-]{1,36}` | `ts…`               | none                 | `info.clientOrderId` †                                    |
-| Coinbase (+spot)             | `\S+` ‡                  | `tealstreet-…` ‡    | none                 | `parentId`, `info.client_order_id`                        |
+| Coinbase (+spot)             | `\S{1,128}`, not `close` ‡ | `tealstreet-…` ‡    | none                 | `parentId`, `info.client_order_id`                        |
 | ApeX Omni                    | `\S+`                    | `ts…`               | body `brokerId`      | `info.clientOrderId` / `info.clientId`                    |
 | Bitunix                      | `\S+`                    | `ts…`               | none                 | **`Order.clientOrderId`**, `info.clientId`                |
 | Paradex                      | `.{1,64}`, not `close`   | `ts_…`              | header               | `info.client_id`                                          |
@@ -55,9 +55,10 @@ can identify its own orders — see `src/exchanges/hyperliquid/CLAUDE.md`.
 
 ‡ Coinbase Advanced Trade takes no reduce-only flag and reports none, so the
 engine reads a derivative row whose ID starts `tealstreet-ro-` as reduce-only
-(TEAL-955). The engine and `mintClientOrderId` (Coinbase, not Coinbase Spot)
-mint that prefix for a reduce-only or close order; the engine refuses it, before
-sending, on an order that is not reduce-only.
+(TEAL-955). The engine mints that prefix for a reduce-only or close order, and
+`mintClientOrderId` (Coinbase, not Coinbase Spot) for a reduce-only one; a
+close takes no caller ID. The engine refuses the prefix, before sending, on an
+order that is not reduce-only.
 
 **Refuse caller IDs** (`mintClientOrderId` → `undefined`): Lighter, Kraken
 (+spot), MEXC, AsterDEX, HyroTrader, Polymarket.
