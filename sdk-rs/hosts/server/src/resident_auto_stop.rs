@@ -104,6 +104,12 @@ pub struct Gate {
     /// The newest policy revision delivered to the account (`Account::deliver_risk_policy`),
     /// published before the algo host reads it: a round on an older one yields to it.
     pub delivered: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// The send authority a write admitted on the given policy revision goes out under
+    /// (TEAL-872..874). The engine reads it before each signature and IO handoff of the command,
+    /// so a write already queued is refused `notSent` once the account is no longer its, once a
+    /// client holds it live, once a newer revision was delivered or once the resident key cannot
+    /// sign. None: nothing may be sent.
+    pub authority: Arc<Authority>,
     /// The account's held placements, kept by the registry so a rebuilt account's resident
     /// (new settings, a replacement) inherits them on the same box; a restart or a move restores
     /// them from the ownership record (TEAL-875, `resident_held_record`).
@@ -120,6 +126,22 @@ pub use held_record::HeldSides;
 
 /// Admits one write, running its `enqueue` (see `Gate::admit`).
 pub type Admit = dyn Fn(u64, &mut dyn FnMut()) -> Option<WriteHold> + Send + Sync;
+
+/// Keeps a command marked as the resident's on the algo port while it lives (`Resident::mark`).
+pub type Mark = Box<dyn std::any::Any>;
+
+/// A write's send authority (see `Gate::authority`).
+pub type Authority = dyn Fn(u64) -> Option<safe_cex_algos::CommandAuthority> + Send + Sync;
+
+/// An authority that admits every send, for tests that do not fence one.
+#[cfg(test)]
+pub(crate) fn authorizing() -> Arc<Authority> {
+    Arc::new(|_| {
+        Some(Arc::new(|| {
+            Some(Box::new(()) as safe_cex_algos::AuthorityGuard)
+        }))
+    })
+}
 
 /// Keeps the account's signer on the resident key while it lives.
 pub type WriteHold = Box<dyn std::any::Any>;
@@ -369,7 +391,7 @@ pub(crate) struct Resident {
     round_revision: u64,
     /// Marks a command as the resident's on the algo port, which then settles the account's own
     /// pre-dispatch refusal of it and keeps its partial-effect evidence (other algos keep theirs).
-    mark: Box<dyn Fn(CommandId)>,
+    mark: Box<dyn Fn(CommandId) -> Mark>,
     /// Held sides already warned about, so a planner retrying one each round warns once.
     warned: BTreeSet<String>,
     /// The holds record change last sent to live holders (`auto-stop-owned`); None resends.
@@ -727,7 +749,7 @@ impl Resident {
         held_live: Box<dyn Fn() -> bool>,
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
-        mark: Box<dyn Fn(CommandId)>,
+        mark: Box<dyn Fn(CommandId) -> Mark>,
     ) -> Self {
         let unresolved = gate.holds.clone();
         Resident {

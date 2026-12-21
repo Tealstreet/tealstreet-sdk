@@ -57,6 +57,18 @@ impl AccountPort for Venue {
         }
         Box::pin(async move { reply })
     }
+    fn command_with_authority(
+        &self,
+        command: Command,
+        authority: safe_cex_algos::CommandAuthority,
+    ) -> CommandFuture {
+        match authority() {
+            Some(_guard) => self.command(command),
+            None => Box::pin(async {
+                Err(VenueError::new("authority ended").outcome(Outcome::NotSent))
+            }),
+        }
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities::BASE
     }
@@ -219,6 +231,7 @@ fn world_holding(holds: Holds) -> World {
             let delivered = delivered.clone();
             Arc::new(move || delivered.load(std::sync::atomic::Ordering::SeqCst))
         },
+        authority: crate::resident_auto_stop::authorizing(),
         holds,
     });
     world.delegated = delegated;
@@ -253,7 +266,10 @@ fn world_gated(gate: Gate) -> World {
         stopped.clone(),
         {
             let marked = marked.clone();
-            Box::new(move |id| marked.borrow_mut().push(id))
+            Box::new(move |id| {
+                marked.borrow_mut().push(id);
+                Box::new(()) as Mark
+            })
         },
     );
     World {
@@ -1468,6 +1484,7 @@ async fn an_unanswered_write_releases_its_signer_and_keeps_its_side_held() {
             Some(Box::new(Held(counted.clone())) as WriteHold)
         }),
         delivered: Arc::new(|| 0),
+        authority: crate::resident_auto_stop::authorizing(),
         holds: Holds::default(),
     });
     world.venue.silent.set(true);
@@ -1726,6 +1743,7 @@ async fn idle_cost(n: usize, seconds: u64, ticker_ms: u64) -> String {
                     delivered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     0
                 }),
+                authority: crate::resident_auto_stop::authorizing(),
                 holds: Holds::default(),
             })
         })
@@ -2368,6 +2386,7 @@ async fn admission_refuses_a_side_held_since_the_outside_check() {
                 Some(Box::new(()) as WriteHold)
             }),
             delivered: Arc::new(|| 0),
+            authority: crate::resident_auto_stop::authorizing(),
             holds: holds.clone(),
         });
         world.resident.deliver(&delivery(1, true));
@@ -2864,4 +2883,31 @@ async fn the_resident_adopts_no_untagged_whole_stop() {
     let tagged = touched_with(Some("tsaslwhole1aaaaaaaaaaaaaaaa")).await;
     assert!(!tagged.is_empty(), "control: {tagged:?}");
     assert_eq!(touched_with(None).await, Vec::<(String, String)>::new());
+}
+
+// TEAL-872..874: every resident write goes out under the authority its gate gives for the round's
+// policy revision. One that has ended (the account retired, a client attached, a newer revision,
+// the key returned) refuses the write before the venue sees it, `notSent`, so its side is not
+// held. The control authorizes, and the stop is placed and held until the store shows it.
+#[tokio::test]
+async fn a_write_goes_out_only_under_its_gates_authority() {
+    let placed = async |authorizes: bool| {
+        let revisions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut world = world();
+        world.resident.gate.authority = {
+            let revisions = revisions.clone();
+            Arc::new(move |revision| {
+                revisions.lock().unwrap().push(revision);
+                Some(Arc::new(move || {
+                    authorizes.then(|| Box::new(()) as safe_cex_algos::AuthorityGuard)
+                }))
+            })
+        };
+        world.resident.deliver(&delivery(3, true));
+        world.resident.round(true).await;
+        let revisions = revisions.lock().unwrap().clone();
+        (world.placed().len(), world.resident.held().len(), revisions)
+    };
+    assert_eq!(placed(true).await, (1, 1, vec![3]), "control");
+    assert_eq!(placed(false).await, (0, 0, vec![3]));
 }

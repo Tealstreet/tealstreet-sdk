@@ -2887,6 +2887,67 @@ async fn with_the_flag_off_a_delegated_account_runs_no_resident() {
     }
 }
 
+/// TEAL-872..874: the authority a resident write goes out under is read again at each signature
+/// and IO handoff, so a write already queued is fenced: it ends once a newer revision is
+/// delivered (TEAL-873), a client holds the account live or the account is retired (TEAL-874),
+/// or the resident key can no longer sign (TEAL-872). Each has its control.
+#[tokio::test(start_paused = true)]
+async fn a_queued_resident_write_is_fenced_by_its_authority() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            let live = account
+                .holders
+                .lock()
+                .unwrap()
+                .by_id
+                .get_mut(&7)
+                .unwrap()
+                .take();
+            let gate = auto_stop_gate(&registry, &account);
+            let authority = (gate.authority)(1).expect("the resident may write");
+            assert!(
+                authority().is_some(),
+                "control: queued on the newest revision"
+            );
+
+            assert!(
+                account.deliver_risk_policy(crate::resident_auto_stop::Delivery {
+                    revision: 2,
+                    ..Default::default()
+                })
+            );
+            assert!(authority().is_none(), "revision 2 was delivered after it");
+            let authority = (gate.authority)(2).unwrap();
+            assert!(authority().is_some(), "control: a write on revision 2");
+
+            *account.holders.lock().unwrap().by_id.get_mut(&7).unwrap() = live;
+            assert!(authority().is_none(), "a client holds the account live");
+            park(&account, 7);
+            assert!(authority().is_some(), "control: parked again");
+
+            let guard = authority().unwrap();
+            assert!(
+                crate::accounts::testing::signer_busy(&account),
+                "a held guard holds a return to the browser off"
+            );
+            drop(guard);
+            registry.dispose(&account, Disposal::PageDisposed);
+            assert!(authority().is_none(), "the account is retired");
+
+            let (other, _inbox) = resident(&registry, "B");
+            park(&other, 7);
+            let gate = auto_stop_gate(&registry, &other);
+            let authority = (gate.authority)(0).unwrap();
+            assert!(authority().is_some(), "control");
+            other.delegated().unwrap().revoke();
+            assert!(authority().is_none(), "the resident key is erased");
+            registry.dispose(&other, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 /// TEAL-873 (c): the one ingress publishes a policy's revision to the account before its algo
 /// host reads it, and the resident's gate reads it from there.
 #[tokio::test(start_paused = true)]

@@ -1146,6 +1146,11 @@ fn resident_auto_stop_gate_when(
         delivered: Arc::new(move || {
             delivered().map_or(0, |account| account.running.risk_revision())
         }),
+        authority: Arc::new(|_| {
+            Some(Arc::new(|| {
+                Some(Box::new(()) as safe_cex_algos::AuthorityGuard)
+            }))
+        }),
         holds,
     })
 }

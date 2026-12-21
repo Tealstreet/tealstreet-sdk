@@ -2459,10 +2459,11 @@ fn owed_on_rejoin(op: &str) -> bool {
 
 /// Marks a command as the resident's own on `port` (TEAL-835): `Port::settle` then reads the
 /// account's pre-dispatch refusal of it and keeps its partial-effect evidence.
-fn resident_marker(port: &Rc<Port>) -> Box<dyn Fn(CommandId)> {
+fn resident_marker(port: &Rc<Port>) -> Box<dyn Fn(CommandId) -> crate::resident_auto_stop::Mark> {
     let port = port.clone();
     Box::new(move |id| {
         port.resident_commands.borrow_mut().insert(id);
+        Box::new(())
     })
 }
 
@@ -2569,6 +2570,7 @@ mod tests {
                             Some(Box::new(()) as WriteHold)
                         }),
                         delivered: Arc::new(|| 0),
+                        authority: crate::resident_auto_stop::authorizing(),
                         holds: holds.clone(),
                     };
                     let resident = Resident::new(
@@ -2613,6 +2615,29 @@ mod tests {
                 })
                 .await;
         }
+    }
+
+    /// TEAL-898 (round-6 review of #4417): a resident command's mark lasts only as long as the
+    /// write the resident awaits: answered, refused before the port queued it, timed out or
+    /// drained on a rejoin, it is unmarked, so the id never stays marked for a later chaser, TWAP
+    /// or exec command to reuse. The control is a mark still held.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resident_mark_ends_with_its_write() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let port = Rc::new(test_port(&account));
+                let mark = resident_marker(&port);
+                let held = mark(5);
+                let ended = mark(6);
+                drop(ended);
+                let marked = port.resident_commands.borrow().clone();
+                assert!(marked.contains(&5), "control: its write is still awaited");
+                assert!(!marked.contains(&6), "{marked:?}");
+                drop(held);
+                assert!(port.resident_commands.borrow().is_empty());
+            })
+            .await;
     }
 
     /// CodeRabbit (#4417): the native host refuses a command it never queued (its pending limit,
