@@ -783,8 +783,16 @@ fn a_protective_stop_is_priced_as_the_venue_lists_it_never_as_the_hosts_row() {
     // with no venue row, the host's row protects nothing
     held.orders.clear();
     ghost.status = engine::OrderStatus::Open;
-    request.in_progress_orders = vec![ghost];
+    request.in_progress_orders = vec![ghost.clone()];
     request.candidate.legs[0].native_size = 0.01;
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
+
+    // nor does another market's venue row that shares its id (TS resolves on the symbol's rows)
+    let mut elsewhere = ghost;
+    elsewhere.symbol = "BTCUSDC".into();
+    elsewhere.price = 59_400.0;
+    held.orders = vec![elsewhere];
     let wire = opening_wire(&held, &request);
     assert!(!sends(&wire), "{wire}");
 }
