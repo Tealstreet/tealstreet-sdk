@@ -2080,13 +2080,6 @@ impl BitunixFutures {
                             }
                         }
                     }
-                    // A typed sized TP/SL push outranks a whole mark read from the list's shape.
-                    if tpsl && !o.kind.is_empty() && !o.kind.eq_ignore_ascii_case("POSITION_TPSL") {
-                        self.account.full_position_ids.remove(raw);
-                        for n in self.account.native.values_mut().filter(|n| n.raw_id == raw) {
-                            n.full_position = false;
-                        }
-                    }
                     if o.event == "CREATE"
                         && !self.account.terminal.contains_key(raw)
                         // A sparse CREATE must not manufacture a parent side for later fills.
