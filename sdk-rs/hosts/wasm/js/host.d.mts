@@ -828,10 +828,11 @@ export type EnforcedRiskOpeningRequest = {
    * must pass it: without it the host's own sends in flight are not reserved.
    */
   reservations?: EnforcedRiskReservationsWire;
-  /** Orders whose cancel the host sent that the store may still list as working. */
-  cancelingIds?: string[];
-  /** Entries whose price amend the host sent, at their new price (the `Updating` overlay). */
-  updatingPrices?: { id: string; price: number }[];
+  /**
+   * The host's in-progress order rows as `mergeOrdersWithInProgress` keeps them (its `creating` and `rest`, after its
+   * replacement and in-place checks): safe-cex `Order`s. The export merges them as the web's open-order list does.
+   */
+  inProgressOrders?: unknown[];
 };
 export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }
@@ -868,8 +869,7 @@ export type EnforcedRiskAutoStopRequest = {
   stopTerms?: EnforcedRiskStopTermsWire[];
   /** Read only. */
   reservations?: EnforcedRiskReservationsWire;
-  cancelingIds?: string[];
-  updatingPrices?: { id: string; price: number }[];
+  inProgressOrders?: unknown[];
 };
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }

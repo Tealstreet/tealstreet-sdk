@@ -4,7 +4,7 @@
 //! it). A host passes only its synced policy record and the order; the wasm engine exports both.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
@@ -98,12 +98,10 @@ pub struct OpeningRequest {
     /// The host's reservation ledger for the account, after `withAdoptedSendRows`.
     #[serde(default)]
     pub reservations: Option<Reservations>,
-    /// Orders whose cancel the host sent and the store may still list as working.
+    /// The host's in-progress rows as TS mergeOrdersWithInProgress keeps them (its `creating`
+    /// and `rest`): placements, cancels and amends the store may not show yet.
     #[serde(default)]
-    pub canceling_ids: Vec<String>,
-    /// Entries whose price amend the host sent, at their new price (TS `Updating` overlay).
-    #[serde(default)]
-    pub updating_prices: Vec<UpdatingPrice>,
+    pub in_progress_orders: Vec<engine::Order>,
 }
 
 /// What [`decide_opening`] answers, tagged by `kind`.
@@ -159,19 +157,9 @@ pub struct AutoStopRequest {
     /// As [`OpeningRequest::reservations`], read only.
     #[serde(default)]
     pub reservations: Option<Reservations>,
-    /// As [`OpeningRequest::canceling_ids`].
+    /// As [`OpeningRequest::in_progress_orders`].
     #[serde(default)]
-    pub canceling_ids: Vec<String>,
-    /// As [`OpeningRequest::updating_prices`].
-    #[serde(default)]
-    pub updating_prices: Vec<UpdatingPrice>,
-}
-
-/// An order's price while the host's amend of it is out.
-#[derive(Clone, Debug, Deserialize)]
-pub struct UpdatingPrice {
-    pub id: String,
-    pub price: f64,
+    pub in_progress_orders: Vec<engine::Order>,
 }
 
 /// A stop row's terms while an amend of it may or may not have landed: the farthest trigger, the
@@ -225,15 +213,14 @@ fn host_positions(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Vec<
         .collect()
 }
 
-/// `store` as the host sees it (TS getOpenOrderWithInProgressForAccount): the rows it is
-/// cancelling marked so, entries it is moving at their new price, without stop rows still being created, and each stop row priced at the host's terms,
-/// folded with the row so it is never nearer or larger than the venue shows it (TS
+/// `store` as the host sees it (TS getOpenOrderWithInProgressForAccount): its in-progress rows
+/// merged in, without stop rows still being created, and each stop row priced at the host's
+/// terms, folded with the row so it is never nearer or larger than the venue shows it (TS
 /// resolveUncertainStops, pricedRow).
 fn with_host_rows<'a>(
     store: &'a AlgoStore,
     terms: &[StopTerms],
-    canceling: &[String],
-    updating: &[UpdatingPrice],
+    in_progress: &[engine::Order],
 ) -> Cow<'a, AlgoStore> {
     let stop_like = |row: &engine::Order| {
         matches!(
@@ -243,26 +230,12 @@ fn with_host_rows<'a>(
     };
     let creating =
         |row: &engine::Order| stop_like(row) && row.status == engine::OrderStatus::Creating;
-    if terms.is_empty()
-        && canceling.is_empty()
-        && updating.is_empty()
-        && !store.orders.iter().any(creating)
-    {
+    if terms.is_empty() && in_progress.is_empty() && !store.orders.iter().any(creating) {
         return Cow::Borrowed(store);
     }
     let mut priced = store.clone();
-    // the overlay lands only on a row still working, as TS mergeOrdersWithInProgress does
-    for row in priced.orders.iter_mut().filter(|row| {
-        matches!(
-            row.status,
-            engine::OrderStatus::Open | engine::OrderStatus::Updating
-        )
-    }) {
-        if canceling.contains(&row.id) {
-            row.status = engine::OrderStatus::Canceling;
-        } else if let Some(update) = updating.iter().find(|u| u.id == row.id && !stop_like(row)) {
-            row.price = update.price;
-        }
+    if !in_progress.is_empty() {
+        priced.orders = merged_with_in_progress(&store.orders, in_progress);
     }
     priced.orders.retain_mut(|row| {
         // a stop not yet at the venue protects nothing (TS resolveUncertainStops)
@@ -322,6 +295,45 @@ fn web_takes_reduce_only_market(venue: &str) -> bool {
             | "bitget"
             | "hyperliquid"
     )
+}
+
+/// TS mergeOrdersWithInProgress on the rows the host kept (identity is the id, within one
+/// account): placements first, then each venue row as the host's row with the venue's size and
+/// fills, then the host's rows the venue does not list yet; a closed or cancelled row is dropped.
+fn merged_with_in_progress(
+    rows: &[engine::Order],
+    in_progress: &[engine::Order],
+) -> Vec<engine::Order> {
+    let done = |o: &engine::Order| {
+        matches!(
+            o.status,
+            engine::OrderStatus::Canceled | engine::OrderStatus::Closed
+        )
+    };
+    let is_creating = |o: &&engine::Order| o.status == engine::OrderStatus::Creating;
+    let rest: Vec<&engine::Order> = in_progress.iter().filter(|o| !is_creating(o)).collect();
+    let venue_rows = rows
+        .iter()
+        .map(|row| match rest.iter().find(|o| o.id == row.id) {
+            Some(host) if !done(row) => engine::Order {
+                amount: row.amount,
+                remaining: row.remaining,
+                filled: row.filled,
+                extra: row.extra.clone(),
+                ..(*host).clone()
+            },
+            _ => row.clone(),
+        });
+    let mut seen = HashSet::new();
+    in_progress
+        .iter()
+        .filter(is_creating)
+        .cloned()
+        .chain(venue_rows)
+        .chain(rest.iter().map(|o| (*o).clone()))
+        .filter(|o| seen.insert(o.id.clone()))
+        .filter(|o| !done(o))
+        .collect()
 }
 
 /// TS withOrderStop: the side's planned stop becomes the farther of the plan and `own`.
@@ -394,12 +406,7 @@ pub fn decide_opening(
     extras: &StoreExtras,
     request: &OpeningRequest,
 ) -> OpeningAnswer {
-    let store = &*with_host_rows(
-        store,
-        &request.stop_terms,
-        &request.canceling_ids,
-        &request.updating_prices,
-    );
+    let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return OpeningAnswer::NoMarket;
     };
@@ -493,12 +500,7 @@ pub fn plan_auto_stop(
     extras: &StoreExtras,
     request: &AutoStopRequest,
 ) -> AutoStopAnswer {
-    let store = &*with_host_rows(
-        store,
-        &request.stop_terms,
-        &request.canceling_ids,
-        &request.updating_prices,
-    );
+    let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return AutoStopAnswer::NoMarket;
     };

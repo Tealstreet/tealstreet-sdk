@@ -138,8 +138,7 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         farthest_brackets: PerSide::default(),
         stop_terms: Vec::new(),
         reservations: None,
-        canceling_ids: Vec::new(),
-        updating_prices: Vec::new(),
+        in_progress_orders: Vec::new(),
     }
 }
 
@@ -583,7 +582,9 @@ fn a_stop_the_host_is_cancelling_protects_nothing() {
     );
 
     // the cancel is out; the engine still lists the stop open
-    request.canceling_ids = vec!["sl".into()];
+    let mut ghost = held.orders[0].clone();
+    ghost.status = engine::OrderStatus::Canceling;
+    request.in_progress_orders = vec![ghost];
     let wire = opening_wire(&held, &request);
     assert!(!sends(&wire), "{wire}");
 }
@@ -640,9 +641,70 @@ fn an_entry_whose_price_amend_is_out_is_priced_at_its_new_price() {
     assert_eq!(wire["outcome"]["nativeSize"], 0.03, "{wire}");
 
     // the entry is being moved to 59,999; the store still shows 59,500
-    request.updating_prices =
-        vec![serde_json::from_value(json!({ "id": "entry", "price": 59_999.0 })).unwrap()];
+    let mut ghost = held.orders[1].clone();
+    ghost.status = engine::OrderStatus::Updating;
+    ghost.price = 59_999.0;
+    request.in_progress_orders = vec![ghost];
     let wire = opening_wire(&held, &request);
-    let sent = wire["outcome"]["nativeSize"].as_f64().unwrap_or(0.0);
-    assert!(sent < 0.03, "{wire}");
+    let moved = wire["outcome"]["nativeSize"].as_f64().unwrap_or(0.0);
+    assert!(moved < 0.03, "{wire}");
+
+    // mid cancel-replace the venue row is gone: the host's row still holds the entry
+    held.orders.truncate(1);
+    let wire = opening_wire(&held, &request);
+    assert_eq!(
+        wire["outcome"]["nativeSize"].as_f64(),
+        Some(moved),
+        "{wire}"
+    );
+}
+
+#[test]
+fn an_opening_trigger_the_host_is_moving_is_priced_at_its_new_trigger() {
+    let mut held = store(Some(long(0.1)));
+    held.venue = "binance".into();
+    held.orders.push(owned_long_stop(59_400.0).0);
+    let mut trigger = engine::CancelOrderRef {
+        id: "trigger".into(),
+        symbol: SYMBOL.into(),
+    }
+    .limit_stand_in();
+    trigger.kind = engine::OrderType::StopLoss;
+    trigger.side = engine::OrderSide::Buy;
+    trigger.price = 60_010.0;
+    trigger.amount = 0.02;
+    trigger.remaining = 0.02;
+    held.orders.push(trigger);
+    let mut policy = enforced(false);
+    policy.planned_stops =
+        serde_json::from_value(json!({ "main": { SYMBOL: { "long": 59_400.0 } } })).unwrap();
+    let mut request = opening(policy, 0.02);
+    request.gate_mode = GateMode::Cap;
+    request.candidate.attached_stop = Some(59_400.0);
+    request.farthest_brackets.long = Some(59_400.0);
+    let before = opening_wire(&held, &request);
+    let was = before["outcome"]["nativeSize"].as_f64().unwrap_or(0.0);
+
+    let mut ghost = held.orders[1].clone();
+    ghost.status = engine::OrderStatus::Updating;
+    ghost.price = 60_400.0;
+    request.in_progress_orders = vec![ghost];
+    let wire = opening_wire(&held, &request);
+    let moved = wire["outcome"]["nativeSize"].as_f64().unwrap_or(0.0);
+    assert!(moved < was, "{was} then {wire}");
+}
+
+#[test]
+fn a_host_passes_its_safe_cex_order_rows_as_they_are() {
+    let request: AutoStopRequest = serde_json::from_value(json!({
+        "account": "main", "symbol": SYMBOL, "side": "long", "policy": {}, "now": NOW,
+        "inProgressOrders": [{
+            "id": "sl", "status": "canceling", "symbol": SYMBOL, "type": "stop_market",
+            "side": "sell", "price": 59_400.0, "amount": 0.0, "filled": 0.0, "remaining": 0.0,
+            "reduceOnly": true, "close": true, "lastUpdate": NOW, "info": { "raw": 1 },
+            "tpTriggerType": "mark", "extra": { "remainingNative": 0.1, "isFromChaser": false },
+        }],
+    }))
+    .unwrap();
+    assert_eq!(request.in_progress_orders[0].status, engine::OrderStatus::Canceling);
 }

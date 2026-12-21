@@ -18,8 +18,8 @@ venue's rule for a stop riding a resting limit. What only the host holds comes i
 request: its reservation ledger (`reservations`, which an opening's answer returns with
 the resting orders reserved), opening size neither shows (`extraEntries`), its
 farthest-bracket record as it holds it (`farthestBrackets`), the terms of stops with an
-unsettled amend (`stopTerms`), the orders it is cancelling (`cancelingIds`), the entries
-it is moving (`updatingPrices`) and whether
+unsettled amend (`stopTerms`), its in-progress order rows (`inProgressOrders`, merged as
+the web's open-order list merges them) and whether
 the order only opens (`opening`). A stop row still being created protects nothing, and
 a one-way flip gets closing credit only on the venues where the web sends reduce-only
 markets. Outside Auto SL the order's
