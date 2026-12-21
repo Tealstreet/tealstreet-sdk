@@ -247,7 +247,8 @@ fn signed_spot_order_uses_shifted_asset_and_eight_decimal_cap() {
     assert_eq!(w["a"], 10001);
     assert_eq!(w["p"], "0.000937");
     assert_eq!(w["r"], false);
-    assert!(payload["action"]["builder"].is_null());
+    // TEAL-950: the spot venue routes through the same builder as perps.
+    assert_eq!(payload["action"]["builder"]["f"], 10, "{payload}");
     assert!(
         payload["signature"]["r"]
             .as_str()
