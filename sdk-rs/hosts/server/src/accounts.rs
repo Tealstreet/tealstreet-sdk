@@ -4488,15 +4488,17 @@ impl Registry {
 
     /// A resume naming a session still open for the same user: the old socket
     /// dropped without a close frame. Tells it to close; resolves once parked.
+    /// Only that session's in-band proof closes it, never the URL id alone (TEAL-376).
     pub fn take_over(
         &self,
         resume_id: &str,
         user: &str,
+        proof: Option<&str>,
     ) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let mut open = self.open.lock().unwrap();
         let session = open
             .get_mut(resume_id)
-            .filter(|session| session.user == user)?;
+            .filter(|session| session.user == user && proof_matches(Some(&session.proof), proof))?;
         let (parked, wait) = tokio::sync::oneshot::channel();
         session.parked.push(parked);
         session.close.notify_one();
@@ -6988,11 +6990,19 @@ pub(crate) mod tests {
                     "nothing is parked while the old socket looks open"
                 );
                 assert!(
-                    registry.take_over("r1", "other").is_none(),
+                    registry
+                        .take_over("r1", "other", Some("proof-r1"))
+                        .is_none(),
                     "never another user's"
                 );
+                for presented in [None, Some("proof-r2")] {
+                    assert!(
+                        registry.take_over("r1", "u", presented).is_none(),
+                        "never the URL id alone (TEAL-376)"
+                    );
+                }
                 registry
-                    .take_over("r1", "u")
+                    .take_over("r1", "u", Some("proof-r1"))
                     .expect("the open session")
                     .await
                     .unwrap();

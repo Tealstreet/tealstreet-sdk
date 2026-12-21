@@ -741,6 +741,32 @@ async fn cosigned_resume_needs_the_parking_proof_not_only_the_url_id() {
 }
 
 #[tokio::test]
+async fn a_user_drain_landing_before_the_proof_frame_resumes_nothing() {
+    let f = fixture_with_auth(true).await;
+    let mut device = Device::default();
+    let mut resident = Resident::start(&f, &mut device).await;
+    let mut previous = resident.session.take().unwrap();
+    previous.identity.resumable = true;
+    let (from, proof) = (previous.resume_id.clone(), previous.resume_proof.clone());
+    previous.close();
+    let (mut resumed, mut sent) = candidate(&f, "alice");
+    resumed.identity.resumable = true;
+    resumed.identity.resume_from = Some(from);
+    resumed.open().await;
+    // The resume now waits a client round trip for its proof; a move decided meanwhile wins.
+    f.registry
+        .start_user_drain("alice", crate::user_drain::DEFAULT_CAP_MS);
+    assert!(resumed.draining_closed());
+    resumed.present_resume_proof(&proof).await;
+    let session: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+    assert_eq!(session["d"]["resumed"], false);
+    assert!(resumed.joined.is_empty());
+    assert_ne!(resident.link.socket(), resumed.socket);
+    resumed.identity.resumable = false;
+    resumed.close();
+}
+
+#[tokio::test]
 async fn a_live_session_is_taken_over_only_with_its_in_band_proof() {
     let f = fixture_with_auth(true).await;
     let (mut live, _live_sent) = candidate(&f, "alice");

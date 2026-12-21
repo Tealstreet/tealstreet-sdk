@@ -344,6 +344,13 @@ impl Session {
         }
     }
 
+    /// The user is being moved off this box: nothing resumes onto this socket.
+    fn draining_closed(&self) -> bool {
+        self.user_socket
+            .as_ref()
+            .is_some_and(crate::user_drain::Socket::should_close)
+    }
+
     fn router_fenced(&self) -> bool {
         self.identity
             .user
@@ -367,11 +374,7 @@ impl Session {
     /// Whether a drain moves this socket now: break-glass moves every socket,
     /// a waiting drain only one whose accounts run no chase or TWAP.
     pub fn drain_close(&mut self) -> Option<Close> {
-        let user_moves = self.router_fenced()
-            || self
-                .user_socket
-                .as_ref()
-                .is_some_and(crate::user_drain::Socket::should_close);
+        let user_moves = self.router_fenced() || self.draining_closed();
         let moves = user_moves
             || match self.registry.drain_state() {
                 crate::accounts::Drain::Off => false,
@@ -390,11 +393,7 @@ impl Session {
         if self.router_fenced() {
             return true;
         }
-        if self
-            .user_socket
-            .as_ref()
-            .is_some_and(crate::user_drain::Socket::should_close)
-        {
+        if self.draining_closed() {
             return true;
         }
         match self.registry.drain_state() {
@@ -1121,11 +1120,7 @@ impl Session {
             self.send(envelope::session(&self.resume_id, false));
             return;
         }
-        if self
-            .user_socket
-            .as_ref()
-            .is_some_and(crate::user_drain::Socket::should_close)
-        {
+        if self.draining_closed() {
             self.send(envelope::session(&self.resume_id, false));
             return;
         }
@@ -1164,6 +1159,7 @@ impl Session {
             self.identity.token.clone(),
         ) && self.admission_token_valid()
             && !self.router_fenced()
+            && !self.draining_closed()
             && self.registry.resume_proven(&from, &user, proof)
         {
             let outputs = Arc::new(Mutex::new(HashMap::<String, Out>::new()));
@@ -1182,10 +1178,12 @@ impl Session {
             // Not parked yet: the old socket dropped without a close frame. Close it now.
             if accounts.is_empty()
                 && !self.token_expired()
-                && let Some(parked) = self.registry.take_over(&from, &user)
+                && let Some(parked) = self.registry.take_over(&from, &user, proof)
             {
                 let _ = tokio::time::timeout(TAKEOVER_WAIT, parked).await;
-                if self.admission_token_valid() {
+                // A fence or user drain may have landed during the wait.
+                if self.admission_token_valid() && !self.router_fenced() && !self.draining_closed()
+                {
                     accounts = self
                         .registry
                         .resume(&from, &user, self.socket, token, &outbox);

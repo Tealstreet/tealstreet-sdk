@@ -130,6 +130,18 @@ async fn token_expiry_does_not_consume_a_parked_resume() {
             expired.present_resume_proof(&proof).await;
             assert!(expired.joined.is_empty(), "expired socket cannot resume");
             assert!(!registry.holds(&account, expired.socket));
+            // Valid at `open()`, expired by the time its proof frame arrives.
+            let (mut late, _sent) = user_session(registry.clone(), "alice");
+            late.identity.resume_from = Some(resume.clone());
+            late.open().await;
+            expire(&mut late);
+            late.present_resume_proof(&proof).await;
+            assert!(
+                late.joined.is_empty(),
+                "expired before its proof cannot resume"
+            );
+            assert!(!registry.holds(&account, late.socket));
+            late.close();
             let (mut fresh, _sent) = user_session(registry.clone(), "alice");
             fresh.identity.resume_from = Some(resume);
             fresh.open().await;
@@ -140,6 +152,42 @@ async fn token_expiry_does_not_consume_a_parked_resume() {
             );
             expired.close();
             fresh.close();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_router_fence_before_the_proof_frame_resumes_nothing() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut registry = crate::accounts::tests::registry();
+            Arc::get_mut(&mut registry).unwrap().router_leases = Arc::new(
+                crate::router_lease::Users::new(crate::router_lease::Config {
+                    enforce: true,
+                    box_id: Some("01".into()),
+                    enable_grace_until: Some(now_ms() + 10_000),
+                    ..Default::default()
+                }),
+            );
+            let init = acct_init();
+            let account = crate::accounts::testing::trading_account(&registry, "alice", &init);
+            let (mut first, _sent) = user_session(registry.clone(), "alice");
+            first.init(init).await.unwrap();
+            let (resume, proof) = (first.resume_id.clone(), first.resume_proof.clone());
+            first.close();
+            let (mut next, _sent) = user_session(registry.clone(), "alice");
+            next.identity.resume_from = Some(resume);
+            next.open().await;
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(11)).await;
+            assert!(registry.user_lease_fenced("alice"));
+            next.present_resume_proof(&proof).await;
+            assert!(
+                next.joined.is_empty(),
+                "a fenced user resumes nothing (TEAL-376)"
+            );
+            assert!(!registry.holds(&account, next.socket));
+            next.close();
         })
         .await;
 }

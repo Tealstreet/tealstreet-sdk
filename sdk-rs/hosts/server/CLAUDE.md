@@ -786,8 +786,9 @@ or takes over a session, COSIGNED included. A socket that presents it
 sends `resume {resumeProof}` as its first frame; `open()` registers the socket's
 own proof and defers the session frame until then, and `finish_resume` checks
 `Registry::resume_proven` (the open session's proof while it is still open,
-else the parked entry's bound proof) and the router fence before `resume` or
-`take_over`. Any other first frame gets
+else the parked entry's bound proof), the router fence and a user drain before
+`resume` or `take_over`, and again after a takeover's wait; `take_over` also
+checks the proof itself. Any other first frame gets
 `session {resumed:false}` and is then handled normally. `Parked::expires_at`
 makes the 60-second grace a deadline at every claim, independent of its timer.
 
