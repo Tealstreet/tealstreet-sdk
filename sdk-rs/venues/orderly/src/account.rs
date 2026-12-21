@@ -111,8 +111,10 @@ fn validate_execution_numbers(r: &OrderRow<'_>) -> Result<(), String> {
 }
 
 struct PreparedFill {
-    total: Option<(String, Cursor)>,
+    total: Option<Cursor>,
     execution_id: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    native_ids: [Option<String>; 2],
     delivery: Option<(Fill, Cursor)>,
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -128,7 +130,44 @@ struct StopFill {
     last: Option<f64>,
     consistent: bool,
     closed_at: Option<NonZeroU64>,
-    delivered: bool,
+    delivery: TerminalDelivery,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum TerminalDelivery {
+    Unseen,
+    Seen([Option<String>; 2]),
+    DistinctExecutions,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TerminalDelivery {
+    fn observe(&mut self, ids: [Option<String>; 2], delivered: bool) -> bool {
+        match self {
+            Self::Unseen if delivered && ids.iter().any(Option::is_some) => {
+                *self = Self::Seen(ids);
+            }
+            Self::Seen(previous) => {
+                let same_execution = match (&previous[0], &ids[0]) {
+                    (Some(before), Some(now)) => before == now,
+                    _ => previous[1].is_some() && previous[1] == ids[1],
+                };
+                if same_execution {
+                    for (prior, incoming) in previous.iter_mut().zip(ids) {
+                        if prior.is_none() {
+                            *prior = incoming;
+                        }
+                    }
+                    return true;
+                }
+                if delivered && ids.iter().any(Option::is_some) {
+                    *self = Self::DistinctExecutions;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -203,10 +242,14 @@ struct PreparedExecution<'r, 'a> {
     #[cfg(not(target_arch = "wasm32"))]
     sparse_stop_fill: Option<StopFill>,
 }
+struct SparseExecution {
+    order: Order,
+    fill: Option<PreparedFill>,
+}
+
 enum PreparedRows<'r, 'a> {
     Sparse {
-        order: Box<Order>,
-        fill: Option<PreparedFill>,
+        execution: Box<SparseExecution>,
         seq: Option<u64>,
         timestamp: u64,
     },
@@ -1664,13 +1707,13 @@ impl Orderly {
 
     fn prepare_fill(&self, r: &OrderRow<'_>, order: &Order) -> Result<PreparedFill, String> {
         let prepared = self.prepare_fill_economics(r, &order.id)?;
-        let total = prepared
-            .observation()
-            .map(|total| (order.id.clone(), total));
-        let execution_id = Self::native_fill_ids(r, &order.id)
-            .into_iter()
+        let total = prepared.observation();
+        let native_ids = Self::native_fill_ids(r, &order.id);
+        let execution_id = native_ids
+            .iter()
             .flatten()
             .next()
+            .cloned()
             .unwrap_or_else(|| {
                 let filled = r
                     .total_executed_quantity
@@ -1681,6 +1724,8 @@ impl Orderly {
         Ok(PreparedFill {
             total,
             execution_id,
+            #[cfg(not(target_arch = "wasm32"))]
+            native_ids,
             delivery: prepared.delivery().map(|delivery| {
                 (
                     Fill {
@@ -1710,8 +1755,8 @@ impl Orderly {
         prepared: PreparedFill,
         terminal_stop: bool,
     ) {
-        if let Some((id, total)) = prepared.total {
-            self.account.totals.insert(id, total);
+        if let Some(total) = prepared.total {
+            self.account.totals.insert(order.id.clone(), total);
         }
         let event = prepared.execution_id;
         let duplicate = self.account.executions.contains(&event);
@@ -1725,14 +1770,17 @@ impl Orderly {
                 .find(|stop| stop.leaf_id == order.id)
                 .expect("terminal observation recorded before delivery");
             let native_match = stop.execution_ids.iter().flatten().any(|id| *id == event);
-            // Only terminal copies of this child can share its trade and match reference.
-            if native_match && stop.consistent {
-                if stop.delivered {
-                    return;
-                }
-                stop.delivered = duplicate || prepared.delivery.is_some();
+            // Only a shared native reference links terminal deliveries for this child.
+            if stop.consistent
+                && stop.delivery.observe(
+                    prepared.native_ids,
+                    duplicate || prepared.delivery.is_some(),
+                )
+            {
+                return;
             }
-            position_observed || native_match
+            position_observed
+                || (native_match && !matches!(stop.delivery, TerminalDelivery::DistinctExecutions))
         } else {
             false
         };
@@ -1817,7 +1865,7 @@ impl Orderly {
             last: r.executed_quantity.map(|value| value.0),
             consistent: matches!(r.status.as_ref(), "" | "FILLED"),
             closed_at: None,
-            delivered: false,
+            delivery: TerminalDelivery::Unseen,
         };
         proof.consistent &=
             StopFill::merge_quantity(&mut proof.cumulative, r.executed.map(|value| value.0));
@@ -2051,8 +2099,7 @@ impl Orderly {
                     #[cfg(not(target_arch = "wasm32"))]
                     sparse_stop_fill,
                     rows: PreparedRows::Sparse {
-                        order: Box::new(order),
-                        fill,
+                        execution: Box::new(SparseExecution { order, fill }),
                         seq: r.seq,
                         timestamp,
                     },
@@ -2224,11 +2271,11 @@ impl Orderly {
                 return;
             }
             PreparedRows::Sparse {
-                order,
-                fill,
+                execution,
                 seq,
                 timestamp,
             } => {
+                let SparseExecution { order, fill } = *execution;
                 if let Some(fill) = fill {
                     self.commit_fill(cx, &order, fill, terminal_stop);
                 }
@@ -2238,7 +2285,7 @@ impl Orderly {
                 self.account.order_revisions[1] += 1;
                 self.terminal_order(&order.id);
                 self.account.proofs.remove(&order.id);
-                cx.store.upsert_order(*order);
+                cx.store.upsert_order(order);
                 return;
             }
             PreparedRows::Mapped(rows) => rows,

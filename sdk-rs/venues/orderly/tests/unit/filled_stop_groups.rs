@@ -100,8 +100,8 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
 #[test]
 fn orderly_stop_fill_requires_consistent_terminal_evidence() {
     use Step::{
-        Ack, CachedPartial, Check, DropChild, Fill, MatchAndTrade, MatchOnly, OrdinaryFill, Poll,
-        Position, Snapshot, Unkeyed,
+        Ack, CachedPartial, Check, DistinctMatchAndTrade, DropChild, Fill, MatchAndTrade,
+        MatchOnly, OrdinaryFill, Poll, Position, Snapshot, Unkeyed,
     };
     #[derive(Clone, Copy)]
     enum Step {
@@ -110,6 +110,7 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
         Unkeyed(u64, &'static str),
         MatchOnly(u64, &'static str),
         MatchAndTrade(u64, &'static str),
+        DistinctMatchAndTrade(u64, &'static str),
         CachedPartial,
         DropChild,
         OrdinaryFill(u8, &'static str),
@@ -202,6 +203,18 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
             ],
             true,
             1,
+        ),
+        (
+            "disjoint native IDs do not suppress a distinct delivery",
+            &[
+                Ack,
+                Position(3200, 0),
+                Position(3400, 2),
+                MatchOnly(3100, mapped),
+                DistinctMatchAndTrade(3100, mapped),
+            ],
+            true,
+            2,
         ),
         (
             "undated first with stale REST",
@@ -498,11 +511,13 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
                 Fill(at, details)
                 | Unkeyed(at, details)
                 | MatchOnly(at, details)
-                | MatchAndTrade(at, details) => {
+                | MatchAndTrade(at, details)
+                | DistinctMatchAndTrade(at, details) => {
                     let identity = match step {
                         Fill(..) => r#","tradeId":700"#,
                         MatchOnly(..) => r#","match_id":701"#,
                         MatchAndTrade(..) => r#","tradeId":700,"match_id":701"#,
+                        DistinctMatchAndTrade(..) => r#","tradeId":700,"match_id":702"#,
                         _ => "",
                     };
                     let time = if at == 0 {
