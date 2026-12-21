@@ -886,6 +886,9 @@ export type EnforcedRiskAutoStopAnswer =
     wholeStopId: string | null;
     /** The frozen max loss record after this plan, for `trade.enforcedRiskAutoStopFrozen`. */
     frozen: unknown;
-    /** The ownership record after this plan, for `trade.enforcedRiskAutoStopOwned`: write it back before the next plan. */
+    /**
+     * The ownership record after this plan, for `trade.enforcedRiskAutoStopOwned`: merge it into the stored record
+     * before the next plan. The engine keeps the rest of Auto SL's memory between calls itself.
+     */
     owned: unknown;
   };

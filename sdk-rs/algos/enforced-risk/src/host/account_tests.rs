@@ -147,11 +147,21 @@ fn a_market_the_store_does_not_list_has_no_answer() {
     let empty = AlgoStore::default();
     let extras = StoreExtras::default();
     assert_eq!(
-        decide_opening(&empty, &extras, &opening(enforced(true), 0.1)),
+        decide_opening(
+            &mut RiskSession::default(),
+            &empty,
+            &extras,
+            &opening(enforced(true), 0.1)
+        ),
         OpeningAnswer::NoMarket
     );
     assert_eq!(
-        plan_auto_stop(&empty, &extras, &auto_stop(enforced(true))),
+        plan_auto_stop(
+            &mut RiskSession::default(),
+            &empty,
+            &extras,
+            &auto_stop(enforced(true))
+        ),
         AutoStopAnswer::NoMarket
     );
 }
@@ -159,6 +169,7 @@ fn a_market_the_store_does_not_list_has_no_answer() {
 #[test]
 fn an_account_the_policy_leaves_off_sends_the_order_as_it_is() {
     let answer = decide_opening(
+        &mut RiskSession::default(),
         &store(None),
         &StoreExtras::default(),
         &opening(policy(json!({})), 0.1),
@@ -170,6 +181,7 @@ fn an_account_the_policy_leaves_off_sends_the_order_as_it_is() {
     assert_eq!(wire["autoSized"], false, "{wire}");
     assert_eq!(
         plan_auto_stop(
+            &mut RiskSession::default(),
             &store(None),
             &StoreExtras::default(),
             &auto_stop(policy(json!({})))
@@ -181,6 +193,7 @@ fn an_account_the_policy_leaves_off_sends_the_order_as_it_is() {
 #[test]
 fn an_unstopped_opening_past_the_max_loss_is_refused_with_its_key() {
     let answer = decide_opening(
+        &mut RiskSession::default(),
         &store(None),
         &StoreExtras::default(),
         &opening(enforced(false), 10.0),
@@ -194,6 +207,7 @@ fn an_unstopped_opening_past_the_max_loss_is_refused_with_its_key() {
 fn auto_sl_prices_an_opening_and_the_held_side_from_the_store() {
     let flat = store(None);
     let answer = decide_opening(
+        &mut RiskSession::default(),
         &flat,
         &StoreExtras::default(),
         &opening(enforced(true), 0.01),
@@ -210,6 +224,7 @@ fn auto_sl_prices_an_opening_and_the_held_side_from_the_store() {
     // a held side whose stop is not placed yet refuses an add, naming why
     let held = store(Some(long(0.1)));
     let answer = decide_opening(
+        &mut RiskSession::default(),
         &held,
         &StoreExtras::default(),
         &opening(enforced(true), 0.01),
@@ -226,7 +241,12 @@ fn auto_sl_prices_an_opening_and_the_held_side_from_the_store() {
         open,
         frozen,
         ..
-    } = plan_auto_stop(&held, &StoreExtras::default(), &auto_stop(enforced(true)))
+    } = plan_auto_stop(
+        &mut RiskSession::default(),
+        &held,
+        &StoreExtras::default(),
+        &auto_stop(enforced(true)),
+    )
     else {
         panic!("the held long is planned");
     };
@@ -241,6 +261,7 @@ fn auto_sl_prices_an_opening_and_the_held_side_from_the_store() {
 #[test]
 fn another_symbols_liquidation_never_bounds_the_stop() {
     let alone = plan_auto_stop(
+        &mut RiskSession::default(),
         &store(Some(long(0.1))),
         &StoreExtras::default(),
         &auto_stop(enforced(true)),
@@ -252,7 +273,12 @@ fn another_symbols_liquidation_never_bounds_the_stop() {
     eth.symbol = "ETHUSDT".into();
     eth.liquidation_price = 59_990.0;
     both.positions.insert(0, eth);
-    let with_eth = plan_auto_stop(&both, &StoreExtras::default(), &auto_stop(enforced(true)));
+    let with_eth = plan_auto_stop(
+        &mut RiskSession::default(),
+        &both,
+        &StoreExtras::default(),
+        &auto_stop(enforced(true)),
+    );
     assert!(matches!(alone, AutoStopAnswer::Plan { .. }), "{alone:?}");
     assert_eq!(with_eth, alone);
 }
@@ -263,6 +289,7 @@ fn a_send_the_store_does_not_show_yet_counts_against_the_opening() {
     let mut alone = opening(enforced(false), 0.01);
     alone.candidate.attached_stop = Some(59_000.0);
     let answer = serde_json::to_value(decide_opening(
+        &mut RiskSession::default(),
         &store(None),
         &StoreExtras::default(),
         &alone,
@@ -288,6 +315,7 @@ fn a_send_the_store_does_not_show_yet_counts_against_the_opening() {
     }))
     .unwrap();
     let answer = serde_json::to_value(decide_opening(
+        &mut RiskSession::default(),
         &store(None),
         &StoreExtras::default(),
         &OpeningRequest {
@@ -320,7 +348,13 @@ fn owned_long_stop(price: f64) -> (engine::Order, Value) {
 }
 
 fn opening_wire(store: &AlgoStore, request: &OpeningRequest) -> Value {
-    serde_json::to_value(decide_opening(store, &StoreExtras::default(), request)).unwrap()
+    serde_json::to_value(decide_opening(
+        &mut RiskSession::default(),
+        store,
+        &StoreExtras::default(),
+        request,
+    ))
+    .unwrap()
 }
 
 fn sends(wire: &Value) -> bool {
@@ -431,12 +465,22 @@ fn an_excluded_side_gets_no_auto_stop() {
 
     let held = store(Some(long(0.1)));
     assert_eq!(
-        plan_auto_stop(&held, &StoreExtras::default(), &auto_stop(policy)),
+        plan_auto_stop(
+            &mut RiskSession::default(),
+            &held,
+            &StoreExtras::default(),
+            &auto_stop(policy)
+        ),
         AutoStopAnswer::NotPlanned
     );
     // enforcement on, Auto SL off: the maintainer does not run
     assert_eq!(
-        plan_auto_stop(&held, &StoreExtras::default(), &auto_stop(enforced(false))),
+        plan_auto_stop(
+            &mut RiskSession::default(),
+            &held,
+            &StoreExtras::default(),
+            &auto_stop(enforced(false))
+        ),
         AutoStopAnswer::NotPlanned
     );
 }
@@ -462,14 +506,18 @@ fn a_limit_entry_carries_the_planned_stop_where_the_venue_rests_it() {
 #[test]
 fn auto_sl_prices_a_side_with_the_hosts_sends_not_in_the_store_yet() {
     let held = store(Some(long(0.05)));
-    let price =
-        |request: &AutoStopRequest| match plan_auto_stop(&held, &StoreExtras::default(), request) {
-            AutoStopAnswer::Plan {
-                result: AutoStopOrRefused::Price(at),
-                ..
-            } => at.price,
-            other => panic!("the held long is priced: {other:?}"),
-        };
+    let price = |request: &AutoStopRequest| match plan_auto_stop(
+        &mut RiskSession::default(),
+        &held,
+        &StoreExtras::default(),
+        request,
+    ) {
+        AutoStopAnswer::Plan {
+            result: AutoStopOrRefused::Price(at),
+            ..
+        } => at.price,
+        other => panic!("the held long is priced: {other:?}"),
+    };
     let alone = price(&auto_stop(enforced(true)));
     let mut request = auto_stop(enforced(true));
     request.extra_entries = vec![
@@ -742,7 +790,12 @@ fn a_protective_stop_is_priced_as_the_venue_lists_it_never_as_the_hosts_row() {
 }
 
 fn planned_price(store: &AlgoStore, request: &AutoStopRequest) -> AutoStopOrRefused {
-    match plan_auto_stop(store, &StoreExtras::default(), request) {
+    match plan_auto_stop(
+        &mut RiskSession::default(),
+        store,
+        &StoreExtras::default(),
+        request,
+    ) {
         AutoStopAnswer::Plan { result, .. } => result,
         other => panic!("the side is planned: {other:?}"),
     }
@@ -906,9 +959,12 @@ fn an_unshown_sent_stop_stops_matching_the_traders_stop_after_its_wait() {
         format!("{SYMBOL}|long|59800"): at,
         format!("{SYMBOL}|long|sent|59800"): at,
     } } });
-    let AutoStopAnswer::Plan { whole_stop_id, .. } =
-        plan_auto_stop(&held, &StoreExtras::default(), &auto_stop(policy))
-    else {
+    let AutoStopAnswer::Plan { whole_stop_id, .. } = plan_auto_stop(
+        &mut RiskSession::default(),
+        &held,
+        &StoreExtras::default(),
+        &auto_stop(policy),
+    ) else {
         panic!("the long is planned");
     };
     assert_eq!(whole_stop_id, None);
@@ -926,9 +982,12 @@ fn a_stop_the_trader_took_under_one_name_stays_theirs_under_its_paired_name() {
         "ids": { "main": { "100__200__sl": NOW - 60_000.0, "100": NOW - 60_000.0 } },
         "disowned": { "main": { "100": NOW - 10_000.0 } },
     });
-    let AutoStopAnswer::Plan { whole_stop_id, .. } =
-        plan_auto_stop(&held, &StoreExtras::default(), &auto_stop(policy))
-    else {
+    let AutoStopAnswer::Plan { whole_stop_id, .. } = plan_auto_stop(
+        &mut RiskSession::default(),
+        &held,
+        &StoreExtras::default(),
+        &auto_stop(policy),
+    ) else {
         panic!("the long is planned");
     };
     assert_eq!(whole_stop_id, None);
@@ -938,9 +997,12 @@ fn a_stop_the_trader_took_under_one_name_stays_theirs_under_its_paired_name() {
 fn the_ownership_a_plan_records_carries_to_the_next_plan() {
     let mut held = store(Some(long(0.1)));
     let mut first = auto_stop(enforced(true));
-    let AutoStopAnswer::Plan { frozen, owned, .. } =
-        plan_auto_stop(&held, &StoreExtras::default(), &first)
-    else {
+    let AutoStopAnswer::Plan { frozen, owned, .. } = plan_auto_stop(
+        &mut RiskSession::default(),
+        &held,
+        &StoreExtras::default(),
+        &first,
+    ) else {
         panic!("the long is planned");
     };
 
@@ -954,10 +1016,93 @@ fn the_ownership_a_plan_records_carries_to_the_next_plan() {
     first.now = NOW + 60_000.0;
     first.policy.frozen = frozen;
     first.policy.owned = owned;
-    let AutoStopAnswer::Plan { whole_stop_id, .. } =
-        plan_auto_stop(&held, &StoreExtras::default(), &first)
-    else {
+    let AutoStopAnswer::Plan { whole_stop_id, .. } = plan_auto_stop(
+        &mut RiskSession::default(),
+        &held,
+        &StoreExtras::default(),
+        &first,
+    ) else {
         panic!("the long is planned");
     };
     assert_eq!(whole_stop_id, None, "the trader's stop is theirs");
+}
+
+#[test]
+fn a_session_remembers_an_own_entrys_stop_trigger_across_calls() {
+    let scoped = |mut order: engine::Order, price: Option<f64>| {
+        order.extra = Some(engine::OrderExtra {
+            stop_scope: Some(engine::StopScope::Position),
+            conditional_order_price: price,
+            ..engine::OrderExtra::default()
+        });
+        order
+    };
+    let mut held = store(Some(long(0.1)));
+    held.orders
+        .push(scoped(traders_whole_stop("full", 59_400.0), None));
+    let mut entry = engine::CancelOrderRef {
+        id: "entry".into(),
+        symbol: SYMBOL.into(),
+    }
+    .limit_stand_in();
+    entry.side = engine::OrderSide::Buy;
+    entry.price = 59_900.0;
+    entry.amount = 0.01;
+    entry.remaining = 0.01;
+    let mut leg = entry.clone();
+    leg.id = "entry__stop_loss".into();
+    leg.parent_id = Some("entry".into());
+    leg.kind = engine::OrderType::StopLoss;
+    leg.side = engine::OrderSide::Sell;
+    leg.price = 59_800.0;
+    held.orders.push(entry);
+    held.orders.push(leg);
+    let mut policy = enforced(true);
+    policy.owned = json!({
+        "fresh": true,
+        "ids": { "main": { "full": NOW - 60_000.0 } },
+        "entries": { "main": { "entry": NOW - 60_000.0 } },
+    });
+
+    let mut session = RiskSession::default();
+    let mut plan = auto_stop(policy.clone());
+    let AutoStopAnswer::Plan { frozen, owned, .. } =
+        plan_auto_stop(&mut session, &held, &StoreExtras::default(), &plan)
+    else {
+        panic!("the long is planned");
+    };
+
+    // a minute later the entry filled: its leg became an untagged position stop-limit
+    held.orders.truncate(1);
+    let mut partial = scoped(traders_whole_stop("partial", 59_800.0), Some(59_799.0));
+    partial.amount = 0.05;
+    partial.remaining = 0.05;
+    held.orders.push(partial);
+    plan.now = NOW + 60_000.0;
+    plan.policy.frozen = frozen;
+    plan.policy.owned = owned;
+    let AutoStopAnswer::Plan {
+        result,
+        frozen,
+        owned,
+        ..
+    } = plan_auto_stop(&mut session, &held, &StoreExtras::default(), &plan)
+    else {
+        panic!("the long is planned");
+    };
+    assert!(!matches!(result, AutoStopOrRefused::Price(_)), "{result:?}");
+
+    let mut request = opening(policy, 0.01);
+    request.now = NOW + 60_000.0;
+    request.gate_mode = GateMode::Cap;
+    request.policy.frozen = frozen;
+    request.policy.owned = owned;
+    let wire = serde_json::to_value(decide_opening(
+        &mut session,
+        &held,
+        &StoreExtras::default(),
+        &request,
+    ))
+    .unwrap();
+    assert!(!sends(&wire), "{wire}");
 }

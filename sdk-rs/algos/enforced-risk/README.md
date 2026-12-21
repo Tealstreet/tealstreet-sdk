@@ -11,7 +11,9 @@ resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md
 the store the algos' port reads, through the same `read_trade` and
 `cli_gate` book the CLI gate and the resident use, and the engine
 exports them as `enforcedRiskOpening` and `enforcedRiskAutoStop`
-(`hosts/wasm/js/host.d.mts`). They decide as the web gate's `planOpening` and the
+(`hosts/wasm/js/host.d.mts`). The engine keeps one `RiskSession`, Auto SL's memory
+between calls as the web keeps it in module memory, and each request refreshes its
+settings. They decide as the web gate's `planOpening` and the
 maintainer do: Auto SL only on a side it is active for and not excluded, an add held
 to the side's frozen max loss, a trader's own stop in the auto stop's place, and the
 venue's rule for a stop riding a resting limit. What only the host holds comes in the

@@ -91,6 +91,28 @@ impl PolicyRecord {
     }
 }
 
+/// The Auto SL memory a host keeps between calls (TS module memory: attached-leg triggers,
+/// first sightings, ownership reads), beside the settings each request carries.
+#[derive(Default)]
+pub struct RiskSession {
+    state: Option<AutoStopState>,
+}
+
+impl RiskSession {
+    /// The session's state with `policy`'s settings, as a settings change reaches the web's.
+    fn state(&mut self, policy: &PolicyRecord) -> &mut AutoStopState {
+        let state = self.state.get_or_insert_with(|| policy.state());
+        state.mode = with_enforced_risk_defaults(&policy.mode);
+        state.set_stored_owned(&policy.owned);
+        state.set_frozen_max_loss(&policy.frozen);
+        state.set_auto_stop_excluded(&policy.excluded);
+        // the answer carries the whole record, and no host runs the server read here
+        state.take_owned_changes();
+        state.take_ownership_reads();
+        state
+    }
+}
+
 /// An opening order to admit on `account`'s `symbol`. `now` is epoch ms.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -442,6 +464,7 @@ struct StoreBookRequest<'a> {
 
 /// TS: decideEnforcedRiskOpening, on the account as its store shows it.
 pub fn decide_opening(
+    session: &mut RiskSession,
     store: &AlgoStore,
     extras: &StoreExtras,
     request: &OpeningRequest,
@@ -450,7 +473,7 @@ pub fn decide_opening(
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return OpeningAnswer::NoMarket;
     };
-    let state = request.policy.state();
+    let state = &*session.state(&request.policy);
     let account = request.account.as_str();
     let exchange = store.venue.as_str();
     let candidate = &request.candidate;
@@ -463,7 +486,7 @@ pub fn decide_opening(
         && !state.is_auto_stop_excluded(account, &request.symbol, side);
     let (mut book, ledger) = store_book(
         &trade,
-        &state,
+        state,
         exchange,
         StoreBookRequest {
             account,
@@ -498,7 +521,7 @@ pub fn decide_opening(
         exchange_name: Some(exchange),
     };
     match decide_enforced_risk_opening(
-        &state,
+        state,
         &book,
         &candidate,
         request.gate_mode,
@@ -536,6 +559,7 @@ pub fn decide_opening(
 
 /// TS: planSide for a held or resting side, on the account as its store shows it.
 pub fn plan_auto_stop(
+    session: &mut RiskSession,
     store: &AlgoStore,
     extras: &StoreExtras,
     request: &AutoStopRequest,
@@ -547,7 +571,7 @@ pub fn plan_auto_stop(
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return AutoStopAnswer::NoMarket;
     };
-    let mut state = request.policy.state();
+    let state = session.state(&request.policy);
     let account = request.account.as_str();
     let exchange = store.venue.as_str();
     // the maintainer's own checks before it plans a side; an excluded side stays the trader's
@@ -558,7 +582,7 @@ pub fn plan_auto_stop(
     }
     let book = store_book(
         &trade,
-        &state,
+        state,
         exchange,
         StoreBookRequest {
             account,
@@ -597,7 +621,7 @@ pub fn plan_auto_stop(
     };
     let plan = plan_side(
         &CorePricing,
-        &mut state,
+        state,
         account,
         &view,
         &request.symbol,

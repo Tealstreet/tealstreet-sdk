@@ -4,7 +4,7 @@
 //! exports only cross the boundary. Shapes: `EnforcedRisk*` in `js/host.d.mts`.
 use safe_cex_algos::AlgoStore;
 use safe_cex_enforced_risk::host::account::{
-    AutoStopRequest, OpeningRequest, decide_opening, plan_auto_stop,
+    AutoStopRequest, OpeningRequest, RiskSession, decide_opening, plan_auto_stop,
 };
 use safe_cex_enforced_risk::port::StoreExtras;
 use safe_cex_engine::Store;
@@ -49,7 +49,7 @@ impl WasmEngine {
     fn on_account<Q: DeserializeOwned, A: Serialize>(
         &self,
         request: &str,
-        answer: impl FnOnce(&AlgoStore, &StoreExtras, &Q) -> A,
+        answer: impl FnOnce(&mut RiskSession, &AlgoStore, &StoreExtras, &Q) -> A,
     ) -> Result<String, JsError> {
         let request: Q =
             serde_json::from_str(request).map_err(|error| JsError::new(&error.to_string()))?;
@@ -61,7 +61,13 @@ impl WasmEngine {
         let answered = self
             .algos
             .read_store(&*self.inner, |store| {
-                answer(store, &extras_of(store, engine, &synced_info), &request)
+                let mut session = self.algos.risk.borrow_mut();
+                answer(
+                    &mut session,
+                    store,
+                    &extras_of(store, engine, &synced_info),
+                    &request,
+                )
             })
             .ok_or_else(|| JsError::new("engine has no account store"))?;
         serde_json::to_string(&answered).map_err(|error| JsError::new(&error.to_string()))
