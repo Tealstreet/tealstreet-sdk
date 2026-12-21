@@ -599,7 +599,8 @@ fn an_amend_with_no_application_id_resolves_the_account_before_its_read() {
 #[test]
 fn a_frame_fed_protective_amend_resolves_identity_and_size_before_cancellation() {
     let (mut source, socket) = ready_custom("disabled", false, None, "30");
-    // TEAL-950: an approved source; an unconfirmed one confirms before cancelling.
+    // TEAL-950: an approved source. Without one this page (no application id) cannot read
+    // the approval, so it refuses the cancel-then-replace before cancelling anything.
     message(
         &mut source,
         socket,
@@ -711,10 +712,170 @@ fn a_frame_fed_protective_amend_resolves_identity_and_size_before_cancellation()
     }
 }
 
+/// A source frame holding one position take profit (oid 9), with this approval answer.
+fn protective_source_frame(approval: &str) -> Vec<u8> {
+    let (mut source, socket) = ready_custom("disabled", false, None, approval);
+    message(
+        &mut source,
+        socket,
+        1200.,
+        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","isPositionTpsl":true},"status":"open"}]}"#,
+    );
+    source.snapshot_frame(1500.).to_vec()
+}
+
+fn amend_take_profit(e: &mut Engine<Hyperliquid>) -> Vec<HttpRequest> {
+    e.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 90,
+            id: "9".into(),
+            price: Some(75.),
+            amount: None,
+        }),
+    );
+    http(prepared_now(e))
+}
+
+fn http(actions: Vec<Action>) -> Vec<HttpRequest> {
+    actions
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Http(r) => Some(r),
+            _ => None,
+        })
+        .collect()
+}
+
+fn amend_failure(actions: &[Action]) -> Option<&safe_cex_engine::VenueError> {
+    actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+        _ => None,
+    })
+}
+
+/// TEAL-950 review: a page with no application id reads the approval once the
+/// amend's role read resolves the account, beside its sizing read.
+#[test]
+fn an_unconfirmed_page_amend_reads_the_approval_after_its_role_read() {
+    let frame = protective_source_frame("null");
+    for approved in [true, false] {
+        let (mut e, _) = page_engine_for(None);
+        e.apply_frame(1500., &frame, true).unwrap();
+        let reads = amend_take_profit(&mut e);
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert_eq!(kind(&reads[0]), "userRole");
+        reply(
+            &mut e,
+            &reads[0],
+            200,
+            &format!(r#"{{"role":"agent","data":{{"user":"{ACCOUNT}"}}}}"#),
+        );
+        let mut reads = http(prepared_now(&mut e));
+        reads.sort_by_key(kind);
+        assert_eq!(
+            reads.iter().map(kind).collect::<Vec<_>>(),
+            ["maxBuilderFee", "orderStatus"],
+            "approval and sizing together, nothing cancelled"
+        );
+        answer_order_status(&mut e, &reads[1]);
+        reply(&mut e, &reads[0], 200, if approved { "30" } else { "0" });
+        let actions = prepared_now(&mut e);
+        let cancel = actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")));
+        assert_eq!(cancel, approved, "{actions:?}");
+        if !approved {
+            let error = amend_failure(&actions).expect("refused");
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert_eq!(
+                e.store().order("9").unwrap().status,
+                safe_cex_engine::model::OrderStatus::Open
+            );
+        }
+    }
+}
+
+/// TEAL-950 review: with no account address and no key to resolve one, no approval
+/// read can be issued, so the amend refuses at once instead of waiting to expire.
+#[test]
+fn a_page_amend_that_cannot_read_the_approval_refuses_at_once() {
+    let frame = protective_source_frame("null");
+    let (mut e, _) = page_engine_options(Options {
+        vault: Some(ACCOUNT.into()),
+        ..Options::default()
+    });
+    e.apply_frame(1500., &frame, true).unwrap();
+    e.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 90,
+            id: "9".into(),
+            price: Some(75.),
+            amount: None,
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let reads = http(actions);
+    assert!(
+        !reads.iter().any(|r| kind(r) == "maxBuilderFee"),
+        "no approval read: {reads:?}"
+    );
+    let sizing = reads
+        .iter()
+        .find(|r| kind(r) == "orderStatus")
+        .expect("sizing read");
+    answer_order_status(&mut e, sizing);
+    let actions = prepared_now(&mut e);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+        "{actions:?}"
+    );
+    let error = amend_failure(&actions).expect("refused without waiting");
+    assert!(
+        error.message.contains("builder fee approval is not confirmed"),
+        "{}",
+        error.message
+    );
+}
+
+/// TEAL-950 review: a source frame confirming the approval answers the amend's wait.
+#[test]
+fn a_source_approval_releases_an_amend_waiting_on_its_read() {
+    let (mut e, _) = page_engine();
+    e.apply_frame(1500., &protective_source_frame("null"), true)
+        .unwrap();
+    let mut reads = amend_take_profit(&mut e);
+    reads.sort_by_key(kind);
+    assert_eq!(
+        reads.iter().map(kind).collect::<Vec<_>>(),
+        ["maxBuilderFee", "orderStatus"]
+    );
+    answer_order_status(&mut e, &reads[1]);
+    let parked = prepared_now(&mut e);
+    assert!(
+        !parked
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+    );
+    e.apply_frame(1600., &protective_source_frame("30"), true)
+        .unwrap();
+    let actions = prepared_now(&mut e);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+        "the cancel goes out once the source confirms: {actions:?}"
+    );
+}
+
 #[test]
 fn a_retired_amend_role_cannot_resolve_or_release_its_successor() {
     let (mut source, socket) = ready_custom("disabled", false, None, "30");
-    // TEAL-950: an approved source; an unconfirmed one confirms before cancelling.
+    // TEAL-950: an approved source. Without one this page (no application id) cannot read
+    // the approval, so it refuses the cancel-then-replace before cancelling anything.
     message(
         &mut source,
         socket,

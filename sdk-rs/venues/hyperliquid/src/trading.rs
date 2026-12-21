@@ -94,7 +94,7 @@ pub struct Trading {
     active: Option<Job>,
     inflight: bool,
     /// A cancel-then-replace amend's fresh approval read (`BUILDER_UNCONFIRMED`).
-    builder_wait: Option<TimerId>,
+    pub(crate) builder_wait: Option<TimerId>,
     retry: Option<TimerId>,
     retry_step: usize,
     expected: HashSet<String>,
@@ -323,6 +323,8 @@ pub(crate) const SOURCE_ENDED: &str =
     "the order is no longer open (it may have filled or been cancelled)";
 /// A cancel-then-replace amend's replacement carries the builder, which Hyperliquid
 /// would refuse without an approval only after the source is gone.
+const BUILDER_WAIT_MARGIN_MS: f64 = 250.0;
+const BUILDER_UNAPPROVED: &str = "Builder fee has not been approved.";
 const BUILDER_UNCONFIRMED: &str =
     "the builder fee approval is not confirmed; approve the builder fee, then retry";
 /// Hyperliquid refuses an order worth less than this.
@@ -1195,10 +1197,12 @@ impl Hyperliquid {
                 return;
             }
             // Asked beside the sizing read: a read issued from its reply would be revoked.
-            let confirm = self.unconfirmed_builder(self.trading.active.as_ref().unwrap());
-            if confirm {
-                self.check_builder(cx);
-            }
+            // A page with no account address reads the approval once the amend's role read
+            // resolves one (`builder_after_role`); with neither, no answer can come, so the
+            // amend refuses at once instead of waiting out its bound.
+            let confirm = self.unconfirmed_builder(self.trading.active.as_ref().unwrap())
+                && (self.check_builder(cx)
+                    || (self.user().is_none() && self.options.key.is_some()));
             let job = self.trading.active.as_mut().unwrap();
             if confirm {
                 job.builder_read = ApprovalRead::Pending;
@@ -1216,13 +1220,15 @@ impl Hyperliquid {
         let job = self.trading.active.as_ref().unwrap();
         if self.unconfirmed_builder(job) {
             if job.builder_read == ApprovalRead::Pending {
-                // Its approval read is still out: wait within the amend's own bound.
+                // Its approval read is still out: wait within the amend's own bound, ending
+                // first so an unanswered read refuses with its own reason, not as expired.
                 let deadline = job.amend_deadline.unwrap_or(cx.now + AMEND_READ_MS);
                 if let Err(error) = self.park_trade_builder(cx) {
                     self.finish_trade(cx, Err(error));
                     return;
                 }
-                self.trading.builder_wait = Some(cx.set_timer((deadline - cx.now).max(0.)));
+                let wait = (deadline - cx.now - BUILDER_WAIT_MARGIN_MS).max(0.);
+                self.trading.builder_wait = Some(cx.set_timer(wait));
                 return;
             }
             self.finish_trade(
@@ -1606,6 +1612,36 @@ impl Hyperliquid {
             && !self.options.skip_builder_fee
             && self.account.builder_approved != Some(true)
     }
+    /// Hyperliquid refusing an order for its builder proves the approval is gone: the
+    /// next cancel-then-replace amend must not trust an older read.
+    fn note_builder_refusal(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        parsed: &Result<(String, Vec<Status>), ReplyError>,
+    ) {
+        let refused = |text: &str| custody::table_message(text) == BUILDER_UNAPPROVED;
+        let unapproved = match parsed {
+            Ok((_, statuses)) => statuses
+                .iter()
+                .any(|status| matches!(status, Status::Error { error } if refused(error))),
+            Err(error) => !error.uncertain && refused(&error.message),
+        };
+        if unapproved && !self.options.skip_builder_fee {
+            self.account.builder_approved = Some(false);
+            cx.hold_setting(crate::BUILDER_HOLD.clone());
+        }
+    }
+    /// The amend's role read resolved the account: ask for the approval it is waiting on.
+    pub(crate) fn builder_after_role(&mut self, cx: &mut Cx<'_, Pending>) {
+        let waiting = self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.builder_read == ApprovalRead::Pending);
+        if waiting && self.account.builder_approved != Some(true) && !self.check_builder(cx) {
+            self.builder_result(cx);
+        }
+    }
     pub(crate) fn builder_result(&mut self, cx: &mut Cx<'_, Pending>) {
         if let Some(job) = self.trading.active.as_mut()
             && job.builder_read == ApprovalRead::Pending
@@ -1665,6 +1701,7 @@ impl Hyperliquid {
                 )))
             }
         });
+        self.note_builder_refusal(cx, &parsed);
         let (kind, statuses) = match parsed {
             Ok(s) => s,
             Err(e) => {

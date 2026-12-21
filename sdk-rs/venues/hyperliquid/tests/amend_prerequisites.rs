@@ -225,8 +225,51 @@ fn an_unapproved_account_s_amend_is_refused_before_anything_is_cancelled() {
         );
         let error = owner_failure(&actions).unwrap_or_else(|| panic!("{answer:?}: {actions:?}"));
         assert_eq!(error.outcome, Some(Outcome::NotSent), "{answer:?}");
+        // The approval wait ends before the amend's own bound, so an unanswered read
+        // still refuses with its own reason rather than as an expired amend.
+        assert!(
+            error.message.contains("builder fee approval is not confirmed"),
+            "{answer:?}: {}",
+            error.message
+        );
         assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
     }
+}
+
+#[test]
+fn a_venue_builder_refusal_makes_the_next_cancel_then_replace_re_read_the_approval() {
+    let (mut e, _, _) = boot(true);
+    let order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+    )
+    .unwrap();
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![order],
+        }),
+    );
+    let placed = prepared_now(&mut e);
+    let write = advance_packet_timers(&mut e, placed, NOW + 1000.)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+            _ => None,
+        })
+        .expect("the placement");
+    assert_eq!(body(&write)["action"]["builder"]["f"], 10);
+    reply(
+        &mut e,
+        &write,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Builder fee has not been approved."}]}}}"#,
+    );
+    prepared_now(&mut e);
+    // The startup read said approved; the venue's refusal says otherwise, so the amend
+    // asks again before cancelling anything.
+    let (approval, _) = amend_parked_on_approval(&mut e);
+    assert_eq!(kind(&approval), "maxBuilderFee");
 }
 
 #[test]

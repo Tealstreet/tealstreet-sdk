@@ -1055,7 +1055,8 @@ impl Hyperliquid {
             ));
         }
     }
-    pub(crate) fn check_builder(&mut self, cx: &mut Cx<'_, Pending>) {
+    /// Re-reads the approval; false when no read could be issued (no account address).
+    pub(crate) fn check_builder(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
         if let Some(read) = self.account.reads.iter_mut().find(|read| {
             matches!(
                 &read.continuation,
@@ -1067,15 +1068,15 @@ impl Hyperliquid {
                 *startup = false;
             }
             self.pump_reads(cx);
-            return;
+            return true;
         }
-        self.request_builder(cx, false);
+        self.request_builder(cx, false)
     }
-    fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool) {
+    fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool) -> bool {
         let user = self.options.application_id.as_deref();
         let Some(user) = user.filter(|_| !self.options.skip_builder_fee) else {
             self.account.builder_approved = Some(false);
-            return;
+            return false;
         };
         #[derive(Serialize)]
         struct Read<'a> {
@@ -1094,6 +1095,7 @@ impl Hyperliquid {
             .unwrap(),
             Request::Builder { startup },
         );
+        true
     }
     pub(crate) fn read_amend_source(
         &mut self,
@@ -1733,6 +1735,7 @@ impl Hyperliquid {
                 }
                 self.apply_role(raw);
                 if self.user().is_some() {
+                    self.builder_after_role(cx);
                     self.read_amend_source(cx, &id, amend);
                 } else {
                     self.amend_source_read(

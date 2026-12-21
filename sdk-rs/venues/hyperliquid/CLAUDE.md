@@ -89,8 +89,14 @@ the source is cancelled (a protective restore re-places the original as it was, 
 builder), so unless `builder_approved` is `Some(true)`
 it asks for a fresh read beside its sizing read (a read issued from a reply callback is
 revoked), waits for it within the amend's own bound, and is refused unsent if the approval
-is still unconfirmed. The startup read and VENUE_STATE `[1, builder]` stay for that, and for
-page engines pinned before this change, which still decide placements from it.
+is still unconfirmed. The wait ends 250 ms before the amend's bound so the refusal names the
+approval, not an expired amend. A page with no account address reads the approval after the
+amend's role read resolves one (`builder_after_role`); with no way to read it the amend refuses
+at once. A source VENUE_STATE confirming the approval releases the wait, and the venue's own
+`Builder fee has not been approved.` refusal sets `builder_approved` to `Some(false)` (held
+like an own read), so a revoked approval is re-read before the next cancel. The startup read
+and VENUE_STATE `[1, builder]` stay for that, and for page engines pinned before this change,
+which still decide placements from it.
 
 `Options::skip_builder_fee` (the registry's resolved builder-fee decision)
 settles `builder_approved` as refused at construction: no action carries `builder`, no
