@@ -865,6 +865,7 @@ impl TwapInstance {
             );
             return;
         }
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
         if chaser.is_some_and(|chaser| chaser.capacity_refused) {
             return;
         }
@@ -1039,7 +1040,57 @@ impl TwapInstance {
     }
 }
 
-#[cfg(test)]
+/// JS truthiness of an optional number.
+fn truthy(value: Option<f64>) -> Option<f64> {
+    value.filter(|value| *value != 0.0 && !value.is_nan())
+}
+
+/// `createNewState`: paired slices skew by a random percentage in opposite
+/// directions so the total stays exact; the last slice absorbs any residue.
+fn new_state(options: &TwapOptions, env: &mut dyn TwapEnv) -> TwapState {
+    let orders_count = f64::from(options.orders_count);
+    let base_size = options.size / orders_count;
+    let mut orders_sizes = Vec::with_capacity(options.orders_count as usize);
+    for _ in 0..options.orders_count / 2 {
+        let size_mod = multiply(
+            lodash_random(0.0, options.randomness_percentage, env.random_unit()),
+            0.01,
+        );
+        let diff = multiply(base_size, size_mod).abs();
+        orders_sizes.push(add(base_size, diff));
+        orders_sizes.push(subtract(base_size, diff));
+    }
+    if !options.orders_count.is_multiple_of(2) {
+        orders_sizes.push(base_size);
+    }
+    let remaining = options.size - orders_sizes.iter().fold(0.0, |sum, size| sum + size);
+    if let Some(last) = orders_sizes.last_mut() {
+        *last += remaining;
+    }
+    TwapState {
+        account_name: options.account_name.clone(),
+        active_market: options.active_market.clone(),
+        size: options.size,
+        orders_sizes,
+        side: options.side,
+        status: TwapStatus::Idle,
+        orders_count: options.orders_count,
+        orders_executed: 0,
+        next_order_at: 0.0,
+        mark_for_cleanup: None,
+        origin: Some(options.origin.unwrap_or(TwapOrigin::Web)),
+        created_at: Some(env.now_ms()),
+        started_at: None,
+        in_flight: None,
+        limit_slices: Vec::new(),
+        extra: Map::new(),
+    }
+}
+
+#[cfg(all(
+    test,
+    any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity")
+))]
 mod tests {
     use super::*;
     use crate::{ChaserProgress, TickerQuote};
@@ -1101,52 +1152,5 @@ mod tests {
             assert!(effects.is_empty());
             assert!(twap.slice_timeouts.is_empty());
         }
-    }
-}
-
-/// JS truthiness of an optional number.
-fn truthy(value: Option<f64>) -> Option<f64> {
-    value.filter(|value| *value != 0.0 && !value.is_nan())
-}
-
-/// `createNewState`: paired slices skew by a random percentage in opposite
-/// directions so the total stays exact; the last slice absorbs any residue.
-fn new_state(options: &TwapOptions, env: &mut dyn TwapEnv) -> TwapState {
-    let orders_count = f64::from(options.orders_count);
-    let base_size = options.size / orders_count;
-    let mut orders_sizes = Vec::with_capacity(options.orders_count as usize);
-    for _ in 0..options.orders_count / 2 {
-        let size_mod = multiply(
-            lodash_random(0.0, options.randomness_percentage, env.random_unit()),
-            0.01,
-        );
-        let diff = multiply(base_size, size_mod).abs();
-        orders_sizes.push(add(base_size, diff));
-        orders_sizes.push(subtract(base_size, diff));
-    }
-    if !options.orders_count.is_multiple_of(2) {
-        orders_sizes.push(base_size);
-    }
-    let remaining = options.size - orders_sizes.iter().fold(0.0, |sum, size| sum + size);
-    if let Some(last) = orders_sizes.last_mut() {
-        *last += remaining;
-    }
-    TwapState {
-        account_name: options.account_name.clone(),
-        active_market: options.active_market.clone(),
-        size: options.size,
-        orders_sizes,
-        side: options.side,
-        status: TwapStatus::Idle,
-        orders_count: options.orders_count,
-        orders_executed: 0,
-        next_order_at: 0.0,
-        mark_for_cleanup: None,
-        origin: Some(options.origin.unwrap_or(TwapOrigin::Web)),
-        created_at: Some(env.now_ms()),
-        started_at: None,
-        in_flight: None,
-        limit_slices: Vec::new(),
-        extra: Map::new(),
     }
 }

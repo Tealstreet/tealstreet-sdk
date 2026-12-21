@@ -26,6 +26,7 @@ export class TwapInstance {
   /** Per-slice timeout timers used by `twap chase` policy enforcement.
    *  Stored so terminate() can cancel them. */
   private sliceTimers: ReturnType<typeof setTimeout>[] = [];
+  private terminated = false;
 
   constructor(
     exchange: Exchange,
@@ -203,12 +204,18 @@ export class TwapInstance {
       if (remaining <= 0) return; // already filled
 
       const action: TwapTimeoutAction | TwapFailAction = !inst.isStopped ? timeoutAction : failAction;
-      // A pending Phemex placement can give a capacity refusal after the timeout fires.
-      const placementPending = this.exchange.name === 'phemex' && inst.placementPending;
+      if (action === 'market' && this.exchange.name === 'phemex') {
+        void chaserOrderManagerInstance.settlePhemexTwapSlice(inst).then((remaining) => {
+          if (remaining !== undefined && !this.terminated && !this.exchange.isDisposed) {
+            return this.fireMarketRemainder(remaining);
+          }
+        });
+        return;
+      }
 
       // Cancel chaser + its open order, then take action on the remainder.
       chaserOrderManagerInstance.remove(inst.id);
-      if (action === 'market' && !placementPending) {
+      if (action === 'market') {
         void this.fireMarketRemainder(remaining);
       }
       // 'next' → do nothing; the next slice fires on its own timer.
@@ -299,6 +306,7 @@ export class TwapInstance {
   };
 
   terminate = async () => {
+    this.terminated = true;
     if (this.state.status !== TwapStatus.Completed) {
       this.updateState({ status: TwapStatus.Completed });
       if (this.timerId) {

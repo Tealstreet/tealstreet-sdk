@@ -41,6 +41,9 @@ const settledRefusal = (error: unknown): string | undefined => {
 };
 
 const FILL_RECONCILED_VENUES = new Set(['hyperliquid', 'grvt', 'bybitdemo']);
+const terminalOrder = (order: Order | undefined): order is Order =>
+  !!order && (order.status === OrderStatus.Canceled || order.status === OrderStatus.Closed) &&
+  Number.isFinite(order.filled) && order.filled >= 0;
 
 const CHASER_PRICE_CHECK_MIN_INTERVAL_MS = 50;
 const CHASER_MISSING_ORDER_CONFIRMATIONS = 2;
@@ -235,6 +238,17 @@ export class ChaserOrderManager {
     return price;
   }
 
+  private async placeOrders(instance: ChaserOrderInstance): Promise<void> {
+    const placement = this.tryPlaceOrders(instance);
+    instance.placement = placement;
+    try {
+      const ids = await placement;
+      if (!instance.isStopped && !instance.exchange.isDisposed) instance.currentOrderIds = ids;
+    } finally {
+      instance.placement = undefined;
+    }
+  }
+
   private async tryPlaceOrders(instance: ChaserOrderInstance, tries = 1): Promise<string[]> {
     const exchange = instance.exchange;
     const maxTries = exchange.name === 'binance' ? 20 : 10;
@@ -288,13 +302,13 @@ export class ChaserOrderManager {
 
     let orderIds: string[] = [];
     let placementError: unknown;
-    instance.placementPending = true;
     try {
       orderIds = await exchange.placeOrder(clientOrderId ? { ...placeOpts, clientOrderId } : placeOpts);
       this.log(`placeOrder returned: ${JSON.stringify(orderIds)}`, instance);
     } catch (e) {
       if (exchange.isDisposed) return [];
       if (isPhemexTradingCapacityRefusal(e)) {
+        instance.marketRemainderBlocked = true;
         if (!instance.isStopped) {
           if (!isErrorReported(e)) exchange.emitter.emit('warning', e.message);
           instance.markComplete(e.message);
@@ -306,8 +320,6 @@ export class ChaserOrderManager {
       placementError = e;
       diagnosticConsole.error(e);
       this.log(`placeOrder exception: ${e}`, instance);
-    } finally {
-      instance.placementPending = false;
     }
 
     if (exchange.isDisposed) return [];
@@ -327,6 +339,7 @@ export class ChaserOrderManager {
           instance.setFilledAmount(order.id, placementFilled(order));
           if (instance.isStopped) return [];
         } else if (lost) {
+          instance.marketRemainderBlocked = true;
           // Placing again could double it. The order may still land, so say where to look —
           // also when a STOP arrived during the lookups, which is no evidence it did not.
           const message = `Chase for ${instance.options.symbol} was interrupted before its order was confirmed. Check your open orders before starting it again.`;
@@ -342,6 +355,19 @@ export class ChaserOrderManager {
           return [];
         }
       }
+    }
+
+    if (exchange.name === 'phemex') {
+      if (clientOrderId) {
+        for (const id of orderIds) instance.clientOrderIds.set(id, clientOrderId);
+      }
+      const evidence = placementError as { outcome?: unknown; partialOrderIds?: unknown[]; protection?: unknown } | undefined;
+      if (orderIds.length === 0 &&
+          !((evidence?.outcome === 'notSent' || evidence?.outcome === 'rejected') &&
+            !evidence.partialOrderIds?.length && !evidence.protection)) {
+        instance.marketRemainderBlocked = true;
+      }
+      if (instance.settlingForTwap) return orderIds;
     }
 
     const settled = orderIds.length === 0 ? settledRefusal(placementError) : undefined;
@@ -446,9 +472,8 @@ export class ChaserOrderManager {
       return;
     }
 
-    const initialOrderIds = await this.tryPlaceOrders(instance);
-    if (exchange.isDisposed) return;
-    instance.currentOrderIds = initialOrderIds;
+    await this.placeOrders(instance);
+    if (exchange.isDisposed || instance.settlingForTwap) return;
     this.log(`initial orderIds: ${JSON.stringify(instance.currentOrderIds)}`, instance);
     await sleep(1000);
     if (instance.isStopped || exchange.isDisposed) return;
@@ -607,7 +632,9 @@ export class ChaserOrderManager {
             if (ordersToCancel.length > 0) {
               this.log('cancelling orders', instance);
               try {
-                await exchange?.cancelOrders(ordersToCancel);
+                const settled = exchange.cancelOrders(ordersToCancel);
+                instance.repricingCancel = { ids: ordersToCancel.map((order) => order.id), settled };
+                await settled;
                 if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
               } catch (cancelError: any) {
                 if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
@@ -629,6 +656,8 @@ export class ChaserOrderManager {
                   this.log('failed to cancel orders', instance);
                   throw new Error('Failed to cancel orders');
                 }
+              } finally {
+                instance.repricingCancel = undefined;
               }
             }
 
@@ -670,9 +699,8 @@ export class ChaserOrderManager {
               return;
             }
 
-            const orderIds = await this.tryPlaceOrders(instance);
+            await this.placeOrders(instance);
             if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
-            instance.currentOrderIds = orderIds;
             hasSeenOrders = false;
             await sleep(1000);
             if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
@@ -937,6 +965,69 @@ export class ChaserOrderManager {
     }
   }
 
+  private detachInstance(instance: ChaserOrderInstance) {
+    instance.dispose();
+    const index = this._chaserOrderInstances.indexOf(instance);
+    if (index > -1) this._chaserOrderInstances.splice(index, 1);
+  }
+
+  /** Stop the slice and return only a remainder backed by terminal Phemex order rows. */
+  async settlePhemexTwapSlice(instance: ChaserOrderInstance): Promise<number | undefined> {
+    const exchange = instance.exchange;
+    const ownsCompletion = instance.claimCompleteEmission();
+    instance.settlingForTwap = true;
+    if (!instance.isStopped) instance.markComplete('Slice timeout');
+    this.detachInstance(instance);
+    const currentIds = [...instance.currentOrderIds];
+    instance.currentOrderIds = [];
+    const repricingCancel = instance.repricingCancel;
+    let settled = false;
+    try {
+      const lateIds = (await instance.placement) ?? [];
+      instance.trackOrderIds(lateIds);
+      let cancellationFailed = false;
+      if (repricingCancel) {
+        try {
+          await repricingCancel.settled;
+        } catch (error) {
+          cancellationFailed = true;
+          this.log(`TWAP chase cancellation failed: ${error}`, instance);
+        }
+      }
+      const cancelIds = new Set([...currentIds, ...lateIds]);
+      for (const id of instance.everTrackedOrderIds) {
+        if (exchange.isDisposed) return;
+        const symbol = instance.options.symbol;
+        const current = exchange.store.orders.find((order) => order.id === id && order.symbol === symbol);
+        const clientId = current?.clientOrderId ?? instance.clientOrderIds.get(id);
+        if (!terminalOrder(current) && cancelIds.has(id) && !repricingCancel?.ids.includes(id)) {
+          try {
+            await exchange.cancelOrders([current ?? ({ id, symbol } as Order)]);
+          } catch (error) {
+            cancellationFailed = true;
+            this.log(`TWAP chase cancellation failed: ${error}`, instance);
+            continue;
+          }
+        }
+        if (exchange.isDisposed) return;
+        exchange.syncAccountState?.();
+        let confirmed = exchange.store.orders.find((order) => order.id === id && order.symbol === symbol) ?? current;
+        if (!terminalOrder(confirmed) && clientId && exchange.findOrderByClientOrderId) {
+          const result = await exchange.findOrderByClientOrderId(symbol, clientId);
+          if (result.found && result.order.id === id && result.order.symbol === symbol) confirmed = result.order;
+        }
+        if (terminalOrder(confirmed)) instance.setFilledAmount(id, placementFilled(confirmed));
+        else cancellationFailed = true;
+      }
+      settled = !cancellationFailed && !instance.marketRemainderBlocked;
+    } catch (error) {
+      this.log(`TWAP skipped its market remainder: ${error}`, instance);
+    } finally {
+      if (ownsCompletion) await this.emitComplete(instance);
+    }
+    return settled ? instance.remainingSize : undefined;
+  }
+
   async cleanupInstance(instance: ChaserOrderInstance) {
     const exchange = instance.exchange;
     // Claimed on entry: a second, concurrent cleanup finds no ids left to
@@ -950,15 +1041,7 @@ export class ChaserOrderManager {
     // awaits below — the order would land in the book after this
     // function returned. `tryPlaceOrders` also now guards against
     // this, but detaching here is the cheaper belt-and-braces fix.
-    instance.dispose();
-
-    // Stop exposing and retaining the instance before any remote cancellation
-    // await. A slow or hung exchange request must not keep a disposed account
-    // reachable through the module singleton.
-    const index = this._chaserOrderInstances.indexOf(instance);
-    if (index > -1) {
-      this._chaserOrderInstances.splice(index, 1);
-    }
+    this.detachInstance(instance);
 
     if (instance.currentOrderIds?.length) {
       // Snapshot the IDs and clear synchronously so an in-flight

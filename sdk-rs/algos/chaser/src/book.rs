@@ -5,7 +5,9 @@ use std::rc::Rc;
 use safe_cex_algos::executor::Instant;
 use safe_cex_algos::{AlgoCx, AlgoStore, Change};
 use safe_cex_engine::engine::{Command, Query};
-use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
+#[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+use safe_cex_engine::error::ErrorCause;
+use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::{
     CancelOrderRef, Order, OrderSide, OrderStatus, PlaceOrderOpts, RejectReason,
 };
@@ -142,6 +144,7 @@ pub struct Progress {
     /// A placement or cancellation has not proved whether an order remains open.
     pub order_may_be_open: bool,
     /// A capacity refusal ends this placement intent, including a TWAP market fallback.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
     pub capacity_refused: bool,
 }
 
@@ -204,6 +207,7 @@ fn post_only_reject(order: &Order) -> bool {
 }
 
 fn cancel_retryable(error: &VenueError) -> bool {
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
     if error.cause_code == Some(ErrorCause::PhemexTradingCapacity) {
         return false;
     }
@@ -348,6 +352,7 @@ impl ChaserBook {
                 stopped: chase.is_stopped(),
                 ended: false,
                 order_may_be_open: chase.order_may_be_open(),
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
                 capacity_refused: chase.capacity_refused(),
             })
             .or_else(|| {
@@ -1550,6 +1555,7 @@ impl ChaserBook {
             chase.set_placement_unknown(lost || placed.as_ref().is_err_and(has_unknown_outcome));
             if let Err(error) = &placed {
                 last_refusal = Some(error.message.clone());
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
                 if error.cause_code == Some(ErrorCause::PhemexTradingCapacity)
                     && error.outcome == Some(Outcome::NotSent)
                     && ids.is_empty()
@@ -2013,6 +2019,7 @@ impl ChaserBook {
                 stopped: true,
                 ended: true,
                 order_may_be_open: chase.order_may_be_open(),
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
                 capacity_refused: chase.capacity_refused(),
             },
         ));

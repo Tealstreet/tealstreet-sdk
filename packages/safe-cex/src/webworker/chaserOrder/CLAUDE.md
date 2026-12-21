@@ -9,6 +9,10 @@ Only in-process CLI callers run it (cli-core `chase`/`twap chase`, `apps/cli`).
 The worker never does: its chases run in the engine's Rust algos (see
 `../CLAUDE.md` → "Chasers, TWAPs and exec run only in the Rust algos").
 
+A Phemex CLI TWAP market fallback waits for the placement and any outstanding
+cancel. It requires terminal order rows and sizes the remainder from their fills.
+A capacity refusal or an unconfirmed cancel leaves the slice without a fallback.
+
 Creation synchronizes the exchange's current native account state before
 capturing its starting position. A pending frame flush must not make the chase
 target start from a stale position; unavailable native state fails before any
