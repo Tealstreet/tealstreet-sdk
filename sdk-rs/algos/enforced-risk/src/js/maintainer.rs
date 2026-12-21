@@ -294,7 +294,8 @@ fn result_of(result: &Wire) -> Res<Option<SendResult>> {
     })
 }
 
-fn action_wire(action: &Action) -> Wire {
+/// `venue` names the account's exchange: an Auto SL stop goes out on its trigger source (TEAL-755).
+fn action_wire(action: &Action, venue: &str) -> Wire {
     match action {
         Action::Amend {
             order,
@@ -320,14 +321,21 @@ fn action_wire(action: &Action) -> Wire {
             side,
             price,
             amount,
-        } => obj([
-            ("kind", Wire::Str("placeStop".into())),
-            ("symbol", Wire::Str(symbol.clone())),
-            ("side", Wire::of(side)),
-            ("price", Wire::Num(*price)),
-            ("amount", Wire::Num(*amount)),
-            ("reduceOnly", Wire::Bool(true)),
-        ]),
+        } => {
+            let mut out = obj([
+                ("kind", Wire::Str("placeStop".into())),
+                ("symbol", Wire::Str(symbol.clone())),
+                ("side", Wire::of(side)),
+                ("price", Wire::Num(*price)),
+                ("amount", Wire::Num(*amount)),
+                ("reduceOnly", Wire::Bool(true)),
+            ]);
+            if let (Wire::Obj(members), Some(trigger)) = (&mut out, crate::auto_stop_trigger(venue))
+            {
+                members.insert("slTriggerType".into(), Wire::of(&trigger));
+            }
+            out
+        }
         Action::Cancel { orders } => obj([
             ("kind", Wire::Str("cancel".into())),
             (
@@ -338,14 +346,14 @@ fn action_wire(action: &Action) -> Wire {
     }
 }
 
-fn step_wire(step: Step) -> Wire {
+fn step_wire(step: Step, venue: &str) -> Wire {
     match step {
         Step::Send {
             action,
             symbol,
             side,
         } => obj([
-            ("send", action_wire(&action)),
+            ("send", action_wire(&action, venue)),
             ("symbol", Wire::Str(symbol)),
             ("side", Wire::of(&side)),
         ]),
@@ -663,6 +671,7 @@ impl Maintainer {
         let now = input.get("now").num()?;
         let settings_current = input.get("settingsCurrent").is_true();
         let data = view_of(input.get("view"), &self.state, &account, now)?;
+        let venue = data.exchange_name.clone();
         let symbols = self.maintainer.begin_account_round(
             &mut self.state,
             &account,
@@ -725,7 +734,7 @@ impl Maintainer {
                 round: Round { pending },
             });
         }
-        Ok(step_wire(step).to_text())
+        Ok(step_wire(step, &venue).to_text())
     }
 
     fn round_step(pending: &VecDeque<Queued>) -> Step {
@@ -811,6 +820,7 @@ impl Maintainer {
             Run::Tighten(run) => run.account.clone(),
         };
         let data = view_of(input.get("view"), &self.state, &account, now)?;
+        let venue = data.exchange_name.clone();
         let step = match run {
             Run::Round { account, mut round } => {
                 let Some(Queued {
@@ -822,7 +832,7 @@ impl Maintainer {
                     ..
                 }) = round.pending.pop_front()
                 else {
-                    return Ok(step_wire(Step::Finished).to_text());
+                    return Ok(step_wire(Step::Finished, "").to_text());
                 };
                 let remaining = |order: &Order| data.native.get(&order.id).copied();
                 let mut ctx = PassContext {
@@ -886,7 +896,7 @@ impl Maintainer {
                 step
             }
         };
-        Ok(step_wire(step).to_text())
+        Ok(step_wire(step, &venue).to_text())
     }
 
     /// `{account, owner?, lifetime?, order, trade, view, now, settingsCurrent, settingsBehindPush?}`:
@@ -896,7 +906,7 @@ impl Maintainer {
     pub fn begin_tighten(&mut self, input: &str) -> Res<String> {
         let mut input = Wire::parse(input)?;
         if self.run.is_some() {
-            return Ok(step_wire(Step::Refused(messages::auto_moving())).to_text());
+            return Ok(step_wire(Step::Refused(messages::auto_moving()), "").to_text());
         }
         let account = input.get("account").str()?.to_owned();
         let now = input.get("now").num()?;
@@ -905,7 +915,7 @@ impl Maintainer {
             Some(order) => {
                 // R3: an order that cannot open moves no stop
                 if order.reduce_only == Some(true) || order.close == Some(true) {
-                    return Ok(step_wire(Step::Finished).to_text());
+                    return Ok(step_wire(Step::Finished, "").to_text());
                 }
                 let spec = input.get("trade").clone();
                 let trade = trade_of(&spec, None)?;
@@ -934,12 +944,13 @@ impl Maintainer {
             ),
         };
         let data = view_of(input.get("view"), &self.state, &account, now)?;
+        let venue = data.exchange_name.clone();
         let market = data.markets.get(&symbol);
         if !self
             .state
             .auto_stop_active_for_side(&account, market, &data.exchange_name, side)
         {
-            return Ok(step_wire(Step::Finished).to_text());
+            return Ok(step_wire(Step::Finished, "").to_text());
         }
         let (k, m) = keys(&input, &account, &symbol, side)?;
         self.maintainer.hold_loosening(&k, now);
@@ -987,7 +998,7 @@ impl Maintainer {
         } else {
             self.maintainer.hold_loosening(&run.k, now);
         }
-        Ok(step_wire(step).to_text())
+        Ok(step_wire(step, &venue).to_text())
     }
 
     /// `planSide(..., legs)` with a price, or `None` (the gate then refuses with the reason).

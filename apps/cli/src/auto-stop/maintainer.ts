@@ -840,6 +840,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
           amount: action.amount,
           reduceOnly: true,
           timeInForce: OrderTimeInForce.GoodTillCancel,
+          ...(action.slTriggerType ? { slTriggerType: action.slTriggerType } : {}),
         };
         const clientOrderId = action.clientOrderId ?? autoStopClientOrderId(exchange, opts);
         ids = await exchange.placeOrder(

@@ -16,7 +16,7 @@ import type {
   EnforcedRiskPlannedStops,
   EnforcedRiskReservations,
 } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
-import type { Market, Order, OrderSide, Position } from '@tealstreet/safe-cex/src/types';
+import type { Market, Order, OrderSide, OrderStopTriggerType, Position } from '@tealstreet/safe-cex/src/types';
 
 export type AutoStopSide = 'long' | 'short';
 
@@ -58,6 +58,8 @@ export type AutoStopAction =
       readonly reduceOnly?: true;
       /** Sent as the order's client id when the crate names one. */
       readonly clientOrderId?: string;
+      /** The crate's trigger source for an Auto SL stop (TEAL-755): mark where the venue offers it. */
+      readonly slTriggerType?: OrderStopTriggerType;
     }
   | { readonly kind: 'cancel'; readonly orders: readonly Order[] };
 

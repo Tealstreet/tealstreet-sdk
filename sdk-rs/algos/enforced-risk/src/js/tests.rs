@@ -710,6 +710,8 @@ fn a_placed_stop_is_handed_over_as_the_ownership_record_once() {
     let scene = view("bybit", vec![], vec![position(1.0)]);
     let first = begin(&mut m, scene.clone(), T0);
     assert_eq!(first["send"]["kind"], "placeStop", "{first}");
+    // TEAL-755: on the venue's mark, as the resident sends it
+    assert_eq!(first["send"]["slTriggerType"], "mark_price", "{first}");
     // the first round marks the account adopted (legacy adoption); the stop itself waits for the venue's answer
     let adopted = m.take_owned_record();
     assert!(!adopted.contains("s1"), "{adopted}");

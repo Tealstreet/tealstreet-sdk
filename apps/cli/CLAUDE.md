@@ -289,8 +289,9 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
 
 The CLI HOSTS the enforced-risk crate's `AutoStopMaintainer` (combined wasm engine, registered with the policy
 in `rust-engine.ts`); there is no TS Auto SL policy here. `maintainer.ts` reads the store into the crate's views,
-executes the writes it asks for (reduce-only stop whose client id is the venue's `mintClientOrderId` tagged by the
-crate's `tagAutoStopClientOrderId`, none when it returns null; `updateOrder`; `cancelOrders`), schedules its
+executes the writes it asks for (reduce-only stop on the trigger source the crate names, `auto_stop_trigger`, TEAL-755,
+whose client id is the venue's `mintClientOrderId` tagged by the crate's `tagAutoStopClientOrderId`, none when it
+returns null; `updateOrder`; `cancelOrders`), schedules its
 rechecks and prints its warnings once (`console.warn`). The crate's view takes the store's positions as they are
 (flat rows with `liquidationPrice`) and one `trades[symbol]` spec per symbol (`maintainer.wasm.test.ts` drives a
 real round). `lease.ts` is the CLI's

@@ -433,8 +433,9 @@ impl Replay {
             if let Some(entries) = event.opt("entries") {
                 let ids: Vec<String> = entries
                     .arr()
+                    .unwrap()
                     .iter()
-                    .map(|id| id.str().to_string())
+                    .map(|id| id.str().unwrap().to_string())
                     .collect();
                 self.state
                     .remember_own_auto_stop_entries(&ids, ACCOUNT, T0 + self.now);
