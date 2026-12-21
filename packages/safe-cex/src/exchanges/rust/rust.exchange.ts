@@ -708,6 +708,7 @@ export class RustEngineExchange extends BaseExchange {
   private engineNow = (): number => virtualClock.getCurrentTimeMs();
   private utcNow = (): number => virtualClock.getCurrentTimeMs();
   private engineFailure?: Error;
+  private acceptingNewOrders = true;
   private publicFeedDisabled = false;
   /** Why a start that never finishes has not: a venue answer is not a slow connection. */
   lastReadFailure?: string;
@@ -3666,6 +3667,17 @@ export class RustEngineExchange extends BaseExchange {
     throw new ExchangeError(message, { message, kind: 'invalidInput', outcome: 'notSent' });
   }
 
+  /** Stop placements and amendments while the connection is still available for cleanup. */
+  stopAcceptingNewOrders = (): void => {
+    this.acceptingNewOrders = false;
+  };
+
+  private assertAcceptingNewOrders(): void {
+    if (this.acceptingNewOrders) return;
+    const message = `${this.name} account is shutting down; no order was sent.`;
+    throw new ExchangeError(message, { message, kind: 'invalidInput', outcome: 'notSent' });
+  }
+
   /** A user write: its stages are stamped, and emitted here unless a caller in another thread owns them. */
   private writeCommand = async <T>(
     claimed: ReturnType<typeof claimWriteTiming>,
@@ -3674,6 +3686,9 @@ export class RustEngineExchange extends BaseExchange {
     cancelRequestId?: string,
   ): Promise<T> => {
     try {
+      if (command.op === 'placeOrders' || command.op === 'amendOrder' || command.op === 'amendOrderWithSymbol') {
+        this.assertAcceptingNewOrders();
+      }
       const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent, cancelRequestId });
       if (claimed.owned) emitWriteTiming(this, claimed.timing, 'ok');
       return result;
@@ -3691,6 +3706,7 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   placeOrders = async (orders: AsterDEXPlaceOrderOpts[]) => {
+    this.assertAcceptingNewOrders();
     const assertCurrent = this.capturePageWriteAdmission('placeOrders', [orders]);
     const timing = claimWriteTiming('placeOrders');
     const ready = this.writeCapabilitiesFor('placeOrders');

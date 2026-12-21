@@ -730,6 +730,9 @@ Stops monitors, listener, exchanges, then `process.exit(0)`.
 | `account enable --all`           | Start streaming for every account  |
 | `account disable acc1` / `--all` | Stop streaming                     |
 
+Disabling a Phemex account stops its scheduled TWAPs and blocks new orders
+while the CLI finishes chaser cleanup. Check any orders named in a warning.
+
 Source: `AccountCommand.ts`.
 
 ### `accounts` &nbsp; _(alias `config`)_

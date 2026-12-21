@@ -4,11 +4,16 @@ import type { ExchangeName, Order, Ticker } from '@tealstreet/safe-cex/src/types
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BaseExchange } from '@tealstreet/safe-cex/src/exchanges/base';
+import { RustEngineExchange } from '@tealstreet/safe-cex/src/exchanges/rust/rust.exchange';
 import { FrameStore } from '@tealstreet/safe-cex/src/store/frameStore';
 import { nativeFixture } from '@tealstreet/safe-cex/src/__tests__/cutover/nativeFixture';
+import { adoptEngineCapabilities } from '@tealstreet/safe-cex/src/__tests__/fixtures/engineCapabilities';
+import { LOADED_FLAG } from '@tealstreet/safe-cex-wasm/wire';
 import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
 import { ChaserOrderInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderInstance';
 import { chaserOrderManagerInstance as chasers } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
+import { TwapInstance } from '@tealstreet/safe-cex/src/webworker/twap/TwapInstance';
+import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { ExchangeManager } from './exchange-manager';
 import { setupExchangeListeners } from './exchange-listeners';
 import { createStandalonePlatformAdapter } from './platform-adapter';
@@ -87,10 +92,9 @@ const exchange = (name: ExchangeName) => {
   return result;
 };
 
-async function session(name: ExchangeName = 'bitget') {
+async function session(name: ExchangeName = 'bitget', a = exchange(name)) {
   selectStorageOwner('deferred-A');
-  const a = exchange(name),
-    b = exchange('bitget');
+  const b = exchange('bitget');
   vi.mocked(b.placeOrder).mockReset().mockResolvedValue(['B-order']);
   const adapter = createStandalonePlatformAdapter();
   const manager = new ExchangeManager({
@@ -402,6 +406,9 @@ it('lets STOP cancel the resting Phemex order after an ordinary repricing refusa
   await vi.advanceTimersByTimeAsync(0);
   expect(s.a.cancelOrders).toHaveBeenCalledTimes(2);
   expect(s.a.isDisposed).toBe(false);
+  expect(s.notices).toContainEqual(expect.objectContaining({
+    type: 'warning', message: expect.stringContaining('A-order may still be open'),
+  }));
   cleanup.resolve();
   await disconnect;
   expect(s.a.isDisposed).toBe(true);
@@ -423,7 +430,48 @@ it.each([false, true])('finishes canceling a Phemex placement acknowledged durin
   await disconnect;
   expect(vi.mocked(s.a.cancelOrders).mock.calls.map(([orders]) => orders.map(({ id }) => id)))
     .toEqual([['A-first'], ['A-second']]);
+  if (partial) {
+    expect(s.notices).toContainEqual(expect.objectContaining({
+      type: 'warning', message: expect.stringContaining('orders may still be open'),
+    }));
+  }
   expect(s.a.isDisposed).toBe(true);
+});
+
+it('blocks a market TWAP slice and direct placement while Phemex disable drains a cancel', async () => {
+  const a = new RustEngineExchange('phemex', { key: 'fixture', secret: 'fixture' }, exchange('phemex').store);
+  const cancel = deferred<string[]>();
+  const command = vi.fn(async (input: { op: string }) =>
+    input.op.startsWith('cancel') ? cancel.promise : ['A-order']);
+  Object.assign(a, { host: { command, flush: vi.fn(), dispose: vi.fn() }, nativeLoaded: LOADED_FLAG.MARKETS });
+  vi.spyOn(a, 'syncAccountState').mockImplementation(() => {});
+  adoptEngineCapabilities(a);
+  const s = await session('phemex', a);
+  await s.startResting();
+  const twap = new TwapInstance(a, { postMessage: vi.fn() }, {
+    accountName: 'Main', activeMarket: a.store.markets[0], size: 2, duration: 0.1,
+    ordersCount: 2, side: OrderSide.Buy, chaserDelay: 1000, reduceOnly: false,
+    randomnessPercentage: 0, useLimitOrders: false, useChaserOrders: false,
+  }, vi.fn());
+  twapManager.add(twap);
+  await twap.start();
+  const disable = s.manager.disable('Main');
+  try {
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(a.isDisposed).toBe(false);
+    expect(command.mock.calls.map(([input]) => input.op)).toEqual(['placeOrders', 'placeOrders', 'cancelOrders']);
+    await expect(a.placeOrder({ symbol: 'FILUSDT', amount: 1, side: OrderSide.Buy, type: OrderType.Market }))
+      .rejects.toMatchObject({ outcome: 'notSent' });
+    await expect(a.updateOrder({ order: order(), update: { price: 4 } }))
+      .rejects.toMatchObject({ outcome: 'notSent' });
+    await expect(s.manager.enable({ ...account, exchange: 'phemex' })).rejects.toThrow('still shutting down');
+  } finally {
+    cancel.resolve([]);
+    await disable;
+    await twap.terminate();
+  }
+  expect(a.isDisposed).toBe(true);
+  expect(await s.manager.enable({ ...account, exchange: 'phemex' })).toBe(s.b);
 });
 
 it.each(['cleanup', 'late-placement'] as const)('fences the multi-ID %s cancel continuation', async (phase) => {

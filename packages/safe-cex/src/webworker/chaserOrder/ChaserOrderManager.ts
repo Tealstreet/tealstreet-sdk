@@ -334,7 +334,7 @@ export class ChaserOrderManager {
       placementError = e;
       if (exchange.name === 'phemex') {
         if (isUnknownOutcome(e) && (orderIds.length || !clientOrderId)) {
-          exchange.emitter.emit('warning', `Phemex could not confirm all orders for the ${instance.options.symbol} chase. Check your open orders.`);
+          exchange.emitter.emit('warning', `Some ${instance.options.symbol} chase orders may still be open. Phemex could not confirm placement. Check your open orders.`);
           if (!instance.isStopped) instance.markComplete(CHASER_UNCONFIRMED_ORDER_STOP_REASON);
         }
         if (orderIds.length && !instance.isStopped) instance.markComplete('Chase placement only partially confirmed');
@@ -1011,7 +1011,7 @@ export class ChaserOrderManager {
       } else if (exchange.name === 'phemex' && instance.isStopped && !exchange.isDisposed) {
         exchange.emitter.emit(
           'warning',
-          `The chase could not confirm cancellation of ${instance.options.symbol} orders ${pending.map((order) => order.id).join(', ')}. Check your open orders.`,
+          `The chase could not confirm cancellation. ${instance.options.symbol} orders ${pending.map((order) => order.id).join(', ')} may still be open. Check your open orders.`,
         );
       }
       throw error;

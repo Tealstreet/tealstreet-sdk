@@ -410,6 +410,12 @@ async fn phemex_twap_deadline_retains_siblings_after_capacity_refusal() {
                             && data.as_str().is_some_and(|message| message.contains(id)))
                 );
             }
+            assert!(port.emits.borrow().iter().any(|(op, data)| {
+                op == "warning"
+                    && data
+                        .as_str()
+                        .is_some_and(|message| message.contains("third may still be open"))
+            }));
             cx.scope.dispose();
         })
         .await;

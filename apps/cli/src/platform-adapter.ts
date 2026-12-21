@@ -44,6 +44,7 @@ import {
 import { getExchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
+import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { assertBetaVenue } from '@tealstreet/safe-cex/src/exchanges/rust/betaVenues';
 import {
   defaultProxyRegion,
@@ -235,6 +236,7 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
     // Exchange management
     async createExchange(account: ExchangeAccountConfig): Promise<ExchangeLike> {
       const ownerEpoch = getStorageEpoch();
+      exchangeManager?.assertCanConnect(account.name);
       // Removed or unsupported venues (saved bitmex, breakoutprop) refuse typed
       // before any transport or login work, so only that account fails.
       assertBetaVenue(account.exchange);
@@ -278,9 +280,11 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
       // TEAL-571: the server's Builder Fee Opt Out for this login; unknown keeps the fee.
       const builderFeeExempt = await readBuilderFeeExempt();
       assertStorageSession(ownerEpoch);
+      exchangeManager?.assertCanConnect(account.name);
       const exchange = await createExchangeFromAccount(account, { builderFeeExempt });
       try {
         assertStorageSession(ownerEpoch);
+        exchangeManager?.assertCanConnect(account.name);
       } catch (error) {
         exchange.dispose();
         throw error;
@@ -330,9 +334,16 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
     },
 
     async stopExchange(exchange: ExchangeLike): Promise<void> {
-      const cleanup = chaserOrderManagerInstance.cleanupExchange(exchange as Exchange);
+      const phemex = exchange.name === 'phemex';
+      if (phemex) {
+        exchange.stopAcceptingNewOrders?.();
+        for (const twap of twapManager.runningTwaps.values()) {
+          if (twap.exchange === exchange) void twap.terminate();
+        }
+      }
       try {
-        if (exchange.name === 'phemex') await cleanup;
+        const cleanup = chaserOrderManagerInstance.cleanupExchange(exchange as Exchange);
+        if (phemex) await cleanup;
       } finally {
         exchange.dispose?.();
       }

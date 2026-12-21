@@ -894,7 +894,7 @@ impl ChaserBook {
                     if !unconfirmed.is_empty() {
                         chase.note_order_may_be_open();
                         self.warn(&format!(
-                            "Cancellation of {symbol} order {} is unconfirmed. {CANCEL_WAY_OUT}",
+                            "{symbol} order {} may still be open. {CANCEL_WAY_OUT}",
                             unconfirmed.join(", "),
                         ));
                     }
