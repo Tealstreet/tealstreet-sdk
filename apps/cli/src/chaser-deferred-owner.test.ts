@@ -359,7 +359,7 @@ it.each(['ticker', 'orders'] as const)('drops a queued %s check when its owner r
   }
 });
 
-it('surfaces a pending Phemex cancel refusal before disconnect disposes the account', async () => {
+it.each(['direct', 'after STOP', 'after KEEP'] as const)('surfaces a pending Phemex cancel refusal before disconnect (%s)', async (mode) => {
   const s = await session('phemex');
   await s.startResting();
   const cancel = deferred<void>();
@@ -371,7 +371,10 @@ it('surfaces a pending Phemex cancel refusal before disconnect disposes the acco
   ));
   await vi.advanceTimersByTimeAsync(50);
   expect(s.a.cancelOrders).toHaveBeenCalledTimes(1);
+  if (mode === 'after STOP') chasers.remove(s.old.id);
+  if (mode === 'after KEEP') chasers.removeKeepOrder(s.old.id);
   const disconnect = createStandalonePlatformAdapter().stopExchange(s.a);
+  await vi.advanceTimersByTimeAsync(0);
   expect(s.a.isDisposed).toBe(false);
   cancel.reject(Object.assign(new Error('Phemex trading is busy'), {
     kind: 'rateLimited', outcome: 'notSent', causeCode: 'PHEMEX_TRADING_CAPACITY',
@@ -380,6 +383,47 @@ it('surfaces a pending Phemex cancel refusal before disconnect disposes the acco
   expect(s.a.isDisposed).toBe(true);
   expect(s.a.cancelOrders).toHaveBeenCalledTimes(1);
   expect(emit).toHaveBeenCalledWith('warning', expect.stringMatching(/A-order may still be open/));
+});
+
+it('lets STOP cancel the resting Phemex order after an ordinary repricing refusal during disconnect', async () => {
+  const s = await session('phemex');
+  await s.startResting();
+  const repricing = deferred<void>();
+  const cleanup = deferred<void>();
+  vi.mocked(s.a.cancelOrders).mockReturnValueOnce(repricing.promise).mockReturnValueOnce(cleanup.promise);
+  s.a.store.apply(nativeFixture({ tickers: [ticker(6)] }, s.a.store.markets.map((row) => row.symbol)));
+  await vi.advanceTimersByTimeAsync(50);
+  expect(s.a.cancelOrders).toHaveBeenCalledTimes(1);
+  chasers.remove(s.old.id);
+  const disconnect = createStandalonePlatformAdapter().stopExchange(s.a);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(s.a.isDisposed).toBe(false);
+  repricing.reject(Object.assign(new Error('Cancel was not sent'), { outcome: 'notSent', kind: 'invalidInput' }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(s.a.cancelOrders).toHaveBeenCalledTimes(2);
+  expect(s.a.isDisposed).toBe(false);
+  cleanup.resolve();
+  await disconnect;
+  expect(s.a.isDisposed).toBe(true);
+});
+
+it.each([false, true])('finishes canceling a Phemex placement acknowledged during disconnect (partial=%s)', async (partial) => {
+  const s = await session('phemex');
+  const placement = deferred<string[]>();
+  vi.mocked(s.a.placeOrder).mockReset().mockReturnValueOnce(placement.promise);
+  await s.start();
+  const disconnect = createStandalonePlatformAdapter().stopExchange(s.a);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(s.a.isDisposed).toBe(false);
+  if (partial) {
+    placement.reject(Object.assign(new Error('Part of the placement failed'), {
+      outcome: 'unknown', partialOrderIds: ['A-first', 'A-second'],
+    }));
+  } else placement.resolve(['A-first', 'A-second']);
+  await disconnect;
+  expect(vi.mocked(s.a.cancelOrders).mock.calls.map(([orders]) => orders.map(({ id }) => id)))
+    .toEqual([['A-first'], ['A-second']]);
+  expect(s.a.isDisposed).toBe(true);
 });
 
 it.each(['cleanup', 'late-placement'] as const)('fences the multi-ID %s cancel continuation', async (phase) => {

@@ -2408,6 +2408,65 @@ async fn a_stop_whose_cancel_the_venue_refused_because_it_filled_says_filled() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn phemex_stop_waits_for_shutdown_cancel_before_reporting_completion() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        let (factory, _cx) = start(&port, BUY_ONE);
+        let id = factory.book().active_chasers()[0].id.clone();
+        settle(1100).await;
+        let _ = cancels_fail_until(
+            &port,
+            VenueError::new("Phemex trading is busy")
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        port.cancel_answer_ms.set(5_000);
+        let book = factory.book();
+        let shutdown = tokio::task::spawn_local(async move {
+            book.shutdown("Account stopped").await;
+        });
+        settle(100).await;
+        assert_eq!(port.cancels(), ["o1"]);
+        factory.book().remove(&id);
+        settle(100).await;
+        assert_eq!(completions(&port), 0);
+        settle(6_000).await;
+        shutdown.await.unwrap();
+        assert_eq!(port.cancels(), ["o1"]);
+        assert_eq!(completions(&port), 1);
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended && progress.order_may_be_open);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn phemex_shutdown_waits_for_stop_completion() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.query_answer_ms.set(5_000);
+        stop(&factory, &cx);
+        settle(100).await;
+        assert_eq!(port.cancels(), ["o1"]);
+        assert!(port.completes().is_empty());
+        let book = factory.book();
+        let shutdown =
+            tokio::task::spawn_local(async move { book.shutdown("Account stopped").await });
+        settle(100).await;
+        assert!(!shutdown.is_finished());
+        settle(6_000).await;
+        shutdown.await.unwrap();
+        assert_eq!(completions(&port), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_order_still_open_when_its_cancel_is_refused_is_reported() {
     local(async {
         let port = FakePort::new("bybit");
@@ -2561,6 +2620,28 @@ async fn keep_order_retains_legacy_cancellation_of_late_placement() {
         let id = book.active_chasers()[0].id.clone();
         book.remove_keep_order(&id);
         settle(2_500).await;
+        assert_eq!(port.placements().len(), 1);
+        assert_eq!(port.cancels(), ["o1"]);
+        assert_eq!(port.completes().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn phemex_shutdown_joins_keep_with_a_late_placement() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        port.place_answer_ms.set(2_000);
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(10).await;
+        let book = factory.book();
+        let id = book.active_chasers()[0].id.clone();
+        book.remove_keep_order(&id);
+        settle(100).await;
+        assert!(port.completes().is_empty());
+        book.shutdown("Account stopped").await;
+        cx.scope.dispose();
         assert_eq!(port.placements().len(), 1);
         assert_eq!(port.cancels(), ["o1"]);
         assert_eq!(port.completes().len(), 1);

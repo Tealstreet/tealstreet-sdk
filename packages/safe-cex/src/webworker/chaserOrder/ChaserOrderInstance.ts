@@ -43,6 +43,7 @@ export class ChaserOrderInstance {
   readonly exchange: Exchange;
   readonly capacityRefusedCancelIds = new Set<string>();
   repricingCancel?: { ids: readonly string[]; succeeded: Promise<boolean> };
+  pendingPlacement?: Promise<string[]>;
 
   constructor(exchange: Exchange, options: ChaserOrderOptions) {
     exchange.syncAccountState?.();
@@ -183,6 +184,10 @@ export class ChaserOrderInstance {
 
   set currentOrderIds(orderIds: string[]) {
     this._state.currentOrdersIds = orderIds;
+    this.trackOrderIds(orderIds);
+  }
+
+  trackOrderIds(orderIds: readonly string[]) {
     for (const id of orderIds) this._everTrackedOrderIds.add(id);
   }
 

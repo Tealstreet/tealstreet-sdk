@@ -267,9 +267,15 @@ fn stop_twap_unknown_cancel(chase: &Chase, error: &VenueError) -> bool {
     if chase.options.twap_id.is_none() || !has_unknown_outcome(error) {
         return false;
     }
-    // Retain uncertainty for TWAP's journal and relinquish every remaining cancel.
+    // Retain uncertainty for TWAP. A capacity stop still owns its sibling orders.
     chase.note_order_may_be_open();
-    chase.release_orders();
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    let keep_cleaning = chase.has_capacity_refused_cancel();
+    #[cfg(not(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity")))]
+    let keep_cleaning = false;
+    if !keep_cleaning {
+        chase.release_orders();
+    }
     chase.mark_complete(
         "We couldn’t confirm this change. Check your open orders before trying again.",
     );
@@ -439,18 +445,21 @@ impl ChaserBook {
         chase.mark_complete(KEPT_ORDER_STOP_REASON);
         chase.take_current();
         chase.watch_scope.dispose();
-        if chase.claim_complete_emission() {
-            let book = self.clone();
-            self.cx.spawn(async move {
-                book.emit_complete(&chase).await;
-                book.detach(&chase);
-            });
-        }
+        let book = self.clone();
+        self.cx.spawn(async move { book.finish(chase).await });
     }
 
-    /// Unknown halts relinquish both current and still-pending orders, without cancelling.
+    /// Unknown halts relinquish orders; capacity stops still settle their siblings.
     pub fn halt_keep_order(self: &Rc<Self>, id: &str) {
         if let Some(chase) = self.find(id) {
+            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            if chase.has_capacity_refused_cancel() {
+                if !chase.is_stopped() {
+                    chase.mark_complete("Phemex was too busy to cancel the chase orders");
+                }
+                self.spawn_cleanup(chase);
+                return;
+            }
             chase.release_orders();
         }
         self.remove_keep_order(id);
@@ -807,7 +816,7 @@ impl ChaserBook {
         let phemex = self.store().venue == "phemex";
         #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
         let _cancel_guard = if phemex {
-            Some(chase.phemex_cancel_lock.lock().await)
+            Some(chase.phemex_cancel().await)
         } else {
             None
         };
@@ -874,6 +883,22 @@ impl ChaserBook {
                     }
                 }
                 refusals.push((ids, error));
+            } else {
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+                if chase.is_stopped() && chase.has_capacity_refused_cancel() {
+                    let unconfirmed: Vec<_> = ids
+                        .iter()
+                        .filter(|id| !self.known_closed(chase, id))
+                        .map(String::as_str)
+                        .collect();
+                    if !unconfirmed.is_empty() {
+                        chase.note_order_may_be_open();
+                        self.warn(&format!(
+                            "Cancellation of {symbol} order {} is unconfirmed. {CANCEL_WAY_OUT}",
+                            unconfirmed.join(", "),
+                        ));
+                    }
+                }
             }
         }
         refusals
@@ -1791,6 +1816,8 @@ impl ChaserBook {
     async fn settle_once(&self, chase: Rc<Chase>) {
         chase.watch_scope.dispose();
         chase.wake.notify_one();
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+        let teardown = (self.store().venue == "phemex").then(|| chase.begin_phemex_write());
         chase.placement_settled().await;
         for id in chase.take_current() {
             if !self.known_closed(&chase, &id) {
@@ -1806,10 +1833,24 @@ impl ChaserBook {
                 }
             }
         }
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+        drop(teardown);
         self.finish(chase).await;
     }
 
     async fn finish(&self, chase: Rc<Chase>) {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+        let _emitting = {
+            let phemex = self.store().venue == "phemex";
+            if phemex {
+                chase.placement_settled().await;
+                chase.phemex_writes_settled().await;
+                // Shutdown must also wait if another task owns the final report.
+                Some(chase.begin_phemex_write())
+            } else {
+                None
+            }
+        };
         // The row stays until the completion is out: the page reads a row gone
         // alone as a chase that died, and the final fills read can take seconds.
         if chase.claim_complete_emission() {
@@ -1871,6 +1912,10 @@ impl ChaserBook {
                 break;
             }
             if stop_twap_unknown_cancel(chase, &error) {
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+                if chase.has_capacity_refused_cancel() {
+                    chase.note_cancel_refused(id, &symbol, error);
+                }
                 break;
             }
             let elapsed = started.elapsed().as_millis() as u64;

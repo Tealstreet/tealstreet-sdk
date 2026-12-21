@@ -55,6 +55,9 @@ placement refusal. Once a slot frees, a new explicit request can proceed.
 If a repricing cancel hits the cap, the chaser stops and warns that the refused
 orders may still be open. Each leg records its refusal as soon as it answers.
 Cleanup waits for an in-flight Phemex cancel before checking which IDs to send.
+A TWAP halt after capacity refusal keeps chaser cleanup responsible for sibling
+orders. Chaser completion waits for shutdown's outstanding cancels and reports
+the orders whose cancellation is still unconfirmed.
 DELEGATED receipts preserve the classification on a proven whole-command refusal.
 The Rust chaser's capacity handling links into the Phemex WASM family.
 

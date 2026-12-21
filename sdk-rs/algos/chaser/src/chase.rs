@@ -8,6 +8,21 @@ use safe_cex_engine::model::{Order, OrderSide, OrderStatus, PositionSide};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+pub struct PhemexWrite<'a> {
+    chase: &'a Chase,
+    units: usize,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+impl Drop for PhemexWrite<'_> {
+    fn drop(&mut self) {
+        let pending = &self.chase.phemex_writes;
+        pending.set(pending.get() - self.units);
+        self.chase.placing_ended.notify_waiters();
+    }
+}
+
 /// `chase ... to <length>`: stop once the live price passes the threshold
 /// in the unfavorable direction (up for buys, down for sells).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -186,9 +201,9 @@ pub struct Chase {
     pub end_watch: Scope,
     /// Wakes the supervisor: a change arrived or the chase stopped.
     pub wake: Notify,
-    /// Serialize Phemex cancellation admission so cleanup sees a pending cancel's refusal.
+    /// Low bit owns cancel admission. Each pending cancel or cleanup holds two units.
     #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
-    pub phemex_cancel_lock: tokio::sync::Mutex<()>,
+    phemex_writes: Cell<usize>,
     pub dirty: Cell<Dirty>,
     /// A feed rejoin lost fill events; reconcile before the next replacement.
     pub needs_reconcile: Cell<bool>,
@@ -250,7 +265,7 @@ impl Chase {
             placing: Cell::new(false),
             placing_ended: Notify::new(),
             #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
-            phemex_cancel_lock: tokio::sync::Mutex::new(()),
+            phemex_writes: Cell::new(0),
             placements: Cell::new(0),
             state: RefCell::new(State {
                 remaining: options.size,
@@ -274,6 +289,33 @@ impl Chase {
     /// Until no placement is on the wire and what landed is in `current`.
     pub async fn placement_settled(&self) {
         while self.placing.get() {
+            self.placing_ended.notified().await;
+        }
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub async fn phemex_cancel(&self) -> PhemexWrite<'_> {
+        let mut pending = self.begin_phemex_write();
+        while self.phemex_writes.get() & 1 != 0 {
+            self.placing_ended.notified().await;
+        }
+        self.phemex_writes.set(self.phemex_writes.get() + 1);
+        pending.units += 1;
+        pending
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn begin_phemex_write(&self) -> PhemexWrite<'_> {
+        self.phemex_writes.set(self.phemex_writes.get() + 2);
+        PhemexWrite {
+            chase: self,
+            units: 2,
+        }
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub async fn phemex_writes_settled(&self) {
+        while self.phemex_writes.get() != 0 {
             self.placing_ended.notified().await;
         }
     }
@@ -417,6 +459,11 @@ impl Chase {
     #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
     pub fn capacity_refused_cancel(&self, id: &str) -> bool {
         self.state.borrow().capacity_refused_cancels.contains(id)
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn has_capacity_refused_cancel(&self) -> bool {
+        !self.state.borrow().capacity_refused_cancels.is_empty()
     }
 
     pub fn note_outcome_told(&self) {

@@ -30,9 +30,10 @@ synchronously, cancellation is started for known IDs, and a bridged warning
 tells the user the chase was interrupted. Do not defer this cleanup to a future
 store update.
 
-The standalone CLI stop adapter awaits Phemex cleanup before disposing its exchange,
-so an in-flight cancel can report a capacity refusal with the affected order IDs.
-Chaser cleanup skips those IDs even if it copied the order list before the refusal.
+The standalone CLI stop adapter awaits Phemex cleanup before disposing its exchange.
+This includes detached chasers finishing STOP and placements that have yet to answer.
+Cleanup cancels any acknowledged late IDs, reports unconfirmed orders, and skips
+capacity-refused cancels even if it copied the order list before the refusal.
 Each chase keeps its original exchange as an immutable session generation;
 late placement, lookup and completion continuations drop results once it is disposed.
 Active repricing also checks retirement after cancellation and before/after fill

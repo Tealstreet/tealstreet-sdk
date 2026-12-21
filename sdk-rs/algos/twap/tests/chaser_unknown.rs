@@ -9,7 +9,7 @@ use safe_cex_algo_twap::factory::TwapFactory;
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Scope};
 use safe_cex_chaser::ChaserBook;
 use safe_cex_engine::engine::{Command, CommandId};
-use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::{Limits, Market, MinMax, Precision, Ticker};
 use safe_cex_engine::write_plan::{Element, ElementResult, WritePlan};
 use serde_json::{Value, json};
@@ -27,6 +27,7 @@ struct Port {
     emits: RefCell<Vec<(String, Value)>>,
     placement_error: RefCell<Option<VenueError>>,
     cancel_error: RefCell<Option<VenueError>>,
+    capacity_split: Cell<bool>,
 }
 
 impl AccountPort for Port {
@@ -44,6 +45,34 @@ impl AccountPort for Port {
     }
 
     fn command(&self, command: Command) -> CommandFuture {
+        if self.capacity_split.get() {
+            let cancel_id = match &command {
+                Command::CancelOrders { ids, .. } => Some(ids[0].as_str()),
+                Command::CancelOrdersWithSymbols { orders, .. } => Some(orders[0].id.as_str()),
+                _ => None,
+            };
+            let delay = cancel_id == Some("second");
+            let reply =
+                match (&command, cancel_id) {
+                    (Command::PlaceOrders { .. }, _) => {
+                        Ok(r#"["first","second","third","fourth"]"#.into())
+                    }
+                    (_, Some("first" | "fourth")) => Err(VenueError::new("Phemex trading is busy")
+                        .kind(ErrorKind::RateLimited)
+                        .outcome(Outcome::NotSent)
+                        .cause_code(ErrorCause::PhemexTradingCapacity)),
+                    (_, Some("second")) => Err(VenueError::new("Lost the cancel acknowledgement")
+                        .outcome(Outcome::Unknown)),
+                    _ => Ok("[]".into()),
+                };
+            self.commands.borrow_mut().push(command);
+            return Box::pin(async move {
+                if delay {
+                    tokio::time::sleep(Duration::from_millis(1_000)).await;
+                }
+                reply
+            });
+        }
         let reply = match &command {
             Command::PlaceOrders { command, .. } => self
                 .placement_error
@@ -342,6 +371,43 @@ async fn cancellation_case(kind: Option<ErrorKind>) {
                         .borrow()
                         .iter()
                         .any(|(op, _)| op == "twap:outcome")
+                );
+            }
+            cx.scope.dispose();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn phemex_twap_deadline_retains_siblings_after_capacity_refusal() {
+    LocalSet::new()
+        .run_until(async {
+            let _clock = ClockGuard::new();
+            let (port, cx, factory) = fixture();
+            port.store.borrow_mut().venue = "phemex".into();
+            port.capacity_split.set(true);
+            start(&factory);
+            advance(6_000).await;
+            let commands = port.commands.borrow();
+            let ids: Vec<_> = commands
+                .iter()
+                .filter_map(|command| match command {
+                    Command::CancelOrders { ids, .. } => Some(ids[0].as_str()),
+                    Command::CancelOrdersWithSymbols { orders, .. } => Some(orders[0].id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids, ["first", "second", "third", "fourth"]);
+            drop(commands);
+            assert_eq!(port.placements(), 1);
+            assert!(factory.active_twaps("a").is_empty());
+            for id in ["first", "second", "third", "fourth"] {
+                assert!(
+                    port.emits
+                        .borrow()
+                        .iter()
+                        .any(|(op, data)| (op == "warning" || op == "error")
+                            && data.as_str().is_some_and(|message| message.contains(id)))
                 );
             }
             cx.scope.dispose();
