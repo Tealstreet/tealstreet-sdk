@@ -328,8 +328,14 @@ pub(crate) struct Resident {
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
-    /// When a live client last maintained Auto SL itself (epoch ms), for the takeover settle.
-    client_wrote_at: Option<f64>,
+    /// A live client heard `client` (or maintained) since the resident last acted: it may have a
+    /// placement in flight when the resident takes over.
+    client_may_write: bool,
+    /// The resident's first write after taking over waits until then (epoch ms).
+    settle_until: f64,
+    /// A write waits on the venue: joiners hear the writer the resident acts as, and a change is
+    /// sent once that write settles, so no page writes beside an unanswered stop.
+    writing_out: bool,
     /// A socket joined since the writer was last sent: send it even if it did not change.
     readvertise: bool,
     /// Read by `run`, and by `send` so a delivery queued during a round ends that round.
@@ -538,6 +544,17 @@ fn report_unresolved(owner: &str, venue: &str) {
 /// Holds the owner and venue to report, None once answered.
 struct Unanswered(Option<(String, String)>);
 
+/// An aborted resident task (an algo host dispose or router fence) runs no exit path: pages that
+/// heard "resident" take Auto SL back now. A panic is said by the algo host's guard instead, since
+/// a second panic while unwinding would abort the process.
+impl Drop for Resident {
+    fn drop(&mut self) {
+        if self.writer == Writer::Resident && !std::thread::panicking() {
+            self.advertise(Writer::Client);
+        }
+    }
+}
+
 impl Drop for Unanswered {
     fn drop(&mut self) {
         if let Some((owner, venue)) = self.0.take() {
@@ -587,7 +604,9 @@ impl Resident {
             unpriced: BTreeSet::new(),
             writer: Writer::Client,
             acting: Writer::Client,
-            client_wrote_at: None,
+            client_may_write: false,
+            settle_until: 0.0,
+            writing_out: false,
             readvertise: false,
             inputs: None,
             queued: Vec::new(),
@@ -724,12 +743,21 @@ impl Resident {
             Input::Joined => {
                 self.published = None;
                 self.readvertise = true;
-                let writer = self.writer_now();
+                let writer = if self.writing_out {
+                    self.writer
+                } else {
+                    self.writer_now()
+                };
                 self.advertise(writer);
+                self.client_may_write |= writer == Writer::Client;
                 false
             }
+            // pages that heard "resident" take Auto SL back now, or once a pending write settles
             Input::Stop => {
                 self.stopped.set(true);
+                if !self.writing_out {
+                    self.advertise(Writer::Client);
+                }
                 false
             }
         }
@@ -789,19 +817,20 @@ impl Resident {
         let became = writer == Writer::Resident && self.acting != Writer::Resident;
         self.acting = writer;
         self.advertise(writer);
-        if (self.held_live)().writing {
-            self.client_wrote_at = Some(executor::now_ms());
+        if writer == Writer::Client && (self.held_live)().live {
+            self.client_may_write = true;
+        }
+        // a client that maintained until now (counted as a writer, or standing down but told
+        // `client`) may have a placement in flight: the settle starts when the resident takes over
+        if became && std::mem::take(&mut self.client_may_write) {
+            self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
         }
         if writer != Writer::Resident || !(woken || became) {
             return;
         }
-        // a client that maintained until just now may have a placement in flight: let it show
-        let settled_at = self
-            .client_wrote_at
-            .map_or(0.0, |at| at + TAKEOVER_SETTLE.as_millis() as f64);
-        if executor::now_ms() < settled_at {
+        if executor::now_ms() < self.settle_until {
             self.rechecks
-                .insert(TAKEOVER_RECHECK.to_owned(), settled_at);
+                .insert(TAKEOVER_RECHECK.to_owned(), self.settle_until);
             return;
         }
         // a newer delivery is on its way to this host: maintain on it, not on this one
@@ -997,6 +1026,7 @@ impl Resident {
         answer: F,
     ) -> Result<F::Output, tokio::time::error::Elapsed> {
         let mut inputs = self.inputs.take();
+        self.writing_out = true;
         let waited = tokio::time::timeout(WRITE_ANSWER, async {
             tokio::pin!(answer);
             loop {
@@ -1016,8 +1046,15 @@ impl Resident {
             }
         })
         .await;
+        self.writing_out = false;
         if self.inputs.is_none() {
             self.inputs = inputs;
+        }
+        // a joiner or stop taken during the write is told now; the round's next send sees it too
+        let writer = self.writer_now();
+        if writer != self.writer {
+            self.client_may_write |= writer == Writer::Client;
+            self.advertise(writer);
         }
         waited
     }

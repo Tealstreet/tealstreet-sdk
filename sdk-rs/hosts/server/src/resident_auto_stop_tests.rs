@@ -2298,8 +2298,154 @@ async fn takes_over_from_a_maintaining_client_only_after_the_settle() {
     world.resident.round(true).await;
     assert_eq!(world.writers(), vec![json!("resident")]);
     assert!(world.placed().is_empty(), "within the settle");
-    clock.0.set(1_002_100.0);
+    clock.0.set(1_002_600.0);
     world.resident.round(true).await;
     assert_eq!(world.placed().len(), 1);
     set_current(previous);
+}
+
+// review of 617a586463: the settle starts when the resident takes over, not at the last round that
+// saw the client writing; a client that left 4 s after that round may still have a stop in flight.
+#[tokio::test]
+async fn the_settle_starts_when_the_writing_client_is_seen_gone() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.held.set(true);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert!(world.placed().is_empty(), "a maintaining client writes");
+    // it leaves at 4 s; the resident's next idle round comes at 5 s
+    world.held.set(false);
+    clock.0.set(1_005_000.0);
+    world.resident.round(true).await;
+    assert_eq!(world.writers(), vec![json!("resident")]);
+    assert!(world.placed().is_empty(), "within the settle");
+    clock.0.set(1_007_100.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    set_current(previous);
+}
+
+// review of 617a586463: a standing-down page told `client` (no policy yet) maintains; when the
+// policy arrives and the resident takes over, it waits out the settle too.
+#[tokio::test]
+async fn takes_over_from_a_page_told_client_only_after_the_settle() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.held.set(true);
+    world.stands_down.set(true);
+    world.resident.take_input(Input::Joined);
+    assert_eq!(world.writers(), vec![json!("client")]);
+    clock.0.set(1_000_100.0);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(world.writers(), vec![json!("client"), json!("resident")]);
+    assert!(world.placed().is_empty(), "within the settle");
+    clock.0.set(1_002_200.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    set_current(previous);
+}
+
+// review of 617a586463: a stop taken while a write waits on the venue says `client` once that
+// write settles (here at the 60 s answer deadline), not before: a page told earlier could place a
+// stop beside the unanswered one. An aborted task (algo host dispose, router fence) says it at once.
+#[tokio::test(start_paused = true)]
+async fn a_stop_mid_send_says_client_once_the_write_settles_and_an_abort_at_once() {
+    for abort in [false, true] {
+        let world = world();
+        world.venue.silent.set(true);
+        let (venue, frames) = (world.venue.clone(), world.frames.clone());
+        let writers = move || {
+            frames
+                .borrow()
+                .iter()
+                .filter(|frame| frame["d"]["op"] == "auto-stop-writer")
+                .map(|frame| frame["d"]["data"]["autoStopWriter"].clone())
+                .collect::<Vec<Value>>()
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let task = tokio::task::spawn_local(world.resident.run(rx));
+                tx.send(Input::Deliver(Box::new(delivery(1, true))))
+                    .unwrap();
+                while venue.sent.borrow().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                if abort {
+                    task.abort();
+                    let _ = task.await;
+                } else {
+                    tx.send(Input::Stop).unwrap();
+                    for _ in 0..10 {
+                        tokio::task::yield_now().await;
+                    }
+                    assert_eq!(writers(), vec![json!("resident")], "the write is pending");
+                    tokio::time::sleep(WRITE_ANSWER + Duration::from_secs(1)).await;
+                    task.abort();
+                }
+                assert_eq!(
+                    writers(),
+                    vec![json!("resident"), json!("client")],
+                    "abort={abort}"
+                );
+            })
+            .await;
+    }
+}
+
+// shepherd on 617a586463: a client that maintains Auto SL itself (an older build) joining while a
+// resident write waits hears "resident" until that write settles, then "client"; a stood-down page
+// never sees "client" while the resident's stop is unanswered.
+#[tokio::test(start_paused = true)]
+async fn a_maintaining_joiner_mid_write_hears_resident_until_the_write_settles() {
+    let world = world();
+    world.venue.silent.set(true);
+    let (venue, frames, held) = (
+        world.venue.clone(),
+        world.frames.clone(),
+        world.held.clone(),
+    );
+    let writers = move || {
+        frames
+            .borrow()
+            .iter()
+            .filter(|frame| frame["d"]["op"] == "auto-stop-writer")
+            .map(|frame| frame["d"]["data"]["autoStopWriter"].clone())
+            .collect::<Vec<Value>>()
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let task = tokio::task::spawn_local(world.resident.run(rx));
+            tx.send(Input::Deliver(Box::new(delivery(1, true))))
+                .unwrap();
+            while venue.sent.borrow().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            // a maintaining client (no stand-down flag) joins while the placement is unanswered
+            held.set(true);
+            tx.send(Input::Joined).unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(writers(), vec![json!("resident"), json!("resident")]);
+            tokio::time::sleep(WRITE_ANSWER + Duration::from_secs(1)).await;
+            assert_eq!(
+                writers(),
+                vec![json!("resident"), json!("resident"), json!("client")]
+            );
+            assert_eq!(
+                venue.sent.borrow().len(),
+                1,
+                "no write after the client joined"
+            );
+            task.abort();
+        })
+        .await;
 }

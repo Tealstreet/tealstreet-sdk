@@ -1705,13 +1705,17 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
   even when it did not change: a joiner is answered as its join is taken, also while a write waits
   up to `WRITE_ANSWER` (60 s) on the venue, since the box counts a standing-down joiner as no writer
-  from its hold on. It says `client` on every exit, a panic included (the algo host's task guard). A standing-down client stops its
-  own maintainer while it reads `resident`, and holds back after each init or reconnect until it
-  hears (5 s at most); an older box sends nothing and an older client sends no flag, so both fail toward the
-  client writing.
-- **Takeover settle.** When a client that maintained Auto SL stops (it stood down or left), the
-  resident says it writes at once but waits `TAKEOVER_SETTLE` (2 s, the web's takeover settle)
-  before its first write, so a placement that client had in flight shows first.
+  from its hold on. While a write waits, a joiner (one that maintains Auto SL itself included) and a
+  stop are answered with the writer the resident acts as, and the change goes out as soon as that
+  write settles: a page told `client` earlier could place a stop beside the unanswered one. It says
+  `client` on every exit: a stop, an abort (dropping the resident) and a panic (the algo host's task
+  guard). A standing-down client stops its own maintainer while it reads `resident`, and holds back
+  after each init or reconnect until it hears (5 s at most); an older box sends nothing and an older
+  client sends no flag, so both fail toward the client writing.
+- **Takeover settle.** When the resident becomes the writer after a live client may have been
+  maintaining (one counted as a writer, or a standing-down one told `client`), it says it writes at
+  once but waits `TAKEOVER_SETTLE` (2 s, the web's takeover settle) from that moment before its
+  first write, so a placement that client had in flight shows first.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
