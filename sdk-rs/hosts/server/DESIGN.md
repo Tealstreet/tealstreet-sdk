@@ -1711,8 +1711,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   host reads it, so a round on an older revision yields, and stops before its next write, even
   while the newer one still waits in the host's inbox. A client whose DELEGATED init (or resume)
   carries `autoStopStandsDown: true` (TEAL-838; web and mobile send it for a DELEGATED registration)
-  does not count as a writer; every hold path records it before the hold, and any other mode clears it (`Presence { live, writing }`); any other live holder makes the account
-  the client's. It never takes the TEAL-648 lease.
+  does not count as a writer; every hold path records it before the hold (a refused hold restores
+  what it was), and any other mode clears it. The algo host reads whether any live holder
+  maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
+  down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
   even when it did not change: a joiner is answered as its join is taken, also while a write waits
@@ -1729,10 +1731,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   flag, so both fail toward the client writing. A same-socket re-init records the flag again, so a
   flip is heard.
 - **Takeover settle.** When the resident becomes the writer after live clients were told `client`
-  (in a round or not), or after a client that maintains came and went during one of its writes,
-  it says it writes at once but waits `TAKEOVER_SETTLE` (2 s, the web's takeover settle) from that
-  moment before its next write, so a placement that client had in flight shows first. A holder
-  leaving (released, or parked on a socket close) wakes it at once, so the settle starts then.
+  (in a round or not), or after a client that maintains held since its last read (the count
+  rising, from zero, so one that came and went before any read counts), it says it writes at once
+  but waits `TAKEOVER_SETTLE` (2 s, the web's takeover settle) from that moment before its next
+  write, so a placement that client had in flight shows first. A holder released or parked on a
+  socket close wakes it, so the settle usually starts then; a departure it hears during a write, or
+  one with no wake (a detach), is seen at its next read.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,

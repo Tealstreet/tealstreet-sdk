@@ -1041,24 +1041,46 @@ impl Account {
     /// TEAL-838: records whether this registration stands its Auto SL maintainer down. Only a
     /// DELEGATED request can: any other mode maintains. Every hold path calls it before its hold,
     /// under its own lock, so the joiner never counts as a writer for a moment;
-    /// `auto_stop_holders_changed` after the hold tells the resident.
+    /// `auto_stop_holders_changed` after the hold tells the resident. Returns whether it stood
+    /// down before, for `restore_auto_stop_stand_down` when the hold is refused.
     pub(crate) fn note_auto_stop_stand_down(
         &self,
         socket: u64,
         label: &str,
         init_stands_down: Option<bool>,
         requested: crate::envelope::AccountSigningMode,
-    ) {
+    ) -> bool {
         let stands_down = init_stands_down == Some(true)
             && requested == crate::envelope::AccountSigningMode::Delegated;
         let Ok(mut holders) = self.holders.lock() else {
-            return;
+            return false;
         };
         let holders = &mut *holders;
         // never pruned here: a joining socket's note precedes its hold, so another join's note
         // would drop it; `Holders::remove` clears a leaving socket's entries
         let key = (socket, label.to_owned());
         if stands_down {
+            !holders.auto_stop_stands_down.insert(key)
+        } else {
+            let was = holders.auto_stop_stands_down.remove(&key);
+            // a hold that stood down now maintains: the resident must hear it even if the
+            // socket leaves before its next read
+            if was {
+                holders.maintaining_holds += 1;
+            }
+            was
+        }
+    }
+
+    /// TEAL-838: undoes a note whose hold was refused, so the refused init neither changes how
+    /// the socket's existing hold is counted nor leaves an entry behind. `previous` is what
+    /// `note_auto_stop_stand_down` returned.
+    pub(crate) fn restore_auto_stop_stand_down(&self, socket: u64, label: &str, previous: bool) {
+        let Ok(mut holders) = self.holders.lock() else {
+            return;
+        };
+        let key = (socket, label.to_owned());
+        if previous {
             holders.auto_stop_stands_down.insert(key);
         } else {
             holders.auto_stop_stands_down.remove(&key);
@@ -2738,18 +2760,26 @@ impl Registry {
                             account.broadcast_signing_mode();
                         }
                     }
-                    account.note_auto_stop_stand_down(
+                    let stood_down = account.note_auto_stop_stand_down(
                         holder,
                         &init.account_name,
                         init.auto_stop_stands_down,
                         requested,
                     );
-                    match account.hold_requested(
+                    let outcome = account.hold_requested(
                         holder,
                         Live { outbox, token },
                         &init.account_name,
                         Some(requested),
-                    ) {
+                    );
+                    if outcome != HoldOutcome::Held {
+                        account.restore_auto_stop_stand_down(
+                            holder,
+                            &init.account_name,
+                            stood_down,
+                        );
+                    }
+                    match outcome {
                         HoldOutcome::Held => {}
                         // An in-place return to COSIGNED won the race since the mode check.
                         HoldOutcome::Released => return Err(DELEGATED_RELEASED.into()),
@@ -2762,18 +2792,26 @@ impl Registry {
                 }
                 if account.fingerprint == fingerprint && account.is_public() == public_only {
                     crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
-                    account.note_auto_stop_stand_down(
+                    let stood_down = account.note_auto_stop_stand_down(
                         holder,
                         &init.account_name,
                         init.auto_stop_stands_down,
                         requested,
                     );
-                    match account.hold_requested(
+                    let outcome = account.hold_requested(
                         holder,
                         Live { outbox, token },
                         &init.account_name,
                         Some(requested),
-                    ) {
+                    );
+                    if outcome != HoldOutcome::Held {
+                        account.restore_auto_stop_stand_down(
+                            holder,
+                            &init.account_name,
+                            stood_down,
+                        );
+                    }
+                    match outcome {
                         HoldOutcome::Held => {}
                         HoldOutcome::Released => return Err(DELEGATED_RELEASED.into()),
                         HoldOutcome::Refused => return Err("account stopped".into()),
@@ -2846,13 +2884,14 @@ impl Registry {
             return Err("The user is draining; reconnecting".into());
         }
         *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(&account));
-        account.note_auto_stop_stand_down(
+        let stood_down = account.note_auto_stop_stand_down(
             holder,
             &init.account_name,
             init.auto_stop_stands_down,
             requested,
         );
         if !account.hold_before_publication(holder, live, &init.account_name, requested) {
+            account.restore_auto_stop_stand_down(holder, &init.account_name, stood_down);
             account.handle.dispose();
             return Err("account stopped".into());
         }
@@ -4754,14 +4793,14 @@ impl Registry {
             .get(&(user.to_owned(), account.registry_name().to_owned()))
             .is_some_and(|current| Arc::ptr_eq(current, &account));
         // The resumed socket is new: say again that it stands down, before it holds (TEAL-838).
-        account.note_auto_stop_stand_down(
+        let stood_down = account.note_auto_stop_stand_down(
             socket,
             label,
             init.auto_stop_stands_down,
             crate::envelope::AccountSigningMode::Delegated,
         );
         // A disposed, replaced or expired account is never revived by a resume.
-        (current
+        let held = current
             && account.hold_requested(
                 socket,
                 Live {
@@ -4770,8 +4809,11 @@ impl Registry {
                 },
                 label,
                 Some(crate::envelope::AccountSigningMode::Delegated),
-            ) == HoldOutcome::Held)
-            .then_some(account)
+            ) == HoldOutcome::Held;
+        if !held {
+            account.restore_auto_stop_stand_down(socket, label, stood_down);
+        }
+        held.then_some(account)
     }
 }
 

@@ -2700,3 +2700,21 @@ async fn a_maintaining_client_never_seen_live_still_costs_the_settle() {
     assert_eq!(world.placed().len(), 1);
     set_current(previous);
 }
+
+// TEAL-838: a maintaining client that held and left before the resident's first read still
+// costs the settle: the count starts from zero, not from the first read.
+#[tokio::test]
+async fn a_maintaining_client_gone_before_the_first_read_still_costs_the_settle() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.maintaining_holds.set(1);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert!(world.placed().is_empty(), "within the settle");
+    clock.0.set(1_002_200.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    set_current(previous);
+}
