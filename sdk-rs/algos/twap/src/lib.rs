@@ -53,9 +53,6 @@ pub struct ChaserProgress {
     pub ended: bool,
     /// A placement or cancellation has not proved whether an order remains open.
     pub order_may_be_open: bool,
-    /// The slice's placement hit the local trading cap and cannot fall back to market.
-    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
-    pub capacity_refused: bool,
 }
 
 /// Read-only views of the engine store and the chaser runtime.

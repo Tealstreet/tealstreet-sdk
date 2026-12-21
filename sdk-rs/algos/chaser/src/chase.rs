@@ -165,8 +165,6 @@ struct State {
     /// A stop cancel ended without proof the order is gone.
     order_may_be_open: bool,
     placement_unknown: bool,
-    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
-    capacity_refused: bool,
     last_partial_fill_at: Option<Instant>,
 }
 
@@ -417,16 +415,6 @@ impl Chase {
 
     pub fn set_placement_unknown(&self, unknown: bool) {
         self.state.borrow_mut().placement_unknown = unknown;
-    }
-
-    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
-    pub fn note_capacity_refusal(&self) {
-        self.state.borrow_mut().capacity_refused = true;
-    }
-
-    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
-    pub fn capacity_refused(&self) -> bool {
-        self.state.borrow().capacity_refused
     }
 
     pub fn outcome_told(&self) -> bool {

@@ -52,7 +52,7 @@ mexc = ["safe-cex-venues/mexc", "text-ingress", "dispatch-signing", "hosted-sign
 # capability/credential guards; replay-only features must not own these codecs.
 bingx = ["safe-cex-venues/bingx", "text-ingress", "dispatch-signing", "hosted-signing", "safe-cex-engine/command-order-book", "safe-cex-engine/command-kucoinspot"]
 weex = ["safe-cex-venues/weex", "text-ingress", "dispatch-signing"]
-phemex = ["safe-cex-venues/phemex", "safe-cex-algo-twap?/phemex-trading-capacity", "text-ingress", "dispatch-signing", "hosted-signing"]
+phemex = ["safe-cex-venues/phemex", "safe-cex-chaser?/phemex-trading-capacity", "text-ingress", "dispatch-signing", "hosted-signing"]
 default = [
     "algos-exec",
     "cold-subscriptions",

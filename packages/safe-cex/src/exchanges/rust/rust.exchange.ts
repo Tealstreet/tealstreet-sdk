@@ -480,12 +480,7 @@ const NATIVE_ACCOUNT_READS = ['fetchOrders', 'fetchPositions', 'fetchBalance', '
  * Engine methods a main-thread worker mirror cannot answer and does not forward:
  * they throw by name instead of failing later as "engine is not started".
  */
-export const WORKER_MIRROR_UNSUPPORTED_METHODS = [
-  'validateAccount',
-  'fetchEngineSnapshot',
-  'snapshotFrame',
-  'cancelOrdersWithFinalFills',
-] as const;
+export const WORKER_MIRROR_UNSUPPORTED_METHODS = ['validateAccount', 'fetchEngineSnapshot', 'snapshotFrame'] as const;
 export type WorkerMirrorUnsupportedMethod = (typeof WORKER_MIRROR_UNSUPPORTED_METHODS)[number];
 /** The main-thread exchange's surface: everything else forwards or is correct locally. */
 export type WorkerMirrorExchange = Omit<RustEngineExchange, WorkerMirrorUnsupportedMethod | 'fetchFillsForOrderIds'>;
@@ -3790,39 +3785,28 @@ export class RustEngineExchange extends BaseExchange {
     return Array.isArray(result) ? result : withReplacementClientOrderId(result.orderIds, result.clientOrderId);
   };
 
-  private sendCancelOrders = <T>(orders: Order[], telemetry?: CancelTelemetry): Promise<T> => {
+  cancelOrders = async (orders: Order[], telemetry?: CancelTelemetry) => {
     const timing = claimWriteTiming('cancelOrders');
     const cancelRequestId = cancelTelemetryId(telemetry);
     const descriptors = orders.map(({ id, symbol, type }) => ({ id, symbol, type }));
     if (this.capabilityRecord?.cancelWithSymbols) {
-      return this.writeCommand(
+      await this.writeCommand(
         timing,
         { op: 'cancelOrdersWithSymbols', orders: descriptors },
         undefined,
         cancelRequestId,
       );
-    }
-    return this.writeCommand(
-      timing,
-      {
-        op: 'cancelOrders',
-        ids: orders.map((order) => order.id),
-        orders: descriptors,
-      },
-      undefined,
-      cancelRequestId,
-    );
-  };
-
-  cancelOrders = async (orders: Order[], telemetry?: CancelTelemetry) => {
-    await this.sendCancelOrders(orders, telemetry);
-  };
-
-  cancelOrdersWithFinalFills = async (orders: Order[]) => {
-    const result = await this.trackWrite(() =>
-      this.sendCancelOrders<{ finalFills: { id: string; filled: number }[] } | [] | null>(orders),
-    );
-    return result && !Array.isArray(result) ? result.finalFills ?? [] : [];
+    } else
+      await this.writeCommand(
+        timing,
+        {
+          op: 'cancelOrders',
+          ids: orders.map((order) => order.id),
+          orders: descriptors,
+        },
+        undefined,
+        cancelRequestId,
+      );
   };
 
   cancelSymbolOrders = async (symbol: string) => {

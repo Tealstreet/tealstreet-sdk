@@ -1445,25 +1445,6 @@ fn documented_init_ack_returns_real_identity_without_open_order() {
     let a = respond(&mut e, r, value);
     assert_eq!(done(&a).unwrap(), "[\"actual-id\"]");
     assert!(e.store().orders().is_empty());
-
-    let a = command(
-        &mut e,
-        Command::CancelOrders {
-            command: 2,
-            ids: vec!["actual-id".into()],
-        },
-    );
-    let r = &writes(&a)[0];
-    let a = respond(
-        &mut e,
-        r,
-        json!({"code":0,"data":{"orderID":"actual-id","ordStatus":"Canceled","cumQtyRq":"0"}}),
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&done(&a).unwrap()).unwrap(),
-        json!({"finalFills":[{"id":"actual-id","filled":0.0}]}),
-    );
-    assert!(e.store().orders().is_empty());
 }
 
 #[test]

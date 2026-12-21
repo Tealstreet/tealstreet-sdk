@@ -21,7 +21,7 @@ use safe_cex_engine::text::JoinWith;
 pub(crate) use safe_cex_engine::url::encode;
 use safe_cex_engine::write_plan::{Element, ElementResult, WritePlan};
 use safe_cex_engine::{Command, CommandId, Cx, ErrorKind, Method, Response, VenueError, num};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -60,7 +60,6 @@ struct Job {
     identity: safe_cex_engine::signing::Identity,
     steps: VecDeque<Step>,
     ids: Vec<String>,
-    final_cancel_fills: Option<Vec<FinalCancelFill>>,
     placement_report: Option<WritePlan>,
     placement_refusal: Option<VenueError>,
     settings: bool,
@@ -481,23 +480,9 @@ struct CancelAck {
     /// The venue no longer has these: filled or canceled, it cannot say which.
     gone: HashSet<String>,
     fills: Vec<(String, f64)>,
-    final_fills: Vec<FinalCancelFill>,
     problem: Option<String>,
     refusals: HashMap<String, NativeCode<'static>>,
 }
-
-#[derive(Serialize)]
-struct FinalCancelFill {
-    id: String,
-    filled: f64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CancelReceipt {
-    final_fills: Vec<FinalCancelFill>,
-}
-
 /// OM_ORDER_NOT_FOUND on a cancel: the order is already gone.
 const ORDER_NOT_FOUND: i64 = 10002;
 fn gone_ack(ids: &[String]) -> CancelAck {
@@ -509,7 +494,6 @@ fn gone_ack(ids: &[String]) -> CancelAck {
             .collect(),
         gone: ids.iter().cloned().collect(),
         fills: Vec::new(),
-        final_fills: Vec::new(),
         problem: None,
         refusals: HashMap::new(),
     }
@@ -528,7 +512,6 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
     let mut problem = None;
     let mut refusals = HashMap::new();
     let mut fills = Vec::new();
-    let mut final_fills = Vec::new();
     let positional = !array || rows.len() == ids.len();
     for (index, mut row) in rows.into_iter().enumerate() {
         if row.order_id.is_empty()
@@ -568,11 +551,8 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
             ));
             continue;
         }
-        let cumulative = row.cum_qty_rq.or(row.cum_qty);
-        let filled = cumulative.or(row.exec_qty);
-        if row.cum_qty_rq.zip(row.cum_qty).is_some_and(|(a, b)| a != b)
-            || filled.is_some_and(|v| !v.is_finite() || v < 0.0)
-        {
+        let filled = row.cum_qty_rq.or(row.cum_qty).or(row.exec_qty);
+        if filled.is_some_and(|v| !v.is_finite() || v < 0.0) {
             problem = Some("Phemex invalid cancel cumulative fill".into());
             continue;
         }
@@ -593,15 +573,6 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
         }
         accepted.insert(row.order_id.clone());
         if let Some(status) = status {
-            if !pending_cancel
-                && let Some(filled) = cumulative
-                && (status != OrderStatus::Closed || filled > 0.)
-            {
-                final_fills.push(FinalCancelFill {
-                    id: row.order_id.clone(),
-                    filled,
-                });
-            }
             finalized.insert(row.order_id, status);
         }
     }
@@ -618,7 +589,6 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
         finalized,
         gone,
         fills,
-        final_fills,
         problem,
         refusals,
     })
@@ -1855,7 +1825,6 @@ impl PhemexPerpetuals {
             Command::PlaceOrders { .. } | Command::AmendOrder { .. }
         );
         let placement = matches!(command, Command::PlaceOrders { .. });
-        let report_final_fills = matches!(command, Command::CancelOrders { .. });
         let cancel_all = match &command {
             Command::CancelSymbolOrders { symbol, .. } => Some(symbol.clone()),
             _ => None,
@@ -2161,7 +2130,6 @@ impl PhemexPerpetuals {
                         identity: identity.clone(),
                         steps,
                         ids: Vec::new(),
-                        final_cancel_fills: report_final_fills.then(Vec::new),
                         placement_report,
                         placement_refusal: None,
                         settings: is_settings,
@@ -2241,13 +2209,7 @@ impl PhemexPerpetuals {
                 }
                 let _ = cx.fail_plan(&job.plan, error.partial_ids(&job.ids));
             } else {
-                let result = match job.final_cancel_fills {
-                    Some(fills) if !fills.is_empty() => {
-                        serde_json::to_string(&CancelReceipt { final_fills: fills }).unwrap()
-                    }
-                    _ => serde_json::to_string(&job.ids).unwrap(),
-                };
-                let _ = cx.done_plan(&job.plan, result);
+                let _ = cx.done_plan(&job.plan, serde_json::to_string(&job.ids).unwrap());
             }
             self.orders_reconcile(cx);
             return;
@@ -2761,13 +2723,6 @@ impl PhemexPerpetuals {
                     self.apply_cancel_ack(cx, before, &ack);
                     if let Some(error) = ack.problem {
                         return Err(error);
-                    }
-                    if let Some(fills) = request
-                        .command
-                        .and_then(|id| self.trading.jobs.get_mut(&id))
-                        .and_then(|job| job.final_cancel_fills.as_mut())
-                    {
-                        fills.extend(ack.final_fills);
                     }
                 }
                 Call::Amend { before, price } => {
@@ -3443,36 +3398,6 @@ mod tests {
     use safe_cex_engine::signing::{Identities, Identity, KeyRef};
     use safe_cex_engine::{Action, CredentialSlot, Event, Notice, SocketId, TimerId, Venue};
 
-    #[test]
-    fn cancel_receipt_requires_a_terminal_ack_with_explicit_cumulative_fills() {
-        let ids = ["order".to_owned()];
-        for (fields, expected) in [
-            (r#""ordStatus":"Canceled""#, None),
-            (r#""ordStatus":"Canceled","execQty":"0.05""#, None),
-            (
-                r#""ordStatus":"New","execStatus":"PendingCancel","cumQtyRq":"0""#,
-                None,
-            ),
-            (
-                r#""ordStatus":"Canceled","bizError":10002,"cumQtyRq":"0""#,
-                None,
-            ),
-            (r#""ordStatus":"Canceled","cumQtyRq":"0""#, Some(0.)),
-            (r#""ordStatus":"Canceled","cumQty":"0.05""#, Some(0.05)),
-        ] {
-            let raw = format!(r#"{{"orderID":"order",{fields}}}"#);
-            let ack = decode_cancel_ack(&raw, &ids).unwrap();
-            assert!(ack.problem.is_none(), "{fields}");
-            assert_eq!(
-                ack.final_fills
-                    .first()
-                    .map(|fill| (fill.id.as_str(), fill.filled)),
-                expected.map(|filled| ("order", filled)),
-                "{fields}",
-            );
-        }
-    }
-
     // Fault injection only: a real admitted Plan whose venue-local slot was lost.
     // No test-only hook is exposed to production or integration consumers.
     struct MissingSlot(PhemexPerpetuals);
@@ -3523,7 +3448,6 @@ mod tests {
                         replacement: None,
                     }]),
                     ids: vec![],
-                    final_cancel_fills: None,
                     placement_report: None,
                     placement_refusal: None,
                     settings: false,

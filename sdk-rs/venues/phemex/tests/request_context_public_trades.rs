@@ -600,10 +600,10 @@ fn native_history_capacity_recovers_after_an_owned_terminal() {
         .collect();
     ask(&mut e, NOW, OWNER + 16, public());
     let output: Vec<_> = e.drain_actions().collect();
-    let busy = failure(&output, OWNER + 16);
-    assert_eq!(busy.message, "Too many active Phemex history queries");
-    assert_eq!(busy.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
-    assert_eq!(busy.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        failure(&output, OWNER + 16).message,
+        "Too many active Phemex history queries"
+    );
     assert!(
         !output
             .iter()

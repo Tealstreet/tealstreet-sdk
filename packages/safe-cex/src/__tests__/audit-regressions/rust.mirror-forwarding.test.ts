@@ -96,7 +96,6 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   fetchEngineSnapshot: 'unsupported', // the worker's own recovery snapshot
   snapshotFrame: 'unsupported',
   fetchFillsForOrderIds: 'unsupported', // serves the worker's chasers; absent on a mirror
-  cancelOrdersWithFinalFills: 'unsupported', // serves in-process CLI TWAP settlement
   snapshotOrderBook: 'mirror', // the mirror's own frame-applied books
   syncAccountState: 'mirror', // a no-op on a mirror: worker frames keep its store current
   getHealth: 'mirror',

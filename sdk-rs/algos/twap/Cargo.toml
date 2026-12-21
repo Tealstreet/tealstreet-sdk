@@ -16,7 +16,6 @@ serde_json.workspace = true
 workspace = true
 
 [features]
-phemex-trading-capacity = ["safe-cex-chaser/phemex-trading-capacity"]
 # TEAL-426 option refusals (see safe-cex-chaser's `options`).
 options = ["safe-cex-algos/product-semantics", "safe-cex-chaser/options"]
 

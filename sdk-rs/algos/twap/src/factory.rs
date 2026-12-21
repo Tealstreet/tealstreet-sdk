@@ -984,8 +984,6 @@ impl TwapChasers for Rc<ChaserBook> {
             stopped: progress.stopped,
             ended: progress.ended,
             order_may_be_open: progress.order_may_be_open,
-            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
-            capacity_refused: progress.capacity_refused,
         })
     }
 

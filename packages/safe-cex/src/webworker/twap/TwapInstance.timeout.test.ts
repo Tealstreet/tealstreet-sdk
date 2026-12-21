@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { TwapInstance } from './TwapInstance';
 import { TwapOptions } from './TwapOptions';
-import { OrderSide, OrderStatus, OrderType, Market } from '../../types';
+import { OrderSide, OrderType, Market } from '../../types';
 import { Exchange } from '../../exchanges/base';
 import { chaserOrderManagerInstance } from '../chaserOrder/ChaserOrderManager';
 import type { ChaserOrderInstance } from '../chaserOrder/ChaserOrderInstance';
@@ -32,8 +32,6 @@ function makeExchange() {
       markets: [market],
       marketsBySymbol: { BTCUSDT: market },
       updateIds: { orders: 0, positions: 0, tickers: 0, balance: 0 },
-      observationIds: { orders: 0, positions: 0 },
-      subscribeAccountObservations: vi.fn(() => vi.fn()),
     },
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
     on: vi.fn(),
@@ -126,134 +124,6 @@ describe('TwapInstance — twap chase timeout/fail policy', () => {
 
   afterEach(() => {
     vi.useRealTimers();
-  });
-
-  it('does not send a Phemex market remainder while the chase placement is pending', async () => {
-    const exchange = makeExchange();
-    Object.assign(exchange, { name: 'phemex' });
-    const refusal = Object.assign(new Error('Phemex trading is busy'), {
-      causeCode: 'PHEMEX_TRADING_CAPACITY', kind: 'rateLimited', outcome: 'notSent',
-    });
-    let rejectPlacement!: (error: Error) => void;
-    vi.mocked(exchange.placeOrder).mockImplementationOnce(
-      () => new Promise<string[]>((_, reject) => { rejectPlacement = reject; }),
-    );
-    const twap = new TwapInstance(exchange, makeWorker(), baseOptions({ timeoutPct: 50 }), vi.fn());
-    await twap.placeOrder(0.2);
-    await vi.advanceTimersByTimeAsync(60_000);
-    rejectPlacement(refusal);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(exchange.placeOrder).toHaveBeenCalledTimes(1);
-    expect(marketCalls(exchange)).toHaveLength(0);
-    twap.terminate();
-  });
-
-  it.each(['refused', 'unconfirmed'])('skips the market remainder when a resting Phemex order’s cancel is %s', async (outcome) => {
-    const exchange = makeExchange();
-    Object.assign(exchange, { name: 'phemex' });
-    vi.mocked(exchange.placeOrder).mockResolvedValueOnce(['resting']);
-    exchange.store.orders.push({
-      id: 'resting', symbol: 'BTCUSDT', status: OrderStatus.Open, filled: 0, amount: 0.2, price: 49995,
-    } as never);
-    if (outcome === 'refused') {
-      vi.mocked(exchange.cancelOrders).mockRejectedValueOnce(Object.assign(new Error('Phemex trading is busy'), {
-        causeCode: 'PHEMEX_TRADING_CAPACITY', kind: 'rateLimited', outcome: 'notSent',
-      }));
-    }
-    const twap = new TwapInstance(exchange, makeWorker(), baseOptions({ timeoutPct: 50 }), vi.fn());
-    await twap.placeOrder(0.2);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(lastChaser()?.currentOrderIds).toEqual(['resting']);
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(exchange.cancelOrders).toHaveBeenCalledTimes(1);
-    expect(marketCalls(exchange)).toHaveLength(0);
-    await twap.terminate();
-  });
-
-  it.each([0.05, undefined])('requires cumulative fills after a status-only Phemex cancel (history fill %s)', async (cumulativeFilled) => {
-    const exchange = makeExchange();
-    const resting = {
-      id: 'resting', clientOrderId: 'chase', symbol: 'BTCUSDT', status: OrderStatus.Open, filled: 0, amount: 0.2, price: 49995,
-    };
-    const cancel = vi.fn(async () => {
-      exchange.store.orders[0] = { ...resting, status: OrderStatus.Canceled } as never;
-      return [];
-    });
-    const findOrderByClientOrderId = vi.fn().mockResolvedValue({
-      found: true,
-      order: { ...resting, status: OrderStatus.Canceled, filled: cumulativeFilled ?? 0.03 },
-      cumulativeFilled,
-    });
-    Object.assign(exchange, {
-      name: 'phemex',
-      cancelOrders: cancel,
-      cancelOrdersWithFinalFills: cancel,
-      findOrderByClientOrderId,
-      mintClientOrderId: () => 'chase',
-    });
-    vi.mocked(exchange.placeOrder).mockResolvedValueOnce(['resting']);
-    exchange.store.orders.push(resting as never);
-    const twap = new TwapInstance(exchange, makeWorker(), baseOptions({ timeoutPct: 50 }), vi.fn());
-    await twap.placeOrder(0.2);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(lastChaser()?.currentOrderIds).toEqual(['resting']);
-    expect(cancel).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(cancel).toHaveBeenCalledTimes(1);
-    const remainder = marketCalls(exchange);
-    expect(remainder).toHaveLength(cumulativeFilled === undefined ? 0 : 1);
-    if (cumulativeFilled !== undefined) expect(remainder[0].amount).toBeCloseTo(0.15);
-    expect(findOrderByClientOrderId).toHaveBeenCalledWith('BTCUSDT', 'chase');
-    await twap.terminate();
-  });
-
-  it('sends the full remainder after Phemex cancels a late placement with explicit zero fills and no store row', async () => {
-    const exchange = makeExchange();
-    const cancel = vi.fn().mockResolvedValue([{ id: 'late', filled: 0 }]);
-    Object.assign(exchange, { name: 'phemex', cancelOrders: cancel, cancelOrdersWithFinalFills: cancel });
-    const placement = Promise.withResolvers<string[]>();
-    vi.mocked(exchange.placeOrder).mockReturnValueOnce(placement.promise);
-    const twap = new TwapInstance(exchange, makeWorker(), baseOptions({ timeoutPct: 50 }), vi.fn());
-    await twap.placeOrder(0.2);
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(marketCalls(exchange)).toHaveLength(0);
-    placement.resolve(['late']);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(cancel).toHaveBeenCalledExactlyOnceWith([{ id: 'late', symbol: 'BTCUSDT' }]);
-    expect(exchange.store.orders).toHaveLength(0);
-    expect(marketCalls(exchange)).toHaveLength(1);
-    expect(marketCalls(exchange)[0].amount).toBeCloseTo(0.2);
-    await twap.terminate();
-  });
-
-  it.each(['rejected', 'placed', 'terminated'] as const)('handles the market remainder after a late Phemex %s placement', async (outcome) => {
-    const exchange = makeExchange();
-    Object.assign(exchange, { name: 'phemex' });
-    const placement = Promise.withResolvers<string[]>();
-    vi.mocked(exchange.placeOrder).mockReturnValueOnce(placement.promise);
-    const cancel = Promise.withResolvers<{ id: string; filled: number }[]>();
-    const cancelOrdersWithFinalFills = vi.fn().mockReturnValueOnce(cancel.promise);
-    Object.assign(exchange, { cancelOrdersWithFinalFills });
-    const twap = new TwapInstance(exchange, makeWorker(), baseOptions({ timeoutPct: 50 }), vi.fn());
-    await twap.placeOrder(0.2);
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(marketCalls(exchange)).toHaveLength(0);
-    if (outcome === 'rejected') {
-      placement.reject(Object.assign(new Error('Post only rejected'), { outcome: 'rejected', causeCode: 'POST_ONLY_WOULD_TAKE' }));
-    } else {
-      placement.resolve(['late']);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(cancelOrdersWithFinalFills).toHaveBeenCalledTimes(1);
-      expect(marketCalls(exchange)).toHaveLength(0);
-      if (outcome === 'terminated') await twap.terminate();
-      cancel.resolve([{ id: 'late', filled: 0.05 }]);
-    }
-    await vi.advanceTimersByTimeAsync(0);
-    expect(marketCalls(exchange)).toHaveLength(outcome === 'terminated' ? 0 : 1);
-    if (outcome !== 'terminated') {
-      expect(marketCalls(exchange)[0].amount).toBeCloseTo(outcome === 'placed' ? 0.15 : 0.2);
-    }
-    await twap.terminate();
   });
 
   it('does not schedule a timeout when timeoutPct is undefined (legacy useChaserOrders path)', async () => {

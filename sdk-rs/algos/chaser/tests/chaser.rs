@@ -1027,7 +1027,7 @@ async fn a_delayed_capacity_refusal_preserves_the_users_stop() {
         assert!(warnings(&port).is_empty());
         assert_eq!(port.completes()[0]["stopReason"], "User cancelled");
         let progress = factory.book().progress(&id).unwrap();
-        assert!(progress.ended && progress.capacity_refused);
+        assert!(progress.ended);
     })
     .await;
 }

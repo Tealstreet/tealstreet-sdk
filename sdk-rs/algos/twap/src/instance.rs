@@ -865,10 +865,6 @@ impl TwapInstance {
             );
             return;
         }
-        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
-        if chaser.is_some_and(|chaser| chaser.capacity_refused) {
-            return;
-        }
         if timeout.market_when_settled {
             match chaser {
                 Some(chaser) if !chaser.ended => self.slice_timeouts.push(SliceTimeout {
@@ -1084,73 +1080,5 @@ fn new_state(options: &TwapOptions, env: &mut dyn TwapEnv) -> TwapState {
         in_flight: None,
         limit_slices: Vec::new(),
         extra: Map::new(),
-    }
-}
-
-#[cfg(all(
-    test,
-    any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity")
-))]
-mod tests {
-    use super::*;
-    use crate::{ChaserProgress, TickerQuote};
-
-    struct Fixture(ChaserProgress);
-
-    impl TwapEnv for Fixture {
-        fn now_ms(&self) -> f64 {
-            1000.
-        }
-        fn random_unit(&mut self) -> f64 {
-            0.5
-        }
-        fn new_id(&mut self) -> String {
-            "fixture".into()
-        }
-    }
-
-    impl TwapMarketView for Fixture {
-        fn ticker(&self, _: &str) -> Option<TickerQuote> {
-            None
-        }
-        fn chaser(&self, _: &str) -> Option<ChaserProgress> {
-            Some(self.0)
-        }
-        fn start_chaser(&self, _: &ChaserRequest) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn capacity_refused_chaser_cannot_submit_a_market_remainder() {
-        let options: TwapOptions = serde_json::from_value(serde_json::json!({
-            "accountName": "fixture",
-            "activeMarket": {"id": "BTCUSDT", "symbol": "BTCUSDT", "base": "BTC", "quote": "USDT"},
-            "size": 1.0, "duration": 10, "ordersCount": 5, "side": "buy",
-            "chaserDelay": 1000, "reduceOnly": false, "randomnessPercentage": 0,
-            "useLimitOrders": false, "useChaserOrders": true, "timeoutPct": 50,
-            "failAction": "market", "timeoutAction": "market"
-        }))
-        .unwrap();
-        for market_when_settled in [false, true] {
-            let mut fixture = Fixture(ChaserProgress {
-                remaining_size: 0.2,
-                stopped: true,
-                ended: market_when_settled,
-                capacity_refused: true,
-                ..Default::default()
-            });
-            let mut twap = TwapInstance::new("twap".into(), options.clone(), None, &mut fixture);
-            let timeout = SliceTimeout {
-                element_index: 1,
-                due_at: 1000.,
-                chaser_id: "chase".into(),
-                market_when_settled,
-            };
-            let mut effects = Vec::new();
-            twap.fire_slice_timeout(timeout, 1000., &fixture, &mut effects);
-            assert!(effects.is_empty());
-            assert!(twap.slice_timeouts.is_empty());
-        }
     }
 }

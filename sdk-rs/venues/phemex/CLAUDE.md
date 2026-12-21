@@ -49,20 +49,11 @@ ingestion re-asks the same window every hour, so a strict check against a field 
 loses the account's order history for good. Unknown values (other directions, statuses, peg types) still
 fail closed.
 
-Fills, order-history, client-order lookup and public-trade reads share one 16-slot table; income
-reads have their own. A read refused because its table is full (`Too many active Phemex
-history|income queries`) is `rateLimited` / `notSent` (TEALSTREET-NEXT-FCS): nothing was sent, so
-callers back off and ask again instead of reporting an error. Before this it was untyped and reached
-Sentry at error level whenever ingestion piled reads up behind a stalled page. A command id reused
-while the venue still holds it answers the same way; a live duplicate is refused earlier by the
-engine (`COMMAND_DUPLICATE`).
-
 The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
-It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. The caller can try again
-after a slot frees. The SDK does not queue the refused order. A chaser stops on that placement refusal,
-and TWAP skips the market remainder of that slice, including an already scheduled fallback.
-DELEGATED receipts preserve this exact classification on a proven whole-command refusal.
-The Rust chaser and TWAP capacity handling links into the Phemex WASM family.
+It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this
+placement refusal. Once a slot frees, a new explicit request can proceed.
+DELEGATED receipts preserve the classification on a proven whole-command refusal.
+The Rust chaser's capacity handling links into the Phemex WASM family.
 
 A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
