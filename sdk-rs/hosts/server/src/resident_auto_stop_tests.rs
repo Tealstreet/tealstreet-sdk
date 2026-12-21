@@ -1159,10 +1159,17 @@ async fn a_successor_moves_its_predecessors_stop_rather_than_placing_another() {
 }
 
 // #4464 review H: an inherited hold's stop that shows while the round waits on another side's
-// write ends the hold at the next send, and the placement planned before it showed is planned
-// again, not sent beside it. ADA's position is listed first, so its write goes first.
+// write ends the hold, and the placement planned before it showed is planned again, not sent
+// beside it: whether this side's own send ends it or another resident sharing the holds does
+// (review I). ADA's position is listed first, so its write goes first.
 #[tokio::test]
 async fn a_hold_ended_mid_round_replans_its_side_rather_than_placing_beside_it() {
+    for elsewhere in [false, true] {
+        hold_ended_mid_round(elsewhere).await;
+    }
+}
+
+async fn hold_ended_mid_round(elsewhere: bool) {
     let clock = ClockGuard::at(1_000_000.0);
     let holds = Holds::default();
     let mut first = world_holding(holds.clone());
@@ -1172,7 +1179,7 @@ async fn a_hold_ended_mid_round_replans_its_side_rather_than_placing_beside_it()
     let trigger = first.placed()[0].trigger_price.unwrap();
 
     clock.set(1_200_000.0);
-    let mut successor = world_holding(holds);
+    let mut successor = world_holding(holds.clone());
     {
         let mut store = successor.venue.store.borrow_mut();
         let mut ada = market();
@@ -1198,6 +1205,11 @@ async fn a_hold_ended_mid_round_replans_its_side_rather_than_placing_beside_it()
                     .orders
                     .push(full_stop_at("auto-1", trigger));
             }
+            if elsewhere {
+                // a predecessor's round saw it show and ended the shared hold
+                let key = side_key(SYMBOL, engine::OrderSide::Sell);
+                holds.lock().unwrap().release(&key, executor::now_ms());
+            }
             Ok(r#"["ada-own"]"#.to_owned())
         }
         _ => Ok(r#"["auto-2"]"#.to_owned()),
@@ -1209,7 +1221,11 @@ async fn a_hold_ended_mid_round_replans_its_side_rather_than_placing_beside_it()
         .iter()
         .map(|order| order.symbol.clone())
         .collect();
-    assert_eq!(symbols, ["ADAUSDT"], "no BTC stop beside auto-1");
+    assert_eq!(
+        symbols,
+        ["ADAUSDT"],
+        "no BTC stop beside auto-1 ({elsewhere})"
+    );
     assert!(
         !successor
             .resident
