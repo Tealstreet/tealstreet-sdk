@@ -382,7 +382,7 @@ pub struct StoreData {
     )]
     #[serde(rename = "socketHealth")]
     #[ts(
-        type = "{ publicHealthy: boolean; privateHealthy: boolean; publicInitialized: boolean; privateInitialized: boolean; businessInitialized?: boolean; businessDisconnectCount?: number; publicLastMessage?: number; privateLastMessage?: number; reconnectDiagnostics?: AccountReconnectDiagnostics; publicCloseCode?: number; privateCloseCode?: number; publicCloseCountTotal?: number; privateCloseCountTotal?: number; publicCloseStreak?: number; privateCloseStreak?: number; publicReconnectPaused?: boolean; privateReconnectPaused?: boolean; privateDegradedReason?: string; }",
+        type = "{ publicHealthy: boolean; privateHealthy: boolean; publicInitialized: boolean; privateInitialized: boolean; publicLastMessage?: number; privateLastMessage?: number; reconnectDiagnostics?: AccountReconnectDiagnostics; publicCloseCode?: number; privateCloseCode?: number; publicCloseCountTotal?: number; privateCloseCountTotal?: number; publicCloseStreak?: number; privateCloseStreak?: number; publicReconnectPaused?: boolean; privateReconnectPaused?: boolean; privateDegradedReason?: string; }",
         optional
     )]
     pub socket_health: Option<crate::retained_json::RetainedJsonInput>,
