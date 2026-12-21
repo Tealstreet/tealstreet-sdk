@@ -91,6 +91,7 @@ pub struct Store {
     /// While `loaded.orders_stale`: when the stream closed or reopened, and the parts of the
     /// account listed by reads sent since.
     orders_gap: (f64, Vec<Box<str>>),
+    order_stream_disconnected: bool,
     #[cfg(feature = "repair-mutations")]
     snapshot_begins: u64,
     positions: Vec<Position>,
@@ -939,9 +940,14 @@ impl Store {
         self.set_loaded(|loaded| loaded.orders_stale = loaded.orders);
     }
 
+    pub(crate) fn set_order_stream_gap(&mut self, now: f64, disconnected: bool) {
+        self.order_stream_disconnected = disconnected;
+        self.mark_orders_stale(now);
+    }
+
     /// `part` of the account was listed whole since the gap; `account` names every part.
     fn orders_relisted(&mut self, part: &str, account: &[&str]) {
-        if !self.loaded.orders_stale {
+        if !self.loaded.orders_stale || self.order_stream_disconnected {
             return;
         }
         let listed = &mut self.orders_gap.1;
@@ -1759,6 +1765,9 @@ impl Store {
     pub(crate) fn set_loaded(&mut self, update: impl FnOnce(&mut Loaded)) {
         let before = self.loaded;
         update(&mut self.loaded);
+        if self.loaded.orders && self.order_stream_disconnected {
+            self.loaded.orders_stale = true;
+        }
         if self.loaded != before {
             self.changes.status = true;
         }

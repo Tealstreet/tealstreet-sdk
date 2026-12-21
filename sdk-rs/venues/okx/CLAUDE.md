@@ -4,6 +4,10 @@ The Business socket carries `orders-algo`. Its close and reopen invalidate the o
 Hosted and LOCAL store frames report `businessInitialized` and `businessDisconnectCount`
 separately so order consumers can detect an outage while the Private socket stays up (TEAL-935).
 The counter includes closed open transports even when the host has no venue close code.
+An order-bearing socket gap holds the SDK freshness marker through offline reads and
+authentication. The census after subscription release must cover regular and algo orders.
+An unreadable algo page schedules a paced retry while the marker is set. Symbol-wide
+cancels require a current list. An explicit order ID can still be cancelled.
 
 OKX amend and algo edit acks answer the command and move no row; each burst gets a census at
 250 ms and a confirming one at 2 s (TEAL-226). See

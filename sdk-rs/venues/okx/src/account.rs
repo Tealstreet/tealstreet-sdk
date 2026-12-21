@@ -325,6 +325,7 @@ pub struct AccountState {
     pub(crate) fresh_positions: safe_cex_engine::fresh_positions::FreshPositions,
     fresh_positions_timer: Option<TimerId>,
     census_follow_up: Option<TimerId>,
+    unproven_census_streak: u8,
     /// The census an amend burst asks for 250 ms after its last ack (TEAL-226).
     amend_census: Option<TimerId>,
     /// One confirming census 2 s after the burst's last ack, past a lagging replica.
@@ -603,13 +604,12 @@ impl Okx {
         self.account.amend_confirm = Some(cx.set_timer(AMEND_CONFIRM_MS));
     }
 
-    /// Owe a census after one the stream outran, `CENSUS_FOLLOW_UP_MS` after
-    /// that one started at the earliest.
-    fn census_follow_up(&mut self, cx: &mut Cx<'_, Pending>, started: f64) {
+    /// Coalesce follow-up reads for a census that could not cover the account.
+    fn census_follow_up(&mut self, cx: &mut Cx<'_, Pending>, not_before: f64) {
         if self.account.census_follow_up.is_some() {
             return;
         }
-        let wait = (started + CENSUS_FOLLOW_UP_MS - cx.now).max(0.0);
+        let wait = (not_before - cx.now).max(0.0);
         self.account.census_follow_up = Some(cx.set_timer(wait));
     }
 
@@ -1325,11 +1325,11 @@ impl Okx {
                 let Some((earliest, refused)) = refused else {
                     // Refused whole, or unprovable: newer rows already stand, and
                     // another census follows to prove what they cannot (absences).
-                    self.census_follow_up(cx, started);
+                    self.census_follow_up(cx, started + CENSUS_FOLLOW_UP_MS);
                     return;
                 };
                 if !refused.is_empty() {
-                    self.census_follow_up(cx, started);
+                    self.census_follow_up(cx, started + CENSUS_FOLLOW_UP_MS);
                 }
                 let admitted = |id: &str| {
                     rows.iter()
@@ -1359,10 +1359,17 @@ impl Okx {
                     .commit_orders_read_from(earliest, scope, |_| true, rows, &cover_unproven)
                     .is_none()
                 {
-                    self.census_follow_up(cx, started);
+                    self.census_follow_up(cx, started + CENSUS_FOLLOW_UP_MS);
                     return;
                 }
                 cx.store.set_orders_loaded();
+                if cx.store.loaded().orders_stale && !cover_unproven.is_empty() {
+                    let delay = CENSUS_FOLLOW_UP_MS * f64::from(1 << self.account.unproven_census_streak.min(4));
+                    self.account.unproven_census_streak = self.account.unproven_census_streak.saturating_add(1);
+                    self.census_follow_up(cx, cx.now + delay);
+                } else {
+                    self.account.unproven_census_streak = 0;
+                }
                 unproven.extend(refused.iter().cloned());
                 cx.orders_reconciled_except(&unproven, epoch);
                 for (id, observed) in algos {
@@ -1757,7 +1764,6 @@ impl Okx {
     pub(crate) fn socket_account_ready(&mut self, cx: &mut Cx<'_, Pending>, reopened: bool) {
         if self.account.configured {
             if reopened {
-                cx.orders_stream_resumed();
                 self.account.join = None;
                 self.account.generation += 1;
                 self.account.orders_generation += 1;

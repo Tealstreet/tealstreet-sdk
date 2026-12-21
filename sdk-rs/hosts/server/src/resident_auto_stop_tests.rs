@@ -396,6 +396,43 @@ async fn leaves_auto_stop_off_accounts_alone() {
 }
 
 #[tokio::test]
+async fn business_gap_waits_for_current_orders_before_resident_writes() {
+    let mut world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.venue = "okx".into();
+        store.loaded.as_mut().unwrap().orders_stale = true;
+    }
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert!(
+        world.placed().is_empty(),
+        "the stale book can omit an existing stop"
+    );
+    assert_eq!(world.writers(), vec![json!("resident")]);
+    assert!(!world.resident.wakes(&Change::default()));
+
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .orders_stale = false;
+    assert!(
+        world.resident.wakes(&Change::default()),
+        "freshness alone wakes the round"
+    );
+    world.resident.round(true).await;
+    assert_eq!(
+        world.placed().len(),
+        1,
+        "the current empty list permits placement"
+    );
+}
+
+#[tokio::test]
 async fn yields_while_a_client_holds_the_account() {
     use safe_cex_algos::executor::set_current;
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));

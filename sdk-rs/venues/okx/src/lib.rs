@@ -985,10 +985,11 @@ impl Venue for Okx {
     fn on_socket_interests_released(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        _epoch: safe_cex_engine::socket_lifecycle::Epoch,
+        epoch: safe_cex_engine::socket_lifecycle::Epoch,
         pending: Pending,
     ) -> Result<(), safe_cex_engine::socket_lifecycle::SocketError> {
         if let Pending::SocketRefresh { reopened } = pending {
+            cx.orders_stream_resumed(epoch.socket());
             self.socket_account_ready(cx, reopened);
         }
         Ok(())
@@ -2546,6 +2547,15 @@ mod price_parse_tests {
         }
     }
 }
+
+#[cfg(test)]
+extern crate self as safe_cex_venue_okx;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/mod.rs"]
+mod freshness_test_support;
+#[cfg(test)]
+mod order_freshness_tests;
 
 #[cfg(test)]
 mod price_index_tests {

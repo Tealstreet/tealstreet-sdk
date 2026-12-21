@@ -4000,8 +4000,8 @@ impl<P> Cx<'_, P> {
 
     /// Orders are delivered again from now. A venue whose order topics come back only after its
     /// socket opens says so, or a list read in between would end the stream gap too early.
-    pub fn orders_stream_resumed(&mut self) {
-        self.io.core.sockets.orders_stale = true;
+    pub fn orders_stream_resumed(&mut self, socket: SocketId) {
+        self.io.core.sockets.end_gap(socket);
     }
 
     /// `commit_orders_read` for rows drawn from several independent reads: the
@@ -6711,7 +6711,9 @@ impl<V: Venue> Engine<V> {
 
     fn settle_orders_gap(&mut self) {
         if std::mem::take(&mut self.io.core.sockets.orders_stale) {
-            self.store.mark_orders_stale(self.io.core.dispatch_now);
+            let disconnected = self.io.core.sockets.gaps.iter().any(|count| *count > 0);
+            self.store
+                .set_order_stream_gap(self.io.core.dispatch_now, disconnected);
         }
     }
 
@@ -9658,7 +9660,7 @@ fn orders_held_notice(
 /// Live sockets that declared a role, for reconnect and private-traffic counts.
 #[derive(Default)]
 struct SocketRoles {
-    live: Vec<(SocketId, u8, bool)>,
+    live: Vec<SocketRole>,
     /// Private sockets alone, so the per-frame check scans one or two ids.
     private: Vec<SocketId>,
     /// Closes per role whose replacement connect has not happened yet.
@@ -9669,6 +9671,13 @@ struct SocketRoles {
     gaps: [u32; 3],
     /// The store has yet to be told its orders may miss what a gap hid.
     orders_stale: bool,
+}
+
+struct SocketRole {
+    socket: SocketId,
+    role: u8,
+    opened: bool,
+    orders_ready: bool,
 }
 
 impl SocketRoles {
@@ -9683,14 +9692,22 @@ impl SocketRoles {
     fn role_of(&self, socket: SocketId) -> Option<u8> {
         self.live
             .iter()
-            .find_map(|(id, role, _)| (*id == socket).then_some(*role))
+            .find(|record| record.socket == socket)
+            .map(|record| record.role)
     }
 
     fn opened(&mut self, socket: SocketId) {
-        if let Some((_, _, opened)) = self.live.iter_mut().find(|(id, _, _)| *id == socket) {
-            *opened = true;
+        if let Some(record) = self.live.iter_mut().find(|record| record.socket == socket) {
+            record.opened = true;
         }
-        self.end_gap(socket);
+        self.end_gap_on_open(socket);
+    }
+
+    fn end_gap_on_open(&mut self, socket: SocketId) {
+        // The OKX family resumes both order feeds after authentication and interest release.
+        if !self.business_orders {
+            self.end_gap(socket);
+        }
     }
 
     fn carries_orders(&self, role: u8) -> bool {
@@ -9700,11 +9717,15 @@ impl SocketRoles {
     /// A list read while the stream was down misses what changed before it came back, so the
     /// reopened stream marks the orders stale again.
     fn end_gap(&mut self, socket: SocketId) {
-        if let Some(role) = self.role_of(socket)
-            && self.carries_orders(role)
-            && self.gaps[role as usize] > 0
-        {
-            self.gaps[role as usize] -= 1;
+        let Some(record) = self.live.iter_mut().find(|record| record.socket == socket) else {
+            return;
+        };
+        if std::mem::replace(&mut record.orders_ready, true) {
+            return;
+        }
+        let gap = &mut self.gaps[record.role as usize];
+        if *gap > 0 {
+            *gap -= 1;
             self.orders_stale = true;
         }
     }
@@ -9712,7 +9733,7 @@ impl SocketRoles {
     fn is_open(&self, socket: SocketId) -> bool {
         self.live
             .iter()
-            .any(|(id, _, opened)| *id == socket && *opened)
+            .any(|record| record.socket == socket && record.opened)
     }
 
     fn connected(&mut self, socket: SocketId, channel: &SocketChannel, health: &mut Health) {
@@ -9722,7 +9743,12 @@ impl SocketRoles {
             *awaiting -= 1;
             health.reconnects = health.reconnects.saturating_add(1);
         }
-        self.live.push((socket, role, false));
+        self.live.push(SocketRole {
+            socket,
+            role,
+            opened: false,
+            orders_ready: false,
+        });
         if role == 1 {
             self.private.push(socket);
         }
@@ -9731,17 +9757,23 @@ impl SocketRoles {
     /// Whether `socket` was a live role socket. Only an unexpected close makes
     /// the role's next connect a reconnect.
     fn closed(&mut self, socket: SocketId, unexpected: bool) -> bool {
-        let Some(index) = self.live.iter().position(|(id, _, _)| *id == socket) else {
+        let Some(index) = self.live.iter().position(|record| record.socket == socket) else {
             return false;
         };
-        let (_, role, _) = self.live.swap_remove(index);
+        let SocketRole {
+            role, orders_ready, ..
+        } = self.live.swap_remove(index);
         if unexpected {
             self.awaiting_reconnect[role as usize] =
                 self.awaiting_reconnect[role as usize].saturating_add(1);
         }
         self.private.retain(|id| *id != socket);
         if self.carries_orders(role) {
-            self.gaps[role as usize] = self.gaps[role as usize].saturating_add(1);
+            let gap = &mut self.gaps[role as usize];
+            // A failed replacement has not repaid the prior gap.
+            if orders_ready || *gap == 0 {
+                *gap = gap.saturating_add(1);
+            }
             self.orders_stale = true;
         }
         true

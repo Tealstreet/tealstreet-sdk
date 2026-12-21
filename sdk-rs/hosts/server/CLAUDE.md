@@ -1,5 +1,9 @@
 # Hosted exchange server
 
+Resident Auto SL waits for a loaded, current order list before planning, writing or
+releasing an unresolved stop hold based on order evidence. A frame that restores order
+freshness wakes a waiting resident even when the orders table has identical rows (TEAL-935).
+
 Read the repository root `AGENTS.md` and this directory's `DESIGN.md` before
 changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and

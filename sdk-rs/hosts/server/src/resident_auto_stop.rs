@@ -262,7 +262,7 @@ impl Snapshot {
                 .collect(),
             positions_loaded: loaded.positions,
             positions_complete: loaded.positions_complete,
-            orders_loaded: loaded.orders,
+            orders_loaded: current_orders(store),
             market: trade.map(|trade| trade.market),
             book,
         }
@@ -340,6 +340,7 @@ pub(crate) struct Resident {
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
+    waiting_for_orders: bool,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -428,7 +429,7 @@ impl Unresolved {
         };
         self.restored
             .is_some_and(|at| now - at >= WRITE_ANSWER.as_millis() as f64)
-            && store.loaded.is_some_and(|loaded| loaded.orders)
+            && current_orders(store)
             && !store.orders.iter().any(|order| {
                 order.side == self.side
                     && !matches!(order.status, Closed | Canceled)
@@ -456,7 +457,7 @@ impl Unresolved {
     /// cancelling), which the maintainer would not count as protection. An id alone could be
     /// another symbol's order on a venue whose ids are not unique across them.
     fn reconciled(&self, store: &AlgoStore) -> Option<Reconciled> {
-        if !store.loaded.is_some_and(|loaded| loaded.orders) {
+        if !current_orders(store) {
             return None;
         }
         let guards = match self.side {
@@ -516,6 +517,12 @@ impl Unresolved {
 /// A side's key in `Holds`: its stops' symbol and order side.
 fn side_key(symbol: &str, side: engine::OrderSide) -> String {
     format!("{symbol}\0{side:?}")
+}
+
+fn current_orders(store: &AlgoStore) -> bool {
+    store
+        .loaded
+        .is_some_and(|loaded| loaded.orders && !loaded.orders_stale)
 }
 
 /// Drops the holds an authoritative read of the orders reconciles: a resting one hands its ids to
@@ -623,6 +630,7 @@ impl Resident {
             rechecks: BTreeMap::new(),
             unpriced: BTreeSet::new(),
             writer: Writer::Client,
+            waiting_for_orders: false,
             acting: Writer::Client,
             client_may_write: false,
             settle_until: 0.0,
@@ -821,6 +829,9 @@ impl Resident {
         if change.orders || change.positions || change.resync {
             return true;
         }
+        if self.waiting_for_orders && current_orders(&self.port.store()) {
+            return true;
+        }
         // most accounts price every held symbol: no store read on their ticker changes
         change.tickers && !self.unpriced.is_empty() && {
             let store = self.port.store();
@@ -962,7 +973,7 @@ impl Resident {
             positions: &positions,
             positions_loaded: loaded.positions,
             positions_complete: loaded.positions_complete,
-            orders_loaded: loaded.orders,
+            orders_loaded: current_orders(&store),
             market: None,
             live_book: None,
             remaining_native: &remaining,
@@ -989,6 +1000,10 @@ impl Resident {
                 .collect()
         };
         let all = self.snapshot(policy, None, now);
+        self.waiting_for_orders = !all.orders_loaded;
+        if self.waiting_for_orders {
+            return;
+        }
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -1126,6 +1141,10 @@ impl Resident {
             || (self.gate.delivered)() > self.round_revision
             || self.writer_now() != Writer::Resident
         {
+            return SendResult::AccountChanged;
+        }
+        if !current_orders(&self.port.store()) {
+            self.waiting_for_orders = true;
             return SendResult::AccountChanged;
         }
         // told `client` during this round (a joiner taken just now, a settled write): the next

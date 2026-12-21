@@ -855,7 +855,7 @@ impl<V: Venue> Engine<V> {
         match event {
             Event::WsOpened { .. } => {
                 self.io.core.health.ws_opened = self.io.core.health.ws_opened.saturating_add(1);
-                self.io.core.sockets.end_gap(socket);
+                self.io.core.sockets.end_gap_on_open(socket);
             }
             Event::WsMessage { text, .. } => {
                 self.io
@@ -1954,7 +1954,7 @@ mod tests {
         e.handle(1., Event::WsClosed { socket, code: 1006 });
         assert!(e.store().loaded().orders && e.store().loaded().orders_stale);
         e.store_mut().set_orders(Vec::new());
-        assert!(!e.store().loaded().orders_stale);
+        assert!(e.store().loaded().orders_stale, "the socket is still down");
         let (timer, at) = e
             .drain_actions()
             .find_map(|action| match action {
@@ -1970,7 +1970,10 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(!e.store().loaded().orders_stale);
+        assert!(
+            e.store().loaded().orders_stale,
+            "a replacement has not opened"
+        );
         e.handle(at, Event::WsOpened { socket });
         assert!(
             e.store().loaded().orders_stale,

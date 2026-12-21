@@ -159,15 +159,16 @@ pub fn trading_engine() -> Engine<Okx> {
 }
 
 pub fn trading_engine_configure(configure: impl FnOnce(&mut Engine<Okx>)) -> Engine<Okx> {
-    trading_engine_with(
-        Options {
-            key: Some("test-key".into()),
-            secret: Some("test-secret".into()),
-            passphrase: Some("test-passphrase".into()),
-            ..Options::default()
-        },
-        configure,
-    )
+    trading_engine_with(trading_options(), configure)
+}
+
+pub fn trading_options() -> FixtureOptions {
+    FixtureOptions {
+        key: Some("test-key".into()),
+        secret: Some("test-secret".into()),
+        passphrase: Some("test-passphrase".into()),
+        ..FixtureOptions::default()
+    }
 }
 
 /// A ready private account from explicit credentials, e.g. with read keys.

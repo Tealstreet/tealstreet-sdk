@@ -1009,6 +1009,14 @@ impl Okx {
             Command::PlaceOrders { command, orders } => (command, self.plan_place(cx, orders)),
             Command::CancelOrders { command, ids } => (command, self.plan_cancel(cx, ids)),
             Command::CancelSymbolOrders { command, symbol } => {
+                let loaded = cx.store.loaded();
+                if !loaded.orders || loaded.orders_stale {
+                    self.refuse_entry(
+                        cx,
+                        not_sent("The order list is refreshing. Other orders may still be open."),
+                    );
+                    return;
+                }
                 let mut ids: Vec<_> = cx
                     .store
                     .orders()
