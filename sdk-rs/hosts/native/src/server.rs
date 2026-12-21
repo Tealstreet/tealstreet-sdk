@@ -1717,6 +1717,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         input.socket_health(&serde_json::json!({
             "publicHealthy": summary.public_healthy, "privateHealthy": summary.private_healthy,
             "publicInitialized": summary.public_initialized, "privateInitialized": summary.private_initialized,
+            "businessInitialized": summary.business_initialized, "businessDisconnectCount": summary.business_disconnect_count,
             "publicLastMessage": summary.public_last_message, "privateLastMessage": summary.private_last_message,
             "publicCloseCode": summary.public.close_code, "privateCloseCode": summary.private.close_code,
             "publicCloseCountTotal": summary.public.close_count_total, "privateCloseCountTotal": summary.private.close_count_total,
