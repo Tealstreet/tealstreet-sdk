@@ -1720,9 +1720,20 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   notional left keep it held; TEAL-898 1). Its ids are handed to the maintainer as its own before the hold goes, so a successor
   that inherited the hold moves that stop rather than placing a second. The resident's maintainer takes a sent stop as arrived only
   by an id (`MaintainerState::arriving_by_id`; the page adopts one by its trigger price), so a
-  trader's untagged stop at that price is never owned or moved. An unknown one, or an empty acknowledgement,
+  trader's untagged stop at that price is never owned or moved. **The auto stop tag (TEAL-871).**
+  Where the venue's adapter keeps a caller id on one standalone stop and maps it back onto its
+  rows (Bitget x3 and Hyperliquid on every stop; OKX x4 and BloFin on a sized stop only, since
+  they merge a Full stop with the opposite Full leg and refuse that merge for a caller id), the
+  resident sends its stop with a freshly minted id in the crate's auto stop namespace
+  (`auto_stop_tag`, `tag_auto_stop_client_order_id`), and the hold keeps it. A row carrying that
+  tag is that placement's order, by the same rules as an id: working and `Open` ends the hold as
+  resting (its id is handed to the maintainer as its own), closed or cancelled ends it as gone,
+  and a settled row's id is kept so a later fill names it. A creating row carrying it (BloFin's
+  optimistic `creating:<id>`) is not the venue's order and ends nothing. A row's absence ends
+  nothing either, including after a resync that reloads the orders without it. Elsewhere (Bybit,
+  Binance and every other venue) the stop goes untagged, as before: an unknown one, or an empty acknowledgement,
   has no id to correlate, so it holds and that side stays the client's: it fails closed, never
-  re-sent; the caller-id tag is the real fix (TEAL-871). No row ends that hold, not even the stop
+  re-sent. No row ends that untagged hold, not even the stop
   landing at the price it was sent at after the plan has moved (Claude r2), since nothing tells
   it from a trader's stop there; adopting it by price is not done. **The concession:** while no
   client is attached, that side has no maintained stop and no time limit until a client attaches. Each such hold is reported as
@@ -1779,7 +1790,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   resident's maintainer (`MaintainerState::cancelling_first`) cancels the old stop first and
   places the new one only once that cancel is answered and the store no longer shows the old stop.
   The side is unprotected between the two, never doubled. A refused cancel keeps the old stop and
-  places nothing; an unknown one holds the side as above. The algo port settles the account's pre-dispatch refusals and keeps partial-effect
+  places nothing; an unknown one holds the side as above.
+  On a tagged venue the tag closes that gap: the crate's `owns_auto_stop` claims the tagged stop
+  for the successor. An untagged placement cut short before its answer (its task ended mid-write)
+  is reported as unresolved too; a tagged one is not, since its tag still finds it. The algo port settles the account's pre-dispatch refusals and keeps partial-effect
   evidence only for the resident's own commands; other algos' answers are unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
   reduce-only orders.
 - **Admission and signer hold.** Each write is admitted in one step under the registry's
@@ -1803,15 +1817,17 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   policy and the maintainer writes nothing; it only wakes every 5 s. This merges as inert
   infrastructure (lead, 2026-12-18): #4425 must not deliver a policy until every gate below
   closes. They must land before TEAL-656 ships, because once a policy arrives two writers can act
-  on one side:
-  - the auto stop caller-id tag. The crate's `owns_auto_stop` claims every auto-stop-tagged order,
-    so the resident may amend, cancel or consolidate a LOCAL page's or a parked tab's tagged
-    stops, while that page reads the resident's untagged stop as the trader's. Two Tealstreet
-    users who register one venue key as DELEGATED get a resident each, and each reads the other's
-    untagged stop as the trader's and places its own; only the tag prevents that doubling;
+  on one side, and the resident's own hold can still let a second stop through (TEAL-898):
+  - the auto stop caller-id tag on every venue. It is sent where the adapter keeps it (above); on
+    the other venues the crate's `owns_auto_stop` still claims every auto-stop-tagged order, so
+    the resident may amend, cancel or consolidate a LOCAL page's or a parked tab's tagged stops,
+    while that page reads the resident's untagged stop as the trader's. Two Tealstreet users who
+    register one venue key as DELEGATED get a resident each, and each reads the other's untagged
+    stop as the trader's and places its own;
   - clients standing down (TEAL-838), and the resident's stops recorded in the TEAL-648
     ownership record;
-  - an unknown placement correlated through that tag (TEAL-871);
+  - an unknown placement correlated through that tag where it is sent (in place, TEAL-871);
+    elsewhere its side stays held until a restart or move;
   - the engine send authority (TEAL-872, #4426): a queued resident write that outlives its
     signer hold (an AGT-383 return landing after `WRITE_ANSWER`) could otherwise be signed by the
     browser, and a retired incarnation's queued write could still dispatch;
