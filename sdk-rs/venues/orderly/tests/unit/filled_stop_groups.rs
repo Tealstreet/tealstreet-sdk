@@ -197,23 +197,27 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         let close_and_reopen = |engine: &mut support::Driver| {
             let mut timer = tick;
             let mut poll_at = 3200.0;
-            for timestamp in rest_closes {
+            for (index, timestamp) in rest_closes.iter().enumerate() {
                 engine.handle(poll_at, Event::TimerFired { timer });
                 let poll = actions(engine);
-                (timer, poll_at) = poll
-                    .iter()
-                    .find_map(|action| match action {
-                        Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
-                        _ => None,
-                    })
-                    .expect("the next account poll");
+                if index + 1 < rest_closes.len() {
+                    (timer, poll_at) = poll
+                        .iter()
+                        .find_map(|action| match action {
+                            Action::SetTimer { timer, at_ms } if *at_ms == poll_at + 2000.0 => {
+                                Some((*timer, *at_ms))
+                            }
+                            _ => None,
+                        })
+                        .expect("the next account poll");
+                }
                 let positions = poll
                     .into_iter()
                     .find_map(|action| match action {
                         Action::Http(read) if read.url.ends_with("/v1/positions") => Some(read),
                         _ => None,
                     })
-                    .expect("position read issued by the account poll");
+                    .unwrap_or_else(|| panic!("position read for REST timestamp {timestamp}"));
                 reply(
                     engine,
                     &positions,
