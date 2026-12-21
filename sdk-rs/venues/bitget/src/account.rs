@@ -4011,11 +4011,12 @@ fn trailing_state(raw: &OrderRow<'_>) -> Option<(String, f64)> {
 }
 
 /// Bitget key refusals no retry can fix (REST common codes): empty or invalid
-/// key/passphrase, missing key, permission or IP, wrong environment. 40009 (bad
-/// signature) is final only after one re-signed resend; others stay transient.
+/// key/passphrase, missing key, permission or IP, wrong environment (40099, a
+/// demo-trading key on live). 40009 (bad signature) is final only after one
+/// re-signed resend; others stay transient.
 fn key_rejection(code: f64, msg: &str) -> Option<ErrorKind> {
     match code as i64 {
-        40001 | 40006 | 40009 | 40011 | 40012 | 40037 => Some(ErrorKind::AuthInvalid),
+        40001 | 40006 | 40009 | 40011 | 40012 | 40037 | 40099 => Some(ErrorKind::AuthInvalid),
         40014 | 40018 => Some(ErrorKind::AuthPermission),
         _ if msg
             .to_ascii_lowercase()
