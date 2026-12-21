@@ -1391,19 +1391,36 @@ fn whole_position_stop_without_a_position_uses_the_selected_margin_mode() {
 
 #[test]
 fn other_sizes_keep_the_amount_check_before_writes() {
-    for order in [
-        r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000}"#,
-        r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0,"reduceOnly":true}"#,
-        r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":-1,"price":48000}"#,
-        r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":0.0001,"price":48000}"#,
-        r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000,"stopLoss":48000}"#,
+    const MINIMUM: &str = "Orderly amount must meet the market minimum";
+    for (order, expected) in [
+        (
+            r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000}"#,
+            MINIMUM,
+        ),
+        (
+            r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0,"reduceOnly":true}"#,
+            MINIMUM,
+        ),
+        (
+            r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":-1,"price":48000}"#,
+            MINIMUM,
+        ),
+        (
+            r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":0.0001,"price":48000}"#,
+            "below Orderly's smallest order step",
+        ),
+        (
+            r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000,"stopLoss":48000}"#,
+            MINIMUM,
+        ),
     ] {
         let (mut e, _) = ready();
         requests(&mut e);
         place(&mut e, 95, &format!("[{order}]"));
         let out = actions(&mut e);
         assert!(!out.iter().any(|action| matches!(action, Action::Http(_))));
-        assert!(done(out, 95).is_err(), "{order}");
+        let error = done(out, 95).expect_err(order);
+        assert!(error.contains(expected), "{order}: {error}");
     }
 }
 
