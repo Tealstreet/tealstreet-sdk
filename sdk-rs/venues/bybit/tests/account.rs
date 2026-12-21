@@ -3335,6 +3335,85 @@ fn a_rejected_row_on_another_market_releases_the_fence() {
     h.take("/v5/order/create-batch");
 }
 
+/// TEAL-934: a read that left the uncertain order's market out (its rows changed
+/// while the read was out, so the commit refused it) proves nothing there and
+/// keeps that market's fence; the markets it did cover are released.
+#[test]
+fn a_read_that_refused_the_uncertain_market_keeps_its_fence() {
+    let mut h = ready();
+    place(
+        &mut h,
+        31,
+        vec![limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0)],
+    );
+    let first = h.take("/v5/order/create-batch").id;
+    h.event(Event::HttpFailed {
+        request: first,
+        error: "connection reset",
+    });
+    assert!(h.has_request("/v5/order/realtime"));
+    h.advance(1.0);
+    h.message(
+        "/v5/private",
+        r#"{"topic":"order","data":[{"category":"linear","symbol":"BTCUSDT","orderId":"other","side":"Buy","orderType":"Limit","orderStatus":"New","price":"50000","qty":"0.01","leavesQty":"0.01","cumExecQty":"0","updatedTime":"1672364262457"}]}"#,
+    );
+    while h.has_request("/v5/order/realtime") {
+        let read = h.take("/v5/order/realtime");
+        h.reply(
+            read.id,
+            200,
+            r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[]}}"#,
+        );
+    }
+    place(
+        &mut h,
+        32,
+        vec![limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0)],
+    );
+    place(
+        &mut h,
+        33,
+        vec![limit("ETHUSDT", OrderSide::Buy, 0.1, 3000.0)],
+    );
+    // Past the write pacing, so only the fence can hold a placement back.
+    h.advance(5_000.0);
+    let mut sent = Vec::new();
+    while h.has_request("/v5/order/create-batch") {
+        let request = h.take("/v5/order/create-batch");
+        sent.push(body(&request).to_owned());
+        h.reply(
+            request.id,
+            200,
+            r#"{"retCode":10001,"retMsg":"params error","result":{},"retExtInfo":{},"time":1}"#,
+        );
+    }
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("ETHUSDT"), "{sent:?}");
+    assert!(
+        h.result(32).is_some_and(Result::is_err),
+        "{:?}",
+        h.result(32)
+    );
+    // The left-out market is read again, and a read that covers it lifts the fence.
+    for _ in 0..20 {
+        h.advance(1_000.0);
+        while h.has_request("/v5/order/realtime") {
+            let read = h.take("/v5/order/realtime");
+            h.reply(
+                read.id,
+                200,
+                r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[]}}"#,
+            );
+        }
+    }
+    place(
+        &mut h,
+        34,
+        vec![limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0)],
+    );
+    h.take("/v5/order/create-batch");
+}
+
 #[test]
 fn a_null_order_list_is_an_empty_read_and_releases_the_fence() {
     let mut h = ready();
