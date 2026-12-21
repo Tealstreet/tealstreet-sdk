@@ -106,15 +106,15 @@ interface FrozenSideChange {
   readonly record: unknown;
   /** What the side held when this process changed it (null: none). Local only: a takeover's read is checked
    * against it. The server fences writes by the record's counter (`frozenRevision`), never by side. */
-  readonly changedFrom: unknown;
+  changedFrom: unknown;
   /**
    * The frozen record's counter `changedFrom` belongs to: the read it was made over, or, built on this process's own
    * write, the counter that write left. A read past it that shows the side moved from `changedFrom` decides.
    * Undefined while the write it was built on is still out.
    */
-  readonly overRevision?: number;
+  overRevision?: number;
   /** The write still out that this change was built on: its outcome settles `changedFrom` and `overRevision`. */
-  readonly builtOn?: FrozenSideChange;
+  builtOn?: FrozenSideChange;
   /** Acknowledged: the counter its write left. */
   landedRevision?: number;
   readonly grant: number | 'send';
@@ -747,19 +747,16 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         const newer = frozenChanges.get(key);
         if (newer !== change) {
           const landed = outcome !== 'failed' && outcome !== 'refused' && !conflicted.has(key);
+          // rebased in place: a run that started over it still holds it, and builds on it as it now stands
           if (newer?.builtOn === change) {
-            const { builtOn: _settled, ...rest } = newer;
-            frozenChanges.set(
-              key,
-              landed
-                ? { ...rest, overRevision: landedAt(change) }
-                : {
-                    ...rest,
-                    changedFrom: change.changedFrom,
-                    overRevision: change.overRevision,
-                    builtOn: change.builtOn,
-                  },
-            );
+            if (landed) {
+              newer.overRevision = landedAt(change);
+              delete newer.builtOn;
+            } else {
+              newer.changedFrom = change.changedFrom;
+              newer.overRevision = change.overRevision;
+              newer.builtOn = change.builtOn;
+            }
           }
           continue;
         }

@@ -2020,6 +2020,55 @@ describe('Auto SL change sent while a round runs (review of #4355 at 391ecb25, C
   );
 });
 
+describe('Auto SL third freeze on one side while the first write settles (review of #4355 at b3723974)', () => {
+  it("never overwrites another device's freeze from a change queued behind a write that settled mid-round", async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
+    persistFrozen = (change, base) => {
+      persisted.push(change);
+      persistedBases.push(base);
+      const next = deferred<FrozenWriteOutcome | 'refused'>();
+      writes.push(next);
+      return next.promise;
+    };
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(250));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(writes).toHaveLength(1);
+    // a third round freezes the side again; the first write's answer (taken, no counter) arrives while it runs, so
+    // the queued second change is rebased and waits for the read after it
+    const { frozenRevision: _unread, ...truncated } = serverWrite({ main: { BTCUSDT: { long: record(300) } } }, 0);
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(200));
+    holdReads = true;
+    venue.exchange.placeOrder.mockImplementationOnce(async () => {
+      writes[0].resolve(truncated);
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      return ['stop-1'];
+    });
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = undefined;
+    persistFrozen = persistOnServer;
+    // another device then freezes the side, and a read showing it lands
+    storedFrozen = { main: { BTCUSDT: { long: record(999) } } };
+    frozenCounter++;
+    landRead();
+    venue.change();
+    await run(4_000);
+    await driver.idle();
+    expect(storedFrozen).toEqual({ main: { BTCUSDT: { long: record(999) } } });
+  });
+});
+
 describe('Auto SL replaced account instance (review of #4355, S5)', () => {
   it("never sends or overlays the old instance's freeze on the replacement", async () => {
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
