@@ -7,6 +7,49 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-21 — #4421 remeasures every module after the exports' review fixes
+
+`b6fc4e8`, `6e5f327` and `e21212a` bring the exports to the web gate's book: the frozen max
+loss, the host's bracket record, stop terms and reservation ledger, the opening-only flag and
+the resting-stop rule. Each family grew about 70 KB, KuCoin Spot and WOO, which keep speed
+defaults, about 95 KB. Run [50745326318](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50745326318)
+measured the sealed merge ref `11c9bebc6edfbea9b26fba22e1bc658bf486ed6c`. `update-wasm-caps.mjs`
+applied Rule 17 to the 28 family artifacts. The combined module, over its cap, uploaded no
+package, so its figure is the size both `Rust / combined consumers` (job 156590828452) and
+`Rust / replay combined consumers` (job 156590828325) logged, raised with `nextWasmCap`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20735659 | 20657152 | 20746240 |
+| apexomni | 2969900 | 2909184 | 2980864 |
+| asterdex | 3209826 | 3149824 | 3220480 |
+| backpack | 3034642 | 2974720 | 3045376 |
+| binance | 3372779 | 3313664 | 3383296 |
+| bingx | 3228901 | 3169280 | 3239936 |
+| bitget | 3812502 | 3736576 | 3823616 |
+| bitrue | 2803766 | 2744320 | 2814976 |
+| bitunix | 2967496 | 2906112 | 2977792 |
+| blofin | 3047680 | 2982912 | 3058688 |
+| bybit | 3584082 | 3524608 | 3595264 |
+| coinbase | 3238323 | 3178496 | 3249152 |
+| cryptocom | 2703787 | 2644992 | 2714624 |
+| derive | 2818933 | 2758656 | 2829312 |
+| grvt | 3029693 | 2968576 | 3040256 |
+| hyperliquid | 3280206 | 3220480 | 3291136 |
+| kraken | 3186872 | 3126272 | 3197952 |
+| kucoin | 2774324 | 2715648 | 2785280 |
+| kucoinspot | 3724728 | 3640320 | 3735552 |
+| lighter | 3191530 | 3130368 | 3202048 |
+| mexc | 2852735 | 2791424 | 2863104 |
+| okx | 3034393 | 2972672 | 3045376 |
+| orderly | 2658894 | 2598912 | 2669568 |
+| paradex | 3179481 | 3118080 | 3189760 |
+| phemex | 3069664 | 3005440 | 3080192 |
+| polymarket | 2544170 | 2483200 | 2554880 |
+| txflow | 3050471 | 2990080 | 3060736 |
+| weex | 2904773 | 2843648 | 2915328 |
+| woo | 3994037 | 3909632 | 4004864 |
+
 ## 2026-12-21 — #4421 remeasures every module after merging master `371945bf`
 
 The merge at `0ac141e6de` adds master's changes since `988b9151` to this PR's enforced-risk link,
