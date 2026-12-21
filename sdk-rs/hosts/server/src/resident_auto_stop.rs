@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use safe_cex_algos::{AccountPort, AlgoStore, Change, amend_command, cancel_command, executor};
+use safe_cex_enforced_risk::auto_stop_trigger;
 use safe_cex_enforced_risk::cli_gate::read_store_book;
 use safe_cex_enforced_risk::host::maintainer::{
     Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
@@ -264,7 +265,13 @@ fn engine_side(side: OrderSide) -> engine::OrderSide {
     }
 }
 
-fn stop_order(symbol: &str, side: OrderSide, price: f64, amount: f64) -> PlaceOrderOpts {
+fn stop_order(
+    venue: &str,
+    symbol: &str,
+    side: OrderSide,
+    price: f64,
+    amount: f64,
+) -> PlaceOrderOpts {
     PlaceOrderOpts {
         symbol: symbol.to_owned(),
         kind: engine::OrderType::StopLoss,
@@ -279,7 +286,8 @@ fn stop_order(symbol: &str, side: OrderSide, price: f64, amount: f64) -> PlaceOr
         time_in_force: Some(engine::TimeInForce::GoodTillCancel),
         trigger_type: None,
         tp_trigger_type: None,
-        sl_trigger_type: None,
+        // TEAL-755: mark where the venue offers it. A standalone stop reads its source from here.
+        sl_trigger_type: auto_stop_trigger(venue),
         client_order_id: None,
         close: None,
         stp_mode: None,
@@ -1044,7 +1052,13 @@ impl Resident {
                 "place",
                 Command::PlaceOrders {
                     command: id,
-                    orders: vec![stop_order(&symbol, side, price, amount)],
+                    orders: vec![stop_order(
+                        &self.port.store().venue,
+                        &symbol,
+                        side,
+                        price,
+                        amount,
+                    )],
                 },
             ),
             Action::Cancel { orders } => (
