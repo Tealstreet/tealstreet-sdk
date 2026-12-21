@@ -601,6 +601,14 @@ struct ResultRow<'a> {
     msg: Option<Str<'a>>,
 }
 impl ResultRow<'_> {
+    fn placement_id(&self, family: u8) -> &str {
+        match family {
+            0 => &self.order_id,
+            1 => &self.tpsl_id,
+            _ => &self.algo_id,
+        }
+    }
+
     fn message(&self) -> &str {
         self.msg.as_deref().unwrap_or_default()
     }
@@ -616,6 +624,24 @@ impl ResultRow<'_> {
         })
     }
 }
+
+fn correlate_batch_rows<'r, 'a>(
+    rows: &'r [ResultRow<'a>],
+    receipts: &[OrderIdentityReceipt],
+) -> Vec<Option<&'r ResultRow<'a>>> {
+    let mut by_client = HashMap::new();
+    for row in rows.iter().filter(|row| !row.client_order_id.is_empty()) {
+        by_client
+            .entry(row.client_order_id.as_ref())
+            .and_modify(|matched| *matched = None)
+            .or_insert(Some(row));
+    }
+    receipts
+        .iter()
+        .map(|receipt| by_client.get(receipt.identity.as_str()).copied().flatten())
+        .collect()
+}
+
 impl ResultRow<'_> {
     fn has_unproven_error(&self) -> bool {
         self.code.is_empty()
@@ -4432,18 +4458,30 @@ impl Blofin {
                 count,
                 inst_id,
             } => {
+                let reply_rows_empty = rows.is_empty();
+                let rows: Vec<_> = if *family == 0 {
+                    correlate_batch_rows(&rows, &request.step.receipts)
+                } else {
+                    rows.iter().map(Some).collect()
+                };
                 // Legacy TS:2248-2256 checks normal row messages, :2304 only
                 // checks the TP/SL envelope, and :2045 checks trigger row codes/IDs.
                 let dispatch_failed = reply.code != "0"
                     || match family {
-                        0 => rows.iter().any(ResultRow::normal_dispatch_failed),
+                        0 => rows
+                            .iter()
+                            .flatten()
+                            .any(|row| row.normal_dispatch_failed()),
                         1 => false,
-                        _ => rows.iter().any(|row| {
+                        _ => rows.iter().flatten().any(|row| {
                             (!row.code.is_empty() && row.code != "0") || row.algo_id.is_empty()
                         }),
                     };
                 let multi_position = reply.code == MULTI_POSITION_CODE
-                    || rows.iter().any(|row| row.code == MULTI_POSITION_CODE);
+                    || rows
+                        .iter()
+                        .flatten()
+                        .any(|row| row.code == MULTI_POSITION_CODE);
                 let message = if multi_position {
                     MULTI_POSITION_MESSAGE.to_owned()
                 } else {
@@ -4453,18 +4491,12 @@ impl Blofin {
                         venue_reason(&reply.msg, &reply.code)
                     )
                 };
-                if rows.len() != *count {
-                    if reply.code != "0" && rows.is_empty() {
-                        let mut error = VenueError::new(message);
-                        self.record_failed(
-                            cx,
-                            context,
-                            codes,
-                            Some(native(&reply.code, &reply.msg)),
-                            &mut error,
-                        );
-                        return Err(error);
-                    }
+                if reply.code != "0" && reply_rows_empty {
+                    let mut error = VenueError::new(message);
+                    self.record_failed(cx, context, codes, Some(envelope), &mut error);
+                    return Err(error);
+                }
+                if *family != 0 && rows.len() != *count {
                     let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
                     return Err(unknown(UNKNOWN_WRITE));
                 }
@@ -4472,14 +4504,26 @@ impl Blofin {
                 let mut items = Vec::with_capacity(rows.len());
                 let mut results = Vec::with_capacity(rows.len());
                 let mut seen = HashSet::new();
+                let duplicate_ids: HashSet<_> = rows
+                    .iter()
+                    .flatten()
+                    .filter(|row| !row.failed())
+                    .map(|row| row.placement_id(*family))
+                    .filter(|id| !seen.insert(*id))
+                    .collect();
                 let mut error = None;
                 let mut unproven = false;
-                for row in &rows {
-                    let id = match family {
-                        0 => &row.order_id,
-                        1 => &row.tpsl_id,
-                        _ => &row.algo_id,
+                for row in rows.iter().copied() {
+                    let Some(row) = row else {
+                        unproven = true;
+                        results.push(ElementResult::Unknown {
+                            error: Box::new(unknown(
+                                "BloFin did not correlate this placement acknowledgement",
+                            )),
+                        });
+                        continue;
                     };
+                    let id = row.placement_id(*family);
                     // Only a non-zero row code refuses, and code 0 accepts whatever its
                     // text says. A cancel-only "gone" code or a code-less row with
                     // unexpected text proves nothing here.
@@ -4508,7 +4552,7 @@ impl Blofin {
                         || uncorrelated_tpsl
                         || id.trim().is_empty()
                         || id == "0"
-                        || !seen.insert(id.to_string())
+                        || duplicate_ids.contains(id)
                         || odd
                     {
                         unproven = true;
@@ -4529,43 +4573,6 @@ impl Blofin {
                 let refused = items
                     .iter()
                     .any(|item| matches!(item, BatchItem::Native(_)));
-                if *count > 1 && rows.iter().any(|row| !row.client_order_id.is_empty()) {
-                    let mut aligned = vec![None; *count];
-                    for (row, result) in rows.iter().zip(results) {
-                        let index = request
-                            .step
-                            .receipts
-                            .iter()
-                            .position(|receipt| receipt.identity == row.client_order_id);
-                        if let Some(index) = index {
-                            if aligned[index].is_some() {
-                                aligned[index] = Some(ElementResult::Unknown {
-                                    error: Box::new(unknown(
-                                        "BloFin returned duplicate caller identities",
-                                    )),
-                                });
-                                unproven = true;
-                            } else {
-                                aligned[index] = Some(result);
-                            }
-                        } else {
-                            unproven = true;
-                        }
-                    }
-                    results = aligned
-                        .into_iter()
-                        .map(|result| {
-                            result.unwrap_or_else(|| {
-                                unproven = true;
-                                ElementResult::Unknown {
-                                    error: Box::new(unknown(
-                                        "BloFin did not correlate this placement acknowledgement",
-                                    )),
-                                }
-                            })
-                        })
-                        .collect();
-                }
                 // A partial-success envelope can contain a confirmed row beside an unproven one.
                 let contradiction =
                     reply.code != "0" && !refused && (reply.code != "2" || !unproven);
@@ -4646,6 +4653,7 @@ impl Blofin {
                 }
                 let error = error.unwrap_or_else(|| {
                     rows.iter()
+                        .flatten()
                         .find(|row| *family == 0 && row.normal_dispatch_failed())
                         .map_or(message, |row| {
                             format!("BloFin placement rejected: {}", row.reason())

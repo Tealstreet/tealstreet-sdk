@@ -704,6 +704,14 @@ async fn blofin_reconnect_relist_releases_an_unseen_duplicate_stop() {
     let refused_at = 1_000_000.0;
     let clock = Rc::new(Clock(Cell::new(refused_at)));
     let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    for canceled_row in [false, true] {
+        clock.0.set(refused_at);
+        replay_blofin_reconnect_relist(&clock, refused_at, canceled_row).await;
+    }
+    executor::set_current(previous);
+}
+
+async fn replay_blofin_reconnect_relist(clock: &Clock, refused_at: f64, canceled_row: bool) {
     let mut world = world();
     {
         let mut store = world.venue.store.borrow_mut();
@@ -753,13 +761,22 @@ async fn blofin_reconnect_relist_releases_an_unseen_duplicate_stop() {
     );
 
     let change = Change {
+        orders: canceled_row,
         orders_read: true,
         ..Change::default()
     };
     clock.0.set(clock.0.get() + 1.0);
     {
         let mut store = world.venue.store.borrow_mut();
-        assert!(store.orders.is_empty(), "the blocker never appeared");
+        assert!(
+            store.orders.is_empty(),
+            "the blocker never appeared as open"
+        );
+        if canceled_row {
+            let mut canceled = full_stop_at("91", 57_000.0);
+            canceled.status = engine::OrderStatus::Canceled;
+            store.orders.push(canceled);
+        }
         store.loaded.as_mut().unwrap().orders = true;
         store.account_orders_read_at = Some(clock.0.get());
     }
@@ -775,7 +792,6 @@ async fn blofin_reconnect_relist_releases_an_unseen_duplicate_stop() {
         "resume after the complete post-refusal relist"
     );
     assert_eq!(world.venue.sent.borrow().len(), 2);
-    executor::set_current(previous);
 }
 
 #[tokio::test]

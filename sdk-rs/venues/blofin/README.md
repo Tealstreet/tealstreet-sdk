@@ -300,6 +300,8 @@ any row. Internal, blank, unlisted and rate-limit error envelopes make every row
 Unknown, even a matching refusal, acceptance or already-gone row. They apply no
 row acknowledgement to the Store and cannot authorize put-back or replacement.
 Success code `0` and aggregate status codes `1`/`2` retain their row semantics.
+Normal placement batches attribute rows by exact `clientOrderId`. Confirmed
+rows survive shortened or reordered replies, and unmatched requests stay Unknown.
 An uncertain error envelope emits one `order.outcome_unknown` event alongside
 the existing logical child-failure report and its per-element journal.
 

@@ -133,7 +133,7 @@ fn ordinary_batches_stop_on_a_failure_message_even_with_accepted_native_ids() {
         let rows: Vec<_> = (100..120)
             .map(|id| json!({"orderId":id.to_string(),"code":"0","msg":msg}))
             .collect();
-        h.respond(request, &json!({"code":"0","data":rows}).to_string());
+        h.respond_batch(request, &json!({"code":"0","data":rows}).to_string());
         assert!(!h.failures.is_empty(), "{TS}:2254");
         assert_eq!(writes(&h), ["batch-orders"]);
         let elements = h.failures.last().unwrap().elements.as_ref().unwrap();
@@ -747,7 +747,7 @@ fn unknown_normal_batch(h: &mut Harness, code: &str, message: Option<Value>) {
     if let Some(message) = message {
         rows[19]["msg"] = message;
     }
-    h.respond(request, &json!({"code":"0","data":rows}).to_string());
+    h.respond_batch(request, &json!({"code":"0","data":rows}).to_string());
 }
 
 #[test]
@@ -799,6 +799,123 @@ fn partial_batch_keeps_a_confirmed_row_beside_an_unusable_id() {
         ]});
         h.respond(request, &response.to_string());
         assert_unknown_halt(&mut h, &["batch-orders"], 1, &["50711".into()]);
+    }
+}
+
+#[test]
+fn batch_rows_are_attributed_only_by_exact_client_echo() {
+    use safe_cex_engine::write_plan::ElementResult;
+
+    for (shape, envelope, rows, placed, refused) in [
+        (
+            "short",
+            "0",
+            vec![(Some(0_usize), "50711", "0")],
+            true,
+            false,
+        ),
+        (
+            "short partial",
+            "2",
+            vec![(Some(1), "0", "102014"), (Some(0), "50711", "0")],
+            true,
+            true,
+        ),
+        (
+            "no echo before matched",
+            "2",
+            vec![
+                (None, "50711", "0"),
+                (Some(0), "50711", "0"),
+                (None, "50713", "0"),
+            ],
+            true,
+            false,
+        ),
+        (
+            "no echo after matched",
+            "2",
+            vec![
+                (Some(0), "50711", "0"),
+                (None, "50711", "0"),
+                (None, "50713", "0"),
+            ],
+            true,
+            false,
+        ),
+        (
+            "no echoes",
+            "0",
+            vec![
+                (None, "50711", "0"),
+                (None, "50712", "0"),
+                (None, "50713", "0"),
+            ],
+            false,
+            false,
+        ),
+        (
+            "duplicate echo",
+            "0",
+            vec![(Some(0), "50711", "0"), (Some(0), "50712", "0")],
+            false,
+            false,
+        ),
+    ] {
+        let mut h = setup(5);
+        place(&mut h, json!([normal(1), normal(1), normal(1)]));
+        let request = h.take("batch-orders");
+        let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let rows: Vec<_> = rows
+            .into_iter()
+            .map(|(client, id, code)| {
+                let mut row = json!({"orderId":id,"code":code});
+                if let Some(index) = client {
+                    row["clientOrderId"] = payload[index]["clientOrderId"].clone();
+                }
+                row
+            })
+            .collect();
+        h.respond(request, &json!({"code":envelope,"data":rows}).to_string());
+        let [error] = h.failures.as_slice() else {
+            panic!("{shape}: expected one terminal failure");
+        };
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{shape}");
+        let ids = error
+            .partial
+            .as_ref()
+            .map_or(&[][..], |p| p.order_ids.as_slice());
+        assert_eq!(
+            ids,
+            if placed { &["50711"][..] } else { &[][..] },
+            "{shape}"
+        );
+        let elements = error.elements.as_deref().unwrap();
+        assert_eq!(elements.len(), 3, "{shape}");
+        assert!(
+            match &elements[0].result {
+                ElementResult::Placed { order_ids } => placed && order_ids == &["50711"],
+                ElementResult::Unknown { .. } => !placed,
+                _ => false,
+            },
+            "{shape}: {:?}",
+            elements[0]
+        );
+        assert!(
+            match &elements[1].result {
+                ElementResult::NotSent { error: Some(error) } =>
+                    refused && error.venue_code.as_deref() == Some("102014"),
+                ElementResult::Unknown { .. } => !refused,
+                _ => false,
+            },
+            "{shape}: {:?}",
+            elements[1]
+        );
+        assert!(
+            matches!(elements[2].result, ElementResult::Unknown { .. }),
+            "{shape}"
+        );
+        assert_eq!(writes(&h), ["batch-orders"], "{shape}");
     }
 }
 
@@ -980,7 +1097,7 @@ fn native_metadata_path_stops_before_protection_after_unknown() {
         &mut h,
         json!([normal(1), {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}]),
     );
-    h.reply("batch-orders", r#"{"code":"0","data":[{"code":"103013"}]}"#);
+    h.reply_batch(r#"{"code":"0","data":[{"code":"103013"}]}"#);
     assert_unknown_halt(&mut h, &["batch-orders"], 0, &[]);
 }
 

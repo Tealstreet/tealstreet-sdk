@@ -16,6 +16,21 @@ pub fn tpsl_placement_ack(request: &HttpRequest, id: impl ToString) -> String {
     .to_string()
 }
 
+#[allow(dead_code)]
+pub fn batch_placement_ack(request: &HttpRequest, reply: &str) -> String {
+    assert!(request.url.ends_with("/batch-orders"));
+    let sent: Vec<serde_json::Value> =
+        serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    let mut reply: serde_json::Value = serde_json::from_str(reply).unwrap();
+    let rows = reply["data"].as_array_mut().unwrap();
+    assert_eq!(rows.len(), sent.len());
+    for (row, order) in rows.iter_mut().zip(sent) {
+        assert!(row.get("clientOrderId").is_none());
+        row["clientOrderId"] = order["clientOrderId"].clone();
+    }
+    reply.to_string()
+}
+
 pub struct Harness {
     pub e: Engine<Blofin>,
     pub pending: Vec<HttpRequest>,
@@ -286,6 +301,16 @@ impl Harness {
     pub fn reply(&mut self, path: &str, body: &str) {
         let r = self.take(path);
         self.respond(r, body);
+    }
+    #[allow(dead_code)]
+    pub fn reply_batch(&mut self, body: &str) {
+        let request = self.take("batch-orders");
+        self.respond_batch(request, body);
+    }
+    #[allow(dead_code)]
+    pub fn respond_batch(&mut self, request: HttpRequest, body: &str) {
+        let reply = batch_placement_ack(&request, body);
+        self.respond(request, &reply);
     }
     pub fn respond(&mut self, r: HttpRequest, body: &str) {
         let now = self.now.max(self.start);
