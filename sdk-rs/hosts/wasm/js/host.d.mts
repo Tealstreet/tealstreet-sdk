@@ -825,6 +825,8 @@ export type EnforcedRiskOpeningRequest = {
   stopTerms?: EnforcedRiskStopTermsWire[];
   /** The ledger after `withAdoptedSendRows`; the answer carries it back with the resting orders reserved. */
   reservations?: EnforcedRiskReservationsWire;
+  /** Orders whose cancel the host sent that the store may still list as working. */
+  cancelingIds?: string[];
 };
 export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }
@@ -861,6 +863,7 @@ export type EnforcedRiskAutoStopRequest = {
   stopTerms?: EnforcedRiskStopTermsWire[];
   /** Read only. */
   reservations?: EnforcedRiskReservationsWire;
+  cancelingIds?: string[];
 };
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }

@@ -98,6 +98,9 @@ pub struct OpeningRequest {
     /// The host's reservation ledger for the account, after `withAdoptedSendRows`.
     #[serde(default)]
     pub reservations: Option<Reservations>,
+    /// Orders whose cancel the host sent and the store may still list as working.
+    #[serde(default)]
+    pub canceling_ids: Vec<String>,
 }
 
 /// What [`decide_opening`] answers, tagged by `kind`.
@@ -153,6 +156,9 @@ pub struct AutoStopRequest {
     /// As [`OpeningRequest::reservations`], read only.
     #[serde(default)]
     pub reservations: Option<Reservations>,
+    /// As [`OpeningRequest::canceling_ids`].
+    #[serde(default)]
+    pub canceling_ids: Vec<String>,
 }
 
 /// A stop row's terms while an amend of it may or may not have landed: the farthest trigger, the
@@ -206,10 +212,15 @@ fn host_positions(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Vec<
         .collect()
 }
 
-/// `store` without stop rows still being created, and each stop row priced at the host's terms,
+/// `store` as the host sees it (TS getOpenOrderWithInProgressForAccount): the rows it is
+/// cancelling marked so, without stop rows still being created, and each stop row priced at the host's terms,
 /// folded with the row so it is never nearer or larger than the venue shows it (TS
 /// resolveUncertainStops, pricedRow).
-fn with_stop_terms<'a>(store: &'a AlgoStore, terms: &[StopTerms]) -> Cow<'a, AlgoStore> {
+fn with_host_rows<'a>(
+    store: &'a AlgoStore,
+    terms: &[StopTerms],
+    canceling: &[String],
+) -> Cow<'a, AlgoStore> {
     let stop_like = |row: &engine::Order| {
         matches!(
             row.kind,
@@ -218,10 +229,15 @@ fn with_stop_terms<'a>(store: &'a AlgoStore, terms: &[StopTerms]) -> Cow<'a, Alg
     };
     let creating =
         |row: &engine::Order| stop_like(row) && row.status == engine::OrderStatus::Creating;
-    if terms.is_empty() && !store.orders.iter().any(creating) {
+    if terms.is_empty() && canceling.is_empty() && !store.orders.iter().any(creating) {
         return Cow::Borrowed(store);
     }
     let mut priced = store.clone();
+    for row in &mut priced.orders {
+        if canceling.contains(&row.id) {
+            row.status = engine::OrderStatus::Canceling;
+        }
+    }
     priced.orders.retain_mut(|row| {
         // a stop not yet at the venue protects nothing (TS resolveUncertainStops)
         if creating(row) {
@@ -332,7 +348,7 @@ pub fn decide_opening(
     extras: &StoreExtras,
     request: &OpeningRequest,
 ) -> OpeningAnswer {
-    let store = &*with_stop_terms(store, &request.stop_terms);
+    let store = &*with_host_rows(store, &request.stop_terms, &request.canceling_ids);
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return OpeningAnswer::NoMarket;
     };
@@ -426,7 +442,7 @@ pub fn plan_auto_stop(
     extras: &StoreExtras,
     request: &AutoStopRequest,
 ) -> AutoStopAnswer {
-    let store = &*with_stop_terms(store, &request.stop_terms);
+    let store = &*with_host_rows(store, &request.stop_terms, &request.canceling_ids);
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return AutoStopAnswer::NoMarket;
     };

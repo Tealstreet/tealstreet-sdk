@@ -138,6 +138,7 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         farthest_brackets: PerSide::default(),
         stop_terms: Vec::new(),
         reservations: None,
+        canceling_ids: Vec::new(),
     }
 }
 
@@ -567,4 +568,21 @@ fn an_entry_is_priced_at_every_bracket_the_hosts_ledger_knows() {
     let sent = wire["outcome"]["nativeSize"].as_f64().unwrap_or(0.0);
     assert!(sent < 0.01, "{wire}");
     assert!(wire["reservations"]["sends"].is_array(), "{wire}");
+}
+
+#[test]
+fn a_stop_the_host_is_cancelling_protects_nothing() {
+    let mut held = store(Some(long(0.1)));
+    held.orders.push(owned_long_stop(59_400.0).0);
+    let mut request = opening(enforced(false), 0.01);
+    request.candidate.attached_stop = Some(59_400.0);
+    assert!(
+        sends(&opening_wire(&held, &request)),
+        "the open stop covers the long"
+    );
+
+    // the cancel is out; the engine still lists the stop open
+    request.canceling_ids = vec!["sl".into()];
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
 }

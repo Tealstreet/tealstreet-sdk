@@ -18,8 +18,8 @@ venue's rule for a stop riding a resting limit. What only the host holds comes i
 request: its reservation ledger (`reservations`, which an opening's answer returns with
 the resting orders reserved), opening size neither shows (`extraEntries`), its
 farthest-bracket record as it holds it (`farthestBrackets`), the terms of stops with an
-unsettled amend (`stopTerms`) and whether the order only opens (`opening`). A stop row
-still being created protects nothing. Outside Auto SL the order's
+unsettled amend (`stopTerms`), the orders it is cancelling (`cancelingIds`) and whether
+the order only opens (`opening`). A stop row still being created protects nothing. Outside Auto SL the order's
 own stop folds into the side's plan, as `withOrderStop` does. The caller keeps the
 unconfirmed-stop latch, algo admission, the market-minimum refusal and the preview's
 Full-stop check. Switching web and mobile to them, and deleting the
