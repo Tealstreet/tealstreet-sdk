@@ -42,7 +42,9 @@ Reference: `packages/safe-cex/src/__tests__/reference/orderly/orderly.exchange.t
 
 Standalone stop-loss and take-profit orders accept the app's `triggerPrice`
 when it equals `price`; differing trigger and execution prices and opening
-conditional orders remain unsupported. Replacing full-position protection
+conditional orders remain unsupported. Every standalone SL/TP is sent as the
+position's `CLOSE_POSITION` leg, so amount 0 asks for that whole-position stop
+and skips the market minimum (TEAL-956); other amounts keep it. Replacing full-position protection
 rebuilds only proven `POSITIONAL_TP_SL` / `CLOSE_POSITION` siblings, retaining
 the opposite leg. External trailing stops and quantity-based `TP_SL` orders
 remain independent and are neither canceled nor rewritten. Mixed or contradictory

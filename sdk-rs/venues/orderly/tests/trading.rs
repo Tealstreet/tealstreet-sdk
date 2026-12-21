@@ -1331,6 +1331,59 @@ fn app_shaped_standalone_stops_accept_the_same_trigger_and_price() {
     }
 }
 
+/// TEAL-956: Auto SL asks for a whole-position stop with amount 0, and every Orderly
+/// stop is already sent as the position's `CLOSE_POSITION` leg.
+#[test]
+fn whole_position_stops_with_amount_zero_reach_the_venue() {
+    for (kind, native_kind, side, price) in [
+        ("stop_market", "STOP_LOSS", "sell", 48000),
+        ("take_profit_market", "TAKE_PROFIT", "sell", 56000),
+        ("stop_market", "STOP_LOSS", "buy", 54000),
+    ] {
+        let (mut e, _) = ready();
+        requests(&mut e);
+        place(
+            &mut e,
+            94,
+            &format!(
+                r#"[{{"symbol":"BTCUSDC","type":"{kind}","side":"{side}","amount":0,"price":{price},"triggerPrice":{price},"reduceOnly":true,"triggerType":"mark_price"}}]"#
+            ),
+        );
+        let writes = requests(&mut e);
+        assert_eq!(writes.len(), 1, "{kind} {side}");
+        assert!(writes[0].url.ends_with("/v1/algo/order"));
+        let payload = body(&writes[0]);
+        assert_eq!(payload["algo_type"], "POSITIONAL_TP_SL");
+        assert_eq!(
+            payload["margin_mode"],
+            if side == "sell" { "CROSS" } else { "ISOLATED" }
+        );
+        let child = &payload["child_orders"][0];
+        assert_eq!(child["algo_type"], native_kind);
+        assert_eq!(child["type"], "CLOSE_POSITION");
+        assert_eq!(child["side"], side.to_ascii_uppercase());
+        assert_eq!(child["trigger_price"], price.to_string());
+        assert!(child.get("quantity").is_none());
+    }
+}
+
+#[test]
+fn zero_amount_ordinary_orders_still_fail_before_writes() {
+    for order in [
+        r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000}"#,
+        r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0,"reduceOnly":true}"#,
+        r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":-1,"price":48000}"#,
+        r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000,"stopLoss":48000}"#,
+    ] {
+        let (mut e, _) = ready();
+        requests(&mut e);
+        place(&mut e, 95, &format!("[{order}]"));
+        let out = actions(&mut e);
+        assert!(!out.iter().any(|action| matches!(action, Action::Http(_))));
+        assert!(done(out, 95).is_err(), "{order}");
+    }
+}
+
 #[test]
 fn positional_trigger_rejects_different_prices_and_opening_conditionals_before_writes() {
     for order in [

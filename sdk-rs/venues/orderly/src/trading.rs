@@ -412,10 +412,15 @@ impl Orderly {
                 "Orderly protective state is still reconciling after an interrupted command".into(),
             );
         }
+        // Every SL/TP is sent as the position's CLOSE_POSITION leg, so amount 0 is
+        // the whole-position stop Auto SL asks for (TEAL-956); other sizes keep the minimum.
+        let whole_position =
+            matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit) && o.amount == 0.0;
         if !market.active
-            || !o.amount.is_finite()
-            || o.amount <= 0.0
-            || num::adjust(o.amount, market.precision.amount) < market.limits.amount.min
+            || !whole_position
+                && (!o.amount.is_finite()
+                    || o.amount <= 0.0
+                    || num::adjust(o.amount, market.precision.amount) < market.limits.amount.min)
         {
             return Err("Orderly amount must meet the market minimum".into());
         }
