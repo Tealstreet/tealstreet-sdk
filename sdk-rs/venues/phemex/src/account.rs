@@ -242,6 +242,8 @@ pub struct State {
     /// The order revision the coming list must still match; `None` when a write was unfinished
     /// as the list was asked for, so the list may or may not show what it did.
     snapshot_revision: Option<u64>,
+    snapshot_retry: Option<TimerId>,
+    snapshot_retry_attempt: u8,
     sequence: Option<u64>,
     next_id: Cell<u64>,
     terminals: HashMap<String, u64>,
@@ -1341,6 +1343,7 @@ impl PhemexPerpetuals {
                     epoch.feed(),
                     vec![Interest::from_wire_args("aop_p.subscribe")],
                 )?;
+                self.arm_order_snapshot_retry(cx);
             }
             LifecycleEvent::Ping(epoch) => cx.send(
                 epoch.socket(),
@@ -1348,6 +1351,9 @@ impl PhemexPerpetuals {
             ),
             LifecycleEvent::Reconnect(_) => self.connect_account_socket(cx)?,
             LifecycleEvent::Retired { .. } => {
+                if let Some(timer) = self.account.snapshot_retry.take() {
+                    cx.clear_timer(timer);
+                }
                 self.account.open = false;
                 self.account.authenticated = false;
                 self.account.snapshot = false;
@@ -1678,8 +1684,9 @@ impl PhemexPerpetuals {
             self.account.sequence = Some(sequence);
         }
         if let Some(rows) = orders {
-            let safe_snapshot =
-                snapshot && self.account.snapshot_revision == Some(self.account.order_revision);
+            let safe_snapshot = snapshot
+                && self.account.snapshot_revision == Some(self.account.order_revision)
+                && self.trading.settled();
             let mut staged = Vec::new();
             for row in &rows {
                 if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
@@ -1788,6 +1795,10 @@ impl PhemexPerpetuals {
                     .order_sides
                     .retain(|id, _| active.contains(id.as_str()));
                 cx.store.set_orders(staged);
+                if let Some(timer) = self.account.snapshot_retry.take() {
+                    cx.clear_timer(timer);
+                }
+                self.account.snapshot_retry_attempt = 0;
                 self.account.uncertain_fills.clear();
                 self.account.uncertainty_overflow = false;
             }
@@ -2910,7 +2921,35 @@ impl PhemexPerpetuals {
             amount: row.exec_qty,
         });
     }
+    fn arm_order_snapshot_retry(&mut self, cx: &mut Cx<'_, Pending>) {
+        if cx.store.loaded().orders_stale && self.account.snapshot_retry.is_none() {
+            let delay = 5_000. * f64::from(1 << self.account.snapshot_retry_attempt.min(3));
+            self.account.snapshot_retry = Some(cx.set_timer(delay));
+        }
+    }
+
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        if self.account.snapshot_retry == Some(timer) {
+            self.account.snapshot_retry = None;
+            if cx.store.loaded().orders_stale
+                && let Some(feed) = self.account.feed
+            {
+                if self.trading.settled() {
+                    self.account.snapshot_retry_attempt =
+                        self.account.snapshot_retry_attempt.saturating_add(1);
+                    cx.notice(
+                        Level::Warn,
+                        code::STREAM_UNAVAILABLE,
+                        "Phemex order snapshot incomplete; refreshing the private stream",
+                    );
+                    cx.retire_socket(feed, RetireReason::Closed);
+                } else {
+                    // A replacement may still need this stream to observe the cancel.
+                    self.arm_order_snapshot_retry(cx);
+                }
+            }
+            return true;
+        }
         if let Some(at) = self
             .account
             .replace_refresh

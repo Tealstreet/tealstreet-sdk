@@ -1,4 +1,5 @@
 //! Whole-family adoption controls against identifiable native private production.
+#[path = "support/mod.rs"]
 mod support;
 use safe_cex_engine::model::{MarginType, OrderStatus, Position, PositionMode, PositionSide};
 use safe_cex_engine::{Action, Engine, Event, HttpRequest, Response, SocketChannel, SocketId};
@@ -517,6 +518,53 @@ fn an_order_change_before_the_subscription_does_not_spoil_the_list() {
         h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
         assert_eq!(h.e.store().loaded().orders_stale, late);
     }
+}
+
+#[test]
+fn an_unsafe_rejoin_snapshot_recovers_after_a_pending_cancel_finishes() {
+    let mut h = Harness::new();
+    h.advance(NOW + 4_000.);
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let first = h.socket();
+    h.event(Event::WsClosed {
+        socket: first,
+        code: 1006,
+    });
+    h.advance(h.now + 5_000.);
+    let replacement = h.socket();
+    assert_ne!(replacement, first);
+    h.e.handle_command(
+        h.now,
+        Command::CancelOrders {
+            command: 1,
+            ids: vec!["one".into()],
+        },
+        None,
+    )
+    .unwrap();
+    h.collect();
+    h.open();
+    h.message(AUTHED);
+    h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+    assert!(h.e.store().loaded().orders_stale);
+    h.advance(h.now + 6_000.);
+    assert!(
+        !h.closed.contains(&replacement),
+        "the cancel still owns the stream"
+    );
+    h.respond("/g-orders/cancel", CANCELLED);
+    h.advance(h.now + 10_000.);
+    assert_ne!(
+        h.socket(),
+        replacement,
+        "a settled account retries the incomplete snapshot"
+    );
+    h.open();
+    h.message(AUTHED);
+    h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+    assert!(!h.e.store().loaded().orders_stale);
 }
 
 /// The list was asked for while a cancel waited for its answer, so it may show either side of
