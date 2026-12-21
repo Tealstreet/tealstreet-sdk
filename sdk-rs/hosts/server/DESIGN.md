@@ -1820,8 +1820,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     Bybit and HyroTrader, so on Orderly venues, WOO, BloFin, OKX, Bitunix and paper the resident
     could still place its own whole stop over the trader's. On Orderly venues, since TEAL-956
     accepts an amount-0 stop, that cancels the side's proven `POSITIONAL_TP_SL` in the resolved
-    margin mode and re-posts it at the resident's price with its take-profit; a refused re-post
-    leaves no stop. A quantity `TP_SL` stays beside it, and unproven provenance blocks the
+    margin mode and re-posts it at the resident's price with its take-profit, so the trader's stop
+    price is lost and the new one can be looser; a refused re-post leaves no stop. A quantity `TP_SL` stays beside it, and unproven provenance blocks the
     placement. Any rebuild of that pair (the trader replacing or cancelling its take-profit) gives
     the resident's stop a new id, which the crate's id-keyed ownership does not follow. It only stops adopting the trader's
     whole stop as an older build's (`NO_LEGACY_ADOPTION_VENUES`; OKX adopts as the web does).
