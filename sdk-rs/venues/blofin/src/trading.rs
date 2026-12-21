@@ -1204,10 +1204,9 @@ impl Job {
             });
         Some(safe_cex_engine::error::join_note(&lead, &parts.join("; ")))
     }
-    /// An unknown terminal's words after `base`, the venue's own sentence or, for a reply
-    /// the engine seals itself (staged before each call), the engine's. None while there is
-    /// nothing to name and nothing was staged before.
-    /// `in_flight`'s held legs may yet be carried again, so they are not named gone.
+    /// An unknown terminal's words after `base`, the venue's own sentence or, for a reply the
+    /// engine seals itself (staged before each call, without legs `in_flight` may carry), the
+    /// engine's. None while there is nothing to name and nothing was staged before.
     fn unknown_words(&self, base: Option<&str>, in_flight: Option<&Step>) -> Option<String> {
         let carried = in_flight
             .map(|step| self.put_back_legs(step))
@@ -3676,6 +3675,8 @@ impl Blofin {
         error: VenueError,
     ) {
         let unknown = !definite_refusal(&error);
+        // Never released, even over budget: a put-back's leg is definitely gone.
+        let unreleased = error.outcome == Some(Outcome::NotSent);
         let mut error = error;
         if active.job.restoring {
             error.protection =
@@ -3742,7 +3743,10 @@ impl Blofin {
                         safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, unknown)
                     })
                     .or(order_gone);
-                if !gone.is_empty() && !unknown && error.outcome != Some(Outcome::Unknown) {
+                if !gone.is_empty()
+                    && (!unknown || unreleased)
+                    && error.outcome != Some(Outcome::Unknown)
+                {
                     error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
                     // Protection presents the error's own words: keep the command's account.
                     if let Some(words) = &words {

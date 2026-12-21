@@ -4946,6 +4946,31 @@ fn fault_layout(layout: usize) -> (Vec<(usize, usize)>, Vec<serde_json::Value>) 
 
 /// Runs one layout with `faults` at the given request attempts, answering every other
 /// request with success.
+/// A put-back refused before release, even over the request budget, leaves its held leg
+/// cancelled: the ending names it gone and marks the position unprotected (TEAL-954).
+#[test]
+fn an_unreleased_put_back_marks_its_leg_gone_and_unprotected() {
+    for fault in [
+        Fault::Budget,
+        Fault::Unprepared,
+        Fault::PrepRefused("prepare refused"),
+    ] {
+        let (_, h) = run_faults(0, &[(1, fault)]);
+        let error = h.failures.last().expect("the command fails");
+        assert!(
+            error.message.contains("has no take profit"),
+            "{fault:?}: {}",
+            error.message
+        );
+        assert_eq!(
+            error.protection,
+            Some(safe_cex_engine::error::Protection::Unprotected),
+            "{fault:?}: {}",
+            error.message
+        );
+    }
+}
+
 fn run_faults(layout: usize, faults: &[(usize, Fault)]) -> (Vec<Attempt>, Harness) {
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     let armed = std::sync::Arc::new(AtomicBool::new(false));
