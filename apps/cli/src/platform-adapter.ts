@@ -21,6 +21,7 @@ import {
   loadConfig,
 } from './config';
 import { isLoggedIn, checkAndRefreshToken, getProxyTokenFromConfig } from './auth';
+import { readBuilderFeeExempt } from './builder-fee-policy';
 // Import original console functions to bypass rate limiting for CLI command output
 import {
   isStdoutReservedForJson,
@@ -274,8 +275,10 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
       // Use the shared createExchangeFromAccount which handles all account fields
       // including tealstreetProxy, tealstreetTunnel, proxyRegion, etc.
       const createExchangeFromAccount = await getCreateExchangeFromAccount();
+      // TEAL-571: the server's Builder Fee Opt Out for this login; unknown keeps the fee.
+      const builderFeeExempt = await readBuilderFeeExempt();
       assertStorageSession(ownerEpoch);
-      const exchange = await createExchangeFromAccount(account);
+      const exchange = await createExchangeFromAccount(account, { builderFeeExempt });
       try {
         assertStorageSession(ownerEpoch);
       } catch (error) {
