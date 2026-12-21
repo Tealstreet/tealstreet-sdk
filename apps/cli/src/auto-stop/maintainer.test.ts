@@ -875,6 +875,28 @@ describe('Auto SL lease answers (review of #4355)', () => {
     lease.dispose();
   });
 
+  // review of 71a50e05 (Codex 7): a wall clock set back must not stretch a grant past the gateway's
+  it('ends a grant on the monotonic clock even when the wall clock is set back', () => {
+    const gw = manualGateway();
+    let wall = 1_000_000;
+    let mono = 0;
+    const lease = createAutoStopLeases({
+      gateway: gw.socket,
+      deviceId: () => CLI,
+      now: () => wall,
+      monotonicNow: () => mono,
+    });
+    lease.contend('main', leaseKey, { onGranted: vi.fn(), onLost: vi.fn() });
+    lease.noteFrame('main', { privateHealthy: true, privateInitialized: true });
+    gw.deliver({ type: 'lease.state', account: leaseKey, holder: CLI, expiresInMs: 8_000 });
+    expect(lease.standing('main')).toBe('holder');
+    // 9 s pass, during which the clock was set back 30 s: the gateway's grant is over
+    mono += 9_000;
+    wall += 9_000 - 30_000;
+    expect(lease.standing('main')).not.toBe('holder');
+    lease.dispose();
+  });
+
   it("credits a departed contender's answer to its own claim, never to its replacement", async () => {
     const gw = manualGateway();
     const lease = createAutoStopLeases({ gateway: gw.socket, deviceId: () => CLI });

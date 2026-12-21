@@ -88,6 +88,8 @@ interface Contender {
   readonly events: LeaseEvents;
   /** Local time the grant stops being trusted; 0 when not holding. */
   grantedUntil: number;
+  /** The same bound on the monotonic clock: a wall clock set back must not stretch a grant past the gateway's. */
+  grantedUntilMono: number;
   lastClaimAt: number;
   lastAnswerAt: number;
   lastBeatAt: number;
@@ -108,6 +110,8 @@ export interface AutoStopLeasesEnv {
   readonly gateway: Pick<GatewaySocket, 'send' | 'subscribeFrames' | 'subscribeStatus' | 'status' | 'restart'>;
   readonly deviceId: () => string;
   readonly now?: () => number;
+  /** Monotonic time, which a clock change never moves (it may stand still while the machine sleeps). */
+  readonly monotonicNow?: () => number;
 }
 
 export interface AutoStopLeases {
@@ -127,14 +131,16 @@ export interface AutoStopLeases {
 
 export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => {
   const now = env.now ?? Date.now;
+  const monotonicNow = env.monotonicNow ?? (() => performance.now());
   const contenders = new Map<string, Contender>();
   const privateSeen = new Map<string, string>();
   /** Unanswered claims per lease key, oldest first, each with the contender and generation that sent it. */
-  const pendingClaims = new Map<string, { at: number; by: Contender; generation: number }[]>();
+  const pendingClaims = new Map<string, { at: number; mono: number; by: Contender; generation: number }[]>();
   let disabled = false;
 
   const unknown = (contender: Contender) => {
     contender.grantedUntil = 0;
+    contender.grantedUntilMono = 0;
     contender.holder = undefined;
   };
 
@@ -145,8 +151,10 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
     if (disabled || contender.stale || slept(contender, at)) return 'pending';
     const me = env.deviceId();
     if (contender.holder === me) {
-      if (contender.grantedUntil > at && env.gateway.status() === 'authed') return 'holder';
-      if (contender.grantedUntil <= at) unknown(contender);
+      // both clocks: the wall clock runs on through a sleep, the monotonic one past a clock set back
+      const granted = contender.grantedUntil > at && contender.grantedUntilMono > monotonicNow();
+      if (granted && env.gateway.status() === 'authed') return 'holder';
+      if (!granted) unknown(contender);
       return 'pending';
     }
     if (typeof contender.holder === 'string' && at - contender.lastAnswerAt < GATEWAY_SILENCE_MS) return 'standby';
@@ -174,7 +182,8 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
     contender.lastClaimAt = at;
     const queue = pendingClaims.get(contender.leaseKey) ?? [];
     pendingClaims.set(contender.leaseKey, queue);
-    if (queue.length < MAX_PENDING_CLAIMS) queue.push({ at, by: contender, generation: contender.generation });
+    if (queue.length < MAX_PENDING_CLAIMS)
+      queue.push({ at, mono: monotonicNow(), by: contender, generation: contender.generation });
     // past the bound an answer could no longer be matched to its claim
     else uncertain();
   };
@@ -265,10 +274,14 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
       if (answered && (answered.by !== contender || answered.generation !== contender.generation)) continue;
       if (holder !== null) contender.lastAnswerAt = at;
       contender.holder = holder;
-      if (holder !== env.deviceId()) contender.grantedUntil = 0;
-      else if (typeof frame.expiresInMs === 'number')
+      if (holder !== env.deviceId()) {
+        contender.grantedUntil = 0;
+        contender.grantedUntilMono = 0;
+      } else if (typeof frame.expiresInMs === 'number') {
         // counted from when the answered claim left: the gateway's clock started no earlier
         contender.grantedUntil = claimSentAt! + frame.expiresInMs! - LEASE_SAFETY_MS;
+        contender.grantedUntilMono = answered!.mono + frame.expiresInMs! - LEASE_SAFETY_MS;
+      }
       report(contender);
       if (holder === null) beat(contender);
       else if (
@@ -319,6 +332,7 @@ export const createAutoStopLeases = (env: AutoStopLeasesEnv): AutoStopLeases => 
         leaseKey,
         events,
         grantedUntil: 0,
+        grantedUntilMono: 0,
         lastClaimAt: 0,
         lastAnswerAt: 0,
         lastBeatAt: at,

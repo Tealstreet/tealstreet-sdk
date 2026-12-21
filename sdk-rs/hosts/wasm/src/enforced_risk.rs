@@ -66,6 +66,13 @@ impl AutoStopMaintainer {
             .map_err(|error| JsError::new(&error))
     }
 
+    #[wasm_bindgen(js_name = traderFullStopRefusal)]
+    pub fn trader_full_stop_refusal(&self, input: &str) -> Result<String, JsError> {
+        self.inner
+            .trader_full_stop_refusal(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
     #[wasm_bindgen(js_name = restoreOwnAutoStops)]
     pub fn restore_own_auto_stops(&mut self, input: &str) -> Result<(), JsError> {
         self.inner

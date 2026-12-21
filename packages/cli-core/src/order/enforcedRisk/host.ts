@@ -76,6 +76,8 @@ export interface CliAutoStopHost {
     symbol: string,
     side: 'long' | 'short',
   ): CliTraderFullStopHandoff;
+  /** `takeFullSlot`'s refusal, asked without taking the slot: before the stop it replaces is cancelled. */
+  fullSlotRefusal?(exchange: ExchangeLike, account: string, symbol: string, side: 'long' | 'short'): string | undefined;
   /** The trader's Full stop was definitively refused: what `takeFullSlot` took is Auto SL's again (persisted). */
   restoreFullSlot?(exchange: ExchangeLike, account: string, ids: readonly string[]): void;
   /**

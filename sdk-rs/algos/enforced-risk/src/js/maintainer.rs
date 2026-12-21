@@ -596,32 +596,47 @@ impl Maintainer {
     /// bracket rests on the side (it would replace that stop on fill), else `{taken: ids}`: every id
     /// in the slot is the trader's from now on, and `taken` were Auto SL's, to hand back on a refusal.
     pub fn note_trader_full_stop(&mut self, input: &str) -> Res<String> {
-        let input = Wire::parse(input)?;
-        let account = input.get("account").str()?;
-        let exchange = input.get("exchangeName").str()?;
-        let symbol = input.get("symbol").str()?;
-        let side = input.get("side").read::<PositionSide>()?;
-        let now = input.get("now").num()?;
-        let orders: Vec<Rc<Order>> = input
-            .get("orders")
-            .read::<Vec<Order>>()?
-            .into_iter()
-            .map(Rc::new)
-            .collect();
-        if !keeps_full_stop_on(exchange) {
+        let stop = TraderFullStop::read(input)?;
+        if let Some(refused) = self.trader_full_stop_refused(&stop) {
+            return Ok(refused);
+        }
+        if !keeps_full_stop_on(&stop.exchange) {
             return Ok(obj([("taken", Wire::Arr(Vec::new()))]).to_text());
         }
-        if self
-            .state
-            .own_bracket_rests_under_full_slot(account, &orders, symbol, side, exchange, now)
-        {
-            let refused = messages::auto_bracket_rests_under_full_stop();
-            return Ok(obj([("refused", Wire::of(&refused))]).to_text());
-        }
-        let taken = self
-            .state
-            .note_trader_full_stop(account, &orders, symbol, side, exchange, now);
+        let taken = self.state.note_trader_full_stop(
+            &stop.account,
+            &stop.orders,
+            &stop.symbol,
+            stop.side,
+            &stop.exchange,
+            stop.now,
+        );
         Ok(obj([("taken", Wire::of(&taken))]).to_text())
+    }
+
+    /// `noteTraderFullStop`'s input, checked without taking the slot: `{refused: RuntimeMessage}`
+    /// where it would refuse, else `{}`. A host asks before it removes the stop being replaced.
+    pub fn trader_full_stop_refusal(&self, input: &str) -> Res<String> {
+        let stop = TraderFullStop::read(input)?;
+        Ok(self
+            .trader_full_stop_refused(&stop)
+            .unwrap_or_else(|| obj([]).to_text()))
+    }
+
+    fn trader_full_stop_refused(&self, stop: &TraderFullStop) -> Option<String> {
+        let rests = keeps_full_stop_on(&stop.exchange)
+            && self.state.own_bracket_rests_under_full_slot(
+                &stop.account,
+                &stop.orders,
+                &stop.symbol,
+                stop.side,
+                &stop.exchange,
+                stop.now,
+            );
+        rests.then(|| {
+            let refused = messages::auto_bracket_rests_under_full_stop();
+            obj([("refused", Wire::of(&refused))]).to_text()
+        })
     }
 
     /// `{account, ids, now}`: a trader's Full stop was definitively refused, so the ids
@@ -1345,5 +1360,34 @@ fn price_of(plan: &SidePlan) -> Option<f64> {
     match &plan.result {
         AutoStopOrRefused::Price(at) => Some(at.price),
         _ => None,
+    }
+}
+
+/// The trader's Full stop as `noteTraderFullStop` and `traderFullStopRefusal` read it.
+struct TraderFullStop {
+    account: String,
+    exchange: String,
+    symbol: String,
+    side: PositionSide,
+    orders: Vec<Rc<Order>>,
+    now: f64,
+}
+
+impl TraderFullStop {
+    fn read(input: &str) -> Res<Self> {
+        let input = Wire::parse(input)?;
+        Ok(Self {
+            account: input.get("account").str()?.to_owned(),
+            exchange: input.get("exchangeName").str()?.to_owned(),
+            symbol: input.get("symbol").str()?.to_owned(),
+            side: input.get("side").read::<PositionSide>()?,
+            orders: input
+                .get("orders")
+                .read::<Vec<Order>>()?
+                .into_iter()
+                .map(Rc::new)
+                .collect(),
+            now: input.get("now").num()?,
+        })
     }
 }

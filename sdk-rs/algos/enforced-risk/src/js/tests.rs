@@ -966,11 +966,32 @@ fn a_traders_full_stop_takes_the_slot_and_a_refusal_hands_it_back() {
         .to_string(),
     )
     .unwrap();
+    // asked before the stop it replaces is cancelled: the same refusal, and nothing taken
+    let check = json!({
+        "account": "main", "exchangeName": "hyrotrader", "symbol": "BTCUSDT", "side": "long",
+        "orders": [entry.clone()], "now": T0,
+    });
+    let asked = step(hyro.trader_full_stop_refusal(&check.to_string()).unwrap());
+    assert_eq!(
+        asked["refused"]["key"], "trade.enforced-risk-runtime-auto-bracket-rests-under-full-stop",
+        "{asked}"
+    );
     let refused = note_trader_full_stop(&mut hyro, "hyrotrader", vec![entry], T0);
     assert_eq!(
         refused["refused"]["key"], "trade.enforced-risk-runtime-auto-bracket-rests-under-full-stop",
         "{refused}"
     );
+    // with nothing resting under the slot it asks nothing of the record
+    let mut clear = maintainer();
+    let free = json!({
+        "account": "main", "exchangeName": "bybit", "symbol": "BTCUSDT", "side": "long",
+        "orders": [], "now": T0,
+    });
+    assert_eq!(
+        step(clear.trader_full_stop_refusal(&free.to_string()).unwrap()),
+        json!({})
+    );
+    assert_eq!(clear.take_owned_record(), maintainer().take_owned_record());
     // a venue with no Full slot takes nothing
     assert_eq!(
         note_trader_full_stop(&mut maintainer(), "okx", vec![], T0),

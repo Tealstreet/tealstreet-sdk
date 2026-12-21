@@ -656,6 +656,25 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
     expect(noteOwnEntry).not.toHaveBeenCalled();
   });
 
+  // review of 71a50e05 (Codex 4): a ladder's entries are Auto SL's too, where the batch names one id per order
+  it('records each entry of a batch that answered one id per order, and none where it did not', async () => {
+    const noteOwnEntry = vi.fn();
+    autoStopWith({ noteOwnEntry, active: vi.fn(() => false) });
+    admit = admitting(1, { stopLoss: 59_000, autoStopLeg: { trigger: 59_000, restless: false } });
+    const ladder = (placeOrders: ExchangeLike['placeOrders']) => {
+      const exchange = { ...exchangeWith(), placeOrders } as ExchangeLike;
+      const rungs = [59_500, 59_400].map((price) =>
+        prepareCliOrder(exchange, { ...marketBuy(1), type: OrderType.Limit, price }),
+      );
+      return exchange.placeOrders!(rungs);
+    };
+    await ladder(vi.fn(async () => ['rung-1', 'rung-2']));
+    expect(noteOwnEntry.mock.calls.map((call) => call[2].entryIds)).toEqual([['rung-1'], ['rung-2']]);
+    noteOwnEntry.mockClear();
+    await ladder(vi.fn(async () => ['rung-1', 'rung-1-stop', 'rung-2']));
+    expect(noteOwnEntry.mock.calls.map((call) => call[2].entryIds)).toEqual([[], []]);
+  });
+
   // S8/A3: web createStopLossOrder's hand-off of the side's one Full slot
   describe("the trader's size-less stop", () => {
     const bybit = (placeOrder: ExchangeLike['placeOrder']) =>
@@ -723,6 +742,57 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
       takeFullSlot.mockClear();
       await prepared(exchange, { ...fullStop, amount: 0.5 });
       expect(takeFullSlot).not.toHaveBeenCalled();
+    });
+
+    // review of 71a50e05 (Codex 1): breakeven prepares, then cancels the stop it replaces, then sends
+    it('refuses while preparing, before the stop it replaces is cancelled', () => {
+      const takeFullSlot = vi.fn(() => ({ taken: [] }));
+      const fullSlotRefusal = vi.fn(() => 'Not sent. A resting order on this side carries auto stop loss’s stop.');
+      autoStopWith({ takeFullSlot, fullSlotRefusal });
+      const exchange = bybit(vi.fn(async () => ['stop-1']));
+      expect(() => prepareCliOrder(exchange, fullStop)).toThrow(EnforcedRiskRefusalError);
+      expect(fullSlotRefusal).toHaveBeenCalledWith(exchange, ACCOUNT, MARKET.symbol, 'long');
+      expect(takeFullSlot).not.toHaveBeenCalled();
+    });
+
+    // review of 71a50e05 (Codex 2): breakeven sends the same order again after a fenced refusal
+    it('hands the slot over again when the same order is resent after a definitive refusal', async () => {
+      const takeFullSlot = vi.fn(() => ({ taken: ['auto-1'] }));
+      const restoreFullSlot = vi.fn();
+      autoStopWith({ takeFullSlot, restoreFullSlot });
+      let sends = 0;
+      const exchange = bybit(
+        vi.fn(async () => {
+          if (++sends === 1) throw Object.assign(new Error('ORDER_FENCED'), { outcome: 'notSent' });
+          return ['stop-1'];
+        }),
+      );
+      const sent = prepareCliOrder(exchange, fullStop);
+      await expect(exchange.placeOrder!(sent)).rejects.toThrow('ORDER_FENCED');
+      expect(restoreFullSlot).toHaveBeenCalledWith(exchange, ACCOUNT, ['auto-1']);
+      await expect(exchange.placeOrder!(sent)).resolves.toEqual(['stop-1']);
+      expect(takeFullSlot).toHaveBeenCalledTimes(2);
+      expect(restoreFullSlot).toHaveBeenCalledTimes(1);
+    });
+
+    // review of 71a50e05 (Codex 3): a script's size-less stop goes through the admission, not the wrapper
+    it("hands a script's stop the slot when its send is reserved, and back on a definitive refusal", () => {
+      const takeFullSlot = vi.fn(() => ({ taken: ['auto-1'] }));
+      const restoreFullSlot = vi.fn();
+      autoStopWith({ takeFullSlot, restoreFullSlot });
+      const exchange = bybit(vi.fn(async () => ['stop-1']));
+      const admission = admitCliOpeningOrders(exchange, [fullStop])!;
+      expect(admission).toBeDefined();
+      expect(takeFullSlot).not.toHaveBeenCalled();
+      const settleSent = admission.reserve();
+      expect(takeFullSlot).toHaveBeenCalledWith(exchange, ACCOUNT, MARKET.symbol, 'long');
+      settleSent({ ids: ['stop-1'] });
+      expect(restoreFullSlot).not.toHaveBeenCalled();
+      admission.reserve()({ error: Object.assign(new Error('rejected'), { outcome: 'rejected' }) });
+      expect(restoreFullSlot).toHaveBeenCalledWith(exchange, ACCOUNT, ['auto-1']);
+
+      takeFullSlot.mockReturnValue({ refused: 'Not sent. A resting order carries auto stop loss’s stop.' } as never);
+      expect(() => admitCliOpeningOrders(exchange, [fullStop])!.reserve()).toThrow(EnforcedRiskRefusalError);
     });
   });
 

@@ -150,6 +150,14 @@ export interface AutoStopCore {
       readonly orders: readonly Order[];
     },
   ): { readonly refused: AutoStopMessage } | { readonly taken: readonly string[] };
+  /** `noteTraderFullStop`'s refusal, asked without taking the slot (before the replaced stop is cancelled). */
+  traderFullStopRefusal?(
+    input: AutoStopAccountInput & {
+      readonly symbol: string;
+      readonly side: AutoStopSide;
+      readonly orders: readonly Order[];
+    },
+  ): { readonly refused?: AutoStopMessage };
   /** The trader's Full stop was refused for sure: these ids are Auto SL's again. */
   restoreOwnAutoStops?(input: {
     readonly account: string;
@@ -176,6 +184,7 @@ export interface WasmAutoStopMaintainer {
   algoStart(json: string): string;
   noteOwnEntry(json: string): void;
   noteTraderFullStop(json: string): string;
+  traderFullStopRefusal(json: string): string;
   restoreOwnAutoStops(json: string): void;
   beginRound(json: string): string;
   beginTighten(json: string): string;
@@ -201,6 +210,7 @@ export const wrapWasmMaintainer = (
     algoStart: (input) => decodeWire(inner.algoStart(encodeWire(input))),
     noteOwnEntry: (input) => inner.noteOwnEntry(encodeWire(input)),
     noteTraderFullStop: (input) => decodeWire(inner.noteTraderFullStop(encodeWire(input))),
+    traderFullStopRefusal: (input) => decodeWire(inner.traderFullStopRefusal(encodeWire(input))),
     restoreOwnAutoStops: (input) => inner.restoreOwnAutoStops(encodeWire(input)),
     beginRound: (input) => decodeWire(inner.beginRound(encodeWire(input))),
     beginTighten: (input) => decodeWire(inner.beginTighten(encodeWire(input))),

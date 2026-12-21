@@ -182,13 +182,18 @@ const admitInputOf = (
   };
 };
 
-/** The crate answered for a governed account: hold its ledger and keep reading until the evidence releases it. */
-const holdLedger = (account: string | undefined, exchange: ExchangeLike, ledger: EnforcedRiskReservations): string => {
-  if (!account) return refuse(unavailable('the engine admitted an order for no saved account'));
+/** Store the crate's ledger and keep reading until the evidence releases what it holds. */
+const keepLedger = (account: string, exchange: ExchangeLike, ledger: EnforcedRiskReservations): void => {
   writeCliLedger(account, ledger);
   // a resting reservation is released only by a venue read that no longer shows its order
   trackCliExchange(account, exchange);
   scheduleCliVenueReads(account);
+};
+
+/** The crate answered for a governed account: hold its ledger and keep reading until the evidence releases it. */
+const holdLedger = (account: string | undefined, exchange: ExchangeLike, ledger: EnforcedRiskReservations): string => {
+  if (!account) return refuse(unavailable('the engine admitted an order for no saved account'));
+  keepLedger(account, exchange, ledger);
   return account;
 };
 
@@ -280,8 +285,8 @@ const applyAdmission = (
 ): Admitted | undefined => {
   if (outcome.kind === 'ungoverned') return undefined;
   if (outcome.kind === 'refused') {
-    // a refusal after the book was read keeps the resting reservations it wrote
-    if (outcome.ledger && gate.account) writeCliLedger(gate.account, outcome.ledger);
+    // a refusal after the book was read keeps the resting reservations it wrote, and the reads that release them
+    if (outcome.ledger && gate.account) keepLedger(gate.account, exchange, outcome.ledger);
     return refuse(outcome.message);
   }
   const stopLoss = outcome.stopLoss ?? order.stopLoss;
@@ -294,7 +299,7 @@ const applyAdmission = (
   ) {
     // NotSent: keep the resting reservations the book read wrote, and release this send's own
     if (gate.account) {
-      writeCliLedger(gate.account, outcome.ledger);
+      keepLedger(gate.account, exchange, outcome.ledger);
       if (outcome.reserved) releaseCliSend(gate.account, sendId);
     }
     return refuse('Bitget TP/SL cannot trigger from Index price. Choose Last or Mark price.');
@@ -411,16 +416,23 @@ const pendingOf = (exchange: ExchangeLike, held: Admitted): PendingSend => ({
 /**
  * A stop the trader sets for the whole position (web `createStopLossOrder`, TEAL-645): Bybit keeps one Full slot per
  * position and may keep Auto SL's id in it, so the slot must become the trader's or Auto SL would move their stop.
+ * Refused here, while it is prepared, where the hand-off would refuse it: `breakeven` prepares before it cancels the
+ * stop it replaces, so a refusal must not cost the position that stop. The send checks again.
  */
 const traderFullStopOf = (exchange: ExchangeLike, order: PlaceOrderOpts): TraderFullStop | undefined => {
   if (order.type !== OrderType.StopLoss || !(order.amount === 0 || order.close === true)) return undefined;
   const host = cliEnforcedRiskHost();
   if (!host?.autoStop?.takeFullSlot) return undefined;
   const account = host.accountOf(exchange);
+  if (!account) return undefined;
   // a sell stop guards a long
-  return account
-    ? { account, symbol: order.symbol, side: order.side === OrderSide.Sell ? 'long' : 'short' }
-    : undefined;
+  const stop: TraderFullStop = {
+    account,
+    symbol: order.symbol,
+    side: order.side === OrderSide.Sell ? 'long' : 'short',
+  };
+  const refused = host.autoStop.fullSlotRefusal?.(exchange, account, stop.symbol, stop.side);
+  return refused ? refuse(refused) : stop;
 };
 
 /** A deferred send admitted now: the order to send and the reservation to settle (none when ungoverned). */
@@ -479,6 +491,8 @@ export const admitCliOpeningOrders = (
   const releaseAll = (slots: readonly (PendingSend | undefined)[]) => {
     for (const slot of slots) for (const sendId of slot?.sendIds ?? []) releaseCliSend(slot!.account!, sendId);
   };
+  // the script's own size-less stops hand the Full slot over as a command's do; refused here before anything reserves
+  const fullStops = orders.flatMap((order) => traderFullStopOf(exchange, order) ?? []);
   try {
     for (const order of orders) {
       const market = exchange.store?.markets?.find((m) => m.symbol === order.symbol);
@@ -488,7 +502,7 @@ export const admitCliOpeningOrders = (
     releaseAll(admitted.map((held) => (held && !('deferred' in held) ? pendingOf(exchange, held) : undefined)));
     throw error;
   }
-  if (admitted.every((held) => held === undefined)) return undefined;
+  if (admitted.every((held) => held === undefined) && fullStops.length === 0) return undefined;
   const batch = orders.length > 1;
   const sizing = admitted.flatMap((held) => (held && !('deferred' in held) && held.sizing ? [held.sizing] : []));
   const slots: (PendingSend | undefined)[] = admitted.map((held) =>
@@ -524,9 +538,24 @@ export const admitCliOpeningOrders = (
     }),
     ...(sizing.length > 0 ? { sizing } : {}),
     ...(slots.some((slot) => slot?.deferred) ? { beforeSend: admitDeferred } : {}),
-    reserve: () => (outcome) => {
-      settled = true;
-      for (const slot of slots) if (slot && !slot.deferred) settle(slot, outcome, batch);
+    // called right before the send: the trader's stops take their slots then, handed back on a definitive refusal
+    reserve: () => {
+      const taken: { readonly stop: TraderFullStop; readonly ids: readonly string[] }[] = [];
+      try {
+        for (const stop of fullStops) taken.push({ stop, ids: takeFullSlot(exchange, stop) });
+      } catch (error) {
+        for (const { stop, ids } of taken) restoreFullSlot(exchange, stop, ids);
+        releaseAll(slots.filter((slot) => !slot?.deferred));
+        throw error;
+      }
+      return (outcome) => {
+        settled = true;
+        for (const [index, slot] of slots.entries())
+          if (slot && !slot.deferred)
+            settle(slot, outcome, batch, batch ? idOfOrder(outcome.ids, orders.length, index) : outcome.ids);
+        if (outcome.error !== undefined && !mayHaveTakenEffect(outcome.error))
+          for (const { stop, ids } of taken) restoreFullSlot(exchange, stop, ids);
+      };
     },
   };
 };
@@ -574,13 +603,19 @@ const mayHaveTakenEffect = (error: unknown): boolean => {
   return !definitelyNotSent(error);
 };
 
-/** web's settle (TEAL-645): an entry that carried Auto SL's stop is Auto SL's, and so is the leg it leaves. */
-const noteOwnEntry = (pending: PendingSend, result: { ids?: readonly string[]; error?: unknown }, batch: boolean) => {
+/**
+ * web's settle (TEAL-645): an entry that carried Auto SL's stop is Auto SL's, and so is the leg it leaves. `ownIds`
+ * are this entry's own ids: a batch's only where it answered exactly one id per order, in order.
+ */
+const noteOwnEntry = (
+  pending: PendingSend,
+  result: { ids?: readonly string[]; error?: unknown },
+  ownIds: readonly string[] | undefined,
+) => {
   const { account, ownEntry } = pending;
   const autoStop = cliEnforcedRiskHost()?.autoStop;
   if (!account || !ownEntry || !autoStop?.noteOwnEntry) return;
-  // a batch answer cannot be mapped to its orders: none of its ids is named this entry's
-  const ids = result.error === undefined && !batch ? (result.ids ?? []) : [];
+  const ids = result.error === undefined ? (ownIds ?? []) : [];
   autoStop.noteOwnEntry(pending.exchange, account, {
     ...ownEntry,
     entryIds: [...ids, ...placedEntryIds(result.error)],
@@ -588,10 +623,19 @@ const noteOwnEntry = (pending: PendingSend, result: { ids?: readonly string[]; e
   });
 };
 
-const settle = (pending: PendingSend, result: { ids?: readonly string[]; error?: unknown }, batch: boolean) => {
+/** A batch that answered exactly one id per order, in order: the id `index` placed. Otherwise none is known. */
+const idOfOrder = (ids: readonly string[] | undefined, orders: number, index: number): readonly string[] | undefined =>
+  ids && ids.length === orders ? [ids[index]] : undefined;
+
+const settle = (
+  pending: PendingSend,
+  result: { ids?: readonly string[]; error?: unknown },
+  batch: boolean,
+  ownIds: readonly string[] | undefined = batch ? undefined : result.ids,
+) => {
   const { account } = pending;
   if (!account) return;
-  noteOwnEntry(pending, result, batch);
+  noteOwnEntry(pending, result, ownIds);
   for (const sendId of pending.sendIds) {
     if (result.error !== undefined) {
       if (definitelyNotSent(result.error)) releaseCliSend(account, sendId);
@@ -614,16 +658,24 @@ const sendTraderFullStop = async <T>(
   stop: TraderFullStop,
   send: () => Promise<T>,
 ): Promise<T> => {
-  const autoStop = cliEnforcedRiskHost()?.autoStop;
-  const handoff = autoStop?.takeFullSlot?.(exchange, stop.account, stop.symbol, stop.side);
-  if (handoff && 'refused' in handoff) return refuse(handoff.refused);
-  const taken = handoff?.taken ?? [];
+  const taken = takeFullSlot(exchange, stop);
   try {
     return await send();
   } catch (error) {
-    if (taken.length > 0 && !mayHaveTakenEffect(error)) autoStop?.restoreFullSlot?.(exchange, stop.account, taken);
+    if (!mayHaveTakenEffect(error)) restoreFullSlot(exchange, stop, taken);
     throw error;
   }
+};
+
+/** The slot is the trader's from now on: the ids taken from Auto SL. Throws the refusal when it may not be. */
+const takeFullSlot = (exchange: ExchangeLike, stop: TraderFullStop): readonly string[] => {
+  const handoff = cliEnforcedRiskHost()?.autoStop?.takeFullSlot?.(exchange, stop.account, stop.symbol, stop.side);
+  if (handoff && 'refused' in handoff) return refuse(handoff.refused);
+  return handoff?.taken ?? [];
+};
+
+const restoreFullSlot = (exchange: ExchangeLike, stop: TraderFullStop, taken: readonly string[]) => {
+  if (taken.length > 0) cliEnforcedRiskHost()?.autoStop?.restoreFullSlot?.(exchange, stop.account, taken);
 };
 
 /**
@@ -640,8 +692,15 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
     exchange.placeOrder = async function wrappedPlaceOrder(opts: PlaceOrderOpts) {
       const prepared = pendingSends.get(opts);
       pendingSends.delete(opts);
-      if (prepared?.traderFullStop)
-        return sendTraderFullStop(exchange, prepared.traderFullStop, () => placeOrder.call(exchange, opts));
+      if (prepared?.traderFullStop) {
+        try {
+          return await sendTraderFullStop(exchange, prepared.traderFullStop, () => placeOrder.call(exchange, opts));
+        } catch (error) {
+          // nothing went (a refusal, or a fenced send a caller retries): the same order hands the slot over again
+          if (error instanceof EnforcedRiskRefusalError || !mayHaveTakenEffect(error)) pendingSends.set(opts, prepared);
+          throw error;
+        }
+      }
       const { order, pending } = await resolvePending(exchange, opts, prepared);
       try {
         const ids = await placeOrder.call(exchange, order);
@@ -655,28 +714,28 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
   if (typeof placeOrders === 'function')
     exchange.placeOrders = async function wrappedPlaceOrders(opts: PlaceOrderOpts[]) {
       const sends: PlaceOrderOpts[] = [];
-      const pending: PendingSend[] = [];
+      const pending: { readonly found: PendingSend; readonly index: number }[] = [];
       try {
         for (const opt of opts) {
           const prepared = pendingSends.get(opt);
           pendingSends.delete(opt);
           const resolved = await resolvePending(exchange, opt, prepared);
+          if (resolved.pending) pending.push({ found: resolved.pending, index: sends.length });
           sends.push(resolved.order);
-          if (resolved.pending) pending.push(resolved.pending);
         }
       } catch (error) {
         // the batch will not go: what it admitted holds nothing, and the rest are never sent
-        for (const found of pending) for (const sendId of found.sendIds) releaseCliSend(found.account!, sendId);
+        for (const { found } of pending) for (const sendId of found.sendIds) releaseCliSend(found.account!, sendId);
         // the legs after the refusal were reserved when prepared and will never reach the venue
         releaseUnsentCliOrders(opts);
         throw error;
       }
       try {
         const ids = await placeOrders.call(exchange, sends);
-        for (const found of pending) settle(found, { ids }, true);
+        for (const { found, index } of pending) settle(found, { ids }, true, idOfOrder(ids, sends.length, index));
         return ids;
       } catch (error) {
-        for (const found of pending) settle(found, { error }, true);
+        for (const { found } of pending) settle(found, { error }, true);
         throw error;
       }
     };
@@ -727,7 +786,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   );
   if (!outcome || outcome.kind === 'ungoverned') return input.nativeSize;
   if (outcome.kind === 'refused') {
-    if (outcome.ledger && gate.account) writeCliLedger(gate.account, outcome.ledger);
+    if (outcome.ledger && gate.account) keepLedger(gate.account, exchange, outcome.ledger);
     return refuse(outcome.message);
   }
   const account = holdLedger(gate.account, exchange, outcome.ledger);

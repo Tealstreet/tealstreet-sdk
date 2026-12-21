@@ -179,6 +179,11 @@ export class AutoStopMaintainer {
    * refused.
    */
   noteTraderFullStop(inputJson: string): string;
+  /**
+   * `noteTraderFullStop`'s input, checked without taking the slot: `{refused: RuntimeMessage}` where
+   * it would refuse, else `{}`. Asked before the stop being replaced is cancelled.
+   */
+  traderFullStopRefusal(inputJson: string): string;
   /** `{account, ids, now}`: the ids are Auto SL's again. */
   restoreOwnAutoStops(inputJson: string): void;
   /**
