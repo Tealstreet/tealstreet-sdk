@@ -2674,3 +2674,174 @@ async fn a_tagged_write_cut_short_is_not_reported_unresolved() {
     assert_eq!(reported("bitget").await, 0);
     assert_eq!(reported("bybit").await, 1, "control: untagged");
 }
+
+/// The ids every amend and cancel sent so far targeted, by symbol.
+fn touched(world: &World) -> Vec<(String, String)> {
+    let symbol_of = |id: &str| {
+        world
+            .venue
+            .store
+            .borrow()
+            .orders
+            .iter()
+            .find(|order| order.id == id)
+            .map_or_else(String::new, |order| order.symbol.clone())
+    };
+    world
+        .venue
+        .sent
+        .borrow()
+        .iter()
+        .flat_map(|command| match command {
+            Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. } => {
+                vec![(symbol_of(id), id.clone())]
+            }
+            Command::CancelOrders { ids, .. } => {
+                ids.iter().map(|id| (symbol_of(id), id.clone())).collect()
+            }
+            Command::CancelOrdersWithSymbols { orders, .. } => orders
+                .iter()
+                .map(|order| (order.symbol.clone(), order.id.clone()))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+// TEAL-871 (Codex r4 1): an account rebuilt on this box keeps its predecessor's confirmed stops as
+// the resident's own, so a plan move amends that stop rather than placing a second beside it. The
+// control is a resident on a fresh account, which reads the same stop as the trader's.
+#[tokio::test]
+async fn a_rebuilt_resident_keeps_its_predecessors_confirmed_stop() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let holds = Holds::default();
+    let mut first = world_holding(holds.clone());
+    *first.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    first.resident.deliver(&delivery(1, true));
+    first.resident.round(true).await;
+    let trigger = first.placed()[0].trigger_price.unwrap();
+    first
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(full_stop_at("auto-1", trigger));
+    clock.set(1_001_000.0);
+    first.resident.round(true).await;
+    assert!(first.resident.held().is_empty(), "confirmed");
+
+    clock.set(1_200_000.0);
+    let moved = async |holds: Holds| {
+        let mut world = world_holding(holds);
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.orders.push(full_stop_at("auto-1", trigger));
+            store.positions[0].entry_price = 59_500.0;
+        }
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        (world.writes(), touched(&world))
+    };
+    let (writes, touched) = moved(holds).await;
+    assert!(!writes.contains(&"place"), "{writes:?}");
+    assert_eq!(touched, [(SYMBOL.to_owned(), "auto-1".to_owned())]);
+    let (control, untouched) = moved(Holds::default()).await;
+    assert!(control.contains(&"place"), "control: {control:?}");
+    assert!(untouched.is_empty(), "control: {untouched:?}");
+}
+
+/// Adds an ETH long beside the fixture's BTC one, priced and loaded alike.
+fn with_eth(world: &World) {
+    let mut store = world.venue.store.borrow_mut();
+    let mut eth = market();
+    eth.id = "ETHUSDT".into();
+    eth.symbol = "ETHUSDT".into();
+    eth.base = "ETH".into();
+    store.markets.insert("ETHUSDT".into(), eth);
+    let mut ticker = store.tickers[SYMBOL].clone();
+    ticker.symbol = "ETHUSDT".into();
+    ticker.last = 3_000.0;
+    ticker.bid = 2_999.9;
+    ticker.ask = 3_000.1;
+    store.tickers.insert("ETHUSDT".into(), ticker);
+    let mut position = store.positions[0].clone();
+    position.id = "ETHUSDT:long".into();
+    position.symbol = "ETHUSDT".into();
+    position.entry_price = 3_000.0;
+    position.notional = 300.0;
+    store.positions.push(position);
+}
+
+// TEAL-871 (Codex r4 3): once the resident acknowledged its BTC stop `auto-1`, a trader's ETH stop
+// sharing that id (venue ids need not be unique across symbols) is not its own: no write touches
+// it. The control is the resident's own BTC stop, which it moves when the plan does.
+#[tokio::test]
+async fn an_id_the_resident_placed_on_one_symbol_owns_no_other_symbols_stop() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    with_eth(&world);
+    let mut traders = resting_stop("auto-1");
+    traders.symbol = "ETHUSDT".into();
+    traders.price = 2_900.0;
+    traders.amount = 0.1;
+    world.venue.store.borrow_mut().orders.push(traders);
+    *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+        Command::PlaceOrders { orders, .. } if orders[0].symbol == SYMBOL => {
+            Ok(r#"["auto-1"]"#.to_owned())
+        }
+        Command::PlaceOrders { .. } => Ok(r#"["eth-own"]"#.to_owned()),
+        _ => Ok("null".to_owned()),
+    }));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    let trigger = world
+        .placed()
+        .iter()
+        .find(|order| order.symbol == SYMBOL)
+        .and_then(|order| order.trigger_price)
+        .unwrap();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(full_stop_at("auto-1", trigger));
+    clock.set(1_001_000.0);
+    world.resident.round(true).await;
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions[0].entry_price = 59_500.0;
+        store.positions[1].entry_price = 2_950.0;
+    }
+    clock.set(1_200_000.0);
+    world.resident.round(true).await;
+    let touched = touched(&world);
+    assert!(
+        !touched.contains(&("ETHUSDT".to_owned(), "auto-1".to_owned())),
+        "{touched:?}"
+    );
+    assert!(
+        touched.contains(&(SYMBOL.to_owned(), "auto-1".to_owned())),
+        "control: {touched:?}"
+    );
+}
+
+// TEAL-871 (Codex r4 4): the resident adopts no older build's whole stop by its shape: on OKX,
+// which the page adopts from, the trader's untagged Full stop is never moved. The control is the
+// same stop carrying the auto stop tag, which is the resident's and is moved.
+#[tokio::test]
+async fn the_resident_adopts_no_untagged_whole_stop() {
+    let _clock = ClockGuard::at(1_200_000.0);
+    let touched_with = async |tag: Option<&str>| {
+        let mut world = world_on("okx", Box::new(|_| Ok(r#"["auto-9"]"#.to_owned())));
+        let mut whole = full_stop_at("whole-1", 57_000.0);
+        whole.client_order_id = tag.map(str::to_owned);
+        world.venue.store.borrow_mut().orders.push(whole);
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        touched(&world)
+    };
+    let tagged = touched_with(Some("tsaslwhole1aaaaaaaaaaaaaaaa")).await;
+    assert!(!tagged.is_empty(), "control: {tagged:?}");
+    assert_eq!(touched_with(None).await, Vec::<(String, String)>::new());
+}

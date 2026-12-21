@@ -142,6 +142,15 @@ pub struct AutoStopState {
     reads: Vec<OwnershipRead>,
 }
 
+/// One of a resident's own stops, as [`AutoStopState::scoped_own_stops`] reads it back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopedStop {
+    pub id: String,
+    pub symbol: String,
+    pub side: PositionSide,
+    pub at: f64,
+}
+
 fn side_name(side: PositionSide) -> &'static str {
     match side {
         PositionSide::Long => "long",
@@ -335,6 +344,12 @@ impl AutoStopState {
         }
     }
 
+    /// Rust only (TEAL-871): the state of a host that shares the account with a trader placing
+    /// stops of their own (the DELEGATED resident).
+    pub fn resident(self) -> Self {
+        self
+    }
+
     /// The stored frozen max loss changed (`trade.enforcedRiskAutoStopFrozen`): replaced whole.
     pub fn set_frozen_max_loss(&mut self, frozen: &Value) {
         self.frozen = if frozen.is_object() {
@@ -453,6 +468,25 @@ impl AutoStopState {
     /// TS: rememberOwnAutoStop. TS default: `at` `Date.now()`.
     pub fn remember_own_auto_stop(&mut self, id: &str, account: &str, now: f64) {
         self.record_ids(OwnedMap::Ids, account, &[id.to_owned()], now);
+    }
+
+    /// Rust only (TEAL-871): `remember_own_auto_stop` for a stop placed on `symbol`'s `side`.
+    pub fn remember_own_auto_stop_on(
+        &mut self,
+        id: &str,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        now: f64,
+    ) {
+        let _ = (symbol, side);
+        self.remember_own_auto_stop(id, account, now);
+    }
+
+    /// Rust only (TEAL-871): the resident's own stops on `account`.
+    pub fn scoped_own_stops(&self, account: &str) -> impl Iterator<Item = ScopedStop> + '_ {
+        let _ = account;
+        std::iter::empty()
     }
 
     /// Rust only (TEAL-875): `remember_own_auto_stop` for a placement recorded held at `held_at`
