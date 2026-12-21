@@ -1795,8 +1795,15 @@ impl BitunixFutures {
         let native = NativeOrder {
             raw_id: raw.clone(),
             position_id: o.position_id.to_string(),
+            // The pending list has no type, but only a position TP/SL lists a size for a leg it
+            // does not hold; a sized TP/SL leaves that size null (live 2026-12-21, TEAL-960).
             full_position: o.kind.eq_ignore_ascii_case("POSITION_TPSL")
-                || (tpsl && o.kind.is_empty() && self.account.full_position_ids.contains(&raw)),
+                || (tpsl
+                    && o.kind.is_empty()
+                    && (self.account.full_position_ids.contains(&raw)
+                        || (!ws
+                            && ((o.tp_qty.is_some() && o.tp_price.is_none())
+                                || (o.sl_qty.is_some() && o.sl_price.is_none()))))),
             attached: false,
             tp: o.tp_price.map(|n| n.0),
             sl: o.sl_price.map(|n| n.0),
@@ -1853,14 +1860,14 @@ impl BitunixFutures {
         for (price, qty, kind, leg, stop) in [
             (
                 native.tp,
-                o.tp_qty.0,
+                o.tp_qty.unwrap_or_default().0,
                 OrderType::TakeProfit,
                 "tp",
                 native.tp_stop,
             ),
             (
                 native.sl,
-                o.sl_qty.0,
+                o.sl_qty.unwrap_or_default().0,
                 OrderType::StopLoss,
                 "sl",
                 native.sl_stop,
@@ -2140,9 +2147,9 @@ impl BitunixFutures {
                                 }
                                 if tpsl {
                                     let qty = if r.kind == OrderType::TakeProfit {
-                                        o.tp_qty.0
+                                        o.tp_qty.unwrap_or_default().0
                                     } else {
-                                        o.sl_qty.0
+                                        o.sl_qty.unwrap_or_default().0
                                     };
                                     if full {
                                         r.amount = 0.0;
@@ -2267,7 +2274,11 @@ impl BitunixFutures {
                     let observed = o.event == "CREATE"
                         || timestamp > 0.0
                         || (!tpsl && (o.price.0 != 0.0 || o.qty.0 != 0.0 || cumulative.is_some()))
-                        || (tpsl && (o.tp_qty.0 > 0.0 || o.sl_qty.0 > 0.0))
+                        || (tpsl
+                            && [o.tp_qty, o.sl_qty]
+                                .into_iter()
+                                .flatten()
+                                .any(|q| q.0 > 0.0))
                         || o.tp_price.is_some()
                         || o.sl_price.is_some()
                         || !o.tp_stop_type.is_empty()
