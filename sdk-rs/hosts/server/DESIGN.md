@@ -1602,9 +1602,21 @@ This has landed as the crate `safe-cex-remote-signer` (`sdk-rs/hosts/remote-sign
 `sign.timeout` records the SHA-256 `request_id_hash`, original `sent_socket_id`
 (or null before enqueue/after duplicate-ID waiting), current server `socket_id`,
 monotonic `request_age_ms`, `attachment_age_ms`, `last_heard_age_ms` and a closed
-`cause` (`unanswered`, `suspended`, `duplicate`). Attachment age is time on the
+`cause` (`unanswered`, `suspended`, `duplicate`, `held`). Attachment age is time on the
 current link attachment, not the lifetime of the browser tab. The original
 15-second deadline and all response/ownership/fatal guards are unchanged.
+
+**Silent browser (TEAL-824).** COSIGNED signs only in the page; a hidden tab's
+page can stop running while its worker keeps the socket heard. A sign request
+that times out on the current socket after a frame was heard marks the link
+silent. While silent, an HTTP `GET` sign request (a read) is sent only when no
+other request waits on the browser; the rest wait inside their own 15 s and fail
+NotSent as `held` (`Signing provider is unavailable`, not counted toward the
+fatal streak), never sent. Writes, WS logins and setup are asked as before. Any
+`sign-res` from the signing socket, even one past its deadline, an `attach`, a
+return or a promotion ends the silence and releases held reads at once. The one
+read still asked is how a woken page is noticed. A hidden COSIGNED tab cannot
+co-sign; DELEGATED is the mode that trades in the background.
 
 After all authenticated Session resolvers decline a reply,
 `sign.response_unmatched` records the same ID hash (null for a malformed ID),
