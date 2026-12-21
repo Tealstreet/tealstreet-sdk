@@ -2076,6 +2076,60 @@ describe('Auto SL third freeze on one side while the first write settles (review
   );
 });
 
+describe('Auto SL freeze held by a run after the queue dropped it (review of #4355 at b73a3a56)', () => {
+  it("never overwrites another device's freeze when a lease loss drops the change a tighten started over", async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
+    persistFrozen = (change, base) => {
+      persisted.push(change);
+      persistedBases.push(base);
+      const next = deferred<FrozenWriteOutcome | 'refused'>();
+      writes.push(next);
+      return next.promise;
+    };
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    // a second round freezes again: queued behind the write still out
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(250));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(writes).toHaveLength(1);
+    // a pre-entry tighten freezes 200 and holds at its amend
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(200));
+    const amend = deferred<string[]>();
+    venue.exchange.updateOrder.mockImplementationOnce(() => amend.promise);
+    const tighten = driver.tightenThenAdmit({
+      exchange: venue.exchange,
+      account: 'main',
+      inputOf: () => ({ order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {}, held: 0 }) as never,
+      apply: (result) => result,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    // a browser takes the lease: the queued round's change is dropped
+    gateway.claim(BROWSER, true, leaseKey, false);
+    await vi.advanceTimersByTimeAsync(LATENCY_MS + 1);
+    expect(leases.standing('main')).toBe('standby');
+    persistFrozen = persistOnServer;
+    // the first write lands, then the browser stores its own freeze and a read showing it lands
+    writes[0].resolve(serverWrite({ main: { BTCUSDT: { long: record(300) } } }, 0));
+    await vi.advanceTimersByTimeAsync(0);
+    storedFrozen = { main: { BTCUSDT: { long: record(999) } } };
+    frozenCounter++;
+    landRead();
+    amend.resolve(['stop-1']);
+    await tighten;
+    freezeInRun = undefined;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(storedFrozen).toEqual({ main: { BTCUSDT: { long: record(999) } } });
+  });
+});
+
 describe('Auto SL replaced account instance (review of #4355, S5)', () => {
   it("never sends or overlays the old instance's freeze on the replacement", async () => {
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));

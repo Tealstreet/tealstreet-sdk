@@ -452,6 +452,17 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
    */
   const frozenChanges = new Map<string, FrozenSideChange>();
   /**
+   * Every change built on a write still out, by that write: its outcome rebases each of them, the queued one and any
+   * dropped since that a running run still holds.
+   */
+  const builtOnWrite = new Map<FrozenSideChange, Set<FrozenSideChange>>();
+  const noteBuiltOn = (change: FrozenSideChange) => {
+    if (!change.builtOn) return;
+    const dependents = builtOnWrite.get(change.builtOn) ?? new Set<FrozenSideChange>();
+    dependents.add(change);
+    builtOnWrite.set(change.builtOn, dependents);
+  };
+  /**
    * Excluded sides the crate saw flat and forgot (TEAL-600), each scoped to the critical revision of the read it was
    * seen under. Until the server's record drops the side, each read at that revision is applied without it; a read at
    * another revision (an off/on cycle may have excluded a new trade there) drops the mark and decides. The forget is
@@ -619,7 +630,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
                       overRevision: existing.overRevision,
                       builtOn: existing.builtOn,
                     };
-          frozenChanges.set(key, {
+          const captured: FrozenSideChange = {
             account,
             symbol,
             side,
@@ -627,7 +638,9 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
             ...provenance,
             grant,
             ...(entry ? { entry } : {}),
-          });
+          };
+          frozenChanges.set(key, captured);
+          noteBuiltOn(captured);
         }
       }
     }
@@ -744,22 +757,24 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       for (const [key, change] of batch) {
         // a newer change to the side replaced this one while it was out: that one is sent next. Built on this write,
         // it is checked against the read after it once it landed, and starts from where this write started otherwise
-        const newer = frozenChanges.get(key);
-        if (newer !== change) {
-          const landed = outcome !== 'failed' && outcome !== 'refused' && !conflicted.has(key);
-          // rebased in place: a run that started over it still holds it, and builds on it as it now stands
-          if (newer?.builtOn === change) {
-            if (landed) {
-              newer.overRevision = landedAt(change);
-              delete newer.builtOn;
-            } else {
-              newer.changedFrom = change.changedFrom;
-              newer.overRevision = change.overRevision;
-              newer.builtOn = change.builtOn;
-            }
+        const landed = outcome !== 'failed' && outcome !== 'refused' && !conflicted.has(key);
+        // rebased in place, queued or dropped since: a run that started over one still holds it, and builds on it as
+        // it now stands
+        for (const dependent of builtOnWrite.get(change) ?? []) {
+          if (dependent.builtOn !== change) continue;
+          if (landed) {
+            dependent.overRevision = landedAt(change);
+            delete dependent.builtOn;
+          } else {
+            dependent.changedFrom = change.changedFrom;
+            dependent.overRevision = change.overRevision;
+            dependent.builtOn = change.builtOn;
+            noteBuiltOn(dependent);
           }
-          continue;
         }
+        builtOnWrite.delete(change);
+        const newer = frozenChanges.get(key);
+        if (newer !== change) continue;
         if (outcome === 'failed') change.sent = false;
         // another device changed the side since, or the server will never take it: the read decides
         else if (outcome === 'refused' || conflicted.has(key)) frozenChanges.delete(key);
