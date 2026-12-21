@@ -1078,7 +1078,8 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     await run(2_000);
     await driver.idle();
     expect(persisted).toHaveLength(1);
-    writes[0].resolve(taken());
+    // the server stores what it takes, so the read after it shows it
+    writes[0].resolve(serverWrite(persisted[0], frozenCounter));
     await vi.advanceTimersByTimeAsync(0);
     expect(persisted).toEqual([{ main: { BTCUSDT: { long: record(300) } } }, { main: { BTCUSDT: { long: null } } }]);
   });
@@ -1614,6 +1615,49 @@ describe('Auto SL freeze queued behind a write that did not land (review of #435
     await run(4_000);
     await driver.idle();
     expect(storedFrozen).toEqual({ main: { BTCUSDT: { long: record(999) } } });
+  });
+});
+
+describe('Auto SL freeze built on a write that landed (review of #4355 at 6a3574af)', () => {
+  it('is checked against the read after that write, and never overwrites a freeze another device made since', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
+    persistFrozen = (change, base) => {
+      persisted.push(change);
+      persistedBases.push(base);
+      const next = deferred<FrozenWriteOutcome | 'refused'>();
+      writes.push(next);
+      return next.promise;
+    };
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    // a second round re-freezes the side while the first write is out
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(250));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = undefined;
+    persistFrozen = persistOnServer;
+    // the first write lands while the settings are behind, so the second waits; another device then freezes the side
+    holdReads = true;
+    settingsCurrent = false;
+    writes[0].resolve(serverWrite({ main: { BTCUSDT: { long: record(300) } } }, frozenCounter));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(persisted).toHaveLength(1);
+    storedFrozen = { main: { BTCUSDT: { long: record(999) } } };
+    frozenCounter++;
+    landRead();
+    settingsCurrent = true;
+    venue.change();
+    await run(4_000);
+    await driver.idle();
+    expect(storedFrozen).toEqual({ main: { BTCUSDT: { long: record(999) } } });
+    expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(999) } } });
   });
 });
 

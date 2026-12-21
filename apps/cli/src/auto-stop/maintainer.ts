@@ -108,11 +108,13 @@ interface FrozenSideChange {
    * against it. The server fences writes by the record's counter (`frozenRevision`), never by side. */
   readonly changedFrom: unknown;
   /**
-   * The installed settings read it was made over. Where `changedFrom` is the stored side (not this process's own write
-   * still on its way), a newer read showing the side moved from it decides.
+   * The first installed settings read that must show `changedFrom`: one past the read it was made over, or, built on
+   * this process's own write, the read requested after that write landed. From then on a read showing the side moved
+   * from it decides. Undefined while the write it was built on is still out.
    */
-  readonly readSeq: number;
-  readonly fromStore: boolean;
+  readonly checkFromSeq?: number;
+  /** The write still out that this change was built on: its outcome settles `changedFrom` and `checkFromSeq`. */
+  readonly builtOn?: FrozenSideChange;
   readonly grant: number | 'send';
   /** The tracked account a round's change was made for: a replacement instance under the same name never sends it. */
   readonly entry?: Tracked;
@@ -580,17 +582,22 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
                 ? existing.record
                 : existing.changedFrom
               : (sideOf(before, account, symbol, side) ?? null);
-          // built on this process's own write (out, or acknowledged and not read back yet): the store need not show it
-          const fromStore =
-            existing === undefined || (existing.ackedUntilSeq === undefined && !existing.sent && existing.fromStore);
+          // where the store must show `changedFrom` from: built on this process's own write, once a read after it lands
+          const provenance: Pick<FrozenSideChange, 'checkFromSeq' | 'builtOn'> =
+            existing === undefined
+              ? { checkFromSeq: beforeSeq + 1 }
+              : existing.ackedUntilSeq !== undefined
+                ? { checkFromSeq: existing.ackedUntilSeq }
+                : existing.sent
+                  ? { builtOn: existing }
+                  : { checkFromSeq: existing.checkFromSeq, builtOn: existing.builtOn };
           frozenChanges.set(key, {
             account,
             symbol,
             side,
             record,
             changedFrom,
-            readSeq: beforeSeq,
-            fromStore,
+            ...provenance,
             grant,
             ...(entry ? { entry } : {}),
           });
@@ -629,7 +636,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   };
 
   const movedSince = (change: FrozenSideChange, installed?: unknown): boolean => {
-    if (!change.fromStore || env.settingsReadSeq() <= change.readSeq) return false;
+    if (change.checkFromSeq === undefined || env.settingsReadSeq() < change.checkFromSeq) return false;
     let stored = installed;
     if (installed === undefined) {
       try {
@@ -693,17 +700,24 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       );
       for (const [key, change] of batch) {
         // a newer change to the side replaced this one while it was out: that one is sent next. Built on this write,
-        // it starts from what this write started from once this write did not land (failed, refused or conflicted)
+        // it is checked against the read after it once it landed, and starts from where this write started otherwise
         const newer = frozenChanges.get(key);
         if (newer !== change) {
           const landed = outcome !== 'failed' && outcome !== 'refused' && !conflicted.has(key);
-          if (newer && !landed && !newer.sent && newer.ackedUntilSeq === undefined && !newer.fromStore)
-            frozenChanges.set(key, {
-              ...newer,
-              changedFrom: change.changedFrom,
-              readSeq: change.readSeq,
-              fromStore: change.fromStore,
-            });
+          if (newer?.builtOn === change) {
+            const { builtOn: _settled, ...rest } = newer;
+            frozenChanges.set(
+              key,
+              landed
+                ? { ...rest, checkFromSeq: readAfter }
+                : {
+                    ...rest,
+                    changedFrom: change.changedFrom,
+                    checkFromSeq: change.checkFromSeq,
+                    builtOn: change.builtOn,
+                  },
+            );
+          }
           continue;
         }
         if (outcome === 'failed') change.sent = false;
