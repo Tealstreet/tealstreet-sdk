@@ -5,8 +5,9 @@
 //!
 //! It is the account's writer only while every gate holds: the box runs with
 //! `TEALSTREET_RESIDENT_AUTO_STOP` on (the default), a client delivered the account's policy, the account is
-//! DELEGATED, and no client holds it live. No client stands down yet (TEAL-838), so an attached
-//! client stays the writer and the resident yields the moment one attaches (§15.1).
+//! DELEGATED, and no live client maintains it. A client whose init carries `autoStopStandsDown`
+//! (TEAL-838) does not count: it stops its own maintainer while it hears `resident`. Any other
+//! client stays the writer, and the resident yields the moment one attaches (§15.1).
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +47,11 @@ const IDLE_CHECK: Duration = Duration::from_secs(5);
 /// pre-dispatch refusals; a write the account never answers would otherwise keep a return to
 /// COSIGNED busy for good. Past it the write may still rest: its side stays held (`Unresolved`).
 const WRITE_ANSWER: Duration = Duration::from_secs(60);
+/// After a client that maintained Auto SL stops writing, the resident waits this long before its
+/// first write, so a placement the page had in flight shows first (the web's takeover settle).
+const TAKEOVER_SETTLE: Duration = Duration::from_secs(2);
+/// The `rechecks` key that wakes the resident when its takeover settle ends; no venue key is empty.
+const TAKEOVER_RECHECK: &str = "";
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
 /// the stored settings value.
@@ -70,6 +76,17 @@ pub struct Delivery {
     pub owned: Value,
 }
 
+/// Who holds the account live, as the resident reads it (TEAL-838).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Presence {
+    /// Any client holds it live: they hear the holds record and the writer.
+    pub live: bool,
+    /// A live client maintains Auto SL itself (it did not say it stands down): the resident yields.
+    pub writing: bool,
+    /// Holds ever recorded for a client that maintains (`Holding::maintaining_holds`).
+    pub maintaining_holds: u64,
+}
+
 /// Who maintains the account's Auto SL stops (§15.1 `autoStopWriter`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,6 +100,9 @@ pub enum Input {
     Deliver(Box<Delivery>),
     /// A socket joined: holders changed.
     Joined,
+    /// A holder left (released, or parked on a socket close): the next round re-reads the
+    /// writer, so a takeover and its settle start now, not at the next idle round.
+    Left,
     /// The account is being disposed: write nothing more.
     Stop,
 }
@@ -94,7 +114,7 @@ pub struct Gate {
     /// choice moves it off the resident, §15.2) and not yet retired by the registry.
     pub may_write: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Admits one write of the round on the given policy revision: rechecks that the account is
-    /// still the registry's published one, `may_write`, that no client holds it live and that no
+    /// still the registry's published one, `may_write`, that no live client writes and that no
     /// newer revision was delivered, holds the resident signer and runs `enqueue`, in one step
     /// under the account's holders lock, so a client attaching, a delivery or retirement lands
     /// wholly before the write is queued or after it. The hold lasts until the write settles, so a
@@ -304,8 +324,8 @@ pub(crate) struct Resident {
     account: String,
     owner: String,
     gate: Gate,
-    /// Whether any client holds the account live.
-    held_live: Box<dyn Fn() -> bool>,
+    /// Who holds the account live.
+    held_live: Box<dyn Fn() -> Presence>,
     /// Sends a frame to every live holder.
     broadcast: Box<dyn Fn(String)>,
     /// Set by the algo host when the account's disposal begins.
@@ -321,6 +341,20 @@ pub(crate) struct Resident {
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
     writer: Writer,
+    /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
+    acting: Writer,
+    /// A live client heard `client` (or maintained) since the resident last acted: it may have a
+    /// placement in flight when the resident takes over.
+    client_may_write: bool,
+    /// The resident's first write after taking over waits until then (epoch ms).
+    settle_until: f64,
+    /// A write waits on the venue: joiners hear the writer the resident acts as, and a change is
+    /// sent once that write settles, so no page writes beside an unanswered stop.
+    writing_out: bool,
+    /// `Presence::maintaining_holds` as last read.
+    maintaining_seen: Option<u64>,
+    /// A socket joined since the writer was last sent: send it even if it did not change.
+    readvertise: bool,
     /// Read by `run`, and by `send` so a delivery queued during a round ends that round.
     inputs: Option<mpsc::UnboundedReceiver<Input>>,
     /// Deliveries taken during a round, applied before the next.
@@ -529,6 +563,18 @@ fn report_unresolved(owner: &str, venue: &str) {
 /// Holds the owner and venue to report, None once answered.
 struct Unanswered(Option<(String, String)>);
 
+/// An aborted resident task (an algo host dispose or router fence) runs no exit path: pages that
+/// heard "resident" take Auto SL back now. A panic is said by the algo host's guard instead, since
+/// a second panic while unwinding would abort the process.
+impl Drop for Resident {
+    fn drop(&mut self) {
+        if self.writer == Writer::Resident && !std::thread::panicking() {
+            self.publish_holds();
+            self.advertise(Writer::Client);
+        }
+    }
+}
+
 impl Drop for Unanswered {
     fn drop(&mut self) {
         if let Some((owner, venue)) = self.0.take() {
@@ -557,7 +603,7 @@ impl Resident {
         account: &str,
         owner: &str,
         gate: Gate,
-        held_live: Box<dyn Fn() -> bool>,
+        held_live: Box<dyn Fn() -> Presence>,
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId)>,
@@ -577,6 +623,13 @@ impl Resident {
             rechecks: BTreeMap::new(),
             unpriced: BTreeSet::new(),
             writer: Writer::Client,
+            acting: Writer::Client,
+            client_may_write: false,
+            settle_until: 0.0,
+            writing_out: false,
+            // from zero: a maintaining client that came and went before the first read still counts
+            maintaining_seen: Some(0),
+            readvertise: false,
             inputs: None,
             queued: Vec::new(),
             unresolved,
@@ -589,7 +642,11 @@ impl Resident {
 
     /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
     fn writer_now(&self) -> Writer {
-        if !self.stopped.get() && self.delivered && (self.gate.may_write)() && !(self.held_live)() {
+        if !self.stopped.get()
+            && self.delivered
+            && (self.gate.may_write)()
+            && !(self.held_live)().writing
+        {
             Writer::Resident
         } else {
             Writer::Client
@@ -612,11 +669,19 @@ impl Resident {
         }
     }
 
-    /// Tells live holders when the writer changes (`auto-stop-writer`, §15.1).
+    /// Tells live holders when the writer changes (`auto-stop-writer`, §15.1), and again after a
+    /// join: the joiner never heard the last change.
     fn advertise(&mut self, writer: Writer) {
-        if writer == self.writer {
+        if writer == Writer::Client {
+            // told `client` mid-round too (a joiner, a settled write): the next takeover is one,
+            // and a live page may be writing by then
+            self.acting = Writer::Client;
+            self.client_may_write |= (self.held_live)().live;
+        }
+        if writer == self.writer && !std::mem::take(&mut self.readvertise) {
             return;
         }
+        self.readvertise = false;
         self.writer = writer;
         (self.broadcast)(crate::envelope::msg(
             &self.account,
@@ -641,17 +706,24 @@ impl Resident {
                 IDLE_CHECK
             };
             let Some(mut inputs) = self.inputs.take() else {
+                self.advertise(Writer::Client);
                 return;
             };
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
                 change = changes.recv() => {
-                    let Some(change) = change else { return };
+                    let Some(change) = change else {
+                        self.advertise(Writer::Client);
+                        return;
+                    };
                     self.settle_filled(&change.fills);
                     self.wakes(&change)
                 }
                 input = inputs.recv() => match input {
-                    None => return,
+                    None => {
+                        self.advertise(Writer::Client);
+                        return;
+                    }
                     Some(input) => self.take_input(input),
                 },
                 () = tokio::time::sleep(wait) => {
@@ -671,6 +743,9 @@ impl Resident {
             // a delivery taken mid-round ended that round: maintain again on the newest policy
             loop {
                 if self.stopped.get() {
+                    // clients that heard "resident" take Auto SL back now, not on their next init (TEAL-838);
+                    // every exit says so, and says nothing when the resident never wrote
+                    self.advertise(Writer::Client);
                     return;
                 }
                 let delivered = self.apply_queued();
@@ -690,13 +765,30 @@ impl Resident {
                 self.queued.push(*delivery);
                 true
             }
-            // the joiner has not heard the holds record yet
+            // the joiner has not heard the holds record or the writer yet
+            // the joiner has not heard the writer either: it is answered now, even mid-send, since
+            // the box counts a standing-down joiner as no writer from its hold on (TEAL-838)
             Input::Joined => {
                 self.published = None;
+                self.readvertise = true;
+                let now = self.writer_now();
+                // a client that maintains, seen mid-write, may write before the write settles
+                self.client_may_write |= self.writing_out && now == Writer::Client;
+                let writer = if self.writing_out { self.writer } else { now };
+                if !self.writing_out {
+                    // the joiner hears the holds record before the writer
+                    self.publish_holds();
+                }
+                self.advertise(writer);
                 false
             }
+            Input::Left => false,
+            // pages that heard "resident" take Auto SL back now, or once a pending write settles
             Input::Stop => {
                 self.stopped.set(true);
+                if !self.writing_out {
+                    self.advertise(Writer::Client);
+                }
                 false
             }
         }
@@ -756,9 +848,22 @@ impl Resident {
             self.note_shared_stops();
         }
         let writer = self.writer_now();
-        let became = writer == Writer::Resident && self.writer != Writer::Resident;
+        let became = writer == Writer::Resident && self.acting != Writer::Resident;
+        self.note_maintainers();
+        self.acting = writer;
         self.advertise(writer);
+        // a client that maintained until now (counted as a writer, standing down but told
+        // `client`, or one that came and went) may have a placement in flight: the settle starts
+        // when the resident writes next
+        if writer == Writer::Resident && std::mem::take(&mut self.client_may_write) {
+            self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
+        }
         if writer != Writer::Resident || !(woken || became) {
+            return;
+        }
+        if executor::now_ms() < self.settle_until {
+            self.rechecks
+                .insert(TAKEOVER_RECHECK.to_owned(), self.settle_until);
             return;
         }
         // a newer delivery is on its way to this host: maintain on it, not on this one
@@ -794,7 +899,7 @@ impl Resident {
     /// a hold outlives this box: a resident built after a restart restores it from the record
     /// the client delivers.
     fn publish_holds(&mut self) {
-        if !(self.held_live)() {
+        if !(self.held_live)().live {
             return;
         }
         let (changes, record) = {
@@ -981,12 +1086,61 @@ impl Resident {
         }
     }
 
+    /// Waits up to `WRITE_ANSWER` for a write's answer, taking inputs meanwhile: a joiner is
+    /// answered at once (TEAL-838), and a delivery or stop is queued for the round to see.
+    async fn await_answer<F: std::future::Future>(
+        &mut self,
+        answer: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        let mut inputs = self.inputs.take();
+        self.writing_out = true;
+        let waited = tokio::time::timeout(WRITE_ANSWER, async {
+            tokio::pin!(answer);
+            loop {
+                let Some(open) = inputs.as_mut() else {
+                    break answer.as_mut().await;
+                };
+                tokio::select! {
+                    output = answer.as_mut() => break output,
+                    input = open.recv() => match input {
+                        Some(input) => {
+                            self.take_input(input);
+                        }
+                        // closed: `run` sees it once this round ends
+                        None => inputs = None,
+                    },
+                }
+            }
+        })
+        .await;
+        self.writing_out = false;
+        if self.inputs.is_none() {
+            self.inputs = inputs;
+        }
+        waited
+    }
+
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
         // a newer delivery or a stop that arrived during this round ends it before it writes
         if self.take_inputs()
             || (self.gate.delivered)() > self.round_revision
             || self.writer_now() != Writer::Resident
         {
+            return SendResult::AccountChanged;
+        }
+        // told `client` during this round (a joiner taken just now, a settled write): the next
+        // round takes over, and settles
+        self.note_maintainers();
+        if self.acting != Writer::Resident || self.writer != Writer::Resident {
+            return SendResult::AccountChanged;
+        }
+        if std::mem::take(&mut self.client_may_write) {
+            self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
+        }
+        // a settle started mid-round (a client came and went) holds this round too
+        if executor::now_ms() < self.settle_until {
+            self.rechecks
+                .insert(TAKEOVER_RECHECK.to_owned(), self.settle_until);
             return SendResult::AccountChanged;
         }
         settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
@@ -1113,7 +1267,7 @@ impl Resident {
                 .as_ref()
                 .map(|_| (self.owner.clone(), self.port.store().venue.clone())),
         );
-        let answer = tokio::time::timeout(WRITE_ANSWER, queued).await;
+        let answer = self.await_answer(queued).await;
         // answered, or timed out and reported below: either way not cut short
         unanswered.0 = None;
         let Ok(answer) = answer else {
@@ -1125,6 +1279,7 @@ impl Resident {
             if let Some((key, symbol, side)) = placement {
                 self.hold(key, Unresolved::new(&symbol, side, BTreeSet::new()));
             }
+            self.after_write();
             return SendResult::Failed {
                 message: "no answer; the write may still complete".into(),
                 may_have_taken_effect: true,
@@ -1169,7 +1324,33 @@ impl Resident {
                 }
             }
         }
+        self.after_write();
         result
+    }
+
+    /// A client that maintains Auto SL was held since the last read: it may have written, even
+    /// if it left before the resident saw it live.
+    fn note_maintainers(&mut self) {
+        let holds = (self.held_live)().maintaining_holds;
+        if self.maintaining_seen.is_some_and(|seen| holds > seen) {
+            self.client_may_write = true;
+        }
+        self.maintaining_seen = Some(holds);
+    }
+
+    /// A joiner or stop taken while the write waited is told now, after the write's hold is
+    /// recorded and published, so a page told `client` knows the resident's stop by its record.
+    /// A client that maintained and came and went during the write starts the settle.
+    fn after_write(&mut self) {
+        self.note_maintainers();
+        self.publish_holds();
+        let writer = self.writer_now();
+        if writer == Writer::Resident && std::mem::take(&mut self.client_may_write) {
+            self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
+        }
+        if writer != self.writer {
+            self.advertise(writer);
+        }
     }
 }
 
