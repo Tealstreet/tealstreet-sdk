@@ -121,6 +121,8 @@ interface FrozenSideChange {
   /** The tracked account a round's change was made for: a replacement instance under the same name never sends it. */
   readonly entry?: Tracked;
   sent?: boolean;
+  /** Its write is out and unanswered: a change made over it is built on it, even once the queue dropped it. */
+  inFlight?: boolean;
   /** The base the write carrying it named: a read whose counter passed it shows the record as the server keeps it. */
   sentBase?: number;
   /** Acknowledged: kept until the installed settings read is at least this request number (sent after the ack). */
@@ -622,7 +624,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
               : existing.ackedUntilSeq !== undefined
                 ? { changedFrom: existing.record, overRevision: existing.landedRevision }
                 : // out on the wire: its outcome settles where this one starts from
-                  existing.sent && frozenChanges.get(key) === existing
+                  existing.inFlight === true
                   ? { changedFrom: existing.record, builtOn: existing }
                   : // unsent, or answered without landing: this one starts where it started
                     {
@@ -734,6 +736,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       size += cost;
       taken++;
       change.sent = true;
+      change.inFlight = true;
       setFrozenSide(body, change.account, change.symbol, change.side, change.record, true);
     }
     batch.length = taken;
@@ -777,12 +780,17 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
           }
         }
         builtOnWrite.delete(change);
-        const newer = frozenChanges.get(key);
-        if (newer !== change) continue;
-        if (outcome === 'failed') change.sent = false;
+        change.inFlight = false;
+        // a newer change replaced this one, or the queue dropped it: only its own record of the outcome is kept, for a
+        // run that started over it
+        const queued = frozenChanges.get(key) === change;
+        if (outcome === 'failed') {
+          if (queued) change.sent = false;
+        }
         // another device changed the side since, or the server will never take it: the read decides
-        else if (outcome === 'refused' || conflicted.has(key)) frozenChanges.delete(key);
-        else {
+        else if (!landed) {
+          if (queued) frozenChanges.delete(key);
+        } else {
           change.ackedUntilSeq = readAfter;
           change.landedRevision = landedAt(change);
         }

@@ -2173,6 +2173,53 @@ describe('Auto SL write base after a late answer (review of #4355 at b73a3a56)',
   });
 });
 
+describe('Auto SL write in flight that a lease change dropped (review of #4355 at 43e28285)', () => {
+  it('keeps the freeze of a tighten that started over it, once that write lands', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
+    persistFrozen = (change, base) => {
+      persisted.push(change);
+      persistedBases.push(base);
+      const next = deferred<FrozenWriteOutcome | 'refused'>();
+      writes.push(next);
+      return next.promise;
+    };
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(writes).toHaveLength(1);
+    // a pre-entry tighten freezes 200 over that write and holds at its amend
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(200));
+    const amend = deferred<string[]>();
+    venue.exchange.updateOrder.mockImplementationOnce(() => amend.promise);
+    const tighten = driver.tightenThenAdmit({
+      exchange: venue.exchange,
+      account: 'main',
+      inputOf: () => ({ order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {}, held: 0 }) as never,
+      apply: (result) => result,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    // a browser takes the lease: the round's write, still out, leaves the queue
+    gateway.claim(BROWSER, true, leaseKey, false);
+    await vi.advanceTimersByTimeAsync(LATENCY_MS + 1);
+    expect(leases.standing('main')).toBe('standby');
+    amend.resolve(['stop-1']);
+    await tighten;
+    freezeInRun = undefined;
+    persistFrozen = persistOnServer;
+    // the write lands; the tighten's freeze, built on it, goes next
+    writes[0].resolve(serverWrite({ main: { BTCUSDT: { long: record(300) } } }, 0));
+    await vi.advanceTimersByTimeAsync(0);
+    landRead();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(storedFrozen).toEqual({ main: { BTCUSDT: { long: record(200) } } });
+  });
+});
+
 describe('Auto SL replaced account instance (review of #4355, S5)', () => {
   it("never sends or overlays the old instance's freeze on the replacement", async () => {
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
