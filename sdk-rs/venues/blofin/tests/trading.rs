@@ -1525,6 +1525,112 @@ fn a_refused_put_back_is_named_gone_on_an_unknown_ending() {
     }
 }
 
+/// A held leg is not named gone while another put-back carrying it may have placed it
+/// (TEAL-954): two whole stops merge the same take profit, the first is refused and the
+/// second's outcome is unknown.
+#[test]
+fn a_refused_put_back_does_not_name_a_leg_another_put_back_may_carry() {
+    for second in [
+        (502, "Bad Gateway".to_owned()),
+        (
+            200,
+            r#"{"code":"0","data":[{"tpslId":"0","code":"103013","msg":"internal failure"}]}"#
+                .to_owned(),
+        ),
+    ] {
+        let mut h = alt_markets(1);
+        held_take_profit(&mut h, 0, 300);
+        place_orders(
+            &mut h,
+            vec![
+                full_stop(0),
+                serde_json::json!({"symbol":"ALT0USDT","type":"stop_market","side":"sell","amount":0,"price":54000}),
+            ],
+        );
+        let mut placements = 0;
+        for _ in 0..20 {
+            let Some(index) = h.pending.iter().position(|r| r.url.contains("tpsl")) else {
+                let pause = h.actions.iter().rev().find_map(|a| match a {
+                    Action::SetTimer { at_ms, .. } if *at_ms > h.now => Some(*at_ms - h.now),
+                    _ => None,
+                });
+                match pause {
+                    Some(pause) if pause <= 1000.0 => {
+                        resume_after(&mut h, pause);
+                        continue;
+                    }
+                    _ => break,
+                }
+            };
+            let request = h.pending.remove(index);
+            if request.url.contains("cancel-tpsl") {
+                h.respond(
+                    request,
+                    r#"{"code":"0","data":[{"tpslId":"300","code":"0"}]}"#,
+                );
+            } else {
+                placements += 1;
+                if placements == 1 {
+                    h.respond(request, REFUSED_TPSL_ROW);
+                } else {
+                    h.respond_status(request, second.0, &second.1);
+                }
+            }
+        }
+        assert_eq!(placements, 2, "{second:?}");
+        let error = h.failures.last().expect("the command fails");
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert!(
+            !error.message.contains("has no take profit"),
+            "{second:?}: {}",
+            error.message
+        );
+    }
+}
+
+/// A cancel that found the TP/SL order already gone removed it rather than cancelling it:
+/// its refused put-back does not call the leg cancelled or the position unprotected.
+#[test]
+fn a_refused_put_back_after_an_already_gone_cancel_names_no_leg_gone() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(COMBINED_TPSL_91);
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["91__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"102014","msg":"amend refused","data":null}"#,
+    );
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"91","code":"1000","msg":"gone"}]}"#,
+    );
+    for _ in 0..3 {
+        if let Some(index) = h.pending.iter().position(|r| r.url.contains("order-tpsl")) {
+            let request = h.pending.remove(index);
+            h.respond(request, REFUSED_TPSL_ROW);
+            break;
+        }
+        let Some(pause) = h.actions.iter().rev().find_map(|a| match a {
+            Action::SetTimer { at_ms, .. } if *at_ms > h.now => Some(*at_ms - h.now),
+            _ => None,
+        }) else {
+            break;
+        };
+        resume_after(&mut h, pause);
+    }
+    let error = h.failures.last().expect("the command fails");
+    assert!(!error.message.contains("has no stop"), "{}", error.message);
+    assert_eq!(error.protection, None);
+}
+
 #[test]
 fn normal_amend_preserves_brackets_before_fallback_children_exist() {
     let mut h = Harness::new();
