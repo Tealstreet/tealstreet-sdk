@@ -4013,9 +4013,11 @@ fn trailing_state(raw: &OrderRow<'_>) -> Option<(String, f64)> {
 /// Bitget key refusals no retry can fix (REST common codes): empty or invalid
 /// key/passphrase, missing key, permission or IP, wrong environment (40099, a
 /// demo-trading key on live). 40009 (bad signature) is final only after one
-/// re-signed resend; others stay transient.
+/// re-signed resend; others stay transient. A fractional code matches none, as
+/// in `trading::native_code`.
 fn key_rejection(code: f64, msg: &str) -> Option<ErrorKind> {
-    match code as i64 {
+    let code = if code.fract() == 0.0 { code as i64 } else { 0 };
+    match code {
         40001 | 40006 | 40009 | 40011 | 40012 | 40037 | 40099 => Some(ErrorKind::AuthInvalid),
         40014 | 40018 => Some(ErrorKind::AuthPermission),
         _ if msg
@@ -4178,6 +4180,13 @@ mod secondary_policy_tests {
 mod key_refusal_tests {
     use super::*;
     use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict};
+
+    #[test]
+    fn a_fractional_code_is_not_a_key_refusal() {
+        assert_eq!(key_rejection(40099.0, ""), Some(ErrorKind::AuthInvalid));
+        assert_eq!(key_rejection(40099.5, ""), None);
+        assert_eq!(key_rejection(40006.25, ""), None);
+    }
 
     /// A write and a read refused with the same key code carry the same kind;
     /// 40009 keeps its one re-signed resend first.
