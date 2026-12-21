@@ -464,19 +464,6 @@ impl Holders {
                 .is_some_and(|retention| retention.labels.contains(name))
     }
 
-    /// Every label `has_label` answers for, enumerated.
-    fn known_labels(&self, into: &mut std::collections::BTreeSet<String>) {
-        into.extend(self.departed_labels.iter().cloned());
-        into.extend(
-            self.labels
-                .values()
-                .flat_map(|labels| labels.keys().cloned()),
-        );
-        if let Some(retention) = &self.retention {
-            into.extend(retention.labels.iter().cloned());
-        }
-    }
-
     fn insert(&mut self, id: u64, live: Option<Live>) {
         self.init_order.retain(|holder| *holder != id);
         if live.is_some() {
@@ -942,8 +929,18 @@ impl Account {
     /// holders' labels and those kept after they left and through retention. The resident folds
     /// its farthest-bracket record under each (REALTIME_EVENTS_v1 §14).
     pub(crate) fn known_labels(&self) -> std::collections::BTreeSet<String> {
+        let holders = self.holders.lock().unwrap();
         let mut labels = std::collections::BTreeSet::from([self.name.clone()]);
-        self.holders.lock().unwrap().known_labels(&mut labels);
+        labels.extend(holders.departed_labels.iter().cloned());
+        labels.extend(
+            holders
+                .labels
+                .values()
+                .flat_map(|held| held.keys().cloned()),
+        );
+        if let Some(retention) = &holders.retention {
+            labels.extend(retention.labels.iter().cloned());
+        }
         labels
     }
 
