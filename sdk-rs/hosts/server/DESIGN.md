@@ -1801,9 +1801,16 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   relies on the store, where any untagged stop that rests reads as the trader's; a tagged one is
   still claimed by its tag. **A rebuild on this box keeps confirmed ownership (TEAL-871):** the
   stops the resident confirmed as its own are kept beside the holds (`HeldSides::confirmed`,
-  memory only, pruned to those an authoritative orders read still lists), and a rebuilt account's
-  resident takes them as its own at the time each was remembered, so a trader's later disown
-  still wins. **Amends and cancels hold too (TEAL-898 3).** Each takes a hold on the sides it changes
+  memory only, pruned to those an authoritative orders read still lists, at most 200). Every
+  resident sharing the entry merges its own in at each round, writer or not, so a predecessor
+  not yet disposed that ends a shared hold still hands the stop on. The registry keeps such an
+  entry with no account using it for 48 h after its last confirmation (a rebuild may dispose
+  before it builds). A rebuilt account's resident takes them as its own at the time each was
+  confirmed, and only where the trader has not disowned the id since. **An amend answered with
+  a replacement's id** (a venue that amends a stop by cancelling and re-placing, as Bitget does a
+  UTA whole stop) hands that id to the resident as its own and holds the side as a placement under
+  it until the store shows it, so the resident neither places beside the replacement nor reads it
+  as the trader's. **Amends and cancels hold too (TEAL-898 3).** Each takes a hold on the sides it changes
   inside the admission step, under the ids it targets; a proven no-effect or applied answer drops
   it, and anything else keeps it (unknown, partial, no answer in `WRITE_ANSWER`, or a task cut short),
   reported as `resident_auto_stop.unresolved` with its own summary. Nothing on that side is written

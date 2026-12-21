@@ -142,9 +142,9 @@ pub struct AutoStopState {
     reads: Vec<OwnershipRead>,
     /// Rust only (TEAL-871): a DELEGATED resident's state ([`AutoStopState::resident`]).
     resident: bool,
-    /// The resident's own stops by `(account, id)`: the symbol and side each was placed on, and
-    /// when it was remembered.
-    scoped: BTreeMap<(String, String), (String, PositionSide, f64)>,
+    /// The resident's own stops by `(account, id)`: the symbol and side each was placed on, when
+    /// it was remembered, and when it was last seen resting (what the cap keeps the newest of).
+    scoped: BTreeMap<(String, String), (String, PositionSide, f64, f64)>,
 }
 
 /// One of a resident's own stops, as [`AutoStopState::scoped_own_stops`] reads it back.
@@ -494,7 +494,7 @@ impl AutoStopState {
         if self.resident {
             self.scoped.insert(
                 (account.to_owned(), id.to_owned()),
-                (symbol.to_owned(), side, now),
+                (symbol.to_owned(), side, now, now),
             );
             // as many as the record keeps: an older id falls back to the account-wide record
             loop {
@@ -503,7 +503,7 @@ impl AutoStopState {
                     break;
                 }
                 let oldest = mine()
-                    .min_by(|(_, a), (_, b)| a.2.total_cmp(&b.2))
+                    .min_by(|(_, a), (_, b)| a.3.total_cmp(&b.3))
                     .map(|(key, _)| key.clone());
                 if let Some(key) = oldest {
                     self.scoped.remove(&key);
@@ -521,7 +521,7 @@ impl AutoStopState {
         self.scoped
             .iter()
             .filter(move |((on, _), _)| on == account)
-            .map(|((_, id), (symbol, side, at))| ScopedStop {
+            .map(|((_, id), (symbol, side, at, _))| ScopedStop {
                 id: id.clone(),
                 symbol: symbol.clone(),
                 side: *side,
@@ -548,6 +548,12 @@ impl AutoStopState {
 
     /// TS: keepOwnAutoStopsRecorded. Own stops still resting stay among the newest recorded ids.
     pub fn keep_own_auto_stops_recorded(&mut self, account: &str, stops: &[Rc<Order>], now: f64) {
+        // Rust only (#4464 review A6): a resident stop still resting stays among the newest scoped
+        for stop in stops {
+            if let Some(scope) = self.scoped.get_mut(&(account.to_owned(), stop.id.clone())) {
+                scope.3 = now;
+            }
+        }
         let Some(times) = self.owned.ids.as_ref().and_then(|ids| ids.get(account)) else {
             return;
         };
@@ -616,7 +622,7 @@ impl AutoStopState {
     /// id remembered on another symbol or side records nothing of `order` (TEAL-871).
     fn recorded_ownership(&self, account: &str, order: &Order) -> Option<bool> {
         let id = order.id.as_str();
-        if let Some((symbol, side, _)) = self.scoped.get(&(account.to_owned(), id.to_owned()))
+        if let Some((symbol, side, ..)) = self.scoped.get(&(account.to_owned(), id.to_owned()))
             && (order.symbol != *symbol || stop_guards_side(order) != *side)
         {
             return None;

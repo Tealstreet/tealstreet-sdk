@@ -848,12 +848,13 @@ impl Resident {
             None => {
                 // TEAL-871: an account rebuilt on this box keeps its predecessor's confirmed stops
                 let mut policy = Policy::of(delivery);
+                // at the time each was confirmed: a trader's later disown still wins (review A1)
                 for stop in self.held().confirmed() {
-                    policy.state.remember_own_auto_stop_on(
+                    policy.state.remember_restored_auto_stop(
                         &stop.id,
                         &self.account,
-                        &stop.symbol,
-                        stop.side,
+                        (&stop.symbol, stop.side),
+                        stop.at,
                         stop.at,
                     );
                 }
@@ -1017,13 +1018,16 @@ impl Resident {
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
-        if let Some(policy) = self.policy.as_mut() {
+        if let Some(mut policy) = self.policy.take() {
             settle_shown(
                 &self.unresolved,
                 &self.port.store(),
                 &self.account,
                 &mut policy.state,
             );
+            // also when not the writer: a predecessor not yet disposed may end a shared hold
+            self.keep_confirmed(&policy.state);
+            self.policy = Some(policy);
         }
         let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
         self.warned.retain(|key| held.contains(key));
@@ -1091,15 +1095,11 @@ impl Resident {
                     .map(|order| order.id.as_str())
                     .collect()
             });
-        let confirmed: Vec<ScopedStop> = state
-            .scoped_own_stops(&self.account)
-            .filter(|stop| {
-                listed
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(stop.id.as_str()))
-            })
-            .collect();
-        self.held().keep_confirmed(confirmed);
+        self.held().keep_confirmed(
+            state.scoped_own_stops(&self.account),
+            listed.as_ref(),
+            executor::now_ms(),
+        );
     }
 
     /// Sends live holders the holds record when it changed since they last heard it, for the

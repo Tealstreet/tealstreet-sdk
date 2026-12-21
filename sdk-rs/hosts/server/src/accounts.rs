@@ -3654,16 +3654,18 @@ impl Registry {
     }
 
     /// The held placements of `(user, registry_name)`'s resident Auto SL, shared by every
-    /// account built for it on this box. An entry lives while a hold does: one with none left
-    /// is dropped when the next account for it is built.
+    /// account built for it on this box. An entry lives while a hold does, or its resident's
+    /// confirmed stops (TEAL-871) for a retention period: an idle one is dropped when the next
+    /// account is built.
     pub(crate) fn resident_holds(
         &self,
         user: &str,
         registry_name: &str,
     ) -> crate::resident_auto_stop::Holds {
         let mut holds = self.resident_holds.lock().unwrap();
+        let now = safe_cex_algos::executor::now_ms();
         holds.retain(|_, held| {
-            Arc::strong_count(held) > 1 || !held.lock().is_ok_and(|held| held.is_empty())
+            Arc::strong_count(held) > 1 || !held.lock().is_ok_and(|held| held.idle(now))
         });
         holds
             .entry((user.to_owned(), registry_name.to_owned()))

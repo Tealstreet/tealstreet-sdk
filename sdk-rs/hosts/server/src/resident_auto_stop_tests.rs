@@ -3356,12 +3356,16 @@ async fn a_stop_replaced_by_its_amend_stays_the_residents_own() {
 
 /// Keeps `id` as a confirmed stop of the fixture's symbol on `holds`, as a resident does.
 pub(crate) fn confirm(holds: &Holds, id: &str) {
-    holds.lock().unwrap().keep_confirmed(vec![ScopedStop {
+    let stop = ScopedStop {
         id: id.to_owned(),
         symbol: SYMBOL.to_owned(),
         side: PositionSide::Long,
-        at: 1.0,
-    }]);
+        at: executor::now_ms(),
+    };
+    holds
+        .lock()
+        .unwrap()
+        .keep_confirmed([stop], None, executor::now_ms());
 }
 
 /// The fixture's resident with its own stop `auto-1` confirmed at 1,001,000 ms on `holds`, as a
