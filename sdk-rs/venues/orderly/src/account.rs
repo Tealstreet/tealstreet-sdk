@@ -112,12 +112,18 @@ fn validate_execution_numbers(r: &OrderRow<'_>) -> Result<(), String> {
 
 struct PreparedFill {
     total: Option<(String, Cursor)>,
-    fill: Option<(String, Fill, Cursor)>,
+    identity: FillIdentity,
+    delivery: Option<(Fill, Cursor)>,
 }
+struct FillIdentity {
+    primary: String,
+    alias: Option<String>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct StopFill {
     leaf_id: String,
-    execution_id: Option<String>,
+    execution_ids: [Option<String>; 2],
     group_id: String,
     symbol: Option<String>,
     side: Option<OrderSide>,
@@ -166,12 +172,10 @@ impl StopFill {
 
     fn merge(&mut self, incoming: Self) {
         self.consistent &= incoming.consistent && self.group_id == incoming.group_id;
-        if let Some(execution_id) = incoming.execution_id {
-            self.consistent &= self
-                .execution_id
-                .as_ref()
-                .is_none_or(|prior| *prior == execution_id);
-            self.execution_id.get_or_insert(execution_id);
+        for (known, incoming) in self.execution_ids.iter_mut().zip(incoming.execution_ids) {
+            if known.is_none() {
+                *known = incoming;
+            }
         }
         if let Some(symbol) = incoming.symbol {
             self.consistent &= self.symbol.as_ref().is_none_or(|prior| *prior == symbol);
@@ -1667,66 +1671,88 @@ impl Orderly {
         let total = prepared
             .observation()
             .map(|total| (order.id.clone(), total));
-        let Some(delivery) = prepared.delivery() else {
-            return Ok(PreparedFill { total, fill: None });
+        let [trade, matched] = Self::native_fill_ids(r, &order.id);
+        let identity = match (trade, matched) {
+            (Some(primary), alias) => FillIdentity { primary, alias },
+            (None, Some(primary)) => FillIdentity {
+                primary,
+                alias: None,
+            },
+            (None, None) => {
+                let filled = r
+                    .total_executed_quantity
+                    .or(r.executed)
+                    .map_or(0.0, |n| n.0);
+                FillIdentity {
+                    primary: format!("cumulative:{}:{}", order.id, filled),
+                    alias: None,
+                }
+            }
         };
-        let event = Self::native_fill_id(r, &order.id).unwrap_or_else(|| {
-            let filled = r
-                .total_executed_quantity
-                .or(r.executed)
-                .map_or(0.0, |n| n.0);
-            format!("cumulative:{}:{}", order.id, filled)
-        });
         Ok(PreparedFill {
             total,
-            fill: Some((
-                event,
-                Fill {
-                    id: None,
-                    order_id: order.id.clone(),
-                    symbol: order.symbol.clone(),
-                    side: order.side,
-                    price: delivery.price(),
-                    amount: delivery.amount(),
-                },
-                delivery.next(),
-            )),
+            identity,
+            delivery: prepared.delivery().map(|delivery| {
+                (
+                    Fill {
+                        id: None,
+                        order_id: order.id.clone(),
+                        symbol: order.symbol.clone(),
+                        side: order.side,
+                        price: delivery.price(),
+                        amount: delivery.amount(),
+                    },
+                    delivery.next(),
+                )
+            }),
         })
     }
 
-    fn native_fill_id(row: &OrderRow<'_>, order: &str) -> Option<String> {
-        if !matches!(row.trade_id.0.as_str(), "" | "0") {
-            Some(format!("trade:{order}:{}", row.trade_id.0))
-        } else if !matches!(row.match_id.0.as_str(), "" | "0") {
-            Some(format!("match:{order}:{}", row.match_id.0))
-        } else {
-            None
-        }
+    fn native_fill_ids(row: &OrderRow<'_>, order: &str) -> [Option<String>; 2] {
+        let key =
+            |kind, id: &str| (!matches!(id, "" | "0")).then(|| format!("{kind}:{order}:{id}"));
+        [key("trade", &row.trade_id.0), key("match", &row.match_id.0)]
     }
 
     fn commit_fill(&mut self, cx: &mut Cx<'_, Pending>, order: &Order, prepared: PreparedFill) {
         if let Some((id, total)) = prepared.total {
             self.account.totals.insert(id, total);
         }
-        let Some((event, fill, next)) = prepared.fill else {
-            return;
-        };
-        if !self.account.executions.insert(event.clone()) {
-            return;
-        }
+        let identity = prepared.identity;
         #[cfg(not(target_arch = "wasm32"))]
         let position_observed = self.account.stop_fills.iter().any(|stop| {
-            stop.execution_id.as_ref() == Some(&event)
-                || (event.starts_with("cumulative:") && stop.leaf_id == order.id)
+            stop.execution_ids
+                .iter()
+                .flatten()
+                .any(|id| *id == identity.primary || identity.alias.as_ref() == Some(id))
+                || (identity.primary.starts_with("cumulative:") && stop.leaf_id == order.id)
         });
         #[cfg(target_arch = "wasm32")]
         let position_observed = false;
-        self.account.execution_order.push_back(event);
-        if self.account.execution_order.len() > 4096 {
+        let keys = [Some(identity.primary), identity.alias];
+        let duplicate = keys
+            .iter()
+            .flatten()
+            .any(|key| self.account.executions.contains(key));
+        if !duplicate && prepared.delivery.is_none() {
+            return;
+        }
+        for key in keys.into_iter().flatten() {
+            if self.account.executions.insert(key.clone()) {
+                self.account.execution_order.push_back(key);
+            }
+        }
+        while self.account.execution_order.len() > 4096 {
             self.account
                 .executions
                 .remove(&self.account.execution_order.pop_front().unwrap());
         }
+        if duplicate {
+            return;
+        }
+        let Some((fill, next)) = prepared.delivery else {
+            return;
+        };
         if !position_observed {
             self.account.positions_revision += 1;
         }
@@ -1785,7 +1811,7 @@ impl Orderly {
         let cumulative = r.total_executed_quantity.map(|value| value.0);
         let mut proof = StopFill {
             leaf_id: leaf.into(),
-            execution_id: Self::native_fill_id(r, leaf),
+            execution_ids: Self::native_fill_ids(r, leaf),
             group_id: group.into(),
             symbol,
             side,
@@ -1821,10 +1847,11 @@ impl Orderly {
         if let Some(prior) = fills.iter_mut().find(|prior| prior.leaf_id == fill.leaf_id) {
             prior.merge(fill);
         } else {
-            if fill
-                .execution_id
-                .as_ref()
-                .is_none_or(|id| !self.account.executions.contains(id))
+            if !fill
+                .execution_ids
+                .iter()
+                .flatten()
+                .any(|id| self.account.executions.contains(id))
             {
                 self.account.positions_revision += 1;
             }

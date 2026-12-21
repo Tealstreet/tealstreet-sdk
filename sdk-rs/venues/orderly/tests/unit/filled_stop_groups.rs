@@ -99,12 +99,17 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
 
 #[test]
 fn orderly_stop_fill_requires_consistent_terminal_evidence() {
-    use Step::{Ack, CachedPartial, Check, Fill, Poll, Position, Snapshot, Unkeyed};
+    use Step::{
+        Ack, CachedPartial, Check, Fill, MatchAndTrade, MatchOnly, Poll, Position, Snapshot,
+        Unkeyed,
+    };
     #[derive(Clone, Copy)]
     enum Step {
         Ack,
         Fill(u64, &'static str),
         Unkeyed(u64, &'static str),
+        MatchOnly(u64, &'static str),
+        MatchAndTrade(u64, &'static str),
         CachedPartial,
         Poll,
         Snapshot(u64),
@@ -114,6 +119,7 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
 
     let sparse = r#""#;
     let mapped = r#","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000"#;
+    let mapped_cumulative = r#","triggerPrice":49000,"quantity":1,"totalExecutedQuantity":1,"averageExecutedPrice":49000"#;
     let partial = r#","quantity":1,"totalExecutedQuantity":0.25,"averageExecutedPrice":49000"#;
     let mapped_partial = r#","triggerPrice":49000,"quantity":1,"totalExecutedQuantity":0.25,"averageExecutedPrice":49000"#;
     let inconsistent_aliases = r#","quantity":1,"totalExecutedQuantity":1,"executed":0.25"#;
@@ -165,6 +171,32 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
                 Fill(3100, mapped),
                 Snapshot(3200),
                 Position(3400, 2),
+            ],
+            true,
+            1,
+        ),
+        (
+            "a replay can add a trade ID to the same match during the poll",
+            &[
+                Ack,
+                MatchOnly(0, sparse),
+                Poll,
+                MatchAndTrade(3100, mapped),
+                Snapshot(3200),
+                Position(3400, 2),
+            ],
+            true,
+            1,
+        ),
+        (
+            "either native ID deduplicates public delivery",
+            &[
+                Ack,
+                Position(3200, 0),
+                Position(3400, 2),
+                MatchOnly(0, mapped_cumulative),
+                MatchAndTrade(3100, mapped_cumulative),
+                Fill(3100, mapped),
             ],
             true,
             1,
@@ -435,11 +467,15 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
                         }
                     }
                 }
-                Fill(at, details) | Unkeyed(at, details) => {
-                    let identity = if matches!(step, Fill(..)) {
-                        r#","tradeId":700"#
-                    } else {
-                        ""
+                Fill(at, details)
+                | Unkeyed(at, details)
+                | MatchOnly(at, details)
+                | MatchAndTrade(at, details) => {
+                    let identity = match step {
+                        Fill(..) => r#","tradeId":700"#,
+                        MatchOnly(..) => r#","match_id":701"#,
+                        MatchAndTrade(..) => r#","tradeId":700,"match_id":701"#,
+                        _ => "",
                     };
                     let time = if at == 0 {
                         String::new()
