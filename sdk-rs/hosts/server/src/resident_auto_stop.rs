@@ -1406,6 +1406,16 @@ impl Resident {
             }
             _ => None,
         };
+        // an amend the venue performs as cancel and re-place answers with the replacement's id
+        let amended = match &action {
+            Action::Amend { order, .. } => Some((
+                side_key(&order.symbol, engine_side(order.side)),
+                order.symbol.clone(),
+                engine_side(order.side),
+                order.id.clone(),
+            )),
+            _ => None,
+        };
         let capabilities = self.port.capabilities();
         let id = self.port.next_command_id();
         let (kind, command) = match action {
@@ -1508,6 +1518,7 @@ impl Resident {
         };
         let venue = self.port.store().venue.clone();
         let mut placed_ids: Option<BTreeSet<String>> = None;
+        let mut replaced: Vec<String> = Vec::new();
         // a tagged placement cut short is still found by its tag
         let tagged = placement.as_ref().is_some_and(|(.., tag)| tag.is_some());
         let mut unanswered =
@@ -1542,7 +1553,10 @@ impl Resident {
                     may_have_taken_effect: true,
                 },
             },
-            Ok(_) => SendResult::Done { ids: Vec::new() },
+            Ok(reply) => {
+                replaced = serde_json::from_str::<Vec<String>>(&reply).unwrap_or_default();
+                SendResult::Done { ids: Vec::new() }
+            }
             Err(error) => {
                 placed_ids = error
                     .partial
@@ -1578,6 +1592,20 @@ impl Resident {
         } else if uncertain {
             // an amend or cancel that may be in effect keeps its holds until the store shows it
             report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED);
+        } else if let Some((key, symbol, side, target)) = amended
+            && let ids = replaced
+                .into_iter()
+                .filter(|id| *id != target)
+                .collect::<BTreeSet<String>>()
+            && !ids.is_empty()
+        {
+            // #4464 review B1: the venue replaced the stop (a Bitget UTA whole stop): the new
+            // order is the resident's, held as a placement until the store shows it
+            let now = executor::now_ms();
+            for id in &ids {
+                state.remember_own_auto_stop_on(id, &self.account, &symbol, guarded(side), now);
+            }
+            self.hold(key, Unresolved::new(&symbol, side, ids));
         } else {
             // answered, or proven to have taken no effect: nothing of it is pending
             let (mut held, now) = (self.held(), executor::now_ms());
