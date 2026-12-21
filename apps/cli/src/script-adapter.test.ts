@@ -1,10 +1,12 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CLIPlatformAdapter, CLISession } from '@tealstreet/cli-core';
 import type { CoreAdapter } from '@tealstreet/script-api-core';
 import type { OrderBook } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
 
 import { OEMS_READ_METHODS, OEMS_WRITE_METHODS } from '@tealstreet/oems-core';
+import { setCliEnforcedRiskHost } from '@tealstreet/cli-core';
 
 import type { ExchangeManager } from './exchange-manager';
 import { createStandaloneCoreAdapter } from './script-adapter';
@@ -214,5 +216,86 @@ describe('createStandaloneCoreAdapter', () => {
 
     cache.disposeAll();
     expect(unsubscribeSecond).toHaveBeenCalledTimes(1);
+  });
+});
+
+// review of #4355 at 3e082e92 (Claude F1): a script's size-less stop hands Auto SL's Full slot over at its send,
+// whatever its admission answered
+describe("a script's trader Full stop under Auto SL (TEAL-645, TEAL-751)", () => {
+  const market = {
+    id: 'BTCUSDT',
+    symbol: 'BTCUSDT',
+    base: 'BTC',
+    quote: 'USDT',
+    active: true,
+    reduceOnlyMarket: true,
+    precision: { amount: 0.001, price: 0.1 },
+    limits: { amount: { min: 0.001, max: 1_000 }, leverage: { min: 1, max: 100 } },
+    contractSize: 1,
+    isInverse: false,
+  };
+  const fullStop = {
+    symbol: 'BTCUSDT',
+    side: OrderSide.Sell,
+    type: OrderType.StopLoss,
+    amount: 0,
+    reduceOnly: true,
+    price: 59_000,
+    triggerPrice: 59_000,
+  };
+  /** `refused`: what the hand-off answers while an own bracket rests under the slot (none: it takes `auto-1`). */
+  const withAutoStop = (refused?: string) => {
+    const takeFullSlot = vi.fn(() => (refused ? { refused } : { taken: ['auto-1'] }));
+    const placeOrder = vi.fn(async () => ['stop-1']);
+    const placeOrders = vi.fn(async (orders: unknown[]) => orders.map((_, i) => `id-${i}`));
+    const exchange = {
+      name: 'bybit',
+      emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
+      store: {
+        markets: [market],
+        tickers: [{ symbol: 'BTCUSDT', last: 60_000, bid: 59_999, ask: 60_001, mark: 60_000 }],
+        positions: [{ symbol: 'BTCUSDT', side: 'long', contracts: 1, notional: 60_000, entryPrice: 60_000 }],
+        orders: [],
+        loaded: { positions: true },
+      },
+      placeOrder,
+      placeOrders,
+    };
+    setCliEnforcedRiskHost({
+      // the mode is on and no engine is loaded: every opening refuses, closes still go (R3)
+      readSettings: () => ({ status: 'known', settings: { enabled: true }, plannedStops: {} }),
+      accountOf: () => 'acct',
+      report: vi.fn(),
+      autoStop: {
+        active: () => false,
+        tightenThenAdmit: vi.fn(),
+        takeFullSlot: takeFullSlot as never,
+        // as the REPL's driver: the same refusal, asked without taking the slot
+        fullSlotRefusal: () => refused,
+        restoreFullSlot: vi.fn(),
+      },
+    });
+    const session: CLISession = { currentExchange: null, currentAccountName: 'acct', currentSymbol: 'BTCUSDT' };
+    const adapter = createStandaloneCoreAdapter(
+      { getExchange: () => exchange, getActiveAccountNames: () => ['acct'] } as unknown as ExchangeManager,
+      session,
+      buildPlatformAdapter(),
+    );
+    return { adapter, placeOrder, placeOrders, takeFullSlot };
+  };
+  afterEach(() => setCliEnforcedRiskHost(undefined));
+
+  it('is refused, not reported accepted, where the hand-off refuses it', async () => {
+    const { adapter, placeOrder } = withAutoStop('Not sent. A resting order carries its stop.');
+    await expect(adapter.placeOrder(fullStop as never, 'acct')).rejects.toThrow('A resting order carries its stop');
+    expect(placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('takes the slot when it goes beside an opening the gate refuses', async () => {
+    const { adapter, placeOrders, takeFullSlot } = withAutoStop();
+    const entry = { symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 };
+    await Promise.resolve(adapter.placeOrders([fullStop, entry] as never, 'acct')).catch(() => undefined);
+    expect(placeOrders).toHaveBeenCalledTimes(1);
+    expect(takeFullSlot).toHaveBeenCalledTimes(1);
   });
 });
