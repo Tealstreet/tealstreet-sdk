@@ -310,7 +310,7 @@ impl World {
         let resident = &mut self.resident;
         settle_shown(
             &resident.unresolved,
-            &resident.port.store(),
+            resident.reconcilable_holds(),
             &resident.account,
             &mut resident.policy.as_mut().unwrap().state,
         );
@@ -2274,6 +2274,47 @@ async fn an_aged_restored_hold_waits_for_native_coverage_before_publishing_relea
     restarted.resident.round(false).await;
     assert!(restarted.resident.held().is_empty());
     assert_eq!(restarted.owned_frames().len(), 2);
+    set_current(previous);
+}
+
+#[tokio::test]
+async fn a_hold_aging_during_confirmation_waits_for_the_next_order_view() {
+    use safe_cex_algos::executor::set_current;
+    let now = 1_000_000.0;
+    let clock = Rc::new(Clock(Cell::new(now)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.held.set(true);
+    world.resident.deliver(&delivery(1, true));
+    let side = engine::OrderSide::Sell;
+    let ready = side_key(SYMBOL, side);
+    let younger = side_key("ETHUSDT", side);
+    let deadline = now - WRITE_ANSWER.as_millis() as f64;
+    world.resident.hold(
+        ready.clone(),
+        Unresolved::restored(SYMBOL, side, BTreeSet::new(), deadline),
+    );
+    world.resident.hold(
+        younger.clone(),
+        Unresolved::restored("ETHUSDT", side, BTreeSet::new(), deadline + 1.0),
+    );
+    let resume_clock = clock.clone();
+    world.resident.check_order_view = Box::new(move || {
+        let resume_clock = resume_clock.clone();
+        Box::pin(async move {
+            resume_clock.0.set(now + 1.0);
+            true
+        })
+    });
+    world.resident.round(false).await;
+    assert!(!world.resident.held().contains_key(&ready));
+    assert!(
+        world.resident.held().contains_key(&younger),
+        "the native read predates this hold's answer deadline"
+    );
+    world.resident.check_order_view = Box::new(|| Box::pin(async { true }));
+    world.resident.round(false).await;
+    assert!(world.resident.held().is_empty());
     set_current(previous);
 }
 

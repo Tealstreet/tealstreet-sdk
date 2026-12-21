@@ -384,6 +384,7 @@ pub(crate) struct Resident {
 /// orders. With no ids nothing correlates a later row to it, so it holds that side for the
 /// client; the caller-id tag is what lets it end sooner. A rebuilt account on this box keeps it,
 /// and a restart or move restores it from the ownership record (`restored`).
+#[derive(Clone, PartialEq)]
 pub struct Unresolved {
     symbol: String,
     side: engine::OrderSide,
@@ -402,6 +403,12 @@ enum Reconciled {
     /// Ended: a row of it closed or cancelled, or one of its ids filled, no row of it is live
     /// and the position it guarded is flat. A partial fill of a stop not yet shown stays held.
     Ended,
+}
+
+struct ReconciledHold {
+    key: String,
+    placement: Unresolved,
+    outcome: Reconciled,
 }
 
 impl Unresolved {
@@ -533,17 +540,26 @@ fn current_orders(store: &AlgoStore) -> bool {
 /// Drops the holds an authoritative read of the orders reconciles: a resting one hands its ids to
 /// `state` as the resident's own first, so a successor that inherited the hold moves that stop
 /// rather than placing a second; an ended one leaves nothing live on its side.
-fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut AutoStopState) {
+fn settle_shown(
+    holds: &Holds,
+    reconciled: Vec<ReconciledHold>,
+    account: &str,
+    state: &mut AutoStopState,
+) {
     let mut held = holds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if held.is_empty() {
-        return;
-    }
     let now = executor::now_ms();
-    held.retain(now, |placement| match placement.reconciled(store) {
-        None => !placement.restored_gone(store, now),
-        Some(Reconciled::Resting(shown)) => {
+    for ReconciledHold {
+        key,
+        placement,
+        outcome,
+    } in reconciled
+    {
+        if held.get(&key) != Some(&placement) {
+            continue;
+        }
+        if let Reconciled::Resting(shown) = outcome {
             for id in placement.ids.iter().chain(&shown) {
                 match placement.restored {
                     // a record can be old enough for the trader to have taken the slot since
@@ -551,10 +567,9 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
                     None => state.remember_own_auto_stop(id, account, now),
                 }
             }
-            false
         }
-        Some(Reconciled::Ended) => false,
-    });
+        held.release(&key, now);
+    }
 }
 
 /// Reports a held placement with no id to correlate (`unresolved_report`).
@@ -848,24 +863,47 @@ impl Resident {
         }
     }
 
+    /// Only decisions supported before the native read may use its confirmation.
+    fn reconcilable_holds(&self) -> Vec<ReconciledHold> {
+        let store = self.port.store();
+        if !current_orders(&store) {
+            return Vec::new();
+        }
+        let now = executor::now_ms();
+        self.held()
+            .iter()
+            .filter_map(|(key, placement)| {
+                let outcome = placement.reconciled(&store).or_else(|| {
+                    placement
+                        .restored_gone(&store, now)
+                        .then_some(Reconciled::Ended)
+                })?;
+                Some(ReconciledHold {
+                    key: key.clone(),
+                    placement: placement.clone(),
+                    outcome,
+                })
+            })
+            .collect()
+    }
+
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
-        let may_settle_holds = self.policy.is_some() && {
-            let store = self.port.store();
-            let now = executor::now_ms();
-            current_orders(&store)
-                && self.held().values().any(|placement| {
-                    placement.reconciled(&store).is_some() || placement.restored_gone(&store, now)
-                })
+        let reconciled = if self.policy.is_some() {
+            self.reconcilable_holds()
+        } else {
+            Vec::new()
         };
-        let order_view_confirmed = !may_settle_holds || (self.check_order_view)().await;
+        let order_view_confirmed = reconciled.is_empty() || (self.check_order_view)().await;
         if !order_view_confirmed {
             self.waiting_for_orders = true;
-        } else if may_settle_holds && let Some(policy) = self.policy.as_mut() {
+        } else if !reconciled.is_empty()
+            && let Some(policy) = self.policy.as_mut()
+        {
             settle_shown(
                 &self.unresolved,
-                &self.port.store(),
+                reconciled,
                 &self.account,
                 &mut policy.state,
             );

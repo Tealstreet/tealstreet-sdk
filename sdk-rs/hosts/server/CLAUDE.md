@@ -6,7 +6,7 @@ freshness wakes a waiting resident even when the orders table has identical rows
 Native admission checks the resident's projected order revision and live freshness in the
 same actor turn as dispatch. When freshness drops during an await, the resident records the
 write's outcome and stops planning until the next covering frame.
-A matching native order read confirms the projection before it can release a stop hold.
+A matching native order read confirms each hold that was ready to release before that read.
 
 Read the repository root `AGENTS.md` and this directory's `DESIGN.md` before
 changing server behavior. Validate scoped Rust changes with
