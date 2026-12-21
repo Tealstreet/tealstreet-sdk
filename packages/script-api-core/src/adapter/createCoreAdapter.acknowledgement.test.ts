@@ -763,6 +763,18 @@ describe('acknowledged program dispatch', () => {
     ]);
   });
 
+  // review of #4355 at 19d7d6a2: a fraction of a lot is not noise, and is never rounded up
+  it('withholds an opening whose split part is off the lot rather than rounding it up', async () => {
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => () => {}, beforeSend: async () => {} });
+    f.host.classifyExposure = () => ({ reducingSize: 0.35, openingSize: 1.65, openingSide: 'long', unknown: false });
+    const result = await f.adapter.placeOrders([limit(2)], 'main');
+    expect(result.results?.[0].parts.map((p) => [p.kind, p.outcome])).toEqual([
+      ['closing', 'accepted'],
+      ['opening', 'notSent'],
+    ]);
+  });
+
   it('retains an accepted receipt and settles once if its reservation publication throws', async () => {
     const settle = vi.fn(() => {
       throw new Error('Ledger publication failed');

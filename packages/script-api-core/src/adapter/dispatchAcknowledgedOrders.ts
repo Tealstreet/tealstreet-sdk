@@ -52,9 +52,6 @@ const messageOf = (error: unknown): string => {
   }
 };
 const notSent = (message: string) => Object.assign(new Error(message), { outcome: 'notSent' as const });
-/** Two sizes equal but for float noise. */
-const sameSize = (a: number, b: number): boolean => Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b));
-
 const isClosing = (order: PlaceOrderOpts): boolean =>
   order?.reduceOnly === true || order?.close === true || (order?.amount === 0 && isStopLikeOrderType(order?.type));
 
@@ -106,27 +103,30 @@ export const dispatchAcknowledgedOrders = async ({
   let sharedAcknowledgement: Promise<void | readonly (HostAdmittedOpening | undefined)[]> | undefined;
 
   /**
-   * An admitted opening keeps its identity, never grows past its part, and is already rounded. Sizes are compared
-   * as the venue sees them, rounded to the lot: a split part (`0.1 - 0.07`, or a large close subtracted from its
-   * order) and a host's lot arithmetic (`3 * 0.1`) differ from the lot only in the last bits, and refusing over that
-   * would withhold an opening whose close already went, while one more lot is still an increase.
+   * An admitted opening keeps its identity, never grows past its part or what the host admitted, and is already
+   * rounded. Float noise is measured against the original order (`scale`): a split part (`0.1 - 0.07`, or a large
+   * close subtracted from its order) and a host's lot arithmetic (`3 * 0.1`) miss the lot only in the last bits of
+   * that size, and refusing over that would withhold an opening whose close already went; a fraction of a lot is not
+   * noise, and is never rounded up.
    */
   const checkAdmitted = (admitted: PlaceOrderOpts, part: Part): PlaceOrderOpts => {
+    const scale = Math.abs(orders[part.index]?.amount ?? 0);
+    const noise = (a: number, b: number) => Math.abs(a - b) <= 1e-12 * Math.max(Math.abs(a), Math.abs(b), scale);
     if (
       admitted.symbol !== part.order.symbol ||
       admitted.side !== part.order.side ||
       admitted.type !== part.order.type ||
       admitted.reduceOnly ||
-      admitted.close
+      admitted.close ||
+      (admitted.amount > part.order.amount && !noise(admitted.amount, part.order.amount))
     ) {
       throw notSent('Opening admission changed the order identity or increased its size');
     }
     const order = prepare(admitted);
-    const partLots = prepare({ ...admitted, amount: part.order.amount }).amount;
-    if (order.amount > partLots) throw notSent('Opening admission changed the order identity or increased its size');
+    if (order.amount > admitted.amount && !noise(order.amount, admitted.amount))
+      throw notSent('Opening admission increased the order size');
     if (
-      // a host answers whole lots: one that answered its unrounded part is the part, rounded here
-      (!sameSize(order.amount, admitted.amount) && admitted.amount !== part.order.amount) ||
+      !noise(order.amount, admitted.amount) ||
       ['price', 'triggerPrice', 'stopLoss', 'takeProfit'].some(
         (field) => order[field as keyof PlaceOrderOpts] !== admitted[field as keyof PlaceOrderOpts],
       )

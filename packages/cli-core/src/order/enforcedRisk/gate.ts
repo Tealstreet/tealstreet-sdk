@@ -624,6 +624,7 @@ const noteOwnEntry = (
   pending: PendingSend,
   result: { ids?: readonly string[]; error?: unknown },
   ownIds: readonly string[] | undefined,
+  placed: readonly string[],
 ) => {
   const { account, ownEntry } = pending;
   const autoStop = cliEnforcedRiskHost()?.autoStop;
@@ -631,7 +632,7 @@ const noteOwnEntry = (
   const ids = result.error === undefined ? (ownIds ?? []) : [];
   autoStop.noteOwnEntry(pending.exchange, account, {
     ...ownEntry,
-    entryIds: [...ids, ...placedEntryIds(result.error)],
+    entryIds: [...ids, ...placed],
     mayBePlaced: result.error === undefined || mayHaveTakenEffect(result.error),
   });
 };
@@ -648,12 +649,14 @@ const settle = (
 ) => {
   const { account } = pending;
   if (!account) return;
-  noteOwnEntry(pending, result, ownIds);
+  // a failed batch's journal names entries of every order in it: none of them is known to be this one's
+  const placed = batch ? [] : placedEntryIds(result.error);
+  noteOwnEntry(pending, result, ownIds, placed);
   for (const sendId of pending.sendIds) {
     if (result.error !== undefined) {
       // a refusal that placed part of the order still holds what it placed
       if (!mayHaveTakenEffect(result.error)) releaseCliSend(account, sendId);
-      else unansweredCliSend(account, sendId, placedEntryIds(result.error));
+      else unansweredCliSend(account, sendId, placed);
     } else if (ownIds && ownIds.length > 0) answerCliSend(account, sendId, ownIds);
     // a batch answer that cannot be mapped to its orders: each waits for a venue read
     else unansweredCliSend(account, sendId);

@@ -546,13 +546,25 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         frozenChanges.delete(key);
         continue;
       }
+      // a newer read shows another device moved the side: the read decides, and no admission prices over it
+      if (!change.sent && change.ackedUntilSeq === undefined && movedSince(change, stored)) {
+        frozenChanges.delete(key);
+        continue;
+      }
       setFrozenSide(merged, change.account, change.symbol, change.side, change.record);
     }
     return merged;
   };
 
   /** Records the sides a run changed, comparing the core's record before and after it. */
-  const captureFrozen = (before: unknown, after: unknown, grant: number | 'send', entry?: Tracked) => {
+  /** `beforeSeq`: the installed read the run's `before` was taken over, the read a change is checked against. */
+  const captureFrozen = (
+    before: unknown,
+    beforeSeq: number,
+    after: unknown,
+    grant: number | 'send',
+    entry?: Tracked,
+  ) => {
     const changed = frozenChange(before, after);
     if (!changed) return;
     for (const [account, symbols] of Object.entries(changed)) {
@@ -577,7 +589,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
             side,
             record,
             changedFrom,
-            readSeq: env.settingsReadSeq(),
+            readSeq: beforeSeq,
             fromStore,
             grant,
             ...(entry ? { entry } : {}),
@@ -616,13 +628,15 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
   };
 
-  const movedSince = (change: FrozenSideChange): boolean => {
+  const movedSince = (change: FrozenSideChange, installed?: unknown): boolean => {
     if (!change.fromStore || env.settingsReadSeq() <= change.readSeq) return false;
-    let stored: unknown;
-    try {
-      stored = env.readSettings()?.frozen;
-    } catch {
-      return false;
+    let stored = installed;
+    if (installed === undefined) {
+      try {
+        stored = env.readSettings()?.frozen;
+      } catch {
+        return false;
+      }
     }
     return (
       canonical(sideOf(stored, change.account, change.symbol, change.side) ?? null) !==
@@ -678,8 +692,19 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         typeof outcome === 'object' ? outcome.conflicts.map(([a, sym, side]) => frozenKey(a, sym, side)) : [],
       );
       for (const [key, change] of batch) {
-        // a newer change to the side replaced this one while it was out: that one is sent next
-        if (frozenChanges.get(key) !== change) continue;
+        // a newer change to the side replaced this one while it was out: that one is sent next. Built on this write,
+        // it starts from what this write started from once this write failed
+        const newer = frozenChanges.get(key);
+        if (newer !== change) {
+          if (newer && outcome === 'failed' && !newer.sent && newer.ackedUntilSeq === undefined && !newer.fromStore)
+            frozenChanges.set(key, {
+              ...newer,
+              changedFrom: change.changedFrom,
+              readSeq: change.readSeq,
+              fromStore: change.fromStore,
+            });
+          continue;
+        }
         if (outcome === 'failed') change.sent = false;
         // another device changed the side since, or the server will never take it: the read decides
         else if (outcome === 'refused' || conflicted.has(key)) frozenChanges.delete(key);
@@ -1049,6 +1074,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     entry.grantReadSeq = undefined;
     const grant = entry.grants;
     const frozenBefore = core.frozen();
+    const frozenBeforeSeq = env.settingsReadSeq();
     const excludedBefore = core.excluded();
     let first: AutoStopStep;
     try {
@@ -1073,7 +1099,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     // under the grant this round started with only: a later holder's freeze is never overwritten by this one's, and a
     // round whose account instance was replaced while it ran captures nothing for the replacement
     if (core && tracked.get(name) === entry) {
-      captureFrozen(frozenBefore, core.frozen(), grant, entry);
+      captureFrozen(frozenBefore, frozenBeforeSeq, core.frozen(), grant, entry);
       captureForgottenExclusions(excludedBefore, core.excluded(), read.revision);
     }
     if (core) captureOwned();
@@ -1323,6 +1349,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       const read = autoStopOn();
       if (!read || !ensureCore(read, true)) return { applied: apply(turnedOff) };
       const frozenBefore = core!.frozen();
+      const frozenBeforeSeq = env.settingsReadSeq();
       const begin = inputOf();
       const firstStep = core!.beginTighten({
         account,
@@ -1339,7 +1366,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       // a side it froze is the sending device's to record, only on current settings and outside a takeover; otherwise
       // the next read puts the core back on the stored record
       if (core && env.settingsCurrent() && !takingOver()) {
-        captureFrozen(frozenBefore, core.frozen(), 'send');
+        captureFrozen(frozenBefore, frozenBeforeSeq, core.frozen(), 'send');
         flushFrozen();
       }
       // a stop the tighten placed is Auto SL's whatever the settings say: the record says so

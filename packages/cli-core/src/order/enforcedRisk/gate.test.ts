@@ -439,6 +439,26 @@ describe('settlement releases a reservation only on evidence', () => {
     expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['entry-1']);
   });
 
+  // review of #4355 at 19d7d6a2: a failed batch's journal names entries of every order in it
+  it('binds no entry of a failed batch to any one reservation', async () => {
+    admit = admitting(0.5);
+    const elements = [
+      { role: 'entry', status: 'placed', orderIds: ['entry-a'] },
+      { role: 'entry', status: 'placed', orderIds: ['entry-b'] },
+      { role: 'stopLoss', status: 'rejected' },
+    ];
+    const placeOrders = vi.fn(async () => {
+      throw Object.assign(new Error('stop leg failed'), { outcome: 'unknown', elements });
+    });
+    const exchange = { ...exchangeWith(), placeOrders } as ExchangeLike;
+    const rungs = [prepareCliOrder(exchange, marketBuy(1)), prepareCliOrder(exchange, marketBuy(1))];
+    await expect(exchange.placeOrders!(rungs)).rejects.toThrow('stop leg failed');
+    const answered = calls
+      .filter((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op === 'acknowledgeSend')
+      .map((c) => (c.input.op as { ack: { venueOrderIds?: string[] } }).ack.venueOrderIds);
+    expect(answered).toEqual([undefined, undefined]);
+  });
+
   it('releases every admitted script order when a later one refuses', () => {
     let n = 0;
     admit = (input) =>
