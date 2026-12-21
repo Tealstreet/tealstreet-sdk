@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::maintainer::{CorePricing, StoreView, plan_side};
-use super::messages::{RuntimeMessage, orders_stale};
+use super::messages::RuntimeMessage;
 use super::opening::{
     AutoStopRefusalReason, OpeningDecision, OpeningOptions, auto_stop_worded,
     decide_enforced_risk_opening,
@@ -203,10 +203,6 @@ pub struct OpeningRequest {
     /// The signed-in owner: a change forgets the session's memory, as the web's user change does.
     #[serde(default)]
     pub owner: Option<String>,
-    /// The venue's order stream is down where the store cannot show it (TS
-    /// businessOrderStreamDown: OKX's Business stream not initialized).
-    #[serde(default)]
-    pub order_stream_down: bool,
 }
 
 /// What [`decide_opening`] answers, tagged by `kind`.
@@ -220,8 +216,6 @@ pub struct OpeningRequest {
 pub enum OpeningAnswer {
     /// The store lists no such market yet.
     NoMarket,
-    /// The order list is not complete (TS openOpening's riskOrderListComplete): wait for it.
-    OrdersStale { message: RuntimeMessage },
     /// Auto SL refused the order before the gate saw it.
     Refuse {
         reason: AutoStopRefusalReason,
@@ -273,9 +267,6 @@ pub struct AutoStopRequest {
     /// As [`OpeningRequest::owner`].
     #[serde(default)]
     pub owner: Option<String>,
-    /// As [`OpeningRequest::order_stream_down`].
-    #[serde(default)]
-    pub order_stream_down: bool,
 }
 
 /// A stop row's terms while an amend of it may or may not have landed: the farthest trigger, the
@@ -434,15 +425,6 @@ fn with_host_rows<'a>(
     Cow::Owned(priced)
 }
 
-/// TS orderListStale: the store marked its order list stale, or the host saw its stream down.
-fn order_list_stale(store: &AlgoStore, stream_down: bool) -> bool {
-    stream_down
-        || store
-            .loaded
-            .as_ref()
-            .is_some_and(|loaded| loaded.orders_stale)
-}
-
 /// TS (web gate) takesReduceOnlyMarket: where the web sends a one-way flip's credited part
 /// reduce-only. The market's own flag can only narrow it, never widen it, until TEAL-477
 /// replaces the list on the web.
@@ -586,19 +568,6 @@ pub fn decide_opening(
     let account = request.account.as_str();
     let exchange = store.venue.as_str();
     let candidate = &request.candidate;
-    // TS openOpening: an order that may open waits for a complete order list
-    let opens = candidate.reduce_only != Some(true) && candidate.closes_position != Some(true);
-    let governed = matches!(
-        resolve_enforced_risk_account(&state.mode, account),
-        AccountPolicy::Enforced(_)
-    );
-    let complete = store.loaded.as_ref().is_none_or(|loaded| loaded.orders)
-        && !order_list_stale(store, request.order_stream_down);
-    if opens && governed && !complete {
-        return OpeningAnswer::OrdersStale {
-            message: orders_stale(),
-        };
-    }
     let side = match candidate.side {
         OrderSide::Buy => PositionSide::Long,
         OrderSide::Sell => PositionSide::Short,
@@ -697,10 +666,6 @@ pub fn plan_auto_stop(
         &request.policy,
         request.ownership_reader.as_ref(),
     );
-    // TS planSide: a stale order list plans nothing
-    if order_list_stale(store, request.order_stream_down) {
-        return AutoStopAnswer::NotPlanned;
-    }
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return AutoStopAnswer::NoMarket;
     };

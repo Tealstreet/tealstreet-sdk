@@ -177,10 +177,6 @@ const NOT_SENT: Entry = (
     "trade.enforced-risk-runtime-not-sent",
     "Not sent. {{message}}",
 );
-const ORDERS_STALE: Entry = (
-    "trade.enforced-risk-runtime-orders-stale",
-    "Not sent. Wait for open orders to refresh, then try again.",
-);
 const AUTO_MARKET: Entry = (
     "trade.enforced-risk-runtime-auto-market",
     "Not sent. Auto stop loss cannot price this market.",
@@ -307,11 +303,6 @@ fn entry(entry: Entry) -> RuntimeMessage {
 /// TS: riskMessages.notSent.
 pub fn not_sent(message: RuntimeMessage) -> RuntimeMessage {
     runtime(NOT_SENT.0, NOT_SENT.1, [("message", message.into())])
-}
-
-/// TS: riskMessages.ordersStale.
-pub fn orders_stale() -> RuntimeMessage {
-    entry(ORDERS_STALE)
 }
 
 /// TS: riskMessages.autoMarket.
