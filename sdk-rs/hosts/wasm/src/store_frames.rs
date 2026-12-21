@@ -12,7 +12,6 @@ struct Stats {
     closed_at: f64,
     closes: u32,
     streak: u32,
-    disconnects: u32,
 }
 struct Socket {
     groups: Vec<usize>,
@@ -98,7 +97,6 @@ impl LocalFrames {
                 let stat = &mut self.stats[g];
                 stat.open -= u32::from(s.open);
                 stat.initialized -= u32::from(s.initialized);
-                stat.disconnects = stat.disconnects.saturating_add(u32::from(s.open));
                 if let Some(code) = code {
                     stat.close = Some(code);
                     stat.closed_at = now;
@@ -150,11 +148,9 @@ impl LocalFrames {
         };
         let public = summary(&[0, 1]);
         let private = summary(&[2]);
-        let business = &self.stats[1];
         let mut input = self.inputs.borrow_mut();
         input.socket_health(&serde_json::json!({
             "publicHealthy":public.0,"privateHealthy":private.0,"publicInitialized":public.1,"privateInitialized":private.1,
-            "businessInitialized":business.initialized > 0,"businessDisconnectCount":business.disconnects,
             "publicLastMessage":public.2,"privateLastMessage":private.2,"publicCloseCode":public.3,"privateCloseCode":private.3,
             "publicCloseCountTotal":public.4,"privateCloseCountTotal":private.4,"publicCloseStreak":public.5,"privateCloseStreak":private.5,
             "publicReconnectPaused":false,"privateReconnectPaused":false,
@@ -166,54 +162,6 @@ impl LocalFrames {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn okx_business_disconnect_is_visible_when_private_stays_initialized() {
-        let mut host = LocalFrames::new("okx", false);
-        let store = safe_cex_engine::Store::default();
-        let health = |host: &mut LocalFrames, now| {
-            let frame = host.frame(safe_cex_store_frames::empty(now), Some(&store), true, now);
-            let (_, data) = safe_cex_engine::wire::sections(&frame)
-                .find(|(kind, _)| *kind == 26)
-                .unwrap();
-            safe_cex_store_frames::decode_section(data).unwrap()
-        };
-        let connect = |host: &mut LocalFrames, id, channel, now| {
-            host.actions(&[Action::WsConnect {
-                socket: id,
-                url: "wss://fixture.invalid".into(),
-                binary: false,
-                headers: vec![],
-                channel: Some(channel),
-                public_topics: false,
-                context: None,
-            }]);
-            host.opened(id, now);
-            host.received(id, now);
-        };
-        let private = SocketId(1);
-        let business = SocketId(2);
-        connect(&mut host, private, SocketChannel::Private, 1_000.0);
-        connect(&mut host, business, SocketChannel::Business, 1_000.0);
-        let up = health(&mut host, 1_000.0);
-        assert_eq!(up["privateInitialized"], true);
-        assert_eq!(up["businessInitialized"], true);
-        assert_eq!(up["businessDisconnectCount"].as_f64(), Some(0.0));
-
-        host.closed(business, None, 2_000.0);
-        host.received(private, 62_000.0);
-        let down = health(&mut host, 62_000.0);
-        assert_eq!(down["privateInitialized"], true);
-        assert_eq!(down["businessInitialized"], false);
-        assert_eq!(down["businessDisconnectCount"].as_f64(), Some(1.0));
-
-        connect(&mut host, SocketId(3), SocketChannel::Business, 62_100.0);
-        let back = health(&mut host, 62_100.0);
-        assert_eq!(back["privateInitialized"], true);
-        assert_eq!(back["businessInitialized"], true);
-        assert_eq!(back["businessDisconnectCount"].as_f64(), Some(1.0));
-    }
-
     #[test]
     fn local_socket_lifecycle_and_shared_public_role_are_native_sections() {
         let mut host = LocalFrames::new("bybit", false);
