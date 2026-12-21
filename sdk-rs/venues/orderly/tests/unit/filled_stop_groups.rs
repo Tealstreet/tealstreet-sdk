@@ -99,14 +99,22 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
 
 #[test]
 fn orderly_stop_fill_retains_unsettled_children_and_suppresses_retired_replays() {
-    for settled in [false, true] {
+    for (settled, delivered) in [(false, true), (true, true), (true, false)] {
         let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
         let trade = r#"{"topic":"algoexecutionreportv2","ts":3100,"data":{"algoOrderId":601,"rootAlgoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":700}}"#;
-        ws(&mut engine, socket, trade);
         let trade_and_match = trade.replace(r#""tradeId":700"#, r#""tradeId":700,"match_id":701"#);
-        ws(&mut engine, socket, &trade_and_match);
-        let frame = engine.take_frame(3100.0).unwrap();
-        assert_eq!(safe_cex_engine::wire::fills(frame).unwrap().len(), 1);
+        if delivered {
+            ws(&mut engine, socket, trade);
+            ws(&mut engine, socket, &trade_and_match);
+            let frame = engine.take_frame(3100.0).unwrap();
+            assert_eq!(safe_cex_engine::wire::fills(frame).unwrap().len(), 1);
+        } else {
+            let sparse = trade.replace(
+                r#","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000"#,
+                "",
+            );
+            ws(&mut engine, socket, &sparse);
+        }
 
         if settled {
             assert!(engine.store().loaded().orders);
@@ -145,17 +153,25 @@ fn orderly_stop_fill_retains_unsettled_children_and_suppresses_retired_replays()
                 engine.store().filled_stop_groups().unwrap()[0].group_id,
                 "600"
             );
-        } else {
-            assert!(engine.store().filled_stop_groups().is_none());
         }
+        // The resident may read the closure after the delivery history retires.
+        let groups = engine.store().filled_stop_groups().unwrap();
+        assert!(groups.iter().any(|group| group.group_id == "600"));
 
         let _ = engine.take_frame(3400.0);
         ws(&mut engine, socket, trade);
+        ws(&mut engine, socket, &trade_and_match);
         let match_only = trade.replace(r#""tradeId":700"#, r#""match_id":701"#);
         ws(&mut engine, socket, &match_only);
-        if let Some(frame) = engine.take_frame(3400.0) {
-            assert!(safe_cex_engine::wire::fills(frame).unwrap().is_empty());
+        if settled && delivered {
+            // Ordinarily a different trade could deliver. This child's history is retired.
+            let unknown = trade.replace(r#""tradeId":700"#, r#""tradeId":799"#);
+            ws(&mut engine, socket, &unknown);
         }
+        let fill_count = engine.take_frame(3400.0).map_or(0, |frame| {
+            safe_cex_engine::wire::fills(frame).unwrap().len()
+        });
+        assert_eq!(fill_count, usize::from(!delivered));
     }
 }
 

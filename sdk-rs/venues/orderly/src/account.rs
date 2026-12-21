@@ -375,7 +375,7 @@ pub struct Account {
     #[cfg(not(target_arch = "wasm32"))]
     stop_fills: VecDeque<StopFill>,
     #[cfg(not(target_arch = "wasm32"))]
-    retired_stop_fills: HashSet<String>,
+    retired_stop_fills: HashMap<String, FilledStopGroup>,
     #[cfg(not(target_arch = "wasm32"))]
     stop_side_closes: VecDeque<(String, PositionSide, NonZeroU64)>,
     authenticated: bool,
@@ -412,7 +412,7 @@ impl Default for Account {
             #[cfg(not(target_arch = "wasm32"))]
             stop_fills: VecDeque::new(),
             #[cfg(not(target_arch = "wasm32"))]
-            retired_stop_fills: HashSet::new(),
+            retired_stop_fills: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             stop_side_closes: VecDeque::new(),
             authenticated: false,
@@ -1948,7 +1948,8 @@ impl Orderly {
         }
         let retired = &mut self.account.retired_stop_fills;
         self.account.stop_fills.retain(|fill| {
-            let settled = fill.consistent
+            let settled = !fill.deliveries.identities.is_empty()
+                && fill.consistent
                 && fill
                     .at
                     .zip(fill.closed_at)
@@ -1963,8 +1964,18 @@ impl Orderly {
             {
                 return true;
             }
-            // The child ID survives retirement so a replay cannot recreate discarded history.
-            retired.insert(fill.leaf_id.clone());
+            let Some((symbol, side)) = fill.scope() else {
+                return true;
+            };
+            // Only the settled proof and its child ID survive delivery-history retirement.
+            retired.insert(
+                fill.leaf_id.clone(),
+                FilledStopGroup {
+                    group_id: fill.group_id.clone(),
+                    symbol: symbol.into(),
+                    side,
+                },
+            );
             excess -= 1;
             false
         });
@@ -2020,6 +2031,14 @@ impl Orderly {
             }
             fill.closed_at = closed_at;
         }
+        let retired = &self.account.retired_stop_fills;
+        if cx.store.filled_stop_groups().is_some_and(|previous| {
+            previous.len() == groups.len() + retired.len()
+                && previous.iter().take(groups.len()).eq(groups.iter())
+        }) {
+            return;
+        }
+        groups.extend(retired.values().cloned());
         cx.store.set_filled_stop_groups(groups);
     }
 
@@ -2293,7 +2312,7 @@ impl Orderly {
         let terminal_stop = false;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(fill) = prepared.sparse_stop_fill {
-            if self.account.retired_stop_fills.contains(&fill.leaf_id) {
+            if self.account.retired_stop_fills.contains_key(&fill.leaf_id) {
                 return;
             }
             self.record_stop_fill(cx, fill);
@@ -2337,7 +2356,7 @@ impl Orderly {
             } => {
                 let SparseExecution { order, fill } = *execution;
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.account.retired_stop_fills.contains(&order.id) {
+                if self.account.retired_stop_fills.contains_key(&order.id) {
                     return;
                 }
                 if let Some(fill) = fill {
@@ -2357,7 +2376,7 @@ impl Orderly {
         for (mapped, fill) in rows {
             let order = mapped.order;
             #[cfg(not(target_arch = "wasm32"))]
-            if algo && self.account.retired_stop_fills.contains(&order.id) {
+            if algo && self.account.retired_stop_fills.contains_key(&order.id) {
                 continue;
             }
             let timestamp = mapped.timestamp.unwrap_or(ts);
