@@ -747,6 +747,13 @@ describe('acknowledged program dispatch', () => {
     const refused = await grown.adapter.placeOrders([limit(1_000_000_000)], 'main');
     expect(refused.results?.[0].parts[0]).toMatchObject({ outcome: 'notSent' });
     expect(grown.sent).toEqual([]);
+    // review of eac8974b: a sliver above the part is no noise either, whatever the order's size
+    const sliver = fixture(
+      policy((orders) => orders.map((order) => allowed({ ...order, amount: order.amount + 1e-8 }))),
+    );
+    const refusedSliver = await sliver.adapter.placeOrders([limit(20_000)], 'main');
+    expect(refusedSliver.results?.[0].parts[0]).toMatchObject({ outcome: 'notSent' });
+    expect(sliver.sent).toEqual([]);
 
     const f = fixture();
     f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => () => {}, beforeSend: async () => {} });

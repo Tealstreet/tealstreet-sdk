@@ -1391,6 +1391,9 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
           }),
         };
       if (takingOver()) return { applied: apply(takeover) };
+      // a read installed during the tighten may carry another device's freeze: the admission prices on it
+      const latest = autoStopOn();
+      if (!latest || !ensureCore(latest, true)) return { applied: apply(turnedOff) };
       // read after the tighten and admitted in the same synchronous step as its reservation
       const input = inputOf();
       return { applied: apply(core!.admitOrder({ ...input, at: now() })) };

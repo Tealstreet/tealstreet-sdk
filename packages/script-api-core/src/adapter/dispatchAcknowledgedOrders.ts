@@ -111,7 +111,8 @@ export const dispatchAcknowledgedOrders = async ({
    */
   const checkAdmitted = (admitted: PlaceOrderOpts, part: Part): PlaceOrderOpts => {
     const scale = Math.abs(orders[part.index]?.amount ?? 0);
-    const noise = (a: number, b: number) => Math.abs(a - b) <= 1e-12 * Math.max(Math.abs(a), Math.abs(b), scale);
+    // a subtraction's error is a few ulps of its operands: far below any lot a venue lists
+    const noise = (a: number, b: number) => Math.abs(a - b) <= 1e-14 * Math.max(Math.abs(a), Math.abs(b), scale);
     if (
       admitted.symbol !== part.order.symbol ||
       admitted.side !== part.order.side ||
@@ -123,7 +124,9 @@ export const dispatchAcknowledgedOrders = async ({
       throw notSent('Opening admission changed the order identity or increased its size');
     }
     const order = prepare(admitted);
-    if (order.amount > admitted.amount && !noise(order.amount, admitted.amount))
+    // and never more whole lots than its part
+    const partLots = prepare({ ...admitted, amount: part.order.amount }).amount;
+    if ((order.amount > admitted.amount && !noise(order.amount, admitted.amount)) || order.amount > partLots)
       throw notSent('Opening admission increased the order size');
     if (
       !noise(order.amount, admitted.amount) ||

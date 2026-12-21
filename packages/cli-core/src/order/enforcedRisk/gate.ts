@@ -605,6 +605,18 @@ const placedEntryIds = (error: unknown): string[] => {
   );
 };
 
+/**
+ * A failed batch's placed entries, per order: only where its journal holds exactly one entry element per order, in
+ * batch order (a venue plans each order's entry before its legs). Otherwise none can be told apart.
+ */
+const placedEntryIdsByOrder = (error: unknown, orders: number): string[][] | undefined => {
+  const elements = (error as { elements?: unknown } | null)?.elements;
+  if (!Array.isArray(elements)) return undefined;
+  const entries = (elements as PlacementElement[]).filter((element) => element?.role === 'entry');
+  if (entries.length !== orders) return undefined;
+  return entries.map((entry) => placedEntryIds({ elements: [entry] }));
+};
+
 /** web `mayHaveTakenEffect`: anything but a definitive refusal that placed nothing may be on the venue. */
 const mayHaveTakenEffect = (error: unknown): boolean => {
   const partial = (error as { partialOrderIds?: unknown; partialOrderCount?: unknown } | null) ?? {};
@@ -646,11 +658,11 @@ const settle = (
   result: { ids?: readonly string[]; error?: unknown },
   batch: boolean,
   ownIds: readonly string[] | undefined = batch ? undefined : result.ids,
+  // a failed batch's journal names entries of every order in it: only this order's, where they can be told apart
+  placed: readonly string[] = batch ? [] : placedEntryIds(result.error),
 ) => {
   const { account } = pending;
   if (!account) return;
-  // a failed batch's journal names entries of every order in it: none of them is known to be this one's
-  const placed = batch ? [] : placedEntryIds(result.error);
   noteOwnEntry(pending, result, ownIds, placed);
   for (const sendId of pending.sendIds) {
     if (result.error !== undefined) {
@@ -797,7 +809,8 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
         return ids;
       } catch (error) {
         settleTaken(mayHaveTakenEffect(error));
-        for (const { found } of pending) settle(found, { error }, true);
+        const placedByOrder = placedEntryIdsByOrder(error, sends.length);
+        for (const { found, index } of pending) settle(found, { error }, true, undefined, placedByOrder?.[index] ?? []);
         throw error;
       }
     };
