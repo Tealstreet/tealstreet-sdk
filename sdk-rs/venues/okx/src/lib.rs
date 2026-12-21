@@ -70,12 +70,14 @@ pub struct Product {
 
 struct Connection {
     feed: Option<safe_cex_engine::socket_lifecycle::FeedId>,
+    order_gap: bool,
     pending_order_topics: Option<socket_codec::PendingOrderTopics>,
 }
 impl Connection {
     fn new(_login: bool) -> Self {
         Self {
             feed: None,
+            order_gap: false,
             pending_order_topics: None,
         }
     }
@@ -960,10 +962,6 @@ impl Venue for Okx {
     ) -> Result<(), safe_cex_engine::VenueError> {
         self.trailing_release_veto(store, pending, release)
     }
-    /// `orders-algo` and `algo-advance`, its stop orders, are Business channels.
-    fn business_carries_orders() -> bool {
-        true
-    }
     fn managed_sockets() -> bool {
         true
     }
@@ -1219,7 +1217,7 @@ impl Venue for Okx {
             return;
         };
         if message.event == "subscribe" {
-            self.ack_order_subscription(cx, channel, socket, &message.arg);
+            self.ack_order_subscription(cx, channel, &message.arg);
         }
         if message.event == "error" {
             if channel == PUBLIC && self.dropped_topic_unsubscribe_refused(cx.store, &message) {

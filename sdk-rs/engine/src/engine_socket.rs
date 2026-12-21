@@ -855,7 +855,7 @@ impl<V: Venue> Engine<V> {
         match event {
             Event::WsOpened { .. } => {
                 self.io.core.health.ws_opened = self.io.core.health.ws_opened.saturating_add(1);
-                self.io.core.sockets.end_gap_on_open(socket);
+                self.io.core.sockets.end_gap(socket);
             }
             Event::WsMessage { text, .. } => {
                 self.io

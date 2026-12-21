@@ -1350,7 +1350,7 @@ impl Okx {
                 // A rejected row may be an uncertain placement only if nothing stored proves
                 // it older; that symbol stays fenced, and the rest of the census still counts.
                 let mut unproven = std::mem::take(&mut self.account.census_unproven);
-                let stream_gap = cx.order_stream_gap_open();
+                let stream_gap = self.connections.iter().any(|connection| connection.order_gap);
                 // A rejected row or a missing live feed prevents covering the account.
                 let mut cover_unproven = unproven.clone();
                 if !clean || stream_gap {

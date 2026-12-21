@@ -154,6 +154,7 @@ impl LocalFrames {
         };
         let public = summary(&[0, 1]);
         let private = summary(&[2]);
+        let mut input = self.inputs.borrow_mut();
         let health = serde_json::json!({
             "publicHealthy":public.0,"privateHealthy":private.0,"publicInitialized":public.1,"privateInitialized":private.1,
             "publicLastMessage":public.2,"privateLastMessage":private.2,"publicCloseCode":public.3,"privateCloseCode":private.3,
@@ -168,7 +169,6 @@ impl LocalFrames {
             health["businessDisconnectCount"] = business.disconnects.into();
             health
         };
-        let mut input = self.inputs.borrow_mut();
         input.socket_health(&health);
         self.emitter.frame(frame, store, &input, snapshot)
     }

@@ -25,13 +25,12 @@ fn order_topics(channel: usize) -> &'static [&'static str] {
 
 impl Okx {
     pub(super) fn await_order_subscriptions(&mut self, cx: &mut Cx<'_, Pending>, epoch: Epoch) {
-        if !cx.orders_stream_rejoining(epoch.socket()) {
-            cx.orders_stream_resumed(epoch.socket());
-            return;
-        }
         let Some(channel) = self.feed_channel(epoch.feed()) else {
             return;
         };
+        if !self.connections[channel].order_gap {
+            return;
+        }
         cx.hold_order_coverage();
         let topics = self
             .instrument_types()
@@ -52,11 +51,12 @@ impl Okx {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         channel: usize,
-        socket: SocketId,
         arg: &wire::Arg<'_>,
     ) {
-        let pending = &mut self.connections[channel].pending_order_topics;
-        let Some(topics) = pending else { return };
+        let connection = &mut self.connections[channel];
+        let Some(topics) = &mut connection.pending_order_topics else {
+            return;
+        };
         topics
             .topics
             .retain(|&(name, kind)| name != arg.channel || kind != arg.inst_type);
@@ -64,8 +64,9 @@ impl Okx {
             return;
         }
         cx.clear_timer(topics.timer);
-        *pending = None;
-        cx.orders_stream_resumed(socket);
+        connection.pending_order_topics = None;
+        connection.order_gap = false;
+        cx.orders_stream_resumed();
         self.socket_account_ready(cx, true);
     }
 
@@ -483,6 +484,9 @@ impl Okx {
                             cx.book_changed(symbol);
                         }
                     }
+                } else if self.credentials.is_some() {
+                    self.connections[channel].order_gap = true;
+                    cx.hold_order_coverage();
                 }
             }
             LifecycleEvent::Ping(epoch) => cx.send(epoch.socket(), ControlFrame::heartbeat("ping")),

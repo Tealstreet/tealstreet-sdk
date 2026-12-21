@@ -4000,21 +4000,11 @@ impl<P> Cx<'_, P> {
 
     /// Orders are delivered again from now. A venue whose order topics come back only after its
     /// socket opens says so, or a list read in between would end the stream gap too early.
-    pub fn orders_stream_resumed(&mut self, socket: SocketId) {
-        self.io.core.sockets.end_gap(socket);
+    pub fn orders_stream_resumed(&mut self) {
+        self.io.core.sockets.orders_stale = true;
     }
 
-    pub fn orders_stream_rejoining(&self, socket: SocketId) -> bool {
-        let sockets = &self.io.core.sockets;
-        sockets
-            .role_of(socket)
-            .is_some_and(|role| sockets.gaps[role as usize] > 0)
-    }
-
-    pub fn order_stream_gap_open(&self) -> bool {
-        self.io.core.sockets.gaps.iter().any(|count| *count > 0)
-    }
-
+    /// Retain the order freshness marker after a venue publishes an incomplete list.
     pub fn hold_order_coverage(&mut self) {
         self.store.mark_orders_stale(self.now);
     }
@@ -9705,13 +9695,7 @@ impl SocketRoles {
         if let Some((_, _, opened)) = self.live.iter_mut().find(|(id, _, _)| *id == socket) {
             *opened = true;
         }
-        self.end_gap_on_open(socket);
-    }
-
-    fn end_gap_on_open(&mut self, socket: SocketId) {
-        if !self.business_orders {
-            self.end_gap(socket);
-        }
+        self.end_gap(socket);
     }
 
     fn carries_orders(&self, role: u8) -> bool {
@@ -9762,13 +9746,7 @@ impl SocketRoles {
         }
         self.private.retain(|id| *id != socket);
         if self.carries_orders(role) {
-            let gap = &mut self.gaps[role as usize];
-            // OKX has one order feed per role. A failed redial leaves the same gap open.
-            *gap = if self.business_orders {
-                1
-            } else {
-                gap.saturating_add(1)
-            };
+            self.gaps[role as usize] = self.gaps[role as usize].saturating_add(1);
             self.orders_stale = true;
         }
         true
