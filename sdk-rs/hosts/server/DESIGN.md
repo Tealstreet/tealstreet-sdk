@@ -1799,8 +1799,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   own that another box released ends the same way. Until then it is recorded held after that
   release, so a saved copy keeps it, and without ids, which at the new time could claim a stop the
   trader took before it. Where another box later held a different placement of the side, either may
-  rest, so the side is held without ids and ends only on that evidence. A restored hold found resting claims its ids
-  as the resident's own only where the trader has not taken them (`disowned`) since it was held.
+  rest, so the side is held without ids and ends only on that evidence. Any hold found resting, restored or this box's own,
+  claims its ids as the resident's own only where the trader has not taken them (`disowned`)
+  since it was held.
   An account whose last hold ended loses its release times with the registry entry, so a stale
   copy can hold a side again after a rebuild; that fails closed and ends as above.
   **The gap:** the record reaches
@@ -1813,8 +1814,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   resident sharing the entry merges its own in at each round, writer or not, so a predecessor
   not yet disposed that ends a shared hold still hands the stop on. The registry keeps such an
   entry with no account using it for 48 h after its last confirmation (a rebuild may dispose
-  before it builds). A rebuilt account's resident takes them as its own at the time each was
-  confirmed, and only where the trader has not disowned the id since. **An amend answered with
+  before it builds). A rebuilt account's resident takes each on once, at its first delivery or at the
+  first round after a predecessor confirms it, as its own at the time it was confirmed, and only
+  where the trader has not disowned the id since. An id the resident scoped to another symbol or
+  side owns nothing there, but a disown of it still stands. **An amend answered with
   a replacement's id** (a venue that amends a stop by cancelling and re-placing, as Bitget does a
   UTA whole stop) hands that id to the resident as its own and holds the side as a placement under
   it until the store shows it, so the resident neither places beside the replacement nor reads it
@@ -1896,9 +1899,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     restart or move;
   - the resident's stops recorded in the TEAL-648 ownership record (clients standing down,
     TEAL-838, is in place);
-  - a page that maintains Auto SL itself and joins after a resident write was claimed. It is told
-    `client` at once, mid-write included (TEAL-838's `await_answer`), and a write still queued
-    is refused by its send authority; but it learns of the claimed one only from
+  - a page that maintains Auto SL itself and joins after a resident write was claimed. While a
+    resident write is in flight it is told `resident`, and `client` once that write settles
+    (TEAL-838); a write still queued is refused by its send authority; but it learns of the claimed one only from
     `auto-stop-owned`, which clients do not read yet (TEAL-918). On an untagged venue with no
     optimistic row (Bybit, Binance) it can place a second stop until that stop shows;
   - a departing page's own placement past the takeover settle. The resident sees only store

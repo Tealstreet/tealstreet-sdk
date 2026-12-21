@@ -428,6 +428,8 @@ pub(crate) struct Resident {
     mark: Box<dyn Fn(CommandId) -> Mark>,
     /// Held sides already warned about, so a planner retrying one each round warns once.
     warned: BTreeSet<String>,
+    /// The confirmed stops on this box already taken on (`take_on_confirmed`).
+    taken_on: BTreeSet<String>,
     /// The holds record change last sent to live holders (`auto-stop-owned`); None resends.
     published: Option<u64>,
 }
@@ -451,6 +453,8 @@ pub struct Unresolved {
     /// Restored from the ownership record, or released in it by another box (TEAL-875): when it
     /// was recorded held.
     restored: Option<f64>,
+    /// When this box held it: a trader's disown after it wins over the stop showing (#4464 review).
+    since: f64,
 }
 
 /// The write a hold waits on.
@@ -502,6 +506,7 @@ impl Unresolved {
             tag: None,
             write,
             restored: None,
+            since: executor::now_ms(),
         }
     }
 
@@ -713,12 +718,10 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
             None => !placement.restored_gone(store, now),
             Some(Reconciled::Resting(shown)) => {
                 let scope = (placement.symbol.as_str(), guarded(placement.side));
+                // the trader may have taken the slot while it was held
+                let held_at = placement.restored.unwrap_or(placement.since);
                 for id in placement.ids.iter().chain(&shown) {
-                    match placement.restored {
-                        // a record can be old enough for the trader to have taken the slot since
-                        Some(at) => state.remember_restored_auto_stop(id, account, scope, at, now),
-                        None => state.remember_own_auto_stop_on(id, account, scope.0, scope.1, now),
-                    }
+                    state.remember_restored_auto_stop(id, account, scope, held_at, now);
                 }
                 false
             }
@@ -824,6 +827,7 @@ impl Resident {
             round_revision: 0,
             mark,
             warned: BTreeSet::new(),
+            taken_on: BTreeSet::new(),
             published: None,
         }
     }
@@ -854,18 +858,8 @@ impl Resident {
                 policy.take(delivery);
             }
             None => {
-                // TEAL-871: an account rebuilt on this box keeps its predecessor's confirmed stops
                 let mut policy = Policy::of(delivery);
-                // at the time each was confirmed: a trader's later disown still wins (review A1)
-                for stop in self.held().confirmed() {
-                    policy.state.remember_restored_auto_stop(
-                        &stop.id,
-                        &self.account,
-                        (&stop.symbol, stop.side),
-                        stop.at,
-                        stop.at,
-                    );
-                }
+                self.take_on_confirmed(&mut policy.state);
                 self.policy = Some(policy);
             }
         }
@@ -1039,6 +1033,7 @@ impl Resident {
                 &mut policy.state,
             );
             // also when not the writer: a predecessor not yet disposed may end a shared hold
+            self.take_on_confirmed(&mut policy.state);
             self.keep_confirmed(&policy.state);
             self.policy = Some(policy);
         }
@@ -1092,6 +1087,21 @@ impl Resident {
             report_unresolved(&self.owner, &self.port.store().venue, PLACEMENT_UNRESOLVED);
         }
         self.held().hold(key, placed, executor::now_ms());
+    }
+
+    /// TEAL-871: an account rebuilt on this box keeps its predecessor's confirmed stops, each once
+    /// and at the time it was confirmed, so a trader's later disown still wins (review A1). A
+    /// predecessor not yet disposed can confirm one after this resident's first delivery.
+    fn take_on_confirmed(&mut self, state: &mut AutoStopState) {
+        let confirmed = self.held().confirmed();
+        self.taken_on
+            .retain(|id| confirmed.iter().any(|stop| stop.id == *id));
+        for stop in confirmed {
+            if self.taken_on.insert(stop.id.clone()) {
+                let scope = (stop.symbol.as_str(), stop.side);
+                state.remember_restored_auto_stop(&stop.id, &self.account, scope, stop.at, stop.at);
+            }
+        }
     }
 
     /// Keeps the resident's confirmed stops beside the holds, for a rebuilt account's resident on

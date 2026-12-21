@@ -3490,9 +3490,10 @@ async fn a_disown_during_a_hold_wins_over_the_placement_showing() {
         world.resident.round(true).await;
         let trigger = world.placed()[0].trigger_price.unwrap();
         clock.set(1_000_500.0);
-        world.resident.deliver(&delivery_with(&json!({
-            "disowned": { ACCOUNT: { "auto-1": disowned_at } },
-        })));
+        world.resident.deliver(&Delivery {
+            owned: json!({ "disowned": { ACCOUNT: { "auto-1": disowned_at } } }),
+            ..delivery(2, true)
+        });
         clock.set(1_200_000.0);
         {
             let mut store = world.venue.store.borrow_mut();

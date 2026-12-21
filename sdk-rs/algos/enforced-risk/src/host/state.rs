@@ -736,19 +736,24 @@ impl AutoStopState {
     /// id remembered on another symbol or side records nothing of `order` (TEAL-871).
     fn recorded_ownership(&self, account: &str, order: &Order) -> Option<bool> {
         let id = order.id.as_str();
-        if let Some((symbol, side, ..)) = self.scoped.get(&(account.to_owned(), id.to_owned()))
-            && (order.symbol != *symbol || stop_guards_side(order) != *side)
-        {
-            return None;
-        }
+        let elsewhere = self
+            .scoped
+            .get(&(account.to_owned(), id.to_owned()))
+            .is_some_and(|(symbol, side, ..)| {
+                order.symbol != *symbol || stop_guards_side(order) != *side
+            });
         let newest = |map: OwnedMap| {
             recorded_ids_of(id)
                 .iter()
                 .filter_map(|name| recorded_at(&self.owned, map, account, name))
                 .reduce(math_max)
         };
-        let own = newest(OwnedMap::Ids);
         let disowned = newest(OwnedMap::Disowned);
+        // an id scoped elsewhere owns nothing here, but a disown of it still stands (#4464 review)
+        if elsewhere {
+            return disowned.map(|_| false);
+        }
+        let own = newest(OwnedMap::Ids);
         if own.is_none() && disowned.is_none() {
             return None;
         }
