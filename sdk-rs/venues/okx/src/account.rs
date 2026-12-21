@@ -1360,14 +1360,16 @@ impl Okx {
                     self.census_follow_up(cx, started + CENSUS_FOLLOW_UP_MS);
                     return;
                 }
+                let incomplete_first_list = !cx.store.loaded().orders && !refused.is_empty();
                 cx.store.set_orders_loaded();
-                if stream_gap {
+                if !unproven.is_empty() || incomplete_first_list {
                     cx.hold_order_coverage();
-                } else if cx.store.loaded().orders_stale && !unproven.is_empty() {
+                }
+                if !stream_gap && !unproven.is_empty() {
                     let delay = CENSUS_FOLLOW_UP_MS * f64::from(1 << self.account.unproven_census_streak.min(4));
                     self.account.unproven_census_streak = self.account.unproven_census_streak.saturating_add(1);
                     self.census_follow_up(cx, cx.now + delay);
-                } else {
+                } else if !stream_gap {
                     self.account.unproven_census_streak = 0;
                 }
                 unproven.extend(refused.iter().cloned());

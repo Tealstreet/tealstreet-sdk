@@ -7,8 +7,8 @@ The counter includes closed open transports even when the host has no venue clos
 Startup and order-bearing socket gaps hold the SDK freshness marker until each affected socket
 acknowledges its order topics and a subsequent census covers regular and algo orders.
 An acknowledgement timeout or a channel connection-limit termination prompts a managed reconnect.
-An unreadable algo page schedules a paced retry while the marker is set. Symbol-wide
-cancels require a current list. An uncovered census retains acknowledged order IDs for cancellation.
+An unreadable algo page marks coverage incomplete and schedules a paced retry.
+Symbol-wide cancels require a current list. An uncovered census retains acknowledged order IDs for cancellation.
 
 OKX amend and algo edit acks answer the command and move no row; each burst gets a census at
 250 ms and a confirming one at 2 s (TEAL-226). See

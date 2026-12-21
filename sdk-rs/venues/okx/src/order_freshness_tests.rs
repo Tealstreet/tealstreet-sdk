@@ -1,6 +1,6 @@
 use super::Okx;
 use super::freshness_test_support::*;
-use safe_cex_engine::{Action, Command, Engine, Event, Notice, SocketId, VenueAction};
+use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Notice, SocketId, VenueAction};
 
 const LOGIN: &str = r#"{"event":"login","code":"0","msg":""}"#;
 const UNREADABLE_STOP: &str = r#"{"instId":"BTC-USDT-SWAP","algoId":"42","ordType":"conditional","state":"live","side":"sell","sz":"1","slTriggerPx":"bad","slOrdPx":"-1"}"#;
@@ -19,15 +19,26 @@ fn subscription_ack(e: &mut Engine<Okx>, socket: SocketId, at: f64, channel: &st
 }
 
 fn census(e: &mut Engine<Okx>, now: f64, actions: Vec<Action>, stop: &str) -> Vec<Action> {
+    census_with(e, now, actions, |_, http| {
+        if http.url.contains("ordType=conditional") {
+            stop
+        } else {
+            ""
+        }
+    })
+}
+
+fn census_with<'a>(
+    e: &mut Engine<Okx>,
+    now: f64,
+    actions: Vec<Action>,
+    mut rows: impl FnMut(&mut Engine<Okx>, &HttpRequest) -> &'a str,
+) -> Vec<Action> {
     let mut pending = std::collections::VecDeque::from(actions);
     let mut effects = Vec::new();
     while let Some(action) = pending.pop_front() {
         if let Action::Http(http) = &action {
-            let row = if http.url.contains("ordType=conditional") {
-                stop
-            } else {
-                ""
-            };
+            let row = rows(e, http);
             reply(e, &action, &envelope(row), now);
             pending.extend(prepared(e, now));
         } else if matches!(&action, Action::SetTimer { at_ms, .. } if *at_ms == now) {
@@ -42,7 +53,7 @@ fn census(e: &mut Engine<Okx>, now: f64, actions: Vec<Action>, stop: &str) -> Ve
     effects
 }
 
-fn engine_after_login(ack_business: bool) -> (Engine<Okx>, SocketId, SocketId) {
+fn opening_account() -> (Engine<Okx>, SocketId, SocketId, Vec<Action>) {
     let mut e = engine(trading_options());
     e.start(0.);
     let markets = take_http(&mut prepared(&mut e, 0.));
@@ -70,6 +81,11 @@ fn engine_after_login(ack_business: bool) -> (Engine<Okx>, SocketId, SocketId) {
             _ => None,
         })
         .expect("private connect");
+    (e, business, private, actions)
+}
+
+fn engine_after_login(ack_business: bool) -> (Engine<Okx>, SocketId, SocketId) {
+    let (mut e, business, private, actions) = opening_account();
     census(&mut e, 3., actions, "");
     for socket in [private, business] {
         e.handle(4., Event::WsOpened { socket });
@@ -306,6 +322,74 @@ fn unreadable_algo_census_retries_until_a_clean_census_covers_the_gap() {
     subscription_ack(&mut e, socket, at, "orders-algo");
     let actions = subscription_ack(&mut e, socket, at, "algo-advance");
     let effects = census(&mut e, at, actions, UNREADABLE_STOP);
+    assert_census_retries(&mut e, at, &effects);
+}
+
+fn first_post_ack_census() -> (Engine<Okx>, Vec<Action>) {
+    let (mut e, business, private, mut actions) = opening_account();
+    for socket in [private, business] {
+        e.handle(4., Event::WsOpened { socket });
+        actions.extend(prepared(&mut e, 4.));
+        e.handle(
+            4.,
+            Event::WsMessage {
+                socket,
+                text: LOGIN,
+            },
+        );
+        let mut released = std::collections::VecDeque::from(prepared(&mut e, 4.));
+        while let Some(action) = released.pop_front() {
+            match action {
+                Action::SetTimer { timer, at_ms: 4. } => {
+                    e.handle(4., Event::TimerFired { timer });
+                    released.extend(prepared(&mut e, 4.));
+                }
+                action => actions.push(action),
+            }
+        }
+    }
+    actions.extend(subscription_ack(&mut e, private, 4., "orders"));
+    actions.extend(subscription_ack(&mut e, business, 4., "orders-algo"));
+    actions.extend(subscription_ack(&mut e, business, 4., "algo-advance"));
+    assert!(!e.store().loaded().orders);
+    (e, actions)
+}
+
+#[test]
+fn the_first_post_ack_census_retries_when_an_algo_is_unreadable() {
+    let (mut e, actions) = first_post_ack_census();
+    let effects = census(&mut e, 4., actions, UNREADABLE_STOP);
+    assert!(e.store().loaded().orders);
+    assert_census_retries(&mut e, 4., &effects);
+}
+
+#[test]
+fn the_first_census_stays_stale_when_a_newer_order_refuses_a_symbol() {
+    let (mut e, actions) = first_post_ack_census();
+    let order: safe_cex_engine::model::Order = serde_json::from_value(serde_json::json!({
+        "id": "newer", "status": "open", "symbol": "BTCUSDT", "type": "limit",
+        "side": "buy", "price": 38000, "amount": 0.04, "remaining": 0.04,
+        "filled": 0, "reduceOnly": false, "lastUpdate": 5,
+    }))
+    .unwrap();
+    let effects = census_with(&mut e, 5., actions, |e, http| {
+        if http.url.contains("ordType=move_order_stop") {
+            e.store_mut().upsert_order(order.clone());
+        }
+        ""
+    });
+    assert!(e.store().order("newer").is_some());
+    assert_census_retries(&mut e, 4., &effects);
+}
+
+#[test]
+fn a_routine_census_with_an_unreadable_algo_invalidates_a_current_list() {
+    let (mut e, _) = engine_with_business();
+    let effects = refresh(&mut e, 7., UNREADABLE_STOP);
+    assert_census_retries(&mut e, 7., &effects);
+}
+
+fn assert_census_retries(e: &mut Engine<Okx>, at: f64, effects: &[Action]) {
     assert!(e.store().loaded().orders_stale);
     let (retry, due) = effects
         .iter()
@@ -313,10 +397,22 @@ fn unreadable_algo_census_retries_until_a_clean_census_covers_the_gap() {
             Action::SetTimer { timer, at_ms } if *at_ms == at + 2_000. => Some((*timer, *at_ms)),
             _ => None,
         })
-        .expect("covering retry");
+        .unwrap_or_else(|| {
+            let timers: Vec<f64> = effects
+                .iter()
+                .filter_map(|action| match action {
+                    Action::SetTimer { at_ms, .. } => Some(*at_ms),
+                    _ => None,
+                })
+                .collect();
+            panic!(
+                "covering retry at {} is missing from {timers:?}",
+                at + 2_000.
+            );
+        });
     e.handle(due, Event::TimerFired { timer: retry });
-    let actions = prepared(&mut e, due);
-    census(&mut e, due, actions, "");
+    let actions = prepared(e, due);
+    census(e, due, actions, "");
     assert!(!e.store().loaded().orders_stale);
 }
 
