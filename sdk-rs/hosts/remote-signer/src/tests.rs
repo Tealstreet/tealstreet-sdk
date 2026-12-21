@@ -17,6 +17,7 @@ mod coinbase;
 mod derive;
 mod grvt;
 mod kraken;
+mod silent_browser;
 
 type Answer = Box<dyn Fn(&Value) -> Value + Send + Sync>;
 

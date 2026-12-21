@@ -34,6 +34,10 @@ const RATE_MESSAGE: &str = "Lighter rate limit is active; wait before retrying. 
 const NONCE_REASON: &str =
     "another tab, device or app may be using this API key at the same time. Try again.";
 const MAX_CLIENT_INDEX: u64 = (1 << 48) - 1;
+/// Prefixes an Unknown message's JSON list of order indexes that may rest; the
+/// engine-sealed telemetry hook reads it back (TEAL-913).
+pub(crate) const UNKNOWN_INDEXES: &str = "; unknown order indexes: ";
+const PLACED_INDEXES: &str = "; previously placed order indexes: ";
 
 #[derive(Default)]
 pub struct Trading {
@@ -103,6 +107,9 @@ struct Job {
     submission_request: Option<safe_cex_engine::RequestId>,
     /// A decoded reply already reported this job's Unknown.
     unknown_reported: bool,
+    /// The queue head's current transaction cannot rest: the venue definitively
+    /// refused it, or it failed NotSent before release. Cleared when it submits again.
+    head_refused: bool,
 }
 struct UnknownJournal {
     placed: Vec<String>,
@@ -125,7 +132,7 @@ impl Job {
             .collect();
         unknown.extend(self.proof.iter().flat_map(placement::Proof::unresolved));
         // While a proof owns the acknowledged step, the queue head was never sent.
-        if !self.settled && self.proof.is_none() {
+        if !self.settled && self.proof.is_none() && !self.head_refused {
             unknown.extend(
                 self.steps
                     .front()
@@ -141,6 +148,20 @@ impl Job {
             .filter(|id| !unknown.contains(id))
             .collect();
         UnknownJournal { placed, unknown }
+    }
+}
+impl UnknownJournal {
+    fn words(&self, base: &str) -> String {
+        let mut words = base.to_string();
+        for (label, ids) in [
+            (UNKNOWN_INDEXES, &self.unknown),
+            (PLACED_INDEXES, &self.placed),
+        ] {
+            if !ids.is_empty() {
+                words = format!("{words}{label}{}", serde_json::to_string(ids).unwrap());
+            }
+        }
+        words
     }
 }
 enum Step {
@@ -314,6 +335,14 @@ impl Lighter {
                 job.group_seen.insert(client_index.to_string());
             }
         }
+        if self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.effect.is_some())
+        {
+            self.stage_group_unknown(cx);
+        }
         if let Some(job) = self.trading.active.as_ref()
             && job.settled
             && job.group_proven()
@@ -361,6 +390,21 @@ impl Lighter {
                 job.live = Some(context);
                 self.trade_group_unconfirmed(cx);
             }
+        }
+    }
+
+    /// Words for an engine-sealed Unknown (5xx, timeout) of the in-flight
+    /// submission while acknowledged group legs are unproven, which never reaches
+    /// `trade_finish`: those legs and the submission are unknown (TEAL-913).
+    fn stage_group_unknown(&mut self, cx: &mut Cx<'_, Pending>) {
+        let Some(job) = self.trading.active.as_ref() else {
+            return;
+        };
+        if job.group_accepted.is_empty() || job.protection.is_some() || job.amend.is_some() {
+            return;
+        }
+        if let Some(plan) = &job.plan {
+            let _ = cx.present_plan_failure(plan, job.unknown_journal().words(UNKNOWN_TEXT));
         }
     }
 
@@ -898,6 +942,7 @@ impl Lighter {
             handoff: None,
             submission_request: None,
             unknown_reported: false,
+            head_refused: false,
         });
         if !queued {
             self.trade_kick(cx);
@@ -1319,7 +1364,10 @@ impl Lighter {
                     .collect(),
             );
         }
-        self.trading.active.as_mut().unwrap().effect = Some(effect.clone());
+        let job = self.trading.active.as_mut().unwrap();
+        job.effect = Some(effect.clone());
+        job.head_refused = false;
+        self.stage_group_unknown(cx);
         self.trading.inflight = true;
         match cx.request_signed_managed(
             context,
@@ -1685,6 +1733,7 @@ impl Lighter {
                         return;
                     }
                     self.trading.active.as_mut().unwrap().delay_ms = 150;
+                    self.trading.active.as_mut().unwrap().head_refused = true;
                     self.trade_kick(cx);
                     return;
                 }
@@ -1823,6 +1872,8 @@ impl Lighter {
                         &error.message,
                     ) {
                         return;
+                    } else {
+                        self.trading.active.as_mut().unwrap().head_refused = true;
                     }
                     if error.outcome == Some(Outcome::Unknown) {
                         self.decoded_unknown_telemetry(cx, response.status, &error);
@@ -2228,6 +2279,24 @@ impl Lighter {
 
     fn trade_finish(&mut self, cx: &mut Cx<'_, Pending>, error: impl Into<VenueError>) {
         let mut error = error.into();
+        if error.outcome == Some(Outcome::NotSent)
+            && let Some(job) = self.trading.active.as_mut()
+        {
+            job.head_refused = true;
+        }
+        // An acknowledged group leg the stream has not proved may rest, so any
+        // failure after it is Unknown, as `trade_group_unconfirmed` (TEAL-913).
+        if error.outcome != Some(Outcome::Unknown)
+            && let Some(job) = self.trading.active.as_ref()
+            && !job.group_proven()
+        {
+            if let Some(plan) = &job.plan {
+                let _ = cx.inherit_plan_uncertainty(plan);
+            }
+            error.outcome = Some(Outcome::Unknown);
+            self.trading.next_nonce.invalidate();
+            self.refresh_orders(cx);
+        }
         if self.protective_finish(cx, &mut error) {
             return;
         }
@@ -2244,52 +2313,32 @@ impl Lighter {
             }
             let mut error = error;
             let journal = (error.outcome == Some(Outcome::Unknown)).then(|| job.unknown_journal());
-            if error.outcome == Some(Outcome::Unknown) {
+            if let Some(journal) = &journal {
                 error
                     .venue_message
                     .get_or_insert_with(|| error.message.clone().into());
-                if job.protection.is_some() || job.amend.is_some() {
-                    error.message = protection_unknown_text(&error.message);
+                let base = if job.protection.is_some() || job.amend.is_some() {
+                    protection_unknown_text(&error.message)
                 } else {
-                    error.message = UNKNOWN_TEXT.into();
-                }
-                if let Some(journal) = &journal
-                    && !journal.unknown.is_empty()
+                    UNKNOWN_TEXT.into()
+                };
+                error.message = journal.words(&base);
+                if !journal.unknown.is_empty()
+                    && !job.unknown_reported
+                    && let Some(request) = job.submission_request
                 {
-                    error.message = format!(
-                        "{}; unknown order indexes: {}",
-                        error.message,
-                        serde_json::to_string(&journal.unknown).unwrap()
+                    let event = crate::telemetry::unknown(
+                        job.command,
+                        request,
+                        None,
+                        &error,
+                        &journal.placed,
                     );
-                    if !job.unknown_reported
-                        && let Some(request) = job.submission_request
-                    {
-                        let event = crate::telemetry::unknown(
-                            job.command,
-                            request,
-                            None,
-                            &error,
-                            &journal.placed,
-                        );
-                        cx.event(event.level, event.code, event.message, event.fields);
-                    }
-                }
-            }
-
-            if let Some(journal) = &journal {
-                if !journal.placed.is_empty() {
-                    error.message = format!(
-                        "{}; previously placed order indexes: {}",
-                        error.message,
-                        serde_json::to_string(&journal.placed).unwrap()
-                    );
+                    cx.event(event.level, event.code, event.message, event.fields);
                 }
             } else if !job.ids.is_empty() {
                 let indexes = job.ids.join_with(",");
-                error.message = format!(
-                    "{}; previously placed order indexes: {indexes}",
-                    error.message
-                );
+                error.message = format!("{}{PLACED_INDEXES}{indexes}", error.message);
             }
             if (job.effective || !job.ids.is_empty())
                 && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))

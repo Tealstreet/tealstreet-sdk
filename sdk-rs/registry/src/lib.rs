@@ -257,11 +257,13 @@ struct Startup {
     private_feed: safe_cex_engine::signing_policy::PrivateFeedPolicy,
 }
 
+// Taken by value here, each venue's branch below would hold its engine on the stack again.
+#[allow(clippy::boxed_local)]
 fn finish<T: Visit, V: Venue + 'static>(
     visitor: T,
     policy: PublicFeedPolicy,
     startup: Startup,
-    mut engine: Engine<V>,
+    mut engine: Box<Engine<V>>,
 ) -> Result<T::Output, VenueError> {
     engine.set_public_feed_policy(policy).map_err(invalid)?;
     engine.set_private_feed_policy(startup.private_feed)?;
@@ -270,7 +272,7 @@ fn finish<T: Visit, V: Venue + 'static>(
         engine.set_frame_fed().map_err(invalid)?;
     }
     engine.set_log_level(startup.log_level);
-    Ok(visitor.visit(engine))
+    Ok(visitor.visit(*engine))
 }
 
 #[cfg(feature = "polymarket")]
@@ -1911,7 +1913,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 subaccount_id,
             };
             config.validate().map_err(|error| invalid(&error))?;
-            let mut engine = Engine::new(safe_cex_venue_derive::Derive::new(config), entropy)?;
+            let mut engine = Engine::boxed(safe_cex_venue_derive::Derive::new(config), entropy)?;
             engine.set_signer(signer)?;
             engine.set_identities(identities)?;
             finish(visitor, policy, startup, engine)
@@ -1954,7 +1956,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             } else {
                 None
             };
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 Grvt::with_signing(
                     GrvtOptions {
                         testnet: options.testnet,
@@ -2009,7 +2011,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 secondary,
             )
             .map_err(invalid)?;
-            let mut engine = Engine::new(venue, entropy)?;
+            let mut engine = Engine::boxed(venue, entropy)?;
             engine.set_signer(signer)?;
             engine.set_identities(identities)?;
             finish(visitor, policy, startup, engine)
@@ -2021,7 +2023,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 visitor,
                 policy,
                 startup,
-                Engine::new(
+                Engine::boxed(
                     Polymarket::new(PolymarketOptions {
                         public_data_only: options.public_data_only,
                         key: options.key.take(),
@@ -2041,7 +2043,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 return Err(invalid("Paradex requires its primary signing provider"));
             }
             let registered = identities.clone();
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 Paradex::new(ParadexOptions {
                     testnet: options.testnet,
                     public_data_only: options.public_data_only,
@@ -2087,7 +2089,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             let mut identities = identities;
             let credentials_ignored =
                 apexomni_unsignable(&mut identities, options.public_data_only)?;
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 ApexOmni::new(ApexOmniOptions {
                     testnet: options.testnet,
                     public_data_only: options.public_data_only,
@@ -2122,7 +2124,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 vault: options.vault.take(),
             };
             config.validate().map_err(|error| invalid(&error))?;
-            let mut engine = Engine::new(safe_cex_venue_txflow::TxFlow::new(config), entropy)?;
+            let mut engine = Engine::boxed(safe_cex_venue_txflow::TxFlow::new(config), entropy)?;
             engine.set_signer(signer)?;
             engine.set_identities(identities)?;
             finish(visitor, policy, startup, engine)
@@ -2151,7 +2153,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     "Kraken credentials belong in signer setup, not engine options",
                 ));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 Kraken::with_signing(
                     KrakenOptions {
                         testnet: options.testnet,
@@ -2171,7 +2173,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             visitor,
             policy,
             startup,
-            Engine::new(
+            Engine::boxed(
                 KrakenSpot::new(KrakenOptions {
                     // Spot private reads are POSTs and retain primary credentials.
                     read_credentials: None,
@@ -2203,7 +2205,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 return Err(invalid("Engine signing provider is required"));
             }
             let installed = identities.clone();
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 AsterDex::new(AsterOptions {
                     testnet: options.testnet,
                     public_data_only: options.public_data_only,
@@ -2234,7 +2236,7 @@ pub fn build_with_signer_in_context<T: Visit>(
         "orderly" | "kodiakfi" | "mode" | "what" | "woofi" => {
             orderly_rules(&options)?;
             let (provider, identities) = orderly_signer(&options)?;
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 Orderly::new(OrderlyOptions {
                     broker: match venue {
                         "kodiakfi" => OrderlyBroker::KodiakFi,
@@ -2287,7 +2289,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Lighter requires its installed primary signer"));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 Lighter::new(LighterOptions {
                     robinhood: venue == "lighter-robinhood",
                     remote_signer: options.lighter_remote_signer,
@@ -2335,7 +2337,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 Bitrue::new(BitrueOptions {
                     read_credentials: identities.secondary,
                     credentials: identities.primary,
@@ -2381,7 +2383,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 BitunixFutures::new(BitunixOptions {
                     read_credentials: identities.secondary,
                     credentials: identities.primary,
@@ -2411,7 +2413,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     "Backpack signing refs require an installed provider",
                 ));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 Backpack::new(BackpackOptions {
                     identity: identities.primary.clone(),
                     read_identity: identities.secondary.clone(),
@@ -2446,7 +2448,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 Blofin::new(BlofinOptions {
                     broker_attribution: options.broker_attribution,
                     broker_id: options
@@ -2476,7 +2478,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 MexcFutures::new(MexcOptions {
                     signing_policy: remote_signing_policy("mexc"),
                     recv_window: tighter_recv_window(options.recv_window),
@@ -2509,7 +2511,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 PhemexPerpetuals::new(PhemexOptions {
                     read_credentials: identities.secondary,
                     testnet: options.testnet,
@@ -2541,7 +2543,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 BinanceFutures::new(BinanceOptions {
                     signing_policy: remote_signing_policy(venue),
                     recv_window: options.recv_window,
@@ -2567,7 +2569,7 @@ pub fn build_with_signer_in_context<T: Visit>(
         #[cfg(feature = "kucoinspot")]
         "kucoinspot" => {
             let (venue, identities) = kucoin_setup::venue_options(&mut options, signer.is_some())?;
-            let mut engine = Engine::new(KucoinSpot::new(venue), entropy)?;
+            let mut engine = Engine::boxed(KucoinSpot::new(venue), entropy)?;
             engine.set_signer(signer)?;
             engine.set_identities(identities)?;
             finish(visitor, policy, startup, engine)
@@ -2575,7 +2577,7 @@ pub fn build_with_signer_in_context<T: Visit>(
         #[cfg(feature = "kucoin")]
         "kucoin" => {
             let (venue, identities) = kucoin_setup::venue_options(&mut options, signer.is_some())?;
-            let mut engine = Engine::new(Kucoin::new(venue), entropy)?;
+            let mut engine = Engine::boxed(Kucoin::new(venue), entropy)?;
             engine.set_signer(signer)?;
             engine.set_identities(identities)?;
             finish(visitor, policy, startup, engine)
@@ -2603,7 +2605,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 public_data_only: options.public_data_only,
                 credentials: identities.primary,
             };
-            let mut engine = Engine::new(Bingx::new(venue_options), entropy)?;
+            let mut engine = Engine::boxed(Bingx::new(venue_options), entropy)?;
             engine.set_signer(signer)?;
             finish(visitor, policy, startup, engine)
         }
@@ -2626,7 +2628,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 WeexFutures::new(WeexOptions {
                     read_credentials: identities.secondary,
                     public_data_only: options.public_data_only,
@@ -2665,7 +2667,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 Woo::new(WooOptions {
                     credentials: identities.primary.clone(),
                     read_signing: identities.secondary.clone(),
@@ -2725,7 +2727,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 }),
             };
             options.validate().map_err(|error| invalid(&error))?;
-            let mut engine = Engine::new(BybitLinear::new(options), entropy)?;
+            let mut engine = Engine::boxed(BybitLinear::new(options), entropy)?;
             engine.set_signer(signer)?;
             engine.set_identities(registered)?;
             finish(visitor, policy, startup, engine)
@@ -2752,7 +2754,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 BitgetFutures::new(BitgetOptions {
                     read_credentials: identities.secondary,
                     credentials: identities.primary,
@@ -2788,7 +2790,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 return Err(invalid("Engine signing provider is required"));
             }
             let registered = identities.clone();
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 Cryptocom::new(CryptocomOptions {
                     credentials: identities.primary,
                     secondary_validation: options
@@ -2833,7 +2835,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 enable_spot_markets: venue == "hyperliquid" && options.enable_spot_markets,
                 fast_book: venue == "hyperliquid" && options.hyperliquid_fast_book,
             };
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 if venue == "hyperliquidspot" {
                     Hyperliquid::new_spot(config)
                 } else {
@@ -2864,7 +2866,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::new(
+            let mut engine = Engine::boxed(
                 Okx::new(OkxOptions {
                     read_credentials: identities.secondary,
                     testnet: options.testnet || venue.ends_with("demo"),

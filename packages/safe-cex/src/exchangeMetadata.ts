@@ -47,6 +47,8 @@ export type ExchangeMetadata = {
   enabledInDev: boolean;
   /** Whether this exchange is enabled in preview/staging environment */
   enableInPreview?: boolean;
+  /** Override the production flag for the CLI account inventory. */
+  enabledInCli?: boolean;
   /**
    * Hide this exchange from the "add API key" picker while keeping it fully
    * runnable for accounts already saved against it.
@@ -1735,6 +1737,7 @@ const DeriveMetadata: ExchangeMetadata = {
   requiresApplicationId: true,
   supportsSubaccount: true,
   enabled: false,
+  enabledInCli: true,
   enabledInDev: true,
   enableInPreview: false,
   supportsTestnet: true,

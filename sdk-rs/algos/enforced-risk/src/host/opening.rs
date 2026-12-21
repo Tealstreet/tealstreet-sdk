@@ -3,12 +3,11 @@
 
 use std::rc::Rc;
 
-use safe_cex_num::{js_number_string, math_max, math_min};
+use safe_cex_num::{js_number_string, math_min};
 
 use super::messages::{self, RuntimeMessage};
 use super::state::{AutoStopState, HostPosition};
-use crate::core::auto_stop::auto_stop_add_floor;
-use crate::core::budget::first_tick_past;
+use crate::core::auto_stop::{auto_stop_add_floor, auto_stop_entry_bound, auto_stop_entry_prices};
 use crate::core::exposure::valid_price;
 use crate::types::{
     AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions,
@@ -304,8 +303,8 @@ pub fn decide_enforced_risk_opening(
 }
 
 /// Whether one lot of each of `candidate`'s legs is admitted on the real book (the trader's stops
-/// back) with its stop at the nearest tick past the market and its own legs. Entries resting
-/// deeper are not looked at: a stop they would strand refuses, which keeps the gate's own wording.
+/// back) with its stop at the nearest tick past every entry the core's search walks past: the
+/// market, the working entries, the extra entries and the order's own legs (TEAL-858).
 fn smallest_fits_nearer(
     state: &AutoStopState,
     book: &Book,
@@ -321,19 +320,12 @@ fn smallest_fits_nearer(
     if !valid_price(Some(lot_step)) || !valid_price(Some(reference)) || !valid_price(Some(tick)) {
         return false;
     }
-    let is_long = side == PositionSide::Long;
-    let deepest = candidate
-        .legs
-        .iter()
-        .flat_map(|leg| std::iter::once(leg.price).chain(leg.trigger))
-        .fold(reference, |deep, price| {
-            if is_long {
-                math_min(deep, price)
-            } else {
-                math_max(deep, price)
-            }
-        });
-    let nearest = first_tick_past(deepest, tick, is_long);
+    let entry_prices = auto_stop_entry_prices(book, side, &candidate.legs);
+    // an unreadable entry price leaves the core reading `unknown`, which names no floor
+    if entry_prices.iter().any(|price| !valid_price(Some(*price))) {
+        return false;
+    }
+    let nearest = auto_stop_entry_bound(&entry_prices, reference, tick, side == PositionSide::Long);
     if !valid_price(Some(nearest)) {
         return false;
     }

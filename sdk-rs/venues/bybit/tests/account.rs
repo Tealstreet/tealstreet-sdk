@@ -5598,3 +5598,55 @@ fn a_wallet_reply_keeps_its_own_send_time_when_a_follow_up_read_goes_out() {
     );
     assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
 }
+
+/// TEAL-933: an order update during the list after a reconnect drops that market from the list.
+#[test]
+fn a_list_refused_for_one_market_after_a_reconnect_is_read_again() {
+    const SUBSCRIBED: &str = r#"{"success":true,"ret_msg":"","op":"subscribe"}"#;
+    let mut h = ready();
+    let answer = |h: &mut Harness| {
+        while !h.requests.is_empty() {
+            let request = h.requests.remove(0);
+            let body = if request.url.contains("wallet-balance") {
+                WALLET
+            } else {
+                EMPTY_LIST
+            };
+            h.reply(request.id, 200, body);
+        }
+    };
+    h.message("/v5/private", SUBSCRIBED);
+    answer(&mut h);
+    let old = h.socket("/v5/private").unwrap();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    h.advance(2_000.);
+    answer(&mut h);
+    let socket = h.socket("/v5/private").unwrap();
+    assert_ne!(socket, old);
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"auth"}"#,
+    );
+    h.message("/v5/private", SUBSCRIBED);
+    assert!(h.has_request("/v5/order/realtime"));
+    h.message(
+        "/v5/private",
+        &order_frame("New", "0", "0.002", "EC_NoError"),
+    );
+    answer(&mut h);
+    assert!(h.engine.store().loaded().orders_stale);
+    for _ in 0..4 {
+        h.message(
+            "/v5/private",
+            r#"{"success":true,"ret_msg":"pong","op":"ping"}"#,
+        );
+        h.advance(5_000.);
+        answer(&mut h);
+    }
+    assert_eq!(h.socket("/v5/private"), Some(socket), "never reconnected");
+    assert!(!h.engine.store().loaded().orders_stale);
+}

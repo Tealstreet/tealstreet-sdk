@@ -122,6 +122,9 @@ pub enum ErrorCause {
     /// fresh resync, so it was not accepted: an expected refusal, never on an Unknown.
     /// A tag on an ordinary refusal, not `classify::Verdict::NonceRefused` (NotSent, no resend).
     StaleNonce,
+    /// Refused before entry: an earlier order on the symbol waits for a fresh orders read,
+    /// after which the same order may be sent. Nothing went out.
+    OrderFenced,
     ProtectiveAmendRefused,
     #[serde(rename = "WRITE_HTTP_4XX")]
     WriteHttp4xx,

@@ -22,6 +22,10 @@ retain full sections. This keeps unchanged row identities and bounded replay wor
 
 # CLAUDE.md - safe-cex Package
 
+The CLI account inventory reads `exchangeMetadata` through
+`getSupportedExchangeAccountCredentialSchemas`. Derive uses `enabledInCli`
+for LOCAL trading while its browser rollout follows the web environment flags.
+
 The Rust-only beta build admits only `src/exchanges/rust/betaVenues.ts` names.
 Hosted construction follows that full roster for public and private accounts.
 Bitrue admission is restored by SDK #3502; #3317 dropped a live venue without
@@ -2085,6 +2089,12 @@ A page engine's host rejection with no typed kind (the engine's `CommandFailed` 
 message-only text) gets that kind only for a `fetch*`/`refresh*` op whose text is an unanswered
 request (`Request timed out`, transport `disconnect`/`direct-fetch`/`timeout`), as the soft shape
 does. A typed kind stands, and writes stay unclassified (TEALSTREET-NEXT-EQV/EQZ).
+
+**A placement, amend or cancel-all the uncertain-order fence refuses carries
+`cause_code: ORDER_FENCED`** (engine `ErrorCause::OrderFenced`, TEAL-929). It is
+always `notSent`, and the same order may be sent again once orders are re-read.
+Match the code, not the message. Only break-even's replacement stop retries on it.
+A blocked placement emits no exchange `error`: its caller gets the rejection and reports it.
 
 **An edit or cancel of an order the venue says is already filled or cancelled carries
 `cause_code: ORDER_GONE`** (engine `ErrorCause::OrderGone`, set through

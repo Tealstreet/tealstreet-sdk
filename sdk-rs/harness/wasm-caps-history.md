@@ -5520,3 +5520,147 @@ reported tp/sl trigger types published by `map_orders`. Rule 17 adds the
 | module | measured B | cap before | cap after | reserve B |
 | --- | ---: | ---: | ---: | ---: |
 | BloFin | 2376314 | 2375680 | 2386944 | 10630 |
+
+## 2026-12-18 — TEAL-868 BloFin protective cancel fencing and chunk put-backs (#4432)
+
+Rust SDK run 50296606851 at PR head `f8ca924a9cf676189629044af9f7f12a130d5eb8`
+measured the BloFin family web and Node modules at 2,387,889 B (SHA-256
+`cbdbdc739f47209d0d90a62f130f5d2c99b515dcbfd0f6a787b1e01a15f33cce`) in the
+[family job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50296606851/job/155141058749)
+and the
+[replay measurement job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50296606851/job/155141061000),
+945 B over its 2,386,944 B cap. The growth is the kept-leg release check
+(`KeptProtection`), the per-chunk put-back ordering (`add_cancels_and_restores`) and
+the multi-opposite merge refusal. Rule 17 adds the 10,240 B reserve and rounds up to
+a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2387889 | 2386944 | 2398208 | 10319 |
+
+## 2026-12-18 — TEAL-868 combined cap after merging master (#4432)
+
+Rust SDK run 50306872299 at PR head `5d47461b99f0f46ff4df1ff2c6cd0cdbc4c8175b`
+(the TEAL-868 BloFin fencing merged with master `c00327e7`) measured the combined web and
+Node modules at 19,893,210 B (SHA-256
+`bf640cc89365512a60ce80e40ae8b552b018cb59908a08a65b7327231fb37dc8`) in the
+[replay combined consumers job](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50306872299/job/155175924978),
+2,010 B over its 19,891,200 B cap. The growth is the BloFin kept-leg release check,
+per-chunk put-back ordering and split-merge refusal, which the BloFin family entry above
+already covers. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19893210 | 19891200 | 19903488 | 10278 |
+
+## 2026-12-18 — TEAL-868 owed put-backs on an early stop (#4432)
+
+Commit `2e2ab52bd1` (TEAL-868 Codex r5 and Claude r5 fixes) measured locally with the
+pinned binaryen 132 `wasm-opt` and `sdk-rs/harness/build.sh`. The BloFin family web and
+Node modules measured 2,404,055 B (SHA-256
+`c0f6253df03e2fdc1bd10783b0ee013108e3403d558474bb32fd460c65784970`), 5,847 B over its
+2,398,208 B cap. The combined web and Node modules measured 19,903,971 B (SHA-256
+`dc1dd37641808a28d1b8bddfc9a5b7ddf3ed6ffb131b2b1766579c8430ddac43`), 483 B over its
+19,903,488 B cap. The same local build of the previous head `c2f5636455` measured
+2,394,847 B and 19,895,834 B, so the growth is 9,208 B and 8,137 B. It comes from
+master-order chunk interleaving, split-prefix withholding, the withheld-symbol journal note
+and the put-backs still sent when the command stops early. Rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. The PR's CI family and combined jobs give the
+authoritative measurement.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| BloFin | 2404055 | 2398208 | 2414592 | 10537 |
+| combined | 19903971 | 19903488 | 19914752 | 10781 |
+
+## 2026-12-19 — TEAL-892 skipped put-backs after a refused cancel row (#4437)
+
+Commit `7f2b71bdb4` measured by its own CI (`Rust / replay combined consumers`, run
+50462004502, job 155704158241): the combined web and Node modules are 19,917,452 B, 2,700 B
+over the 19,914,752 B cap. Master `c5c059a607` measured 19,914,654 B in run 50432275291, 98 B
+under that cap, so this PR's growth is 2,798 B. It comes from tagging each put-back with its
+kept leg, dropping it when the cancel row is refused, and settling and naming the dropped
+write. BloFin measured 2,409,766 B (master 2,407,044 B), under its 2,414,592 B cap, so its cap
+is unchanged. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19917452 | 19914752 | 19928064 | 10612 |
+
+## 2026-12-19 — TEAL-922 break-even replacement after a failed cancel (#4444)
+
+Commit `c1ea017179` measured by its own CI family artifacts (run 50497859345) against master
+`71b006e917` (run 50493942330). Every family grows by 2,919 to 4,792 B, most by about 3,490 B.
+The growth is in the shared exec crate: the record of an unconfirmed cancel, the message naming
+the old stops still open, the combined outcome of two failures, and the pre-cancel preparation
+check. Nine families had less reserve left than that. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Families still under their caps are unchanged.
+
+| module | master B | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| bingx | 2606313 | 2609811 | 2609152 | 2620416 | 10605 | `53d753100df6c477003ec33fdf1bfaccc8290a7ae7af22327cf17719d7f267ac` |
+| bitunix | 2320410 | 2323906 | 2321408 | 2334720 | 10814 | `caf9a78981c6631b11d19c14c8394659cd98cfe008b06ea6690095bebb4fd5de` |
+| grvt | 2392907 | 2396392 | 2393088 | 2407424 | 11032 | `df44b52a981a3aecf31afa029c20135ae324271b9a930cef4ffa670d5114a709` |
+| kucoinspot | 2866386 | 2871178 | 2869248 | 2881536 | 10358 | `a368dc1b5126ad75d60237155b3824d90261b33071ccc704b2fe98b104803969` |
+| okx | 2401628 | 2405112 | 2403328 | 2415616 | 10504 | `10fe8343ff315221b208b43f3a0c872bfd22d0b8614c170062eb7a2cf32a80ae` |
+| paradex | 2585521 | 2589023 | 2588672 | 2599936 | 10913 | `332a79046f264be51fb7d16fac6e00232318962301f9e271972b1f58d5cc0cec` |
+| phemex | 2423695 | 2427101 | 2423808 | 2438144 | 11043 | `7f2ae7bb8c97317563cecf39d43e76e6826e2f07bca827594afd11b485a94d74` |
+| polymarket | 1896289 | 1899775 | 1896448 | 1910784 | 11009 | `69dc1b8ab55e41379a50601aed642682a279ee07c0cc33046bc4429be75ac86a` |
+| woo | 3136221 | 3140975 | 3138560 | 3151872 | 10897 | `a58b19966559736d8024a43e3de1a840de8d6262823c0acc0740281f5b42dcf0` |
+
+The review follow-up adds the unknown-outcome wording and keeps the venue details of a failed
+call. Bitget and Coinbase had 669 B and 755 B left at `c1ea017179`, too little for it, so they are
+raised from the same measurements.
+
+| module | master B | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| bitget | 3156019 | 3159395 | 3160064 | 3170304 | 10909 | `4a03a171091a37a57b32d997f2edc81f60a54aa0613e588032eec5258f6b95c2` |
+| coinbase | 2604907 | 2608397 | 2609152 | 2619392 | 10995 | `f9c05f28d373eb8480e7a0ed6c06abc2acddbd60457d824c1667610e4b7cf494` |
+
+## 2026-12-19 — TEAL-929 break-even waits out the order fence (#4445)
+
+Commit `4ce1a774c8` measured by its own CI family artifacts (run 50506249999). The growth is
+the replacement stop's retry loop in the shared exec crate and the `ORDER_FENCED` cause.
+Families over their cap, or with under 1 KiB left for the review follow-up, are raised. Rule 17
+adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| asterdex | 2583375 | 2583552 | 2593792 | 10417 | `d28a156652ca992e1c7bf1e30125ada3e3fa0808d41a5a9175e0701d531ff485` |
+| binance | 2743894 | 2743296 | 2754560 | 10666 | `fffed4efa7e4ae323be57248ae90ce97c8327b807dbe570e1976ea0b49b14c1c` |
+| bitrue | 2177739 | 2178048 | 2188288 | 10549 | `485c66b70fbee7993b9d431fac841fb1d859e845f9cccb795c03d7a0c3619f5f` |
+| blofin | 2416162 | 2414592 | 2426880 | 10718 | `5abb9ff6930aae403c8675947918f074059f02ae492f15a615fbffad2e1199f8` |
+| bybit | 2956296 | 2955264 | 2967552 | 11256 | `2359474f0aeb375d61eda23bc06e25176572243032847644c9a11ccb0a113213` |
+| kucoin | 2151923 | 2152448 | 2162688 | 10765 | `3f16e8939253fc523eb022e22fe4037cfffb78d58c8056be80e4923bf3e1b23d` |
+| mexc | 2234117 | 2234368 | 2244608 | 10491 | `60c80551644b4a511e2d12b9baa715c0040652afd552fc49e1b48510916a2b14` |
+| txflow | 2423782 | 2422784 | 2434048 | 10266 | `05e65e316d63ed50b79a6ef4fc8071be541d060328ee6bdb744c32ee95e1f268` |
+
+## 2026-12-20 — TEAL-933 order lists marked stale across a stream gap (#4447)
+
+Commit `c09f0f5828` measured by its own CI family artifacts and combined job (run 50551291153,
+job 155981444136). The growth is the shared engine's gap tracking: which sockets carry orders, and
+which parts of the account were listed since. Two later commits add a few conditions and a Bybit
+re-read. Modules over their cap, or with under 1 KiB left for those, are raised. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| apexomni | 2381118 | 2381824 | 2392064 | 10946 | `74e04344ead68c7ccc1828bb851c666c184d55b92302d0a0e224fed184d8f2a6` |
+| backpack | 2410906 | 2411520 | 2421760 | 10854 | `8f1e8c4832842df00fc9269f877db99ca848c5a6a8c61f4426e64d3f910d88b2` |
+| cryptocom | 2082908 | 2082816 | 2094080 | 11172 | `c433cdb846269c8e0c66eefc6c4137f035894471985c43d9f82e7a0b794f0aae` |
+| hyperliquid | 2658293 | 2658304 | 2668544 | 10251 | `1b9bd941362c9df62f770de7b0393ea1fddbf5ddc8c3d0f451394d9aa658b3d6` |
+| kraken | 2556064 | 2555904 | 2567168 | 11104 | `5aee21521462f2bd2eaaa796e5aa15677d4757f78eb1dbef90d927ad98a99e7a` |
+| lighter | 2591950 | 2592768 | 2603008 | 11058 | `a8d95bee35f664ddf24563784e951af6d19eba76459508049e352e3f523eea6e` |
+| weex | 2298285 | 2298880 | 2309120 | 10835 | `e26393ecf0554e8b60cc96abf53f14e63cc5f82384b6e9eff47a62582e693731` |
+| combined | 19931946 | 19928064 | 19942400 | 10454 | `37b17bda1bffc2008db32e778f0e08eb39eeb0c734898bd81bec19e8d6beb8ef` |
+
+## 2026-12-20 — TEAL-939 whole-position stops on BloFin, Bitunix and WOO (#4451)
+
+Commit `b8b966ee07` measured by its own CI combined job (run 50615899768, job 156183024353), 274 B over
+the cap. TEAL-933 left 10,454 B under it when it was measured. Rule 17 adds the 10,240 B reserve and rounds
+up to a KiB. The WOO commit that follows is small and uses that reserve. Families are unchanged: woo,
+bitunix and blofin have 5,615 B, 6,097 B and 9,264 B left.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 19942674 | 19942400 | 19953664 | 10990 | `77d1f2e1a4fffd3f4903952fe103234e924b6fbbe06353be9c04812ec930d900` |

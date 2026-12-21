@@ -16,6 +16,21 @@ updates the baseline before the command completes. Missing, ambiguous
 or unreadable evidence leaves the command Unknown. The read never resends the
 write.
 
+## TP/SL cancel confirmation (TEAL-919)
+
+`/tpsl/cancel_order` answers code zero with `{"orderId":"…","clientId":null}`
+(captured live). The [cancel docs](https://www.bitunix.com/api-docs/futures/tp_sl/cancel_tp_sl_order.html)
+say a successful reply does not mean the cancel succeeded. A receipt for the
+exact target ID, with `clientId` null or absent and no other field, is held
+open in the engine (`Cx::http_pending_cancel`). The command then reads
+[TP/SL history](https://www.bitunix.com/api-docs/futures/tp_sl/get_history_tp_sl_order.html)
+once for the symbol (`limit=100`) on Primary, with a five-second timeout. The
+cancel is Applied only when exactly one row has that ID and symbol and status
+`CANCELED`. Absence, any other status, duplicates or an unreadable or lost
+read leave it Unknown. A kept sibling leg is placed only after that proof. Any
+other receipt stays Unknown without a read. The read never resends the cancel.
+Ordinary order history never lists TP/SL IDs, so it cannot serve as this proof.
+
 ## Cancelling a dropped row (TEAL-289)
 
 A row that a snapshot dropped while it was open (`Store::lost_order`, after a reconnect

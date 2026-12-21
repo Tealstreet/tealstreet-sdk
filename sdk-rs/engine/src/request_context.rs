@@ -1501,6 +1501,13 @@ pub struct PendingPlacement {
     pub(super) attempt: RequestId,
 }
 
+/// One live, executed cancellation awaiting an authoritative read's proof.
+/// The receipt is engine-bound and cannot be constructed by a host.
+pub struct PendingCancel {
+    pub(super) context: Context,
+    pub(super) attempt: RequestId,
+}
+
 struct WriteAttempt {
     id: RequestId,
     // A classified RefusedResend verdict: the only evidence one resend may use.
@@ -2002,6 +2009,16 @@ impl CommandWrites {
         {
             return Err(Error::Invalid);
         }
+        self.resolve_pending(id, ids)
+    }
+    /// A pending cancellation whose effect an authoritative read proved.
+    pub(super) fn confirm_cancel(&mut self, id: RequestId) -> Result<(), Error> {
+        if self.sealed {
+            return Err(Error::Invalid);
+        }
+        self.resolve_pending(id, Vec::new())
+    }
+    fn resolve_pending(&mut self, id: RequestId, ids: Vec<String>) -> Result<(), Error> {
         let index = self
             .attempts
             .iter()
