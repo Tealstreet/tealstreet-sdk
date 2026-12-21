@@ -99,7 +99,8 @@ impl AccountSigner {
     /// attempt's lease); a request claimed before may still reach the wire, as its transport
     /// runs after the claim with no lease.
     pub(crate) fn resident_authority(&self) -> Option<safe_cex_engine::CommandAuthority> {
-        let resident = Arc::downgrade(self.resident.lock().unwrap().as_ref()?);
+        // a poisoned lock cannot sign, as in `resident_available` (#4464 review F)
+        let resident = Arc::downgrade(self.resident.lock().ok()?.as_ref()?);
         let state = Arc::downgrade(&self.state);
         Some(Arc::new(move || {
             let state = state.upgrade()?;
