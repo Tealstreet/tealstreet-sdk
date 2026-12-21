@@ -2931,7 +2931,10 @@ async fn a_queued_resident_write_is_fenced_by_its_authority() {
             account.holders.lock().unwrap().maintaining_holds += 1;
             assert!(authority().is_none(), "a maintaining client came and went");
             let authority = (gate.authority)(2).unwrap();
-            assert!(authority().is_some(), "control: a write authorized after it");
+            assert!(
+                authority().is_some(),
+                "control: a write authorized after it"
+            );
 
             let guard = authority().unwrap();
             assert!(

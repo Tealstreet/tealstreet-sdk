@@ -732,7 +732,7 @@ impl Store {
     /// Keep terminal execution evidence when a later order snapshot drops the closed row.
     /// Only call this after accepting an execution with a venue-validated group identity.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn note_filled_stop_group(&mut self, order: &Order) {
+    pub fn note_filled_stop_group(&mut self, order: &Order, position_closed: bool) {
         if let Some(group_id) = &order.parent_id
             && group_id != &order.id
             && order.kind == crate::model::OrderType::StopLoss
@@ -743,7 +743,7 @@ impl Store {
                 group_id: group_id.clone(),
                 symbol: order.symbol.clone(),
                 side: order.side,
-                position_closed: false,
+                position_closed,
             });
         }
     }
@@ -752,7 +752,7 @@ impl Store {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn note_terminal_stop_group(&mut self, mut group: FilledStopGroup) {
         const MAX_FILLED_STOP_GROUPS: usize = 256;
-        group.position_closed =
+        group.position_closed |=
             self.positions_complete() && Self::stop_group_side_flat(&self.positions, &group);
         let groups = self.filled_stop_groups.get_or_insert_default();
         if groups.iter().any(|prior| {

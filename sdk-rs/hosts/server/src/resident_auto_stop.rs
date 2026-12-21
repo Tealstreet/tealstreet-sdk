@@ -634,7 +634,7 @@ impl Unresolved {
                         .then_some(Reconciled::GroupFilled)
                 } else if rows
                     .iter()
-                    .any(|order| matches!(order.status, Closed | Canceled))
+                    .any(|order| self.terminal_row_ends_place(store, order))
                     || (filled && rows.is_empty() && self.guards_nothing(store, guards))
                 {
                     Some(Reconciled::Ended)
@@ -670,6 +670,20 @@ impl Unresolved {
             }
             Pending::Cancel => (!rows.iter().any(live)).then_some(Reconciled::Ended),
         }
+    }
+
+    fn terminal_row_ends_place(&self, store: &AlgoStore, order: &engine::Order) -> bool {
+        use engine::OrderStatus::{Canceled, Closed};
+        // Orderly may close a displayed child from its root's status, even after a partial fill.
+        let orderly_group = matches!(
+            store.venue.as_str(),
+            "orderly" | "woofi" | "kodiakfi" | "mode" | "what"
+        ) && !self.ids.contains(&order.id)
+            && order
+                .parent_id
+                .as_ref()
+                .is_some_and(|group| self.ids.contains(group));
+        order.status == Canceled || (order.status == Closed && !orderly_group)
     }
 
     /// A terminal Orderly fill still needs an authoritative view of the group's live legs.

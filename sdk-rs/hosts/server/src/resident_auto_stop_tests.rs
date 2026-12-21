@@ -1342,10 +1342,22 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
         leg.parent_id = Some(if own { "group-1" } else { "trader-group" }.into());
         leg.status = engine::OrderStatus::Closed;
         leg.filled = 0.1;
+        if show_closed {
+            let mut inherited = leg.clone();
+            inherited.extra.get_or_insert_default().stop_scope =
+                Some(engine::StopScope::Standalone);
+            world.venue.store.borrow_mut().orders.push(inherited);
+            world.resident.round(true).await;
+            assert!(
+                !world.resident.held().is_empty(),
+                "a group row can inherit the root's status"
+            );
+            world.venue.store.borrow_mut().orders.pop();
+        }
         let mut native = safe_cex_engine::Store::default();
         native.set_positions(world.venue.store.borrow().positions.clone());
         native.reconcile_positions(true);
-        native.note_filled_stop_group(&leg);
+        native.note_filled_stop_group(&leg, false);
         {
             let mut store = world.venue.store.borrow_mut();
             store.filled_stop_groups = native.filled_stop_groups();

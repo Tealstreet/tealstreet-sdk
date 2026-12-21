@@ -81,13 +81,15 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
 
 #[test]
 fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
-    for (terminal_fields, before_ack) in [
+    for (terminal_fields, before_ack, closes_before_report) in [
         (
             r#","symbol":"PERP_BTC_USDC","side":"SELL","executedQuantity":1,"executedPrice":49000"#,
             false,
+            false,
         ),
-        ("", false),
-        ("", true),
+        ("", false, false),
+        ("", true, false),
+        ("", false, true),
     ] {
         let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
         actions(&mut engine);
@@ -110,8 +112,20 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         let terminal = format!(
             r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED"{terminal_fields}}}}}"#
         );
+        let close_and_reopen = |engine: &mut support::Driver| {
+            for (seq, position_qty) in [(1, 0), (2, 2)] {
+                ws(
+                    engine,
+                    socket,
+                    &format!(
+                        r#"{{"topic":"position","ts":3200,"data":{{"positions":[{{"symbol":"PERP_BTC_USDC","position_qty":{position_qty},"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":{seq}}}]}}}}"#
+                    ),
+                );
+            }
+        };
         if before_ack {
             ws(&mut engine, socket, &terminal);
+            close_and_reopen(&mut engine);
             assert!(engine.store().filled_stop_groups().is_none());
         }
         reply(
@@ -158,6 +172,10 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
                 assert!(engine.store().filled_stop_groups().is_none());
             }
             let _ = engine.take_frame(3000.0);
+            if closes_before_report {
+                close_and_reopen(&mut engine);
+                let _ = engine.take_frame(3200.0);
+            }
             ws(&mut engine, socket, &terminal);
         }
 
@@ -170,7 +188,10 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         assert_eq!(groups[0].group_id, "600");
         assert_eq!(groups[0].symbol, "BTCUSDC");
         assert_eq!(groups[0].side, OrderSide::Sell);
-        assert!(!groups[0].position_closed);
+        assert_eq!(
+            groups[0].position_closed,
+            before_ack || closes_before_report
+        );
         let frame = engine.take_frame(3100.0).expect("native order wake");
         assert!(
             safe_cex_engine::wire::sections(frame)
@@ -178,16 +199,10 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         );
         assert!(safe_cex_engine::wire::fills(frame).unwrap().is_empty());
 
-        for (seq, position_qty) in [(1, 0), (2, 2)] {
-            ws(
-                &mut engine,
-                socket,
-                &format!(
-                    r#"{{"topic":"position","ts":3200,"data":{{"positions":[{{"symbol":"PERP_BTC_USDC","position_qty":{position_qty},"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":{seq}}}]}}}}"#
-                ),
-            );
-            assert!(engine.store().filled_stop_groups().unwrap()[0].position_closed);
+        if !before_ack && !closes_before_report {
+            close_and_reopen(&mut engine);
         }
+        assert!(engine.store().filled_stop_groups().unwrap()[0].position_closed);
         assert_eq!(engine.store().position("BTCUSDC").unwrap().contracts, 2.0);
     }
 }
