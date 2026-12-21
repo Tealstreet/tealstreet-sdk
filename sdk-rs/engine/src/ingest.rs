@@ -2607,7 +2607,7 @@ pub(crate) mod tests {
     /// outranks it, so no reader sees both.
     #[test]
     fn stop_loss_absence_round_trips_and_yields_to_a_stop_price() {
-        use crate::model::{OrderExtra, order_trigger_word as word};
+        use crate::model::{OrderExtra, OrderStatus, OrderType, order_trigger_word as word};
         let row = |id: &str, stop_loss| {
             let mut order = crate::model::CancelOrderRef {
                 id: id.into(),
@@ -2621,8 +2621,21 @@ pub(crate) mod tests {
             });
             order
         };
+        let mut leg = row("legged__stop_loss", None);
+        (leg.parent_id, leg.kind, leg.extra) = (Some("legged".into()), OrderType::StopLoss, None);
+        let mut gone = row("cleared__stop_loss", None);
+        (gone.parent_id, gone.kind, gone.extra) =
+            (Some("cleared".into()), OrderType::StopLoss, None);
+        gone.status = OrderStatus::Canceled;
         let mut source = Store::default();
-        source.set_orders(vec![row("bare", None), row("priced", Some(90.0))]);
+        source.set_orders(vec![
+            row("bare", None),
+            row("priced", Some(90.0)),
+            row("legged", None),
+            leg,
+            row("cleared", None),
+            gone,
+        ]);
         let (store, _) = round_trip(&source);
         let absent = |id: &str| {
             let extra = store.order(id).unwrap().extra.as_ref();
@@ -2630,6 +2643,9 @@ pub(crate) mod tests {
         };
         assert!(absent("bare"));
         assert!(!absent("priced"));
+        // a working leg is a stop until a census removes it; a cancelled one is not
+        assert!(!absent("legged"));
+        assert!(absent("cleared"));
         assert_eq!(store.order("priced").unwrap().stop_loss, Some(90.0));
         let encoded = word::encode(source.orders()[0].extra.as_ref().unwrap());
         assert_eq!(encoded, word::STOP_LOSS_ABSENT);

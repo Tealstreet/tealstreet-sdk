@@ -153,7 +153,7 @@ describe('Rust Order output through the packed frame and FrameStore consumer', (
     expect(bare).not.toHaveProperty('extra');
     expect(priced.stopLoss).toBe(90);
     expect(Object.hasOwn(structuredClone(bare), 'stopLoss')).toBe(true);
-    expect(orders(frame(frames[8])).stopLossAbsent?.(0)).toBe(true);
+    expect([0, 1].map((i) => orders(frame(frames[8])).stopLossAbsent?.(i))).toEqual([true, false]);
     // rows without the bit keep omitting an absent stopLoss
     for (const row of decodedOrders(frame(frames[0]), new FrameStore())) {
       if (row.stopLoss === undefined) expect(Object.hasOwn(row, 'stopLoss')).toBe(false);
