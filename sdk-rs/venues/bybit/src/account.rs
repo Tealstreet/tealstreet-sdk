@@ -378,9 +378,9 @@ pub struct AccountState {
     /// Stale only because the last read rejected rows, on these markets: it is
     /// retried, but it still proves absence everywhere else.
     orders_stale_unproven: Option<Vec<String>>,
-    /// The last read left out a market that changed meanwhile. Retried like a stale read, but
-    /// what the read did admit stands, so it never withholds an answer.
-    orders_refused: bool,
+    /// Markets the last read left out because they changed meanwhile (`""`: all of them).
+    /// Retried like a stale read, and their fences stay up; what the read did admit stands.
+    orders_refused: Vec<String>,
     last_orders_retry_at: f64,
     wallet_in_flight: bool,
     wallet_follow_up: bool,
@@ -2425,7 +2425,7 @@ impl BybitLinear {
             }
             return;
         }
-        if (self.account.orders_stale || self.account.orders_refused)
+        if (self.account.orders_stale || !self.account.orders_refused.is_empty())
             && now - self.account.last_orders_retry_at >= ORDERS_RETRY_MS
         {
             self.account.last_orders_retry_at = now;
@@ -3927,9 +3927,9 @@ impl BybitLinear {
             merged,
             &unproven,
         );
+        // Nothing else would list the dropped rows again.
+        self.account.orders_refused = committed.clone().unwrap_or_else(|| vec![String::new()]);
         if let Some(refused) = committed {
-            // Nothing else would list the dropped rows again.
-            self.account.orders_refused = !refused.is_empty();
             let refused_id = |id: &String| {
                 route_symbols
                     .get(id)
@@ -3968,8 +3968,9 @@ impl BybitLinear {
                 .iter()
                 .all(|state| state.account.orders.is_none() && state.account.orders_read_proves())
         {
-            // Only the markets of rejected rows stay fenced.
+            // Only the markets of rejected rows, and those a read left out, stay fenced.
             let mut unproven = join.rejected.unproven().to_vec();
+            unproven.extend(self.account.orders_refused.iter().cloned());
             for state in &self.products {
                 unproven.extend(
                     state
@@ -3977,6 +3978,7 @@ impl BybitLinear {
                         .orders_stale_unproven
                         .iter()
                         .flatten()
+                        .chain(&state.account.orders_refused)
                         .cloned(),
                 );
             }
