@@ -517,8 +517,9 @@ export const admitCliOpeningOrders = (
   );
   /** The call already settled (its dispatch timed out): a later admission holds nothing and sends nothing. */
   let settled = false;
-  // each opening leg as the adapter split it, its close already sent: admitted all as an opening, and sent with the
-  // terms the crate admitted (its size and Auto SL's stop), which the adapter takes before it freezes the order
+  // each opening leg as the adapter split it, sent with the terms the crate admitted (its size and Auto SL's stop),
+  // which the adapter takes before it freezes the order. A leg cut from its order had its close sent first: it is
+  // admitted all as an opening, against a position the store may still show open
   const admitDeferred = async (legs: readonly HostOpeningLeg[] = []) => {
     const admittedLegs: (HostAdmittedOpening | undefined)[] = [];
     for (const leg of legs) {
@@ -527,7 +528,12 @@ export const admitCliOpeningOrders = (
         admittedLegs.push(undefined);
         continue;
       }
-      const held = await admitAtSend(exchange, { ...slot.deferred, order: leg.order, opening: true });
+      const afterClose = leg.order.amount < orders[leg.index].amount;
+      const held = await admitAtSend(exchange, {
+        ...slot.deferred,
+        order: leg.order,
+        ...(afterClose ? { opening: true as const } : {}),
+      });
       slots[leg.index] = held && pendingOf(exchange, held);
       if (settled) {
         releaseAll([slots[leg.index]]);

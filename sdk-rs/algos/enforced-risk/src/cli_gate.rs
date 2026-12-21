@@ -1165,10 +1165,13 @@ fn full_stop_covering(
     })
 }
 
-/// The side the opening grows holds a position this order's own closing part (already sent) cannot have flattened.
-fn side_still_open(trade: &TradeRead, order: &CliOrder) -> bool {
+/// The side the opening grows still holds the position its Full stop guards. After a closing part the caller already
+/// sent (`opening`), the store may not show that close yet: the stop is then not trusted to cover, except on
+/// HyroTrader, where an entry's attached stop takes the Full slot on fill and would replace the trader's stop, so the
+/// add goes bare there and Auto SL's next round protects a new position.
+fn side_still_open(trade: &TradeRead, order: &CliOrder, exchange_name: &str) -> bool {
     let side = position_side(order.side);
-    order.opening != Some(true)
+    (order.opening != Some(true) || exchange_name == "hyrotrader")
         && trade.positions.iter().any(|p| {
             p.symbol == order.symbol
                 && p.side == side
@@ -1577,8 +1580,9 @@ fn auto_order_decision(
     };
     // A Full stop covers only a position still open on the side: the venue cancels it with the position, so a row
     // left from a closed one, or one a close the caller already sent may have flattened, covers nothing
-    let covering = covering
-        .filter(|covering| *covering != FullStopCovering::Covered || side_still_open(trade, order));
+    let covering = covering.filter(|covering| {
+        *covering != FullStopCovering::Covered || side_still_open(trade, order, scene.exchange_name)
+    });
     if let Some(refusal) = bracket.and_then(|stop| full_stop_refusal(covering, stop)) {
         return Err(refusal);
     }

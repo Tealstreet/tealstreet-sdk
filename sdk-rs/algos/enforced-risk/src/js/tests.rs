@@ -805,12 +805,18 @@ fn a_full_stop_covers_an_add_only_while_its_position_is_open() {
         let admitted = admit_with(&mut m, flat);
         assert_eq!(admitted["kind"], "admitted", "{venue}: {admitted}");
         assert!(admitted["stopLoss"].is_number(), "{venue}: {admitted}");
-        // a script leg whose close already went out may have flattened the side: the same
+        // a script leg whose close already went out may have flattened the side the store still shows open
         let mut m = over_trader_slot(venue, 59_900.0);
         let mut after_close = admit_on(venue, market_add(), vec![trader_slot(venue, 59_900.0)]);
         after_close["order"]["opening"] = json!(true);
         let admitted = admit_with(&mut m, after_close);
-        assert!(admitted["stopLoss"].is_number(), "{venue}: {admitted}");
+        if venue == "hyrotrader" {
+            // its attached stop would take the trader's Full slot on fill: bare, as with the position open
+            assert!(admitted.get("stopLoss").is_none(), "{venue}: {admitted}");
+        } else {
+            // a Partial beside the Full stop, which the close may have cancelled
+            assert!(admitted["stopLoss"].is_number(), "{venue}: {admitted}");
+        }
     }
 }
 

@@ -554,6 +554,18 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
     expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['script-1']);
   });
 
+  // review of 29b47fe9 (Claude F1): a plain add had no close before it, so its position is not in doubt
+  it('marks only a leg cut from its order by a close as an opening', async () => {
+    const seen: CliAdmitInput[] = [];
+    autoStopHost(async ({ input }) => {
+      seen.push(input);
+      return admitting(1)(input as never);
+    });
+    const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(1)])!;
+    await admission.beforeSend!([{ index: 0, order: marketBuy(1) }]);
+    expect(seen[0].order).not.toHaveProperty('opening');
+  });
+
   it('holds nothing when the call was settled before its Auto SL admission finished', async () => {
     let finish: () => void = () => {};
     const admitted = new Promise<void>((resolve) => (finish = resolve));
