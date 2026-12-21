@@ -288,6 +288,7 @@ export class ChaserOrderManager {
 
     let orderIds: string[] = [];
     let placementError: unknown;
+    instance.placementPending = true;
     try {
       orderIds = await exchange.placeOrder(clientOrderId ? { ...placeOpts, clientOrderId } : placeOpts);
       this.log(`placeOrder returned: ${JSON.stringify(orderIds)}`, instance);
@@ -305,6 +306,8 @@ export class ChaserOrderManager {
       placementError = e;
       diagnosticConsole.error(e);
       this.log(`placeOrder exception: ${e}`, instance);
+    } finally {
+      instance.placementPending = false;
     }
 
     if (exchange.isDisposed) return [];

@@ -141,6 +141,8 @@ pub struct Progress {
     pub ended: bool,
     /// A placement or cancellation has not proved whether an order remains open.
     pub order_may_be_open: bool,
+    /// A capacity refusal ends this placement intent, including a TWAP market fallback.
+    pub capacity_refused: bool,
 }
 
 /// The chases of one account: the TS `ChaserOrderManager`.
@@ -346,6 +348,7 @@ impl ChaserBook {
                 stopped: chase.is_stopped(),
                 ended: false,
                 order_may_be_open: chase.order_may_be_open(),
+                capacity_refused: chase.capacity_refused(),
             })
             .or_else(|| {
                 let ended = self.ended.borrow();
@@ -1552,12 +1555,15 @@ impl ChaserBook {
                     && ids.is_empty()
                     && !lost
                 {
-                    self.warn(&format!(
-                        "Chaser for {} stopped: {}",
-                        chase.options.symbol, error.message
-                    ));
-                    chase.mark_complete(&error.message);
-                    self.check_and_mark_if_complete(chase);
+                    chase.note_capacity_refusal();
+                    if !chase.is_stopped() {
+                        chase.mark_complete(&error.message);
+                        self.warn(&format!(
+                            "Chaser for {} stopped: {}",
+                            chase.options.symbol, error.message
+                        ));
+                        self.check_and_mark_if_complete(chase);
+                    }
                     return Vec::new();
                 }
                 if let Some((reason, refused)) = settled_refusal(error)
@@ -2007,6 +2013,7 @@ impl ChaserBook {
                 stopped: true,
                 ended: true,
                 order_may_be_open: chase.order_may_be_open(),
+                capacity_refused: chase.capacity_refused(),
             },
         ));
         chase.end_watch.dispose();

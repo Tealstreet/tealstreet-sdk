@@ -59,7 +59,8 @@ engine (`COMMAND_DUPLICATE`).
 
 The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
 It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. The caller can try again
-after a slot frees. The SDK does not queue the refused order, and a chaser stops on that placement refusal.
+after a slot frees. The SDK does not queue the refused order. A chaser stops on that placement refusal,
+and TWAP skips the market remainder of that slice, including an already scheduled fallback.
 
 A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth

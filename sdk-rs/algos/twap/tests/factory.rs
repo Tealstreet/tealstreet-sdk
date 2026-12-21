@@ -920,6 +920,7 @@ async fn owner_switch_during_timeout_cancel_drops_the_old_market_remainder() {
                 stopped: true,
                 ended: true,
                 order_may_be_open: false,
+                ..Default::default()
             }));
             tokio::time::advance(Duration::from_millis(251)).await;
             settle().await;

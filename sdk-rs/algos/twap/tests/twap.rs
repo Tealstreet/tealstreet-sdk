@@ -738,6 +738,7 @@ fn settle_chaser(
             stopped: true,
             ended: true,
             order_may_be_open: false,
+            ..Default::default()
         },
     );
     env.advance(250.0);
@@ -780,6 +781,7 @@ fn a_timed_out_slice_sends_no_market_if_its_order_may_still_be_open() {
             stopped: true,
             ended: true,
             order_may_be_open: true,
+            ..Default::default()
         },
     );
     env.advance(250.0);

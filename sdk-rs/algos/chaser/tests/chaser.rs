@@ -1008,6 +1008,31 @@ async fn a_full_phemex_trading_table_stops_placement_without_retry() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_delayed_capacity_refusal_preserves_the_users_stop() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.place_answer_ms.set(2_000);
+        let tries = refuse_placements(
+            &port,
+            VenueError::new("Phemex trading is busy")
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(500).await;
+        let id = stop(&factory, &cx);
+        settle(2_000).await;
+        assert_eq!(tries.get(), 1);
+        assert!(warnings(&port).is_empty());
+        assert_eq!(port.completes()[0]["stopReason"], "User cancelled");
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended && progress.capacity_refused);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_passing_placement_failure_is_still_retried() {
     for kind in [
         ErrorKind::RateLimited,

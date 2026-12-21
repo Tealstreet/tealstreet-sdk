@@ -126,6 +126,26 @@ describe('TwapInstance — twap chase timeout/fail policy', () => {
     vi.useRealTimers();
   });
 
+  it('does not send a Phemex market remainder while the chase placement is pending', async () => {
+    const exchange = makeExchange();
+    Object.assign(exchange, { name: 'phemex' });
+    const refusal = Object.assign(new Error('Phemex trading is busy'), {
+      causeCode: 'PHEMEX_TRADING_CAPACITY', kind: 'rateLimited', outcome: 'notSent',
+    });
+    let rejectPlacement!: (error: Error) => void;
+    vi.mocked(exchange.placeOrder).mockImplementationOnce(
+      () => new Promise<string[]>((_, reject) => { rejectPlacement = reject; }),
+    );
+    const twap = new TwapInstance(exchange, makeWorker(), baseOptions({ timeoutPct: 50 }), vi.fn());
+    await twap.placeOrder(0.2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    rejectPlacement(refusal);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(exchange.placeOrder).toHaveBeenCalledTimes(1);
+    expect(marketCalls(exchange)).toHaveLength(0);
+    twap.terminate();
+  });
+
   it('does not schedule a timeout when timeoutPct is undefined (legacy useChaserOrders path)', async () => {
     const exchange = makeExchange();
     const inst = new TwapInstance(

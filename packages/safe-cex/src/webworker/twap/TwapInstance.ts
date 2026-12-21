@@ -203,10 +203,12 @@ export class TwapInstance {
       if (remaining <= 0) return; // already filled
 
       const action: TwapTimeoutAction | TwapFailAction = !inst.isStopped ? timeoutAction : failAction;
+      // A pending Phemex placement can give a capacity refusal after the timeout fires.
+      const placementPending = this.exchange.name === 'phemex' && inst.placementPending;
 
       // Cancel chaser + its open order, then take action on the remainder.
       chaserOrderManagerInstance.remove(inst.id);
-      if (action === 'market') {
+      if (action === 'market' && !placementPending) {
         void this.fireMarketRemainder(remaining);
       }
       // 'next' → do nothing; the next slice fires on its own timer.

@@ -41,6 +41,7 @@ export class ChaserOrderInstance {
   private _lastPartialFillAt = 0;
   // The captured exchange is this chase's account/session generation; disposal retires it.
   readonly exchange: Exchange;
+  placementPending = false;
 
   constructor(exchange: Exchange, options: ChaserOrderOptions) {
     exchange.syncAccountState?.();
