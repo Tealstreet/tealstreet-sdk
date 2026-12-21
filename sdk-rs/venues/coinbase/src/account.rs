@@ -598,7 +598,8 @@ fn map_order_with_unit(
     let client = (!r.client_order_id.is_empty()).then(|| r.client_order_id.to_string());
     let reduce_only = r.reduce_only == Some(true)
         || (m.is_spot != Some(true)
-            && r.client_order_id.starts_with(crate::trading::REDUCE_ONLY_ID_PREFIX));
+            && r.client_order_id
+                .starts_with(crate::trading::REDUCE_ONLY_ID_PREFIX));
     Ok(Mapped {
         order: Order {
             id: r.order_id.into_owned(),
