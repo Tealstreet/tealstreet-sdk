@@ -7,6 +7,47 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-21 — #4421 remeasures every module after the Auto SL session
+
+`c9e714c` returns the ownership record from a plan, `d67644f` merges master, and `245f722`
+keeps one `RiskSession` (Auto SL's memory) between export calls. Run
+[50878284255](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50878284255) measured the
+sealed merge ref `499c4dc448290a3ca6027bb27389c3c8053c0bf7`: each family in its
+`Rust / wasm family (<family>)` job, the combined package in `Rust / replay combined consumers`.
+`update-wasm-caps.mjs` applied Rule 17; KuCoin Spot and WOO had gone over by about 300 B.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20776147 | 20777984 | 20787200 |
+| apexomni | 2999948 | 3007488 | 3010560 |
+| asterdex | 3241031 | 3248128 | 3252224 |
+| backpack | 3064935 | 3072000 | 3076096 |
+| binance | 3403962 | 3410944 | 3415040 |
+| bingx | 3260254 | 3267584 | 3270656 |
+| bitget | 3862565 | 3865600 | 3873792 |
+| bitrue | 2834892 | 2842624 | 2845696 |
+| bitunix | 2998649 | 3006464 | 3009536 |
+| blofin | 3078475 | 3086336 | 3089408 |
+| bybit | 3615230 | 3621888 | 3625984 |
+| coinbase | 3268046 | 3275776 | 3278848 |
+| cryptocom | 2734950 | 2742272 | 2745344 |
+| derive | 2850318 | 2857984 | 2861056 |
+| grvt | 3060156 | 3067904 | 3070976 |
+| hyperliquid | 3310439 | 3317760 | 3320832 |
+| kraken | 3217273 | 3224576 | 3227648 |
+| kucoin | 2805439 | 2812928 | 2816000 |
+| kucoinspot | 3776820 | 3776512 | 3787776 |
+| lighter | 3221805 | 3229696 | 3232768 |
+| mexc | 2883914 | 2891776 | 2894848 |
+| okx | 3065515 | 3073024 | 3076096 |
+| orderly | 2690093 | 2697216 | 2701312 |
+| paradex | 3209784 | 3217408 | 3220480 |
+| phemex | 3100841 | 3107840 | 3111936 |
+| polymarket | 2575349 | 2582528 | 2585600 |
+| txflow | 3080674 | 3088384 | 3091456 |
+| weex | 2935757 | 2942976 | 2946048 |
+| woo | 4046211 | 4045824 | 4057088 |
+
 ## 2026-12-21 — #4421 remeasures every module after merging master `c73be7fa`
 
 `2f878eb` and `ce259d6` ask Auto SL ownership of the stop the core prices and keep a host
