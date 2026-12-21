@@ -555,6 +555,9 @@ export const admitCliOpeningOrders = (
         if (own && own.outcome === 'accepted') settle(slot, { ids: own.orderIds }, false);
         // a failure that still placed part of the order (an entry beside a refused leg) keeps what it placed
         else if (own) settle(slot, { error: partError(own) }, false);
+        // a native batch that failed: each order by its own entry, where the journal tells them apart
+        else if (batch && outcome.error !== undefined)
+          settleBatchFailure(slot, outcome.error, batchEntryOutcomes(outcome.error, orders.length)?.[index]);
         else settle(slot, outcome, batch, batch ? idOfOrder(outcome.ids, orders.length, index) : outcome.ids);
       }
     },
@@ -605,16 +608,33 @@ const placedEntryIds = (error: unknown): string[] => {
   );
 };
 
+/** One order of a failed batch: the entry ids it placed, or that its entry was surely never placed. */
+interface BatchEntryOutcome {
+  readonly placed: readonly string[];
+  readonly unsent: boolean;
+}
+
 /**
- * A failed batch's placed entries, per order: only where its journal holds exactly one entry element per order, in
+ * A failed batch's entry outcomes, per order: only where its journal holds exactly one entry element per order, in
  * batch order (a venue plans each order's entry before its legs). Otherwise none can be told apart.
  */
-const placedEntryIdsByOrder = (error: unknown, orders: number): string[][] | undefined => {
+const batchEntryOutcomes = (error: unknown, orders: number): BatchEntryOutcome[] | undefined => {
   const elements = (error as { elements?: unknown } | null)?.elements;
   if (!Array.isArray(elements)) return undefined;
   const entries = (elements as PlacementElement[]).filter((element) => element?.role === 'entry');
   if (entries.length !== orders) return undefined;
-  return entries.map((entry) => placedEntryIds({ elements: [entry] }));
+  return entries.map((entry) => {
+    const placed = placedEntryIds({ elements: [entry] });
+    const ids = Array.isArray(entry.orderIds) ? entry.orderIds : [];
+    return { placed, unsent: (entry.status === 'notSent' || entry.status === 'rejected') && ids.length === 0 };
+  });
+};
+
+/** Settle one order of a failed batch by its own entry outcome where the journal tells it apart. */
+const settleBatchFailure = (pending: PendingSend, error: unknown, outcome: BatchEntryOutcome | undefined): void => {
+  // its entry surely never went: nothing of this order is on the venue
+  if (outcome?.unsent) settle(pending, { error: { outcome: 'notSent' } }, false, undefined, []);
+  else settle(pending, { error }, true, undefined, outcome?.placed ?? []);
 };
 
 /** web `mayHaveTakenEffect`: anything but a definitive refusal that placed nothing may be on the venue. */
@@ -809,8 +829,8 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
         return ids;
       } catch (error) {
         settleTaken(mayHaveTakenEffect(error));
-        const placedByOrder = placedEntryIdsByOrder(error, sends.length);
-        for (const { found, index } of pending) settle(found, { error }, true, undefined, placedByOrder?.[index] ?? []);
+        const outcomes = batchEntryOutcomes(error, sends.length);
+        for (const { found, index } of pending) settleBatchFailure(found, error, outcomes?.[index]);
         throw error;
       }
     };

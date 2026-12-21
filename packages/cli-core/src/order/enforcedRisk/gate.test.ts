@@ -469,6 +469,36 @@ describe('settlement releases a reservation only on evidence', () => {
       undefined,
       undefined,
     ]);
+    // review of 760cf0bb: an order whose entry surely never went releases its reservation
+    await answeredBy([
+      { role: 'entry', status: 'placed', orderIds: ['entry-a'] },
+      { role: 'stopLoss', status: 'unknown' },
+      { role: 'entry', status: 'notSent' },
+    ]);
+    expect(calls.filter((c) => c.op === 'reservationOp').map((c) => (c.input.op as { op: string }).op)).toContain(
+      'releaseNotSent',
+    );
+
+    // and a script's native batch settles the same way
+    calls = [];
+    const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(1), marketBuy(1)])!;
+    admission.reserve()({
+      error: Object.assign(new Error('stop leg failed'), {
+        outcome: 'unknown',
+        elements: [
+          { role: 'entry', status: 'placed', orderIds: ['entry-a'] },
+          { role: 'stopLoss', status: 'unknown' },
+          { role: 'entry', status: 'notSent' },
+        ],
+      }),
+    });
+    const steps = calls
+      .filter((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op !== 'absorbFills')
+      .map((c) => {
+        const step = c.input.op as { op: string; ack?: { venueOrderIds?: string[] } };
+        return step.op === 'acknowledgeSend' ? [step.op, step.ack?.venueOrderIds] : [step.op];
+      });
+    expect(steps).toEqual([['acknowledgeSend', ['entry-a']], ['releaseNotSent']]);
   });
 
   it('releases every admitted script order when a later one refuses', () => {

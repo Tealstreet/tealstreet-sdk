@@ -1698,6 +1698,37 @@ describe('Auto SL freeze base after a write lands (review of #4355 at 760cf0bb)'
   });
 });
 
+describe('Auto SL freeze write out while a newer read lands (review of #4355 at 760cf0bb)', () => {
+  it("prices on another device's freeze once a read's counter has passed the write's base", async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
+    persistFrozen = (change, base) => {
+      persisted.push(change);
+      persistedBases.push(base);
+      const next = deferred<FrozenWriteOutcome | 'refused'>();
+      writes.push(next);
+      return next.promise;
+    };
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = undefined;
+    expect(writes).toHaveLength(1);
+    // another device freezes the side tighter, and a read carrying it lands while the write is still out
+    storedFrozen = { main: { BTCUSDT: { long: record(250) } } };
+    frozenCounter++;
+    landRead();
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+  });
+});
+
 describe('Auto SL replaced account instance (review of #4355, S5)', () => {
   it("never sends or overlays the old instance's freeze on the replacement", async () => {
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
