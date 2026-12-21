@@ -549,8 +549,9 @@ export const admitCliOpeningOrders = (
         // an acknowledged dispatch names each order's own receipt: its opening settles on that, as a single send
         const own = outcome.results?.find((row) => row.index === index)?.parts.find((part) => part.kind === 'opening');
         if (own && own.outcome === 'accepted') settle(slot, { ids: own.orderIds }, false);
+        // a refusal that still placed part of the order (an entry beside a refused leg) is not a definitive one
         else if (own && (own.outcome === 'notSent' || own.outcome === 'rejected'))
-          settle(slot, { error: { outcome: own.outcome } }, false);
+          settle(slot, { error: { outcome: own.outcome, partialOrderIds: own.orderIds } }, false);
         else settle(slot, outcome, batch, batch ? idOfOrder(outcome.ids, orders.length, index) : outcome.ids);
       }
     },
@@ -635,7 +636,8 @@ const settle = (
   noteOwnEntry(pending, result, ownIds);
   for (const sendId of pending.sendIds) {
     if (result.error !== undefined) {
-      if (definitelyNotSent(result.error)) releaseCliSend(account, sendId);
+      // a refusal that placed part of the order still holds what it placed
+      if (!mayHaveTakenEffect(result.error)) releaseCliSend(account, sendId);
       else unansweredCliSend(account, sendId);
     } else if (!batch && result.ids && result.ids.length > 0) answerCliSend(account, sendId, result.ids);
     // a batch answer cannot be mapped to its legs: each waits for a venue read

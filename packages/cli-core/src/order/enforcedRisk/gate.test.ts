@@ -686,18 +686,21 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
     admit = (input) => ((input.order as { reduceOnly?: boolean }).reduceOnly ? { kind: 'ungoverned' } : opening(input));
     const entry = { ...marketBuy(1), type: OrderType.Limit, price: 59_500 };
     const close = marketBuy(1, { side: OrderSide.Sell, reduceOnly: true });
-    const admission = admitCliOpeningOrders(exchangeWith(), [close, entry, entry])!;
+    const admission = admitCliOpeningOrders(exchangeWith(), [close, entry, entry, entry])!;
     admission.reserve()({
       error: Object.assign(new Error('Batch parts dispatched'), { outcome: 'unknown' }),
       results: [
         { index: 0, parts: [{ kind: 'closing', amount: 1, outcome: 'accepted', orderIds: ['close-1'] }] },
         { index: 1, parts: [{ kind: 'opening', amount: 1, outcome: 'accepted', orderIds: ['entry-1'] }] },
         { index: 2, parts: [{ kind: 'opening', amount: 1, outcome: 'notSent', orderIds: [] }] },
+        // review of e9903d56 (Claude F1): its entry placed, its stop leg refused
+        { index: 3, parts: [{ kind: 'opening', amount: 1, outcome: 'rejected', orderIds: ['entry-3'] }] },
       ],
     });
     expect(noteOwnEntry.mock.calls.map((call) => [call[2].entryIds, call[2].mayBePlaced])).toEqual([
       [['entry-1'], true],
       [[], false],
+      [[], true],
     ]);
     // the placed one is answered with its id, the refused one released
     const steps = calls
@@ -706,7 +709,8 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
         const step = c.input.op as { op: string; ack?: { venueOrderIds?: string[] } };
         return step.op === 'acknowledgeSend' ? ['acknowledgeSend', step.ack?.venueOrderIds] : [step.op];
       });
-    expect(steps).toEqual([['acknowledgeSend', ['entry-1']], ['releaseNotSent']]);
+    // the partly placed one waits for its venue read
+    expect(steps).toEqual([['acknowledgeSend', ['entry-1']], ['releaseNotSent'], ['acknowledgeSend', undefined]]);
   });
 
   // S8/A3: web createStopLossOrder's hand-off of the side's one Full slot
