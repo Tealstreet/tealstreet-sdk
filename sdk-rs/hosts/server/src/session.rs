@@ -555,6 +555,12 @@ impl Session {
             let requested_mode = envelope::AccountSigningMode::requested(&probe.init);
             let interval = probe.init.publication().expect("validated init");
             let candidate = completed.candidate.ok();
+            // Retire before minting, as the other joins do: a fresh resident asks the
+            // device to sign while it is built, and a later retire drops that request (TEAL-965).
+            let joined_before = self.joined.contains_key(&completed.account_name);
+            if !joined_before {
+                self.out.retire_account(&completed.account_name);
+            }
             out = out.account(&completed.account_name);
             let account = match probe.permit {
                 Ok(permit) => self
@@ -576,10 +582,11 @@ impl Session {
             match account {
                 Ok(account) => {
                     self.metrics.note_init();
-                    if self
-                        .joined
-                        .get(&completed.account_name)
-                        .is_none_or(|joined| !Arc::ptr_eq(&joined.account, &account))
+                    if joined_before
+                        && self
+                            .joined
+                            .get(&completed.account_name)
+                            .is_none_or(|joined| !Arc::ptr_eq(&joined.account, &account))
                     {
                         self.out.retire_account(&completed.account_name);
                     }
