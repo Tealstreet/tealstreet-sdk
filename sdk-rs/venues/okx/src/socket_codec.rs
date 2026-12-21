@@ -3,9 +3,97 @@ use super::*;
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::SubscriptionTopic;
 use safe_cex_engine::socket_lifecycle::{
-    AuthEvidence, AuthMode, AuthRecovery, Control, ControlPolicy, DataSilence, EncodedBatch,
-    FeedId, FeedPolicy, Interest, Invalidation, LifecycleEvent, SocketError, TrafficPolicy,
+    AuthEvidence, AuthMode, AuthRecovery, Control, ControlPolicy, DataSilence, EncodedBatch, Epoch,
+    FeedId, FeedPolicy, Interest, Invalidation, LifecycleEvent, RetireReason, SocketError,
+    TrafficPolicy,
 };
+
+const ORDER_SUBSCRIBE_TIMEOUT_MS: f64 = 10_000.;
+
+pub(super) struct PendingOrderTopics {
+    timer: TimerId,
+    topics: Vec<(&'static str, &'static str)>,
+}
+
+fn order_topics(channel: usize) -> &'static [&'static str] {
+    if channel == BUSINESS {
+        &["orders-algo", "algo-advance"]
+    } else {
+        &["orders"]
+    }
+}
+
+impl Okx {
+    pub(super) fn await_order_subscriptions(&mut self, cx: &mut Cx<'_, Pending>, epoch: Epoch) {
+        if !cx.orders_stream_rejoining(epoch.socket()) {
+            cx.orders_stream_resumed(epoch.socket());
+            return;
+        }
+        let Some(channel) = self.feed_channel(epoch.feed()) else {
+            return;
+        };
+        cx.hold_order_coverage();
+        let topics = self
+            .instrument_types()
+            .iter()
+            .flat_map(|kind| {
+                order_topics(channel)
+                    .iter()
+                    .map(move |name| (*name, kind.as_str()))
+            })
+            .collect();
+        self.connections[channel].pending_order_topics = Some(PendingOrderTopics {
+            timer: cx.set_timer(ORDER_SUBSCRIBE_TIMEOUT_MS),
+            topics,
+        });
+    }
+
+    pub(super) fn ack_order_subscription(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        channel: usize,
+        socket: SocketId,
+        arg: &wire::Arg<'_>,
+    ) {
+        let pending = &mut self.connections[channel].pending_order_topics;
+        let Some(topics) = pending else { return };
+        topics
+            .topics
+            .retain(|&(name, kind)| name != arg.channel || kind != arg.inst_type);
+        if !topics.topics.is_empty() {
+            return;
+        }
+        cx.clear_timer(topics.timer);
+        *pending = None;
+        cx.orders_stream_resumed(socket);
+        self.socket_account_ready(cx, true);
+    }
+
+    pub(super) fn order_subscription_timed_out(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        timer: TimerId,
+    ) -> bool {
+        let Some(connection) = self.connections.iter_mut().find(|connection| {
+            connection
+                .pending_order_topics
+                .as_ref()
+                .is_some_and(|pending| pending.timer == timer)
+        }) else {
+            return false;
+        };
+        connection.pending_order_topics = None;
+        if let Some(feed) = connection.feed {
+            cx.notice(
+                Level::Warn,
+                code::STREAM_UNAVAILABLE,
+                "OKX order subscriptions were not confirmed",
+            );
+            cx.retire_socket(feed, RetireReason::Closed);
+        }
+        true
+    }
+}
 #[derive(serde::Deserialize)]
 struct EventName<'a> {
     #[serde(default)]
@@ -196,11 +284,11 @@ impl Okx {
                     });
                 }
                 for kind in self.instrument_types() {
-                    for name in if channel == 1 {
-                        &["positions", "orders"][..]
-                    } else {
-                        &["orders-algo", "algo-advance"][..]
-                    } {
+                    let account_topics = (channel == 1).then_some("positions");
+                    for name in account_topics
+                        .into_iter()
+                        .chain(order_topics(channel).iter().copied())
+                    {
                         add(Topic {
                             channel: name,
                             inst_id: None,
@@ -381,7 +469,11 @@ impl Okx {
                 }
             }
             LifecycleEvent::Retired { epoch, .. } => {
-                if self.feed_channel(epoch.feed()) == Some(PUBLIC) {
+                let channel = self.feed_channel(epoch.feed()).ok_or(SocketError::Stale)?;
+                if let Some(pending) = self.connections[channel].pending_order_topics.take() {
+                    cx.clear_timer(pending.timer);
+                }
+                if channel == PUBLIC {
                     for (symbol, state) in &mut self.books {
                         let published = state.sequence.is_some() || !state.book.is_empty();
                         state.sequence = None;

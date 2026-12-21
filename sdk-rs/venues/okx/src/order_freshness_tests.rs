@@ -5,6 +5,19 @@ use safe_cex_engine::{Action, Command, Engine, Event, Notice, SocketId, VenueAct
 const LOGIN: &str = r#"{"event":"login","code":"0","msg":""}"#;
 const UNREADABLE_STOP: &str = r#"{"instId":"BTC-USDT-SWAP","algoId":"42","ordType":"conditional","state":"live","side":"sell","sz":"1","slTriggerPx":"bad","slOrdPx":"-1"}"#;
 
+fn subscription_ack(e: &mut Engine<Okx>, socket: SocketId, at: f64, channel: &str) -> Vec<Action> {
+    let text =
+        format!(r#"{{"event":"subscribe","arg":{{"channel":"{channel}","instType":"SWAP"}}}}"#);
+    e.handle(
+        at,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+    prepared(e, at)
+}
+
 fn census(e: &mut Engine<Okx>, now: f64, actions: Vec<Action>, stop: &str) -> Vec<Action> {
     let mut pending = std::collections::VecDeque::from(actions);
     let mut effects = Vec::new();
@@ -136,9 +149,49 @@ fn clean_orders_census_cannot_cover_a_business_gap_before_subscription() {
     let actions = prepared(&mut e, at + 1.);
     census(&mut e, at + 1., actions, "");
     assert!(
+        e.store().loaded().orders_stale,
+        "login did not acknowledge the order subscriptions"
+    );
+    subscription_ack(&mut e, socket, at + 2., "orders-algo");
+    refresh(&mut e, at + 2., "");
+    assert!(
+        e.store().loaded().orders_stale,
+        "an advance algo acknowledgement is still due"
+    );
+    let actions = subscription_ack(&mut e, socket, at + 3., "algo-advance");
+    census(&mut e, at + 3., actions, "");
+    assert!(
         !e.store().loaded().orders_stale,
         "a covering post-reconnect census restores freshness"
     );
+}
+
+#[test]
+fn unacknowledged_order_topics_reconnect_without_releasing_the_gap() {
+    let (mut e, business) = engine_with_business();
+    let reconnect_actions = close_business(&mut e, business);
+    let (socket, at) = reconnect(&mut e, reconnect_actions);
+    e.handle(
+        at + 1.,
+        Event::WsMessage {
+            socket,
+            text: LOGIN,
+        },
+    );
+    let actions = prepared(&mut e, at + 1.);
+    let timed = census(&mut e, at + 1., actions, "");
+    let (timer, due) = timed
+        .iter()
+        .find_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if *at_ms == at + 10_001. => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .expect("order subscription deadline");
+    e.handle(due, Event::TimerFired { timer });
+    assert!(prepared(&mut e, due).iter().any(|action| matches!(
+        action, Action::WsClose { socket: closed } if *closed == socket
+    )));
+    assert!(e.store().loaded().orders_stale);
 }
 
 #[test]
@@ -154,6 +207,9 @@ fn unreadable_algo_census_retries_until_a_clean_census_covers_the_gap() {
         },
     );
     let actions = prepared(&mut e, at);
+    census(&mut e, at, actions, "");
+    subscription_ack(&mut e, socket, at, "orders-algo");
+    let actions = subscription_ack(&mut e, socket, at, "algo-advance");
     let effects = census(&mut e, at, actions, UNREADABLE_STOP);
     assert!(e.store().loaded().orders_stale);
     let (retry, due) = effects

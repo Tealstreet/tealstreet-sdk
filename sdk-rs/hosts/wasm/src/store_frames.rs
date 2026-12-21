@@ -12,6 +12,7 @@ struct Stats {
     closed_at: f64,
     closes: u32,
     streak: u32,
+    #[cfg(feature = "okx")]
     disconnects: u32,
 }
 struct Socket {
@@ -98,7 +99,10 @@ impl LocalFrames {
                 let stat = &mut self.stats[g];
                 stat.open -= u32::from(s.open);
                 stat.initialized -= u32::from(s.initialized);
-                stat.disconnects = stat.disconnects.saturating_add(u32::from(s.open));
+                #[cfg(feature = "okx")]
+                if g == 1 {
+                    stat.disconnects = stat.disconnects.saturating_add(u32::from(s.open));
+                }
                 if let Some(code) = code {
                     stat.close = Some(code);
                     stat.closed_at = now;
@@ -150,15 +154,22 @@ impl LocalFrames {
         };
         let public = summary(&[0, 1]);
         let private = summary(&[2]);
-        let business = &self.stats[1];
-        let mut input = self.inputs.borrow_mut();
-        input.socket_health(&serde_json::json!({
+        let health = serde_json::json!({
             "publicHealthy":public.0,"privateHealthy":private.0,"publicInitialized":public.1,"privateInitialized":private.1,
-            "businessInitialized":business.initialized > 0,"businessDisconnectCount":business.disconnects,
             "publicLastMessage":public.2,"privateLastMessage":private.2,"publicCloseCode":public.3,"privateCloseCode":private.3,
             "publicCloseCountTotal":public.4,"privateCloseCountTotal":private.4,"publicCloseStreak":public.5,"privateCloseStreak":private.5,
             "publicReconnectPaused":false,"privateReconnectPaused":false,
-        }));
+        });
+        #[cfg(feature = "okx")]
+        let health = {
+            let mut health = health;
+            let business = &self.stats[1];
+            health["businessInitialized"] = (business.initialized > 0).into();
+            health["businessDisconnectCount"] = business.disconnects.into();
+            health
+        };
+        let mut input = self.inputs.borrow_mut();
+        input.socket_health(&health);
         self.emitter.frame(frame, store, &input, snapshot)
     }
 }
@@ -167,6 +178,7 @@ impl LocalFrames {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "okx")]
     #[test]
     fn okx_business_disconnect_is_visible_when_private_stays_initialized() {
         let mut host = LocalFrames::new("okx", false);

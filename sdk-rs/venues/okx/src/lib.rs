@@ -70,10 +70,14 @@ pub struct Product {
 
 struct Connection {
     feed: Option<safe_cex_engine::socket_lifecycle::FeedId>,
+    pending_order_topics: Option<socket_codec::PendingOrderTopics>,
 }
 impl Connection {
     fn new(_login: bool) -> Self {
-        Self { feed: None }
+        Self {
+            feed: None,
+            pending_order_topics: None,
+        }
     }
 }
 
@@ -989,7 +993,7 @@ impl Venue for Okx {
         pending: Pending,
     ) -> Result<(), safe_cex_engine::socket_lifecycle::SocketError> {
         if let Pending::SocketRefresh { reopened } = pending {
-            cx.orders_stream_resumed(epoch.socket());
+            self.await_order_subscriptions(cx, epoch);
             self.socket_account_ready(cx, reopened);
         }
         Ok(())
@@ -1214,6 +1218,9 @@ impl Venue for Okx {
         let Ok(message) = serde_json::from_str::<wire::Message<'_>>(text) else {
             return;
         };
+        if message.event == "subscribe" {
+            self.ack_order_subscription(cx, channel, socket, &message.arg);
+        }
         if message.event == "error" {
             if channel == PUBLIC && self.dropped_topic_unsubscribe_refused(cx.store, &message) {
                 return;
@@ -2129,6 +2136,9 @@ impl Venue for Okx {
     }
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
+        if self.order_subscription_timed_out(cx, timer) {
+            return;
+        }
         if self.retired_refresh_timer == Some(timer) {
             self.retired_refresh_timer = None;
             self.retired_refresh_at = Some(cx.now);

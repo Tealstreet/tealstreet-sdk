@@ -1350,9 +1350,10 @@ impl Okx {
                 // A rejected row may be an uncertain placement only if nothing stored proves
                 // it older; that symbol stays fenced, and the rest of the census still counts.
                 let mut unproven = std::mem::take(&mut self.account.census_unproven);
-                // Any rejected row proves the account nothing.
+                let stream_gap = cx.order_stream_gap_open();
+                // A rejected row or a missing live feed prevents covering the account.
                 let mut cover_unproven = unproven.clone();
-                if !clean {
+                if !clean || stream_gap {
                     cover_unproven.push(String::new());
                 }
                 if cx
@@ -1363,7 +1364,9 @@ impl Okx {
                     return;
                 }
                 cx.store.set_orders_loaded();
-                if cx.store.loaded().orders_stale && !cover_unproven.is_empty() {
+                if stream_gap {
+                    cx.hold_order_coverage();
+                } else if cx.store.loaded().orders_stale && !cover_unproven.is_empty() {
                     let delay = CENSUS_FOLLOW_UP_MS * f64::from(1 << self.account.unproven_census_streak.min(4));
                     self.account.unproven_census_streak = self.account.unproven_census_streak.saturating_add(1);
                     self.census_follow_up(cx, cx.now + delay);

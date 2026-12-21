@@ -1954,7 +1954,7 @@ mod tests {
         e.handle(1., Event::WsClosed { socket, code: 1006 });
         assert!(e.store().loaded().orders && e.store().loaded().orders_stale);
         e.store_mut().set_orders(Vec::new());
-        assert!(e.store().loaded().orders_stale, "the socket is still down");
+        assert!(!e.store().loaded().orders_stale);
         let (timer, at) = e
             .drain_actions()
             .find_map(|action| match action {
@@ -1970,10 +1970,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(
-            e.store().loaded().orders_stale,
-            "a replacement has not opened"
-        );
+        assert!(!e.store().loaded().orders_stale);
         e.handle(at, Event::WsOpened { socket });
         assert!(
             e.store().loaded().orders_stale,

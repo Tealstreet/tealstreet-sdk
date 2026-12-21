@@ -1600,7 +1600,7 @@ fn losing_the_stop_order_socket_marks_loaded_orders_stale() {
     e.handle(at, Event::WsOpened { socket: business });
     prepared(&mut e, at);
     e.store_mut().set_orders(Vec::new());
-    assert!(e.store().loaded().orders_stale);
+    assert!(!e.store().loaded().orders_stale);
     e.handle(
         at,
         Event::WsMessage {
