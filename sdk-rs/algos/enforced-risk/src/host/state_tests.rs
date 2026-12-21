@@ -855,6 +855,24 @@ fn a_resident_owns_an_id_only_on_the_symbol_and_side_it_placed() {
     );
 }
 
+// Rust only (#4464 review A3): an id scoped to another symbol drops only its ownership there, never
+// a disown: a tagged stop the trader took under a colliding id stays the trader's.
+#[test]
+fn a_resident_keeps_a_disown_on_an_id_scoped_elsewhere() {
+    let other_symbol = Order {
+        symbol: "ETHUSDT".into(),
+        ..stop("77", 3_000.0)
+    };
+    let mut resident = state().resident();
+    resident.remember_own_auto_stop_on("77", ACCOUNT, SYMBOL, PositionSide::Long, T0);
+    assert!(
+        resident.owns_auto_stop(&other_symbol, &[], ACCOUNT, T0),
+        "control: its tag still names it"
+    );
+    resident.disown_auto_stops(&["77".into()], ACCOUNT, T0 + 10.0);
+    assert!(!resident.owns_auto_stop(&other_symbol, &[], ACCOUNT, T0 + 10.0));
+}
+
 // Rust only (TEAL-871, Codex r4 4): a resident adopts no stop by its shape or price: neither an
 // older build's whole stop nor a HyroTrader Full row at a recorded leg's trigger. The controls are
 // the page's state, which adopts both as TS does.

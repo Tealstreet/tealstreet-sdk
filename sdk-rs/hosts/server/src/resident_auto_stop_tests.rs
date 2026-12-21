@@ -3436,6 +3436,83 @@ async fn confirmed_auto_1(holds: &Holds, clock: &ClockGuard) -> f64 {
     trigger
 }
 
+// #4464 review r2 A1: a successor delivered before its predecessor ends their shared hold still
+// takes that confirmation on at its next round, so it moves the stop rather than reading it as the
+// trader's.
+#[tokio::test]
+async fn a_successor_delivered_first_takes_on_a_stop_its_predecessor_confirms_later() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let holds = Holds::default();
+    let mut first = world_holding(holds.clone());
+    *first.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    first.resident.deliver(&delivery(1, true));
+    first.resident.round(true).await;
+    let trigger = first.placed()[0].trigger_price.unwrap();
+    first
+        .delegated
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut successor = world_holding(holds.clone());
+    successor.resident.deliver(&delivery(1, true));
+
+    first
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(full_stop_at("auto-1", trigger));
+    clock.set(1_001_000.0);
+    first.resident.round(true).await;
+    assert!(holds.lock().unwrap().is_empty(), "the predecessor ended it");
+
+    clock.set(1_200_000.0);
+    {
+        let mut store = successor.venue.store.borrow_mut();
+        store.orders.push(full_stop_at("auto-1", trigger));
+        store.positions[0].entry_price = 59_500.0;
+    }
+    successor.resident.round(true).await;
+    assert_eq!(
+        touched(&successor),
+        [(SYMBOL.to_owned(), "auto-1".to_owned())]
+    );
+}
+
+// #4464 review r2 A2: a trader's disown that arrives while the resident's own placement is still
+// held wins over that placement showing later, as a restored hold's does. The control is a disown
+// older than the placement.
+#[tokio::test]
+async fn a_disown_during_a_hold_wins_over_the_placement_showing() {
+    let touched_after = async |disowned_at: f64| {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = world();
+        *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        clock.set(1_000_500.0);
+        world.resident.deliver(&delivery_with(&json!({
+            "disowned": { ACCOUNT: { "auto-1": disowned_at } },
+        })));
+        clock.set(1_200_000.0);
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.orders.push(full_stop_at("auto-1", trigger));
+            store.positions[0].entry_price = 59_500.0;
+        }
+        world.resident.round(true).await;
+        touched(&world)
+    };
+    assert_eq!(
+        touched_after(900_000.0).await,
+        [(SYMBOL.to_owned(), "auto-1".to_owned())],
+        "control"
+    );
+    assert_eq!(
+        touched_after(1_000_400.0).await,
+        Vec::<(String, String)>::new()
+    );
+}
+
 // #4464 review A1: a trader's disown recorded after the predecessor confirmed its stop wins over
 // the confirmed stops a rebuilt account's resident takes on, so it never moves the trader's stop.
 // The control is a disown older than the confirmation, which the confirmation overrides.
