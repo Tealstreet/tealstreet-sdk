@@ -70,6 +70,30 @@ impl Okx {
         self.socket_account_ready(cx, true);
     }
 
+    pub(super) fn order_channel_terminated(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        channel: usize,
+        topic: &str,
+    ) -> bool {
+        if channel == PUBLIC
+            || self.credentials.is_none()
+            || !order_topics(channel).contains(&topic)
+        {
+            return false;
+        }
+        let Some(feed) = self.connections[channel].feed else {
+            return false;
+        };
+        cx.notice(
+            Level::Warn,
+            code::SUBSCRIPTION_REJECTED,
+            format!("OKX terminated the {topic} subscription at the connection limit"),
+        );
+        cx.retire_socket(feed, RetireReason::Closed);
+        true
+    }
+
     pub(super) fn order_subscription_timed_out(
         &mut self,
         cx: &mut Cx<'_, Pending>,

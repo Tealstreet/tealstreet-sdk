@@ -42,7 +42,7 @@ fn census(e: &mut Engine<Okx>, now: f64, actions: Vec<Action>, stop: &str) -> Ve
     effects
 }
 
-fn engine_with_business() -> (Engine<Okx>, SocketId) {
+fn engine_after_login(ack_business: bool) -> (Engine<Okx>, SocketId, SocketId) {
     let mut e = engine(trading_options());
     e.start(0.);
     let markets = take_http(&mut prepared(&mut e, 0.));
@@ -63,19 +63,41 @@ fn engine_with_business() -> (Engine<Okx>, SocketId) {
         3.,
     );
     let actions = prepared(&mut e, 3.);
+    let private = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::WsConnect { socket, url, .. } if url.ends_with("/private") => Some(*socket),
+            _ => None,
+        })
+        .expect("private connect");
     census(&mut e, 3., actions, "");
-    e.handle(4., Event::WsOpened { socket: business });
-    prepared(&mut e, 4.);
-    e.handle(
-        4.,
-        Event::WsMessage {
-            socket: business,
-            text: LOGIN,
-        },
-    );
-    let actions = prepared(&mut e, 4.);
+    for socket in [private, business] {
+        e.handle(4., Event::WsOpened { socket });
+        prepared(&mut e, 4.);
+        e.handle(
+            4.,
+            Event::WsMessage {
+                socket,
+                text: LOGIN,
+            },
+        );
+        let actions = prepared(&mut e, 4.);
+        census(&mut e, 4., actions, "");
+    }
+    let actions = subscription_ack(&mut e, private, 4., "orders");
     census(&mut e, 4., actions, "");
+    if ack_business {
+        subscription_ack(&mut e, business, 4., "orders-algo");
+        let actions = subscription_ack(&mut e, business, 4., "algo-advance");
+        census(&mut e, 4., actions, "");
+    }
     assert!(e.store().loaded().orders);
+    (e, business, private)
+}
+
+fn engine_with_business() -> (Engine<Okx>, SocketId) {
+    let (e, business, _) = engine_after_login(true);
+    assert!(!e.store().loaded().orders_stale);
     (e, business)
 }
 
@@ -122,6 +144,79 @@ fn refresh(e: &mut Engine<Okx>, now: f64, stop: &str) -> Vec<Action> {
     );
     let actions = prepared(e, now);
     census(e, now, actions, stop)
+}
+
+#[test]
+fn first_order_census_waits_for_business_subscriptions() {
+    let (mut e, business, _) = engine_after_login(false);
+    assert!(
+        e.store().loaded().orders_stale,
+        "REST loaded before the first Business acknowledgement"
+    );
+    subscription_ack(&mut e, business, 4., "orders-algo");
+    let actions = subscription_ack(&mut e, business, 4., "algo-advance");
+    census(&mut e, 4., actions, "");
+    assert!(!e.store().loaded().orders_stale);
+}
+
+#[test]
+fn orders_channel_capacity_error_invalidates_an_acknowledged_subscription() {
+    let (mut e, _, private) = engine_after_login(true);
+    assert!(!e.store().loaded().orders_stale);
+    e.handle(5., Event::WsMessage {
+        socket: private,
+        text: r#"{"event":"channel-conn-count-error","channel":"orders","connCount":"30","connId":"session"}"#,
+    });
+    assert!(
+        e.store().loaded().orders_stale,
+        "the channel closed even though the socket still answers"
+    );
+    let actions = prepared(&mut e, 5.);
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::WsClose { socket } if *socket == private))
+    );
+    refresh(&mut e, 5., "");
+    assert!(e.store().loaded().orders_stale);
+}
+
+#[test]
+fn an_uncovered_census_keeps_the_route_for_an_acknowledged_stop() {
+    let (mut e, business) = engine_with_business();
+    let order = serde_json::from_str(
+        r#"{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.1,"price":36000,"triggerPrice":36000}"#,
+    ).unwrap();
+    e.handle(
+        4.,
+        Event::Command(Command::PlaceOrders {
+            command: 42,
+            orders: vec![order],
+        }),
+    );
+    let actions = prepared(&mut e, 4.);
+    let place = actions.iter().find(|action| matches!(action, Action::Http(http) if http.url.ends_with("/trade/order-algo"))).expect("place stop");
+    reply(
+        &mut e,
+        place,
+        &envelope(r#"{"algoId":"42","sCode":"0","sMsg":""}"#),
+        4.5,
+    );
+    assert!(prepared(&mut e, 4.5).iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::CommandDone { command: 42, .. })
+    )));
+    close_business(&mut e, business);
+    refresh(&mut e, 5., "");
+    assert!(e.store().loaded().orders_stale);
+    e.handle(
+        6.,
+        Event::Command(Command::CancelOrders {
+            command: 43,
+            ids: vec!["42".into()],
+        }),
+    );
+    assert!(prepared(&mut e, 6.).iter().any(|action| matches!(action, Action::Http(http) if http.url.ends_with("/trade/cancel-algos"))), "the acknowledgement still identifies the stop while the Business feed is down");
 }
 
 #[test]

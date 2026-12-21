@@ -74,10 +74,10 @@ struct Connection {
     pending_order_topics: Option<socket_codec::PendingOrderTopics>,
 }
 impl Connection {
-    fn new(_login: bool) -> Self {
+    fn new(login: bool) -> Self {
         Self {
             feed: None,
-            order_gap: false,
+            order_gap: login,
             pending_order_topics: None,
         }
     }
@@ -1216,6 +1216,11 @@ impl Venue for Okx {
         let Ok(message) = serde_json::from_str::<wire::Message<'_>>(text) else {
             return;
         };
+        if message.event == "channel-conn-count-error"
+            && self.order_channel_terminated(cx, channel, message.channel)
+        {
+            return;
+        }
         if message.event == "subscribe" {
             self.ack_order_subscription(cx, channel, &message.arg);
         }

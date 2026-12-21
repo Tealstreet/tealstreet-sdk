@@ -1347,17 +1347,14 @@ impl Okx {
                         self.account.order_leverage.insert(id, leverage);
                     }
                 }
-                // A rejected row may be an uncertain placement only if nothing stored proves
-                // it older; that symbol stays fenced, and the rest of the census still counts.
+                // Keep the fences and cancel routes the census cannot resolve.
                 let mut unproven = std::mem::take(&mut self.account.census_unproven);
                 let stream_gap = self.connections.iter().any(|connection| connection.order_gap);
-                // A rejected row or a missing live feed prevents covering the account.
-                let mut cover_unproven = unproven.clone();
                 if !clean || stream_gap {
-                    cover_unproven.push(String::new());
+                    unproven.push(String::new());
                 }
                 if cx
-                    .commit_orders_read_from(earliest, scope, |_| true, rows, &cover_unproven)
+                    .commit_orders_read_from(earliest, scope, |_| true, rows, &unproven)
                     .is_none()
                 {
                     self.census_follow_up(cx, started + CENSUS_FOLLOW_UP_MS);
@@ -1366,7 +1363,7 @@ impl Okx {
                 cx.store.set_orders_loaded();
                 if stream_gap {
                     cx.hold_order_coverage();
-                } else if cx.store.loaded().orders_stale && !cover_unproven.is_empty() {
+                } else if cx.store.loaded().orders_stale && !unproven.is_empty() {
                     let delay = CENSUS_FOLLOW_UP_MS * f64::from(1 << self.account.unproven_census_streak.min(4));
                     self.account.unproven_census_streak = self.account.unproven_census_streak.saturating_add(1);
                     self.census_follow_up(cx, cx.now + delay);
@@ -1386,7 +1383,10 @@ impl Okx {
                     .is_some_and(|o| matches!(o.status, OrderStatus::Open | OrderStatus::Updating | OrderStatus::Canceling)));
                 self.trading
                     .acknowledged
-                    .retain(|_, order| order.version > version || refused.contains(&order.symbol));
+                    .retain(|_, order| {
+                        order.version > version
+                            || unproven.iter().any(|symbol| symbol.is_empty() || symbol == &order.symbol)
+                    });
                 self.account.ready = cx.store.loaded().positions && cx.store.loaded().balance;
                 let ids: HashSet<_> = cx.store.orders().iter().map(|o| o.id.as_str()).collect();
                 self.account

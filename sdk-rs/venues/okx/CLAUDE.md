@@ -4,11 +4,11 @@ The Business socket carries `orders-algo`. Its close and reopen invalidate the o
 Hosted and LOCAL store frames report `businessInitialized` and `businessDisconnectCount`
 separately so order consumers can detect an outage while the Private socket stays up (TEAL-935).
 The counter includes closed open transports even when the host has no venue close code.
-An order-bearing socket gap holds the SDK freshness marker until the replacement socket
+Startup and order-bearing socket gaps hold the SDK freshness marker until each affected socket
 acknowledges its order topics and a subsequent census covers regular and algo orders.
-An acknowledgement timeout lets the managed socket reconnect.
+An acknowledgement timeout or a channel connection-limit termination prompts a managed reconnect.
 An unreadable algo page schedules a paced retry while the marker is set. Symbol-wide
-cancels require a current list. An explicit order ID can still be cancelled.
+cancels require a current list. An uncovered census retains acknowledged order IDs for cancellation.
 
 OKX amend and algo edit acks answer the command and move no row; each burst gets a census at
 250 ms and a confirming one at 2 s (TEAL-226). See
