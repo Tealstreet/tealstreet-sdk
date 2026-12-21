@@ -89,14 +89,16 @@ decision, TEAL-950 item 5): an action whose every row only reduces (perp `r`, a 
 reduce-only, close, TP/SL, Auto SL, enforced-risk stops and protective restores go out
 fee-free rather than refused. The builder is per ACTION, so `batch_class` splits reducing rows
 from opening ones only when the two decisions differ; an approved account batches as before.
-The standalone spot venue never reads the approval, so its buys carry the builder and its
-sells never do (its replay tape keeps the TS reference's builder-free body as `tsRequestBody`).
+The standalone spot venue does not read the approval at startup, so its buys carry the builder
+and its sells do not until a buy's amend reads it and finds it approved (its replay tape keeps
+the TS reference's builder-free body as `tsRequestBody`).
 Placements never read or wait on the approval. **A cancel-then-replace amend whose
 replacement opens still needs it**: that replacement would be refused only after the source
 is cancelled, so unless `builder_approved` is `Some(true)` it asks for a fresh read beside its
 sizing read (a read issued from a reply callback is revoked), waits for it within the amend's
-own bound, and is refused unsent if the approval is still unconfirmed. A reducing replacement
-(a stop or TP move) is never gated. The wait ends 250 ms before the amend's bound so the
+own bound, and is refused unsent if the approval is still unconfirmed. A reducing replacement (a
+reduce-only or positional stop or TP move) is never gated; a closing-side TP/SL that is not
+reduce-only and carries a size classifies as opening, by its wire `r`. The wait ends 250 ms before the amend's bound so the
 refusal names the approval, not an expired amend. A page with no account address reads the
 approval after the amend's role read resolves one (`builder_after_role`). **With no way to
 read it at all** (a vault saved with no applicationId) the amend is `ApprovalRead::Unreadable`
