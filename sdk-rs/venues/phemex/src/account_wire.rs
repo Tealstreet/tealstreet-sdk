@@ -384,7 +384,9 @@ impl OrderRow<'_> {
         // A terminal limit's cumulative fill is usable for sizing another order.
         // Leaves and individual execution quantities cannot prove that total.
         if kind == OrderType::Limit && self.terminal() {
-            extra.filled_in_placement_units = self.cumulative().filter(|qty| *qty <= amount);
+            extra.filled_in_placement_units = self
+                .cumulative()
+                .filter(|qty| *qty <= amount && (status != OrderStatus::Closed || *qty == amount));
         }
         let primary = Order {
             id: self.order_id.to_string(),
@@ -459,4 +461,22 @@ impl OrderRow<'_> {
         }
         Some(orders)
     }
+}
+
+pub(crate) fn record_final_limit_fill(order: &mut Order, status: OrderStatus, qty: f64) -> bool {
+    if order.kind != OrderType::Limit
+        || !(order.filled..=order.amount).contains(&qty)
+        || status == OrderStatus::Closed && qty != order.amount
+        || order.status == OrderStatus::Closed && status != OrderStatus::Closed
+    {
+        return false;
+    }
+    order.status = status;
+    order.filled = qty;
+    order.remaining = order.amount - qty;
+    order
+        .extra
+        .get_or_insert_with(Default::default)
+        .filled_in_placement_units = Some(qty);
+    true
 }

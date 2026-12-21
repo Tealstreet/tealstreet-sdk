@@ -3159,6 +3159,7 @@ impl PhemexPerpetuals {
             }
         }
         for (id, status) in finalized {
+            let rowless = cx.store.order(id).is_none();
             if let Some(&filled) = ack.final_fills.get(id) {
                 let row = cx
                     .store
@@ -3167,29 +3168,14 @@ impl PhemexPerpetuals {
                     .or_else(|| self.trading.acknowledged.get(id).cloned())
                     .or_else(|| cx.store.lost_order(id).cloned());
                 if let Some(mut row) = row
-                    && row.kind == OrderType::Limit
-                    && filled <= row.amount
-                    && (row.status != OrderStatus::Closed || *status == OrderStatus::Closed)
+                    && crate::account_wire::record_final_limit_fill(&mut row, *status, filled)
                 {
-                    row.status = *status;
-                    let total = row
-                        .extra
-                        .as_ref()
-                        .and_then(|e| e.filled_in_placement_units)
-                        .map_or(filled, |previous| previous.max(filled));
-                    row.extra
-                        .get_or_insert_with(Default::default)
-                        .filled_in_placement_units = Some(total);
-                    row.filled = row.filled.max(total);
-                    row.remaining = (row.amount - row.filled).max(0.0);
                     cx.store.upsert_order(row);
                 }
             }
             self.account.terminal(id, cx.now);
             // A lost row has no row to finish: its kept copy, and its legs', end instead.
-            if matches!(status, OrderStatus::Closed | OrderStatus::Canceled)
-                && cx.store.order(id).is_none()
-            {
+            if matches!(status, OrderStatus::Closed | OrderStatus::Canceled) && rowless {
                 let legs = [format!("{id}__stop_loss"), format!("{id}__take_profit")];
                 cx.store
                     .forget_lost_orders(&[id.as_str(), legs[0].as_str(), legs[1].as_str()]);

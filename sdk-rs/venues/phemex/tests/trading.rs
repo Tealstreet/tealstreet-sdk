@@ -1436,6 +1436,43 @@ fn selective_cancel_reports_final_fill_evidence_without_changing_the_result_arra
 }
 
 #[test]
+fn terminal_cancel_ack_cannot_downgrade_an_observed_fill_and_a_later_frame_can_confirm_it() {
+    for cumulative in [None, Some("0")] {
+        let (mut e, socket) = authenticated("OneWay");
+        e.store_mut().upsert_order(order("old"));
+        let a = cancel_named(&mut e, "old", "BTCUSDT");
+        e.store_mut().update_order("old", |row| {
+            row.filled = 0.04;
+            row.remaining = 0.06;
+        });
+        let mut ack = json!({"orderID":"old","ordStatus":"Canceled"});
+        if let Some(cumulative) = cumulative {
+            ack["cumQtyRq"] = json!(cumulative);
+        }
+        let a = respond(&mut e, &writes(&a)[0], json!({"code":0,"data":ack}));
+        assert_eq!(done(&a).unwrap(), "[]");
+        let row = e.store().order("old").unwrap();
+        assert_eq!(row.status, OrderStatus::Canceled);
+        assert_eq!(row.filled, 0.04);
+        assert_eq!(
+            row.extra.as_ref().and_then(|e| e.filled_in_placement_units),
+            None
+        );
+
+        let mut terminal = canceled_row("old");
+        terminal["cumQty"] = json!("0.05");
+        ws_orders(&mut e, socket, vec![terminal]);
+        let row = e.store().order("old").unwrap();
+        assert_eq!(row.status, OrderStatus::Canceled);
+        assert_eq!(row.filled, 0.05);
+        assert_eq!(
+            row.extra.as_ref().and_then(|e| e.filled_in_placement_units),
+            Some(0.05)
+        );
+    }
+}
+
+#[test]
 fn a_rowless_placement_gets_explicit_zero_fill_evidence_from_its_terminal_cancel() {
     let mut e = engine();
     let a = command(
@@ -5451,29 +5488,31 @@ fn review_b_b_a_lost_rows_cancel_answered_filled_forgets_its_copy() {
 
 #[test]
 fn review_b_d_a_lost_brackets_cancel_answered_filled_forgets_its_legs() {
-    let mut e = engine();
-    e.store_mut().upsert_order(order("old"));
-    for leg in ["old__stop_loss", "old__take_profit"] {
-        let mut row = order(leg);
-        row.kind = OrderType::StopLoss;
-        e.store_mut().upsert_order(row);
-    }
-    e.store_mut().set_orders(vec![]);
-    assert!(e.store().lost_order("old__stop_loss").is_some());
-    let a = command(
-        &mut e,
-        Command::CancelOrders {
-            command: 1,
-            ids: vec!["old".into()],
-        },
-    );
-    let r = &writes(&a)[0];
-    respond(
-        &mut e,
-        r,
-        json!({"code":0,"data":{"orderID":"old","ordStatus":"Filled","bizError":0}}),
-    );
-    for leg in ["old__stop_loss", "old__take_profit"] {
-        assert!(e.store().lost_order(leg).is_none(), "{leg} kept");
+    for cumulative in [None, Some("0.1")] {
+        let mut e = engine();
+        e.store_mut().upsert_order(order("old"));
+        for leg in ["old__stop_loss", "old__take_profit"] {
+            let mut row = order(leg);
+            row.kind = OrderType::StopLoss;
+            e.store_mut().upsert_order(row);
+        }
+        e.store_mut().set_orders(vec![]);
+        assert!(e.store().lost_order("old__stop_loss").is_some());
+        let a = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: vec!["old".into()],
+            },
+        );
+        let r = &writes(&a)[0];
+        let mut ack = json!({"orderID":"old","ordStatus":"Filled","bizError":0});
+        if let Some(cumulative) = cumulative {
+            ack["cumQtyRq"] = json!(cumulative);
+        }
+        respond(&mut e, r, json!({"code":0,"data":ack}));
+        for leg in ["old__stop_loss", "old__take_profit"] {
+            assert!(e.store().lost_order(leg).is_none(), "{leg} kept");
+        }
     }
 }

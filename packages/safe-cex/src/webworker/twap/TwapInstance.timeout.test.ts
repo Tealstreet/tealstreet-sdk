@@ -503,4 +503,28 @@ describe('Phemex CLI chaser settlement', () => {
     expect(exchange.cancelOrders).not.toHaveBeenCalled();
     expect(marketCalls(exchange)).toMatchObject([{ amount: 0.2 }]);
   });
+
+  it('starts cancelling a known maker order before the CLI disposes the exchange', async () => {
+    await twap.placeOrder(0.2);
+    await vi.advanceTimersByTimeAsync(0);
+    chaserOrderManagerInstance.cleanupExchange(exchange);
+    expect(exchange.cancelOrders).toHaveBeenCalledTimes(1);
+    Object.assign(exchange, { isDisposed: true });
+    await vi.advanceTimersByTimeAsync(timeoutMs);
+    expect(marketCalls(exchange)).toHaveLength(0);
+  });
+
+  it('skips the remainder when a zero-fill cancel conflicts with an observed fill', async () => {
+    vi.mocked(exchange.cancelOrders).mockImplementationOnce(async () => {
+      exchange.store.orders.push({ ...venueOrder(OrderStatus.Canceled, 0), filled: 0.05 });
+    });
+    vi.mocked(exchange.findOrderByClientOrderId).mockResolvedValue({
+      found: true,
+      order: venueOrder(OrderStatus.Canceled, 0),
+    });
+    await twap.placeOrder(0.2);
+    await vi.advanceTimersByTimeAsync(timeoutMs + 5_000);
+    expect(marketCalls(exchange)).toHaveLength(0);
+    expect(exchange.emitter.emit).toHaveBeenCalledWith('error', expect.stringContaining('final fills'));
+  });
 });

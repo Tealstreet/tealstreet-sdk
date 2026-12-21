@@ -9,7 +9,7 @@ const CANCEL_SETTLEMENT_DELAYS_MS = [0, 250, 1_000, 3_000];
 export function phemexTerminalFill(order: Order | undefined): number | undefined {
   if (order?.type !== OrderType.Limit || ![OrderStatus.Closed, OrderStatus.Canceled].includes(order.status)) return;
   const filled = order.extra?.filledInPlacementUnits;
-  if (filled === undefined || !Number.isFinite(filled) || filled < 0 || filled > order.amount) return;
+  if (filled === undefined || !Number.isFinite(filled) || filled < 0 || filled < order.filled || filled > order.amount) return;
   if (order.status === OrderStatus.Closed && filled !== order.amount) return;
   return filled;
 }
@@ -51,6 +51,7 @@ export class PhemexChaseSettlement {
     const record = (order: Order | undefined) => {
       const filled = phemexTerminalFill(order);
       if (filled === undefined) return false;
+      if ((stored()?.filled ?? 0) > filled) return false;
       instance.setFilledAmount(orderId, filled);
       return true;
     };

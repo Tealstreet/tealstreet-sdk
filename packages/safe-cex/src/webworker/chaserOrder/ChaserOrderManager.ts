@@ -240,7 +240,13 @@ export class ChaserOrderManager {
   private placeTrackedOrders(instance: ChaserOrderInstance): Promise<string[]> {
     const settlement = this.phemexSettlements.get(instance);
     const placement = this.tryPlaceOrders(instance);
-    if (settlement) settlement.placement = placement;
+    if (settlement) {
+      settlement.placement = placement;
+      const clear = () => {
+        if (settlement.placement === placement) settlement.placement = undefined;
+      };
+      void placement.then(clear, clear);
+    }
     return placement;
   }
 
@@ -1015,7 +1021,7 @@ export class ChaserOrderManager {
     if (phemex) {
       // Placement may have been sent before the stop. Only its continuation
       // knows the order ID, so wait for it before claiming the final cancel.
-      await phemex.placement?.catch(() => {});
+      if (phemex.placement) await phemex.placement.catch(() => {});
       const ids = instance.currentOrderIds;
       instance.currentOrderIds = [];
       for (const id of ids) {
