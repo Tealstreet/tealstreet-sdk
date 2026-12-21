@@ -7,6 +7,21 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-21 — #4355 raises the combined cap after merging master `371945bf`
+
+Merging master `371945bf` into #4355 (TEAL-751) adds master's growth since the last #4355
+measurement (TEAL-828/844/858 floor work, TEAL-835's resident, TEAL-755) to this PR's
+enforced-risk build. Still the combined build alone: no family cap moves. At merge head
+`71a50e055d0eb7d1f0184a55d364259ff9590a5d`, the replay combined consumers job
+([run 50733961736, job 156554717358](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50733961736/job/156554717358))
+measured 21712676 B for both targets, SHA-256
+`740636cd9562f6e5b86587bc9566b0ae7439f62ea9fefed2d5049a324b850369`. Rule 17 adds 10240 B of
+reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 21712676 | 21600256 | 21723136 |
+
 ## 2026-12-18 — #4391 raises the combined ceiling after merging master `b8a3960`
 
 At merge head `d4f81da631c98b59539af8f63e699d364a461ab8`, both optimized targets in
