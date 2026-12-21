@@ -7,6 +7,21 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-21 — #4421 raises WOO and KuCoin Spot after the review fixes
+
+`9d78895` through `0b50f98` fix the exports' review findings: stop rows match by market, a
+repeated or closed row counts as the web counts it, a candidate names no hedge leg, and the host
+runs the page's one ownership reader for every engine. Run
+[50907107345](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50907107345) at `0b50f98`
+passed every other family and both combined consumers jobs. WOO and KuCoin Spot failed their
+byte ceilings; the sizes are the web modules their `Rust / wasm family` jobs reported. Rule 17
+adds the 10,240 B reserve and rounds up to a KiB. Other caps are unchanged.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| kucoinspot | 3789408 | 3787776 | 3800064 |
+| woo | 4057673 | 4057088 | 4068352 |
+
 ## 2026-12-21 — #4421 remeasures every module after the Auto SL session
 
 `c9e714c` returns the ownership record from a plan, `d67644f` merges master, and `245f722`
