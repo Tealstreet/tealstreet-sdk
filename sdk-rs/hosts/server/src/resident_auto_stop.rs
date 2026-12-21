@@ -20,7 +20,9 @@ use safe_cex_enforced_risk::host::maintainer::{
     Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
     StoreView,
 };
-use safe_cex_enforced_risk::host::state::{AutoStopState, HostPosition, is_loss_stop_for};
+use safe_cex_enforced_risk::host::state::{
+    AutoStopState, HostPosition, is_loss_stop_for, puts_stops_back, shared_order_id_of,
+};
 use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade, ticker_last};
 use safe_cex_enforced_risk::settings::{
     PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
@@ -397,6 +399,8 @@ impl Unresolved {
     /// stop the venue marks standalone, as an entry's attached stop has the entry as its parent.
     fn names(&self, order: &engine::Order) -> bool {
         self.ids.contains(&order.id)
+            // Bitunix renames a stop `<order>__<position>__sl` beside a take profit (TEAL-959)
+            || shared_order_id_of(&order.id).is_some_and(|id| self.ids.contains(id))
             || order.extra.as_ref().and_then(|extra| extra.stop_scope)
                 == Some(engine::StopScope::Standalone)
                 && order
@@ -740,6 +744,9 @@ impl Resident {
         let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
         self.warned.retain(|key| held.contains(key));
         self.publish_holds();
+        if woken {
+            self.note_shared_stops();
+        }
         let writer = self.writer_now();
         let became = writer == Writer::Resident && self.writer != Writer::Resident;
         self.advertise(writer);
@@ -815,6 +822,40 @@ impl Resident {
         for placement in held.values_mut() {
             placement.filled |= fills.iter().any(|fill| placement.filled_by(fill));
         }
+    }
+
+    /// Notes a stop the venue may put back while a client writes too, so the resident taking
+    /// over in that gap still waits for it (TEAL-959).
+    fn note_shared_stops(&mut self) {
+        let store = self.port.store();
+        if !puts_stops_back(&store.venue) {
+            return;
+        }
+        let now = executor::now_ms();
+        let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
+        let positions: Vec<HostPosition> = store
+            .positions
+            .iter()
+            .map(|p| HostPosition {
+                position: position_of(p, None),
+                liquidation_price: None,
+            })
+            .collect();
+        let loaded = store.loaded.unwrap_or_default();
+        let remaining = |_: &Order| None;
+        let view = StoreView {
+            exchange_name: &store.venue,
+            orders: &orders,
+            positions: &positions,
+            positions_loaded: loaded.positions,
+            positions_complete: loaded.positions_complete,
+            orders_loaded: loaded.orders,
+            market: None,
+            live_book: None,
+            remaining_native: &remaining,
+        };
+        self.maintainer
+            .note_shared_stops(&self.owner, &self.account, &view, now);
     }
 
     fn snapshot(&self, policy: &Policy, symbol: Option<&str>, at: f64) -> Snapshot {
