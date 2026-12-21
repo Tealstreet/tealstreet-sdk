@@ -113,6 +113,23 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         let _ = engine.take_frame(3000.0);
         assert!(engine.store().filled_stop_groups().is_none());
 
+        for (kind, status, details) in [
+            ("STOP_LOSS", "PARTIAL_FILLED", ""),
+            ("TAKE_PROFIT", "FILLED", ""),
+            ("STOP_LOSS", "FILLED", r#","reduceOnly":false"#),
+            ("STOP_LOSS", "FILLED", r#","side":"BUY"#),
+        ] {
+            ws(
+                &mut engine,
+                socket,
+                &format!(
+                    r#"{{"topic":"algoexecutionreportv2","ts":3000,"data":{{"algoOrderId":602,"rootAlgoOrderId":600,"algoType":"{kind}","algoStatus":"{status}"{details}}}}}"#
+                ),
+            );
+            assert!(engine.store().filled_stop_groups().is_none());
+        }
+        let _ = engine.take_frame(3000.0);
+
         ws(
             &mut engine,
             socket,
@@ -130,6 +147,10 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         assert_eq!(groups[0].symbol, "BTCUSDC");
         assert_eq!(groups[0].side, OrderSide::Sell);
         let frame = engine.take_frame(3100.0).expect("native order wake");
+        assert!(
+            safe_cex_engine::wire::sections(frame)
+                .any(|(kind, _)| kind == safe_cex_engine::wire::section::ORDERS)
+        );
         assert!(safe_cex_engine::wire::fills(frame).unwrap().is_empty());
     }
 }

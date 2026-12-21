@@ -1758,8 +1758,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   one of its ids filled with no row of it live and its position side flat (a partial fill keeps
   it held). For Orderly, a native terminal stop-loss execution can also settle an acknowledged
   group when its symbol, side and group ID match and authoritative orders show no live stop in
-  that group. The native store retains recent execution evidence even if the closed row drops
-  out of the order list. When an order is working, the maintainer takes ownership of its IDs
+  that group. A sparse `FILLED` stop report can establish the terminal state without a trigger
+  price or fill economics. The native store retains this evidence even if no closed row appears.
+  When an order is working, the maintainer takes ownership of its IDs
   before releasing the hold. A successor can then move the existing stop. The resident's maintainer takes a sent stop as arrived only
   by an id (`MaintainerState::arriving_by_id`; the page adopts one by its trigger price), so a
   trader's untagged stop at that price is never owned or moved. An unknown one, or an empty acknowledgement,

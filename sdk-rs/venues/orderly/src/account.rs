@@ -115,6 +115,8 @@ struct PreparedFill {
 struct PreparedExecution<'r, 'a> {
     root: Option<(String, OrderStatus, Option<u64>, u64)>,
     rows: PreparedRows<'r, 'a>,
+    #[cfg(not(target_arch = "wasm32"))]
+    sparse_stop_fill: Option<FilledStopGroup>,
 }
 enum PreparedRows<'r, 'a> {
     Sparse {
@@ -1583,6 +1585,56 @@ impl Orderly {
             *total = enriched;
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sparse_stop_fill(&self, r: &OrderRow<'_>, known: Option<&Order>) -> Option<FilledStopGroup> {
+        let loss_stop = match known {
+            Some(order) => {
+                order.kind == OrderType::StopLoss
+                    && order.reduce_only
+                    && matches!(r.algo_type.as_ref(), "" | "STOP_LOSS")
+            }
+            None => r.algo_type == "STOP_LOSS",
+        };
+        if !loss_stop || raw_order_status(r, true) != "FILLED" || r.reduce_only == Some(false) {
+            return None;
+        }
+        let valid = |id: &str| !id.is_empty() && id != "0";
+        let leaf = r.algo_order_id.0.as_str();
+        let group = match r.root_algo_order_id.0.as_str() {
+            id if valid(id) => id,
+            _ => known?.parent_id.as_deref()?,
+        };
+        if !valid(leaf) || !valid(group) || leaf == group {
+            return None;
+        }
+        let created = self.account.created_pairs.get(group);
+        let symbol = if r.symbol.is_empty() {
+            known
+                .map(|order| order.symbol.clone())
+                .or_else(|| created.map(|pair| pair.0.clone()))?
+        } else {
+            symbol(&r.symbol)?
+        };
+        let side = if r.side.is_empty() {
+            known
+                .map(|order| order.side)
+                .or_else(|| created.map(|pair| pair.1))?
+        } else {
+            side(&r.side).ok()?
+        };
+        if created.is_some_and(|(expected_symbol, expected_side, _)| {
+            *expected_symbol != symbol || *expected_side != side
+        }) {
+            return None;
+        }
+        Some(FilledStopGroup {
+            group_id: group.into(),
+            symbol,
+            side,
+        })
+    }
+
     fn prepare_execution<'r, 'a>(
         &self,
         cx: &Cx<'_, Pending>,
@@ -1637,21 +1689,19 @@ impl Orderly {
                 }
             }
         }
+        let sparse = algo
+            && r.trigger_price.is_none()
+            && r.child_orders.is_empty()
+            && !matches!(r.algo_type.as_ref(), "POSITIONAL_TP_SL" | "TP_SL");
+        let known = sparse.then(|| cx.store.order(&r.algo_order_id.0)).flatten();
+        #[cfg(not(target_arch = "wasm32"))]
+        let sparse_stop_fill = sparse.then(|| self.sparse_stop_fill(r, known)).flatten();
         // A sparse terminal leaf/BRACKET-entry report may omit the trigger and
         // immutable economic fields. It finalizes only that known native ID;
         // absence of children/trigger never proves completion of its whole root.
-        if algo
-            && r.trigger_price.is_none()
-            && r.child_orders.is_empty()
-            && !matches!(r.algo_type.as_ref(), "POSITIONAL_TP_SL" | "TP_SL")
+        if let Some(order) = known
             && let Ok(final_status @ (OrderStatus::Closed | OrderStatus::Canceled)) =
                 status(raw_order_status(r, true))
-            && let Some(mut order) = cx
-                .store
-                .orders()
-                .iter()
-                .find(|o| o.id == r.algo_order_id.0)
-                .cloned()
         {
             if (!r.root_algo_order_id.0.is_empty()
                 && r.root_algo_order_id.0 != "0"
@@ -1664,6 +1714,7 @@ impl Orderly {
             }
             let timestamp = r.timestamp.unwrap_or(ts);
             if stamp_newer(self.account.order_stamps.get(&order.id), r.seq, timestamp) {
+                let mut order = order.clone();
                 let fill = if let Some(total) = r.total_executed_quantity.or(r.executed) {
                     order.filled = order.filled.max(total.0);
                     order.remaining = (order.amount - order.filled).max(0.0);
@@ -1675,6 +1726,8 @@ impl Orderly {
                 order.last_update = cx.now;
                 return Ok(PreparedExecution {
                     root,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    sparse_stop_fill,
                     rows: PreparedRows::Sparse {
                         order: Box::new(order),
                         fill,
@@ -1685,7 +1738,17 @@ impl Orderly {
             }
             return Ok(PreparedExecution {
                 root,
+                #[cfg(not(target_arch = "wasm32"))]
+                sparse_stop_fill,
                 rows: PreparedRows::StaleSparse,
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if sparse_stop_fill.is_some() {
+            return Ok(PreparedExecution {
+                root,
+                rows: PreparedRows::Mapped(Vec::new()),
+                sparse_stop_fill,
             });
         }
         let mut unknown = vec![];
@@ -1715,6 +1778,8 @@ impl Orderly {
         Ok(PreparedExecution {
             root,
             rows: PreparedRows::Mapped(prepared),
+            #[cfg(not(target_arch = "wasm32"))]
+            sparse_stop_fill,
         })
     }
 
@@ -1792,6 +1857,10 @@ impl Orderly {
         algo: bool,
         ts: u64,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(group) = prepared.sparse_stop_fill {
+            cx.store.note_terminal_stop_group(group);
+        }
         if let Some((parent, final_status, seq, timestamp)) = prepared.root {
             let key = format!("root:{parent}");
             self.account

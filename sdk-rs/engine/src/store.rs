@@ -733,7 +733,6 @@ impl Store {
     /// Only call this after accepting an execution with a venue-validated group identity.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn note_filled_stop_group(&mut self, order: &Order, executed: f64) {
-        const MAX_FILLED_STOP_GROUPS: usize = 256;
         if let Some(group_id) = &order.parent_id
             && group_id != &order.id
             && order.kind == crate::model::OrderType::StopLoss
@@ -742,21 +741,29 @@ impl Store {
             && executed.is_finite()
             && executed > 0.0
         {
-            let group = FilledStopGroup {
+            self.note_terminal_stop_group(FilledStopGroup {
                 group_id: group_id.clone(),
                 symbol: order.symbol.clone(),
                 side: order.side,
-            };
-            let groups = self.filled_stop_groups.get_or_insert_default();
-            if groups.contains(&group) {
-                return;
-            }
-            let groups = Arc::make_mut(groups);
-            if groups.len() == MAX_FILLED_STOP_GROUPS {
-                groups.pop_front();
-            }
-            groups.push_back(group);
+            });
         }
+    }
+
+    /// Record a venue-validated terminal stop with an exact group, symbol and side.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn note_terminal_stop_group(&mut self, group: FilledStopGroup) {
+        const MAX_FILLED_STOP_GROUPS: usize = 256;
+        let groups = self.filled_stop_groups.get_or_insert_default();
+        if groups.contains(&group) {
+            return;
+        }
+        let groups = Arc::make_mut(groups);
+        if groups.len() == MAX_FILLED_STOP_GROUPS {
+            groups.pop_front();
+        }
+        groups.push_back(group);
+        // Native algo hosts read this evidence after a frame, even without a row or fill.
+        self.changes.orders = true;
     }
 
     pub fn order(&self, id: &str) -> Option<&Order> {

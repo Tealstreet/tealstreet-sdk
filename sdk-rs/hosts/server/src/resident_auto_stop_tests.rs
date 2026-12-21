@@ -1208,14 +1208,16 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
             }
             store.positions[0].contracts = 0.0;
         }
-        world.resident.settle_filled(&[Fill {
-            id: None,
-            order_id: "leg-1".into(),
-            symbol: SYMBOL.into(),
-            side: engine::OrderSide::Sell,
-            price: 57_000.0,
-            amount: 0.1,
-        }]);
+        if show_closed {
+            world.resident.settle_filled(&[Fill {
+                id: None,
+                order_id: "leg-1".into(),
+                symbol: SYMBOL.into(),
+                side: engine::OrderSide::Sell,
+                price: 57_000.0,
+                amount: 0.1,
+            }]);
+        }
         if own {
             let mut pending = full_stop_at("other-leg", 57_000.0);
             pending.parent_id = Some("group-1".into());
