@@ -168,6 +168,15 @@ fn protective_children_continue_after_a_row_refusal_but_stop_on_envelope_failure
         if envelope == "0" {
             pause(&mut h, 350);
             assert_eq!(writes(&h), ["order-tpsl", "order-tpsl"]);
+            // The refused child still fails the command once the rest are sent (TEAL-954).
+            h.reply(
+                "order-tpsl",
+                r#"{"code":"0","data":[{"tpslId":"92","code":"0"}]}"#,
+            );
+            let [error] = h.failures.as_slice() else {
+                panic!("expected one terminal failure: {:?}", h.failures);
+            };
+            assert!(error.message.contains("refused"), "{}", error.message);
         } else {
             assert_eq!(writes(&h), ["order-tpsl"]);
             assert!(!h.failures.is_empty());
