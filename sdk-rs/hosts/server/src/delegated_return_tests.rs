@@ -1524,3 +1524,41 @@ async fn a_resumed_delegated_client_still_stands_down() {
         })
         .await;
 }
+
+// review of 3ecdc784ad: two standing-down sockets whose notes interleave before their holds both
+// stand down; a note never drops another joining socket's entry.
+#[tokio::test]
+async fn interleaved_standing_down_joins_both_stand_down() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let name = f.account.name.clone();
+            let (out, _seen) = capture();
+            f.account
+                .note_auto_stop_stand_down(7, &name, Some(true), Delegated);
+            assert_eq!(
+                f.account
+                    .hold_registration(7, out.clone(), None, &name, Delegated),
+                HoldOutcome::Held
+            );
+            assert!(!writes_auto_stop(&f.account));
+            f.account
+                .note_auto_stop_stand_down(40, &name, Some(true), Delegated);
+            f.account
+                .note_auto_stop_stand_down(41, &name, Some(true), Delegated);
+            for socket in [40, 41] {
+                assert_eq!(
+                    f.account
+                        .hold_registration(socket, out.clone(), None, &name, Delegated),
+                    HoldOutcome::Held
+                );
+            }
+            assert!(
+                !writes_auto_stop(&f.account),
+                "both joiners said they stand down"
+            );
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}

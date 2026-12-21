@@ -1804,7 +1804,15 @@ impl Session {
                     account.auto_stop_holders_changed();
                 }
             } else {
+                // a re-init may flip `autoStopStandsDown`: the resident re-reads it and answers
+                account.note_auto_stop_stand_down(
+                    self.socket,
+                    &init.account_name,
+                    init.auto_stop_stands_down,
+                    requested_mode,
+                );
                 account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
+                account.auto_stop_holders_changed();
             }
             previous.finish_registration(&out);
             if self
