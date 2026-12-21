@@ -2329,33 +2329,42 @@ async fn a_slow_browser_claim_beats_a_remembered_hold_and_its_acknowledgement() 
 }
 
 #[tokio::test]
-async fn a_slow_browser_claim_after_hold_settlement_still_protects_the_traders_stop() {
+async fn a_slow_browser_claim_survives_settlement_and_out_of_order_ownership() {
     use safe_cex_algos::executor::set_current;
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
     let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
-    let mut world = world();
-    world.held.set(true);
-    world.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
-    let mut hold = held_and_disowned(&world, 999_000.0, 700_000.0);
-    let claim = json!({ "disowned": hold.as_object_mut().unwrap().remove("disowned").unwrap() });
-    world.resident.deliver(&delivery_with(&hold));
-    world.resident.round(true).await;
-    assert!(world.resident.held().is_empty(), "the hold already settled");
-    assert!(world.writes().is_empty(), "the client is still the writer");
+    for claim_first in [false, true] {
+        clock.0.set(1_000_000.0);
+        let mut world = world();
+        world.held.set(true);
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
+        let mut hold = held_and_disowned(&world, 999_000.0, 700_000.0);
+        let later = if claim_first {
+            // A save from before the claim can arrive after a hold settled with that claim.
+            json!({ "ids": { world.resident.account.as_str(): { "slot-1": 999_500.0 } } })
+        } else {
+            let claim = hold.as_object_mut().unwrap().remove("disowned").unwrap();
+            json!({ "disowned": claim })
+        };
+        world.resident.deliver(&delivery_with(&hold));
+        world.resident.round(true).await;
+        assert!(world.resident.held().is_empty(), "the hold already settled");
+        assert!(world.writes().is_empty(), "the client is still the writer");
 
-    world.resident.deliver(&delivery_with(&claim));
-    world.held.set(false);
-    world.resident.round(true).await;
-    clock
-        .0
-        .set(1_000_000.0 + TAKEOVER_SETTLE.as_millis() as f64);
-    world.resident.round(true).await;
+        world.resident.deliver(&delivery_with(&later));
+        world.held.set(false);
+        world.resident.round(true).await;
+        clock
+            .0
+            .set(1_000_000.0 + TAKEOVER_SETTLE.as_millis() as f64);
+        world.resident.round(true).await;
+        assert!(
+            world.writes().iter().all(|write| *write == "place"),
+            "claim arrived first: {claim_first}, writes: {:?}",
+            world.writes()
+        );
+    }
     set_current(previous);
-    assert!(
-        world.writes().iter().all(|write| *write == "place"),
-        "{:?}",
-        world.writes()
-    );
 }
 
 #[tokio::test]

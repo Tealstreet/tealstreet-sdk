@@ -564,7 +564,12 @@ impl AutoStopState {
             .entry(account.to_owned())
             .or_default();
         reconciled.extend(names);
-        reconciled.retain(|name| recorded_at(&self.owned, OwnedMap::Ids, account, name).is_some());
+        // Keep the provenance while either record knows this id. A delayed ownership copy
+        // can arrive after a claim prevented the hold from recording ownership here.
+        reconciled.retain(|name| {
+            recorded_at(&self.owned, OwnedMap::Ids, account, name).is_some()
+                || recorded_at(&self.owned, OwnedMap::Disowned, account, name).is_some()
+        });
     }
 
     /// TS: keepOwnAutoStopsRecorded. Own stops still resting stay among the newest recorded ids.
