@@ -1809,6 +1809,8 @@ impl PhemexPerpetuals {
             if snapshot {
                 if !safe_snapshot {
                     cx.store.set_orders_part(cx.store.orders().to_vec(), None);
+                    cx.hold_order_coverage();
+                    self.arm_order_snapshot_retry(cx);
                 }
                 self.account.snapshot = true;
                 self.orders_reconcile(cx);

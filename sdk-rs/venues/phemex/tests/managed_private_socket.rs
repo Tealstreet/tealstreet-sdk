@@ -371,9 +371,10 @@ fn positions_or_accounts_only_snapshot_does_not_complete_orders_snapshot_barrier
 }
 
 #[test]
-fn accepted_revision_conflicted_orders_snapshot_preserves_newer_order_and_completes_barrier() {
+fn an_unsafe_first_snapshot_preserves_newer_rows_until_the_next_covering_snapshot() {
     let mut h = Harness::new();
     h.advance(NOW + 4_000.);
+    let first = h.socket();
     h.open();
     h.message(AUTHED);
     h.message(&snapshot(1).replace("snapshot", "incremental"));
@@ -384,15 +385,20 @@ fn accepted_revision_conflicted_orders_snapshot_preserves_newer_order_and_comple
         h.e.store().order("one").is_some(),
         "accepted conflicting snapshot preserves the newer native order"
     );
-    for delta in [8_000., 12_000., 16_000., 20_000., 24_000.] {
-        h.advance(NOW + delta);
-        h.message(PONG);
-    }
+    assert!(h.e.store().loaded().orders && h.e.store().loaded().orders_stale);
+    h.advance(NOW + 8_000.);
     assert!(
         h.closed.is_empty(),
-        "native accepted orders snapshot ends the bound despite revision conflict"
+        "a conflicting snapshot ends the native barrier before the freshness retry"
     );
     assert_eq!(h.e.store().order("one").unwrap().price, 69000.);
+    h.advance(NOW + 14_000.);
+    assert_ne!(h.socket(), first);
+    h.open();
+    h.message(AUTHED);
+    h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+    assert!(!h.e.store().loaded().orders_stale);
+    assert!(h.e.store().order("one").is_none());
 }
 
 #[test]
