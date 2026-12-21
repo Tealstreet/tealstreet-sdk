@@ -11,14 +11,15 @@ This page is the contract between the box (`sdk-rs/hosts/server/src/farthest_bra
 
 For every automated order opening (not reduce-only) that enforced risk governs, after the market,
 allowlist, size, cap and risk checks, once the resident's algo port is known to be there, and
-before the work is handed to it. Closes, reduce-only orders and chase starts never ask: the web
-host's algo starts never fold either (`enforcedRiskGate.ts` drops `beforeSend` for `input.algo`).
+before the work is handed to it. Closes and reduce-only orders never ask. A governed chase start is
+refused `bracketUnacknowledged` (`unsupported` in the journal): the web host's algo starts skip the
+fold but still decide on the record the page holds, and this route cannot read one for a chase yet.
 
 - The opening's non-reduce-only rows must share one market and one side (`buy` → `long`,
   `sell` → `short`). Every `stopLoss` they carry must be a finite positive number. The box folds
   the farthest of them: the record keeps only the farthest, so folding it equals folding each.
 - An opening without a stop still makes the round trip, as a read (`price: null`), so the decision
-  always sees the record.
+  always sees the record (until TEAL-835 reads first; see "Nothing to fold").
 - Anything the box cannot read this way refuses the opening rather than sending it unfolded.
 
 The opening goes only once every label answered. Any other outcome refuses it `notSent` with
@@ -45,10 +46,8 @@ openings down instead of refusing them. TEAL-835 then owns:
 - **Governed, per market.** The step's condition today is the account-level `enforced` flag of the
   interim's report. TEAL-835 replaces it with the per-account, per-market decision
   (`isEnforcedRiskGoverned`: overrides and exemptions).
-- **Chases.** A governed chase start never asks: the web host's algo starts skip the fold, though
-  they still decide on the records the page holds, and this route serves order openings only. Until
-  the route also takes a read for a chase envelope, TEAL-835 refuses governed automated chase
-  starts rather than decide them with no record.
+- **Chases.** The box refuses governed chase starts. To admit them, the route must also take a
+  read for a chase envelope and the box must send it.
 - **Nothing to fold.** When TEAL-835's decision leaves no stop to fold, it skips this step's
   request: its own read already answered, and a second read would be a different body.
 - **Both sides.** Every answer carries both sides for every label: `Folded::farthest` for the
@@ -186,7 +185,7 @@ It carries the dispatch line's own `user`, `account` and `venue` plus:
   `expired`;
 - when answered, `round_trip_us` (request sent to answer read); otherwise `cause`
   (`unconfigured`, `noLabels`, `tooManyLabels`, `expired`, `timeout`, `transport`, `status` with
-  `status`, `malformed`);
+  `status`, `malformed`, `unsupported`);
 - `elapsed_us` for the whole step.
 
 The fold fields add no label, market or price.

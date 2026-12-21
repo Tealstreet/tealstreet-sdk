@@ -96,6 +96,8 @@ pub enum Unacknowledged {
     Status(u16),
     /// The opening or the answer cannot be read as one record per label, in order.
     Malformed,
+    /// A governed chase start: the route serves order openings only, so nothing can read for it.
+    Unsupported,
 }
 
 impl Unacknowledged {
@@ -109,6 +111,7 @@ impl Unacknowledged {
             Self::Transport => "transport",
             Self::Status(_) => "status",
             Self::Malformed => "malformed",
+            Self::Unsupported => "unsupported",
         }
     }
 }

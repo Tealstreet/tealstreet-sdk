@@ -820,7 +820,7 @@ async fn an_unacknowledged_fold_refuses_the_opening_not_sent() {
 }
 
 #[tokio::test]
-async fn an_opening_without_a_stop_reads_and_a_chase_or_close_asks_nothing() {
+async fn an_opening_without_a_stop_reads_a_chase_refuses_and_a_close_asks_nothing() {
     let body = signed(&dispatch_json(market_buy()));
     let (dispatch, _) = verify(&body, &key(), NOW).unwrap();
     let labels = vec!["Main".to_owned()];
@@ -837,15 +837,19 @@ async fn an_opening_without_a_stop_reads_and_a_chase_or_close_asks_nothing() {
         (&requests[0]["side"], &requests[0]["price"]),
         (&json!("long"), &Value::Null)
     );
-    // The web host's algo starts never fold; a chase does not either.
+    // A governed chase start has no record to decide on: refused, not sent unread.
     let chase = Work::Chase(json!({"symbol": "BTCUSDT", "side": "sell", "size": 1,
         "reduceOnly": false}));
+    let refused = fold_brackets(Some(&folder), &body, &dispatch, &labels, &chase, &who, NOW);
+    assert_eq!(refused.await, Err(Reason::BracketUnacknowledged));
+    let closing_chase = Work::Chase(json!({"symbol": "BTCUSDT", "side": "sell", "size": 1,
+        "reduceOnly": true}));
     let close = Work::Orders(vec![
         json!({"symbol": "BTCUSDT", "side": "sell", "amount": 1,
         "reduceOnly": true}),
     ]);
-    for work in [chase, close, Work::Nothing] {
-        // Even with no route configured: nothing to ask is not a refusal.
+    for work in [closing_chase, close, Work::Nothing] {
+        // Even with no route configured: nothing opening is not a refusal.
         let none = fold_brackets(None, &body, &dispatch, &labels, &work, &who, NOW);
         assert_eq!(none.await, Ok(None));
     }

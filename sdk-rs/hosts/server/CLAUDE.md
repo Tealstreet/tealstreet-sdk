@@ -646,7 +646,8 @@ builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-di
 A governed order opening reads the farthest-bracket record, folding in the farthest stop it carries,
 under every label the box knows for the account (`Account::known_labels`) through the web app's
 box route, forwarding the router's envelope unchanged. It is refused `bracketUnacknowledged`
-unless every label answered (both sides); expiry, intent age, drain, mode and fence are checked again after the round trip
+unless every label answered (both sides), or `expired` when the envelope or intent is already dead;
+a governed chase start is refused; expiry, intent age, drain, mode and fence are checked again after the round trip
 (`src/farthest_brackets.rs`, TEAL-837). The interim refuses governed openings first, so this runs
 once TEAL-835 sizes them instead. Contract:
 `docs/plans/callers/teal-837-farthest-bracket-fold.md`.

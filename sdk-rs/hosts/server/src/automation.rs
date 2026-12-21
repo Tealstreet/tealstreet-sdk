@@ -404,7 +404,8 @@ pub fn reported_risk_policy(_account: &crate::accounts::Account) -> Option<(u64,
 /// §14: a governed opening reads the trader's farthest-bracket record under every label the box
 /// knows for the account, folding in the farthest stop it carries, through the web app's box route
 /// and the router's own envelope, and goes only once every label answered (TEAL-837). `Ok(None)`:
-/// nothing to ask, as for a chase, which the web host's algo starts never fold either. Contract:
+/// nothing opens. A governed chase start is refused: the web host's algo starts skip the fold but
+/// still decide on the record, which the route cannot read for a chase yet. Contract:
 /// `docs/plans/callers/teal-837-farthest-bracket-fold.md`.
 pub async fn fold_brackets(
     folder: Option<&crate::farthest_brackets::Folder>,
@@ -418,6 +419,7 @@ pub async fn fold_brackets(
     use crate::farthest_brackets::{Unacknowledged, audit_fields, opening};
     let opening = match work {
         Work::Orders(orders) => opening(orders),
+        Work::Chase(chase) if chase["reduceOnly"] != true => Err(Unacknowledged::Unsupported),
         Work::Chase(_) | Work::Nothing => Ok(None),
     };
     let started = std::time::Instant::now();
