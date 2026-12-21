@@ -1732,7 +1732,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
   amount 0 for a Full stop, carrying the auto stop tag where the venue keeps it (below) and no
-  caller id elsewhere; the resident remembers the ids it placed. A journal
+  caller id elsewhere; the resident remembers the ids it placed. They trigger
+  on mark wherever the venue's metadata lists mark (`sl_trigger_type`, from the crate's
+  `auto_stop_trigger`, TEAL-755); elsewhere no source is sent and the venue's default stands.
+  KuCoin Futures keeps its default (last) until it keeps mark fresh without an open book. The
+  price is still chosen against last, so a stop within the mark/last spread may trigger at once. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
   backs off); anything else, an unreadable placement answer included, may rest. A placement that
@@ -1902,10 +1906,20 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     unknown placement's side is free again after a full **box restart**, and its stop may be sent
     a second time; confirmed ownership is not recorded at all, so after a restart an untagged
     resident stop reads as the trader's;
-  - the web's one-whole-stop rules (TEAL-936, TEAL-939). The crate knows the single slot only on
-    Bybit and HyroTrader, so on Orderly venues, WOO, BloFin, OKX, Bitunix and paper the resident
-    could still place its own whole stop over the trader's. It only stops adopting the trader's
-    whole stop as an older build's (`NO_LEGACY_ADOPTION_VENUES`; OKX adopts as the web does).
+  - the rest of the web's one-whole-stop rules (TEAL-959). The crate keeps NX master's: the
+    single slot on Bybit, HyroTrader, Orderly venues, Bitunix and paper, and Bitunix's 5 s wait
+    for a stop it puts back. Like the web on every frame, the resident notes Bitunix's shared
+    stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
+    stop shared and unshared within one round's sends is missed. The opening tighten's pieces
+    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet. WOO, BloFin and OKX follow NX #12009 once it
+    merges; until then the resident could place its own whole stop over the trader's there.
+    Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
+    (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
+    the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
+    `adopt_own_legs_after_fill`), which is how the page knows its own stop after a take profit
+    rebuilds it under a new id. The resident has it off (`is_own_leg_after_fill` under
+    `AutoStopState::resident`, TEAL-871), so there a rebuilt stop reads as the trader's: the
+    resident stands aside on that whole-stop slot rather than adopting by price.
 - **Holders.** Any live socket that does not stand down makes the client the writer. A client that
   stands down (TEAL-838) keeps the resident writing beside it; one that maintains no Auto SL and
   sends no flag (an older mobile build) leaves nobody maintaining the account: it fails safe.
