@@ -479,9 +479,9 @@ describe('settlement releases a reservation only on evidence', () => {
         { role: 'entry', status: 'rejected' },
       ]),
     } as ExchangeLike;
-    await expect(
-      mixed.placeOrders!([prepareCliOrder(mixed, marketBuy(2)), prepareCliOrder(mixed, marketBuy(1))]),
-    ).rejects.toThrow('stop leg failed');
+    // the placement is read after preparing: the first reservation installs the wrapper
+    const mixedOrders = [prepareCliOrder(mixed, marketBuy(2)), prepareCliOrder(mixed, marketBuy(1))];
+    await expect(mixed.placeOrders!(mixedOrders)).rejects.toThrow('stop leg failed');
     expect(calls.filter((c) => c.op === 'reservationOp').map((c) => (c.input.op as { op: string }).op)).not.toContain(
       'releaseNotSent',
     );
