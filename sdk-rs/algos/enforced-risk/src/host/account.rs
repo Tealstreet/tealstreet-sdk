@@ -96,8 +96,8 @@ impl PolicyRecord {
 #[derive(Default)]
 pub struct RiskSession {
     state: Option<AutoStopState>,
-    /// The signed-in owner the memory belongs to.
-    owner: Option<String>,
+    /// The signed-in owner's lifetime the memory belongs to.
+    owner_lifetime: Option<u64>,
 }
 
 /// The page's one reader of the server's ownership record, which the host runs for every engine
@@ -127,19 +127,20 @@ impl RiskSession {
     /// the page's reader as the host runs it (TS setAutoStopOwnedReader's reader).
     fn state(
         &mut self,
-        owner: Option<&str>,
+        owner_lifetime: Option<u64>,
         policy: &PolicyRecord,
         reader: Option<&OwnershipReader>,
     ) -> &mut AutoStopState {
         let started = self.state.is_some();
-        let owner_changed = self.owner.as_deref() != owner;
-        self.owner = owner.map(str::to_owned);
+        let owner_changed = self.owner_lifetime != owner_lifetime;
+        self.owner_lifetime = owner_lifetime;
         let state = self.state.get_or_insert_with(|| {
             let mut state = policy.state();
             state.set_auto_stop_owned_reader(true);
             state
         });
-        // TS forgetAutoStopState: a user change forgets the page's memory (account names repeat)
+        // TS forgetAutoStopState: a new owner lifetime forgets the page's memory (account names
+        // repeat across logins, and a sign-out and back is a new lifetime)
         if started && owner_changed {
             state.forget_own_auto_stops();
         }
@@ -200,9 +201,10 @@ pub struct OpeningRequest {
     /// The page's ownership reader as the host runs it; absent, it has never read.
     #[serde(default)]
     pub ownership_reader: Option<OwnershipReader>,
-    /// The signed-in owner: a change forgets the session's memory, as the web's user change does.
+    /// The signed-in owner's lifetime (TS getAccountOwnerLifetime), which moves at every sign-in
+    /// and sign-out: a change forgets the session's memory, as the web's does.
     #[serde(default)]
-    pub owner: Option<String>,
+    pub owner_lifetime: Option<u64>,
 }
 
 /// What [`decide_opening`] answers, tagged by `kind`.
@@ -264,9 +266,9 @@ pub struct AutoStopRequest {
     /// As [`OpeningRequest::ownership_reader`].
     #[serde(default)]
     pub ownership_reader: Option<OwnershipReader>,
-    /// As [`OpeningRequest::owner`].
+    /// As [`OpeningRequest::owner_lifetime`].
     #[serde(default)]
-    pub owner: Option<String>,
+    pub owner_lifetime: Option<u64>,
 }
 
 /// A stop row's terms while an amend of it may or may not have landed: the farthest trigger, the
@@ -558,7 +560,7 @@ pub fn decide_opening(
 ) -> OpeningAnswer {
     let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
     let state = &*session.state(
-        request.owner.as_deref(),
+        request.owner_lifetime,
         &request.policy,
         request.ownership_reader.as_ref(),
     );
@@ -662,7 +664,7 @@ pub fn plan_auto_stop(
     let venue_rows = store;
     let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
     let state = session.state(
-        request.owner.as_deref(),
+        request.owner_lifetime,
         &request.policy,
         request.ownership_reader.as_ref(),
     );

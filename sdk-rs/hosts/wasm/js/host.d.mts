@@ -846,7 +846,7 @@ export type EnforcedRiskOpeningRequest = {
   /** As the Auto SL request's. */
   ownershipReader?: EnforcedRiskOwnershipReader;
   /** As the Auto SL request's. */
-  owner?: string;
+  ownerLifetime?: number;
 };
 export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }
@@ -886,8 +886,11 @@ export type EnforcedRiskAutoStopRequest = {
   inProgressOrders?: unknown[];
   /** The page's ownership reader as the host runs it; absent, it has never read. */
   ownershipReader?: EnforcedRiskOwnershipReader;
-  /** The signed-in owner: a change forgets Auto SL's memory, as the web's user change does. */
-  owner?: string;
+  /**
+   * The signed-in owner's lifetime (the web's `getAccountOwnerLifetime()`), which moves at every sign-in and sign-out,
+   * even back to the same user: a change forgets Auto SL's memory, as the web's does. Pass it on every call.
+   */
+  ownerLifetime?: number;
 };
 /**
  * The page's one reader of the server's `trade.enforcedRiskAutoStopOwned` (the web's `readServerRecord`), which the

@@ -140,7 +140,7 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         reservations: None,
         in_progress_orders: Vec::new(),
         ownership_reader: None,
-        owner: None,
+        owner_lifetime: None,
     }
 }
 
@@ -1130,7 +1130,7 @@ fn a_session_remembers_an_own_entrys_stop_trigger_across_calls() {
 }
 
 #[test]
-fn a_user_change_forgets_the_sessions_memory() {
+fn a_new_owner_lifetime_forgets_the_sessions_memory() {
     let mut held = store(Some(long(0.1)));
     let mut entry = engine::CancelOrderRef {
         id: "entry".into(),
@@ -1147,22 +1147,21 @@ fn a_user_change_forgets_the_sessions_memory() {
     leg.kind = engine::OrderType::StopLoss;
     leg.side = engine::OrderSide::Sell;
     leg.price = 59_800.0;
-    held.orders = vec![entry, leg];
     let mut policy = enforced(true);
     policy.owned = json!({ "fresh": true, "entries": { "main": { "entry": NOW - 60_000.0 } } });
     let mut session = RiskSession::default();
     let mut plan = auto_stop(policy);
-    plan.owner = Some("a".into());
-    plan_auto_stop(&mut session, &held, &StoreExtras::default(), &plan);
-    assert!(session.state.as_ref().unwrap().remembers_own_leg_triggers());
-
-    // another user signs in on the same page: account names repeat across logins
-    plan.owner = Some("b".into());
-    plan.policy.owned = json!({ "fresh": true });
-    plan.now = NOW + 1_000.0;
-    held.orders.clear();
-    plan_auto_stop(&mut session, &held, &StoreExtras::default(), &plan);
-    assert!(!session.state.as_ref().unwrap().remembers_own_leg_triggers());
+    let mut remembers = |lifetime: u64, held: &AlgoStore| {
+        plan.owner_lifetime = Some(lifetime);
+        plan_auto_stop(&mut session, held, &StoreExtras::default(), &plan);
+        session.state.as_ref().unwrap().remembers_own_leg_triggers()
+    };
+    held.orders = vec![entry, leg];
+    assert!(remembers(1, &held));
+    assert!(remembers(1, &held), "the same lifetime keeps it");
+    // a sign-out and back as the same user is a new lifetime: account names repeat across logins
+    let flat = store(Some(long(0.1)));
+    assert!(!remembers(2, &flat));
 }
 
 #[test]
