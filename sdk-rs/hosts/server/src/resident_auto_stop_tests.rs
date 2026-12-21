@@ -2449,3 +2449,127 @@ async fn a_maintaining_joiner_mid_write_hears_resident_until_the_write_settles()
         })
         .await;
 }
+
+// lead on #4456: a holder leaving tells the resident at once (Input::Left), so it takes over and
+// starts the settle then, not at the next idle round; the page was last seen in a round well over
+// 2 s before it left, and the resident still waits the full settle from the departure.
+#[tokio::test(start_paused = true)]
+async fn a_departing_client_is_taken_over_at_once_and_after_the_settle() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let world = world();
+    world.held.set(true);
+    let (venue, frames, held, clock_in) = (
+        world.venue.clone(),
+        world.frames.clone(),
+        world.held.clone(),
+        clock.clone(),
+    );
+    let writers = move || {
+        frames
+            .borrow()
+            .iter()
+            .filter(|frame| frame["d"]["op"] == "auto-stop-writer")
+            .map(|frame| frame["d"]["data"]["autoStopWriter"].clone())
+            .collect::<Vec<Value>>()
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let task = tokio::task::spawn_local(world.resident.run(rx));
+            tx.send(Input::Deliver(Box::new(delivery(1, true))))
+                .unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                venue.sent.borrow().is_empty(),
+                "a maintaining client writes"
+            );
+            // the page leaves 4 s after the round that last saw it
+            clock_in.0.set(1_004_000.0);
+            held.set(false);
+            tx.send(Input::Left).unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                writers(),
+                vec![json!("resident")],
+                "told at once, no idle wait"
+            );
+            assert!(venue.sent.borrow().is_empty(), "within the settle");
+            clock_in.0.set(1_006_100.0);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(
+                venue.sent.borrow().len(),
+                1,
+                "writes once the settle passed"
+            );
+            task.abort();
+        })
+        .await;
+    set_current(previous);
+}
+
+// reviews of 3ecdc784ad: `client` told outside a round (a maintaining joiner) makes the next
+// takeover one, so it waits out the settle even though no round acted as the client.
+#[tokio::test]
+async fn a_client_told_outside_a_round_still_gets_the_settle() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.resident.deliver(&delivery(1, false));
+    world.resident.round(true).await;
+    // a maintaining client joins between rounds and is told `client`; it leaves again
+    world.held.set(true);
+    world.resident.take_input(Input::Joined);
+    assert_eq!(world.writers(), vec![json!("resident"), json!("client")]);
+    world.held.set(false);
+    clock.0.set(1_000_100.0);
+    world.resident.deliver(&delivery(2, true));
+    world.resident.round(true).await;
+    assert!(world.placed().is_empty(), "within the settle");
+    clock.0.set(1_002_200.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    set_current(previous);
+}
+
+// reviews of 3ecdc784ad: a maintaining client that joins during a write hears `client` only after
+// the write's hold is published, and one that then leaves at once still costs the settle.
+#[tokio::test]
+async fn a_client_joining_during_a_write_hears_client_after_the_hold_then_settles() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    let held = world.held.clone();
+    *world.venue.after_send.borrow_mut() = Some(Box::new(move || held.set(true)));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    let frames: Vec<String> = world
+        .frames
+        .borrow()
+        .iter()
+        .map(|frame| frame["d"]["op"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    let owned = frames.iter().position(|op| op == "auto-stop-owned");
+    let client = frames.iter().rposition(|op| op == "auto-stop-writer");
+    assert_eq!(world.writers(), vec![json!("resident"), json!("client")]);
+    assert!(
+        owned.is_some_and(|owned| Some(owned) < client),
+        "{frames:?}"
+    );
+    // the client leaves half a second later: the resident takes over only after the settle
+    *world.venue.after_send.borrow_mut() = None;
+    world.held.set(false);
+    clock.0.set(1_000_500.0);
+    world.venue.sent.borrow_mut().clear();
+    world.resident.round(true).await;
+    assert!(world.venue.sent.borrow().is_empty(), "within the settle");
+    set_current(previous);
+}

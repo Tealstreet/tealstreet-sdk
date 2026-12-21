@@ -57,6 +57,8 @@ pub enum AlgoInput {
     RiskPolicy(Box<crate::resident_auto_stop::Delivery>),
     /// A registration was held (TEAL-838): the resident re-reads its writer and re-advertises it.
     AutoStopHolders,
+    /// A registration left (TEAL-838): the resident re-reads its writer at once.
+    AutoStopHolderLeft,
     /// The account is going away: settle algos, then dispose the engine.
     /// The reason reaches the order audit log and the client. With no browser
     /// to tell, `stopped` keeps the notice for the account's next init.
@@ -2236,6 +2238,9 @@ pub(crate) async fn run_with_identity(
                 }
                 Some(AlgoInput::AutoStopHolders) => {
                     tell_resident(crate::resident_auto_stop::Input::Joined);
+                }
+                Some(AlgoInput::AutoStopHolderLeft) => {
+                    tell_resident(crate::resident_auto_stop::Input::Left);
                 }
                 Some(AlgoInput::Joined { socket, device, replaces, outbox, delivery }) => {
                     tell_resident(crate::resident_auto_stop::Input::Joined);

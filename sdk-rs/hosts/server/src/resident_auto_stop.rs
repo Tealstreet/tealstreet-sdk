@@ -95,6 +95,9 @@ pub enum Input {
     Deliver(Box<Delivery>),
     /// A socket joined: holders changed.
     Joined,
+    /// A holder left (released, or parked on a socket close): the next round re-reads the
+    /// writer, so a takeover and its settle start now, not at the next idle round.
+    Left,
     /// The account is being disposed: write nothing more.
     Stop,
 }
@@ -650,6 +653,12 @@ impl Resident {
     /// Tells live holders when the writer changes (`auto-stop-writer`, §15.1), and again after a
     /// join: the joiner never heard the last change.
     fn advertise(&mut self, writer: Writer) {
+        if writer == Writer::Client {
+            // told `client` mid-round too (a joiner, a settled write): the next takeover is one,
+            // and a live page may be writing by then
+            self.acting = Writer::Client;
+            self.client_may_write |= (self.held_live)().live;
+        }
         if writer == self.writer && !std::mem::take(&mut self.readvertise) {
             return;
         }
@@ -743,15 +752,14 @@ impl Resident {
             Input::Joined => {
                 self.published = None;
                 self.readvertise = true;
-                let writer = if self.writing_out {
-                    self.writer
-                } else {
-                    self.writer_now()
-                };
+                let now = self.writer_now();
+                // a client that maintains, seen mid-write, may write before the write settles
+                self.client_may_write |= self.writing_out && now == Writer::Client;
+                let writer = if self.writing_out { self.writer } else { now };
                 self.advertise(writer);
-                self.client_may_write |= writer == Writer::Client;
                 false
             }
+            Input::Left => false,
             // pages that heard "resident" take Auto SL back now, or once a pending write settles
             Input::Stop => {
                 self.stopped.set(true);
@@ -817,9 +825,6 @@ impl Resident {
         let became = writer == Writer::Resident && self.acting != Writer::Resident;
         self.acting = writer;
         self.advertise(writer);
-        if writer == Writer::Client && (self.held_live)().live {
-            self.client_may_write = true;
-        }
         // a client that maintained until now (counted as a writer, or standing down but told
         // `client`) may have a placement in flight: the settle starts when the resident takes over
         if became && std::mem::take(&mut self.client_may_write) {
@@ -1050,12 +1055,6 @@ impl Resident {
         if self.inputs.is_none() {
             self.inputs = inputs;
         }
-        // a joiner or stop taken during the write is told now; the round's next send sees it too
-        let writer = self.writer_now();
-        if writer != self.writer {
-            self.client_may_write |= writer == Writer::Client;
-            self.advertise(writer);
-        }
         waited
     }
 
@@ -1065,6 +1064,12 @@ impl Resident {
             || (self.gate.delivered)() > self.round_revision
             || self.writer_now() != Writer::Resident
         {
+            return SendResult::AccountChanged;
+        }
+        // a settle started mid-round (a client came and went during a write) holds this round too
+        if executor::now_ms() < self.settle_until {
+            self.rechecks
+                .insert(TAKEOVER_RECHECK.to_owned(), self.settle_until);
             return SendResult::AccountChanged;
         }
         settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
@@ -1197,6 +1202,7 @@ impl Resident {
             if let Some((key, symbol, side)) = placement {
                 self.hold(key, Unresolved::new(&symbol, side, BTreeSet::new()));
             }
+            self.after_write();
             return SendResult::Failed {
                 message: "no answer; the write may still complete".into(),
                 may_have_taken_effect: true,
@@ -1241,7 +1247,22 @@ impl Resident {
                 }
             }
         }
+        self.after_write();
         result
+    }
+
+    /// A joiner or stop taken while the write waited is told now, after the write's hold is
+    /// recorded and published, so a page told `client` knows the resident's stop by its record.
+    /// A client that maintained and came and went during the write starts the settle.
+    fn after_write(&mut self) {
+        self.publish_holds();
+        let writer = self.writer_now();
+        if writer == Writer::Resident && std::mem::take(&mut self.client_may_write) {
+            self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
+        }
+        if writer != self.writer {
+            self.advertise(writer);
+        }
     }
 }
 

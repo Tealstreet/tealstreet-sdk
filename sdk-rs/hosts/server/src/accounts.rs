@@ -147,6 +147,8 @@ pub struct Account {
     holders: LabelState<Holders>,
     /// Private accounts' algo host (chaser, TWAP, exec); it also owns disposal.
     pub algos: Option<mpsc::UnboundedSender<crate::algos::AlgoInput>>,
+    /// The algo host runs a resident Auto SL maintainer (TEAL-838): it hears holders leave.
+    resident_auto_stop: bool,
     /// Lets algo replies reach the account's signing socket without a cycle.
     algo_owner: Arc<Mutex<Option<std::sync::Weak<Account>>>>,
     /// Every symbol a placement was attempted on, by a client or an algo.
@@ -1043,10 +1045,8 @@ impl Account {
             return;
         };
         let holders = &mut *holders;
-        let by_id = &holders.by_id;
-        holders
-            .auto_stop_stands_down
-            .retain(|(id, _)| *id == socket || by_id.get(id).is_some_and(Option::is_some));
+        // never pruned here: a joining socket's note precedes its hold, so another join's note
+        // would drop it; `Holders::remove` clears a leaving socket's entries
         let key = (socket, label.to_owned());
         if stands_down {
             holders.auto_stop_stands_down.insert(key);
@@ -1060,6 +1060,17 @@ impl Account {
     pub(crate) fn auto_stop_holders_changed(&self) {
         if let Some(algos) = &self.algos {
             let _ = algos.send(crate::algos::AlgoInput::AutoStopHolders);
+        }
+    }
+
+    /// TEAL-838: a registration left; the resident re-reads who writes now, so taking over from
+    /// a client that maintained starts its settle at once rather than at the next idle round.
+    pub(crate) fn auto_stop_holder_left(&self) {
+        if !self.resident_auto_stop {
+            return;
+        }
+        if let Some(algos) = &self.algos {
+            let _ = algos.send(crate::algos::AlgoInput::AutoStopHolderLeft);
         }
     }
 
@@ -3120,6 +3131,7 @@ impl Registry {
             &self.accounts,
             self.resident_holds(user, registry_name),
         );
+        let resident_auto_stop = algo_auto_stop.is_some();
         let (algos, algo_inbox) = if public_only {
             (None, None)
         } else {
@@ -3229,6 +3241,7 @@ impl Registry {
             proxy_authority_required,
             fingerprint,
             holders: LabelState::default(),
+            resident_auto_stop,
             algos,
             algo_owner,
             placed: placed_symbols,
@@ -3303,6 +3316,7 @@ impl Registry {
             };
             (last, holders.disposed, delegated_live, delegated)
         };
+        account.auto_stop_holder_left();
         if delegated {
             // AGT-79: a page dispose detaches only its own holder. The account and its
             // resident signer stop with the last live DELEGATED holder; a parked one may
@@ -3375,6 +3389,7 @@ impl Registry {
                 (false, leaving, false)
             }
         };
+        account.auto_stop_holder_left();
         if stop {
             self.dispose_departed_delegated(account, disposal);
         } else if !still_held {
@@ -4479,6 +4494,7 @@ impl Registry {
                 account.hand_over(&mut holders, holder);
             }
             self.retain_delegated(&account, Vec::new());
+            account.auto_stop_holder_left();
             parked.push((account, park_holder));
         }
         if parked.is_empty() {
@@ -5052,6 +5068,7 @@ pub mod testing {
             proxy_authority_required: false,
             fingerprint,
             holders: LabelState::default(),
+            resident_auto_stop: false,
             algos: Some(algos),
             algo_owner: Arc::default(),
             placed: PlacedSymbols::default(),
