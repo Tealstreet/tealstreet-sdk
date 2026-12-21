@@ -34,6 +34,11 @@ fn options(spot: bool) -> Options {
 
 /// Answers every read; `spot_meta` is the body for spotMetaAndAssetCtxs (`None`: HTTP 500).
 fn run(spot: bool, spot_meta: Option<&str>, spot_first: bool) -> Run {
+    run_with_fee(spot, spot_meta, spot_first, "30")
+}
+
+/// `max_fee` answers maxBuilderFee: "30" approves the default 10, "0" does not.
+fn run_with_fee(spot: bool, spot_meta: Option<&str>, spot_first: bool, max_fee: &str) -> Run {
     let mut e = support::private_engine(options(spot), support::TEST_SECRET.into(), false);
     e.start(1000.0);
     let (mut socket, mut reads, mut sends) = (None, Vec::new(), Vec::new());
@@ -64,7 +69,7 @@ fn run(spot: bool, spot_meta: Option<&str>, spot_first: bool) -> Run {
                         "metaAndAssetCtxs" => META.into(),
                         "perpDexs" => "[null]".into(),
                         "userAbstraction" => "\"disabled\"".into(),
-                        "maxBuilderFee" => "30".into(),
+                        "maxBuilderFee" => max_fee.into(),
                         "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),
                         "clearinghouseState" => STATE.into(),
                         "frontendOpenOrders" => r#"[{"coin":"@1","oid":5,"side":"B","limitPx":"59000","origSz":"0.2","sz":"0.2","reduceOnly":false,"orderType":"Limit","tif":"Gtc","timestamp":1},{"coin":"BTC","oid":6,"side":"A","limitPx":"110","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","tif":"Gtc","timestamp":1}]"#.into(),
@@ -329,6 +334,37 @@ fn spot_orders_use_spot_prices_never_reduce_only_and_ignore_leverage() {
             .find(|o| o.symbol == "HYPE/USDH")
             .expect("the spot order is held");
     assert!(!stored.reduce_only);
+}
+
+/// Hyperliquid takes the builder fee only on spot sells, so a spot order never needs the
+/// approval: buy or sell, it goes out, with the builder only on a current approval (TEAL-950).
+#[test]
+fn merged_spot_orders_carry_the_builder_only_with_a_current_approval() {
+    for (max_fee, approved) in [("30", true), ("0", false)] {
+        for side in ["buy", "sell"] {
+            let mut r = run_with_fee(true, Some(SPOT_META), false, max_fee);
+            prepared_now(&mut r.e).into_iter().for_each(drop);
+            let opts: PlaceOrderOpts = serde_json::from_str(&format!(
+                r#"{{"symbol":"HYPE/USDH","type":"limit","side":"{side}","amount":1,"price":30}}"#
+            ))
+            .unwrap();
+            r.e.handle(
+                2000.0,
+                Event::Command(Command::PlaceOrders {
+                    command: 6,
+                    orders: vec![opts],
+                }),
+            );
+            let write = exchange_write(&mut r.e);
+            let body: Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["action"]["orders"][0]["a"], 10004);
+            assert_eq!(
+                body["action"]["builder"].is_object(),
+                approved,
+                "{max_fee} {side}: {body}"
+            );
+        }
+    }
 }
 
 #[test]
