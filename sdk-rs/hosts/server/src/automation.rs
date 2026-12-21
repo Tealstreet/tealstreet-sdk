@@ -401,10 +401,10 @@ pub fn reported_risk_policy(_account: &crate::accounts::Account) -> Option<(u64,
     None
 }
 
-/// §14: a governed opening folds the stops it carries into the trader's farthest-bracket record
-/// under every label the box knows for the account, forwarding the router's own envelope, and
-/// goes only once every fold is acknowledged (TEAL-837). `Ok(None)`: it carries no stop, so
-/// nothing folds. Contract: `docs/plans/callers/teal-837-farthest-bracket-fold.md`.
+/// §14: a governed opening reads the trader's farthest-bracket record under every label the box
+/// knows for the account, folding in the farthest stop it carries, through the web app's box route
+/// and the router's own envelope, and goes only once every label answered (TEAL-837). `Ok(None)`:
+/// nothing opens. Contract: `docs/plans/callers/teal-837-farthest-bracket-fold.md`.
 pub async fn fold_brackets(
     folder: Option<&crate::farthest_brackets::Folder>,
     body: &[u8],
@@ -414,32 +414,35 @@ pub async fn fold_brackets(
     who: &crate::audit::Who,
     now_ms: u64,
 ) -> Result<Option<crate::farthest_brackets::Folded>, Reason> {
-    use crate::farthest_brackets::{Unacknowledged, audit_fields, brackets};
-    let Work::Orders(orders) = work else {
-        return Ok(None);
+    use crate::farthest_brackets::{Unacknowledged, audit_fields, opening};
+    let opening = match work {
+        Work::Orders(orders) => opening(orders),
+        Work::Chase(chase) => opening(std::slice::from_ref(chase)),
+        Work::Nothing => Ok(None),
     };
-    let brackets = brackets(orders);
-    if brackets.is_empty() {
-        return Ok(None);
-    }
     let started = std::time::Instant::now();
-    let result = match (folder, serde_json::from_slice::<Signed>(body)) {
-        (None, _) => Err(Unacknowledged::Unconfigured),
-        (Some(_), Err(_)) => Err(Unacknowledged::Malformed),
-        (Some(folder), Ok(signed)) => {
-            folder
-                .fold(
-                    &signed.envelope,
-                    &signed.signature,
-                    labels,
-                    &brackets,
-                    dispatch.expires_at_ms,
-                    now_ms,
-                )
-                .await
-        }
+    let result = match (opening.as_ref(), folder) {
+        (Ok(None), _) => return Ok(None),
+        (Err(cause), _) => Err(*cause),
+        (Ok(Some(_)), None) => Err(Unacknowledged::Unconfigured),
+        (Ok(Some(opening)), Some(folder)) => match serde_json::from_slice::<Signed>(body) {
+            Ok(signed) => {
+                folder
+                    .fold(
+                        &signed.envelope,
+                        &signed.signature,
+                        labels,
+                        opening,
+                        dispatch.expires_at_ms,
+                        now_ms,
+                    )
+                    .await
+            }
+            Err(_) => Err(Unacknowledged::Malformed),
+        },
     };
-    let mut fields = audit_fields(&result, labels.len() * brackets.len(), started.elapsed());
+    let folds = matches!(&opening, Ok(Some(opening)) if opening.stop.is_some());
+    let mut fields = audit_fields(&result, folds, labels.len(), started.elapsed());
     fields.insert("triggerId".into(), dispatch.trigger_id.clone().into());
     fields.insert("intentId".into(), dispatch.intent_id.clone().into());
     let outcome = if result.is_ok() {
@@ -1242,29 +1245,11 @@ pub async fn run(
         market: planned.market.as_ref(),
         ..receipt
     };
-    if planned.opening {
-        let reported = reported_risk_policy(&account);
-        if let Err(reason) = risk_gate(reported, dispatch.risk_revision) {
-            return refuse(&who, &receipt, reason);
-        }
-        // The interim refuses every governed opening above. Once TEAL-835 sizes them down
-        // instead, this fold is the last step before the order goes (§14).
-        if reported.is_some_and(|(_, enforced)| enforced) {
-            let labels: Vec<String> = account.known_labels().into_iter().collect();
-            if let Err(reason) = fold_brackets(
-                crate::farthest_brackets::folder(),
-                body,
-                &dispatch,
-                &labels,
-                &planned.work,
-                &who,
-                crate::accounts::now_ms(),
-            )
-            .await
-            {
-                return refuse(&who, &receipt, reason);
-            }
-        }
+    let reported = planned.opening.then(|| reported_risk_policy(&account));
+    if let Some(reported) = reported
+        && let Err(reason) = risk_gate(reported, dispatch.risk_revision)
+    {
+        return refuse(&who, &receipt, reason);
     }
     if planned.work == Work::Nothing {
         let data = receipt.nothing();
@@ -1274,6 +1259,34 @@ pub async fn run(
     let Some(algos) = account.algos.clone() else {
         return refuse(&who, &receipt, Reason::Unavailable);
     };
+    // The interim refuses every governed opening above. Once TEAL-835 sizes them down instead,
+    // its decision reads this answer and runs after it, then the order goes (§14).
+    if reported.flatten().is_some_and(|(_, enforced)| enforced) {
+        let labels: Vec<String> = account.known_labels().into_iter().collect();
+        if let Err(reason) = fold_brackets(
+            crate::farthest_brackets::folder(),
+            body,
+            &dispatch,
+            &labels,
+            &planned.work,
+            &who,
+            crate::accounts::now_ms(),
+        )
+        .await
+        {
+            return refuse(&who, &receipt, reason);
+        }
+        // The round trip may use most of the envelope's life: recheck what `run` checked first.
+        if crate::accounts::now_ms() >= dispatch.expires_at_ms {
+            return refuse(&who, &receipt, Reason::Expired);
+        }
+        if registry.drain_state() != crate::accounts::Drain::Off {
+            return refuse(&who, &receipt, Reason::Draining);
+        }
+        if !account.running.io_allowed() {
+            return refuse(&who, &receipt, Reason::Fenced);
+        }
+    }
     let (reply, answer) = tokio::sync::oneshot::channel();
     let run = Run {
         work: planned.work.clone(),

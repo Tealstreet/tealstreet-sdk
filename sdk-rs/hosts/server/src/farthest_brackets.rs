@@ -1,12 +1,12 @@
 //! The resident's farthest-bracket folds (REALTIME_EVENTS_v1 §14, TEAL-837).
 //!
-//! Before a governed opening the client host folds each bracket into the trader's
-//! `enforced_risk_farthest_brackets` record and waits for the acknowledgement. The resident does
-//! the same through the web app's box route: fold only, never clear, under the per-box bearer and
-//! the router-signed dispatch envelope it was handed, which the route verifies with the router's
-//! public key and folds for that envelope's owner only. The record is keyed by account label, the
-//! envelope by digest, so the resident folds under every label the box knows for the account, all
-//! in one request: one round trip, measured. Contract:
+//! Before a governed opening the client host reads the trader's `enforced_risk_farthest_brackets`
+//! record, folds the opening's stop into it and waits for the acknowledgement. The resident does
+//! the same through the web app's box route: read or fold, never clear, under the per-box bearer
+//! and the router-signed dispatch envelope it was handed, which the route verifies with the
+//! router's public key and acts on for that envelope's owner only. The record is keyed by account
+//! label, the envelope by digest, so the resident asks under every label the box knows for the
+//! account, all in one request: one round trip, measured. Contract:
 //! `docs/plans/callers/teal-837-farthest-bracket-fold.md`.
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,9 +21,9 @@ pub const TOKEN_ENV: &str = "TEALSTREET_FARTHEST_BRACKET_TOKEN";
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// More labels than this refuses the opening rather than folding a subset.
 pub const MAX_LABELS: usize = 32;
-/// The route's answer is one small record per fold.
+/// The route's answer is one small record per label.
 const RESPONSE_MAX: usize = 64 * 1024;
-/// The route's own bounds (`farthest-brackets/route.ts`).
+/// The route's own bounds, in characters (`farthest-brackets/route.ts`, the table's checks).
 const ACCOUNT_MAX: usize = 256;
 const SYMBOL_MAX: usize = 128;
 
@@ -51,43 +51,39 @@ impl Side {
     }
 }
 
-/// One stop an opening carries, guarding the side it opens.
+/// What a governed opening asks of the record: its market, the side it opens, and the farthest
+/// stop its orders carry, if any. Without a stop the round trip only reads.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Bracket {
+pub struct Opening {
     pub symbol: String,
     pub side: Side,
-    pub price: f64,
+    pub stop: Option<f64>,
 }
 
-/// The farthest stop the record now holds for one side, across every label folded.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Farthest {
-    pub symbol: String,
-    pub side: Side,
-    pub price: f64,
-}
-
-/// Every fold acknowledged.
+/// Every label answered.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Folded {
-    pub farthest: Vec<Farthest>,
+    pub symbol: String,
+    pub side: Side,
+    /// The farthest stop the record holds for the side across every label, `None` if none does.
+    pub farthest: Option<f64>,
     pub labels: usize,
     pub round_trip: Duration,
 }
 
-/// Why the folds were not all acknowledged. Each refuses the opening.
+/// Why the record was not acknowledged. Each refuses the opening.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unacknowledged {
     /// No route URL or bearer on this box.
     Unconfigured,
     NoLabels,
     TooManyLabels,
-    /// The envelope expires before a fold could be acknowledged.
+    /// The envelope expires before the route could answer.
     Expired,
     Timeout,
     Transport,
     Status(u16),
-    /// The answer is not one valid record per fold, in order.
+    /// The opening or the answer cannot be read as one record per label, in order.
     Malformed,
 }
 
@@ -122,13 +118,14 @@ impl Folder {
         Self { transport }
     }
 
-    /// Folds every bracket under every label in one request and waits for each record.
+    /// Folds the opening's stop, or reads the record when it has none, under every label in one
+    /// request, and waits for each label's record.
     pub async fn fold(
         &self,
         envelope: &str,
         signature: &str,
         labels: &[String],
-        brackets: &[Bracket],
+        opening: &Opening,
         expires_at_ms: u64,
         now_ms: u64,
     ) -> Result<Folded, Unacknowledged> {
@@ -138,44 +135,27 @@ impl Folder {
         if labels.len() > MAX_LABELS {
             return Err(Unacknowledged::TooManyLabels);
         }
-        // A label or bracket the route's schema refuses would refuse the whole request there.
-        if labels
-            .iter()
-            .any(|label| label.is_empty() || label.len() > ACCOUNT_MAX)
-            || brackets.iter().any(|bracket| {
-                bracket.symbol.is_empty()
-                    || bracket.symbol.len() > SYMBOL_MAX
-                    || !(bracket.price.is_finite() && bracket.price > 0.0)
-            })
+        // A label or market the route's schema refuses would refuse the whole request there.
+        let bounded = |text: &str, max: usize| !text.is_empty() && text.chars().count() <= max;
+        if !labels.iter().all(|label| bounded(label, ACCOUNT_MAX))
+            || !bounded(&opening.symbol, SYMBOL_MAX)
+            || opening.stop.is_some_and(|stop| !valid_price(stop))
         {
             return Err(Unacknowledged::Malformed);
         }
-        // The route folds only before the envelope expires, so waiting past it is pointless.
+        // The route acts only before the envelope expires, so waiting past it is pointless.
         let left = expires_at_ms.saturating_sub(now_ms);
         if left == 0 {
             return Err(Unacknowledged::Expired);
         }
         let timeout = REQUEST_TIMEOUT.min(Duration::from_millis(left));
-        let folds: Vec<(&str, &Bracket)> = labels
-            .iter()
-            .flat_map(|label| {
-                brackets
-                    .iter()
-                    .map(move |bracket| (label.as_str(), bracket))
-            })
-            .collect();
         let body = json!({
             "envelope": envelope,
             "signature": signature,
-            "folds": folds
-                .iter()
-                .map(|(account, bracket)| json!({
-                    "account": account,
-                    "symbol": bracket.symbol,
-                    "side": bracket.side.as_str(),
-                    "price": bracket.price,
-                }))
-                .collect::<Vec<_>>(),
+            "symbol": opening.symbol,
+            "side": opening.side.as_str(),
+            "price": opening.stop,
+            "labels": labels,
         });
         let started = Instant::now();
         let send = (self.transport)(body.to_string().into_bytes(), timeout);
@@ -192,31 +172,23 @@ impl Folder {
         let records = serde_json::from_slice::<Records>(&body)
             .map_err(|_| Unacknowledged::Malformed)?
             .records;
-        if records.len() != folds.len() {
+        if records.len() != labels.len() {
             return Err(Unacknowledged::Malformed);
         }
-        let mut farthest: Vec<Farthest> = Vec::new();
-        for (record, (account, bracket)) in records.iter().zip(&folds) {
+        let mut farthest: Option<f64> = None;
+        for (record, label) in records.iter().zip(labels) {
             let price = record
-                .acknowledges(account, bracket)
+                .answers(label, opening)
                 .ok_or(Unacknowledged::Malformed)?;
-            match farthest
-                .iter_mut()
-                .find(|known| known.symbol == bracket.symbol && known.side == bracket.side)
+            if let Some(price) = price
+                && farthest.is_none_or(|known| opening.side.at_least_as_far(price, known))
             {
-                Some(known) => {
-                    if bracket.side.at_least_as_far(price, known.price) {
-                        known.price = price;
-                    }
-                }
-                None => farthest.push(Farthest {
-                    symbol: bracket.symbol.clone(),
-                    side: bracket.side,
-                    price,
-                }),
+                farthest = Some(price);
             }
         }
         Ok(Folded {
+            symbol: opening.symbol.clone(),
+            side: opening.side,
             farthest,
             labels: labels.len(),
             round_trip,
@@ -224,12 +196,17 @@ impl Folder {
     }
 }
 
+fn valid_price(price: f64) -> bool {
+    price.is_finite() && price > 0.0
+}
+
 #[derive(Deserialize)]
 struct Records {
     records: Vec<Record>,
 }
 
-/// One fold's answer, as `fn_fold_enforced_risk_farthest_bracket` returns it, with its identity.
+/// One label's record, as `fn_fold_enforced_risk_farthest_bracket` (or the read) returns it,
+/// with the identity it answers for.
 #[derive(Deserialize)]
 struct Record {
     account: String,
@@ -241,19 +218,23 @@ struct Record {
 }
 
 impl Record {
-    /// The record's price when it answers this fold. A fold only moves the record farther, so
-    /// its answer is at least as far as the price folded.
-    fn acknowledges(&self, account: &str, bracket: &Bracket) -> Option<f64> {
-        let price = self.price?;
-        (self.account == account
-            && self.symbol == bracket.symbol
-            && self.side == bracket.side
-            && price.is_finite()
-            && price > 0.0
-            && bracket.side.at_least_as_far(price, bracket.price)
-            && counter(&self.version).is_some_and(|version| version > 0)
-            && counter(&self.generation).is_some())
-        .then_some(price)
+    /// The record's price when it answers `label` for this opening. A fold only moves the record
+    /// farther, so a folded record holds a price at least as far as the stop folded.
+    fn answers(&self, label: &str, opening: &Opening) -> Option<Option<f64>> {
+        let identity =
+            self.account == label && self.symbol == opening.symbol && self.side == opening.side;
+        let version = counter(&self.version)?;
+        counter(&self.generation)?;
+        if !identity || self.price.is_some_and(|price| !valid_price(price)) {
+            return None;
+        }
+        match opening.stop {
+            Some(stop) => {
+                let price = self.price?;
+                (version > 0 && opening.side.at_least_as_far(price, stop)).then_some(Some(price))
+            }
+            None => Some(self.price),
+        }
     }
 }
 
@@ -265,32 +246,46 @@ fn counter(text: &str) -> Option<i64> {
     canonical.then(|| text.parse().ok()).flatten()
 }
 
-/// The stops a governed opening's orders carry: each non-reduce-only order's `stopLoss`.
-pub fn brackets(orders: &[Value]) -> Vec<Bracket> {
-    let mut brackets: Vec<Bracket> = Vec::new();
-    for order in orders {
+/// What a governed opening's work asks of the record: the orders (or chase) that are not
+/// reduce-only must share one market and side, and every stop they carry must be readable, or
+/// the opening is refused rather than sent unfolded. `None`: nothing opens.
+pub fn opening(work: &[Value]) -> Result<Option<Opening>, Unacknowledged> {
+    let mut found: Option<Opening> = None;
+    for order in work {
         if order["reduceOnly"] == true {
             continue;
         }
         let side = match order["side"].as_str() {
             Some("buy") => Side::Long,
             Some("sell") => Side::Short,
-            _ => continue,
+            _ => return Err(Unacknowledged::Malformed),
         };
-        let (Some(symbol), Some(price)) = (order["symbol"].as_str(), order["stopLoss"].as_f64())
-        else {
-            continue;
+        let symbol = order["symbol"].as_str().ok_or(Unacknowledged::Malformed)?;
+        let stop = match order.get("stopLoss") {
+            None | Some(Value::Null) => None,
+            Some(stop) => Some(
+                stop.as_f64()
+                    .filter(|stop| valid_price(*stop))
+                    .ok_or(Unacknowledged::Malformed)?,
+            ),
         };
-        let bracket = Bracket {
+        let known = found.get_or_insert_with(|| Opening {
             symbol: symbol.to_owned(),
             side,
-            price,
-        };
-        if price.is_finite() && price > 0.0 && !brackets.contains(&bracket) {
-            brackets.push(bracket);
+            stop: None,
+        });
+        if known.symbol != symbol || known.side != side {
+            return Err(Unacknowledged::Malformed);
+        }
+        if let Some(stop) = stop
+            && known
+                .stop
+                .is_none_or(|held| side.at_least_as_far(stop, held))
+        {
+            known.stop = Some(stop);
         }
     }
-    brackets
+    Ok(found)
 }
 
 /// The box's folder from `URL_ENV` and `TOKEN_ENV`, read once. `None` leaves every governed
@@ -344,7 +339,8 @@ fn http_transport(url: reqwest::Url, token: &str) -> Option<Transport> {
             .post(url.clone())
             .header(AUTHORIZATION, authorization.clone())
             .header(CONTENT_TYPE, "application/json")
-            .timeout(timeout)
+            // The caller's own timeout bounds the call and names it; this one only backs it up.
+            .timeout(timeout + Duration::from_millis(250))
             .body(body);
         Box::pin(async move {
             // The error is never logged: it can carry the URL.
@@ -362,20 +358,22 @@ fn http_transport(url: reqwest::Url, token: &str) -> Option<Transport> {
     }))
 }
 
-/// The fold's journal line: its outcome and measured round trip, never a label or a price.
-/// `elapsed` is the whole step, the round trip plus building and checking it.
+/// The step's own journal fields: whether it folded or only read, how many labels, its outcome
+/// and measured round trip. They add no label, market or price. `elapsed` is the whole step, the
+/// round trip plus building and checking it.
 pub fn audit_fields(
     result: &Result<Folded, Unacknowledged>,
-    folds: usize,
+    folded: bool,
+    labels: usize,
     elapsed: Duration,
 ) -> serde_json::Map<String, Value> {
     let micros = |duration: Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
     let mut fields = serde_json::Map::new();
     fields.insert("op".into(), "automation.bracketFold".into());
-    fields.insert("folds".into(), folds.into());
+    fields.insert("fold".into(), folded.into());
+    fields.insert("labels".into(), labels.into());
     match result {
         Ok(folded) => {
-            fields.insert("labels".into(), folded.labels.into());
             fields.insert("round_trip_us".into(), micros(folded.round_trip).into());
         }
         Err(cause) => {

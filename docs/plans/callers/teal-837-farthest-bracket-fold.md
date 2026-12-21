@@ -1,27 +1,38 @@
 # Box farthest-bracket fold (TEAL-837, TEAL-657 row 5)
 
-Before a governed opening, the client host folds each stop into the trader's
-`enforced_risk_farthest_brackets` record and waits for the acknowledgement
-(`apps/web/src/order/enforcedRiskFarthestBrackets.ts`, TEAL-465). A resident running an
+Before a governed opening, the client host reads the trader's `enforced_risk_farthest_brackets`
+record, folds the opening's stops into it and waits for the acknowledgement
+(`apps/web/src/order/enforcedRiskGate.ts` `beforeSend`, TEAL-465). A resident running an
 automated opening does the same through a web route for the boxes (REALTIME_EVENTS_v1 §14).
-This page is the contract between the box (`sdk-rs/hosts/server/src/farthest_brackets.rs`)
-and that route (NX).
+This page is the contract between the box (`sdk-rs/hosts/server/src/farthest_brackets.rs`,
+`automation::fold_brackets`) and that route (NX).
 
-## When the box folds
+## When the box asks
 
-Only for an automated opening that enforced risk governs, after the market, allowlist, size, cap
-and risk checks and before the order is handed to the resident's algo port. It folds the
-`stopLoss` of each order that is not reduce-only, guarding the side the order opens (`buy` folds
-`long`, `sell` folds `short`). An opening that carries no stop folds nothing and costs no round
-trip.
+For every automated opening (order or chase, not reduce-only) that enforced risk governs, after the
+market, allowlist, size, cap and risk checks, once the resident's algo port is known to be there,
+and before the work is handed to it. Closes and reduce-only orders never ask.
 
-The opening goes only once every fold is acknowledged. Any other answer refuses it `notSent` with
-reason `bracketUnacknowledged`, as an unacknowledged fold refuses it on the client host.
+- The opening's non-reduce-only rows must share one market and one side (`buy` → `long`,
+  `sell` → `short`). Every `stopLoss` they carry must be a finite positive number. The box folds
+  the farthest of them: the record keeps only the farthest, so folding it equals folding each.
+- An opening without a stop still makes the round trip, as a read (`price: null`), so the decision
+  always sees the record.
+- Anything the box cannot read this way refuses the opening rather than sending it unfolded.
+
+The opening goes only once every label answered. Any other outcome refuses it `notSent` with
+reason `bracketUnacknowledged`, as an unacknowledged fold refuses it on the client host. After the
+answer the box checks the envelope's expiry, the drain and the router fence again, since the
+round trip can use most of the envelope's life.
 
 **Not reachable yet.** The enforced-risk interim (TEAL-656, `automation::risk_gate`) refuses every
-governed opening (`enforcedRiskOn`) before this step. The fold runs once TEAL-835 sizes governed
-openings down instead of refusing them; its decision reads the records the fold returns
-(`Folded::farthest`).
+governed opening (`enforcedRiskOn`) before this step. The step runs once TEAL-835 sizes governed
+openings down instead of refusing them. TEAL-835 then owns:
+
+- **Ordering.** Its decision runs after this answer and reads `Folded::farthest`, then the order goes.
+- **The planned stop.** It folds the planned stop or Auto SL stop as the web host does: it puts that
+  stop on the order before this step, or passes it in. The web host folds the planned stop whenever
+  no part already carries it.
 
 ## Request
 
@@ -32,58 +43,110 @@ openings down instead of refusing them; its decision reads the records the fold 
 {
   "envelope": "<base64, exactly as the router sent it to /proof/automation/dispatch>",
   "signature": "<base64, exactly as the router sent it>",
-  "folds": [{ "account": "Main", "symbol": "BTCUSDT", "side": "long", "price": 90000 }]
+  "symbol": "BTCUSDT",
+  "side": "long",
+  "price": 90000,
+  "labels": ["Main", "Phone"]
 }
 ```
 
-- `envelope` and `signature` are the dispatch's own, forwarded unchanged. The route verifies them
-  as the box does (`teal-656-automation-dispatch.md`: Ed25519 over
-  `tealstreet/automation-dispatch/v1\0 || envelope bytes`, the router's public key), refuses an
-  envelope at or past `expiresAtMs`, and folds only under the envelope's `owner`. It never takes an
-  owner from the body.
-- `folds` is every bracket under every label the box knows for the account
-  (`Account::known_labels`: its name, its holders' labels, and those kept after they left and
-  through retention), label-major. The route cannot match a label to the envelope's
-  `accountDigest`; it takes the box's labels under the envelope's owner only, as it takes the box's
-  bearer. At most 32 labels; the box refuses rather than fold a subset.
-- `account` is 1–256 characters, `symbol` 1–128 (the resolved market), `price` finite and
-  positive: the existing route's bounds.
-- Fold only. The route has no clear, and must refuse any other operation.
+- `envelope` and `signature` are the dispatch's own, forwarded unchanged.
+- `symbol` is the resolved market. `price` is the stop to fold, or `null` to read only.
+- `labels` is every label the box knows for the account (`Account::known_labels`: its name, its
+  holders' labels, and those kept after they left and through retention). The route cannot match
+  a label to the envelope's `accountDigest`; it takes the box's labels under the envelope's owner
+  only, as it takes the box's bearer.
+- Bounds: 1–32 labels of 1–256 characters each, a symbol of 1–128 characters, a finite positive
+  price. These are the existing route's and table's bounds, counted in characters. Past them the
+  box refuses rather than ask for a subset.
 
-The box waits at most 5 s (the web host's fold timeout), never past the envelope's expiry.
+The box waits at most 5 s (the web host's fold timeout), never past the envelope's `expiresAtMs`.
+
+## What the route must check
+
+The signed pair is the same body that runs an order on `/proof/automation/dispatch`, so the route
+holds it with the same care:
+
+- **Bearer.** It is one of the boxes'.
+- **Signature.** The envelope verifies exactly as on the box (`teal-656-automation-dispatch.md`:
+  Ed25519 over `tealstreet/automation-dispatch/v1\0 || envelope bytes` with the router's key).
+- **Expiry.** `expiresAtMs` is in the future and at most 10 s ahead.
+- **Owner.** It reads and folds only under the envelope's `owner`, never one from the body.
+- **The action is an opening.** `action.kind` is `order` or `chase` with `reduceOnly: false`,
+  and `side` matches the action's (`buy` → `long`).
+- **The stop is the action's.** When `action.stopLoss` is an absolute price, a non-null `price`
+  equals it. A relative stop resolves on the box, so the route cannot check one.
+- **Single use.** A given `intentId` is acted on once. A repeat of the identical body may be
+  answered again; a different body is refused.
+- **Nothing persists the body.** No log, trace or error report stores it: within its 10 s it
+  would run the order again on a box.
+- **Fold only.** It never clears.
 
 ## Answer
 
-`200` with one record per fold, in request order, as `fn_fold_enforced_risk_farthest_bracket`
-returns it, plus the identity it folded:
+`200` with one record per label, in request order, as `fn_fold_enforced_risk_farthest_bracket`
+(fold) or `fn_read_enforced_risk_farthest_bracket` (read) returns it, plus the identity it answers:
 
 ```json
 { "records": [{ "account": "Main", "symbol": "BTCUSDT", "side": "long", "price": 85000, "version": "7", "generation": "0" }] }
 ```
 
-The box accepts it only when every record names its fold's identity, carries a finite positive
-price at least as far as the price folded (a fold only widens), a positive decimal `version` and a
-decimal `generation`. Anything else (another status, a missing, reordered or nearer record, a
-malformed body, more than 64 KiB, a timeout or a transport error) leaves the opening refused.
+A read of an absent row answers `price: null, version: "0", generation: "0"`, as the existing
+GET does. Prices go out as JSON numbers at full float8 precision.
 
-A fold whose opening is then refused (a later fold failed, or the answer did not verify) leaves
+The box accepts the answer only when every record meets all of these:
+
+- it names its label, the symbol and the side;
+- its `version` and `generation` are decimal;
+- its `price` is null or finite positive;
+- after a fold, its price is non-null and at least as far as the price folded (a fold only
+  widens), and its `version` is positive.
+
+Anything else leaves the opening refused:
+
+- another status;
+- a missing, extra, reordered, foreign or nearer record;
+- a malformed body, or one over 64 KiB;
+- a timeout or a transport error.
+
+`Folded::farthest` is the farthest price across the labels, or `None`.
+
+A fold whose opening is then refused (a later check failed, or the answer did not verify) leaves
 the record wider than the orders resting, as it does on the client host. The record only widens,
 so that errs toward a tighter risk budget, never a looser one.
 
+## Labels the box keeps
+
+`departed_labels` only grows while the resident lives, so a renamed account keeps folding under
+its old name too. A stale label's record can then govern an account that later takes that name
+until the trader clears it. Past 32 labels, every governed opening refuses `bracketUnacknowledged`
+(`tooManyLabels` in the journal) until the resident is rebuilt. Both effects err toward a tighter
+budget.
+
 ## Measurement
 
-Every fold writes one journal line beside the dispatch's: `op: automation.bracketFold`, `folds`,
-then either `labels` and `round_trip_us` (request to parsed answer) or `cause`
-(`unconfigured`, `noLabels`, `tooManyLabels`, `expired`, `timeout`, `transport`, `status` with
-`status`, `malformed`), and `elapsed_us` for the whole step. No label, symbol or price enters it.
+Each ask writes one `order audit` journal line (`origin: automation`) beside the dispatch's.
+It carries the dispatch line's own `user`, `account` and `venue` plus:
+
+- `op: automation.bracketFold`, `triggerId`, `intentId`;
+- `fold` (true when it folded a stop, false for a read) and `labels`;
+- when answered, `round_trip_us` (request sent to answer read); otherwise `cause`
+  (`unconfigured`, `noLabels`, `tooManyLabels`, `expired`, `timeout`, `transport`, `status` with
+  `status`, `malformed`);
+- `elapsed_us` for the whole step.
+
+The fold fields add no label, market or price.
 
 ## Obligations
 
-- **NX (the route):** verify the per-box bearer and the envelope as above; call the fold RPC with a
-  token for the envelope's owner only; answer as above; exempt the route from the zone's catch-all
-  challenge like the other box-to-web routes.
+- **NX (the route):**
+  - verify, check and answer as above;
+  - exempt the route from the zone's catch-all challenge like the other box-to-web routes.
 - **Boxes:** provision `TEALSTREET_FARTHEST_BRACKET_URL` and `TEALSTREET_FARTHEST_BRACKET_TOKEN`
   before TEAL-835 lets a governed automated opening through. Without them every governed opening
-  with a stop refuses `bracketUnacknowledged`.
-- **TEAL-835:** replace the interim refusal of governed openings with the crate's decision, which
-  reads `Folded::farthest`, and measure the round trip on a live account.
+  refuses `bracketUnacknowledged`.
+- **TEAL-835:**
+  - replace the interim refusal of governed openings with the crate's decision, run after this
+    step;
+  - fold the planned stop or Auto SL stop;
+  - measure the round trip on a live account.
