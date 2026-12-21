@@ -78,22 +78,25 @@ native length and charset limits are unchanged. This guarantees bracket-local di
 not global uniqueness against arbitrary unrelated user-selected venue IDs. Short minted output is padded
 within those limits before the full namespace and leg marker are applied.
 
-**Every non-exempt order that opens or increases carries the builder, perp and spot alike,
-whatever `maxBuilderFee` says (TEAL-950).** Hyperliquid itself refuses an order whose builder
+**Every non-exempt perp order that opens or increases carries the builder, whatever
+`maxBuilderFee` says (TEAL-950).** Hyperliquid itself refuses an order whose builder
 the user has not approved at that rate (`Builder fee has not been approved.`, mainnet
 2026-12-21), so an account added before the add-account gate, a revoked approval or a CLI
 account can no longer open fee-free. Do not reintroduce "attach only when approved" for an
 opening order: that read was the hole. **A trader is never blocked from reducing risk** (lead
-decision, TEAL-950 item 5): an action whose every row only reduces (perp `r`, a spot sell;
+decision, TEAL-950 item 5): an action whose every row only reduces (perp `r`;
 `placement_builder`) carries the builder only when `builder_approved` is `Some(true)`, so
 reduce-only, close, TP/SL, Auto SL, enforced-risk stops and protective restores go out
 fee-free rather than refused. The builder is per ACTION, so `batch_class` splits reducing rows
 from opening ones only when the two decisions differ; an approved account batches as before.
-The standalone spot venue does not read the approval at startup, so its buys carry the builder
-and its sells do not until a buy's amend reads it and finds it approved (its replay tape keeps
-the TS reference's builder-free body as `tsRequestBody`).
+**Spot never needs the approval** (lead decision, TEAL-950): Hyperliquid takes the builder fee
+only on spot sells, and selling a holding is the spot form of closing, so every spot action,
+buy or sell, merged into the perp account or on the standalone spot venue, carries the builder
+only on a confirmed approval and is never refused or gated for a missing one. The standalone
+spot venue does not read the approval at all, so its orders carry no builder (as the TS
+reference); a merged spot pair follows the perp account's approval read.
 Placements never read or wait on the approval. **A cancel-then-replace amend whose
-replacement opens still needs it**: that replacement would be refused only after the source
+perp replacement opens still needs it**: that replacement would be refused only after the source
 is cancelled, so unless `builder_approved` is `Some(true)` it asks for a fresh read beside its
 sizing read (a read issued from a reply callback is revoked), waits for it within the amend's
 own bound, and is refused unsent if the approval is still unconfirmed. A reducing replacement (a

@@ -1002,24 +1002,21 @@ impl Hyperliquid {
         };
         let split = self.opening_builder().is_some()
             && self.reducing_builder().is_none()
-            && self.only_reduces(order);
+            && self.needs_no_approval(order);
         plain.then_some(dex << 1 | u32::from(split))
     }
-    /// An order that only reduces or protects: reduce-only, or a position TP/SL. Spot has
-    /// no reduce-only flag and no shorts, so a spot sell is one (TEAL-950).
-    fn only_reduces(&self, opts: &PlaceOrderOpts) -> bool {
-        let spot = self.spot
+    /// An order that never needs the builder approval: a perp order that only reduces or
+    /// protects (reduce-only, or a position TP/SL), or any spot order, since Hyperliquid
+    /// takes the builder fee only on spot sells and selling a holding is closing (TEAL-950).
+    fn needs_no_approval(&self, opts: &PlaceOrderOpts) -> bool {
+        self.spot
             || self
                 .assets
                 .get(&opts.symbol)
-                .is_some_and(|asset| SPOT_ASSETS.contains(asset));
-        if spot {
-            opts.side == OrderSide::Sell
-        } else {
-            opts.reduce_only == Some(true)
-                || (matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss)
-                    && opts.amount == 0.0)
-        }
+                .is_some_and(|asset| SPOT_ASSETS.contains(asset))
+            || opts.reduce_only == Some(true)
+            || (matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss)
+                && opts.amount == 0.0)
     }
     /// A spot pair, in the standalone spot venue or merged into the perp account.
     pub(crate) fn spot_market(&self, cx: &Cx<'_, Pending>, symbol: &str) -> bool {
@@ -1635,15 +1632,12 @@ impl Hyperliquid {
     /// An action that opens or increases a position carries the builder whatever the approval
     /// read says: Hyperliquid refuses an unapproved one, so none fills fee-free. One that only
     /// reduces or protects carries it only with a confirmed approval, so a trader is never
-    /// refused for reducing risk (TEAL-950, lead decision 2026-12-21).
+    /// refused for reducing risk; so does every spot action, since the fee is taken only on
+    /// spot sells (TEAL-950, lead decisions 2026-12-21).
     fn placement_builder(&self, wires: &[OrderWire]) -> Option<Builder> {
-        let opens = wires.iter().any(|wire| {
-            if SPOT_ASSETS.contains(&wire.a) {
-                wire.b
-            } else {
-                !wire.r
-            }
-        });
+        let opens = wires
+            .iter()
+            .any(|wire| !SPOT_ASSETS.contains(&wire.a) && !wire.r);
         if opens {
             self.opening_builder()
         } else {
@@ -1658,13 +1652,13 @@ impl Hyperliquid {
             .then(|| self.opening_builder())
             .flatten()
     }
-    /// A cancel-then-replace amend whose opening replacement would carry an unconfirmed
-    /// builder. A reducing replacement carries none then, so it is never gated.
+    /// A cancel-then-replace amend whose opening perp replacement would carry an unconfirmed
+    /// builder. A reducing or spot replacement carries none then, so it is never gated.
     fn unconfirmed_builder(&self, job: &Job) -> bool {
         job.amend_source.is_some()
             && matches!(job.steps.front(), Some(Step::Cancel(_)))
             && job.builder_read != ApprovalRead::Unreadable
-            && matches!(job.steps.get(1), Some(Step::Place(opts)) if !self.only_reduces(opts))
+            && matches!(job.steps.get(1), Some(Step::Place(opts)) if !self.needs_no_approval(opts))
             && !self.options.skip_builder_fee
             && self.account.builder_approved != Some(true)
     }
