@@ -770,7 +770,7 @@ async fn an_unacknowledged_fold_refuses_the_opening_not_sent() {
         assert_eq!(reason, Reason::BracketUnacknowledged);
     }
     let (folder, seen) = acknowledging();
-    // Past the envelope's expiry nothing can be acknowledged.
+    // Past the envelope's expiry nothing is asked, and the refusal says so.
     let late = NOW + 5_000;
     let expired = fold_brackets(
         Some(&folder),
@@ -781,7 +781,7 @@ async fn an_unacknowledged_fold_refuses_the_opening_not_sent() {
         &who,
         late,
     );
-    assert_eq!(expired.await.unwrap_err(), Reason::BracketUnacknowledged);
+    assert_eq!(expired.await.unwrap_err(), Reason::Expired);
     // A stop the box cannot read refuses rather than going out unfolded.
     let unreadable = Work::Orders(vec![
         json!({"symbol": "BTCUSDT", "side": "buy", "amount": 1,
@@ -811,7 +811,7 @@ async fn an_unacknowledged_fold_refuses_the_opening_not_sent() {
 }
 
 #[tokio::test]
-async fn an_opening_without_a_stop_reads_and_a_close_asks_nothing() {
+async fn an_opening_without_a_stop_reads_and_a_chase_or_close_asks_nothing() {
     let body = signed(&dispatch_json(market_buy()));
     let (dispatch, _) = verify(&body, &key(), NOW).unwrap();
     let labels = vec!["Main".to_owned()];
@@ -820,28 +820,25 @@ async fn an_opening_without_a_stop_reads_and_a_close_asks_nothing() {
     let bare = Work::Orders(vec![
         json!({"symbol": "BTCUSDT", "side": "buy", "amount": 0.001}),
     ]);
+    let read = fold_brackets(Some(&folder), &body, &dispatch, &labels, &bare, &who, NOW);
+    assert_eq!(read.await.unwrap().unwrap().farthest, None);
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        (&requests[0]["side"], &requests[0]["price"]),
+        (&json!("long"), &Value::Null)
+    );
+    // The web host's algo starts never fold; a chase does not either.
     let chase = Work::Chase(json!({"symbol": "BTCUSDT", "side": "sell", "size": 1,
         "reduceOnly": false}));
-    for work in [bare, chase] {
-        let read = fold_brackets(Some(&folder), &body, &dispatch, &labels, &work, &who, NOW);
-        assert_eq!(read.await.unwrap().unwrap().farthest, None);
-    }
-    let requests = seen.lock().unwrap().clone();
-    assert_eq!(
-        requests
-            .iter()
-            .map(|r| (r["side"].clone(), r["price"].clone()))
-            .collect::<Vec<_>>(),
-        [(json!("long"), Value::Null), (json!("short"), Value::Null)]
-    );
     let close = Work::Orders(vec![
         json!({"symbol": "BTCUSDT", "side": "sell", "amount": 1,
         "reduceOnly": true}),
     ]);
-    for work in [close, Work::Nothing] {
-        // Even with no route configured: nothing opening is not a refusal.
+    for work in [chase, close, Work::Nothing] {
+        // Even with no route configured: nothing to ask is not a refusal.
         let none = fold_brackets(None, &body, &dispatch, &labels, &work, &who, NOW);
         assert_eq!(none.await, Ok(None));
     }
-    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }

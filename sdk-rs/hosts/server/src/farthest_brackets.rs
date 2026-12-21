@@ -23,7 +23,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_LABELS: usize = 32;
 /// The route's answer is one small record per label.
 const RESPONSE_MAX: usize = 64 * 1024;
-/// The route's own bounds, in characters (`farthest-brackets/route.ts`, the table's checks).
+/// The route's own bounds (`farthest-brackets/route.ts`, the table's checks), counted in UTF-16
+/// units as zod counts them, never fewer than the table's characters.
 const ACCOUNT_MAX: usize = 256;
 const SYMBOL_MAX: usize = 128;
 
@@ -136,7 +137,8 @@ impl Folder {
             return Err(Unacknowledged::TooManyLabels);
         }
         // A label or market the route's schema refuses would refuse the whole request there.
-        let bounded = |text: &str, max: usize| !text.is_empty() && text.chars().count() <= max;
+        let bounded =
+            |text: &str, max: usize| !text.is_empty() && text.encode_utf16().count() <= max;
         if !labels.iter().all(|label| bounded(label, ACCOUNT_MAX))
             || !bounded(&opening.symbol, SYMBOL_MAX)
             || opening.stop.is_some_and(|stop| !valid_price(stop))
@@ -329,6 +331,7 @@ fn http_transport(url: reqwest::Url, token: &str) -> Option<Transport> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .connect_timeout(REQUEST_TIMEOUT)
         .build()
         .ok()?;
@@ -346,6 +349,10 @@ fn http_transport(url: reqwest::Url, token: &str) -> Option<Transport> {
             // The error is never logged: it can carry the URL.
             let mut response = request.send().await.map_err(|_| ())?;
             let status = response.status().as_u16();
+            // Only an acknowledgement's body is read; any other status already refuses.
+            if status != 200 {
+                return Ok((status, Vec::new()));
+            }
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
                 if body.len() + chunk.len() > RESPONSE_MAX {

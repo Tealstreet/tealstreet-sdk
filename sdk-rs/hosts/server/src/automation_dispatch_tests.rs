@@ -134,3 +134,82 @@ async fn a_resident_closes_on_its_own_port_and_refuses_an_opening_until_risk_is_
         })
         .await;
 }
+
+/// A box fold route that answers every label with the price asked, keeping each request.
+fn fold_route(
+    status: u16,
+) -> (
+    crate::farthest_brackets::Folder,
+    Arc<std::sync::Mutex<Vec<Value>>>,
+) {
+    let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let log = seen.clone();
+    let transport: crate::farthest_brackets::Transport = Arc::new(move |body, _| {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let records: Vec<Value> = request["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| {
+                json!({"account": label, "symbol": request["symbol"], "side": request["side"],
+                    "price": request["price"], "version": "1", "generation": "0"})
+            })
+            .collect();
+        log.lock().unwrap().push(request);
+        let answer = serde_json::to_vec(&json!({ "records": records })).unwrap();
+        Box::pin(async move { Ok((status, answer)) })
+    });
+    (crate::farthest_brackets::Folder::new(transport), seen)
+}
+
+#[tokio::test]
+async fn a_governed_opening_asks_under_the_residents_labels_and_refuses_unacknowledged() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let account = delegated_account(&registry, "A", "bybit", Tape::default());
+            let digest = account.notify_scope().account_digest;
+            let body = body("A", &digest, buy());
+            let key = key();
+            let (dispatch, _) =
+                crate::automation::verify(&body, &key, crate::accounts::now_ms()).unwrap();
+            let who = crate::audit::Who {
+                user: "A".into(),
+                account: account.name.clone(),
+                venue: "bybit".into(),
+            };
+            let work = crate::automation::Work::Orders(vec![json!({"symbol": "BTCUSDT",
+                "side": "buy", "amount": 0.001, "stopLoss": 90_000.0})]);
+            let admit = |folder| {
+                crate::automation::admit_governed(
+                    &registry, &account, folder, &body, &dispatch, &work, &who,
+                )
+            };
+
+            let (folder, seen) = fold_route(200);
+            let folded = admit(Some(&folder))
+                .await
+                .unwrap()
+                .expect("an opening asks");
+            assert_eq!(folded.farthest, Some(90_000.0));
+            let labels: Vec<Value> = account
+                .known_labels()
+                .into_iter()
+                .map(Value::from)
+                .collect();
+            assert!(labels.contains(&Value::from(account.name.clone())));
+            assert_eq!(seen.lock().unwrap()[0]["labels"], Value::Array(labels));
+
+            let (refusing, _) = fold_route(503);
+            assert_eq!(
+                admit(Some(&refusing)).await,
+                Err(crate::automation::Reason::BracketUnacknowledged)
+            );
+            assert_eq!(
+                admit(None).await,
+                Err(crate::automation::Reason::BracketUnacknowledged)
+            );
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}

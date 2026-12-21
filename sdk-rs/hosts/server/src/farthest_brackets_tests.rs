@@ -333,9 +333,11 @@ async fn labels_the_route_would_refuse_refuse_before_any_request() {
     let long = "x".repeat(ACCOUNT_MAX + 1);
     assert_eq!(send(vec![long]).await, Err(Unacknowledged::Malformed));
     assert!(seen.lock().unwrap().is_empty());
-    // The route counts characters, not bytes.
+    // The route counts UTF-16 units, as zod does: an astral character is two.
     let wide = "é".repeat(ACCOUNT_MAX);
     assert!(send(vec![wide]).await.is_ok());
+    let astral = "😀".repeat(ACCOUNT_MAX / 2 + 1);
+    assert_eq!(send(vec![astral]).await, Err(Unacknowledged::Malformed));
 }
 
 #[test]

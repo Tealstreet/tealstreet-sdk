@@ -9,9 +9,10 @@ This page is the contract between the box (`sdk-rs/hosts/server/src/farthest_bra
 
 ## When the box asks
 
-For every automated opening (order or chase, not reduce-only) that enforced risk governs, after the
-market, allowlist, size, cap and risk checks, once the resident's algo port is known to be there,
-and before the work is handed to it. Closes and reduce-only orders never ask.
+For every automated order opening (not reduce-only) that enforced risk governs, after the market,
+allowlist, size, cap and risk checks, once the resident's algo port is known to be there, and
+before the work is handed to it. Closes, reduce-only orders and chase starts never ask: the web
+host's algo starts never fold either (`enforcedRiskGate.ts` drops `beforeSend` for `input.algo`).
 
 - The opening's non-reduce-only rows must share one market and one side (`buy` → `long`,
   `sell` → `short`). Every `stopLoss` they carry must be a finite positive number. The box folds
@@ -21,18 +22,29 @@ and before the work is handed to it. Closes and reduce-only orders never ask.
 - Anything the box cannot read this way refuses the opening rather than sending it unfolded.
 
 The opening goes only once every label answered. Any other outcome refuses it `notSent` with
-reason `bracketUnacknowledged`, as an unacknowledged fold refuses it on the client host. After the
-answer the box checks the envelope's expiry, the drain and the router fence again, since the
-round trip can use most of the envelope's life.
+reason `bracketUnacknowledged`, as an unacknowledged fold refuses it on the client host; an
+envelope already expired before the request is refused `expired`. After the answer
+(`automation::admit_governed`) the box checks again, since the round trip can use most of the
+envelope's life: the envelope's expiry and the intent's age (`expired`), the drain (`draining`),
+that the account is still DELEGATED, not returned to a Cosigned choice meanwhile (`noSession`),
+and the router fence (`fenced`).
 
 **Not reachable yet.** The enforced-risk interim (TEAL-656, `automation::risk_gate`) refuses every
 governed opening (`enforcedRiskOn`) before this step. The step runs once TEAL-835 sizes governed
 openings down instead of refusing them. TEAL-835 then owns:
 
-- **Ordering.** Its decision runs after this answer and reads `Folded::farthest`, then the order goes.
+- **Ordering: decide, fold, decide again, send.** That is the web host's order
+  (`decideOpening`, then `beforeSend` folds, then a fresh decision in `refuse` mode that refuses
+  if the size or stop changed). The first decision picks the stop, Auto SL's included, so this
+  step can fold it. The second reads `Folded::farthest`.
 - **The planned stop.** It folds the planned stop or Auto SL stop as the web host does: it puts that
   stop on the order before this step, or passes it in. The web host folds the planned stop whenever
   no part already carries it.
+- **Governed, per market.** The step's condition today is the account-level `enforced` flag of the
+  interim's report. TEAL-835 replaces it with the per-account, per-market decision
+  (`isEnforcedRiskGoverned`: overrides and exemptions).
+- **Both sides.** `Folded` holds the opening's side only. A decision that also needs the other
+  side's record (a one-way flip) reads it too, or fails closed.
 
 ## Request
 
@@ -56,9 +68,9 @@ openings down instead of refusing them. TEAL-835 then owns:
   holders' labels, and those kept after they left and through retention). The route cannot match
   a label to the envelope's `accountDigest`; it takes the box's labels under the envelope's owner
   only, as it takes the box's bearer.
-- Bounds: 1–32 labels of 1–256 characters each, a symbol of 1–128 characters, a finite positive
-  price. These are the existing route's and table's bounds, counted in characters. Past them the
-  box refuses rather than ask for a subset.
+- Bounds: 1–32 labels of 1–256 UTF-16 units each, a symbol of 1–128, a finite positive price.
+  These are the existing route's bounds as zod counts them (UTF-16 units), which also keeps within
+  the table's character checks. Past them the box refuses rather than ask for a subset.
 
 The box waits at most 5 s (the web host's fold timeout), never past the envelope's `expiresAtMs`.
 
@@ -72,12 +84,17 @@ holds it with the same care:
   Ed25519 over `tealstreet/automation-dispatch/v1\0 || envelope bytes` with the router's key).
 - **Expiry.** `expiresAtMs` is in the future and at most 10 s ahead.
 - **Owner.** It reads and folds only under the envelope's `owner`, never one from the body.
-- **The action is an opening.** `action.kind` is `order` or `chase` with `reduceOnly: false`,
-  and `side` matches the action's (`buy` → `long`).
-- **The stop is the action's.** When `action.stopLoss` is an absolute price, a non-null `price`
-  equals it. A relative stop resolves on the box, so the route cannot check one.
-- **Single use.** A given `intentId` is acted on once. A repeat of the identical body may be
-  answered again; a different body is refused.
+- **The envelope is well formed.** `v` is 1 and the envelope has no unknown field, as on the box;
+  the `intentId` UUIDv7 is at most 10 s old and at most 5 s ahead.
+- **The action is an opening.** `action.kind` is `order` with `reduceOnly: false`, and `side`
+  matches the action's (`buy` → `long`). When signed `limits.symbols` is present, `symbol` is in it.
+- **The price is not bound to the action.** The box folds the stop after the resident resolved and
+  tick-rounded it, a relative stop resolves only on the box, and TEAL-835 adds planned and Auto SL
+  stops. The route checks only that it is finite and positive. A fold only widens the record, and
+  single use limits a held envelope to one widening of one owner's market and side.
+- **Single use.** A given `intentId` is acted on once, in a record shared across the route's
+  instances (a table or KV, kept at least 15 s), not in memory. A repeat of the identical body may
+  be answered again; a different body is refused.
 - **Nothing persists the body.** No log, trace or error report stores it: within its 10 s it
   would run the order again on a box.
 - **Fold only.** It never clears.
@@ -146,7 +163,7 @@ The fold fields add no label, market or price.
   before TEAL-835 lets a governed automated opening through. Without them every governed opening
   refuses `bracketUnacknowledged`.
 - **TEAL-835:**
-  - replace the interim refusal of governed openings with the crate's decision, run after this
-    step;
+  - replace the interim refusal of governed openings with the crate's decision, run before this
+    step and again on its answer;
   - fold the planned stop or Auto SL stop;
   - measure the round trip on a live account.

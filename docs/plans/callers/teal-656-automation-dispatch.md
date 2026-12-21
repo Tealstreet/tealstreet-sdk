@@ -74,7 +74,8 @@ resident for the owner), `accountNotFound` (residents, none with that digest), `
 `symbolNotAllowed`, `overSizeCap`, `sizeUnavailable`, `invalidSize`, `invalidPrice`,
 `noPosition`, `ambiguousClose`, `notLoaded`, `riskPolicyStale` (with `revision`, the DO's),
 `enforcedRiskOn`, `bracketUnacknowledged` (a governed opening's farthest-bracket fold, TEAL-837:
-`teal-837-farthest-bracket-fold.md`), `draining`, `fenced`, `busy`, `unavailable`.
+`teal-837-farthest-bracket-fold.md`), `expired` (the envelope or intent aged out during that
+round trip), `draining`, `fenced`, `busy`, `unavailable`.
 
 ## What the resident checks, in order
 
