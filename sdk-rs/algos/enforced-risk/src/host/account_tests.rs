@@ -1125,3 +1125,37 @@ fn a_session_remembers_an_own_entrys_stop_trigger_across_calls() {
     .unwrap();
     assert!(!sends(&wire), "{wire}");
 }
+
+#[test]
+fn a_stop_the_venue_lists_twice_counts_once() {
+    let mut held = store(Some(long(0.1)));
+    let (mut sl, _) = owned_long_stop(59_400.0);
+    sl.amount = 0.06;
+    sl.remaining = 0.06;
+    sl.close = Some(false);
+    held.orders = vec![sl.clone(), sl];
+    let wire = opening_wire(&held, &opening(enforced(false), 0.01));
+    assert!(!sends(&wire), "{wire}");
+}
+
+#[test]
+fn an_amend_record_protects_nothing_once_a_complete_list_drops_its_stop() {
+    let mut held = store(Some(long(0.1)));
+    let mut ghost = owned_long_stop(59_500.0).0;
+    ghost.status = engine::OrderStatus::Updating;
+    let mut request = opening(enforced(false), 0.01);
+    request.in_progress_orders = vec![ghost];
+    request.stop_terms = vec![
+        serde_json::from_value(json!({
+            "id": "sl", "symbol": SYMBOL, "price": 59_400.0, "nativeSize": 0.1, "whole": true,
+        }))
+        .unwrap(),
+    ];
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
+
+    // an incomplete list may still hold it: the record prices it
+    held.loaded.as_mut().unwrap().orders = false;
+    let wire = opening_wire(&held, &request);
+    assert!(sends(&wire), "{wire}");
+}

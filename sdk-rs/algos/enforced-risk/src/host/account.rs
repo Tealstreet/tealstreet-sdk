@@ -276,13 +276,19 @@ fn with_host_rows<'a>(
     };
     let creating =
         |row: &engine::Order| stop_like(row) && row.status == engine::OrderStatus::Creating;
-    if terms.is_empty() && in_progress.is_empty() && !store.orders.iter().any(creating) {
+    let mut ids = HashSet::new();
+    let listed_once = store.orders.iter().all(|row| ids.insert(&row.id));
+    if terms.is_empty()
+        && in_progress.is_empty()
+        && listed_once
+        && !store.orders.iter().any(creating)
+    {
         return Cow::Borrowed(store);
     }
     let mut priced = store.clone();
-    if !in_progress.is_empty() {
-        priced.orders = merged_with_in_progress(&store.orders, in_progress);
-    }
+    priced.orders = merged_with_in_progress(&store.orders, in_progress);
+    // TS resolveUncertainStops: a complete list without the stop clears its amend record
+    let orders_complete = store.loaded.as_ref().is_none_or(|loaded| loaded.orders);
     let native_of = |row: &engine::Order| {
         row.extra
             .as_ref()
@@ -308,7 +314,8 @@ fn with_host_rows<'a>(
         let (price, native, whole) = match (
             terms
                 .iter()
-                .find(|t| t.id == row.id && t.symbol == row.symbol),
+                .find(|t| t.id == row.id && t.symbol == row.symbol)
+                .filter(|_| venue.is_some() || !orders_complete),
             venue,
         ) {
             (None, _) if !protective => return true,
