@@ -1729,6 +1729,50 @@ describe('Auto SL freeze write out while a newer read lands (review of #4355 at 
   });
 });
 
+describe('Auto SL failed follow-up behind a landed write (review of #4355 at f7d2c290)', () => {
+  it('never revives a freeze a newer counter superseded, whatever happens to its own sends', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
+    persistFrozen = (change, base) => {
+      persisted.push(change);
+      persistedBases.push(base);
+      const next = deferred<FrozenWriteOutcome | 'refused'>();
+      writes.push(next);
+      return next.promise;
+    };
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = undefined;
+    // the first write lands, another device freezes tighter, and a read showing it is installed before the answer
+    const answer = serverWrite({ main: { BTCUSDT: { long: record(300) } } }, frozenCounter);
+    storedFrozen = { main: { BTCUSDT: { long: record(250) } } };
+    frozenCounter++;
+    landRead();
+    holdReads = true;
+    writes[0].resolve(answer);
+    await vi.advanceTimersByTimeAsync(0);
+    // the follow-up, if it went at all, fails in transport
+    writes[1]?.reject(new Error('socket closed'));
+    await vi.advanceTimersByTimeAsync(0);
+    persistFrozen = persistOnServer;
+    holdReads = false;
+    venue.change();
+    await run(4_000);
+    await driver.idle();
+    expect(storedFrozen).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+    expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+  });
+});
+
 describe('Auto SL replaced account instance (review of #4355, S5)', () => {
   it("never sends or overlays the old instance's freeze on the replacement", async () => {
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));

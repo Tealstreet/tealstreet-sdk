@@ -539,11 +539,12 @@ export const admitCliOpeningOrders = (
     }
     return admittedLegs;
   };
+  const sentOrders = orders.map((order, index) => {
+    const held = admitted[index];
+    return held && !('deferred' in held) ? held.sent : order;
+  });
   return {
-    orders: orders.map((order, index) => {
-      const held = admitted[index];
-      return held && !('deferred' in held) ? held.sent : order;
-    }),
+    orders: sentOrders,
     ...(sizing.length > 0 ? { sizing } : {}),
     ...(slots.some((slot) => slot?.deferred) ? { beforeSend: admitDeferred } : {}),
     reserve: () => (outcome) => {
@@ -557,7 +558,7 @@ export const admitCliOpeningOrders = (
         else if (own) settle(slot, { error: partError(own) }, false);
         // a native batch that failed: each order by its own entry, where the journal tells them apart
         else if (batch && outcome.error !== undefined)
-          settleBatchFailure(slot, outcome.error, batchEntryOutcomes(outcome.error, orders.length)?.[index]);
+          settleBatchFailure(slot, outcome.error, batchEntryOutcomes(outcome.error, sentOrders)?.[index]);
         else settle(slot, outcome, batch, batch ? idOfOrder(outcome.ids, orders.length, index) : outcome.ids);
       }
     },
@@ -615,14 +616,16 @@ interface BatchEntryOutcome {
 }
 
 /**
- * A failed batch's entry outcomes, per order: only where its journal holds exactly one entry element per order, in
- * batch order (a venue plans each order's entry before its legs). Otherwise none can be told apart.
+ * A failed batch's entry outcomes, per order. Only where every order carries attached legs (so each plans at least
+ * one entry element) and the journal holds exactly as many entry elements as orders: then each order has one, in
+ * batch order. A bare order plans none and a split one several, so otherwise none can be told apart.
  */
-const batchEntryOutcomes = (error: unknown, orders: number): BatchEntryOutcome[] | undefined => {
+const batchEntryOutcomes = (error: unknown, orders: readonly PlaceOrderOpts[]): BatchEntryOutcome[] | undefined => {
   const elements = (error as { elements?: unknown } | null)?.elements;
   if (!Array.isArray(elements)) return undefined;
+  if (!orders.every((order) => order.stopLoss !== undefined || order.takeProfit !== undefined)) return undefined;
   const entries = (elements as PlacementElement[]).filter((element) => element?.role === 'entry');
-  if (entries.length !== orders) return undefined;
+  if (entries.length !== orders.length) return undefined;
   return entries.map((entry) => {
     const placed = placedEntryIds({ elements: [entry] });
     const ids = Array.isArray(entry.orderIds) ? entry.orderIds : [];
@@ -829,7 +832,7 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
         return ids;
       } catch (error) {
         settleTaken(mayHaveTakenEffect(error));
-        const outcomes = batchEntryOutcomes(error, sends.length);
+        const outcomes = batchEntryOutcomes(error, sends);
         for (const { found, index } of pending) settleBatchFailure(found, error, outcomes?.[index]);
         throw error;
       }

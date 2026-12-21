@@ -441,7 +441,8 @@ describe('settlement releases a reservation only on evidence', () => {
 
   // review of #4355 at 19d7d6a2 and eac8974b: a failed batch's journal names entries of every order in it
   it('binds each order of a failed batch only to its own entry, and none it cannot tell apart', async () => {
-    admit = admitting(0.5);
+    // every order carries its stop, so each plans one entry element
+    admit = admitting(0.5, { stopLoss: 59_000 });
     const failingWith = (elements: unknown[]) =>
       vi.fn(async () => {
         throw Object.assign(new Error('stop leg failed'), { outcome: 'unknown', elements });
@@ -464,6 +465,27 @@ describe('settlement releases a reservation only on evidence', () => {
         { role: 'stopLoss', status: 'rejected' },
       ]),
     ).toEqual([['entry-a'], ['entry-b']]);
+    // a bare order plans no entry element: counts that match by chance bind nothing
+    const bare = (input: Inputs): CliAdmitOutcome =>
+      (input.order as { amount: number }).amount === 2
+        ? admitting(2)(input)
+        : admitting(0.5, { stopLoss: 59_000 })(input);
+    admit = bare;
+    calls = [];
+    const mixed = {
+      ...exchangeWith(),
+      placeOrders: failingWith([
+        { role: 'entry', status: 'placed', orderIds: ['lot-1'] },
+        { role: 'entry', status: 'rejected' },
+      ]),
+    } as ExchangeLike;
+    await expect(
+      mixed.placeOrders!([prepareCliOrder(mixed, marketBuy(2)), prepareCliOrder(mixed, marketBuy(1))]),
+    ).rejects.toThrow('stop leg failed');
+    expect(calls.filter((c) => c.op === 'reservationOp').map((c) => (c.input.op as { op: string }).op)).not.toContain(
+      'releaseNotSent',
+    );
+    admit = admitting(0.5, { stopLoss: 59_000 });
     // a journal that does not name one entry per order binds none
     expect(await answeredBy([{ role: 'entry', status: 'placed', orderIds: ['entry-a'] }])).toEqual([
       undefined,
