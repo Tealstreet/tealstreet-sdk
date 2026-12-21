@@ -31,7 +31,6 @@ use safe_cex_enforced_risk::settings::{
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
 use safe_cex_engine::engine::{Command, CommandId, Fill};
-use safe_cex_engine::error::Outcome;
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
 use serde::{Deserialize, Serialize};
