@@ -648,17 +648,24 @@ impl Resident {
                 IDLE_CHECK
             };
             let Some(mut inputs) = self.inputs.take() else {
+                self.advertise(Writer::Client);
                 return;
             };
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
                 change = changes.recv() => {
-                    let Some(change) = change else { return };
+                    let Some(change) = change else {
+                        self.advertise(Writer::Client);
+                        return;
+                    };
                     self.settle_filled(&change.fills);
                     self.wakes(&change)
                 }
                 input = inputs.recv() => match input {
-                    None => return,
+                    None => {
+                        self.advertise(Writer::Client);
+                        return;
+                    }
                     Some(input) => self.take_input(input),
                 },
                 () = tokio::time::sleep(wait) => {
@@ -678,7 +685,8 @@ impl Resident {
             // a delivery taken mid-round ended that round: maintain again on the newest policy
             loop {
                 if self.stopped.get() {
-                    // clients that heard "resident" take Auto SL back now, not on their next init (TEAL-838)
+                    // clients that heard "resident" take Auto SL back now, not on their next init (TEAL-838);
+                    // every exit says so, and says nothing when the resident never wrote
                     self.advertise(Writer::Client);
                     return;
                 }
