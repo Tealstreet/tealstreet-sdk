@@ -269,6 +269,9 @@ mod planned_execution {
     }
 
     impl Venue for Shared {
+        fn fences_command_writes() -> bool {
+            true
+        }
         type Pending = Context;
         fn start(&mut self, _: &mut Cx<'_, Context>) {}
         fn on_command(&mut self, _: &mut Cx<'_, Context>, _: Command) {}
@@ -644,6 +647,40 @@ mod planned_execution {
             e.io.core.http_responses.contains(request),
             "a physical execution write keeps its reconciliation record"
         );
+    }
+
+    /// TEAL-872 (Codex r1 3): a follower's host authority fences the shared write its order
+    /// rides, with or without order locks: revoked before signing, nothing is signed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_revoked_followers_authority_stops_the_shared_write_before_signing() {
+        for revoked in [false, true] {
+            let host = crate::test_support::Revocable::default();
+            let mut e = crate::test_support::seeded_engine(Shared::default());
+            e.start(0.);
+            command(&mut e, 0., FOUNDER);
+            assert!(e.set_command_authority(0., FOLLOWER, host.authority()));
+            command(&mut e, 0., FOLLOWER);
+            let tokens = prepared(&e.drain_actions().collect::<Vec<_>>());
+            assert_eq!(tokens.len(), 1);
+            if revoked {
+                assert!(host.revoke());
+            }
+            e.http_prepared(
+                1.,
+                tokens[0],
+                Prepared {
+                    id: tokens[0].attempt().request.0,
+                    expires_at: None,
+                },
+            );
+            let actions = e.drain_actions().collect::<Vec<_>>();
+            assert_eq!(
+                actions.iter().any(|a| matches!(a, Action::Sign { .. })),
+                !revoked,
+                "revoked={revoked}: {actions:?}"
+            );
+        }
     }
 
     #[test]

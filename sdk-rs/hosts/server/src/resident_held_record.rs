@@ -10,7 +10,7 @@ use std::ops::Deref;
 
 use serde_json::{Value, json};
 
-use super::{Unresolved, engine, side_key};
+use super::{ScopedStop, Unresolved, engine, side_key};
 
 /// Sides kept per account. Only released ones are ever dropped to keep to it.
 const MAX_SIDES: usize = 200;
@@ -44,7 +44,17 @@ pub struct HeldSides {
     record: BTreeMap<Side, Entry>,
     /// Bumped on every change of `record`, so the resident republishes.
     changes: u64,
+    /// The resident's confirmed stops by id, for a rebuilt account's resident on this box
+    /// (TEAL-871). Memory only: unlike the holds they are not recorded.
+    confirmed: BTreeMap<String, ScopedStop>,
+    /// When a resident last kept `confirmed` (epoch ms): the entry outlives its accounts until
+    /// `DELEGATED_RETENTION` past it.
+    confirmed_at: f64,
 }
+
+/// How long an entry with confirmed stops and nothing held is kept with no account using it: a
+/// retained DELEGATED account lasts as long (`accounts::retention::DELEGATED_RETENTION`).
+const CONFIRMED_FOR_MS: f64 = 48.0 * 60.0 * 60.0 * 1000.0;
 
 impl Deref for HeldSides {
     type Target = BTreeMap<String, Unresolved>;
@@ -125,7 +135,9 @@ fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
         // two placements may rest: no id of either proves the side free, so it waits for a side
         // with no live stop at all. Nor does a fill of the old one.
         own.ids.clear();
-        own.filled = false;
+        if let super::Pending::Place { filled } = &mut own.write {
+            *filled = false;
+        }
         own.restored = Some(entry.at);
     } else {
         own.restored.get_or_insert(held_at);
@@ -178,6 +190,21 @@ impl HeldSides {
             self.write(key, true, placement.ids.clone(), now);
         }
         self.sides.insert(side, placement);
+    }
+
+    /// Settles the write that took `side`'s hold under `token` into `placement`: kept as it is when
+    /// another write holds the side now (#4464 review J1).
+    pub(super) fn hold_for(&mut self, side: String, token: u64, placement: Unresolved, now: f64) {
+        if self.sides.get(&side).is_none_or(|held| held.token == token) {
+            self.hold(side, placement, now);
+        }
+    }
+
+    /// Ends `side`'s hold if the write that took it under `token` still holds it.
+    pub(super) fn release_for(&mut self, side: &str, token: u64, now: f64) {
+        if self.sides.get(side).is_some_and(|held| held.token == token) {
+            self.release(side, now);
+        }
     }
 
     /// Ends `side`'s hold.
@@ -249,6 +276,52 @@ impl HeldSides {
         }
         self.prune();
         idless
+    }
+
+    /// The resident's confirmed stops (`Resident::keep_confirmed`).
+    pub(super) fn confirmed(&self) -> Vec<ScopedStop> {
+        self.confirmed.values().cloned().collect()
+    }
+
+    /// Merges a resident's confirmed stops into the entry's: another resident sharing it (a
+    /// predecessor not yet disposed) keeps its own. With `listed`, an authoritative orders read,
+    /// only stops it still lists are kept. At most `MAX_SIDES` stops, the latest confirmed.
+    pub(crate) fn keep_confirmed(
+        &mut self,
+        confirmed: impl IntoIterator<Item = ScopedStop>,
+        listed: Option<&BTreeSet<&str>>,
+        now: f64,
+    ) {
+        for stop in confirmed {
+            let later = self
+                .confirmed
+                .get(&stop.id)
+                .is_none_or(|known| known.at <= stop.at);
+            if later {
+                self.confirmed.insert(stop.id.clone(), stop);
+            }
+        }
+        if let Some(listed) = listed {
+            self.confirmed.retain(|id, _| listed.contains(id.as_str()));
+        }
+        while self.confirmed.len() > MAX_SIDES {
+            let oldest = self
+                .confirmed
+                .values()
+                .min_by(|a, b| a.at.total_cmp(&b.at))
+                .map(|stop| stop.id.clone());
+            oldest.map(|id| self.confirmed.remove(&id));
+        }
+        if !self.confirmed.is_empty() {
+            self.confirmed_at = now;
+        }
+    }
+
+    /// Whether the entry carries nothing a later account needs: no hold, and no confirmed stop
+    /// kept within `CONFIRMED_FOR_MS`.
+    pub(crate) fn idle(&self, now: f64) -> bool {
+        self.sides.is_empty()
+            && (self.confirmed.is_empty() || now - self.confirmed_at > CONFIRMED_FOR_MS)
     }
 
     /// The record's change count, read to republish on a change.
@@ -480,13 +553,18 @@ mod tests {
         for own in [&["old"][..], &[]] {
             let mut sides = HeldSides::default();
             held(&mut sides, "BTCUSDT", own, 1_000.0);
-            sides.values_mut().for_each(|hold| hold.filled = true);
+            sides
+                .values_mut()
+                .for_each(|hold| hold.write = super::super::Pending::Place { filled: true });
             let changes = sides.changes();
             let idless = sides.restore(&other_box(3_000.0, true, &["new"]), "main", NOW);
             assert_eq!(idless, !own.is_empty(), "reported once it loses its ids");
             assert!(sides[&key].ids.is_empty(), "{own:?}");
             assert!(
-                !sides[&key].filled,
+                matches!(
+                    sides[&key].write,
+                    super::super::Pending::Place { filled: false }
+                ),
                 "the old placement's fill proves nothing now"
             );
             assert_eq!(sides[&key].restored, Some(3_000.0));
@@ -575,5 +653,33 @@ mod tests {
             !sides.restore(&with(json!([])), "main", NOW),
             "once: the side is already held"
         );
+    }
+
+    fn scoped(id: &str, at: f64) -> ScopedStop {
+        ScopedStop {
+            id: id.into(),
+            symbol: "BTCUSDT".into(),
+            side: super::super::PositionSide::Long,
+            at,
+        }
+    }
+
+    // #4464 review A3/A5: two residents sharing an entry merge their confirmed stops (neither
+    // drops the other's), an authoritative read keeps only the stops it lists, and the entry
+    // stays wanted for a retention period after its last confirmation.
+    #[test]
+    fn confirmed_stops_merge_and_outlive_their_accounts_for_a_retention_period() {
+        let mut sides = HeldSides::default();
+        assert!(sides.idle(NOW), "control: nothing held or confirmed");
+        sides.keep_confirmed([scoped("a", 1.0)], None, NOW);
+        sides.keep_confirmed([scoped("b", 2.0)], None, NOW);
+        let ids = |sides: &HeldSides| -> Vec<String> {
+            sides.confirmed().into_iter().map(|stop| stop.id).collect()
+        };
+        assert_eq!(ids(&sides), ["a", "b"]);
+        sides.keep_confirmed([], Some(&BTreeSet::from(["b"])), NOW);
+        assert_eq!(ids(&sides), ["b"], "a is no longer listed");
+        assert!(!sides.idle(NOW + CONFIRMED_FOR_MS));
+        assert!(sides.idle(NOW + CONFIRMED_FOR_MS + 1.0));
     }
 }
