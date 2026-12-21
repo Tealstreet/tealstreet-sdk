@@ -1873,6 +1873,15 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     restart or move;
   - the resident's stops recorded in the TEAL-648 ownership record (clients standing down,
     TEAL-838, is in place);
+  - a page that maintains Auto SL itself and joins after a resident write was claimed. It is told
+    `client` at once, mid-write included (TEAL-838's `await_answer`), and a write still queued
+    is refused by its send authority; but it learns of the claimed one only from
+    `auto-stop-owned`, which clients do not read yet (TEAL-918). On an untagged venue with no
+    optimistic row (Bybit, Binance) it can place a second stop until that stop shows;
+  - a departing page's own placement past the takeover settle. The resident sees only store
+    rows: a placement the page had in flight that shows after `TAKEOVER_SETTLE` (2 s), or whose
+    outcome stayed Unknown with no row, is not seen, and the resident may place beside it. The
+    page's Unknown intents live in the router ledger, which the box does not read;
   - clients saving `auto-stop-owned` into the ownership record, and the settings route
     and SQL merge keeping its `holds` map (TEAL-918; the box half, TEAL-875, is in place). Until then an
     unknown placement's side is free again after a full **box restart**, and its stop may be sent

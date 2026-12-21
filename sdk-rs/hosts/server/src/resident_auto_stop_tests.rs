@@ -3132,3 +3132,68 @@ async fn takes_over_from_a_maintaining_client_only_after_the_settle() {
     assert_eq!(world.placed().len(), 1);
     set_current(previous);
 }
+
+// #4464 review (A 2a): a page that maintains Auto SL itself, joining while a resident placement
+// waits on the venue, is told at once that it writes, not at the next round up to 60 s later. A
+// write still queued is refused by its authority (`a_queued_resident_write_is_fenced_by_its_
+// authority`); one already claimed is what the holds record tells the page (TEAL-918).
+#[tokio::test]
+async fn a_maintaining_joiner_is_told_it_writes_while_a_resident_write_waits() {
+    let world = world();
+    world.venue.silent.set(true);
+    let (venue, frames, held) = (
+        world.venue.clone(),
+        world.frames.clone(),
+        world.held.clone(),
+    );
+    let told = move |op: &str| {
+        frames
+            .borrow()
+            .iter()
+            .filter(|frame| frame["d"]["op"] == op)
+            .map(|frame| frame["d"]["data"].clone())
+            .collect::<Vec<Value>>()
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let task = tokio::task::spawn_local(world.resident.run(rx));
+            tx.send(Input::Deliver(Box::new(delivery(1, true))))
+                .unwrap();
+            while venue.sent.borrow().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            held.set(true);
+            tx.send(Input::Joined).unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            let writers: Vec<Value> = told("auto-stop-writer")
+                .iter()
+                .map(|data| data["autoStopWriter"].clone())
+                .collect();
+            assert_eq!(writers, vec![json!("resident"), json!("client")]);
+            assert_eq!(venue.sent.borrow().len(), 1, "nothing more is written");
+            task.abort();
+        })
+        .await;
+}
+
+// #4464 review (A 2b): a page that maintained Auto SL and then left (not stood down) may have a
+// placement in flight too, so the resident waits out the takeover settle before its first write.
+#[tokio::test]
+async fn takes_over_from_a_client_that_left_only_after_the_settle() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.held.set(true);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert!(world.placed().is_empty(), "a maintaining client writes");
+    world.held.set(false);
+    clock.set(1_001_000.0);
+    world.resident.round(true).await;
+    assert!(world.placed().is_empty(), "within the settle");
+    clock.set(1_002_100.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1, "after it");
+}
