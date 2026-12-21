@@ -236,6 +236,46 @@ async fn token_expiry_is_rechecked_after_waiting_for_resume_takeover() {
 }
 
 #[tokio::test]
+async fn a_user_drain_during_the_takeover_wait_resumes_nothing() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let init = acct_init();
+            crate::accounts::testing::trading_account(&registry, "alice", &init);
+            let (mut first, _sent) = user_session(registry.clone(), "alice");
+            first.open().await;
+            first.init(init).await.unwrap();
+            let resume = first.resume_id.clone();
+            let proof = first.resume_proof.clone();
+            let taken_over = first.taken_over();
+            let (mut next, _sent) = user_session(registry.clone(), "alice");
+            next.identity.resume_from = Some(resume.clone());
+            next.open().await;
+            {
+                let open = next.present_resume_proof(&proof);
+                tokio::pin!(open);
+                tokio::select! {
+                    _ = &mut open => panic!("resume must wait for the first socket"),
+                    _ = taken_over.notified() => {}
+                }
+                registry.start_user_drain("alice", crate::user_drain::DEFAULT_CAP_MS);
+                first.close();
+                open.await;
+            }
+            assert!(
+                next.joined.is_empty(),
+                "a move decided during the wait wins"
+            );
+            assert!(
+                registry.resume_proven(&resume, "alice", Some(&proof)),
+                "the parked session is left unconsumed"
+            );
+            next.close();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn token_expiry_is_checked_by_registry_before_reusing_an_account() {
     tokio::task::LocalSet::new()
         .run_until(async {
