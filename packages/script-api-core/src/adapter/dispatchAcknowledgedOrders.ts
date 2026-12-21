@@ -287,8 +287,13 @@ export const dispatchAcknowledgedOrders = async ({
       const admissions = batchAdmission
         ? openings.map((part) => {
             const admitted = batchAdmission.orders[part.index];
+            // an order the host left at its size opens exactly its part: subtracting a large close loses the lot
+            const amount =
+              admitted.amount === orders[part.index].amount
+                ? part.order.amount
+                : admitted.amount - (orders[part.index].amount - part.order.amount);
             return {
-              order: { ...admitted, amount: admitted.amount - (orders[part.index].amount - part.order.amount) },
+              order: { ...admitted, amount },
               reserve: () => () => {},
               beforeSend: () => admittedLeg(part.index),
             };

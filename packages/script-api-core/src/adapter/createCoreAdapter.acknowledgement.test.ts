@@ -723,6 +723,24 @@ describe('acknowledged program dispatch', () => {
     expect(f.sent).toEqual([[close()], [limit(0.3)]]);
   });
 
+  // review of #4355 at f5f80306: subtracting a large close from its order leaves far more than float noise
+  it('opens exactly the part a batch admission left at its size, beside a large close', async () => {
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => () => {}, beforeSend: async () => {} });
+    // 1e9 + 0.1 - 1e9 is 0.10000002384185791
+    f.host.classifyExposure = () => ({
+      reducingSize: 1_000_000_000,
+      openingSize: 0.1,
+      openingSide: 'long',
+      unknown: false,
+    });
+    const result = await f.adapter.placeOrders([limit(1_000_000_000.1)], 'main');
+    expect(result.results?.[0].parts.map((p) => [p.kind, p.outcome])).toEqual([
+      ['closing', 'accepted'],
+      ['opening', 'accepted'],
+    ]);
+  });
+
   it('retains an accepted receipt and settles once if its reservation publication throws', async () => {
     const settle = vi.fn(() => {
       throw new Error('Ledger publication failed');
