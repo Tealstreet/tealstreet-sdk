@@ -15,6 +15,17 @@ use wasm_bindgen::prelude::*;
 
 use crate::WasmEngine;
 
+thread_local! {
+    /// Auto SL's memory between `enforcedRisk*` calls, one per module as the web keeps one per
+    /// page: an engine replaced for the same account keeps its sightings and triggers.
+    static RISK: std::cell::RefCell<RiskSession> = std::cell::RefCell::default();
+}
+
+#[cfg(test)]
+pub(crate) fn risk_session_started() -> bool {
+    RISK.with_borrow(RiskSession::is_started)
+}
+
 /// What the policy reads beyond the port's store, as the store frames carry it: the margin-coin
 /// balances, the balance info (the engine's, else the algos' synced copy), the native position
 /// sizes aligned with the projected positions, and option markets, which only the option families
@@ -61,13 +72,14 @@ impl WasmEngine {
         let answered = self
             .algos
             .read_store(&*self.inner, |store| {
-                let mut session = self.algos.risk.borrow_mut();
-                answer(
-                    &mut session,
-                    store,
-                    &extras_of(store, engine, &synced_info),
-                    &request,
-                )
+                RISK.with_borrow_mut(|session| {
+                    answer(
+                        session,
+                        store,
+                        &extras_of(store, engine, &synced_info),
+                        &request,
+                    )
+                })
             })
             .ok_or_else(|| JsError::new("engine has no account store"))?;
         serde_json::to_string(&answered).map_err(|error| JsError::new(&error.to_string()))

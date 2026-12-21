@@ -538,8 +538,6 @@ pub(crate) struct AlgoHost {
     running: Option<Algos>,
     /// Shared with the port, so emits made while shutting down outlive it.
     emits: Emits,
-    /// Enforced risk's Auto SL memory between `enforcedRisk*` calls (TEAL-836).
-    pub(crate) risk: std::cell::RefCell<safe_cex_enforced_risk::host::account::RiskSession>,
 }
 
 impl AlgoHost {

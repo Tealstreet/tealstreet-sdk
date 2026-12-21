@@ -832,3 +832,21 @@ fn enforced_risk_reads_the_account_through_the_algo_port() {
     .unwrap();
     assert_eq!(planned["kind"], "notPlanned", "{planned}");
 }
+
+/// TEAL-836: Auto SL's memory is the module's, as the web keeps it per page, so an engine
+/// replaced for the same account keeps what the earlier one saw.
+#[test]
+fn enforced_risk_memory_outlives_the_engine() {
+    let auto_stop = serde_json::json!({
+        "account": "acct", "symbol": "BTCUSDT", "side": "long",
+        "policy": {"mode": {"enabled": false}}, "now": WALL,
+    })
+    .to_string();
+    let (engine, _, _) = engine_on("bybit");
+    engine.enforced_risk_auto_stop(&auto_stop).unwrap();
+    drop(engine);
+    assert!(crate::enforced_risk_port::risk_session_started());
+    let (replaced, _, _) = engine_on("bybit");
+    replaced.enforced_risk_auto_stop(&auto_stop).unwrap();
+    assert!(crate::enforced_risk_port::risk_session_started());
+}

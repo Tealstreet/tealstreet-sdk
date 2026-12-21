@@ -618,7 +618,10 @@ export interface WasmEngineLike {
   algoRunning?(): boolean;
   /** `algos` builds: enforced risk on this account (TEAL-836). JSON of {@link EnforcedRiskOpeningRequest} → {@link EnforcedRiskOpeningAnswer}. */
   enforcedRiskOpening?(requestJson: string): string;
-  /** `algos` builds: JSON of {@link EnforcedRiskAutoStopRequest} → {@link EnforcedRiskAutoStopAnswer}. */
+  /**
+   * `algos` builds: JSON of {@link EnforcedRiskAutoStopRequest} → {@link EnforcedRiskAutoStopAnswer}. Auto SL's memory
+   * is the module's, shared by every engine as the web keeps it per page.
+   */
   enforcedRiskAutoStop?(requestJson: string): string;
   /** A `frameFed` engine's ingest of one data-source frame; returns actions JSON. */
   applyFrame?(frame: Uint8Array, snapshot: boolean, now: number): string;

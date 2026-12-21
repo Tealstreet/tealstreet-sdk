@@ -116,6 +116,11 @@ pub struct OwnershipReader {
 }
 
 impl RiskSession {
+    /// Whether a call has reached the session, so it holds Auto SL's memory.
+    pub fn is_started(&self) -> bool {
+        self.state.is_some()
+    }
+
     /// The session's state with `policy`'s settings, as a settings change reaches the web's, and
     /// the page's reader as the host runs it (TS setAutoStopOwnedReader's reader).
     fn state(
