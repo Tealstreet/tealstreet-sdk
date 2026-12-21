@@ -99,11 +99,13 @@ fn orderly_stop_fill_older_than_the_order_row_keeps_group_evidence() {
 
 #[test]
 fn orderly_stop_fill_requires_consistent_terminal_evidence() {
-    use Step::{Ack, Check, Fill, Poll, Position, Snapshot};
+    use Step::{Ack, CachedPartial, Check, Fill, Poll, Position, Snapshot, Unkeyed};
     #[derive(Clone, Copy)]
     enum Step {
         Ack,
         Fill(u64, &'static str),
+        Unkeyed(u64, &'static str),
+        CachedPartial,
         Poll,
         Snapshot(u64),
         Position(u64, u8),
@@ -158,7 +160,7 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
             "sparse to mapped replay during poll",
             &[
                 Ack,
-                Fill(3100, sparse),
+                Unkeyed(3100, sparse),
                 Poll,
                 Fill(3100, mapped),
                 Snapshot(3200),
@@ -287,11 +289,37 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
             1,
         ),
         (
+            "a small remainder is still a partial fill",
+            &[
+                Ack,
+                Fill(
+                    3100,
+                    r#","quantity":1,"totalExecutedQuantity":0.9999999995"#,
+                ),
+                Position(3200, 0),
+                Position(3400, 2),
+            ],
+            false,
+            0,
+        ),
+        (
+            "sparse total cannot regress behind a cached position stop",
+            &[
+                CachedPartial,
+                Ack,
+                Fill(3100, r#","totalExecutedQuantity":0.25"#),
+                Position(3200, 0),
+                Position(3400, 2),
+            ],
+            false,
+            1,
+        ),
+        (
             "sparse replay cannot hide contradictory quantity",
             &[
                 Ack,
                 Fill(0, partial),
-                Fill(3100, sparse),
+                Unkeyed(3100, sparse),
                 Position(3200, 0),
                 Position(3400, 2),
             ],
@@ -407,7 +435,12 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
                         }
                     }
                 }
-                Fill(at, details) => {
+                Fill(at, details) | Unkeyed(at, details) => {
+                    let identity = if matches!(step, Fill(..)) {
+                        r#","tradeId":700"#
+                    } else {
+                        ""
+                    };
                     let time = if at == 0 {
                         String::new()
                     } else {
@@ -422,9 +455,19 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
                         &mut engine,
                         socket,
                         &format!(
-                            r#"{{"topic":"algoexecutionreportv2"{time},"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED","tradeId":700{scope}{details}}}}}"#
+                            r#"{{"topic":"algoexecutionreportv2"{time},"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED"{identity}{scope}{details}}}}}"#
                         ),
                     );
+                }
+                CachedPartial => {
+                    ws(
+                        &mut engine,
+                        socket,
+                        r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"PARTIAL_FILLED","symbol":"PERP_BTC_USDC","side":"SELL","type":"CLOSE_POSITION","triggerPrice":49000,"totalExecutedQuantity":0.8,"averageExecutedPrice":49000,"tradeId":699}}"#,
+                    );
+                    let child = engine.store().order("601").expect("working stop row");
+                    assert_eq!(child.amount, 0.0);
+                    assert_eq!(child.filled, 0.8);
                 }
                 Poll => {
                     engine.handle(poll_at, Event::TimerFired { timer });

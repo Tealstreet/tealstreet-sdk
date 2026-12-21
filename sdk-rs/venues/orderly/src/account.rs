@@ -116,7 +116,8 @@ struct PreparedFill {
 }
 #[cfg(not(target_arch = "wasm32"))]
 struct StopFill {
-    execution_id: String,
+    leaf_id: String,
+    execution_id: Option<String>,
     group_id: String,
     symbol: Option<String>,
     side: Option<OrderSide>,
@@ -141,13 +142,9 @@ impl StopFill {
         self.side.get_or_insert(side);
     }
 
-    fn equal_quantity(a: f64, b: f64) -> bool {
-        (a - b).abs() <= a.abs().max(b.abs()) * 1e-9
-    }
-
     fn merge_quantity(prior: &mut Option<f64>, incoming: Option<f64>) -> bool {
         match (*prior, incoming) {
-            (Some(a), Some(b)) => Self::equal_quantity(a, b),
+            (Some(a), Some(b)) => a == b,
             (None, Some(b)) => {
                 *prior = Some(b);
                 true
@@ -157,19 +154,25 @@ impl StopFill {
     }
 
     fn quantities_agree(&self) -> bool {
-        let within = |last: f64, total: f64| last <= total || Self::equal_quantity(last, total);
         self.size
             .zip(self.cumulative)
-            .is_none_or(|(size, total)| Self::equal_quantity(size, total))
+            .is_none_or(|(size, total)| size == total)
             && self
                 .last
                 .zip(self.cumulative.or(self.size))
-                .is_none_or(|(last, total)| within(last, total))
+                .is_none_or(|(last, total)| last <= total)
             && self.cumulative.is_none_or(|total| total > 0.0)
     }
 
     fn merge(&mut self, incoming: Self) {
         self.consistent &= incoming.consistent && self.group_id == incoming.group_id;
+        if let Some(execution_id) = incoming.execution_id {
+            self.consistent &= self
+                .execution_id
+                .as_ref()
+                .is_none_or(|prior| *prior == execution_id);
+            self.execution_id.get_or_insert(execution_id);
+        }
         if let Some(symbol) = incoming.symbol {
             self.consistent &= self.symbol.as_ref().is_none_or(|prior| *prior == symbol);
             self.symbol.get_or_insert(symbol);
@@ -1713,9 +1716,8 @@ impl Orderly {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let position_observed = self.account.stop_fills.iter().any(|stop| {
-            stop.execution_id == event
-                || (event.starts_with("cumulative:")
-                    && stop.execution_id.strip_prefix("terminal:") == Some(&order.id))
+            stop.execution_id.as_ref() == Some(&event)
+                || (event.starts_with("cumulative:") && stop.leaf_id == order.id)
         });
         #[cfg(target_arch = "wasm32")]
         let position_observed = false;
@@ -1782,8 +1784,8 @@ impl Orderly {
         let size = (r.quantity > 0.0).then_some(r.quantity);
         let cumulative = r.total_executed_quantity.map(|value| value.0);
         let mut proof = StopFill {
-            execution_id: Self::native_fill_id(r, leaf)
-                .unwrap_or_else(|| format!("terminal:{leaf}")),
+            leaf_id: leaf.into(),
+            execution_id: Self::native_fill_id(r, leaf),
             group_id: group.into(),
             symbol,
             side,
@@ -1806,8 +1808,7 @@ impl Orderly {
             proof.bind(symbol, *side);
         }
         if let Some((order, total)) = cached.zip(proof.cumulative) {
-            proof.consistent &=
-                order.filled <= total || StopFill::equal_quantity(order.filled, total);
+            proof.consistent &= order.filled <= total;
         }
         proof.consistent &= proof.quantities_agree();
         Some(proof)
@@ -1816,13 +1817,15 @@ impl Orderly {
     #[cfg(not(target_arch = "wasm32"))]
     fn record_stop_fill(&mut self, cx: &mut Cx<'_, Pending>, fill: StopFill) {
         let fills = &mut self.account.stop_fills;
-        if let Some(prior) = fills
-            .iter_mut()
-            .find(|prior| prior.execution_id == fill.execution_id)
-        {
+        // A child can end only once. Its sparse terminal report can precede the native fill ID.
+        if let Some(prior) = fills.iter_mut().find(|prior| prior.leaf_id == fill.leaf_id) {
             prior.merge(fill);
         } else {
-            if !self.account.executions.contains(&fill.execution_id) {
+            if fill
+                .execution_id
+                .as_ref()
+                .is_none_or(|id| !self.account.executions.contains(id))
+            {
                 self.account.positions_revision += 1;
             }
             if fills.len() == 256 {
@@ -1976,7 +1979,7 @@ impl Orderly {
         let known = sparse.then(|| cx.store.order(&r.algo_order_id.0)).flatten();
         #[cfg(not(target_arch = "wasm32"))]
         let sparse_stop_fill = sparse
-            .then(|| self.terminal_stop_fill(r, known, None, r.timestamp.unwrap_or(ts)))
+            .then(|| self.terminal_stop_fill(r, known, known, r.timestamp.unwrap_or(ts)))
             .flatten();
         #[cfg(not(target_arch = "wasm32"))]
         if sparse_stop_fill.is_some()
