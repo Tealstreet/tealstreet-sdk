@@ -38,10 +38,10 @@ export function validateHyperliquidSpotRequest({ method, url, body, now = Date.n
   if (signer.toLowerCase() !== HYPERLIQUID_SPOT_REPLAY.key) throw Error('Hyperliquid Spot invalid action signature');
   if (frame.action.orders?.some((order) => order.a < 10000 || order.r !== false))
     throw Error('Hyperliquid Spot action must use spot indices and no reduce-only');
-  // Only a buy opens, so only a buy may carry the builder (TEAL-950); the TS reference never sends one.
+  // A spot order carries a builder only on a confirmed approval (TEAL-950), and only the default one.
   const { builder } = frame.action;
-  if (builder && (!frame.action.orders?.some((order) => order.b) || builder.b !== HYPERLIQUID_SPOT_BUILDER.b || builder.f !== HYPERLIQUID_SPOT_BUILDER.f))
-    throw Error('Hyperliquid Spot builder must be the default one, on a buy');
+  if (builder && (builder.b !== HYPERLIQUID_SPOT_BUILDER.b || builder.f !== HYPERLIQUID_SPOT_BUILDER.f))
+    throw Error('Hyperliquid Spot builder must be the default one');
 }
 export const hyperliquidspot = {
   rust: 'hyperliquidspot',

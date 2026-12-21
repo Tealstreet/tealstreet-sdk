@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { HYPERLIQUID_SPOT_BUILDER, HYPERLIQUID_SPOT_REPLAY, validateHyperliquidSpotRequest } from './hyperliquidspot.mjs';
+import { HYPERLIQUID_SPOT_REPLAY, validateHyperliquidSpotRequest } from './hyperliquidspot.mjs';
 import { hyperliquidSpotMeta, hyperliquidSpotBalance } from './private-tape-hyperliquidspot.mjs';
 import { spotRig, spotResponse } from './spot-host-rig.mjs';
-function rig({ nativePurr = false, mismatchedStatusCoin = false, approvedFee = 10 } = {}) {
+function rig({ nativePurr = false, mismatchedStatusCoin = false } = {}) {
   // PURR's native id is the literal pair; other pairs use the catalogue's @index.
   // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#perpetuals-vs-spot
   const coin = nativePurr ? 'PURR/USDC' : '@1';
@@ -23,7 +23,6 @@ function rig({ nativePurr = false, mismatchedStatusCoin = false, approvedFee = 1
     if (body.type === 'spotMetaAndAssetCtxs') return spotResponse(meta);
     if (body.type === 'spotClearinghouseState') return spotResponse(hyperliquidSpotBalance);
     if (body.type === 'frontendOpenOrders') return spotResponse([...open.values()]);
-    if (body.type === 'maxBuilderFee') return spotResponse(approvedFee);
     if (body.type === 'orderStatus') return spotResponse({ status: 'order', order: { status: 'open', statusTimestamp: 1792454400000, order: { ...open.get(body.oid), ...(mismatchedStatusCoin && { coin: 'HYPE/USDC' }) } } });
     assert(new URL(request.url).pathname === '/exchange');
     if (body.action.type === 'cancel' && !rejectCancel) for (const { o } of body.action.cancels) open.delete(o);
@@ -67,8 +66,8 @@ test('compiled Hyperliquid Spot keeps accepted native IDs for cancel and validat
     const writes = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
     assert.deepEqual(writes[1], { type: 'cancel', cancels: [{ a: 10001, o: 901 }] });
     assert.equal(writes[0].orders[0].r, false);
-    // A buy opens, so it carries the builder (TEAL-950).
-    assert.deepEqual(writes[0].builder, HYPERLIQUID_SPOT_BUILDER);
+    // A spot order never needs the approval, and this account confirms none (TEAL-950).
+    assert.equal(writes[0].builder, undefined);
   } finally { r.dispose(); }
 });
 // A sell only reduces, and a standalone spot account never confirms an approval at startup.
@@ -82,15 +81,17 @@ test('compiled Hyperliquid Spot sells without the builder', async () => {
     assert.equal(write.builder, undefined);
   } finally { r.dispose(); }
 });
-// A buy's cancel-then-replace amend needs a confirmed approval before it cancels.
-test('compiled Hyperliquid Spot refuses an unapproved buy amend before the cancel', async () => {
-  const r = rig({ approvedFee: 0 });
+// A spot buy's cancel-then-replace amend reads no approval and is never refused for one.
+test('compiled Hyperliquid Spot amends an unapproved buy without the builder', async () => {
+  const r = rig();
   try {
     await r.start();
     await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'buy', amount: 0.25, price: 90 }] });
-    await assert.rejects(r.command({ op: 'amendOrder', id: '901', price: 101 }), /builder fee approval is not confirmed/);
-    const actions = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action.type);
-    assert.deepEqual(actions, ['order']);
+    await r.command({ op: 'amendOrder', id: '901', price: 101 });
+    const writes = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
+    assert.deepEqual(writes.map((action) => action.type), ['order', 'cancel', 'order']);
+    assert.equal(writes[2].builder, undefined);
+    assert.equal(r.requests.some((request) => request.body?.includes('maxBuilderFee')), false);
   } finally { r.dispose(); }
 });
 // Above the 100 mid an amend may execute, so it cancels then replaces.

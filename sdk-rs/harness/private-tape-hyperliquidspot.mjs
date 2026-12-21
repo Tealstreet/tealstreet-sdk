@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { HYPERLIQUID_SPOT_BUILDER, HYPERLIQUID_SPOT_REPLAY } from './hyperliquidspot.mjs';
+import { HYPERLIQUID_SPOT_REPLAY } from './hyperliquidspot.mjs';
 export const SPOT_EPOCH = 1792454400000;
 export const hyperliquidSpotMeta = [{
   tokens: [{ name: 'USDC', szDecimals: 8, index: 0, weiDecimals: 8 }, { name: 'PURR', szDecimals: 2, index: 1, weiDecimals: 5 }, { name: 'HYPE', szDecimals: 2, index: 150, weiDecimals: 8 }],
@@ -31,12 +31,9 @@ export function buildHyperliquidSpotTape() {
   ws(400, 'userFills', { user: HYPERLIQUID_SPOT_REPLAY.applicationId, isSnapshot: false, fills: [fill] });
   const caller = `0x${'01'.repeat(16)}`;
   command(1000, 'placeOrders', { orders: [{ symbol: 'PURR/USDC', type: 'market', side: 'buy', amount: 0.25, clientOrderId: caller }] });
-  const buy = { type: 'order', orders: [{ a: 10001, b: true, p: '105', s: '0.25', r: false, t: { limit: { tif: 'Gtc' } }, c: caller }], grouping: 'na' };
-  const signed = (action) => JSON.stringify({ action, nonce: SPOT_EPOCH, signature: { r: '0x00', s: '0x00', v: 27 } });
-  // A buy opens, so Rust carries the builder (TEAL-950); the TS reference never sends one on spot.
-  http('/exchange', JSON.parse(signed({ ...buy, builder: HYPERLIQUID_SPOT_BUILDER })),
-    { status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { oid: 1001, totalSz: '0.25', avgPx: '100' } }] } } },
-    { tsRequestBody: signed(buy) });
+  // A spot order never needs the builder approval (TEAL-950), and this account confirms none.
+  http('/exchange', { action: { type: 'order', orders: [{ a: 10001, b: true, p: '105', s: '0.25', r: false, t: { limit: { tif: 'Gtc' } }, c: caller }], grouping: 'na' }, nonce: SPOT_EPOCH, signature: { r: '0x00', s: '0x00', v: 27 } },
+    { status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { oid: 1001, totalSz: '0.25', avgPx: '100' } }] } } });
   for (const op of ['fetchFills', 'fetchOrderHistory', 'fetchIncome']) command(2000, op, { symbol: 'PURR/USDC' });
   command(2400, 'fetchCandles', { symbol: 'PURR/USDC', interval: '1m', from: SPOT_EPOCH - 60000, to: SPOT_EPOCH });
   http('/info', { type: 'candleSnapshot', req: { coin: '@1', interval: '1m', startTime: SPOT_EPOCH - 60000, endTime: SPOT_EPOCH } },
