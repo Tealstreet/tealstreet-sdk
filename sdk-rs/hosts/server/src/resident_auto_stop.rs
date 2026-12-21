@@ -5,8 +5,9 @@
 //!
 //! It is the account's writer only while every gate holds: the box runs with
 //! `TEALSTREET_RESIDENT_AUTO_STOP` on (the default), a client delivered the account's policy, the account is
-//! DELEGATED, and no client holds it live. No client stands down yet (TEAL-838), so an attached
-//! client stays the writer and the resident yields the moment one attaches (§15.1).
+//! DELEGATED, and no live client maintains it. A client whose init carries `autoStopStandsDown`
+//! (TEAL-838) does not count: it stops its own maintainer while it hears `resident`. Any other
+//! client stays the writer, and the resident yields the moment one attaches (§15.1).
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +47,11 @@ const IDLE_CHECK: Duration = Duration::from_secs(5);
 /// pre-dispatch refusals; a write the account never answers would otherwise keep a return to
 /// COSIGNED busy for good. Past it the write may still rest: its side stays held (`Unresolved`).
 const WRITE_ANSWER: Duration = Duration::from_secs(60);
+/// After a client that maintained Auto SL stops writing, the resident waits this long before its
+/// first write, so a placement the page had in flight shows first (the web's takeover settle).
+const TAKEOVER_SETTLE: Duration = Duration::from_secs(2);
+/// The `rechecks` key that wakes the resident when its takeover settle ends; no venue key is empty.
+const TAKEOVER_RECHECK: &str = "";
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
 /// the stored settings value.
@@ -68,6 +74,15 @@ pub struct Delivery {
     /// The Auto SL ownership record (TEAL-648).
     #[serde(default)]
     pub owned: Value,
+}
+
+/// Who holds the account live, as the resident reads it (TEAL-838).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Presence {
+    /// Any client holds it live: they hear the holds record and the writer.
+    pub live: bool,
+    /// A live client maintains Auto SL itself (it did not say it stands down): the resident yields.
+    pub writing: bool,
 }
 
 /// Who maintains the account's Auto SL stops (§15.1 `autoStopWriter`).
@@ -94,7 +109,7 @@ pub struct Gate {
     /// choice moves it off the resident, §15.2) and not yet retired by the registry.
     pub may_write: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Admits one write of the round on the given policy revision: rechecks that the account is
-    /// still the registry's published one, `may_write`, that no client holds it live and that no
+    /// still the registry's published one, `may_write`, that no live client writes and that no
     /// newer revision was delivered, holds the resident signer and runs `enqueue`, in one step
     /// under the account's holders lock, so a client attaching, a delivery or retirement lands
     /// wholly before the write is queued or after it. The hold lasts until the write settles, so a
@@ -364,8 +379,8 @@ pub(crate) struct Resident {
     account: String,
     owner: String,
     gate: Gate,
-    /// Whether any client holds the account live.
-    held_live: Box<dyn Fn() -> bool>,
+    /// Who holds the account live.
+    held_live: Box<dyn Fn() -> Presence>,
     /// Sends a frame to every live holder.
     broadcast: Box<dyn Fn(String)>,
     /// Set by the algo host when the account's disposal begins.
@@ -381,6 +396,12 @@ pub(crate) struct Resident {
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
     writer: Writer,
+    /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
+    acting: Writer,
+    /// When a live client last maintained Auto SL itself (epoch ms), for the takeover settle.
+    client_wrote_at: Option<f64>,
+    /// A socket joined since the writer was last sent: send it even if it did not change.
+    readvertise: bool,
     /// Read by `run`, and by `send` so a delivery queued during a round ends that round.
     inputs: Option<mpsc::UnboundedReceiver<Input>>,
     /// Deliveries taken during a round, applied before the next.
@@ -746,7 +767,7 @@ impl Resident {
         account: &str,
         owner: &str,
         gate: Gate,
-        held_live: Box<dyn Fn() -> bool>,
+        held_live: Box<dyn Fn() -> Presence>,
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId) -> Mark>,
@@ -766,6 +787,9 @@ impl Resident {
             rechecks: BTreeMap::new(),
             unpriced: BTreeSet::new(),
             writer: Writer::Client,
+            acting: Writer::Client,
+            client_wrote_at: None,
+            readvertise: false,
             inputs: None,
             queued: Vec::new(),
             unresolved,
@@ -778,7 +802,11 @@ impl Resident {
 
     /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
     fn writer_now(&self) -> Writer {
-        if !self.stopped.get() && self.delivered && (self.gate.may_write)() && !(self.held_live)() {
+        if !self.stopped.get()
+            && self.delivered
+            && (self.gate.may_write)()
+            && !(self.held_live)().writing
+        {
             Writer::Resident
         } else {
             Writer::Client
@@ -814,11 +842,13 @@ impl Resident {
         }
     }
 
-    /// Tells live holders when the writer changes (`auto-stop-writer`, §15.1).
+    /// Tells live holders when the writer changes (`auto-stop-writer`, §15.1), and again after a
+    /// join: the joiner never heard the last change.
     fn advertise(&mut self, writer: Writer) {
-        if writer == self.writer {
+        if writer == self.writer && !std::mem::take(&mut self.readvertise) {
             return;
         }
+        self.readvertise = false;
         self.writer = writer;
         (self.broadcast)(crate::envelope::msg(
             &self.account,
@@ -843,17 +873,24 @@ impl Resident {
                 IDLE_CHECK
             };
             let Some(mut inputs) = self.inputs.take() else {
+                self.advertise(Writer::Client);
                 return;
             };
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
                 change = changes.recv() => {
-                    let Some(change) = change else { return };
+                    let Some(change) = change else {
+                        self.advertise(Writer::Client);
+                        return;
+                    };
                     self.settle_filled(&change.fills);
                     self.wakes(&change)
                 }
                 input = inputs.recv() => match input {
-                    None => return,
+                    None => {
+                        self.advertise(Writer::Client);
+                        return;
+                    }
                     Some(input) => self.take_input(input),
                 },
                 () = tokio::time::sleep(wait) => {
@@ -873,6 +910,9 @@ impl Resident {
             // a delivery taken mid-round ended that round: maintain again on the newest policy
             loop {
                 if self.stopped.get() {
+                    // clients that heard "resident" take Auto SL back now, not on their next init (TEAL-838);
+                    // every exit says so, and says nothing when the resident never wrote
+                    self.advertise(Writer::Client);
                     return;
                 }
                 let delivered = self.apply_queued();
@@ -892,9 +932,14 @@ impl Resident {
                 self.queued.push(*delivery);
                 true
             }
-            // the joiner has not heard the holds record yet
+            // the joiner has not heard the holds record or the writer yet
+            // the joiner has not heard the writer either: it is answered now, even mid-send, since
+            // the box counts a standing-down joiner as no writer from its hold on (TEAL-838)
             Input::Joined => {
                 self.published = None;
+                self.readvertise = true;
+                let writer = self.writer_now();
+                self.advertise(writer);
                 false
             }
             Input::Stop => {
@@ -955,9 +1000,22 @@ impl Resident {
         self.warned.retain(|key| held.contains(key));
         self.publish_holds();
         let writer = self.writer_now();
-        let became = writer == Writer::Resident && self.writer != Writer::Resident;
+        let became = writer == Writer::Resident && self.acting != Writer::Resident;
+        self.acting = writer;
         self.advertise(writer);
+        if (self.held_live)().writing {
+            self.client_wrote_at = Some(executor::now_ms());
+        }
         if writer != Writer::Resident || !(woken || became) {
+            return;
+        }
+        // a client that maintained until just now may have a placement in flight: let it show
+        let settled_at = self
+            .client_wrote_at
+            .map_or(0.0, |at| at + TAKEOVER_SETTLE.as_millis() as f64);
+        if executor::now_ms() < settled_at {
+            self.rechecks
+                .insert(TAKEOVER_RECHECK.to_owned(), settled_at);
             return;
         }
         // a newer delivery is on its way to this host: maintain on it, not on this one
@@ -1019,7 +1077,7 @@ impl Resident {
     /// a hold outlives this box: a resident built after a restart restores it from the record
     /// the client delivers.
     fn publish_holds(&mut self) {
-        if !(self.held_live)() {
+        if !(self.held_live)().live {
             return;
         }
         let (changes, record) = {
@@ -1186,6 +1244,38 @@ impl Resident {
             )),
             Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
         }
+    }
+
+    /// Waits up to `WRITE_ANSWER` for a write's answer, taking inputs meanwhile: a joiner is
+    /// answered at once (TEAL-838), and a delivery or stop is queued for the round to see.
+    async fn await_answer<F: std::future::Future>(
+        &mut self,
+        answer: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        let mut inputs = self.inputs.take();
+        let waited = tokio::time::timeout(WRITE_ANSWER, async {
+            tokio::pin!(answer);
+            loop {
+                let Some(open) = inputs.as_mut() else {
+                    break answer.as_mut().await;
+                };
+                tokio::select! {
+                    output = answer.as_mut() => break output,
+                    input = open.recv() => match input {
+                        Some(input) => {
+                            self.take_input(input);
+                        }
+                        // closed: `run` sees it once this round ends
+                        None => inputs = None,
+                    },
+                }
+            }
+        })
+        .await;
+        if self.inputs.is_none() {
+            self.inputs = inputs;
+        }
+        waited
     }
 
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
@@ -1384,7 +1474,7 @@ impl Resident {
         let tagged = placement.as_ref().is_some_and(|(.., tag)| tag.is_some());
         let mut unanswered =
             Unanswered((!tagged).then(|| (self.owner.clone(), venue.clone(), summary)));
-        let answer = tokio::time::timeout(WRITE_ANSWER, queued).await;
+        let answer = self.await_answer(queued).await;
         // answered, or timed out and reported below: either way not cut short
         unanswered.0 = None;
         let Ok(answer) = answer else {

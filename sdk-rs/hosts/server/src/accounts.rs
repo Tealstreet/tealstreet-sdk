@@ -452,6 +452,9 @@ struct Holders {
     detached_labels: std::collections::HashSet<(u64, String)>,
     /// The socket the signer and proxy token follow.
     signing: Option<u64>,
+    /// Registrations whose init said they stand their Auto SL maintainer down while the
+    /// resident writes (TEAL-838, §15.1): they never count as a writer.
+    auto_stop_stands_down: std::collections::HashSet<(u64, String)>,
 }
 
 impl Holders {
@@ -462,6 +465,27 @@ impl Holders {
                 .retention
                 .as_ref()
                 .is_some_and(|retention| retention.labels.contains(name))
+    }
+
+    /// Whether a live holder maintains Auto SL itself: one with a label whose init did not say it
+    /// stands down, or one holding no label at all. The resident writes only while none does.
+    fn client_writes_auto_stop(&self) -> bool {
+        self.by_id
+            .iter()
+            .filter(|(_, live)| live.is_some())
+            .any(|(id, _)| {
+                let mut live_labels = self
+                    .labels
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, live)| live.is_some())
+                    .peekable();
+                live_labels.peek().is_none()
+                    || live_labels.any(|(label, _)| {
+                        !self.auto_stop_stands_down.contains(&(*id, label.clone()))
+                    })
+            })
     }
 
     fn insert(&mut self, id: u64, live: Option<Live>) {
@@ -905,6 +929,9 @@ impl Account {
             }
             Some(_) => {
                 holders.delegated_holds.remove(&(id, label.to_owned()));
+                holders
+                    .auto_stop_stands_down
+                    .remove(&(id, label.to_owned()));
             }
             None => {}
         }
@@ -997,10 +1024,50 @@ impl Account {
         })
     }
 
+    /// TEAL-838: records whether this registration stands its Auto SL maintainer down. Only a
+    /// DELEGATED request can: any other mode maintains. Every hold path calls it before its hold,
+    /// under its own lock, so the joiner never counts as a writer for a moment;
+    /// `auto_stop_holders_changed` after the hold tells the resident.
+    pub(crate) fn note_auto_stop_stand_down(
+        &self,
+        socket: u64,
+        label: &str,
+        init_stands_down: Option<bool>,
+        requested: crate::envelope::AccountSigningMode,
+    ) {
+        let stands_down = init_stands_down == Some(true)
+            && requested == crate::envelope::AccountSigningMode::Delegated;
+        let Ok(mut holders) = self.holders.lock() else {
+            return;
+        };
+        let holders = &mut *holders;
+        let by_id = &holders.by_id;
+        holders
+            .auto_stop_stands_down
+            .retain(|(id, _)| *id == socket || by_id.get(id).is_some_and(Option::is_some));
+        let key = (socket, label.to_owned());
+        if stands_down {
+            holders.auto_stop_stands_down.insert(key);
+        } else {
+            holders.auto_stop_stands_down.remove(&key);
+        }
+    }
+
+    /// TEAL-838: a registration was held; the resident re-reads who writes and tells every live
+    /// holder, the new one included, who it is (`auto-stop-writer`).
+    pub(crate) fn auto_stop_holders_changed(&self) {
+        if let Some(algos) = &self.algos {
+            let _ = algos.send(crate::algos::AlgoInput::AutoStopHolders);
+        }
+    }
+
     /// Sends a frame, if given, to every live socket holding this account.
     fn reach_live(&self, text: Option<String>) -> crate::algos::Holding {
         let holders = self.holders.lock().unwrap();
-        let mut holding = crate::algos::Holding::default();
+        let mut holding = crate::algos::Holding {
+            client_writes_auto_stop: holders.client_writes_auto_stop(),
+            ..Default::default()
+        };
         for (id, holder) in &holders.by_id {
             match holder {
                 Some(live) => {
@@ -1149,7 +1216,8 @@ fn resident_auto_stop_gate_when(
 }
 
 /// Runs `take` while the resident may send on `revision`: the account is still the registry's
-/// current entry, its holders not disposed, no client holds it live and no newer revision was
+/// current entry, its holders not disposed, no live client writes Auto SL (TEAL-838: one standing
+/// down does not) and no newer revision was
 /// delivered. It runs under the registry's `accounts` lock, then the account's holders lock, the
 /// order `stop` and a return to the browser take them, so none of those lands between the checks
 /// and what `take` holds (the resident signer or a signing lease, under the signer lock last).
@@ -1165,7 +1233,7 @@ fn resident_may_send<T>(
     let holders = account.holders.lock().ok()?;
     if !is_current(&accounts, &account)
         || holders.disposed
-        || holders.by_id.values().any(Option::is_some)
+        || holders.client_writes_auto_stop()
         || account.running.risk_revision() > revision
     {
         return None;
@@ -2670,6 +2738,12 @@ impl Registry {
                             account.broadcast_signing_mode();
                         }
                     }
+                    account.note_auto_stop_stand_down(
+                        holder,
+                        &init.account_name,
+                        init.auto_stop_stands_down,
+                        requested,
+                    );
                     match account.hold_requested(
                         holder,
                         Live { outbox, token },
@@ -2688,6 +2762,12 @@ impl Registry {
                 }
                 if account.fingerprint == fingerprint && account.is_public() == public_only {
                     crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
+                    account.note_auto_stop_stand_down(
+                        holder,
+                        &init.account_name,
+                        init.auto_stop_stands_down,
+                        requested,
+                    );
                     match account.hold_requested(
                         holder,
                         Live { outbox, token },
@@ -2766,6 +2846,12 @@ impl Registry {
             return Err("The user is draining; reconnecting".into());
         }
         *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(&account));
+        account.note_auto_stop_stand_down(
+            holder,
+            &init.account_name,
+            init.auto_stop_stands_down,
+            requested,
+        );
         if !account.hold_before_publication(holder, live, &init.account_name, requested) {
             account.handle.dispose();
             return Err("account stopped".into());
@@ -4662,6 +4748,13 @@ impl Registry {
             .unwrap()
             .get(&(user.to_owned(), account.registry_name().to_owned()))
             .is_some_and(|current| Arc::ptr_eq(current, &account));
+        // The resumed socket is new: say again that it stands down, before it holds (TEAL-838).
+        account.note_auto_stop_stand_down(
+            socket,
+            label,
+            init.auto_stop_stands_down,
+            crate::envelope::AccountSigningMode::Delegated,
+        );
         // A disposed, replaced or expired account is never revived by a resume.
         (current
             && account.hold_requested(
