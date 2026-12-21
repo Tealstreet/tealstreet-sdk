@@ -732,7 +732,12 @@ impl Store {
     /// Keep terminal execution evidence when a later order snapshot drops the closed row.
     /// Only call this after accepting an execution with a venue-validated group identity.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn note_filled_stop_group(&mut self, order: &Order, position_closed: bool) {
+    pub fn note_filled_stop_group(
+        &mut self,
+        order: &Order,
+        position_closed: bool,
+        observation: crate::model::StopFillObservation,
+    ) {
         if let Some(group_id) = &order.parent_id
             && group_id != &order.id
             && order.kind == crate::model::OrderType::StopLoss
@@ -744,22 +749,32 @@ impl Store {
                 symbol: order.symbol.clone(),
                 side: order.side,
                 position_closed,
+                observation,
             });
         }
     }
 
     /// Record a venue-validated terminal stop with an exact group, symbol and side.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn note_terminal_stop_group(&mut self, mut group: FilledStopGroup) {
+    pub fn note_terminal_stop_group(&mut self, group: FilledStopGroup) {
         const MAX_FILLED_STOP_GROUPS: usize = 256;
-        group.position_closed |=
-            self.positions_complete() && Self::stop_group_side_flat(&self.positions, &group);
         let groups = self.filled_stop_groups.get_or_insert_default();
-        if groups.iter().any(|prior| {
+        if let Some(index) = groups.iter().position(|prior| {
             prior.group_id == group.group_id
                 && prior.symbol == group.symbol
                 && prior.side == group.side
         }) {
+            let prior = &groups[index];
+            let confirmed = !prior.position_closed && group.position_closed;
+            let dated = prior.observation.at == 0 && group.observation.at != 0;
+            if confirmed || dated {
+                let prior = &mut Arc::make_mut(groups)[index];
+                prior.position_closed |= confirmed;
+                if dated {
+                    prior.observation.at = group.observation.at;
+                }
+                self.changes.orders |= confirmed;
+            }
             return;
         }
         let groups = Arc::make_mut(groups);
@@ -776,6 +791,7 @@ impl Store {
     pub fn confirm_stop_group_positions(
         &mut self,
         closed: Option<(&str, crate::model::PositionSide)>,
+        corroborates: impl Fn(crate::model::StopFillObservation) -> bool,
     ) {
         let complete = self.positions_complete();
         let Some(groups) = &mut self.filled_stop_groups else {
@@ -783,8 +799,13 @@ impl Store {
         };
         let positions = &self.positions;
         let confirmed = |group: &FilledStopGroup| {
+            let covered = match closed {
+                Some(side) => side == (group.symbol.as_str(), group.guarded_side()),
+                None => complete,
+            };
             !group.position_closed
-                && (complete || closed == Some((group.symbol.as_str(), group.guarded_side())))
+                && covered
+                && corroborates(group.observation)
                 && Self::stop_group_side_flat(positions, group)
         };
         if groups.iter().any(confirmed) {
@@ -794,6 +815,7 @@ impl Store {
             {
                 group.position_closed = true;
             }
+            self.changes.orders = true;
         }
     }
 

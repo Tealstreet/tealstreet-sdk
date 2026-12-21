@@ -1357,7 +1357,15 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
         let mut native = safe_cex_engine::Store::default();
         native.set_positions(world.venue.store.borrow().positions.clone());
         native.reconcile_positions(true);
-        native.note_filled_stop_group(&leg, false);
+        native.note_filled_stop_group(
+            &leg,
+            false,
+            engine::StopFillObservation {
+                at: 3_100,
+                positions_issued: 0,
+                positions_revision: 0,
+            },
+        );
         {
             let mut store = world.venue.store.borrow_mut();
             store.filled_stop_groups = native.filled_stop_groups();
@@ -1389,7 +1397,7 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
 
         native.set_positions(Vec::new());
         native.reconcile_positions(true);
-        native.confirm_stop_group_positions(None);
+        native.confirm_stop_group_positions(None, |fill| fill.at <= 3_200);
         {
             let mut store = world.venue.store.borrow_mut();
             store.filled_stop_groups = native.filled_stop_groups();
@@ -1434,7 +1442,7 @@ async fn orderly_stop_filled_before_listing_releases_its_side() {
 }
 
 #[test]
-fn orderly_group_row_closed_by_its_root_requires_a_flat_side() {
+fn orderly_group_row_closed_by_its_root_does_not_prove_a_fill() {
     let mut store = long_store();
     store.venue = "woofi".into();
     let held = Unresolved::new(
@@ -1446,10 +1454,14 @@ fn orderly_group_row_closed_by_its_root_requires_a_flat_side() {
     child.parent_id = Some("root".into());
     child.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Standalone);
     child.status = engine::OrderStatus::Closed;
+    child.filled = child.amount / 4.0;
     store.orders.push(child);
     assert!(held.reconciled(&store).is_none());
 
     store.positions.clear();
+    assert!(held.reconciled(&store).is_none());
+
+    store.orders[0].status = engine::OrderStatus::Canceled;
     assert!(matches!(held.reconciled(&store), Some(Reconciled::Ended)));
 }
 

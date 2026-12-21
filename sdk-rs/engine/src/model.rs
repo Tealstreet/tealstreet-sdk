@@ -43,6 +43,15 @@ pub struct FilledStopGroup {
     pub side: OrderSide,
     /// An authoritative position update confirmed the guarded side closed.
     pub position_closed: bool,
+    pub observation: StopFillObservation,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopFillObservation {
+    pub at: u64,
+    pub positions_issued: u64,
+    pub positions_revision: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]

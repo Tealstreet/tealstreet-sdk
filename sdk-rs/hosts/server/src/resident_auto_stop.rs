@@ -683,11 +683,7 @@ impl Unresolved {
                 .parent_id
                 .as_ref()
                 .is_some_and(|group| self.ids.contains(group));
-        order.status == Canceled
-            || (order.status == Closed
-                && (!orderly_group
-                    || (self.guards_nothing(store, guarded(self.side))
-                        && self.group_stop_gone(store, guarded(self.side)))))
+        order.status == Canceled || (order.status == Closed && !orderly_group)
     }
 
     /// A terminal Orderly fill still needs an authoritative view of the group's live legs.
