@@ -1746,8 +1746,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   by an id (`MaintainerState::arriving_by_id`; the page adopts one by its trigger price), so a
   trader's untagged stop at that price is never owned or moved. **The auto stop tag (TEAL-871).**
   Where the venue's adapter keeps a caller id on one standalone stop and maps it back onto its
-  rows (Bitget x3 and Hyperliquid on every stop; OKX x4 and BloFin on a sized stop only, since
-  they merge a Full stop with the opposite Full leg and refuse that merge for a caller id), the
+  rows (Bitget x3 and Hyperliquid on every stop; Bitrue on one unsplit stop, within its 31
+  characters; OKX x4 and BloFin on a sized stop only, since they merge a Full stop with the
+  opposite Full leg and refuse that merge for a caller id), the
   resident sends its stop with a freshly minted id in the crate's auto stop namespace
   (`auto_stop_tag`, `tag_auto_stop_client_order_id`), and the hold keeps it. A row carrying that
   tag is that placement's order, by the same rules as an id: working and `Open` ends the hold as
@@ -1864,8 +1865,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   infrastructure (lead, 2026-12-18): #4425 must not deliver a policy until every gate below
   closes. They must land before TEAL-656 ships, because once a policy arrives two writers can act
   on one side:
-  - the auto stop caller-id tag on every venue. It is sent where the adapter keeps it (above); on
-    the other venues the crate's `owns_auto_stop` still claims every auto-stop-tagged order, so
+  - the auto stop caller-id tag on every venue (TEAL-871 stays open for it). It is sent where the
+    adapter keeps it (above). Elsewhere the venue has no caller id on a stop at the endpoint the
+    SDK uses (Bybit, inverse, demo and HyroTrader set stops through Set Trading Stop) or no adapter
+    claims protective-id support (`CLIENT_ORDER_IDS.md` "Other venues"), so tagging there needs
+    venue work first. On those venues the crate's `owns_auto_stop` still claims every auto-stop-tagged order, so
     the resident may amend, cancel or consolidate a LOCAL page's or a parked tab's tagged stops,
     while that page reads the resident's untagged stop as the trader's. Two Tealstreet users who
     register one venue key as DELEGATED get a resident each, and each reads the other's untagged

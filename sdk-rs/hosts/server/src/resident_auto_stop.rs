@@ -306,7 +306,8 @@ fn engine_side(side: OrderSide) -> engine::OrderSide {
 
 /// TEAL-871: the auto stop tag a resident stop carries, on the venues whose adapter keeps a caller id
 /// on one standalone stop and maps it back onto that order's rows (`CLIENT_ORDER_IDS.md`,
-/// Standalone stops; Hyperliquid honors every shape). OKX and BloFin merge a Full stop with the
+/// Standalone stops; Hyperliquid honors every shape; Bitrue on one unsplit stop, its README
+/// "Auto stop loss replacement"). OKX and BloFin merge a Full stop with the
 /// opposite Full leg and refuse that merge for a caller id, so only their sized stops carry one; an
 /// order the venue would split carries none. Elsewhere the stop goes untagged and an uncertain
 /// placement of it holds its side until a restart or move (`Unresolved`).
@@ -325,9 +326,9 @@ fn auto_stop_tag(venue: &str, amount: f64, max_amount: f64) -> Option<String> {
                 .collect::<String>()
         ),
         "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "blofin" if amount <= 0.0 => return None,
-        // `ts` + 29 alphanumerics: tagged `tsasl` + 26, within every one of these venues' 32
+        // `ts` + 29 alphanumerics: tagged `tsasl` + 26, within these venues' 32 and Bitrue's 31
         "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "blofin" | "bitget" | "bitgetusdc"
-        | "bitgetinverse" => {
+        | "bitgetinverse" | "bitrue" => {
             const ALPHANUMERIC: &[u8] =
                 b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
             let suffix: String = bytes
