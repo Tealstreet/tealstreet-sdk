@@ -7,6 +7,48 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-21 — #4421 remeasures every module after merging master `371945bf`
+
+The merge at `0ac141e6de` adds master's changes since `988b9151` to this PR's enforced-risk link,
+and `4666695c43` adds the opening's `extraEntries`. Run
+[50735692018](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50735692018) measured the
+sealed merge ref `9093d07afde8184e6e9a0bc1720c658332ac2c70`: each family in its `Rust / wasm family
+(<family>)` job, the combined module in `Rust / replay combined consumers` (job 156560004446).
+`update-wasm-caps.mjs` applied Rule 17 (10240 B of reserve, rounded up to the next KiB) to those
+artifacts. The master cap column is master's cap at `371945bf`, before the crate is linked.
+
+| module | master cap | measured B | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19953664 | 20646841 | 20657152 |
+| apexomni | 2392064 | 2898599 | 2909184 |
+| asterdex | 2593792 | 3139248 | 3149824 |
+| backpack | 2421760 | 2963604 | 2974720 |
+| binance | 2754560 | 3302776 | 3313664 |
+| bingx | 2620416 | 3158523 | 3169280 |
+| bitget | 3170304 | 3726188 | 3736576 |
+| bitrue | 2188288 | 2734061 | 2744320 |
+| bitunix | 2334720 | 2895131 | 2906112 |
+| blofin | 2426880 | 2972250 | 2982912 |
+| bybit | 2967552 | 3513578 | 3524608 |
+| coinbase | 2619392 | 3167473 | 3178496 |
+| cryptocom | 2094080 | 2633903 | 2644992 |
+| derive | 2188288 | 2748267 | 2758656 |
+| grvt | 2407424 | 2957992 | 2968576 |
+| hyperliquid | 2668544 | 3209409 | 3220480 |
+| kraken | 2567168 | 3115487 | 3126272 |
+| kucoin | 2162688 | 2704623 | 2715648 |
+| kucoinspot | 2881536 | 3629286 | 3640320 |
+| lighter | 2603008 | 3119870 | 3130368 |
+| mexc | 2244608 | 2781022 | 2791424 |
+| okx | 2415616 | 2962118 | 2972672 |
+| orderly | 2034688 | 2587659 | 2598912 |
+| paradex | 2599936 | 3107321 | 3118080 |
+| phemex | 2438144 | 2994300 | 3005440 |
+| polymarket | 1910784 | 2472495 | 2483200 |
+| txflow | 2434048 | 2979469 | 2990080 |
+| weex | 2309120 | 2833339 | 2843648 |
+| woo | 3151872 | 3898587 | 3909632 |
+
 ## 2026-12-19 — #4421 raises the combined and Bitunix ceilings after merging master `988b9151`
 
 The merge at `f5a410cd2edca76b1fb64031a04249dfabe94fe6` adds master's Bitunix growth (#4391) and the
