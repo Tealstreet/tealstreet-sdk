@@ -433,6 +433,44 @@ async fn business_gap_waits_for_current_orders_before_resident_writes() {
 }
 
 #[tokio::test]
+async fn a_gap_during_a_resident_send_waits_for_a_freshness_only_frame() {
+    let mut world = world();
+    let venue = Rc::downgrade(&world.venue);
+    world.venue.after_send.replace(Some(Box::new(move || {
+        let venue = venue.upgrade().unwrap();
+        venue
+            .store
+            .borrow_mut()
+            .loaded
+            .as_mut()
+            .unwrap()
+            .orders_stale = true;
+    })));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    assert!(world.resident.waiting_for_orders);
+    assert!(!world.resident.wakes(&Change::default()));
+
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .orders_stale = false;
+    assert!(world.resident.wakes(&Change::default()));
+    world.venue.after_send.take();
+    world.resident.round(true).await;
+    assert_eq!(
+        world.placed().len(),
+        1,
+        "the acknowledged stop still holds its side"
+    );
+}
+
+#[tokio::test]
 async fn yields_while_a_client_holds_the_account() {
     use safe_cex_algos::executor::set_current;
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));

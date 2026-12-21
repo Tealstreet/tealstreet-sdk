@@ -884,11 +884,20 @@ pub const OPS: [&str; 12] = [
     "exec",
 ];
 
+async fn read_projection(handle: &AccountHandle) -> Option<(Snapshot, u64)> {
+    handle
+        .read_with_minimum(|store, minimum| {
+            (projection::project(store, minimum), store.orders_revision())
+        })
+        .await
+}
+
 struct Port {
     handle: AccountHandle,
     /// Changes when the feed rejoins after the account dropped it.
     client: Cell<u64>,
     store: RefCell<AlgoStore>,
+    orders_revision: Cell<u64>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     next: Cell<CommandId>,
     pending: RefCell<HashMap<CommandId, oneshot::Sender<Result<String, VenueError>>>>,
@@ -959,7 +968,11 @@ impl AccountPort for Port {
         id
     }
     fn command(&self, command: Command) -> CommandFuture {
+        let id = command.completion_id();
         if !self.running.io_allowed() {
+            if let Some(id) = id {
+                self.resident_commands.borrow_mut().remove(&id);
+            }
             return Box::pin(async {
                 Err(
                     VenueError::new("The server connection expired; no new orders were sent")
@@ -977,14 +990,23 @@ impl AccountPort for Port {
             fields,
             write: |line| println!("{line}"),
         });
-        let id = command.completion_id();
+        let resident = id.is_some_and(|id| self.resident_commands.borrow().contains(&id));
         let (tx, rx) = oneshot::channel();
         if let Some(id) = id {
             self.pending.borrow_mut().insert(id, tx);
         }
-        let sent = self.handle.command(self.client.get(), command);
+        let sent = if resident {
+            self.handle.command_from_order_view(
+                self.client.get(),
+                command,
+                self.orders_revision.get(),
+            )
+        } else {
+            self.handle.command(self.client.get(), command)
+        };
         if !sent && let Some(id) = id {
             self.pending.borrow_mut().remove(&id);
+            self.resident_commands.borrow_mut().remove(&id);
         }
         Box::pin(async move {
             let result = if !sent {
@@ -1326,7 +1348,12 @@ impl Port {
         replay
     }
 
-    fn apply(&self, snapshot: Snapshot, fills: Vec<Fill>, rejoined: bool) -> Change {
+    fn apply(
+        &self,
+        (snapshot, orders_revision): (Snapshot, u64),
+        fills: Vec<Fill>,
+        rejoined: bool,
+    ) -> Change {
         // A rejoin's batch can carry fresh executions; a replayed one overwrites its own key.
         self.running
             .algo_snapshots
@@ -1334,6 +1361,7 @@ impl Port {
             .unwrap()
             .note_fills(&fills);
         let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, rejoined);
+        self.orders_revision.set(orders_revision);
         self.placed.sync_markets(self.store.borrow().markets.keys());
         change
     }
@@ -1665,6 +1693,7 @@ pub(crate) async fn run_with_identity(
             venue: who.venue.clone(),
             ..AlgoStore::default()
         }),
+        orders_revision: Cell::new(0),
         subscribers: RefCell::default(),
         next: Cell::new(0),
         pending: RefCell::default(),
@@ -1898,7 +1927,7 @@ pub(crate) async fn run_with_identity(
                 }
                 // One store read per batch, carrying every coalesced frame's fills.
                 if (batch.frames > 0 || batch.rejoined)
-                    && let Some(snapshot) = handle.read_with_minimum(projection::project).await
+                    && let Some(snapshot) = read_projection(&handle).await
                 {
                     let live_fills = live_fills(&tap, &batch);
                     let change = port.apply(snapshot, batch.fills, batch.rejoined);
@@ -1980,7 +2009,7 @@ pub(crate) async fn run_with_identity(
                     }
                     // The page acted on frames this store may not have read yet (a chase
                     // started right after load found no market): read the engine first.
-                    if let Some(snapshot) = handle.read_with_minimum(projection::project).await {
+                    if let Some(snapshot) = read_projection(&handle).await {
                         let change = port.apply(snapshot, Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
                     }
@@ -2123,9 +2152,9 @@ pub(crate) async fn run_with_identity(
                     }
                     // The engine may have loaded ahead of this store's frames: read it
                     // now, so the nuke never acts on rows older than what was checked.
-                    let seen = handle.read_with_minimum(projection::project).await.map(|snapshot| {
+                    let seen = read_projection(&handle).await.map(|(snapshot, revision)| {
                         let loaded = (snapshot.loaded.markets, snapshot.loaded.positions, snapshot.loaded.orders);
-                        let change = port.apply(snapshot, Vec::new(), false);
+                        let change = port.apply((snapshot, revision), Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
                         loaded
                     });
@@ -2340,7 +2369,7 @@ pub(crate) async fn run_with_identity(
                         }
                     }
                     if (batch.frames > 0 || batch.rejoined)
-                        && let Some(snapshot) = handle.read_with_minimum(projection::project).await
+                        && let Some(snapshot) = read_projection(&handle).await
                     {
                         let live_fills = live_fills(&tap, &batch);
                         let change = port.apply(snapshot, batch.fills, batch.rejoined);
@@ -2535,6 +2564,7 @@ mod tests {
             handle: account.handle.clone(),
             client: Cell::new(5),
             store: RefCell::default(),
+            orders_revision: Cell::new(0),
             subscribers: RefCell::default(),
             next: Cell::new(0),
             pending: RefCell::default(),

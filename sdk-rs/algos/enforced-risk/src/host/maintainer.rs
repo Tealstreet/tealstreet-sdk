@@ -1454,6 +1454,9 @@ impl SidePass {
 
     /// The next write, planned on the snapshot in `ctx`.
     pub fn next(&mut self, ctx: &mut PassContext<'_, '_>) -> PassStep {
+        if !ctx.view.orders_loaded {
+            return PassStep::Finished;
+        }
         loop {
             let step = match std::mem::replace(&mut self.stage, Stage::Done) {
                 Stage::Start => {
@@ -1552,9 +1555,11 @@ impl SidePass {
                 let refused = match &result {
                     SendResult::Failed { message, .. } => {
                         // a cancel refused because the order is already gone has done its job
-                        let still = ctx.view.orders.iter().any(|o| {
-                            o.id == stop.id && (is_working(o) || o.status == OrderStatus::Canceling)
-                        });
+                        let still = !ctx.view.orders_loaded
+                            || ctx.view.orders.iter().any(|o| {
+                                o.id == stop.id
+                                    && (is_working(o) || o.status == OrderStatus::Canceling)
+                            });
                         still.then(|| Param::Text(message.clone()))
                     }
                     _ => None,
@@ -1665,6 +1670,10 @@ impl SidePass {
                 return PassStep::Finished;
             }
         };
+        // Keep the acknowledgement's evidence, then wait for current rows before planning.
+        if !ctx.view.orders_loaded {
+            return PassStep::Finished;
+        }
         match outcome {
             Ok(After::Stop(index)) => {
                 self.stage = Stage::Stops(index);

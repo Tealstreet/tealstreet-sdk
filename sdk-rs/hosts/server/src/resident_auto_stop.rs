@@ -31,6 +31,7 @@ use safe_cex_enforced_risk::settings::{
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
 use safe_cex_engine::engine::{Command, CommandId, Fill};
+use safe_cex_engine::error::Outcome;
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
 use serde::{Deserialize, Serialize};
@@ -1044,6 +1045,9 @@ impl Resident {
                 step = self.step(policy, &symbol, &mut pass, |pass, ctx| {
                     pass.resolve(ctx, result)
                 });
+                if self.waiting_for_orders {
+                    return;
+                }
             }
         }
     }
@@ -1058,6 +1062,7 @@ impl Resident {
     ) -> T {
         let now = executor::now_ms();
         let snapshot = self.snapshot(policy, Some(symbol), now);
+        self.waiting_for_orders |= !snapshot.orders_loaded;
         let remaining = |order: &Order| snapshot.native.get(&order.id).copied();
         let view = StoreView {
             exchange_name: &snapshot.venue,
@@ -1314,6 +1319,13 @@ impl Resident {
                 },
             },
             Ok(_) => SendResult::Done { ids: Vec::new() },
+            Err(error)
+                if error.outcome == Some(Outcome::NotSent)
+                    && error.message == safe_cex_native::RESIDENT_ORDER_VIEW_CHANGED =>
+            {
+                self.waiting_for_orders = true;
+                SendResult::AccountChanged
+            }
             Err(error) => {
                 placed_ids = error
                     .partial

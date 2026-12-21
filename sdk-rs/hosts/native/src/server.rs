@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 /// How often one notice code of one account reaches stderr while clients are attached.
 const MIRROR_EVERY: Duration = Duration::from_secs(60);
 const START_FAILED_CODE: &str = "hosted.start_failed";
+pub const RESIDENT_ORDER_VIEW_CHANGED: &str = "The order list changed before Auto SL could send.";
 
 /// Notices the journal gets at any level, unthrottled: each subscription repair's outcome,
 /// and the per-account subscription counts a box sums against a venue's per-IP cap.
@@ -747,6 +748,22 @@ impl AccountHandle {
             .is_ok()
     }
 
+    /// Sends a resident write only if its orders still match the native account.
+    pub fn command_from_order_view(
+        &self,
+        client: u64,
+        command: Command,
+        orders_revision: u64,
+    ) -> bool {
+        self.commands
+            .try_send(Control::ResidentCommand {
+                client,
+                command,
+                orders_revision,
+            })
+            .is_ok()
+    }
+
     /// The current levels of `symbols`' books; unknown symbols are omitted.
     pub async fn books(&self, symbols: Vec<String>) -> Option<Vec<BookLevels>> {
         let (reply, result) = oneshot::channel();
@@ -821,6 +838,11 @@ enum Control {
     Command {
         client: u64,
         command: Command,
+    },
+    ResidentCommand {
+        client: u64,
+        command: Command,
+        orders_revision: u64,
     },
     NetworkRestored,
     PollScaleChanged {
@@ -1066,6 +1088,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         held_commands.push((client, command));
                     }
                     Some(Control::Command { client, command }) => self.command(client, command),
+                    Some(Control::ResidentCommand { client, command, orders_revision }) => {
+                        self.command_from_order_view(client, command, orders_revision);
+                    }
                     Some(Control::NetworkRestored) => {
                         self.host.turn(|host| {
                             let now = (host.clock)();
@@ -1925,6 +1950,28 @@ impl<V: Venue, T: Transport> Account<V, T> {
     fn handle(&mut self, command: Command) {
         self.host
             .turn(|host| host.engine.handle((host.clock)(), Event::Command(command)));
+    }
+
+    fn command_from_order_view(&mut self, client: u64, command: Command, orders_revision: u64) {
+        let store = self.host.engine.store();
+        let loaded = store.loaded();
+        if self.host.terminal.is_none()
+            && (!loaded.orders || loaded.orders_stale || store.orders_revision() != orders_revision)
+        {
+            if let Some(command) = command.completion_id() {
+                let error = VenueError::new(RESIDENT_ORDER_VIEW_CHANGED)
+                    .outcome(safe_cex_engine::error::Outcome::NotSent);
+                let text = encode_notice(ServerNotice::Done {
+                    command,
+                    result: None,
+                    error: Some(error.legacy_text().into()),
+                    detail: Some(&error),
+                });
+                self.send(client, Outgoing::Text(self.bounded_done(command, text)));
+            }
+            return;
+        }
+        self.command(client, command);
     }
 
     fn command(&mut self, client: u64, mut command: Command) {
@@ -2877,6 +2924,10 @@ mod tests {
             cx.done(command, "[]".into());
         }
         fn on_message(&mut self, cx: &mut Cx<'_, ()>, _: SocketId, text: &str) {
+            if text == "order stream gap" {
+                cx.hold_order_coverage();
+                return;
+            }
             if text == "auth" {
                 let request = cx.request(
                     safe_cex_engine::Method::Get,
@@ -3996,6 +4047,68 @@ mod tests {
                 ..ServerConfig::default()
             },
         )
+    }
+
+    #[test]
+    fn resident_command_waits_for_native_orders_even_before_the_next_frame() {
+        let mut actor = stub_account(8192);
+        let (mut outgoing, _) = peer(&mut actor, 1);
+        actor.host.engine.store_mut().set_orders(vec![]);
+        let observed = actor.host.engine.store().orders_revision();
+        assert!(!actor.host.engine.store().loaded().orders_stale);
+        actor.host.engine.handle(
+            1.,
+            Event::WsMessage {
+                socket: SocketId(0),
+                text: "order stream gap",
+            },
+        );
+        assert!(actor.host.engine.store().loaded().orders_stale);
+        let order: safe_cex_engine::model::PlaceOrderOpts =
+            serde_json::from_value(serde_json::json!({
+                "symbol": "BTC-USD", "type": "stop_market", "side": "sell", "amount": 1.0,
+                "price": 2.0, "triggerPrice": 2.0, "reduceOnly": true
+            }))
+            .unwrap();
+        actor.command_from_order_view(
+            1,
+            Command::PlaceOrders {
+                command: 40,
+                orders: vec![order.clone()],
+            },
+            observed,
+        );
+        assert!(actor.host.engine.venue().0.borrow().is_empty());
+        let Outgoing::Text(text) = outgoing.try_recv().unwrap() else {
+            panic!("expected resident refusal");
+        };
+        let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(notice["command"], 40);
+        assert_eq!(notice["detail"]["outcome"], "notSent");
+
+        actor.host.engine.store_mut().set_orders(vec![]);
+        let current = actor.host.engine.store().orders_revision();
+        actor.command_from_order_view(
+            1,
+            Command::PlaceOrders {
+                command: 41,
+                orders: vec![order.clone()],
+            },
+            observed,
+        );
+        assert!(
+            actor.host.engine.venue().0.borrow().is_empty(),
+            "current orders cannot authorize an old projection"
+        );
+        actor.command_from_order_view(
+            1,
+            Command::PlaceOrders {
+                command: 42,
+                orders: vec![order],
+            },
+            current,
+        );
+        assert_eq!(actor.host.engine.venue().0.borrow().len(), 1);
     }
 
     #[test]
