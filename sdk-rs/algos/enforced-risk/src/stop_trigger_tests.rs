@@ -3,7 +3,8 @@ use super::*;
 #[test]
 fn auto_stop_trigger_per_venue() {
     for venue in [
-        "binance", "bybit", "okx", "blofin", "kraken", "lighter", "phemex",
+        "binance", "bybit", "okx", "blofin", "kraken", "lighter", "phemex", "bitunix", "grvt",
+        "mexc",
     ] {
         assert_eq!(
             auto_stop_trigger(venue),
