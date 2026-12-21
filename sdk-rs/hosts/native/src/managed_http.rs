@@ -58,6 +58,26 @@ impl Requests {
 }
 
 impl<V: Venue, T: Transport> Host<V, T> {
+    fn write_fence(&self, request: RequestId) -> Result<(), &'static str> {
+        if self.command_fences.is_empty() {
+            return Ok(());
+        }
+        self.engine
+            .http_write_commands(request)
+            .into_iter()
+            .filter_map(|command| self.command_fences.get(&command))
+            .try_for_each(|check| check())
+    }
+
+    fn refuse_expired_write(&mut self, preparation: Preparation, message: &'static str) {
+        self.engine.http_preparation_failed(
+            (self.clock)(),
+            preparation,
+            Error::Revoked,
+            VenueError::new(message).outcome(safe_cex_engine::error::Outcome::NotSent),
+        );
+    }
+
     pub(super) fn execute_legacy_http(
         &mut self,
         request: safe_cex_engine::HttpRequest,
@@ -81,6 +101,10 @@ impl<V: Venue, T: Transport> Host<V, T> {
         };
         let preparation = binding.preparation();
         let request = preparation.attempt().request;
+        if let Err(message) = self.write_fence(request) {
+            self.refuse_expired_write(preparation, message);
+            return;
+        }
         let writer = self
             .sockets
             .get(&socket)
@@ -96,7 +120,12 @@ impl<V: Venue, T: Transport> Host<V, T> {
         };
         let mut binding = Some(binding);
         let mut released = false;
+        let mut refused = None;
         let result = writer.try_write(request, &mut |handoff| {
+            if let Err(message) = self.write_fence(request) {
+                refused = Some(message);
+                return;
+            }
             let Some(binding) = binding.take() else {
                 return;
             };
@@ -105,7 +134,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 .claim_websocket_write((self.clock)(), binding, handoff)
                 .is_ok();
         });
-        if binding.is_some() {
+        if let Some(message) = refused {
+            self.refuse_expired_write(preparation, message);
+        } else if binding.is_some() {
             let error = if matches!(result, Err(WebSocketWriteError::BudgetRefused)) {
                 VenueError::new(crate::transport::REQUEST_BUDGET_MESSAGE)
                     .kind(safe_cex_engine::ErrorKind::RateLimited)
@@ -355,9 +386,23 @@ impl<V: Venue, T: Transport> Host<V, T> {
             self.fail_http_preparation(token, HttpPrepareError::Expired);
             return;
         }
+        if let Err(message) = self.write_fence(request) {
+            self.refuse_expired_write(token, message);
+            return;
+        }
         let now = (self.clock)();
         match self.engine.claim_http(now, permit) {
             Ok(Claim::Released(_)) => {
+                if let Err(message) = self.write_fence(request) {
+                    self.engine.handle(
+                        (self.clock)(),
+                        Event::HttpFailed {
+                            request,
+                            error: message,
+                        },
+                    );
+                    return;
+                }
                 // No await, proxy/token work or actor hop may separate this
                 // handoff from the engine's successful claim above.
                 let task = packet.dispatch(self.events.clone());

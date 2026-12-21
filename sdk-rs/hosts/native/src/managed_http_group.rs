@@ -162,6 +162,14 @@ impl<V: Venue, T: Transport> Host<V, T> {
             self.fail_http_preparation(first_token, HttpPrepareError::Expired);
             return;
         }
+        if let Err(message) = members
+            .iter()
+            .try_for_each(|member| self.write_fence(member.request))
+        {
+            self.restore_group_resources(members, None);
+            self.refuse_expired_write(first_token, message);
+            return;
+        }
         let now = (self.clock)();
         match self.engine.claim_http_group(now, permit.clone()) {
             Ok(GroupClaim::Released(releases)) => {
@@ -175,6 +183,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                         if !raw_now.is_finite()
                             || !release.send_before.is_finite()
                             || raw_now >= release.send_before
+                            || self.write_fence(member.request).is_err()
                         {
                             return None;
                         }

@@ -892,7 +892,7 @@ struct Port {
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     next: Cell<CommandId>,
     pending: RefCell<HashMap<CommandId, PendingAlgoCommand>>,
-    /// Resident Auto SL commands can settle from native pre-dispatch refusals.
+    /// Resident Auto SL also retains native write evidence and pre-dispatch refusals.
     resident_commands: RefCell<std::collections::HashSet<CommandId>>,
     name: String,
     who: crate::audit::Who,
@@ -939,8 +939,12 @@ impl AccountPort for GuardedActionPort {
                 async move { Err(VenueError::new(message).outcome(Outcome::Unknown)) },
             );
         }
-        self.port
-            .dispatch_command(command, self.keep_partial_effects)
+        let guard = self.guard.clone();
+        self.port.dispatch_command(
+            command,
+            self.keep_partial_effects,
+            Some(Arc::new(move || guard.check())),
+        )
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()
@@ -965,7 +969,7 @@ impl AccountPort for Port {
         id
     }
     fn command(&self, command: Command) -> CommandFuture {
-        self.dispatch_command(command, false)
+        self.dispatch_command(command, false, None)
     }
     fn emit(&self, op: &str, data: String) {
         self.running
@@ -1002,7 +1006,12 @@ impl AccountPort for Port {
 }
 
 impl Port {
-    fn dispatch_command(&self, command: Command, keep_partial_effects: bool) -> CommandFuture {
+    fn dispatch_command(
+        &self,
+        command: Command,
+        keep_partial_effects: bool,
+        fence: Option<safe_cex_native::CommandFence>,
+    ) -> CommandFuture {
         if !self.running.io_allowed() {
             return Box::pin(async {
                 Err(
@@ -1032,7 +1041,9 @@ impl Port {
                 },
             );
         }
-        let sent = self.handle.command(self.client.get(), command);
+        let sent = self
+            .handle
+            .command_with_fence(self.client.get(), command, fence);
         if !sent && let Some(id) = id {
             self.pending.borrow_mut().remove(&id);
         }
@@ -1364,16 +1375,17 @@ impl Port {
             return;
         };
         let resident = self.resident_commands.borrow().contains(&id);
-        let keep_partial_effects = resident
-            || self
-                .pending
-                .borrow()
-                .get(&id)
-                .is_some_and(|pending| pending.keep_partial_effects);
+        let typed_exec = self
+            .pending
+            .borrow()
+            .get(&id)
+            .is_some_and(|pending| pending.keep_partial_effects);
         let settled = match notice["type"].as_str() {
-            Some("done") if keep_partial_effects => completion_with_partial_effects(notice),
+            Some("done") if resident || typed_exec => {
+                completion_with_partial_effects(notice, typed_exec)
+            }
             Some("done") => completion(notice),
-            Some("error") if resident => match refused_before_dispatch(notice) {
+            Some("error") if resident || typed_exec => match refused_before_dispatch(notice) {
                 Some(refusal) => Err(refusal),
                 None => return,
             },
@@ -1389,7 +1401,7 @@ impl Port {
 
 /// Preserve partial-effect evidence for resident writes and typed EXEC. A
 /// rejection that kept an order carries its ID without claiming no effect.
-fn completion_with_partial_effects(notice: &Value) -> Result<String, VenueError> {
+fn completion_with_partial_effects(notice: &Value, typed_exec: bool) -> Result<String, VenueError> {
     completion(notice).map_err(|mut error| {
         let detail = &notice["detail"];
         if crate::session::order_frames::partial_effects(detail) {
@@ -1407,6 +1419,69 @@ fn completion_with_partial_effects(notice: &Value) -> Result<String, VenueError>
                 failed_index: None,
             }));
             error.outcome = Some(Outcome::Unknown);
+        }
+        if !typed_exec {
+            return error;
+        }
+        use safe_cex_engine::write_plan::{
+            AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult,
+        };
+        let elements: Vec<_> = detail["elements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let index = usize::try_from(row["index"].as_u64()?).ok()?;
+                let result = match row["status"].as_str()? {
+                    "placed" => ElementResult::Placed {
+                        order_ids: row["orderIds"]
+                            .as_array()?
+                            .iter()
+                            .map(|id| id.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()?,
+                    },
+                    "applied" => ElementResult::Applied {
+                        effect: match row["effect"].as_str()? {
+                            "cancel" => AppliedEffect::Cancel,
+                            "amend" => AppliedEffect::Amend,
+                            "tradingStop" => AppliedEffect::TradingStop,
+                            "settings" => AppliedEffect::Settings,
+                            "deferredChild" => AppliedEffect::DeferredChild,
+                            "positionTrigger" => AppliedEffect::PositionTrigger,
+                            _ => return None,
+                        },
+                        target_order_id: row["targetOrderId"].as_str().map(str::to_owned),
+                        position_key: row["positionKey"].as_str().map(str::to_owned),
+                    },
+                    "notSent" => ElementResult::NotSent {
+                        error: row["error"]["message"]
+                            .as_str()
+                            .map(|message| Box::new(VenueError::new(message))),
+                    },
+                    "unknown" => ElementResult::Unknown {
+                        error: Box::new(
+                            VenueError::new(
+                                row["error"]["message"]
+                                    .as_str()
+                                    .unwrap_or("Order outcome unconfirmed"),
+                            )
+                            .outcome(Outcome::Unknown),
+                        ),
+                    },
+                    _ => return None,
+                };
+                Some(ElementOutcome {
+                    element: Element {
+                        index,
+                        client_order_id: None,
+                        role: None,
+                    },
+                    result,
+                })
+            })
+            .collect();
+        if !elements.is_empty() {
+            error.elements = Some(Box::new(ElementOutcomes(elements)));
         }
         error
     })
@@ -2712,6 +2787,18 @@ mod tests {
                 let settled = resident.try_recv().unwrap().unwrap_err();
                 assert_eq!(settled.outcome, Some(Outcome::Unknown));
                 assert_eq!(settled.partial.unwrap().order_ids, ["kept-1"]);
+                let mut refused_exec = waiting(8, false);
+                port.pending
+                    .borrow_mut()
+                    .get_mut(&8)
+                    .unwrap()
+                    .keep_partial_effects = true;
+                port.settle(&refused(8, "pending command limit reached"));
+                assert_eq!(
+                    refused_exec.try_recv().unwrap().unwrap_err().outcome,
+                    Some(Outcome::NotSent)
+                );
+
                 let mut exec = waiting(7, false);
                 port.pending
                     .borrow_mut()

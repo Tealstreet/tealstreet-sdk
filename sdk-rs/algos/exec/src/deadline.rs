@@ -158,6 +158,35 @@ impl Exec {
             let ids = ids.iter().filter_map(Value::as_str).collect::<Vec<_>>();
             message.push_str(&format!(" Check the status of orders {}.", ids.join(", ")));
         }
+        if let Some(elements) = error
+            .as_ref()
+            .and_then(|error| error["elements"].as_array())
+        {
+            let cancelled: Vec<_> = elements
+                .iter()
+                .filter(|row| row["status"] == "applied" && row["effect"] == "cancel")
+                .filter_map(|row| row["targetOrderId"].as_str())
+                .collect();
+            if !cancelled.is_empty() {
+                message.push_str(&format!(
+                    " Cancellation acknowledged for orders {}.",
+                    cancelled.join(", ")
+                ));
+            }
+            let placed: Vec<_> = elements
+                .iter()
+                .filter(|row| row["status"] == "placed")
+                .filter_map(|row| row["orderIds"].as_array())
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !placed.is_empty() {
+                message.push_str(&format!(
+                    " Placement confirmed for orders {}.",
+                    placed.join(", ")
+                ));
+            }
+        }
         log(host, req_id, &message);
         host.emit("error", json!(message));
         self.activities.complete(activity, !success, host);

@@ -463,9 +463,21 @@ impl ChaserBook {
     /// its resting order, and return the ids it stopped. Unlike `shutdown`, the
     /// account stays up, so no disposal warning is emitted.
     pub async fn stop_for_nuke(self: &Rc<Self>, reason: &str) -> Vec<String> {
+        self.stop_for_nuke_with_port(reason, None).await
+    }
+
+    /// Keep a hosted nuke's command authority on cleanup, including a racing supervisor.
+    pub async fn stop_for_nuke_with_port(
+        self: &Rc<Self>,
+        reason: &str,
+        port: Option<&Rc<dyn safe_cex_algos::AccountPort>>,
+    ) -> Vec<String> {
         let chases = self.chases.borrow().clone();
         let mut stopped = Vec::new();
         for chase in &chases {
+            if let Some(port) = port {
+                *chase.cleanup_port.borrow_mut() = Some(port.clone());
+            }
             if !chase.is_stopped() {
                 chase.mark_complete(reason);
                 stopped.push(chase.id.clone());
@@ -778,7 +790,12 @@ impl ChaserBook {
     /// The refusal of each cancel command that failed, with its ids. A row the store
     /// lost (a stale snapshot, a reconnect) may still rest, so it goes in its own command
     /// and cannot get the listed ones refused: by symbol where the venue plans that, else by id.
-    async fn cancel(&self, symbol: &str, ids: &[String]) -> Vec<(Vec<String>, VenueError)> {
+    async fn cancel(
+        &self,
+        chase: &Chase,
+        symbol: &str,
+        ids: &[String],
+    ) -> Vec<(Vec<String>, VenueError)> {
         let (listed, lost): (Vec<String>, Vec<String>) = ids
             .iter()
             .cloned()
@@ -797,17 +814,22 @@ impl ChaserBook {
                     symbol: symbol.into(),
                 })
                 .collect();
-            let sent = self.command(|command| {
-                if lost && lost_by_symbol {
-                    Command::CancelOrdersWithSymbols {
-                        command,
-                        orders,
-                        own_orders: true,
-                    }
-                } else {
-                    safe_cex_algos::cancel_command(&capabilities, command, orders)
+            let port = chase
+                .cleanup_port
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| self.cx.port.clone());
+            let command = port.next_command_id();
+            let command = if lost && lost_by_symbol {
+                Command::CancelOrdersWithSymbols {
+                    command,
+                    orders,
+                    own_orders: true,
                 }
-            });
+            } else {
+                safe_cex_algos::cancel_command(&capabilities, command, orders)
+            };
+            let sent = port.command(command);
             // A cancel that got no answer in time is a timeout, tried again like a lost link.
             let answer = safe_cex_algos::executor::timeout(ANSWER_BOUND_MS, sent)
                 .await
@@ -826,8 +848,8 @@ impl ChaserBook {
         refusals
     }
 
-    async fn cancel_one(&self, symbol: &str, id: &str) -> Result<(), VenueError> {
-        match self.cancel(symbol, &[id.to_owned()]).await.pop() {
+    async fn cancel_one(&self, chase: &Chase, symbol: &str, id: &str) -> Result<(), VenueError> {
+        match self.cancel(chase, symbol, &[id.to_owned()]).await.pop() {
             Some((_, error)) => Err(error),
             None => Ok(()),
         }
@@ -1190,7 +1212,7 @@ impl ChaserBook {
         }));
         if !to_cancel.is_empty() {
             self.log(chase, "cancelling orders");
-            for (ids, error) in self.cancel(&chase.options.symbol, &to_cancel).await {
+            for (ids, error) in self.cancel(chase, &chase.options.symbol, &to_cancel).await {
                 if stop_twap_unknown_cancel(chase, &error) {
                     return Ok(());
                 }
@@ -1719,7 +1741,7 @@ impl ChaserBook {
         for id in chase.take_current() {
             if !self.known_closed(&chase, &id) {
                 let symbol = self.order_symbol(&chase, &id);
-                if let Err(error) = self.cancel_one(&symbol, &id).await
+                if let Err(error) = self.cancel_one(&chase, &symbol, &id).await
                     && self.cancel_failed(&chase, &symbol, std::slice::from_ref(&id), &error)
                 {
                     chase.note_order_may_be_open();
@@ -1777,7 +1799,7 @@ impl ChaserBook {
                 }
                 break;
             }
-            let error = match self.cancel_one(&symbol, id).await {
+            let error = match self.cancel_one(chase, &symbol, id).await {
                 Ok(_) => {
                     if retrying {
                         ended = self.tell_retried_end(chase, &symbol, id, None).await;

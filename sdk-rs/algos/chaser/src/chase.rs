@@ -180,6 +180,7 @@ pub struct Chase {
     pub scope: Scope,
     /// The change watcher and timers, disposed first by cleanup.
     pub watch_scope: Scope,
+    pub(crate) cleanup_port: RefCell<Option<std::rc::Rc<dyn safe_cex_algos::AccountPort>>>,
     /// Notes finished orders until the completion is out, past the supervisor's scope.
     pub end_watch: Scope,
     /// Wakes the supervisor: a change arrived or the chase stopped.
@@ -235,6 +236,7 @@ impl Chase {
             target_position_contracts,
             scope,
             watch_scope,
+            cleanup_port: RefCell::new(None),
             end_watch,
             wake: Notify::new(),
             dirty: Cell::new(Dirty::default()),

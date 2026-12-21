@@ -689,7 +689,11 @@ impl AccountHandle {
                     }),
                 });
             }
-            Ok(HostInput::Command { command, .. }) => Control::Command { client, command },
+            Ok(HostInput::Command { command, .. }) => Control::Command {
+                client,
+                command,
+                fence: None,
+            },
             Ok(HostInput::PollScaleChanged { scale, ceiling_ms }) => Control::PollScaleChanged {
                 client,
                 scale,
@@ -742,8 +746,22 @@ impl AccountHandle {
     /// A typed engine command from an in-process client (algos). `false` when
     /// the account's queue is full or it stopped: the command was not sent.
     pub fn command(&self, client: u64, command: Command) -> bool {
+        self.command_with_fence(client, command, None)
+    }
+
+    /// Keep the caller's send authority through queueing and native write release.
+    pub fn command_with_fence(
+        &self,
+        client: u64,
+        command: Command,
+        fence: Option<CommandFence>,
+    ) -> bool {
         self.commands
-            .try_send(Control::Command { client, command })
+            .try_send(Control::Command {
+                client,
+                command,
+                fence,
+            })
             .is_ok()
     }
 
@@ -809,6 +827,8 @@ impl Outgoing {
     }
 }
 
+pub type CommandFence = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
+
 enum Control {
     FlushStore(oneshot::Sender<()>),
     Join {
@@ -821,6 +841,7 @@ enum Control {
     Command {
         client: u64,
         command: Command,
+        fence: Option<CommandFence>,
     },
     NetworkRestored,
     PollScaleChanged {
@@ -1051,8 +1072,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             if unstarted && self.host.address_setup_settled() {
                 unstarted = false;
                 self.host.turn(|host| host.engine.start((host.clock)()));
-                for (client, command) in held_commands.drain(..) {
-                    self.command(client, command);
+                for (client, command, fence) in held_commands.drain(..) {
+                    self.command(client, command, fence);
                 }
                 self.execute();
             }
@@ -1062,10 +1083,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     Some(Control::Join { client, outgoing, cancel, account_auth, ready }) => {
                         let _ = ready.send(self.join(client, outgoing, cancel, account_auth));
                     }
-                    Some(Control::Command { client, command }) if unstarted => {
-                        held_commands.push((client, command));
+                    Some(Control::Command { client, command, fence }) if unstarted => {
+                        held_commands.push((client, command, fence));
                     }
-                    Some(Control::Command { client, command }) => self.command(client, command),
+                    Some(Control::Command { client, command, fence }) => self.command(client, command, fence),
                     Some(Control::NetworkRestored) => {
                         self.host.turn(|host| {
                             let now = (host.clock)();
@@ -1185,6 +1206,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         for notice in notices {
             match notice {
                 Notice::CommandDone { command, result } => {
+                    self.host.command_fences.remove(&command);
                     let pending = self.pending.remove(&command);
                     if let Some(pending) = &pending
                         && let Some(symbols) = &pending.own
@@ -1221,6 +1243,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     }
                 }
                 Notice::CommandFailed { command, error } => {
+                    self.host.command_fences.remove(&command);
                     let pending = self.pending.remove(&command);
                     if let Some(pending) = &pending
                         && pending.own.is_some()
@@ -1482,6 +1505,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             // A released command may have reached the venue, even when the
             // fatal callback's output was withheld. Settle every owned waiter
             // once without fabricating a NotSent result or a new engine turn.
+            self.host.command_fences.clear();
             let pending: Vec<_> = self.pending.drain().map(|(_, pending)| pending).collect();
             for pending in pending {
                 if let Some(client) = pending.client {
@@ -1926,7 +1950,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             .turn(|host| host.engine.handle((host.clock)(), Event::Command(command)));
     }
 
-    fn command(&mut self, client: u64, mut command: Command) {
+    fn command(&mut self, client: u64, mut command: Command, fence: Option<CommandFence>) {
         if let Some(error) = self.host.terminal.clone() {
             if let Some(command) = command_id(&mut command) {
                 let text = encode_notice(ServerNotice::Done {
@@ -2039,8 +2063,24 @@ impl<V: Venue, T: Transport> Account<V, T> {
             );
             return;
         };
+        if let Some(check) = &fence
+            && let Err(message) = check()
+        {
+            let error = VenueError::new(message).outcome(safe_cex_engine::error::Outcome::NotSent);
+            let text = encode_notice(ServerNotice::Done {
+                command: original,
+                result: None,
+                error: Some(error.legacy_text().into()),
+                detail: Some(&error),
+            });
+            self.send(client, Outgoing::Text(self.bounded_done(original, text)));
+            return;
+        }
         self.next_command = internal;
         *id = internal;
+        if let Some(fence) = fence {
+            self.host.command_fences.insert(internal, fence);
+        }
         let own = self.own_symbols(&command);
         let legs = match &command {
             Command::PlaceOrders { orders, .. } => orders
@@ -2599,7 +2639,7 @@ async fn connection(
                         Ok(input) => {
                             let control = match input {
                                 HostInput::PublicFeedUpdate(_) => unreachable!("provider controls are rejected before command dispatch"),
-                                HostInput::Command { command, .. } => Control::Command { client, command },
+                                HostInput::Command { command, .. } => Control::Command { client, command, fence: None },
                                 HostInput::PollScaleChanged { scale, ceiling_ms } => {
                                     Control::PollScaleChanged { client, scale, ceiling_ms }
                                 }

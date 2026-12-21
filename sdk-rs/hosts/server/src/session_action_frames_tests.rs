@@ -1787,6 +1787,81 @@ async fn break_even_expiry(during_placement: bool, confirmed: bool) {
 }
 
 #[tokio::test]
+async fn typed_exec_expiry_fences_the_next_native_cancel_batch() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                paced_cancel_orders: 11,
+                ..Default::default()
+            };
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
+            let ids = (0..11)
+                .map(|index| format!("paced-order-{index}"))
+                .collect::<Vec<_>>();
+            j6b_raw_action(
+                &mut session,
+                json!({"kind":"algo","op":"exec","data":{
+                    "command":format!("cancel {}", ids.join(",")), "symbol":"BTCUSDT"
+                }}),
+                8_000,
+            )
+            .await;
+            let receipt = action_frame(&mut sent, "order.actionOutcome").await;
+            assert_eq!(receipt["d"]["outcome"], "unknown", "{receipt}");
+            let intent = receipt["d"]["intentId"].as_str().unwrap();
+            let (id, events) = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(write) = tape.waiting.lock().unwrap().pop() {
+                        break write;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("first batch must go to the exchange before expiry");
+            let first = native_request_rows(&tape, "cancel");
+            assert_eq!(first.len(), 10, "{first:?}");
+            let confirmed: Vec<_> = first
+                .iter()
+                .map(|row| {
+                    json!({
+                        "orderId":row["orderId"], "symbol":row["symbol"]
+                    })
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            answer(
+                &events,
+                id,
+                json!({"retCode":0,"result":{"list":confirmed},"retExtInfo":{
+                    "list":vec![json!({"code":0,"msg":"OK"}); 10]
+                }})
+                .to_string(),
+            );
+            let result = exec_review_result(&mut sent, intent).await;
+            let message = result["error"].as_str().unwrap();
+            assert_eq!(result["success"], false, "{result}");
+            assert!(
+                message.contains("Cancellation acknowledged for orders"),
+                "{result}"
+            );
+            for row in &first {
+                assert!(
+                    message.contains(row["orderId"].as_str().unwrap()),
+                    "{result}"
+                );
+            }
+            assert_eq!(tape.writes.lock().unwrap().as_slice(), ["cancel"]);
+            session.close();
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn exec_review_f2_keeps_factory_identity_across_legacy_and_overlapping_typed_calls() {
     tokio::task::LocalSet::new().run_until(async {
         for prior_legacy in [true, false] {
