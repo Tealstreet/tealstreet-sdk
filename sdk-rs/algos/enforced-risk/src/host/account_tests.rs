@@ -1246,11 +1246,24 @@ fn a_read_answered_on_a_call_for_an_unknown_market_still_settles() {
     settles_ownership_on_the_hosts_read(Between::AnswerOnAnUnknownMarket);
 }
 
+#[test]
+fn a_successful_read_of_no_stored_record_still_settles() {
+    settles_ownership_on_the_hosts_read(Between::NoStoredRecord);
+}
+
+#[test]
+fn a_read_another_engine_ran_settles_this_one_too() {
+    settles_ownership_on_the_hosts_read(Between::AnotherEnginesRead);
+}
+
 #[derive(PartialEq)]
 enum Between {
     Nothing,
     AnotherPlan,
     AnswerOnAnUnknownMarket,
+    NoStoredRecord,
+    /// The web's reader is one per page: a read begun for another account settles this one.
+    AnotherEnginesRead,
 }
 
 /// The Bitunix Full slot: 201's owner is unknown, the record names an old trigger at 59,800,
@@ -1283,8 +1296,10 @@ fn settles_ownership_on_the_hosts_read(between: Between) {
         plan.policy.owned = owned;
         (whole_stop_id, ownership_read_due)
     };
-    let (_, due) = plan_with(&mut session, &mut plan, &held);
-    let read = due.expect("201's owner is due a read");
+    if between != Between::AnotherEnginesRead {
+        let (_, due) = plan_with(&mut session, &mut plan, &held);
+        assert!(due, "201's owner is due a read");
+    }
     if between == Between::AnotherPlan {
         plan.now = NOW + 500.0;
         plan_with(&mut session, &mut plan, &held);
@@ -1293,9 +1308,9 @@ fn settles_ownership_on_the_hosts_read(between: Between) {
     // the host's read, begun at NOW, returned the same record
     plan.now = NOW + 1_000.0;
     plan.ownership_read = Some(OwnershipReadAnswer {
-        read,
         started_at: NOW,
-        record: Some(plan.policy.owned.clone()),
+        record: (between != Between::NoStoredRecord).then(|| plan.policy.owned.clone()),
+        failed: false,
     });
     if between == Between::AnswerOnAnUnknownMarket {
         let mut elsewhere = plan.clone();
@@ -1333,7 +1348,7 @@ fn whole_and_read(
     session: &mut RiskSession,
     held: &AlgoStore,
     plan: &AutoStopRequest,
-) -> (Option<String>, Option<u64>) {
+) -> (Option<String>, bool) {
     let AutoStopAnswer::Plan {
         whole_stop_id,
         ownership_read_due,
@@ -1358,36 +1373,14 @@ fn an_older_server_record_never_overrides_the_settings_record() {
     let mut session = RiskSession::default();
     let mut plan = auto_stop(policy);
     let (whole, due) = whole_and_read(&mut session, &held, &plan);
-    assert_eq!(whole, None, "the trader took 202 back");
+    assert_eq!((whole, due), (None, true), "the trader took 202 back");
 
     // a read begun before the trader took it back answers with the older record
     plan.now = NOW + 1_000.0;
     plan.ownership_read = Some(OwnershipReadAnswer {
-        read: due.expect("a read is due"),
         started_at: NOW - 20_000.0,
         record: Some(taken),
-    });
-    let (whole, _) = whole_and_read(&mut session, &held, &plan);
-    assert_eq!(whole, None, "202 stays the trader's");
-}
-
-#[test]
-fn a_read_answers_only_the_session_that_asked_for_it() {
-    let held = a_full_slot_the_trader_holds();
-    let mut policy = enforced(true);
-    policy.owned = json!({ "fresh": true });
-    let mut plan = auto_stop(policy);
-    let (_, earlier) = whole_and_read(&mut RiskSession::default(), &held, &plan);
-
-    // a new session (the engine was replaced) gets the old session's answer naming 202 its own
-    let mut session = RiskSession::default();
-    let (whole, _) = whole_and_read(&mut session, &held, &plan);
-    assert_eq!(whole, None);
-    plan.now = NOW + 1_000.0;
-    plan.ownership_read = Some(OwnershipReadAnswer {
-        read: earlier.expect("a read is due"),
-        started_at: NOW,
-        record: Some(json!({ "fresh": true, "ids": { "main": { "202": NOW - 1_000.0 } } })),
+        failed: false,
     });
     let (whole, _) = whole_and_read(&mut session, &held, &plan);
     assert_eq!(whole, None, "202 stays the trader's");

@@ -6,7 +6,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::model as engine;
@@ -97,25 +96,22 @@ impl PolicyRecord {
 #[derive(Default)]
 pub struct RiskSession {
     state: Option<AutoStopState>,
-    /// The ownership read the session last asked the host for, under the token the host's
-    /// answer must carry, until the host answers it.
-    read: Option<(u64, OwnershipRead)>,
+    /// Whether the session asked for a read of the server's record no answer has met yet.
+    read_due: bool,
 }
 
-/// Each read's token, unique in this process so an answer reaches only the read it answers.
-static NEXT_OWNERSHIP_READ: AtomicU64 = AtomicU64::new(1);
-
-/// The host's answer to the ownership read an answer asked for (`ownershipReadDue`): when its
-/// read of the server's record began, and the record it read (`None` when the read failed).
+/// A read of the server's ownership record the host completed: when it began, and the record it
+/// read (absent when none is stored) unless it failed. The web runs one reader for the page, so
+/// any read the host ran after this engine was created answers it, whichever engine asked.
 /// `policy.owned` stays the settings' record, as the web's reader merges into page memory.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnershipReadAnswer {
-    /// The token of the read answered (`ownershipReadDue`).
-    pub read: u64,
     pub started_at: f64,
     #[serde(default)]
     pub record: Option<Value>,
+    #[serde(default)]
+    pub failed: bool,
 }
 
 impl RiskSession {
@@ -137,32 +133,25 @@ impl RiskSession {
         state.set_auto_stop_excluded(&policy.excluded);
         // the answer carries the whole record
         state.take_owned_changes();
-        if let Some(read) = state.take_ownership_reads().pop() {
-            self.read = Some((NEXT_OWNERSHIP_READ.fetch_add(1, Ordering::Relaxed), read));
-        }
-        if let Some(answer) = answered
-            && self.read.is_some_and(|(token, _)| token == answer.read)
-            && let Some((_, read)) = self.read.take()
-        {
+        self.read_due |= !state.take_ownership_reads().is_empty();
+        if let Some(answer) = answered {
             let read = OwnershipRead {
+                generation: state.ownership_read_generation(),
                 started_at: answer.started_at,
-                ..read
             };
-            state.fold_server_record(read, answer.record.as_ref());
+            let record = answer.record.clone().unwrap_or(Value::Null);
+            state.fold_server_record(read, (!answer.failed).then_some(&record));
+            self.read_due = false;
         }
         state
     }
 
-    /// The token of the ownership read the session waits on, if the host has not answered it.
-    fn read_due(&mut self) -> Option<u64> {
-        if let Some(read) = self
-            .state
-            .as_mut()
-            .and_then(|s| s.take_ownership_reads().pop())
-        {
-            self.read = Some((NEXT_OWNERSHIP_READ.fetch_add(1, Ordering::Relaxed), read));
+    /// Whether the session waits on a read of the server's record.
+    fn read_due(&mut self) -> bool {
+        if let Some(state) = self.state.as_mut() {
+            self.read_due |= !state.take_ownership_reads().is_empty();
         }
-        self.read.map(|(token, _)| token)
+        self.read_due
     }
 }
 
@@ -298,9 +287,9 @@ pub enum AutoStopAnswer {
         frozen: Value,
         /// The ownership record after this plan (`trade.enforcedRiskAutoStopOwned`).
         owned: Value,
-        /// The token of the server read of the ownership record due: answer it with
-        /// `ownershipRead` on a later call.
-        ownership_read_due: Option<u64>,
+        /// A read of the server's ownership record is due: answer it with `ownershipRead` on a
+        /// later call.
+        ownership_read_due: bool,
     },
 }
 

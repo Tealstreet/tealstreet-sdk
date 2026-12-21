@@ -879,15 +879,16 @@ export type EnforcedRiskAutoStopRequest = {
   /** Read only. */
   reservations?: EnforcedRiskReservationsWire;
   inProgressOrders?: unknown[];
-  /** The answer to the read a plan asked for with `ownershipReadDue`. */
+  /** A read of the server's ownership record the host completed (`ownershipReadDue` asks for one). */
   ownershipRead?: EnforcedRiskOwnershipReadAnswer;
 };
 /**
- * The host's read of the server's `trade.enforcedRiskAutoStopOwned`: the token of the read it answers
- * (`ownershipReadDue`), when it began (epoch ms) and the record it read, absent when the read failed. `policy.owned`
- * stays the settings' record; the engine merges the read over it, and ignores an answer to any other read.
+ * A read of the server's `trade.enforcedRiskAutoStopOwned` the host completed: when it began (epoch ms), the record it
+ * read (absent when none is stored) and whether it failed. The web runs one reader for the page, so pass every read the
+ * host ran after this engine was created, whichever engine asked for it. `policy.owned` stays the settings' record;
+ * the engine merges the read over it.
  */
-export type EnforcedRiskOwnershipReadAnswer = { read: number; startedAt: number; record?: unknown };
+export type EnforcedRiskOwnershipReadAnswer = { startedAt: number; record?: unknown; failed?: boolean };
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }
   | { kind: 'none'; reason: EnforcedRiskAutoStopReason; minStopDistancePct?: number }
@@ -908,6 +909,6 @@ export type EnforcedRiskAutoStopAnswer =
      * before the next plan. The engine keeps the rest of Auto SL's memory between calls itself.
      */
     owned: unknown;
-    /** The token of a server read of the ownership record now due: answer it with `ownershipRead` on a later call. */
-    ownershipReadDue: number | null;
+    /** A read of the server's ownership record is due: pass it as `ownershipRead` on a later call. */
+    ownershipReadDue: boolean;
   };

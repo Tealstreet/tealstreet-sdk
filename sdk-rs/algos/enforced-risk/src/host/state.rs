@@ -1204,6 +1204,11 @@ impl AutoStopState {
         });
     }
 
+    /// The generation a read begun now belongs to; an answer from an older one is ignored.
+    pub fn ownership_read_generation(&self) -> u64 {
+        self.read_generation
+    }
+
     /// The answer to a queued read: the stored record, or `None` when it failed.
     pub fn fold_server_record(&mut self, read: OwnershipRead, stored: Option<&Value>) {
         if read.generation != self.read_generation {
