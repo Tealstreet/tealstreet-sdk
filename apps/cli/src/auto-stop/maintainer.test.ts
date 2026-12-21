@@ -1758,13 +1758,24 @@ describe('Auto SL failed follow-up behind a landed write (review of #4355 at f7d
     frozenCounter++;
     landRead();
     holdReads = true;
+    // the follow-up, if it goes at all, fails in transport
+    persistFrozen = async (change, base) => {
+      persisted.push(change);
+      persistedBases.push(base);
+      throw new Error('socket closed');
+    };
     writes[0].resolve(answer);
     await vi.advanceTimersByTimeAsync(0);
-    // the follow-up, if it went at all, fails in transport
-    writes[1]?.reject(new Error('socket closed'));
-    await vi.advanceTimersByTimeAsync(0);
     persistFrozen = persistOnServer;
-    holdReads = false;
+    // an opening admitted now prices on the installed read (counter 2, 250), not the superseded follow-up
+    await driver.tightenThenAdmit({
+      exchange: venue.exchange,
+      account: 'main',
+      inputOf: () => ({ order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {}, held: 0 }) as never,
+      apply: (result) => result,
+    });
+    expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+    // before any newer read lands, the installed one (counter 2, 250) already decides
     venue.change();
     await run(4_000);
     await driver.idle();
