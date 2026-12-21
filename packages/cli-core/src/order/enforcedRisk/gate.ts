@@ -556,7 +556,7 @@ export const admitCliOpeningOrders = (
         if (own && own.outcome === 'accepted') settle(slot, { ids: own.orderIds }, false);
         // a failure that still placed part of the order (an entry beside a refused leg) keeps what it placed
         else if (own) settle(slot, { error: partError(own) }, false);
-        // a native batch that failed: each order by its own entry, where the journal tells them apart
+        // a native batch that failed: each order by the entry carrying its own client id
         else if (batch && outcome.error !== undefined)
           settleBatchFailure(slot, outcome.error, batchEntryOutcomes(outcome.error, sentOrders)?.[index]);
         else settle(slot, outcome, batch, batch ? idOfOrder(outcome.ids, orders.length, index) : outcome.ids);
@@ -616,20 +616,30 @@ interface BatchEntryOutcome {
 }
 
 /**
- * A failed batch's entry outcomes, per order. Only where every order carries attached legs (so each plans at least
- * one entry element) and the journal holds exactly as many entry elements as orders: then each order has one, in
- * batch order. A bare order plans none and a split one several, so otherwise none can be told apart.
+ * A failed batch's entry outcomes, per order: an order's is the one entry element carrying its own client order id. A
+ * venue may plan a batch out of input order (Binance USD-M places regular orders before algo ones), so position and
+ * count prove nothing; an order with no id, or none or several matching, is told apart from none.
  */
-const batchEntryOutcomes = (error: unknown, orders: readonly PlaceOrderOpts[]): BatchEntryOutcome[] | undefined => {
+const batchEntryOutcomes = (
+  error: unknown,
+  orders: readonly PlaceOrderOpts[],
+): (BatchEntryOutcome | undefined)[] | undefined => {
   const elements = (error as { elements?: unknown } | null)?.elements;
   if (!Array.isArray(elements)) return undefined;
-  if (!orders.every((order) => order.stopLoss !== undefined || order.takeProfit !== undefined)) return undefined;
-  const entries = (elements as PlacementElement[]).filter((element) => element?.role === 'entry');
-  if (entries.length !== orders.length) return undefined;
-  return entries.map((entry) => {
-    const placed = placedEntryIds({ elements: [entry] });
+  const entries = (elements as (PlacementElement & { clientOrderId?: unknown })[]).filter(
+    (element) => element?.role === 'entry',
+  );
+  return orders.map((order) => {
+    const id = order.clientOrderId;
+    if (!id || orders.filter((other) => other.clientOrderId === id).length !== 1) return undefined;
+    const own = entries.filter((entry) => entry.clientOrderId === id);
+    if (own.length !== 1) return undefined;
+    const [entry] = own;
     const ids = Array.isArray(entry.orderIds) ? entry.orderIds : [];
-    return { placed, unsent: (entry.status === 'notSent' || entry.status === 'rejected') && ids.length === 0 };
+    return {
+      placed: placedEntryIds({ elements: [entry] }),
+      unsent: (entry.status === 'notSent' || entry.status === 'rejected') && ids.length === 0,
+    };
   });
 };
 

@@ -439,78 +439,76 @@ describe('settlement releases a reservation only on evidence', () => {
     expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['entry-1']);
   });
 
-  // review of #4355 at 19d7d6a2 and eac8974b: a failed batch's journal names entries of every order in it
-  it('binds each order of a failed batch only to its own entry, and none it cannot tell apart', async () => {
-    // every order carries its stop, so each plans one entry element
+  // review of #4355 at 19d7d6a2, eac8974b and 3d0e823c: a failed batch's journal names entries of every order in it
+  it('binds each order of a failed batch only to the entry carrying its own client id', async () => {
     admit = admitting(0.5, { stopLoss: 59_000 });
     const failingWith = (elements: unknown[]) =>
       vi.fn(async () => {
         throw Object.assign(new Error('stop leg failed'), { outcome: 'unknown', elements });
       });
-    const answeredBy = async (elements: unknown[]) => {
+    const answeredBy = async (elements: unknown[], ids: (string | undefined)[] = ['a', 'b']) => {
       calls = [];
       const exchange = { ...exchangeWith(), placeOrders: failingWith(elements) } as ExchangeLike;
-      const rungs = [prepareCliOrder(exchange, marketBuy(1)), prepareCliOrder(exchange, marketBuy(1))];
+      const rungs = ids.map((clientOrderId) =>
+        prepareCliOrder(exchange, marketBuy(1, clientOrderId ? { clientOrderId } : {})),
+      );
       await expect(exchange.placeOrders!(rungs)).rejects.toThrow('stop leg failed');
       return calls
         .filter((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op === 'acknowledgeSend')
         .map((c) => (c.input.op as { ack: { venueOrderIds?: string[] } }).ack.venueOrderIds);
     };
-    // one entry element per order, in batch order: each order's own
+    const released = () =>
+      calls.filter((c) => c.op === 'reservationOp').map((c) => (c.input.op as { op: string }).op).includes('releaseNotSent');
+    // each order's own entry, by its client id
     expect(
       await answeredBy([
-        { role: 'entry', status: 'placed', orderIds: ['entry-a'] },
+        { role: 'entry', clientOrderId: 'a', status: 'placed', orderIds: ['entry-a'] },
         { role: 'stopLoss', status: 'placed', orderIds: ['stop-a'] },
-        { role: 'entry', status: 'placed', orderIds: ['entry-b'] },
+        { role: 'entry', clientOrderId: 'b', status: 'placed', orderIds: ['entry-b'] },
         { role: 'stopLoss', status: 'rejected' },
       ]),
     ).toEqual([['entry-a'], ['entry-b']]);
-    // a bare order plans no entry element: counts that match by chance bind nothing
-    const bare = (input: Inputs): CliAdmitOutcome =>
-      (input.order as { amount: number }).amount === 2
-        ? admitting(2)(input)
-        : admitting(0.5, { stopLoss: 59_000 })(input);
-    admit = bare;
-    calls = [];
-    const mixed = {
-      ...exchangeWith(),
-      placeOrders: failingWith([
-        { role: 'entry', status: 'placed', orderIds: ['lot-1'] },
+    // a venue that planned the batch out of input order: the live entry stays with its own order
+    expect(
+      await answeredBy([
+        { role: 'entry', clientOrderId: 'b', status: 'placed', orderIds: ['entry-b'] },
+        { role: 'entry', clientOrderId: 'a', status: 'rejected' },
+      ]),
+    ).toEqual([['entry-b']]);
+    expect(released()).toBe(true);
+    // the same journal without client ids proves nothing: nothing is bound and nothing released
+    expect(
+      await answeredBy([
+        { role: 'entry', status: 'placed', orderIds: ['entry-b'] },
         { role: 'entry', status: 'rejected' },
       ]),
-    } as ExchangeLike;
-    // the placement is read after preparing: the first reservation installs the wrapper
-    const mixedOrders = [prepareCliOrder(mixed, marketBuy(2)), prepareCliOrder(mixed, marketBuy(1))];
-    await expect(mixed.placeOrders!(mixedOrders)).rejects.toThrow('stop leg failed');
-    expect(calls.filter((c) => c.op === 'reservationOp').map((c) => (c.input.op as { op: string }).op)).not.toContain(
-      'releaseNotSent',
-    );
-    admit = admitting(0.5, { stopLoss: 59_000 });
-    // a journal that does not name one entry per order binds none
-    expect(await answeredBy([{ role: 'entry', status: 'placed', orderIds: ['entry-a'] }])).toEqual([
-      undefined,
-      undefined,
-    ]);
-    // review of 760cf0bb: an order whose entry surely never went releases its reservation
-    await answeredBy([
-      { role: 'entry', status: 'placed', orderIds: ['entry-a'] },
-      { role: 'stopLoss', status: 'unknown' },
-      { role: 'entry', status: 'notSent' },
-    ]);
-    expect(calls.filter((c) => c.op === 'reservationOp').map((c) => (c.input.op as { op: string }).op)).toContain(
-      'releaseNotSent',
-    );
+    ).toEqual([undefined, undefined]);
+    expect(released()).toBe(false);
+    // orders sent without client ids bind none either, however the counts line up
+    expect(
+      await answeredBy(
+        [
+          { role: 'entry', clientOrderId: 'x', status: 'placed', orderIds: ['entry-a'] },
+          { role: 'entry', clientOrderId: 'y', status: 'notSent' },
+        ],
+        [undefined, undefined],
+      ),
+    ).toEqual([undefined, undefined]);
+    expect(released()).toBe(false);
 
     // and a script's native batch settles the same way
     calls = [];
-    const admission = admitCliOpeningOrders(exchangeWith(), [marketBuy(1), marketBuy(1)])!;
+    const admission = admitCliOpeningOrders(exchangeWith(), [
+      marketBuy(1, { clientOrderId: 'a' }),
+      marketBuy(1, { clientOrderId: 'b' }),
+    ])!;
     admission.reserve()({
       error: Object.assign(new Error('stop leg failed'), {
         outcome: 'unknown',
         elements: [
-          { role: 'entry', status: 'placed', orderIds: ['entry-a'] },
+          { role: 'entry', clientOrderId: 'a', status: 'placed', orderIds: ['entry-a'] },
           { role: 'stopLoss', status: 'unknown' },
-          { role: 'entry', status: 'notSent' },
+          { role: 'entry', clientOrderId: 'b', status: 'notSent' },
         ],
       }),
     });

@@ -316,7 +316,8 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   the unsplit order. Without `autoStop` (one-shot commands) every opening is admitted synchronously.
 - Auto SL ownership (TEAL-645, as web's settle): an admission whose order carries Auto SL's own stop returns
   `autoStopLeg`; its answer (ids, a journal's placed entry legs, or none; a batch's only where it answered exactly
-  one id per order, in order) goes to `autoStop.noteOwnEntry`, which
+  one id per order, in order; a failed batch's only by the entry element carrying the order's own client id, since a
+  venue may plan a batch out of input order) goes to `autoStop.noteOwnEntry`, which
   records the entries and the leg in the maintainer and sends the record. The crate sends an add bare where the
   side's Full stop covers it and refuses one over the trader's Full stop farther out, or any resting or triggered
   add over the trader's HyroTrader slot (its entry stop takes that slot on fill).

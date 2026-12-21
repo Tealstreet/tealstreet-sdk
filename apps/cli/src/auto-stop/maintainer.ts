@@ -587,7 +587,10 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       for (const [symbol, sides] of Object.entries(symbols as Record<string, Record<string, unknown>>)) {
         for (const [side, record] of Object.entries(sides)) {
           const key = frozenKey(account, symbol, side);
-          const existing = frozenChanges.get(key);
+          // a change out on the wire that the run's read already decides was not under the record the run started from
+          const pending = frozenChanges.get(key);
+          const existing =
+            pending && pending.ackedUntilSeq === undefined && superseded(pending, beforeRevision) ? undefined : pending;
           // an unsent change to the side keeps what the side held before it; one out on the wire will have written
           // its own record by the time this one lands
           const changedFrom =
@@ -713,7 +716,14 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         // however recent its number, may show another device's later write that nothing has checked a change against
         else if (typeof outcome.frozenRevision === 'number' && readAfter !== undefined)
           lastFrozenWrite = { seq: readAfter - 1, frozenRevision: outcome.frozenRevision };
+        // taken, but its counter unread: nothing builds on it until the read after it is installed
+        else frozenReadBarrier = readAfter;
       }
+      // the counter a taken write left; unread, its base: any read past that shows this write or a later one
+      const landedAt = (change: FrozenSideChange) =>
+        typeof outcome === 'object' && typeof outcome.frozenRevision === 'number'
+          ? outcome.frozenRevision
+          : change.sentBase;
       const conflicted = new Set(
         typeof outcome === 'object' ? outcome.conflicts.map(([a, sym, side]) => frozenKey(a, sym, side)) : [],
       );
@@ -728,7 +738,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
             frozenChanges.set(
               key,
               landed
-                ? { ...rest, overRevision: typeof outcome === 'object' ? outcome.frozenRevision : undefined }
+                ? { ...rest, overRevision: landedAt(change) }
                 : {
                     ...rest,
                     changedFrom: change.changedFrom,
@@ -744,7 +754,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         else if (outcome === 'refused' || conflicted.has(key)) frozenChanges.delete(key);
         else {
           change.ackedUntilSeq = readAfter;
-          if (typeof outcome === 'object') change.landedRevision = outcome.frozenRevision;
+          change.landedRevision = landedAt(change);
         }
       }
     };
