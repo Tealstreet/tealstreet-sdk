@@ -7,6 +7,47 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-21 — #4421 remeasures every module after merging master `c73be7fa`
+
+`2f878eb` and `ce259d6` ask Auto SL ownership of the stop the core prices and keep a host
+row's stop scope, and `e6fcf8c` merges master `c73be7fa` (TEAL-959's Full slot ownership among
+it). Run [50772625108](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50772625108)
+measured the sealed merge ref `61e90c4fb71b2a0648baf40aac8f2610f2da7cf1`: each family in its
+`Rust / wasm family (<family>)` job, the combined package in `Rust / replay combined consumers`
+(job 156680266576). `update-wasm-caps.mjs` applied Rule 17.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20767618 | 20770816 | 20777984 |
+| apexomni | 2996631 | 2984960 | 3007488 |
+| asterdex | 3237667 | 3225600 | 3248128 |
+| backpack | 3061582 | 3050496 | 3072000 |
+| binance | 3400639 | 3388416 | 3410944 |
+| bingx | 3256937 | 3244032 | 3267584 |
+| bitget | 3854448 | 3852288 | 3865600 |
+| bitrue | 2831569 | 2819072 | 2842624 |
+| bitunix | 2995340 | 2982912 | 3006464 |
+| blofin | 3075149 | 3062784 | 3086336 |
+| bybit | 3611556 | 3599360 | 3621888 |
+| coinbase | 3264707 | 3254272 | 3275776 |
+| cryptocom | 2731619 | 2719744 | 2742272 |
+| derive | 2846953 | 2834432 | 2857984 |
+| grvt | 3056841 | 3045376 | 3067904 |
+| hyperliquid | 3307098 | 3295232 | 3317760 |
+| kraken | 3213969 | 3202048 | 3224576 |
+| kucoin | 2802109 | 2789376 | 2812928 |
+| kucoinspot | 3766003 | 3762176 | 3776512 |
+| lighter | 3218490 | 3207168 | 3229696 |
+| mexc | 2880592 | 2868224 | 2891776 |
+| okx | 3062178 | 3049472 | 3073024 |
+| orderly | 2686753 | 2674688 | 2697216 |
+| paradex | 3206421 | 3194880 | 3217408 |
+| phemex | 3097517 | 3085312 | 3107840 |
+| polymarket | 2572018 | 2560000 | 2582528 |
+| txflow | 3077312 | 3065856 | 3088384 |
+| weex | 2932429 | 2920448 | 2942976 |
+| woo | 4035396 | 4031488 | 4045824 |
+
 ## 2026-12-21 — #4421 remeasures every module after the host-row merge
 
 `d6c00c8` through `357f239` merge the host's in-progress rows as the web's open-order list
