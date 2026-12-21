@@ -224,8 +224,12 @@ engine classification, reconciliation fences, custody and signing remain intact.
 After-failure dispatch follows the legacy TS envelope/message rules: normal
 batches stop on a non-success row message; TP/SL children and normal/TP-SL
 cancels continue after definite row refusals under envelope `0`. Trigger row
-failures and failing envelopes stop. `WritePlan::record` only reports outcomes;
-it neither validates payloads nor grants or refuses dispatch.
+failures and failing envelopes stop. A TP/SL row refused under envelope `0` (code
+`102014`, `tpslId:"0"`) still lets the rest go, then fails the command with BloFin's
+reason instead of an empty success (TEAL-954). A refused put-back whose held leg BloFin
+already cancelled also names that leg as gone and marks the error unprotected.
+`WritePlan::record` only reports outcomes; it neither validates payloads nor grants or
+refuses dispatch.
 
 PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08; Sam to verify,
 doc #3355). The shared engine halts further writes for the action after a genuine

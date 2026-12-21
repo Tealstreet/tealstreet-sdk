@@ -257,6 +257,11 @@ struct Owed {
     sibling_put_backs: Vec<(String, String)>,
     /// A refused cancel row whose put-back was dropped: the order still rests (TEAL-892).
     put_back_skipped: Option<String>,
+    /// TP/SL rows BloFin refused under envelope 0: the rest still go, then the command
+    /// fails with them rather than ending as an empty success (TEAL-954).
+    tpsl_refused: Option<String>,
+    /// One of them was a put-back whose held leg BloFin had already cancelled.
+    tpsl_unprotected: bool,
 }
 /// A journal row the account can name: a placement by its symbol (from its caller identity),
 /// or a cancel by its reason. Other rows (an amend, a setting) have their own fallbacks.
@@ -3717,8 +3722,18 @@ impl Blofin {
             let error = VenueError::new(format!("{refused} Check Open Orders."));
             return self.end(cx, active, current, error);
         }
-        if let Some(words) = active.job.owed.put_back_skipped.take() {
-            let error = VenueError::new(words).partial_ids(&active.job.ids);
+        let skipped = active.job.owed.put_back_skipped.take();
+        let refused = active.job.owed.tpsl_refused.take();
+        if let Some(words) = skipped
+            .into_iter()
+            .chain(refused)
+            .reduce(|a, b| format!("{a}; {b}"))
+        {
+            let mut error = VenueError::new(words).partial_ids(&active.job.ids);
+            if active.job.owed.tpsl_unprotected {
+                error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
+                error.presents = true;
+            }
             return self.end(cx, active, current, error);
         }
         self.cleanup_job(cx, &active.job);
@@ -4466,6 +4481,47 @@ impl Blofin {
                     job.ids.push(id);
                 }
                 if !dispatch_failed {
+                    if *family == 1
+                        && refused
+                        && let Some(words) = error
+                    {
+                        // A refused put-back leaves each held leg it carried cancelled.
+                        let gone: Vec<String> = request
+                            .step
+                            .receipts
+                            .iter()
+                            .filter_map(|receipt| job.owed.put_backs.get(&receipt.identity))
+                            .flatten()
+                            .filter(|leg| {
+                                cx.store
+                                    .order(leg)
+                                    .is_none_or(|order| order.status == OrderStatus::Canceled)
+                            })
+                            .filter_map(|leg| {
+                                job.kept_protection
+                                    .iter()
+                                    .find(|kept| kept.order.id == *leg)
+                            })
+                            .map(|kept| {
+                                let order = &kept.order;
+                                safe_cex_engine::error::stop_gone_text(
+                                    &order.symbol,
+                                    order.side,
+                                    order.kind,
+                                    false,
+                                )
+                            })
+                            .collect();
+                        job.owed.tpsl_unprotected |= !gone.is_empty();
+                        let words = std::iter::once(words)
+                            .chain(gone)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        job.owed.tpsl_refused = Some(match job.owed.tpsl_refused.take() {
+                            Some(earlier) => format!("{earlier}; {words}"),
+                            None => words,
+                        });
+                    }
                     return Ok(());
                 }
                 let error = error.unwrap_or_else(|| {

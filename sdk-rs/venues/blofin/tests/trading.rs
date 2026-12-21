@@ -1342,6 +1342,103 @@ fn cancel_one_combined_leg_recreates_its_sibling_on(sources: &str, expected: &st
     assert_eq!(p["slOrderPrice"], "54900");
 }
 
+/// Envelope `0` around a refused TP/SL row (`102014`, `tpslId:"0"`), the shape of Codex's
+/// matrix on #4432; live refusals (2026-12-20) came as error envelopes. It fails with
+/// BloFin's reason, not as an empty success (TEAL-954).
+const REFUSED_TPSL_ROW: &str = r#"{"code":"0","msg":"success","data":[{"tpslId":"0","clientOrderId":"","code":"102014","msg":"Order size is below the minimum"}]}"#;
+
+fn assert_refused_tpsl_row(h: &Harness) -> &safe_cex_engine::VenueError {
+    assert!(
+        !h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. }))),
+        "a refused row must not end as a success: {:?}",
+        h.actions
+    );
+    let [error] = h.failures.as_slice() else {
+        panic!("expected one terminal failure: {:?}", h.failures);
+    };
+    assert!(
+        error.message.contains("Order size is below the minimum"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("102014"));
+    assert!(h.e.store().orders().iter().all(|o| o.id != "0"));
+    error
+}
+
+#[test]
+fn a_refused_tpsl_placement_row_fails_the_command() {
+    for single in [false, true] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        place(
+            &mut h,
+            r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":54000}]"#,
+        );
+        let request = h.take("order-tpsl");
+        let response = if single {
+            REFUSED_TPSL_ROW
+                .replace(r#""data":[{"#, r#""data":{"#)
+                .replace("}]}", "}}")
+        } else {
+            REFUSED_TPSL_ROW.to_owned()
+        };
+        h.respond(request, &response);
+        let error = assert_refused_tpsl_row(&h);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+        assert_eq!(error.protection, None);
+        assert!(
+            h.pending
+                .iter()
+                .all(|r| r.method == safe_cex_engine::Method::Get)
+        );
+    }
+}
+
+/// The put-back after an acknowledged cancel is refused the same way: the kept leg
+/// is gone, and the command says so instead of ending as an empty success.
+#[test]
+fn a_refused_put_back_row_after_an_acknowledged_cancel_fails_the_command() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"54900","state":"live"}]}"#);
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["91__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"102014","msg":"amend refused","data":null}"#,
+    );
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"91","code":"0","msg":null}]}"#,
+    );
+    resume_after(&mut h, 1000.0);
+    let request = h.take("order-tpsl");
+    h.respond(request, REFUSED_TPSL_ROW);
+    let error = assert_refused_tpsl_row(&h);
+    assert!(
+        error
+            .message
+            .contains("Your BTCUSDT long position has no stop"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        error.protection,
+        Some(safe_cex_engine::error::Protection::Unprotected)
+    );
+}
+
 #[test]
 fn normal_amend_preserves_brackets_before_fallback_children_exist() {
     let mut h = Harness::new();
