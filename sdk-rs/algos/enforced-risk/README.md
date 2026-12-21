@@ -23,8 +23,8 @@ farthest-bracket record as it holds it (`farthestBrackets`), the terms of stops 
 unsettled amend (`stopTerms`, matched by id and symbol), its in-progress order rows (`inProgressOrders`, merged as
 the web's open-order list merges them) and whether
 the order only opens (`opening`). A plan answer asks for a read of the stored ownership
-record (`ownershipReadDue`); the host answers it on a later call (`ownershipRead`, with the record it
-read), as the web's registered reader does. A protective stop is priced from its amend record and
+record (`ownershipReadDue`); the host answers it on a later call (`ownershipRead`, with the read's token
+and the record it read), as the web's registered reader does. A protective stop is priced from its amend record and
 the venue's own row, never the host's row, and protects nothing with neither (nor with only
 its record once the order list is complete); a row the venue lists twice counts once, a closed or cancelled row never
 holds a leg, and a candidate names no hedge leg; and

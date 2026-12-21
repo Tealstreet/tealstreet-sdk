@@ -883,10 +883,11 @@ export type EnforcedRiskAutoStopRequest = {
   ownershipRead?: EnforcedRiskOwnershipReadAnswer;
 };
 /**
- * The host's read of the server's `trade.enforcedRiskAutoStopOwned`: when it began (epoch ms) and the record it read,
- * absent when the read failed. `policy.owned` stays the settings' record; the engine merges the read over it.
+ * The host's read of the server's `trade.enforcedRiskAutoStopOwned`: the token of the read it answers
+ * (`ownershipReadDue`), when it began (epoch ms) and the record it read, absent when the read failed. `policy.owned`
+ * stays the settings' record; the engine merges the read over it, and ignores an answer to any other read.
  */
-export type EnforcedRiskOwnershipReadAnswer = { startedAt: number; record?: unknown };
+export type EnforcedRiskOwnershipReadAnswer = { read: number; startedAt: number; record?: unknown };
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }
   | { kind: 'none'; reason: EnforcedRiskAutoStopReason; minStopDistancePct?: number }
@@ -907,6 +908,6 @@ export type EnforcedRiskAutoStopAnswer =
      * before the next plan. The engine keeps the rest of Auto SL's memory between calls itself.
      */
     owned: unknown;
-    /** Read the stored ownership record now, and pass the read as `ownershipRead` on the next call. */
-    ownershipReadDue: boolean;
+    /** The token of a server read of the ownership record now due: answer it with `ownershipRead` on a later call. */
+    ownershipReadDue: number | null;
   };

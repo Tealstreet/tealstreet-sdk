@@ -1233,15 +1233,29 @@ fn a_stop_the_host_shows_open_is_priced_from_its_venue_row_while_that_row_reads_
 
 #[test]
 fn a_read_the_host_answers_settles_ownership_before_the_give_up() {
-    settles_ownership_on_the_hosts_read(false);
+    settles_ownership_on_the_hosts_read(Between::Nothing);
 }
 
 #[test]
 fn a_read_stays_owed_across_calls_that_do_not_answer_it() {
-    settles_ownership_on_the_hosts_read(true);
+    settles_ownership_on_the_hosts_read(Between::AnotherPlan);
 }
 
-fn settles_ownership_on_the_hosts_read(call_between: bool) {
+#[test]
+fn a_read_answered_on_a_call_for_an_unknown_market_still_settles() {
+    settles_ownership_on_the_hosts_read(Between::AnswerOnAnUnknownMarket);
+}
+
+#[derive(PartialEq)]
+enum Between {
+    Nothing,
+    AnotherPlan,
+    AnswerOnAnUnknownMarket,
+}
+
+/// The Bitunix Full slot: 201's owner is unknown, the record names an old trigger at 59,800,
+/// and once the host's read settles 201 the trader's new stop there is theirs.
+fn settles_ownership_on_the_hosts_read(between: Between) {
     let mut held = store(Some(long(0.1)));
     held.venue = "bitunix".into();
     let mut theirs = traders_whole_stop("201", 59_600.0);
@@ -1270,8 +1284,8 @@ fn settles_ownership_on_the_hosts_read(call_between: bool) {
         (whole_stop_id, ownership_read_due)
     };
     let (_, due) = plan_with(&mut session, &mut plan, &held);
-    assert!(due, "201's owner is due a read");
-    if call_between {
+    let read = due.expect("201's owner is due a read");
+    if between == Between::AnotherPlan {
         plan.now = NOW + 500.0;
         plan_with(&mut session, &mut plan, &held);
     }
@@ -1279,10 +1293,21 @@ fn settles_ownership_on_the_hosts_read(call_between: bool) {
     // the host's read, begun at NOW, returned the same record
     plan.now = NOW + 1_000.0;
     plan.ownership_read = Some(OwnershipReadAnswer {
+        read,
         started_at: NOW,
         record: Some(plan.policy.owned.clone()),
     });
-    plan_with(&mut session, &mut plan, &held);
+    if between == Between::AnswerOnAnUnknownMarket {
+        let mut elsewhere = plan.clone();
+        elsewhere.symbol = "ETHUSDT".into();
+        let answer = plan_auto_stop(&mut session, &held, &StoreExtras::default(), &elsewhere);
+        assert!(matches!(answer, AutoStopAnswer::NoMarket), "{answer:?}");
+        plan.ownership_read = None;
+        plan.now = NOW + 1_500.0;
+        plan_with(&mut session, &mut plan, &held);
+    } else {
+        plan_with(&mut session, &mut plan, &held);
+    }
 
     // the trader replaces 201 with their own Full stop at the trigger the record named
     plan.now = NOW + 2_000.0;
@@ -1294,14 +1319,35 @@ fn settles_ownership_on_the_hosts_read(call_between: bool) {
     assert_eq!(whole, None, "202 is the trader's");
 }
 
-#[test]
-fn an_older_server_record_never_overrides_the_settings_record() {
+/// 201's owner is unknown, so a plan asks for a read; the trader holds 202.
+fn a_full_slot_the_trader_holds() -> AlgoStore {
     let mut held = store(Some(long(0.1)));
     held.venue = "bitunix".into();
-    // 201's owner is unknown, so the plan asks for a read
     let mut unknown = traders_whole_stop("201", 59_600.0);
     unknown.last_update = NOW - 60_000.0;
     held.orders = vec![unknown, traders_whole_stop("202", 59_800.0)];
+    held
+}
+
+fn whole_and_read(
+    session: &mut RiskSession,
+    held: &AlgoStore,
+    plan: &AutoStopRequest,
+) -> (Option<String>, Option<u64>) {
+    let AutoStopAnswer::Plan {
+        whole_stop_id,
+        ownership_read_due,
+        ..
+    } = plan_auto_stop(session, held, &StoreExtras::default(), plan)
+    else {
+        panic!("the long is planned");
+    };
+    (whole_stop_id, ownership_read_due)
+}
+
+#[test]
+fn an_older_server_record_never_overrides_the_settings_record() {
+    let held = a_full_slot_the_trader_holds();
     let taken = json!({ "fresh": true, "ids": { "main": { "202": NOW - 60_000.0 } } });
     let mut policy = enforced(true);
     policy.owned = json!({
@@ -1311,32 +1357,38 @@ fn an_older_server_record_never_overrides_the_settings_record() {
     });
     let mut session = RiskSession::default();
     let mut plan = auto_stop(policy);
-    let plan_of = |session: &mut RiskSession, plan: &AutoStopRequest| {
-        let AutoStopAnswer::Plan {
-            whole_stop_id,
-            ownership_read_due,
-            ..
-        } = plan_auto_stop(session, &held, &StoreExtras::default(), plan)
-        else {
-            panic!("the long is planned");
-        };
-        (whole_stop_id, ownership_read_due)
-    };
-    assert_eq!(
-        plan_of(&mut session, &plan),
-        (None, true),
-        "the trader took 202 back"
-    );
+    let (whole, due) = whole_and_read(&mut session, &held, &plan);
+    assert_eq!(whole, None, "the trader took 202 back");
 
     // a read begun before the trader took it back answers with the older record
     plan.now = NOW + 1_000.0;
     plan.ownership_read = Some(OwnershipReadAnswer {
+        read: due.expect("a read is due"),
         started_at: NOW - 20_000.0,
         record: Some(taken),
     });
-    assert_eq!(
-        plan_of(&mut session, &plan).0,
-        None,
-        "202 stays the trader's"
-    );
+    let (whole, _) = whole_and_read(&mut session, &held, &plan);
+    assert_eq!(whole, None, "202 stays the trader's");
+}
+
+#[test]
+fn a_read_answers_only_the_session_that_asked_for_it() {
+    let held = a_full_slot_the_trader_holds();
+    let mut policy = enforced(true);
+    policy.owned = json!({ "fresh": true });
+    let mut plan = auto_stop(policy);
+    let (_, earlier) = whole_and_read(&mut RiskSession::default(), &held, &plan);
+
+    // a new session (the engine was replaced) gets the old session's answer naming 202 its own
+    let mut session = RiskSession::default();
+    let (whole, _) = whole_and_read(&mut session, &held, &plan);
+    assert_eq!(whole, None);
+    plan.now = NOW + 1_000.0;
+    plan.ownership_read = Some(OwnershipReadAnswer {
+        read: earlier.expect("a read is due"),
+        started_at: NOW,
+        record: Some(json!({ "fresh": true, "ids": { "main": { "202": NOW - 1_000.0 } } })),
+    });
+    let (whole, _) = whole_and_read(&mut session, &held, &plan);
+    assert_eq!(whole, None, "202 stays the trader's");
 }

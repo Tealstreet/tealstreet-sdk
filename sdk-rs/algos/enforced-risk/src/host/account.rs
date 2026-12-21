@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::model as engine;
@@ -96,9 +97,13 @@ impl PolicyRecord {
 #[derive(Default)]
 pub struct RiskSession {
     state: Option<AutoStopState>,
-    /// The ownership read the session last asked the host for, until the host answers it.
-    read: Option<OwnershipRead>,
+    /// The ownership read the session last asked the host for, under the token the host's
+    /// answer must carry, until the host answers it.
+    read: Option<(u64, OwnershipRead)>,
 }
+
+/// Each read's token, unique in this process so an answer reaches only the read it answers.
+static NEXT_OWNERSHIP_READ: AtomicU64 = AtomicU64::new(1);
 
 /// The host's answer to the ownership read an answer asked for (`ownershipReadDue`): when its
 /// read of the server's record began, and the record it read (`None` when the read failed).
@@ -106,6 +111,8 @@ pub struct RiskSession {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnershipReadAnswer {
+    /// The token of the read answered (`ownershipReadDue`).
+    pub read: u64,
     pub started_at: f64,
     #[serde(default)]
     pub record: Option<Value>,
@@ -131,10 +138,11 @@ impl RiskSession {
         // the answer carries the whole record
         state.take_owned_changes();
         if let Some(read) = state.take_ownership_reads().pop() {
-            self.read = Some(read);
+            self.read = Some((NEXT_OWNERSHIP_READ.fetch_add(1, Ordering::Relaxed), read));
         }
         if let Some(answer) = answered
-            && let Some(read) = self.read.take()
+            && self.read.is_some_and(|(token, _)| token == answer.read)
+            && let Some((_, read)) = self.read.take()
         {
             let read = OwnershipRead {
                 started_at: answer.started_at,
@@ -145,16 +153,16 @@ impl RiskSession {
         state
     }
 
-    /// Whether the session waits on an ownership read the host has not answered yet.
-    fn read_due(&mut self) -> bool {
+    /// The token of the ownership read the session waits on, if the host has not answered it.
+    fn read_due(&mut self) -> Option<u64> {
         if let Some(read) = self
             .state
             .as_mut()
             .and_then(|s| s.take_ownership_reads().pop())
         {
-            self.read = Some(read);
+            self.read = Some((NEXT_OWNERSHIP_READ.fetch_add(1, Ordering::Relaxed), read));
         }
-        self.read.is_some()
+        self.read.map(|(token, _)| token)
     }
 }
 
@@ -290,8 +298,9 @@ pub enum AutoStopAnswer {
         frozen: Value,
         /// The ownership record after this plan (`trade.enforcedRiskAutoStopOwned`).
         owned: Value,
-        /// Read the stored ownership record and answer with `ownershipRead` on the next call.
-        ownership_read_due: bool,
+        /// The token of the server read of the ownership record due: answer it with
+        /// `ownershipRead` on a later call.
+        ownership_read_due: Option<u64>,
     },
 }
 
@@ -544,10 +553,10 @@ pub fn decide_opening(
     request: &OpeningRequest,
 ) -> OpeningAnswer {
     let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
+    let state = &*session.state(&request.policy, request.ownership_read.as_ref());
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return OpeningAnswer::NoMarket;
     };
-    let state = &*session.state(&request.policy, request.ownership_read.as_ref());
     let account = request.account.as_str();
     let exchange = store.venue.as_str();
     let candidate = &request.candidate;
@@ -644,10 +653,10 @@ pub fn plan_auto_stop(
     // on the host's book
     let venue_rows = store;
     let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
+    let state = session.state(&request.policy, request.ownership_read.as_ref());
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return AutoStopAnswer::NoMarket;
     };
-    let state = session.state(&request.policy, request.ownership_read.as_ref());
     let account = request.account.as_str();
     let exchange = store.venue.as_str();
     // the maintainer's own checks before it plans a side; an excluded side stays the trader's
