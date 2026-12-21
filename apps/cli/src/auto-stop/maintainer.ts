@@ -692,8 +692,10 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       if (typeof outcome === 'object') {
         // the record moved since the base: another device wrote, so its counter is not ours to build on
         if (outcome.conflicts.length > 0) frozenReadBarrier = readAfter;
-        else if (typeof outcome.frozenRevision === 'number')
-          lastFrozenWrite = { seq: outcome.seq, frozenRevision: outcome.frozenRevision };
+        // its counter stands until the read requested after its answer is installed: a read answered before it landed,
+        // however recent its number, may show another device's later write that nothing has checked a change against
+        else if (typeof outcome.frozenRevision === 'number' && readAfter !== undefined)
+          lastFrozenWrite = { seq: readAfter - 1, frozenRevision: outcome.frozenRevision };
       }
       const conflicted = new Set(
         typeof outcome === 'object' ? outcome.conflicts.map(([a, sym, side]) => frozenKey(a, sym, side)) : [],

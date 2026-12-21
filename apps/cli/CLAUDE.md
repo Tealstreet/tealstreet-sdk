@@ -341,8 +341,8 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   `enforcedRiskAutoStopFrozenRevision` on every read and PATCH snapshot (0 when absent), and the PATCH body is
   `{enforcedRiskAutoStopFrozen, enforcedRiskAutoStopFrozenBase: <number>}`; there are no expected sides or per-side
   ids, and sending the old `Expected` key is a 400. **The base is the newer, by request number, of the installed
-  read's counter and this process's last taken write's `frozenRevision`** (`frozenBase`): a read sent before that
-  write never rewinds it, so a follow-up queued behind the CLI's own write lands, and a batch split across writes
+  read's counter and this process's last taken write's `frozenRevision`** (`frozenBase`): the write's counter stands
+  until the read requested after its answer is installed, so a read sent before that answer never rewinds or replaces it, so a follow-up queued behind the CLI's own write lands, and a batch split across writes
   names each previous write's counter in turn. If the record moved since the base (anyone's write, web's included),
   the server writes nothing and names every side: they are all dropped, the returned counter is NOT adopted, and no
   frozen write goes out until the read requested after it is installed (`frozenReadBarrier`). A failed write keeps
