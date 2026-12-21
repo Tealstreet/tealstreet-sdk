@@ -288,6 +288,7 @@ impl Algos {
                 }
                 safe_cex_exchange_server::algos::Holding {
                     client_writes_auto_stop: !live.is_empty(),
+                    maintaining_holds: 0,
                     live,
                     parked: false,
                 }

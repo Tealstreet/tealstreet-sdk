@@ -215,6 +215,7 @@ async fn run_nuke(
                 live: vec![1],
                 parked: false,
                 client_writes_auto_stop: true,
+                maintaining_holds: 0,
             }
         }),
         None,

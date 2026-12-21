@@ -1718,7 +1718,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   even when it did not change: a joiner is answered as its join is taken, also while a write waits
   up to `WRITE_ANSWER` (60 s) on the venue, since the box counts a standing-down joiner as no writer
   from its hold on. While a write waits, a joiner (one that maintains Auto SL itself included) and a
-  stop are answered with the writer the resident acts as; the change goes out once that write
+  stop are answered with the writer the resident acts as (a stop sends nothing until then); the
+  change goes out once that write
   settles, after its hold is recorded and the holds record (`auto-stop-owned`) published, so a page
   told `client` knows the resident's stop. It says `client` on every exit: a stop, and a panic (the
   algo host's task guard); an abort (dropping the resident: an algo host dispose or router fence)
@@ -1759,7 +1760,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   re-sent; the caller-id tag is the real fix (TEAL-871). No row ends that hold, not even the stop
   landing at the price it was sent at after the plan has moved (Claude r2), since nothing tells
   it from a trader's stop there; adopting it by price is not done. **The concession:** while no
-  client is attached, that side has no maintained stop and no time limit until a client attaches. Each such hold is reported as
+  client maintains (none attached, or only pages standing down, TEAL-838), that side has no
+  maintained stop and no time limit: a standing-down page hears `resident` and writes nothing, and
+  nothing tells it which side is held until the web reads the holds record (TEAL-918). Each such hold is reported as
   `resident_auto_stop.unresolved`: an error journal line and a Sentry event, throttled per
   fingerprint. Both carry only the closed fields `signer.failing` does (verified user, user tag,
   venue name), never the account name, symbol or an order id. The holds live in the registry by
@@ -1827,7 +1830,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     users who register one venue key as DELEGATED get a resident each, and each reads the other's
     untagged stop as the trader's and places its own; only the tag prevents that doubling;
   - the resident's stops recorded in the TEAL-648 ownership record (clients standing down,
-    TEAL-838, is in place);
+    TEAL-838, is in place), and the web reading the holds record (TEAL-918): until it does, a
+    side held without an id has no writer while pages stand down, a page handed back `client`
+    after a write cannot tell the resident's not-yet-shown stop from the trader's, and the 2 s
+    takeover settle is a timer, not a wait for the departing page's own writes to settle;
   - an unknown placement correlated through that tag (TEAL-871);
   - the engine send authority (TEAL-872, #4426): a queued resident write that outlives its
     signer hold (an AGT-383 return landing after `WRITE_ANSWER`) could otherwise be signed by the

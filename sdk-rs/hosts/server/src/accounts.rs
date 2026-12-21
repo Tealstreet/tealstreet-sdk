@@ -457,6 +457,10 @@ struct Holders {
     /// Registrations whose init said they stand their Auto SL maintainer down while the
     /// resident writes (TEAL-838, §15.1): they never count as a writer.
     auto_stop_stands_down: std::collections::HashSet<(u64, String)>,
+    /// Holds recorded for a registration that did not stand down (TEAL-838), ever: the resident
+    /// compares it with what it last read, so a client that joined and left between its reads
+    /// still costs the takeover settle.
+    maintaining_holds: u64,
 }
 
 impl Holders {
@@ -939,6 +943,12 @@ impl Account {
             }
             None => {}
         }
+        if !holders
+            .auto_stop_stands_down
+            .contains(&(id, label.to_owned()))
+        {
+            holders.maintaining_holds += 1;
+        }
         holders
             .labels
             .entry(id)
@@ -1079,6 +1089,7 @@ impl Account {
         let holders = self.holders.lock().unwrap();
         let mut holding = crate::algos::Holding {
             client_writes_auto_stop: holders.client_writes_auto_stop(),
+            maintaining_holds: holders.maintaining_holds,
             ..Default::default()
         };
         for (id, holder) in &holders.by_id {
