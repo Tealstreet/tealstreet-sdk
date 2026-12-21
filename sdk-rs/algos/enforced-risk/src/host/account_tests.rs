@@ -711,3 +711,32 @@ fn a_host_passes_its_safe_cex_order_rows_as_they_are() {
         engine::OrderStatus::Canceling
     );
 }
+
+#[test]
+fn a_protective_stop_is_priced_as_the_venue_lists_it_never_as_the_hosts_row() {
+    let mut held = store(Some(long(0.1)));
+    held.orders.push(owned_long_stop(58_000.0).0);
+    let mut request = opening(enforced(false), 0.05);
+    request.candidate.attached_stop = Some(59_900.0);
+    let wire = opening_wire(&held, &request);
+    assert!(
+        !sends(&wire),
+        "the venue's 58,000 stop leaves no room: {wire}"
+    );
+
+    // the host's row says 59,900, with no amend record: the venue's row still decides
+    let mut ghost = held.orders[0].clone();
+    ghost.status = engine::OrderStatus::Updating;
+    ghost.price = 59_900.0;
+    request.in_progress_orders = vec![ghost.clone()];
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
+
+    // with no venue row, the host's row protects nothing
+    held.orders.clear();
+    ghost.status = engine::OrderStatus::Open;
+    request.in_progress_orders = vec![ghost];
+    request.candidate.legs[0].native_size = 0.01;
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
+}

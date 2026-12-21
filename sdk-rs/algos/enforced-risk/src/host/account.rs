@@ -237,29 +237,46 @@ fn with_host_rows<'a>(
     if !in_progress.is_empty() {
         priced.orders = merged_with_in_progress(&store.orders, in_progress);
     }
+    let native_of = |row: &engine::Order| {
+        row.extra
+            .as_ref()
+            .and_then(|extra| extra.remaining_native)
+            .unwrap_or(row.remaining)
+    };
+    let covers_whole = |row: &engine::Order| row.close == Some(true) || row.amount == 0.0;
     priced.orders.retain_mut(|row| {
         // a stop not yet at the venue protects nothing (TS resolveUncertainStops)
         if creating(row) {
             return false;
         }
-        let stop_like = stop_like(row);
-        let Some(terms) = terms.iter().find(|t| stop_like && t.id == row.id) else {
+        if !stop_like(row) {
             return true;
+        }
+        let venue = store.orders.iter().find(|v| v.id == row.id && !creating(v));
+        let protective = row.reduce_only || covers_whole(row);
+        // a protective stop is priced from its amend record and the venue's own row, never the
+        // host's row; with neither it protects nothing
+        let (price, native, whole) = match (terms.iter().find(|t| t.id == row.id), venue) {
+            (None, _) if !protective => return true,
+            (None, None) => return false,
+            (None, Some(v)) => (v.price, native_of(v), covers_whole(v)),
+            (Some(t), None) => (t.price, t.native_size, t.whole),
+            (Some(t), Some(v)) => (
+                match v.side {
+                    engine::OrderSide::Sell => math_min(v.price, t.price),
+                    engine::OrderSide::Buy => math_max(v.price, t.price),
+                },
+                math_min(t.native_size, native_of(v)),
+                t.whole && covers_whole(v),
+            ),
         };
-        let farther = match row.side {
-            engine::OrderSide::Sell => math_min(row.price, terms.price),
-            engine::OrderSide::Buy => math_max(row.price, terms.price),
-        };
-        let row_native = row
-            .extra
-            .as_ref()
-            .and_then(|extra| extra.remaining_native)
-            .unwrap_or(row.remaining);
-        let native = math_min(terms.native_size, row_native);
-        let whole = terms.whole && (row.close == Some(true) || row.amount == 0.0);
+        // TS pricedRow
+        if price == row.price && native == native_of(row) && whole == covers_whole(row) {
+            return true;
+        }
         let extra = row.extra.get_or_insert_with(Default::default);
         extra.remaining_native = Some(native);
-        row.price = farther;
+        row.price = price;
         if whole {
             row.amount = 0.0;
             return true;
