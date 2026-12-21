@@ -7,6 +7,47 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-21 — #4421 remeasures every module after the host-row merge
+
+`d6c00c8` through `357f239` merge the host's in-progress rows as the web's open-order list
+does and price a protective stop from the venue's own row. Run
+[50756147188](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50756147188) measured the
+sealed merge ref `b611b165303fab31f6ef2d79b57f4d004177fbdd`; `update-wasm-caps.mjs` applied Rule 17
+to the 28 family artifacts. The combined module, over its cap, uploaded no package; both
+`combined consumers` jobs logged 20760007 B, raised with `nextWasmCap`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20760007 | 20746240 | 20770816 |
+| apexomni | 2974641 | 2980864 | 2984960 |
+| asterdex | 3214541 | 3220480 | 3225600 |
+| backpack | 3039359 | 3045376 | 3050496 |
+| binance | 3377614 | 3383296 | 3388416 |
+| bingx | 3233632 | 3239936 | 3244032 |
+| bitget | 3841633 | 3823616 | 3852288 |
+| bitrue | 2808555 | 2814976 | 2819072 |
+| bitunix | 2972290 | 2977792 | 2982912 |
+| blofin | 3052145 | 3058688 | 3062784 |
+| bybit | 3588810 | 3595264 | 3599360 |
+| coinbase | 3243049 | 3249152 | 3254272 |
+| cryptocom | 2708576 | 2714624 | 2719744 |
+| derive | 2823712 | 2829312 | 2834432 |
+| grvt | 3034408 | 3040256 | 3045376 |
+| hyperliquid | 3284985 | 3291136 | 3295232 |
+| kraken | 3191645 | 3197952 | 3202048 |
+| kucoin | 2779113 | 2785280 | 2789376 |
+| kucoinspot | 3751178 | 3735552 | 3762176 |
+| lighter | 3196321 | 3202048 | 3207168 |
+| mexc | 2857523 | 2863104 | 2868224 |
+| okx | 3039124 | 3045376 | 3049472 |
+| orderly | 2663673 | 2669568 | 2674688 |
+| paradex | 3184273 | 3189760 | 3194880 |
+| phemex | 3074454 | 3080192 | 3085312 |
+| polymarket | 2548945 | 2554880 | 2560000 |
+| txflow | 3055246 | 3060736 | 3065856 |
+| weex | 2909563 | 2915328 | 2920448 |
+| woo | 4020867 | 4004864 | 4031488 |
+
 ## 2026-12-21 — #4421 remeasures every module after the exports' review fixes
 
 `b6fc4e8`, `6e5f327` and `e21212a` bring the exports to the web gate's book: the frozen max
