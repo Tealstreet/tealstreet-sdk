@@ -206,6 +206,8 @@ struct World {
     held: Rc<Cell<bool>>,
     /// The holding client said it stands its maintainer down (TEAL-838).
     stands_down: Rc<Cell<bool>>,
+    /// Holds ever recorded for a client that maintains (`Presence::maintaining_holds`).
+    maintaining_holds: Rc<Cell<u64>>,
     stopped: Rc<Cell<bool>>,
     frames: Rc<RefCell<Vec<Value>>>,
     /// Command ids the resident marked as its own on the port.
@@ -253,6 +255,7 @@ fn world_gated(gate: Gate) -> World {
     let venue = venue();
     let held = Rc::new(Cell::new(false));
     let stands_down = Rc::new(Cell::new(false));
+    let maintaining_holds = Rc::new(Cell::new(0));
     let frames = Rc::new(RefCell::new(Vec::new()));
     let stopped = Rc::new(Cell::new(false));
     let marked = Rc::new(RefCell::new(Vec::new()));
@@ -262,10 +265,12 @@ fn world_gated(gate: Gate) -> World {
         "user-1",
         gate,
         {
-            let (held, stands_down) = (held.clone(), stands_down.clone());
+            let (held, stands_down, maintaining) =
+                (held.clone(), stands_down.clone(), maintaining_holds.clone());
             Box::new(move || Presence {
                 live: held.get(),
                 writing: held.get() && !stands_down.get(),
+                maintaining_holds: maintaining.get(),
             })
         },
         {
@@ -292,6 +297,7 @@ fn world_gated(gate: Gate) -> World {
         delivered: Arc::default(),
         held,
         stands_down,
+        maintaining_holds,
         stopped,
         frames,
         marked,
@@ -3753,6 +3759,28 @@ async fn a_client_joining_and_leaving_inside_one_write_still_costs_the_settle() 
     world.resident.writing_out = false;
     world.resident.after_write();
     assert_eq!(world.writers(), vec![json!("resident"), json!("resident")]);
+    clock.0.set(1_000_100.0);
+    world.resident.deliver(&delivery(2, true));
+    world.resident.round(true).await;
+    assert!(world.placed().is_empty(), "within the settle");
+    clock.0.set(1_002_200.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    set_current(previous);
+}
+
+// review of 576ad351d2: a client that maintains, held and released before the resident ever read
+// it live (its join and leave both raced the resident's inputs), still costs the settle: the
+// account counts every such hold.
+#[tokio::test]
+async fn a_maintaining_client_never_seen_live_still_costs_the_settle() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.resident.deliver(&delivery(1, false));
+    world.resident.round(true).await;
+    world.maintaining_holds.set(1);
     clock.0.set(1_000_100.0);
     world.resident.deliver(&delivery(2, true));
     world.resident.round(true).await;

@@ -87,6 +87,9 @@ pub struct Holding {
     pub parked: bool,
     /// A live holder maintains Auto SL itself (TEAL-838): the resident does not write.
     pub client_writes_auto_stop: bool,
+    /// How many holds by a client that maintains Auto SL itself the account has recorded: a
+    /// rise the resident did not see as a live writer is a client that came and went.
+    pub maintaining_holds: u64,
 }
 
 /// Sends a frame, if given, to every live holder; says who holds the account.
@@ -1811,6 +1814,7 @@ pub(crate) async fn run_with_identity(
                 crate::resident_auto_stop::Presence {
                     live: !holding.live.is_empty(),
                     writing: holding.client_writes_auto_stop,
+                    maintaining_holds: holding.maintaining_holds,
                 }
             }),
             Box::new(move |frame| {
