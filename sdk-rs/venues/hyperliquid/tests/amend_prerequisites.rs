@@ -11,9 +11,8 @@ const OWNER: u32 = 90;
 const ACCOUNT: &str = "0x14791697260e4c9a71f18484c9f997b308e59325";
 const CANCEL_ACK: &str =
     r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
-const PLACE_ACK: &str =
-    r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#;
-
+const RESTING_ACK: &str =
+    r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":12}}]}}}"#;
 fn boot(approved: bool) -> (Engine<Hyperliquid>, SocketId, Vec<HttpRequest>) {
     let mut e = private_engine(
         Options {
@@ -72,6 +71,24 @@ fn boot(approved: bool) -> (Engine<Hyperliquid>, SocketId, Vec<HttpRequest>) {
     (e, socket, held)
 }
 
+/// Makes oid 9 an opening sell limit at 110: the amend to 75 crosses the 100 mid, so it is a
+/// cancel-then-replace, the only amend still gated on the approval (TEAL-950).
+fn make_opening(e: &mut Engine<Hyperliquid>, socket: SocketId) {
+    message(
+        e,
+        socket,
+        1501.,
+        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"110","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit"},"status":"open"}]}"#,
+    );
+    e.drain_actions().for_each(drop);
+    assert_eq!(e.store().order("9").unwrap().kind, OrderType::Limit);
+    assert!(!e.store().order("9").unwrap().reduce_only);
+}
+fn boot_opening(approved: bool) -> (Engine<Hyperliquid>, Vec<HttpRequest>) {
+    let (mut e, socket, held) = boot(approved);
+    make_opening(&mut e, socket);
+    (e, held)
+}
 fn begin_amend(e: &mut Engine<Hyperliquid>) -> Vec<Action> {
     e.handle(
         NOW,
@@ -177,7 +194,7 @@ fn owner_failure(actions: &[Action]) -> Option<&safe_cex_engine::VenueError> {
 // replacement now carries the builder, so the amend confirms the approval before cancelling.
 #[test]
 fn an_unconfirmed_approval_is_re_read_before_the_cancel_and_the_replacement_carries_the_builder() {
-    let (mut e, _, held) = boot(false);
+    let (mut e, held) = boot_opening(false);
     assert_eq!(held.len(), 1, "account startup already warms approval");
     let (read, _) = amend_parked_on_approval(&mut e);
     reply(&mut e, &read, 200, "30");
@@ -191,11 +208,9 @@ fn an_unconfirmed_approval_is_re_read_before_the_cancel_and_the_replacement_carr
     assert_eq!(body(&cancel)["action"]["type"], "cancel");
     let order = replacement(&mut e, &cancel);
     assert_eq!(body(&order)["action"]["builder"]["f"], 10);
-    assert_eq!(
-        body(&order)["action"]["orders"][0]["t"]["trigger"]["triggerPx"],
-        "75"
-    );
-    reply(&mut e, &order, 200, PLACE_ACK);
+    assert_eq!(body(&order)["action"]["orders"][0]["p"], "75");
+    assert_eq!(body(&order)["action"]["orders"][0]["r"], false);
+    reply(&mut e, &order, 200, RESTING_ACK);
     let actions = prepared_now(&mut e);
     assert!(owner_failure(&actions).is_none(), "{actions:?}");
     assert!(actions.iter().any(|a| matches!(
@@ -207,7 +222,7 @@ fn an_unconfirmed_approval_is_re_read_before_the_cancel_and_the_replacement_carr
 #[test]
 fn an_unapproved_account_s_amend_is_refused_before_anything_is_cancelled() {
     for answer in [Some("0"), None] {
-        let (mut e, _, _) = boot(false);
+        let (mut e, _) = boot_opening(false);
         let (read, parked) = amend_parked_on_approval(&mut e);
         let actions = match answer {
             Some(body) => {
@@ -228,7 +243,9 @@ fn an_unapproved_account_s_amend_is_refused_before_anything_is_cancelled() {
         // The approval wait ends before the amend's own bound, so an unanswered read
         // still refuses with its own reason rather than as an expired amend.
         assert!(
-            error.message.contains("builder fee approval is not confirmed"),
+            error
+                .message
+                .contains("builder fee approval is not confirmed"),
             "{answer:?}: {}",
             error.message
         );
@@ -238,7 +255,8 @@ fn an_unapproved_account_s_amend_is_refused_before_anything_is_cancelled() {
 
 #[test]
 fn a_venue_builder_refusal_makes_the_next_cancel_then_replace_re_read_the_approval() {
-    let (mut e, _, _) = boot(true);
+    let (mut e, socket, _) = boot(true);
+    make_opening(&mut e, socket);
     let order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_str(
         r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
     )
@@ -735,4 +753,112 @@ fn sizing_prerequisite_uses_write_reserve() {
         }
     }
     assert_eq!(reads, 1);
+}
+
+/// TEAL-950 decision: a trader is never refused for reducing risk. Without a confirmed
+/// approval, a stop or take profit moves with no approval read and no builder.
+#[test]
+fn an_unconfirmed_account_moves_its_protection_without_the_builder() {
+    for approval in [None, Some("0")] {
+        let (mut e, _, held) = boot(false);
+        if let Some(answer) = approval {
+            reply(&mut e, &held[0], 200, answer);
+            e.drain_actions().for_each(drop);
+        }
+        let actions = begin_amend(&mut e);
+        let reads: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Http(r) => Some(kind(r)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads, ["orderStatus"], "{approval:?}: no approval read");
+        let sizing = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) => Some(r.clone()),
+                _ => None,
+            })
+            .unwrap();
+        answer_order_status(&mut e, &sizing);
+        let cancel = prepared_now(&mut e)
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                _ => None,
+            })
+            .expect("cancel at once");
+        let order = replacement(&mut e, &cancel);
+        assert!(
+            body(&order)["action"].get("builder").is_none(),
+            "{approval:?}: {}",
+            body(&order)
+        );
+        assert_eq!(body(&order)["action"]["orders"][0]["r"], true);
+    }
+}
+
+/// TEAL-950 decision: placements that only reduce or protect carry the builder only with a
+/// confirmed approval; one that opens a position always carries it.
+#[test]
+fn only_an_opening_placement_needs_the_approval() {
+    for approved in [false, true] {
+        let (mut e, _, _) = boot(approved);
+        let orders: Vec<safe_cex_engine::model::PlaceOrderOpts> = serde_json::from_str(
+            r#"[{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1},
+                {"symbol":"BTC-PERP","type":"limit","side":"sell","price":130,"amount":1,"reduceOnly":true}]"#,
+        )
+        .unwrap();
+        e.handle(
+            NOW,
+            Event::Command(Command::PlaceOrders { command: 7, orders }),
+        );
+        let mut writes = Vec::new();
+        let mut actions = prepared_now(&mut e);
+        for step in 1..=4 {
+            let sent: Vec<_> =
+                advance_packet_timers(&mut e, actions, NOW + 1000. * f64::from(step))
+                    .into_iter()
+                    .filter_map(|a| match a {
+                        Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                        _ => None,
+                    })
+                    .collect();
+            for write in &sent {
+                let rows = body(write)["action"]["orders"].as_array().unwrap().len();
+                let statuses = vec![r#"{"resting":{"oid":12}}"#; rows].join(",");
+                writes.push(body(write));
+                reply(
+                    &mut e,
+                    write,
+                    200,
+                    &format!(
+                        r#"{{"status":"ok","response":{{"type":"order","data":{{"statuses":[{statuses}]}}}}}}"#
+                    ),
+                );
+            }
+            actions = prepared_now(&mut e);
+        }
+        let builders: Vec<_> = writes
+            .iter()
+            .flat_map(|w| {
+                let action = &w["action"];
+                action["orders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|o| (o["r"].as_bool().unwrap(), action.get("builder").is_some()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            builders.contains(&(false, true)),
+            "{approved}: {builders:?}"
+        );
+        assert!(
+            builders.contains(&(true, approved)),
+            "{approved}: {builders:?}"
+        );
+    }
 }

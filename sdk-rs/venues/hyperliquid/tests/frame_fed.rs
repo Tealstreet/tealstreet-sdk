@@ -712,14 +712,17 @@ fn a_frame_fed_protective_amend_resolves_identity_and_size_before_cancellation()
     }
 }
 
-/// A source frame holding one position take profit (oid 9), with this approval answer.
-fn protective_source_frame(approval: &str) -> Vec<u8> {
+const POSITION_TP: &str = r#"{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","isPositionTpsl":true}"#;
+/// An opening sell limit: the amend to 75 crosses the mid, so it cancels and replaces.
+const OPENING_LIMIT: &str = r#"{"coin":"BTC","oid":9,"side":"A","limitPx":"110","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit"}"#;
+/// A source frame holding this one order (oid 9), with this approval answer.
+fn source_frame(order: &str, approval: &str) -> Vec<u8> {
     let (mut source, socket) = ready_custom("disabled", false, None, approval);
     message(
         &mut source,
         socket,
         1200.,
-        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","isPositionTpsl":true},"status":"open"}]}"#,
+        &format!(r#"{{"channel":"orderUpdates","data":[{{"order":{order},"status":"open"}}]}}"#),
     );
     source.snapshot_frame(1500.).to_vec()
 }
@@ -758,7 +761,7 @@ fn amend_failure(actions: &[Action]) -> Option<&safe_cex_engine::VenueError> {
 /// amend's role read resolves the account, beside its sizing read.
 #[test]
 fn an_unconfirmed_page_amend_reads_the_approval_after_its_role_read() {
-    let frame = protective_source_frame("null");
+    let frame = source_frame(OPENING_LIMIT, "null");
     for approved in [true, false] {
         let (mut e, _) = page_engine_for(None);
         e.apply_frame(1500., &frame, true).unwrap();
@@ -796,56 +799,59 @@ fn an_unconfirmed_page_amend_reads_the_approval_after_its_role_read() {
     }
 }
 
-/// TEAL-950 review: with no account address and no key to resolve one, no approval
-/// read can be issued, so the amend refuses at once instead of waiting to expire.
+/// TEAL-950 decision: a vault saved with no application id can never read its approval, so
+/// no amend may depend on it. Its protection moves without the builder; an opening order
+/// moves with it, and the venue decides.
 #[test]
-fn a_page_amend_that_cannot_read_the_approval_refuses_at_once() {
-    let frame = protective_source_frame("null");
-    let (mut e, _) = page_engine_options(Options {
-        vault: Some(ACCOUNT.into()),
-        ..Options::default()
-    });
-    e.apply_frame(1500., &frame, true).unwrap();
-    e.handle(
-        2000.,
-        Event::Command(Command::AmendOrder {
-            command: 90,
-            id: "9".into(),
-            price: Some(75.),
-            amount: None,
-        }),
-    );
-    let actions = prepared_now(&mut e);
-    let reads = http(actions);
-    assert!(
-        !reads.iter().any(|r| kind(r) == "maxBuilderFee"),
-        "no approval read: {reads:?}"
-    );
-    let sizing = reads
-        .iter()
-        .find(|r| kind(r) == "orderStatus")
-        .expect("sizing read");
-    answer_order_status(&mut e, sizing);
-    let actions = prepared_now(&mut e);
-    assert!(
-        !actions
+fn a_vault_page_amends_without_an_approval_it_cannot_read() {
+    for (order, builder) in [(POSITION_TP, false), (OPENING_LIMIT, true)] {
+        let (mut e, _) = page_engine_options(Options {
+            vault: Some(ACCOUNT.into()),
+            ..Options::default()
+        });
+        e.apply_frame(1500., &source_frame(order, "null"), true)
+            .unwrap();
+        let reads = amend_take_profit(&mut e);
+        assert_eq!(
+            reads.iter().map(kind).collect::<Vec<_>>(),
+            ["orderStatus"],
+            "{builder}: no approval read"
+        );
+        answer_order_status(&mut e, &reads[0]);
+        let actions = prepared_now(&mut e);
+        assert!(amend_failure(&actions).is_none(), "{builder}: {actions:?}");
+        let cancel = actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
-        "{actions:?}"
-    );
-    let error = amend_failure(&actions).expect("refused without waiting");
-    assert!(
-        error.message.contains("builder fee approval is not confirmed"),
-        "{}",
-        error.message
-    );
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r.clone()),
+                _ => None,
+            })
+            .expect("cancel without waiting on an approval");
+        reply(
+            &mut e,
+            &cancel,
+            200,
+            r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+        );
+        let actions = prepared_now(&mut e);
+        let actions = advance_packet_timers(&mut e, actions, 2334.);
+        let write = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                _ => None,
+            })
+            .expect("replacement");
+        let body: Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["action"].get("builder").is_some(), builder, "{body}");
+    }
 }
 
 /// TEAL-950 review: a source frame confirming the approval answers the amend's wait.
 #[test]
 fn a_source_approval_releases_an_amend_waiting_on_its_read() {
     let (mut e, _) = page_engine();
-    e.apply_frame(1500., &protective_source_frame("null"), true)
+    e.apply_frame(1500., &source_frame(OPENING_LIMIT, "null"), true)
         .unwrap();
     let mut reads = amend_take_profit(&mut e);
     reads.sort_by_key(kind);
@@ -860,7 +866,7 @@ fn a_source_approval_releases_an_amend_waiting_on_its_read() {
             .iter()
             .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
     );
-    e.apply_frame(1600., &protective_source_frame("30"), true)
+    e.apply_frame(1600., &source_frame(OPENING_LIMIT, "30"), true)
         .unwrap();
     let actions = prepared_now(&mut e);
     assert!(
