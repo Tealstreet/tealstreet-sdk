@@ -1531,9 +1531,10 @@ impl PhemexPerpetuals {
         }
         if orders.as_ref().is_some_and(|rows| {
             rows.iter().any(|row| {
-                (row.symbol.ends_with("USDT") || row.symbol.ends_with("USDC"))
-                    && row.status() == Some(OrderStatus::Open)
-                    && cx.store.market(&row.symbol.to_ascii_uppercase()).is_none()
+                let symbol = row.symbol.to_ascii_uppercase();
+                (symbol.ends_with("USDT") || symbol.ends_with("USDC"))
+                    && matches!(row.status(), None | Some(OrderStatus::Open))
+                    && cx.store.market(&symbol).is_none()
             })
         }) {
             cx.notice(

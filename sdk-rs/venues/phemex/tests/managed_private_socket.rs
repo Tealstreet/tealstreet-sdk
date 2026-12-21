@@ -445,6 +445,34 @@ fn an_unrecognized_working_order_keeps_the_snapshot_stale_until_a_retry() {
 }
 
 #[test]
+fn an_unknown_status_on_an_uncatalogued_linear_order_cannot_prove_coverage() {
+    let mut h = Harness::new();
+    let first = h.socket();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    assert!(!h.e.store().loaded().orders_stale);
+    h.event(Event::WsClosed {
+        socket: first,
+        code: 1006,
+    });
+    h.advance(NOW + 10_000.);
+    assert_ne!(h.socket(), first);
+    h.open();
+    h.message(AUTHED);
+    h.message(
+        &snapshot(1)
+            .replace("BTCUSDT", "OTHERUSDT")
+            .replace("New", "UntriggeredV2"),
+    );
+    assert!(h.e.store().loaded().orders_stale);
+    assert!(h.e.store().order("one").is_some());
+    h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+    assert!(!h.e.store().loaded().orders_stale);
+    assert!(h.e.store().order("one").is_none());
+}
+
+#[test]
 fn account_ping_and_aop_require_accepted_login() {
     let mut h = Harness::new();
     let socket = h.socket();
