@@ -73,7 +73,9 @@ Refusals carry `error.outcome: "notSent"` and a closed `error.reason`: `noSessio
 resident for the owner), `accountNotFound` (residents, none with that digest), `noMarket`,
 `symbolNotAllowed`, `overSizeCap`, `sizeUnavailable`, `invalidSize`, `invalidPrice`,
 `noPosition`, `ambiguousClose`, `notLoaded`, `riskPolicyStale` (with `revision`, the DO's),
-`enforcedRiskOn`, `draining`, `fenced`, `busy`, `unavailable`.
+`enforcedRiskOn`, `bracketUnacknowledged` (a governed opening's farthest-bracket fold, TEAL-837:
+`teal-837-farthest-bracket-fold.md`), `expired` (the envelope or intent aged out during that
+round trip), `draining`, `fenced`, `busy`, `unavailable`.
 
 ## What the resident checks, in order
 
@@ -88,6 +90,10 @@ resident for the owner), `accountNotFound` (residents, none with that digest), `
 4. The enforced-risk interim (§14), for openings only: reduce-only orders and closes pass. A
    missing or older reported revision refuses `riskPolicyStale`; enforced risk on refuses
    `enforcedRiskOn`.
+5. A governed order opening (not yet reachable: step 4 refuses it) asks the farthest-bracket record
+   under every label the box knows for the account and rechecks expiry, intent age, drain,
+   DELEGATED mode and fence after the answer (TEAL-837, `teal-837-farthest-bracket-fold.md`).
+   `expired` can then arrive inside a 200 receipt, not only as a 403 at verify.
 
 **Interim placeholder.** The resident's reported policy comes from TEAL-656 checkbox 1 (SDK
 #4425, `Running::automation_risk_policy`). Until that lands, `reported_risk_policy` returns

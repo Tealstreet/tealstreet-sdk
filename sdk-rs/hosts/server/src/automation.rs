@@ -49,6 +49,8 @@ pub enum Reason {
     AmbiguousClose,
     RiskPolicyStale,
     EnforcedRiskOn,
+    /// A governed opening's farthest-bracket fold was not acknowledged (§14, TEAL-837).
+    BracketUnacknowledged,
     Busy,
 }
 
@@ -75,6 +77,7 @@ impl Reason {
             Self::AmbiguousClose => "ambiguousClose",
             Self::RiskPolicyStale => "riskPolicyStale",
             Self::EnforcedRiskOn => "enforcedRiskOn",
+            Self::BracketUnacknowledged => "bracketUnacknowledged",
             Self::Busy => "busy",
         }
     }
@@ -89,6 +92,9 @@ impl Reason {
             Self::OverSizeCap => "The order is larger than this automation's size cap",
             Self::RiskPolicyStale => "Enforced risk settings haven't reached the cloud yet",
             Self::EnforcedRiskOn => "Automations can't open positions while enforced risk is on",
+            Self::BracketUnacknowledged => {
+                "The risk record couldn't be checked, so the order wasn't sent"
+            }
             Self::NoPosition => "There is no position to size this from",
             Self::AmbiguousClose => "Both sides are open: name long or short to close a size",
             Self::Draining | Self::Fenced => "The cloud server is moving this account",
@@ -393,6 +399,110 @@ pub fn risk_gate(reported: Option<(u64, bool)>, newest: u64) -> Result<(), Reaso
 /// no report reaches a resident yet, so every automated opening refuses `riskPolicyStale`.
 pub fn reported_risk_policy(_account: &crate::accounts::Account) -> Option<(u64, bool)> {
     None
+}
+
+/// §14: a governed opening reads the trader's farthest-bracket record under every label the box
+/// knows for the account, folding in the farthest stop it carries, through the web app's box route
+/// and the router's own envelope, and goes only once every label answered (TEAL-837). `Ok(None)`:
+/// nothing opens. A governed chase start is refused: the web host's algo starts skip the fold but
+/// still decide on the record, which the route cannot read for a chase yet. Contract:
+/// `docs/plans/callers/teal-837-farthest-bracket-fold.md`.
+pub async fn fold_brackets(
+    folder: Option<&crate::farthest_brackets::Folder>,
+    body: &[u8],
+    dispatch: &Dispatch,
+    labels: &[String],
+    work: &Work,
+    who: &crate::audit::Who,
+    now_ms: u64,
+) -> Result<Option<crate::farthest_brackets::Folded>, Reason> {
+    use crate::farthest_brackets::{Unacknowledged, audit_fields, opening};
+    let opening = match work {
+        Work::Orders(orders) => opening(orders),
+        Work::Chase(chase) if chase["reduceOnly"] != true => Err(Unacknowledged::Unsupported),
+        Work::Chase(_) | Work::Nothing => Ok(None),
+    };
+    let started = std::time::Instant::now();
+    // The route acts only while both the envelope and its intent are live.
+    let deadline = crate::order_contract::key_time(&dispatch.intent_id)
+        .map_or(0, |created| created + ENVELOPE_TTL_MS)
+        .min(dispatch.expires_at_ms);
+    let result = match (opening.as_ref(), folder) {
+        (Ok(None), _) => return Ok(None),
+        (Err(cause), _) => Err(*cause),
+        (Ok(Some(_)), None) => Err(Unacknowledged::Unconfigured),
+        (Ok(Some(opening)), Some(folder)) => match serde_json::from_slice::<Signed>(body) {
+            Ok(signed) => {
+                folder
+                    .fold(
+                        &signed.envelope,
+                        &signed.signature,
+                        labels,
+                        opening,
+                        deadline,
+                        now_ms,
+                    )
+                    .await
+            }
+            Err(_) => Err(Unacknowledged::Malformed),
+        },
+    };
+    let folds = matches!(&opening, Ok(Some(opening)) if opening.stop.is_some());
+    let mut fields = audit_fields(&result, folds, labels.len(), started.elapsed());
+    fields.insert("triggerId".into(), dispatch.trigger_id.clone().into());
+    fields.insert("intentId".into(), dispatch.intent_id.clone().into());
+    let outcome = if result.is_ok() {
+        "ok"
+    } else {
+        "unacknowledged"
+    };
+    crate::audit::log(who, "automation", &fields, outcome.into());
+    result.map(Some).map_err(|cause| match cause {
+        Unacknowledged::Expired => Reason::Expired,
+        _ => Reason::BracketUnacknowledged,
+    })
+}
+
+/// A governed opening's step before it goes (§14): ask the record under the account's labels,
+/// then recheck what the round trip may have outlived, since it can use most of the envelope's
+/// life. Once TEAL-835 sizes governed openings down, its decision runs before this step and
+/// again on the answer, as the web host decides, folds and decides again.
+pub async fn admit_governed(
+    registry: &crate::accounts::Registry,
+    account: &crate::accounts::Account,
+    folder: Option<&crate::farthest_brackets::Folder>,
+    body: &[u8],
+    dispatch: &Dispatch,
+    work: &Work,
+    clock: &(dyn Fn() -> u64 + Sync),
+) -> Result<Option<crate::farthest_brackets::Folded>, Reason> {
+    let who = crate::audit::Who {
+        user: account.user.clone(),
+        account: account.name.clone(),
+        venue: account.venue.clone(),
+    };
+    let labels: Vec<String> = account.known_labels().into_iter().collect();
+    let folded = fold_brackets(folder, body, dispatch, &labels, work, &who, clock()).await?;
+    if folded.is_none() {
+        return Ok(None);
+    }
+    let now = clock();
+    let intent_live = crate::order_contract::key_time(&dispatch.intent_id)
+        .is_some_and(|created| crate::order_contract::key_age(created, now).is_ok());
+    if now >= dispatch.expires_at_ms || !intent_live {
+        return Err(Reason::Expired);
+    }
+    if registry.drain_state() != crate::accounts::Drain::Off {
+        return Err(Reason::Draining);
+    }
+    // A Cosigned choice during the round trip returns the account to the browser's signer.
+    if account.delegated().is_none() {
+        return Err(Reason::NoSession);
+    }
+    if !account.running.io_allowed() {
+        return Err(Reason::Fenced);
+    }
+    Ok(folded)
 }
 
 /// What the store holds for planning, read in one engine turn.
@@ -1183,8 +1293,9 @@ pub async fn run(
         market: planned.market.as_ref(),
         ..receipt
     };
-    if planned.opening
-        && let Err(reason) = risk_gate(reported_risk_policy(&account), dispatch.risk_revision)
+    let reported = planned.opening.then(|| reported_risk_policy(&account));
+    if let Some(reported) = reported
+        && let Err(reason) = risk_gate(reported, dispatch.risk_revision)
     {
         return refuse(&who, &receipt, reason);
     }
@@ -1196,6 +1307,21 @@ pub async fn run(
     let Some(algos) = account.algos.clone() else {
         return refuse(&who, &receipt, Reason::Unavailable);
     };
+    // The interim refuses every governed opening above; this runs once TEAL-835 sizes them.
+    if reported.flatten().is_some_and(|(_, enforced)| enforced)
+        && let Err(reason) = admit_governed(
+            &registry,
+            &account,
+            crate::farthest_brackets::folder(),
+            body,
+            &dispatch,
+            &planned.work,
+            &crate::accounts::now_ms,
+        )
+        .await
+    {
+        return refuse(&who, &receipt, reason);
+    }
     let (reply, answer) = tokio::sync::oneshot::channel();
     let run = Run {
         work: planned.work.clone(),

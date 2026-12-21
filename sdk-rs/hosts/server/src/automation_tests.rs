@@ -684,3 +684,174 @@ fn every_classified_teal_566_example_is_an_action_the_resident_runs() {
         }
     }
 }
+
+/// A fold route that answers every label with the price folded, and keeps each request.
+fn acknowledging() -> (
+    crate::farthest_brackets::Folder,
+    std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+) {
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+    let log = seen.clone();
+    let transport: crate::farthest_brackets::Transport = std::sync::Arc::new(move |body, _| {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let other = if request["side"] == "long" {
+            "short"
+        } else {
+            "long"
+        };
+        let records: Vec<Value> = request["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|label| {
+                [
+                    json!({"account": label, "symbol": request["symbol"], "side": request["side"],
+                        "price": request["price"], "version": "1", "generation": "0"}),
+                    json!({"account": label, "symbol": request["symbol"], "side": other,
+                        "price": null, "version": "0", "generation": "0"}),
+                ]
+            })
+            .collect();
+        log.lock().unwrap().push(request);
+        let answer = serde_json::to_vec(&json!({ "records": records })).unwrap();
+        Box::pin(async move { Ok((200, answer)) })
+    });
+    (crate::farthest_brackets::Folder::new(transport), seen)
+}
+
+fn who() -> crate::audit::Who {
+    crate::audit::Who {
+        user: "user-1".into(),
+        account: "Main".into(),
+        venue: "binance".into(),
+    }
+}
+
+fn stopped_buy() -> Work {
+    Work::Orders(vec![
+        json!({"symbol": "BTCUSDT", "type": "market", "side": "buy",
+        "amount": 0.001, "stopLoss": 90_000.0}),
+    ])
+}
+
+#[tokio::test]
+async fn a_governed_opening_waits_for_every_labels_fold_under_the_routers_own_envelope() {
+    let body = signed(&dispatch_json(market_buy()));
+    let (dispatch, _) = verify(&body, &key(), NOW).unwrap();
+    let labels = vec!["Main".to_owned(), "Phone".to_owned()];
+    let (folder, seen) = acknowledging();
+    let folded = fold_brackets(
+        Some(&folder),
+        &body,
+        &dispatch,
+        &labels,
+        &stopped_buy(),
+        &who(),
+        NOW,
+    )
+    .await
+    .unwrap()
+    .expect("an opening asks");
+    assert_eq!((folded.labels, folded.farthest), (2, Some(90_000.0)));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    // The route verifies the router's signature itself: the box forwards both unchanged.
+    let sent: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(seen[0]["envelope"], sent["envelope"]);
+    assert_eq!(seen[0]["signature"], sent["signature"]);
+    assert_eq!(seen[0]["labels"], json!(["Main", "Phone"]));
+    assert_eq!(seen[0]["price"], 90_000.0);
+}
+
+#[tokio::test]
+async fn an_unacknowledged_fold_refuses_the_opening_not_sent() {
+    let body = signed(&dispatch_json(market_buy()));
+    let (dispatch, _) = verify(&body, &key(), NOW).unwrap();
+    let labels = vec!["Main".to_owned()];
+    let (who, stopped) = (who(), stopped_buy());
+    let refused: crate::farthest_brackets::Transport =
+        std::sync::Arc::new(|_, _| Box::pin(async { Ok((503, b"{}".to_vec())) }));
+    let refusing = crate::farthest_brackets::Folder::new(refused);
+    for folder in [None, Some(&refusing)] {
+        let reason = fold_brackets(folder, &body, &dispatch, &labels, &stopped, &who, NOW)
+            .await
+            .unwrap_err();
+        assert_eq!(reason, Reason::BracketUnacknowledged);
+    }
+    let (folder, seen) = acknowledging();
+    // Past the envelope's expiry nothing is asked, and the refusal says so.
+    let late = NOW + 5_000;
+    let expired = fold_brackets(
+        Some(&folder),
+        &body,
+        &dispatch,
+        &labels,
+        &stopped,
+        &who,
+        late,
+    );
+    assert_eq!(expired.await.unwrap_err(), Reason::Expired);
+    // A stop the box cannot read refuses rather than going out unfolded.
+    let unreadable = Work::Orders(vec![
+        json!({"symbol": "BTCUSDT", "side": "buy", "amount": 1,
+        "stopLoss": "90000"}),
+    ]);
+    let unread = fold_brackets(
+        Some(&folder),
+        &body,
+        &dispatch,
+        &labels,
+        &unreadable,
+        &who,
+        NOW,
+    );
+    assert_eq!(unread.await.unwrap_err(), Reason::BracketUnacknowledged);
+    assert!(seen.lock().unwrap().is_empty());
+
+    let receipt = Receipt {
+        dispatch: &dispatch,
+        symbol_input: Some("BINANCE:BTCUSDT.P"),
+        market: None,
+    }
+    .refused(Reason::BracketUnacknowledged);
+    assert_eq!(receipt["outcome"], "refused");
+    assert_eq!(receipt["error"]["outcome"], "notSent");
+    assert_eq!(receipt["error"]["reason"], "bracketUnacknowledged");
+}
+
+#[tokio::test]
+async fn an_opening_without_a_stop_reads_a_chase_refuses_and_a_close_asks_nothing() {
+    let body = signed(&dispatch_json(market_buy()));
+    let (dispatch, _) = verify(&body, &key(), NOW).unwrap();
+    let labels = vec!["Main".to_owned()];
+    let who = who();
+    let (folder, seen) = acknowledging();
+    let bare = Work::Orders(vec![
+        json!({"symbol": "BTCUSDT", "side": "buy", "amount": 0.001}),
+    ]);
+    let read = fold_brackets(Some(&folder), &body, &dispatch, &labels, &bare, &who, NOW);
+    assert_eq!(read.await.unwrap().unwrap().farthest, None);
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        (&requests[0]["side"], &requests[0]["price"]),
+        (&json!("long"), &Value::Null)
+    );
+    // A governed chase start has no record to decide on: refused, not sent unread.
+    let chase = Work::Chase(json!({"symbol": "BTCUSDT", "side": "sell", "size": 1,
+        "reduceOnly": false}));
+    let refused = fold_brackets(Some(&folder), &body, &dispatch, &labels, &chase, &who, NOW);
+    assert_eq!(refused.await, Err(Reason::BracketUnacknowledged));
+    let closing_chase = Work::Chase(json!({"symbol": "BTCUSDT", "side": "sell", "size": 1,
+        "reduceOnly": true}));
+    let close = Work::Orders(vec![
+        json!({"symbol": "BTCUSDT", "side": "sell", "amount": 1,
+        "reduceOnly": true}),
+    ]);
+    for work in [closing_chase, close, Work::Nothing] {
+        // Even with no route configured: nothing opening is not a refusal.
+        let none = fold_brackets(None, &body, &dispatch, &labels, &work, &who, NOW);
+        assert_eq!(none.await, Ok(None));
+    }
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
