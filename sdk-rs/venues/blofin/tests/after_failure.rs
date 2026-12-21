@@ -933,7 +933,8 @@ fn batch_rows_are_attributed_only_by_exact_client_echo() {
             assert!(
                 h.actions.iter().any(|action| matches!(action,
                     Action::Notice(safe_cex_engine::Notice::CommandDone { command: 7, result })
-                        if result.as_str() == json!(expected_ids).to_string()
+                        if serde_json::from_str::<Vec<&str>>(result.as_str())
+                            .is_ok_and(|ids| ids == expected_ids)
                 )),
                 "{shape}"
             );
