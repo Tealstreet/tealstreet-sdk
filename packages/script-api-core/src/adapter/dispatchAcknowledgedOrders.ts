@@ -52,6 +52,9 @@ const messageOf = (error: unknown): string => {
   }
 };
 const notSent = (message: string) => Object.assign(new Error(message), { outcome: 'notSent' as const });
+/** Two sizes equal but for float noise. */
+const sameSize = (a: number, b: number): boolean => Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b));
+
 const isClosing = (order: PlaceOrderOpts): boolean =>
   order?.reduceOnly === true || order?.close === true || (order?.amount === 0 && isStopLikeOrderType(order?.type));
 
@@ -102,22 +105,28 @@ export const dispatchAcknowledgedOrders = async ({
   let settleBatch: ReturnType<HostOpeningAdmission['reserve']> | undefined;
   let sharedAcknowledgement: Promise<void | readonly (HostAdmittedOpening | undefined)[]> | undefined;
 
-  /** An admitted opening keeps its identity, never grows past its part, and is already rounded. */
+  /**
+   * An admitted opening keeps its identity, never grows past its part, and is already rounded. Sizes are compared
+   * past float noise: a split part (`0.1 - 0.07`) and a host's lot arithmetic (`3 * 0.1`) differ from the rounded
+   * size in the last bits, and refusing over that would withhold an opening whose close already went.
+   */
   const checkAdmitted = (admitted: PlaceOrderOpts, part: Part): PlaceOrderOpts => {
+    const larger = (amount: number) => amount > part.order.amount && !sameSize(amount, part.order.amount);
     if (
       admitted.symbol !== part.order.symbol ||
       admitted.side !== part.order.side ||
       admitted.type !== part.order.type ||
       admitted.reduceOnly ||
       admitted.close ||
-      admitted.amount > part.order.amount
+      larger(admitted.amount)
     ) {
       throw notSent('Opening admission changed the order identity or increased its size');
     }
     const order = prepare(admitted);
-    if (order.amount > part.order.amount) throw notSent('Opening admission increased the order size');
+    if (larger(order.amount)) throw notSent('Opening admission increased the order size');
     if (
-      ['amount', 'price', 'triggerPrice', 'stopLoss', 'takeProfit'].some(
+      !sameSize(order.amount, admitted.amount) ||
+      ['price', 'triggerPrice', 'stopLoss', 'takeProfit'].some(
         (field) => order[field as keyof PlaceOrderOpts] !== admitted[field as keyof PlaceOrderOpts],
       )
     ) {

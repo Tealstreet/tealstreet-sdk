@@ -715,6 +715,14 @@ describe('acknowledged program dispatch', () => {
     expect(f.sent).toEqual([[close()], [limit(3)]]);
   });
 
+  // review of #4355 at 29b47fe9: a host's lot arithmetic leaves float noise, and the close has already gone
+  it('sends a host size that differs from its part only by float noise, rounded', async () => {
+    const f = fixture(policy((orders) => orders.map((order) => allowed({ ...order, amount: 3 * 0.1 }))));
+    const result = await f.adapter.placeOrders([limit(0.3), close()], 'main');
+    expect(result.results?.[0].parts[0].outcome).toBe('accepted');
+    expect(f.sent).toEqual([[close()], [limit(0.3)]]);
+  });
+
   it('retains an accepted receipt and settles once if its reservation publication throws', async () => {
     const settle = vi.fn(() => {
       throw new Error('Ledger publication failed');
