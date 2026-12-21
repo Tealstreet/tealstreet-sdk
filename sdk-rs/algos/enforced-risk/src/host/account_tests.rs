@@ -706,5 +706,8 @@ fn a_host_passes_its_safe_cex_order_rows_as_they_are() {
         }],
     }))
     .unwrap();
-    assert_eq!(request.in_progress_orders[0].status, engine::OrderStatus::Canceling);
+    assert_eq!(
+        request.in_progress_orders[0].status,
+        engine::OrderStatus::Canceling
+    );
 }
