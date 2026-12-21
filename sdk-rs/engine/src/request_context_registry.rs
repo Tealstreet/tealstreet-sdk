@@ -263,7 +263,10 @@ struct BoundAuthority {
 /// engine whose host never fences a command (the managed-socket allocation budget).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-#[expect(clippy::box_collection, reason = "one pointer in the engine; see above")]
+#[expect(
+    clippy::box_collection,
+    reason = "one pointer in the engine; see above"
+)]
 struct Authorities(Option<Box<std::collections::HashMap<CommandId, BoundAuthority>>>);
 
 #[cfg(not(target_arch = "wasm32"))]
