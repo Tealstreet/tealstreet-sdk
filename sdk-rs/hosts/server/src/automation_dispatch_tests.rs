@@ -135,9 +135,11 @@ async fn a_resident_closes_on_its_own_port_and_refuses_an_opening_until_risk_is_
         .await;
 }
 
-/// A box fold route that answers every label with the price asked, keeping each request.
-fn fold_route(
+/// A box fold route that answers every label with the price asked, keeping each request, after
+/// `meanwhile` runs (what changed during the round trip).
+fn fold_route_meanwhile(
     status: u16,
+    meanwhile: impl Fn() + Send + Sync + 'static,
 ) -> (
     crate::farthest_brackets::Folder,
     Arc<std::sync::Mutex<Vec<Value>>>,
@@ -156,10 +158,25 @@ fn fold_route(
             })
             .collect();
         log.lock().unwrap().push(request);
+        meanwhile();
         let answer = serde_json::to_vec(&json!({ "records": records })).unwrap();
         Box::pin(async move { Ok((status, answer)) })
     });
     (crate::farthest_brackets::Folder::new(transport), seen)
+}
+
+fn fold_route(
+    status: u16,
+) -> (
+    crate::farthest_brackets::Folder,
+    Arc<std::sync::Mutex<Vec<Value>>>,
+) {
+    fold_route_meanwhile(status, || {})
+}
+
+fn stopped_buy_work() -> crate::automation::Work {
+    crate::automation::Work::Orders(vec![json!({"symbol": "BTCUSDT", "side": "buy",
+        "amount": 0.001, "stopLoss": 90_000.0})])
 }
 
 #[tokio::test]
@@ -168,21 +185,13 @@ async fn a_governed_opening_asks_under_the_residents_labels_and_refuses_unacknow
         .run_until(async {
             let registry = crate::accounts::tests::registry();
             let account = delegated_account(&registry, "A", "bybit", Tape::default());
-            let digest = account.notify_scope().account_digest;
-            let body = body("A", &digest, buy());
-            let key = key();
-            let (dispatch, _) =
-                crate::automation::verify(&body, &key, crate::accounts::now_ms()).unwrap();
-            let who = crate::audit::Who {
-                user: "A".into(),
-                account: account.name.clone(),
-                venue: "bybit".into(),
-            };
-            let work = crate::automation::Work::Orders(vec![json!({"symbol": "BTCUSDT",
-                "side": "buy", "amount": 0.001, "stopLoss": 90_000.0})]);
+            let body = body("A", &account.notify_scope().account_digest, buy());
+            let now = crate::accounts::now_ms;
+            let (dispatch, _) = crate::automation::verify(&body, &key(), now()).unwrap();
+            let work = stopped_buy_work();
             let admit = |folder| {
                 crate::automation::admit_governed(
-                    &registry, &account, folder, &body, &dispatch, &work, &who,
+                    &registry, &account, folder, &body, &dispatch, &work, &now,
                 )
             };
 
@@ -210,6 +219,76 @@ async fn a_governed_opening_asks_under_the_residents_labels_and_refuses_unacknow
                 Err(crate::automation::Reason::BracketUnacknowledged)
             );
             registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn what_the_round_trip_outlived_refuses_the_opening_after_an_acknowledgement() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let account = delegated_account(&registry, "A", "bybit", Tape::default());
+            let body = body("A", &account.notify_scope().account_digest, buy());
+            let start = crate::accounts::now_ms();
+            let (dispatch, _) = crate::automation::verify(&body, &key(), start).unwrap();
+            let work = stopped_buy_work();
+
+            // The answer arrives as the envelope expires.
+            let asked = std::sync::atomic::AtomicBool::new(false);
+            let expires = dispatch.expires_at_ms;
+            let clock = move || {
+                if asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    expires
+                } else {
+                    start
+                }
+            };
+            let (folder, seen) = fold_route(200);
+            let late = crate::automation::admit_governed(
+                &registry,
+                &account,
+                Some(&folder),
+                &body,
+                &dispatch,
+                &work,
+                &clock,
+            );
+            assert_eq!(late.await, Err(crate::automation::Reason::Expired));
+            assert_eq!(seen.lock().unwrap().len(), 1, "it was asked and answered");
+
+            // The box starts draining during the round trip.
+            let draining = registry.clone();
+            let (folder, _) = fold_route_meanwhile(200, move || draining.start_drain());
+            let now = crate::accounts::now_ms;
+            let drained = crate::automation::admit_governed(
+                &registry,
+                &account,
+                Some(&folder),
+                &body,
+                &dispatch,
+                &work,
+                &now,
+            );
+            assert_eq!(drained.await, Err(crate::automation::Reason::Draining));
+            registry.dispose(&account, Disposal::PageDisposed);
+
+            // An account that is no longer DELEGATED never sends the automated order.
+            let registry = crate::accounts::tests::registry();
+            let cosigned = testing::trading_account(&registry, "A", &init("bybitspot"));
+            assert!(cosigned.delegated().is_none());
+            let (folder, _) = fold_route(200);
+            let released = crate::automation::admit_governed(
+                &registry,
+                &cosigned,
+                Some(&folder),
+                &body,
+                &dispatch,
+                &work,
+                &now,
+            );
+            assert_eq!(released.await, Err(crate::automation::Reason::NoSession));
+            registry.dispose(&cosigned, Disposal::PageDisposed);
         })
         .await;
 }

@@ -355,8 +355,9 @@ fn http_transport(url: reqwest::Url, token: &str) -> Option<Transport> {
             }
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+                // An oversized answer is no answer: it reads as malformed, not a transport failure.
                 if body.len() + chunk.len() > RESPONSE_MAX {
-                    return Err(());
+                    return Ok((status, Vec::new()));
                 }
                 body.extend_from_slice(&chunk);
             }

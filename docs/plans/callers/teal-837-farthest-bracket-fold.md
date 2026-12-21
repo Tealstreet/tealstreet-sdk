@@ -82,19 +82,25 @@ holds it with the same care:
 - **Bearer.** It is one of the boxes'.
 - **Signature.** The envelope verifies exactly as on the box (`teal-656-automation-dispatch.md`:
   Ed25519 over `tealstreet/automation-dispatch/v1\0 || envelope bytes` with the router's key).
-- **Expiry.** `expiresAtMs` is in the future and at most 10 s ahead.
+- **Expiry.** `expiresAtMs` is in the future by the route's clock. Its upper bound allows a few
+  seconds of skew between Vercel and the router (the box enforces 10 s on its own clock).
 - **Owner.** It reads and folds only under the envelope's `owner`, never one from the body.
-- **The envelope is well formed.** `v` is 1 and the envelope has no unknown field, as on the box;
-  the `intentId` UUIDv7 is at most 10 s old and at most 5 s ahead.
+- **The envelope is well formed.** `v` is 1 and the envelope's top level has no unknown field, as
+  on the box. Inside `action` the route reads only `kind`, `side` and `reduceOnly`, so a new action
+  field the box accepts never refuses a fold.
 - **The action is an opening.** `action.kind` is `order` with `reduceOnly: false`, and `side`
   matches the action's (`buy` → `long`). When signed `limits.symbols` is present, `symbol` is in it.
 - **The price is not bound to the action.** The box folds the stop after the resident resolved and
   tick-rounded it, a relative stop resolves only on the box, and TEAL-835 adds planned and Auto SL
-  stops. The route checks only that it is finite and positive. A fold only widens the record, and
-  single use limits a held envelope to one widening of one owner's market and side.
+  stops. The route checks only that it is finite and positive. A fold only widens the record, so
+  a holder of a valid envelope and a box bearer can, once per intent, widen the envelope owner's
+  record on one side for any market (only signed `limits.symbols` narrows it) under up to 32
+  labels, to any price. That pins those budgets until the trader clears them; it never loosens one.
 - **Single use.** A given `intentId` is acted on once, in a record shared across the route's
-  instances (a table or KV, kept at least 15 s), not in memory. A repeat of the identical body may
-  be answered again; a different body is refused.
+  instances (a table or KV, kept until `expiresAtMs` plus the skew allowance), not in memory. A
+  repeat of the byte-identical body must be answered: the box never retries, but its pooled HTTP
+  client may resend a request whose idle connection died. A repeat may fold again (the version
+  rises, nothing else changes). A different body under the same `intentId` is refused.
 - **Nothing persists the body.** No log, trace or error report stores it: within its 10 s it
   would run the order again on a box.
 - **Fold only.** It never clears.
@@ -109,7 +115,11 @@ holds it with the same care:
 ```
 
 A read of an absent row answers `price: null, version: "0", generation: "0"`, as the existing
-GET does. Prices go out as JSON numbers at full float8 precision.
+GET does. A row the trader cleared may hold `price: null` with positive counters; a fold over it
+answers the folded price (`LEAST`/`GREATEST` ignore null). A fold RPC that returns no row (no
+owner) is a non-200. Prices go out as JSON numbers at full float8 precision. The RPCs take one row
+per call: the route makes the labels' calls in parallel, or the box's 5 s budget goes to 32 round
+trips to the database.
 
 The box accepts the answer only when every record meets all of these:
 
@@ -134,6 +144,9 @@ so that errs toward a tighter risk budget, never a looser one.
 
 ## Labels the box keeps
 
+Labels are read once, before the request: a label a holder attaches during the round trip is not
+folded for this opening, as one attached just after it is not.
+
 `departed_labels` only grows while the resident lives, so a renamed account keeps folding under
 its old name too. A stale label's record can then govern an account that later takes that name
 until the trader clears it. Past 32 labels, every governed opening refuses `bracketUnacknowledged`
@@ -147,6 +160,8 @@ It carries the dispatch line's own `user`, `account` and `venue` plus:
 
 - `op: automation.bracketFold`, `triggerId`, `intentId`;
 - `fold` (true when it folded a stop, false for a read) and `labels`;
+- a timeout clipped to the envelope's remaining life is `timeout` (refused `bracketUnacknowledged`);
+  only an envelope already expired before the request is `expired`;
 - when answered, `round_trip_us` (request sent to answer read); otherwise `cause`
   (`unconfigured`, `noLabels`, `tooManyLabels`, `expired`, `timeout`, `transport`, `status` with
   `status`, `malformed`);
@@ -157,6 +172,12 @@ The fold fields add no label, market or price.
 ## Obligations
 
 - **NX (the route):**
+  - mint, store and rotate the per-box bearers (none exist yet);
+  - hold the router's public key (`TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_KEY`) on Vercel;
+  - create the single-use store, a production schema change if it is a table;
+  - fold under the envelope's `owner` as the same auth0 `sub` that `generateSupabaseAccessToken`
+    writes as `user_id`, so the client host reads what the box folded;
+  - accept the receipt reasons `bracketUnacknowledged` and `expired` in the router's closed list;
   - verify, check and answer as above;
   - exempt the route from the zone's catch-all challenge like the other box-to-web routes.
 - **Boxes:** provision `TEALSTREET_FARTHEST_BRACKET_URL` and `TEALSTREET_FARTHEST_BRACKET_TOKEN`

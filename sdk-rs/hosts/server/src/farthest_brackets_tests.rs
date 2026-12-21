@@ -93,7 +93,7 @@ fn a_governed_opening_asks_for_its_market_side_and_farthest_stop() {
         read(&[json!({"symbol": "BTCUSDT", "side": "buy", "amount": 1})]),
         Ok(Some(opening(Side::Long, None)))
     );
-    // A chase opens like an order; reduce-only rows open nothing.
+    // A row that is not reduce-only opens whatever else it carries; reduce-only rows open nothing.
     assert_eq!(
         read(&[json!({"symbol": "BTCUSDT", "side": "sell", "size": 1, "reduceOnly": false})]),
         Ok(Some(opening(Side::Short, None)))
@@ -336,6 +336,7 @@ async fn labels_the_route_would_refuse_refuse_before_any_request() {
     // The route counts UTF-16 units, as zod does: an astral character is two.
     let wide = "é".repeat(ACCOUNT_MAX);
     assert!(send(vec![wide]).await.is_ok());
+    assert!(send(vec!["😀".repeat(ACCOUNT_MAX / 2)]).await.is_ok());
     let astral = "😀".repeat(ACCOUNT_MAX / 2 + 1);
     assert_eq!(send(vec![astral]).await, Err(Unacknowledged::Malformed));
 }

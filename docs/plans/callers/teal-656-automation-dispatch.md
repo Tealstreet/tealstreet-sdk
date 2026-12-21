@@ -90,6 +90,10 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
 4. The enforced-risk interim (§14), for openings only: reduce-only orders and closes pass. A
    missing or older reported revision refuses `riskPolicyStale`; enforced risk on refuses
    `enforcedRiskOn`.
+5. A governed order opening (not yet reachable: step 4 refuses it) asks the farthest-bracket record
+   under every label the box knows for the account and rechecks expiry, intent age, drain,
+   DELEGATED mode and fence after the answer (TEAL-837, `teal-837-farthest-bracket-fold.md`).
+   `expired` can then arrive inside a 200 receipt, not only as a 403 at verify.
 
 **Interim placeholder.** The resident's reported policy comes from TEAL-656 checkbox 1 (SDK
 #4425, `Running::automation_risk_policy`). Until that lands, `reported_risk_policy` returns

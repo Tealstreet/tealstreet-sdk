@@ -471,15 +471,19 @@ pub async fn admit_governed(
     body: &[u8],
     dispatch: &Dispatch,
     work: &Work,
-    who: &crate::audit::Who,
+    clock: &(dyn Fn() -> u64 + Sync),
 ) -> Result<Option<crate::farthest_brackets::Folded>, Reason> {
+    let who = crate::audit::Who {
+        user: account.user.clone(),
+        account: account.name.clone(),
+        venue: account.venue.clone(),
+    };
     let labels: Vec<String> = account.known_labels().into_iter().collect();
-    let now = crate::accounts::now_ms();
-    let folded = fold_brackets(folder, body, dispatch, &labels, work, who, now).await?;
+    let folded = fold_brackets(folder, body, dispatch, &labels, work, &who, clock()).await?;
     if folded.is_none() {
         return Ok(None);
     }
-    let now = crate::accounts::now_ms();
+    let now = clock();
     if now >= dispatch.expires_at_ms
         || crate::order_contract::check_key(&dispatch.intent_id, now).is_err()
     {
@@ -1309,7 +1313,7 @@ pub async fn run(
             body,
             &dispatch,
             &planned.work,
-            &who,
+            &crate::accounts::now_ms,
         )
         .await
     {
