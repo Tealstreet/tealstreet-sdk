@@ -789,7 +789,6 @@ export type EnforcedRiskCandidateWire = {
   legs: EnforcedRiskLegWire[];
   reduceOnly?: boolean;
   closesPosition?: boolean;
-  positionSide?: 'long' | 'short';
   attachedStop?: number;
 };
 /** A translatable message: `key` is the `trade.json` key, `text` its English default. */

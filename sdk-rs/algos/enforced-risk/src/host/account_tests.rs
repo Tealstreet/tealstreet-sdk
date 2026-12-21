@@ -796,8 +796,9 @@ fn a_protective_stop_is_priced_as_the_venue_lists_it_never_as_the_hosts_row() {
     let wire = opening_wire(&held, &request);
     assert!(!sends(&wire), "{wire}");
 
-    // nor another market's amend record under its id
+    // nor another market's amend record under its id, even while the list is incomplete
     held.orders.clear();
+    held.loaded.as_mut().unwrap().orders = false;
     request.stop_terms = vec![
         serde_json::from_value(json!({
             "id": "sl", "symbol": "BTCUSDC", "price": 59_400.0, "nativeSize": 0.1, "whole": true,
@@ -1158,4 +1159,47 @@ fn an_amend_record_protects_nothing_once_a_complete_list_drops_its_stop() {
     held.loaded.as_mut().unwrap().orders = false;
     let wire = opening_wire(&held, &request);
     assert!(sends(&wire), "{wire}");
+}
+
+#[test]
+fn a_cancelled_parent_never_hides_its_open_child() {
+    let mut held = store(Some(long(0.1)));
+    held.venue = "bingx".into();
+    let row = |id: &str| {
+        engine::CancelOrderRef {
+            id: id.into(),
+            symbol: SYMBOL.into(),
+        }
+        .limit_stand_in()
+    };
+    let mut parent = row("101");
+    parent.status = engine::OrderStatus::Canceled;
+    parent.side = engine::OrderSide::Sell;
+    parent.price = 60_100.0;
+    parent.amount = 0.1;
+    parent.remaining = 0.1;
+    let mut child = row("102");
+    child.kind = engine::OrderType::StopLoss;
+    child.side = engine::OrderSide::Buy;
+    child.price = 60_400.0;
+    child.amount = 0.1;
+    child.remaining = 0.1;
+    child.close = Some(false);
+    child.parent_id = Some("101".into());
+    held.orders = vec![owned_long_stop(59_400.0).0, parent, child];
+    let wire = opening_wire(&held, &opening(enforced(false), 0.01));
+    assert!(!sends(&wire), "{wire}");
+}
+
+#[test]
+fn a_candidate_cannot_name_the_hedge_leg_it_closes() {
+    let mut position = long(0.1);
+    position.position_mode = Some(engine::PositionMode::Hedged);
+    let mut held = store(Some(position));
+    held.venue = "binance".into();
+    let mut request = opening(enforced(false), 1.0);
+    request.candidate.side = OrderSide::Sell;
+    request.candidate.position_side = Some(PositionSide::Long);
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
 }

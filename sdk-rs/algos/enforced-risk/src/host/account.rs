@@ -281,7 +281,10 @@ fn with_host_rows<'a>(
     if terms.is_empty()
         && in_progress.is_empty()
         && listed_once
-        && !store.orders.iter().any(creating)
+        && !store
+            .orders
+            .iter()
+            .any(|row| creating(row) || terminal(row))
     {
         return Cow::Borrowed(store);
     }
@@ -382,18 +385,12 @@ fn merged_with_in_progress(
     rows: &[engine::Order],
     in_progress: &[engine::Order],
 ) -> Vec<engine::Order> {
-    let done = |o: &engine::Order| {
-        matches!(
-            o.status,
-            engine::OrderStatus::Canceled | engine::OrderStatus::Closed
-        )
-    };
     let is_creating = |o: &&engine::Order| o.status == engine::OrderStatus::Creating;
     let rest: Vec<&engine::Order> = in_progress.iter().filter(|o| !is_creating(o)).collect();
     let venue_rows = rows
         .iter()
         .map(|row| match rest.iter().find(|o| o.id == row.id) {
-            Some(host) if !done(row) => engine::Order {
+            Some(host) if !terminal(row) => engine::Order {
                 amount: row.amount,
                 remaining: row.remaining,
                 filled: row.filled,
@@ -410,8 +407,16 @@ fn merged_with_in_progress(
         .chain(venue_rows)
         .chain(rest.iter().map(|o| (*o).clone()))
         .filter(|o| seen.insert(o.id.clone()))
-        .filter(|o| !done(o))
+        .filter(|o| !terminal(o))
         .collect()
+}
+
+/// A closed or cancelled row, which the web's open-order list drops before folding legs.
+fn terminal(row: &engine::Order) -> bool {
+    matches!(
+        row.status,
+        engine::OrderStatus::Canceled | engine::OrderStatus::Closed
+    )
 }
 
 /// TS withOrderStop: the side's planned stop becomes the farther of the plan and `own`.
@@ -523,6 +528,8 @@ pub fn decide_opening(
     // trader's own stop on the order takes the auto stop's place for it (TEAL-478)
     let own_stop_under_auto = auto_stop_loss && candidate.attached_stop.is_some();
     let mut candidate = candidate.clone();
+    // the web never names a hedge leg: a placement cannot carry one, so it earns no closing credit
+    candidate.position_side = None;
     let book = if auto_stop_loss {
         state.with_frozen_max_loss(&book, account, &request.symbol, false)
     } else {
