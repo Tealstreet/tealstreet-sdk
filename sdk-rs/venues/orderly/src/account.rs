@@ -1550,7 +1550,16 @@ impl Orderly {
             )),
         })
     }
-    fn commit_fill(&mut self, cx: &mut Cx<'_, Pending>, prepared: PreparedFill) {
+    fn commit_fill(&mut self, cx: &mut Cx<'_, Pending>, order: &Order, prepared: PreparedFill) {
+        // Execution evidence can arrive after the sequence fence has seen the order row.
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.store.note_filled_stop_group(
+            order,
+            prepared
+                .fill
+                .as_ref()
+                .map_or(order.filled, |(_, fill, _)| fill.amount),
+        );
         if let Some((id, total)) = prepared.total {
             self.account.totals.insert(id, total);
         }
@@ -1567,9 +1576,8 @@ impl Orderly {
                 .remove(&self.account.execution_order.pop_front().unwrap());
         }
         self.account.positions_revision += 1;
-        let order_id = fill.order_id.clone();
         cx.fill(fill);
-        if let Some(total) = self.account.totals.get_mut(&order_id)
+        if let Some(total) = self.account.totals.get_mut(&order.id)
             && let Some(enriched) = total.enrich_quote(next)
         {
             *total = enriched;
@@ -1812,7 +1820,7 @@ impl Orderly {
                 timestamp,
             } => {
                 if let Some(fill) = fill {
-                    self.commit_fill(cx, fill);
+                    self.commit_fill(cx, &order, fill);
                 }
                 self.account
                     .order_stamps
@@ -1820,8 +1828,6 @@ impl Orderly {
                 self.account.order_revisions[1] += 1;
                 self.terminal_order(&order.id);
                 self.account.proofs.remove(&order.id);
-                #[cfg(not(target_arch = "wasm32"))]
-                cx.store.note_filled_stop_group(&order);
                 cx.store.upsert_order(*order);
                 return;
             }
@@ -1830,7 +1836,7 @@ impl Orderly {
         for (mapped, fill) in rows {
             let order = mapped.order;
             if let Some(fill) = fill {
-                self.commit_fill(cx, fill);
+                self.commit_fill(cx, &order, fill);
             }
             let timestamp = mapped.timestamp.unwrap_or(ts);
             if !stamp_newer(
@@ -1854,10 +1860,6 @@ impl Orderly {
                 self.terminal_order(&order.id);
             }
             self.account.proofs.insert(order.id.clone(), mapped.proof);
-            #[cfg(not(target_arch = "wasm32"))]
-            if algo {
-                cx.store.note_filled_stop_group(&order);
-            }
             cx.store.upsert_order(order);
         }
     }

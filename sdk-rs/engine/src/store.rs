@@ -739,15 +739,15 @@ impl Store {
     /// Keep terminal execution evidence when a later order snapshot drops the closed row.
     /// Only call this after accepting an execution with a venue-validated group identity.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn note_filled_stop_group(&mut self, order: &Order) {
+    pub fn note_filled_stop_group(&mut self, order: &Order, executed: f64) {
         const MAX_FILLED_STOP_GROUPS: usize = 256;
         if let Some(group_id) = &order.parent_id
             && group_id != &order.id
             && order.kind == crate::model::OrderType::StopLoss
             && order.reduce_only
             && order.status == OrderStatus::Closed
-            && order.filled.is_finite()
-            && order.filled > 0.0
+            && executed.is_finite()
+            && executed > 0.0
         {
             let group = FilledStopGroup {
                 group_id: group_id.clone(),
