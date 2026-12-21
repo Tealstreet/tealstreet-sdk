@@ -3344,7 +3344,10 @@ fn a_read_that_refused_the_uncertain_market_keeps_its_fence() {
     place(
         &mut h,
         31,
-        vec![limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0)],
+        vec![
+            limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0),
+            limit("ETHUSDT", OrderSide::Buy, 0.1, 3000.0),
+        ],
     );
     let first = h.take("/v5/order/create-batch").id;
     h.event(Event::HttpFailed {

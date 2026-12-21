@@ -1448,6 +1448,44 @@ fn an_absent_option_cancel_fences_and_reads_instead_of_cancelling_locally() {
     assert!(h.has_request("/v5/order/realtime"), "one reconcile read");
 }
 
+/// TEAL-934: a market one product's read left out stays fenced when another
+/// product's read is the last to land and releases the account's fences.
+#[test]
+fn another_products_refused_market_stays_fenced() {
+    let mut h = ready(true);
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, EMPTY);
+    }
+    h.message("/private", r#"{"topic":"position","data":[{"category":"inverse","symbol":"BTCUSD","side":"Buy","size":"1000","avgPrice":"50000","unrealisedPnl":"0.01","leverage":"10","positionIdx":0}]}"#);
+    h.advance(5_000.0);
+    h.command(Command::PlaceOrders {
+        command: 87,
+        orders: vec![order("BTCUSD", 1000.0)],
+    });
+    let create = h.take("/v5/order/create-batch");
+    h.event(Event::HttpFailed {
+        request: create.id,
+        error: "connection reset",
+    });
+    h.advance(1.0);
+    h.message(
+        "/private",
+        r#"{"topic":"order","data":[{"category":"inverse","symbol":"BTCUSD","orderId":"other","side":"Buy","orderType":"Limit","orderStatus":"New","price":"50000","qty":"100","leavesQty":"100","cumExecQty":"0"}]}"#,
+    );
+    respond(&mut h, "/v5/order/realtime", "inverse", None, EMPTY);
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, EMPTY);
+    }
+    h.advance(5_000.0);
+    h.command(Command::PlaceOrders {
+        command: 88,
+        orders: vec![order("BTCUSD", 1000.0)],
+    });
+    h.advance(5_000.0);
+    assert!(!h.has_request("/v5/order/create-batch"), "{:?}", h.paths());
+    assert!(failed(&h, 88).message.contains("earlier order"));
+}
+
 /// O5: an option has no leverage setting, and the refusal says so.
 #[test]
 fn option_leverage_is_refused_as_an_option_setting() {
