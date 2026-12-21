@@ -44,6 +44,11 @@ const IDLE_CHECK: Duration = Duration::from_secs(5);
 /// pre-dispatch refusals; a write the account never answers would otherwise keep a return to
 /// COSIGNED busy for good. Past it the write may still rest: its side stays held (`Unresolved`).
 const WRITE_ANSWER: Duration = Duration::from_secs(60);
+/// After a client that maintained Auto SL stops writing, the resident waits this long before its
+/// first write, so a placement the page had in flight shows first (the web's takeover settle).
+const TAKEOVER_SETTLE: Duration = Duration::from_secs(2);
+/// The `rechecks` key that wakes the resident when its takeover settle ends; no venue key is empty.
+const TAKEOVER_RECHECK: &str = "";
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
 /// the stored settings value.
@@ -321,6 +326,10 @@ pub(crate) struct Resident {
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
     writer: Writer,
+    /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
+    acting: Writer,
+    /// When a live client last maintained Auto SL itself (epoch ms), for the takeover settle.
+    client_wrote_at: Option<f64>,
     /// A socket joined since the writer was last sent: send it even if it did not change.
     readvertise: bool,
     /// Read by `run`, and by `send` so a delivery queued during a round ends that round.
@@ -577,6 +586,8 @@ impl Resident {
             rechecks: BTreeMap::new(),
             unpriced: BTreeSet::new(),
             writer: Writer::Client,
+            acting: Writer::Client,
+            client_wrote_at: None,
             readvertise: false,
             inputs: None,
             queued: Vec::new(),
@@ -708,9 +719,13 @@ impl Resident {
                 true
             }
             // the joiner has not heard the holds record or the writer yet
+            // the joiner has not heard the writer either: it is answered now, even mid-send, since
+            // the box counts a standing-down joiner as no writer from its hold on (TEAL-838)
             Input::Joined => {
                 self.published = None;
                 self.readvertise = true;
+                let writer = self.writer_now();
+                self.advertise(writer);
                 false
             }
             Input::Stop => {
@@ -771,9 +786,22 @@ impl Resident {
         self.warned.retain(|key| held.contains(key));
         self.publish_holds();
         let writer = self.writer_now();
-        let became = writer == Writer::Resident && self.writer != Writer::Resident;
+        let became = writer == Writer::Resident && self.acting != Writer::Resident;
+        self.acting = writer;
         self.advertise(writer);
+        if (self.held_live)().writing {
+            self.client_wrote_at = Some(executor::now_ms());
+        }
         if writer != Writer::Resident || !(woken || became) {
+            return;
+        }
+        // a client that maintained until just now may have a placement in flight: let it show
+        let settled_at = self
+            .client_wrote_at
+            .map_or(0.0, |at| at + TAKEOVER_SETTLE.as_millis() as f64);
+        if executor::now_ms() < settled_at {
+            self.rechecks
+                .insert(TAKEOVER_RECHECK.to_owned(), settled_at);
             return;
         }
         // a newer delivery is on its way to this host: maintain on it, not on this one
@@ -962,6 +990,38 @@ impl Resident {
         }
     }
 
+    /// Waits up to `WRITE_ANSWER` for a write's answer, taking inputs meanwhile: a joiner is
+    /// answered at once (TEAL-838), and a delivery or stop is queued for the round to see.
+    async fn await_answer<F: std::future::Future>(
+        &mut self,
+        answer: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        let mut inputs = self.inputs.take();
+        let waited = tokio::time::timeout(WRITE_ANSWER, async {
+            tokio::pin!(answer);
+            loop {
+                let Some(open) = inputs.as_mut() else {
+                    break answer.as_mut().await;
+                };
+                tokio::select! {
+                    output = answer.as_mut() => break output,
+                    input = open.recv() => match input {
+                        Some(input) => {
+                            self.take_input(input);
+                        }
+                        // closed: `run` sees it once this round ends
+                        None => inputs = None,
+                    },
+                }
+            }
+        })
+        .await;
+        if self.inputs.is_none() {
+            self.inputs = inputs;
+        }
+        waited
+    }
+
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
         // a newer delivery or a stop that arrived during this round ends it before it writes
         if self.take_inputs()
@@ -1088,7 +1148,7 @@ impl Resident {
                 .as_ref()
                 .map(|_| (self.owner.clone(), self.port.store().venue.clone())),
         );
-        let answer = tokio::time::timeout(WRITE_ANSWER, queued).await;
+        let answer = self.await_answer(queued).await;
         // answered, or timed out and reported below: either way not cut short
         unanswered.0 = None;
         let Ok(answer) = answer else {

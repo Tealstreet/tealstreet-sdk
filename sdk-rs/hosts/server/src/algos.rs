@@ -1774,7 +1774,7 @@ pub(crate) async fn run_with_identity(
     let resident_stopped = Rc::new(Cell::new(false));
     let resident_auto_stop = auto_stop.map(|gate| {
         let (tx, rx) = mpsc::unbounded_channel();
-        let (held, reach) = (port.clone(), port.clone());
+        let (held, reach, last_word) = (port.clone(), port.clone(), port.clone());
         let resident = crate::resident_auto_stop::Resident::new(
             port.clone(),
             &name,
@@ -1793,7 +1793,26 @@ pub(crate) async fn run_with_identity(
             resident_stopped.clone(),
             resident_marker(&port),
         );
-        cx.spawn(resident.run(rx));
+        let account = name.clone();
+        cx.spawn(async move {
+            use futures_util::FutureExt;
+            let ended = std::panic::AssertUnwindSafe(resident.run(rx))
+                .catch_unwind()
+                .await;
+            // a panicking resident never reached its own exits: pages standing down for it would
+            // stay stood down until they reconnect, so it says `client` here (TEAL-838)
+            if let Err(panic) = ended {
+                let frame = crate::envelope::msg(
+                    &account,
+                    "auto-stop-writer",
+                    serde_json::json!({ "autoStopWriter": "client" }),
+                );
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (last_word.broadcast)(Some(frame))
+                }));
+                std::panic::resume_unwind(panic);
+            }
+        });
         tx
     });
     let tell_resident = |input: crate::resident_auto_stop::Input| {
