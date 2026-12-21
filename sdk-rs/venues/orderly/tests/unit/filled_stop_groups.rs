@@ -217,6 +217,34 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
             2,
         ),
         (
+            "a distinct execution does not forget an established alias",
+            &[
+                Ack,
+                Position(3200, 0),
+                Position(3400, 2),
+                MatchOnly(3100, mapped),
+                MatchAndTrade(3100, mapped),
+                DistinctMatchAndTrade(3100, mapped),
+                Fill(3100, mapped),
+            ],
+            true,
+            2,
+        ),
+        (
+            "a late alias can still name an earlier terminal delivery",
+            &[
+                Ack,
+                Position(3200, 0),
+                Position(3400, 2),
+                MatchOnly(3100, mapped),
+                DistinctMatchAndTrade(3100, mapped),
+                MatchAndTrade(3100, mapped),
+                Fill(3100, mapped),
+            ],
+            true,
+            2,
+        ),
+        (
             "undated first with stale REST",
             &[
                 Ack,

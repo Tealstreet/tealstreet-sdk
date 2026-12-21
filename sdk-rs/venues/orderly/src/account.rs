@@ -130,41 +130,46 @@ struct StopFill {
     last: Option<f64>,
     consistent: bool,
     closed_at: Option<NonZeroU64>,
-    delivery: TerminalDelivery,
+    deliveries: TerminalDeliveries,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-enum TerminalDelivery {
-    Unseen,
-    Seen([Option<String>; 2]),
-    DistinctExecutions,
-}
+#[derive(Default)]
+struct TerminalDeliveries(VecDeque<[Option<String>; 2]>);
 
 #[cfg(not(target_arch = "wasm32"))]
-impl TerminalDelivery {
+impl TerminalDeliveries {
     fn observe(&mut self, ids: [Option<String>; 2], delivered: bool) -> bool {
-        match self {
-            Self::Unseen if delivered && ids.iter().any(Option::is_some) => {
-                *self = Self::Seen(ids);
-            }
-            Self::Seen(previous) => {
-                let same_execution = match (&previous[0], &ids[0]) {
-                    (Some(before), Some(now)) => before == now,
-                    _ => previous[1].is_some() && previous[1] == ids[1],
-                };
-                if same_execution {
-                    for (prior, incoming) in previous.iter_mut().zip(ids) {
-                        if prior.is_none() {
-                            *prior = incoming;
-                        }
-                    }
-                    return true;
+        const MAX_REFERENCES: usize = 8;
+        let trade = ids[0].as_ref().and_then(|trade| {
+            self.0
+                .iter()
+                .position(|prior| prior[0].as_ref() == Some(trade))
+        });
+        let matching = trade.or_else(|| {
+            let matched = ids[1].as_ref()?;
+            let mut candidates = self
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, prior)| prior[1].as_ref() == Some(matched));
+            let (index, prior) = candidates.next()?;
+            (candidates.next().is_none() && (prior[0].is_none() || ids[0].is_none()))
+                .then_some(index)
+        });
+        if let Some(index) = matching {
+            for (prior, incoming) in self.0[index].iter_mut().zip(ids) {
+                if prior.is_none() {
+                    *prior = incoming;
                 }
-                if delivered && ids.iter().any(Option::is_some) {
-                    *self = Self::DistinctExecutions;
-                }
             }
-            _ => {}
+            return true;
+        }
+        if delivered && ids.iter().any(Option::is_some) {
+            if self.0.len() == MAX_REFERENCES {
+                self.0.pop_front();
+            }
+            self.0.push_back(ids);
         }
         false
     }
@@ -1770,17 +1775,18 @@ impl Orderly {
                 .find(|stop| stop.leaf_id == order.id)
                 .expect("terminal observation recorded before delivery");
             let native_match = stop.execution_ids.iter().flatten().any(|id| *id == event);
-            // Only a shared native reference links terminal deliveries for this child.
+            let previously_delivered = !stop.deliveries.0.is_empty();
+            // Only an unambiguous shared native reference links terminal deliveries for this child.
             if stop.consistent
-                && stop.delivery.observe(
+                && stop.deliveries.observe(
                     prepared.native_ids,
                     duplicate || prepared.delivery.is_some(),
                 )
             {
+                self.remember_fill_identity(event);
                 return;
             }
-            position_observed
-                || (native_match && !matches!(stop.delivery, TerminalDelivery::DistinctExecutions))
+            position_observed || (native_match && !previously_delivered)
         } else {
             false
         };
@@ -1790,13 +1796,7 @@ impl Orderly {
         if duplicate {
             return;
         }
-        self.account.executions.insert(event.clone());
-        self.account.execution_order.push_back(event);
-        if self.account.execution_order.len() > 4096 {
-            self.account
-                .executions
-                .remove(&self.account.execution_order.pop_front().unwrap());
-        }
+        self.remember_fill_identity(event);
         if !position_observed {
             self.account.positions_revision += 1;
         }
@@ -1805,6 +1805,17 @@ impl Orderly {
             && let Some(enriched) = total.enrich_quote(next)
         {
             *total = enriched;
+        }
+    }
+
+    fn remember_fill_identity(&mut self, event: String) {
+        if self.account.executions.insert(event.clone()) {
+            self.account.execution_order.push_back(event);
+            if self.account.execution_order.len() > 4096 {
+                self.account
+                    .executions
+                    .remove(&self.account.execution_order.pop_front().unwrap());
+            }
         }
     }
 
@@ -1865,7 +1876,7 @@ impl Orderly {
             last: r.executed_quantity.map(|value| value.0),
             consistent: matches!(r.status.as_ref(), "" | "FILLED"),
             closed_at: None,
-            delivery: TerminalDelivery::Unseen,
+            deliveries: TerminalDeliveries::default(),
         };
         proof.consistent &=
             StopFill::merge_quantity(&mut proof.cumulative, r.executed.map(|value| value.0));
