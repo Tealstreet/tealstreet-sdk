@@ -538,9 +538,13 @@ impl AutoStopState {
     }
 
     /// Rust only (TEAL-875): `remember_own_auto_stop` for a placement recorded held at `held_at`
-    /// and restored later. An id the trader took after that stays the trader's.
+    /// and restored later. An id the trader took after that stays the trader's, under either of
+    /// a Bitunix stop's names (TEAL-959).
     pub fn remember_restored_auto_stop(&mut self, id: &str, account: &str, held_at: f64, now: f64) {
-        let disowned = recorded_at(&self.owned, OwnedMap::Disowned, account, id);
+        let disowned = recorded_ids_of(id)
+            .iter()
+            .filter_map(|name| recorded_at(&self.owned, OwnedMap::Disowned, account, name))
+            .reduce(math_max);
         if disowned.is_none_or(|at| at <= held_at) {
             self.remember_own_auto_stop(id, account, now);
         }

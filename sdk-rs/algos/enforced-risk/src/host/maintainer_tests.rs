@@ -1187,3 +1187,42 @@ fn bitunix_waits_for_the_traders_stop_to_be_put_back() {
     world.pass();
     assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
 }
+
+// TS: "counts from when the old stop is gone, and waits 20 seconds at most" (TEAL-939)
+#[test]
+fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
+    let shared = untagged(stop("77__9__sl", 55_000.0));
+    let leaving = Order {
+        status: OrderStatus::Canceling,
+        ..shared.clone()
+    };
+    let mut world = World::new();
+    world.exchange = "bitunix".into();
+    world.set_orders(vec![shared.clone()]);
+    world.pass();
+    world.set_orders(vec![leaving.clone()]);
+    world.pass();
+    world.advance(8_000.0);
+    world.set_orders(Vec::new());
+    world.pass();
+    world.advance(4_500.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+
+    // still shown as being cancelled: the wait ends 20 s after it started leaving
+    let mut world = World::new();
+    world.exchange = "bitunix".into();
+    world.set_orders(vec![shared]);
+    world.pass();
+    world.set_orders(vec![leaving]);
+    world.pass();
+    world.advance(19_500.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+}

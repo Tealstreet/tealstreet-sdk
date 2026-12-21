@@ -744,7 +744,9 @@ impl Resident {
         let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
         self.warned.retain(|key| held.contains(key));
         self.publish_holds();
-        self.note_shared_stops();
+        if woken {
+            self.note_shared_stops();
+        }
         let writer = self.writer_now();
         let became = writer == Writer::Resident && self.writer != Writer::Resident;
         self.advertise(writer);
@@ -825,22 +827,29 @@ impl Resident {
     /// Notes a stop the venue may put back while a client writes too, so the resident taking
     /// over in that gap still waits for it (TEAL-959).
     fn note_shared_stops(&mut self) {
-        let Some(policy) = self.policy.as_ref() else {
-            return;
-        };
-        if !puts_stops_back(&self.port.store().venue) {
+        let store = self.port.store();
+        if !puts_stops_back(&store.venue) {
             return;
         }
         let now = executor::now_ms();
-        let all = self.snapshot(policy, None, now);
+        let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
+        let positions: Vec<HostPosition> = store
+            .positions
+            .iter()
+            .map(|p| HostPosition {
+                position: position_of(p, None),
+                liquidation_price: None,
+            })
+            .collect();
+        let loaded = store.loaded.unwrap_or_default();
         let remaining = |_: &Order| None;
         let view = StoreView {
-            exchange_name: &all.venue,
-            orders: &all.orders,
-            positions: &all.positions,
-            positions_loaded: all.positions_loaded,
-            positions_complete: all.positions_complete,
-            orders_loaded: all.orders_loaded,
+            exchange_name: &store.venue,
+            orders: &orders,
+            positions: &positions,
+            positions_loaded: loaded.positions,
+            positions_complete: loaded.positions_complete,
+            orders_loaded: loaded.orders,
             market: None,
             live_book: None,
             remaining_native: &remaining,

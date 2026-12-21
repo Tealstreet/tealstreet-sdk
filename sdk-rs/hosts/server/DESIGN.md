@@ -1831,8 +1831,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   - the rest of the web's one-whole-stop rules (TEAL-959). The crate keeps NX master's: the
     single slot on Bybit, HyroTrader, Orderly venues, Bitunix and paper, and Bitunix's 5 s wait
     for a stop it puts back. Like the web on every frame, the resident notes Bitunix's shared
-    stops on every round, writer or not, so taking over mid-put-back still waits; a stop shared
-    and unshared within one round's sends is missed. WOO, BloFin and OKX follow NX #12009 once it
+    stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
+    stop shared and unshared within one round's sends is missed. The opening tighten's pieces
+    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet. WOO, BloFin and OKX follow NX #12009 once it
     merges; until then the resident could place its own whole stop over the trader's there.
     Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add price-based paths TEAL-871 has to weigh

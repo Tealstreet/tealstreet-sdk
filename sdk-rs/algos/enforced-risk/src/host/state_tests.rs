@@ -890,3 +890,19 @@ fn orderly_owns_a_stop_under_an_own_entrys_group() {
     assert!(state.owns_auto_stop(&grouped, std::slice::from_ref(&grouped), ACCOUNT, T0));
     assert!(is_full_slot_stop(&grouped, "woofi"));
 }
+
+/// TEAL-959 (review of #4463): a restored hold whose stop shows under Bitunix's paired name never
+/// takes back a stop the trader set under its plain one after the hold was recorded.
+#[test]
+fn a_restored_hold_never_retakes_a_bitunix_stop_the_trader_took() {
+    let mut state = state();
+    state.disown_auto_stops(&["77".into()], ACCOUNT, T0 + 10.0);
+    state.remember_restored_auto_stop("77__9__sl", ACCOUNT, T0, T0 + 20.0);
+    let paired = Rc::new(bitunix_slot("77__9__sl", 58_000.0));
+    assert!(!state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0));
+    // the control: disowned before the hold, it is the resident's again
+    let mut state = state_with(json!({}));
+    state.disown_auto_stops(&["77".into()], ACCOUNT, T0 - 10.0);
+    state.remember_restored_auto_stop("77__9__sl", ACCOUNT, T0, T0 + 20.0);
+    assert!(state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0));
+}
