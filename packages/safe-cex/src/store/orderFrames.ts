@@ -149,7 +149,8 @@ function readOrder(table: OrderTable, i: number, markets: readonly Market[], tex
     ...(tp !== undefined && { tpTriggerType: triggers[tp] }),
     ...(sl !== undefined && { slTriggerType: triggers[sl] }),
     ...(takeProfit !== undefined && { takeProfit }),
-    ...(stopLoss !== undefined && { stopLoss }),
+    // an own undefined `stopLoss` is the venue saying "no stop", which an omitted one does not (TEAL-963)
+    ...(stopLoss !== undefined ? { stopLoss } : table.stopLossAbsent?.(i) && { stopLoss: undefined }),
     ...(Object.keys(extra).length > 0 && { extra }),
   };
 }

@@ -1602,9 +1602,21 @@ This has landed as the crate `safe-cex-remote-signer` (`sdk-rs/hosts/remote-sign
 `sign.timeout` records the SHA-256 `request_id_hash`, original `sent_socket_id`
 (or null before enqueue/after duplicate-ID waiting), current server `socket_id`,
 monotonic `request_age_ms`, `attachment_age_ms`, `last_heard_age_ms` and a closed
-`cause` (`unanswered`, `suspended`, `duplicate`). Attachment age is time on the
+`cause` (`unanswered`, `suspended`, `duplicate`, `held`). Attachment age is time on the
 current link attachment, not the lifetime of the browser tab. The original
 15-second deadline and all response/ownership/fatal guards are unchanged.
+
+**Silent browser (TEAL-824).** COSIGNED signs only in the page; a hidden tab's
+page can stop running while its worker keeps the socket heard. A sign request
+that times out on the current socket after a frame was heard marks the link
+silent. While silent, an HTTP `GET` sign request (a read) is sent only when no
+other request waits on the browser; the rest wait inside their own 15 s and fail
+NotSent as `held` (`Signing provider is unavailable`, not counted toward the
+fatal streak), never sent. Writes, WS logins and setup are asked as before. Any
+`sign-res` from the signing socket, even one past its deadline, an `attach`, a
+return or a promotion ends the silence and releases held reads at once. The one
+read still asked is how a woken page is noticed. A hidden COSIGNED tab cannot
+co-sign; DELEGATED is the mode that trades in the background.
 
 After all authenticated Session resolvers decline a reply,
 `sign.response_unmatched` records the same ID hash (null for a malformed ID),
@@ -1719,7 +1731,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
-  amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. A journal
+  amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. They trigger
+  on mark wherever the venue's metadata lists mark (`sl_trigger_type`, from the crate's
+  `auto_stop_trigger`, TEAL-755); elsewhere no source is sent and the venue's default stands.
+  KuCoin Futures keeps its default (last) until it keeps mark fresh without an open book. The
+  price is still chosen against last, so a stop within the mark/last spread may trigger at once. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
   backs off); anything else, an unreadable placement answer included, may rest. A placement that
@@ -1831,10 +1847,18 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     positions read releases a hold; a confirmed stop turning Updating or Canceling, or the orders
     going unloaded, lets a second placement through; an unknown amend or cancel is resent; and
     the Hyperliquid/Bitrue place-then-cancel repricing;
-  - the web's one-whole-stop rules (TEAL-936, TEAL-939). The crate knows the single slot only on
-    Bybit and HyroTrader, so on Orderly venues, WOO, BloFin, OKX, Bitunix and paper the resident
-    could still place its own whole stop over the trader's. It only stops adopting the trader's
-    whole stop as an older build's (`NO_LEGACY_ADOPTION_VENUES`; OKX adopts as the web does).
+  - the rest of the web's one-whole-stop rules (TEAL-959). The crate keeps NX master's: the
+    single slot on Bybit, HyroTrader, Orderly venues, Bitunix and paper, and Bitunix's 5 s wait
+    for a stop it puts back. Like the web on every frame, the resident notes Bitunix's shared
+    stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
+    stop shared and unshared within one round's sends is missed. The opening tighten's pieces
+    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet. WOO, BloFin and OKX follow NX #12009 once it
+    merges; until then the resident could place its own whole stop over the trader's there.
+    Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
+    (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add price-based paths TEAL-871 has to weigh
+    for the resident: a slot stop owned by the trigger Auto SL last kept there
+    (`keep_own_slot_trigger_recorded`, `adopt_own_legs_after_fill`), which is how it knows its own
+    stop after a take profit rebuilds it under a new id.
 - **Holders.** Any live socket that does not stand down makes the client the writer. A client that
   stands down (TEAL-838) keeps the resident writing beside it; one that maintains no Auto SL and
   sends no flag (an older mobile build) leaves nobody maintaining the account: it fails safe.

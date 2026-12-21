@@ -19,6 +19,7 @@ pub(crate) fn link(socket: u64, outbox: Outbox) -> Arc<SignerLink> {
                 "cause": match event.failure {
                     Failure::Suspended => "suspended",
                     Failure::Duplicate => "duplicate",
+                    Failure::Held => "held",
                     _ => "unanswered",
                 },
             })

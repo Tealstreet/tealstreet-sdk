@@ -257,6 +257,14 @@ struct Owed {
     sibling_put_backs: Vec<(String, String)>,
     /// A refused cancel row whose put-back was dropped: the order still rests (TEAL-892).
     put_back_skipped: Option<String>,
+    /// TP/SL rows BloFin refused under envelope 0: the rest still go, then the command
+    /// fails with them rather than ending as an empty success (TEAL-954).
+    tpsl_refused: Option<String>,
+    /// Held legs whose put-back BloFin definitely refused after cancelling them, with
+    /// gone-stop words for every terminal (TEAL-954).
+    put_back_gone: Vec<(String, String)>,
+    /// Held legs a put-back accepted, or of unknown outcome, may carry again: none is named gone.
+    put_back_placed: HashSet<String>,
 }
 /// A journal row the account can name: a placement by its symbol (from its caller identity),
 /// or a cancel by its reason. Other rows (an amend, a setting) have their own fallbacks.
@@ -998,6 +1006,52 @@ impl Job {
                 && !kept.holds(store, sources)
         })
     }
+    /// The held legs a put-back step carries again.
+    fn put_back_legs(&self, step: &Step) -> Vec<String> {
+        step.receipts
+            .iter()
+            .filter_map(|receipt| self.owed.put_backs.get(&receipt.identity))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+    /// A definitely refused put-back: each held leg it carried that BloFin cancelled, and
+    /// no other put-back may have carried again, is gone. A leg a cancel found already
+    /// gone was removed, not cancelled, and is not named.
+    fn put_back_refused(&mut self, store: &safe_cex_engine::Store, step: &Step) {
+        for leg in self.put_back_legs(step) {
+            let cancelled = store
+                .order(&leg)
+                .is_some_and(|order| order.status == OrderStatus::Canceled);
+            if !cancelled
+                || self.owed.put_back_placed.contains(&leg)
+                || self.owed.put_back_gone.iter().any(|(gone, _)| *gone == leg)
+            {
+                continue;
+            }
+            if let Some(kept) = self
+                .kept_protection
+                .iter()
+                .find(|kept| kept.order.id == leg)
+            {
+                let order = &kept.order;
+                let text = safe_cex_engine::error::stop_gone_text(
+                    &order.symbol,
+                    order.side,
+                    order.kind,
+                    false,
+                );
+                self.owed.put_back_gone.push((leg, text));
+            }
+        }
+    }
+    /// A put-back accepted, or of unknown outcome, may carry its held legs again.
+    fn put_back_carried(&mut self, step: &Step) {
+        for leg in self.put_back_legs(step) {
+            self.owed.put_back_gone.retain(|(gone, _)| *gone != leg);
+            self.owed.put_back_placed.insert(leg);
+        }
+    }
     /// A queued placement that needs no unsent chunk: an independent order, or a put-back
     /// every one of whose held legs BloFin acknowledged cancelling. Plain read-backs end
     /// before any TP/SL chunk, so none is still queued when a put-back is due.
@@ -1150,11 +1204,21 @@ impl Job {
             });
         Some(safe_cex_engine::error::join_note(&lead, &parts.join("; ")))
     }
-    /// An unknown terminal's words after `base`, the venue's own sentence or, for a reply
-    /// the engine seals itself (staged before each call), the engine's. None while there is
-    /// nothing to name and nothing was staged before.
-    fn unknown_words(&self, base: Option<&str>) -> Option<String> {
-        let parts = self.account();
+    /// An unknown terminal's words after `base`, the venue's own sentence or, for a reply the
+    /// engine seals itself (staged before each call, without legs `in_flight` may carry), the
+    /// engine's. None while there is nothing to name and nothing was staged before.
+    fn unknown_words(&self, base: Option<&str>, in_flight: Option<&Step>) -> Option<String> {
+        let carried = in_flight
+            .map(|step| self.put_back_legs(step))
+            .unwrap_or_default();
+        let mut parts = self.account();
+        parts.extend(
+            self.owed
+                .put_back_gone
+                .iter()
+                .filter(|(leg, _)| !carried.contains(leg))
+                .map(|(_, text)| text.clone()),
+        );
         if parts.is_empty() && !self.owed.staged {
             return None;
         }
@@ -1231,6 +1295,9 @@ impl Step {
     }
     fn is_place(&self) -> bool {
         matches!(self.effect, Effect::Place { .. })
+    }
+    fn is_tpsl_place(&self) -> bool {
+        matches!(self.effect, Effect::Place { family: 1, .. })
     }
     fn intent(&self) -> Intent {
         match self.effect {
@@ -3489,7 +3556,7 @@ impl Blofin {
                 "Your replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
             );
             let _ = cx.present_plan_failure(&plan, words);
-        } else if let Some(words) = active.job.unknown_words(None) {
+        } else if let Some(words) = active.job.unknown_words(None, Some(&step)) {
             active.job.owed.staged = true;
             let _ = cx.present_plan_failure(&plan, words);
         }
@@ -3611,6 +3678,8 @@ impl Blofin {
         error: VenueError,
     ) {
         let unknown = !definite_refusal(&error);
+        // Never released, even over budget: a put-back's leg is definitely gone.
+        let unreleased = error.outcome == Some(Outcome::NotSent);
         let mut error = error;
         if active.job.restoring {
             error.protection =
@@ -3622,7 +3691,7 @@ impl Blofin {
         self.cleanup_job(cx, &active.job);
         // Every terminal of a command that owes protection gives the job's own account.
         let words = if error.outcome == Some(Outcome::Unknown) {
-            active.job.unknown_words(Some(&error.message))
+            active.job.unknown_words(Some(&error.message), None)
         } else {
             active.job.definite_words(&recorded)
         };
@@ -3659,12 +3728,15 @@ impl Blofin {
                                 .is_none_or(|order| order.status == OrderStatus::Canceled)
                     })
                     .map(|(_, symbol)| safe_cex_engine::error::order_gone_text(symbol, unknown));
+                // Legs a refused put-back left cancelled, whatever else ended the command.
+                let gone = std::mem::take(&mut active.job.owed.put_back_gone);
                 let stop_gone = active
                     .job
                     .replacing_stop
                     .as_ref()
                     .filter(|(id, ..)| {
-                        active.job.ids.is_empty()
+                        !gone.iter().any(|(leg, _)| leg == id)
+                            && active.job.ids.is_empty()
                             && cx
                                 .store
                                 .order(id)
@@ -3674,6 +3746,24 @@ impl Blofin {
                         safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, unknown)
                     })
                     .or(order_gone);
+                if !gone.is_empty()
+                    && (!unknown || unreleased)
+                    && error.outcome != Some(Outcome::Unknown)
+                {
+                    error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
+                    // Protection presents the error's own words: keep the command's account.
+                    if let Some(words) = &words {
+                        error.message = words.clone();
+                    }
+                }
+                let stop_gone = gone.into_iter().map(|(_, text)| text).fold(
+                    stop_gone,
+                    |note, leg| match note {
+                        Some(note) if note.contains(&leg) => Some(note),
+                        Some(note) => Some(format!("{note}; {leg}")),
+                        None => Some(leg),
+                    },
+                );
                 match words {
                     // BloFin presents its own Unknown; a definite one replaces the journal's.
                     Some(words) if error.outcome == Some(Outcome::Unknown) => error.message = words,
@@ -3717,7 +3807,13 @@ impl Blofin {
             let error = VenueError::new(format!("{refused} Check Open Orders."));
             return self.end(cx, active, current, error);
         }
-        if let Some(words) = active.job.owed.put_back_skipped.take() {
+        let skipped = active.job.owed.put_back_skipped.take();
+        let refused = active.job.owed.tpsl_refused.take();
+        if let Some(words) = skipped
+            .into_iter()
+            .chain(refused)
+            .reduce(|a, b| format!("{a}; {b}"))
+        {
             let error = VenueError::new(words).partial_ids(&active.job.ids);
             return self.end(cx, active, current, error);
         }
@@ -3977,6 +4073,9 @@ impl Blofin {
                     error.venue_code.as_deref().unwrap_or_default(),
                 );
                 active.job.settle_unreleased(&error);
+                if request.step.is_tpsl_place() {
+                    active.job.put_back_refused(cx.store, &request.step);
+                }
                 // Refused before release (the release check): the Plan still carries the
                 // placements owed, on this call's slot (TEAL-868).
                 if active.job.salvage(&error) {
@@ -3998,6 +4097,9 @@ impl Blofin {
                 error.outcome = Some(Outcome::Unknown);
                 if request.step.is_place() {
                     cx.store.invalidate_order_snapshots();
+                }
+                if request.step.is_tpsl_place() {
+                    active.job.put_back_carried(&request.step);
                 }
             }
             let _ = cx.finish_plan_failed_call(&plan, &request.slot, &request.context);
@@ -4161,6 +4263,13 @@ impl Blofin {
             }
             if request.step.is_place() {
                 cx.store.invalidate_order_snapshots();
+            }
+            if request.step.is_tpsl_place() {
+                if definite_refusal(&error) {
+                    active.job.put_back_refused(cx.store, &request.step);
+                } else {
+                    active.job.put_back_carried(&request.step);
+                }
             }
             // Only a definite refusal proves no replacement exists: put the original back once.
             if request.step.is_place()
@@ -4449,6 +4558,7 @@ impl Blofin {
                     let message = error.clone().unwrap_or_default();
                     let _ = cx.http_write_batch(context, &CODES, *count, &items, message, None);
                 }
+                let any_accepted = !accepted.is_empty();
                 for id in accepted {
                     if cx.store.order(&id).is_none() {
                         self.trading.acknowledged.insert(
@@ -4465,7 +4575,21 @@ impl Blofin {
                     }
                     job.ids.push(id);
                 }
+                if *family == 1 && refused && !unproven && !maybe_live {
+                    job.put_back_refused(cx.store, &request.step);
+                } else if *family == 1 && (any_accepted || unproven || maybe_live) {
+                    job.put_back_carried(&request.step);
+                }
                 if !dispatch_failed {
+                    if *family == 1
+                        && refused
+                        && let Some(words) = error
+                    {
+                        job.owed.tpsl_refused = Some(match job.owed.tpsl_refused.take() {
+                            Some(earlier) => format!("{earlier}; {words}"),
+                            None => words,
+                        });
+                    }
                     return Ok(());
                 }
                 let error = error.unwrap_or_else(|| {
