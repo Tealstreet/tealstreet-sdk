@@ -139,7 +139,7 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         stop_terms: Vec::new(),
         reservations: None,
         in_progress_orders: Vec::new(),
-        ownership_read: None,
+        ownership_reader: None,
     }
 }
 
@@ -1231,57 +1231,46 @@ fn a_stop_the_host_shows_open_is_priced_from_its_venue_row_while_that_row_reads_
     assert!(!sends(&wire), "{wire}");
 }
 
-#[test]
-fn a_read_the_host_answers_settles_ownership_before_the_give_up() {
-    settles_ownership_on_the_hosts_read(Between::Nothing);
+/// The page's one ownership reader as a host runs it for every engine.
+#[derive(Default)]
+struct HostReader {
+    reader: OwnershipReader,
+    started: Option<f64>,
 }
 
-#[test]
-fn a_read_stays_owed_across_calls_that_do_not_answer_it() {
-    settles_ownership_on_the_hosts_read(Between::AnotherPlan);
-}
+impl HostReader {
+    fn start(&mut self, now: f64) {
+        self.reader.attempt_at = Some(now);
+        self.reader.in_flight = true;
+        self.started = Some(now);
+    }
 
-#[test]
-fn a_read_answered_on_a_call_for_an_unknown_market_still_settles() {
-    settles_ownership_on_the_hosts_read(Between::AnswerOnAnUnknownMarket);
-}
+    fn succeed(&mut self, record: Option<Value>) {
+        let at = self.started.take().expect("a read is out");
+        self.reader.in_flight = false;
+        self.reader.folded_started_at =
+            Some(self.reader.folded_started_at.map_or(at, |was| was.max(at)));
+        if record.is_some() {
+            self.reader.record = record;
+        }
+    }
 
-#[test]
-fn a_successful_read_of_no_stored_record_still_settles() {
-    settles_ownership_on_the_hosts_read(Between::NoStoredRecord);
-}
+    fn fail(&mut self) {
+        self.started = None;
+        self.reader.in_flight = false;
+    }
 
-#[test]
-fn a_read_another_engine_ran_settles_this_one_too() {
-    settles_ownership_on_the_hosts_read(Between::AnotherEnginesRead);
-}
-
-#[derive(PartialEq)]
-enum Between {
-    Nothing,
-    AnotherPlan,
-    AnswerOnAnUnknownMarket,
-    NoStoredRecord,
-    /// The web's reader is one per page: a read begun for another account settles this one.
-    AnotherEnginesRead,
-}
-
-/// The Bitunix Full slot: 201's owner is unknown, the record names an old trigger at 59,800,
-/// and once the host's read settles 201 the trader's new stop there is theirs.
-fn settles_ownership_on_the_hosts_read(between: Between) {
-    let mut held = store(Some(long(0.1)));
-    held.venue = "bitunix".into();
-    let mut theirs = traders_whole_stop("201", 59_600.0);
-    theirs.last_update = NOW - 60_000.0;
-    held.orders = vec![theirs];
-    let mut policy = enforced(true);
-    policy.owned = json!({
-        "fresh": true,
-        "legs": { "main": { format!("{SYMBOL}|long|59800"): NOW - 120_000.0 } },
-    });
-    let mut session = RiskSession::default();
-    let mut plan = auto_stop(policy);
-    let plan_with = |session: &mut RiskSession, plan: &mut AutoStopRequest, held: &AlgoStore| {
+    /// Plans `plan` at `now` with the page's reader, writes the records back, starts a read when
+    /// one is due; answers the whole stop and whether a read was due.
+    fn plan(
+        &mut self,
+        session: &mut RiskSession,
+        plan: &mut AutoStopRequest,
+        held: &AlgoStore,
+        now: f64,
+    ) -> (Option<String>, bool) {
+        plan.now = now;
+        plan.ownership_reader = Some(self.reader.clone());
         let AutoStopAnswer::Plan {
             frozen,
             owned,
@@ -1294,94 +1283,112 @@ fn settles_ownership_on_the_hosts_read(between: Between) {
         };
         plan.policy.frozen = frozen;
         plan.policy.owned = owned;
+        if ownership_read_due {
+            self.start(now);
+        }
         (whole_stop_id, ownership_read_due)
-    };
-    if between != Between::AnotherEnginesRead {
-        let (_, due) = plan_with(&mut session, &mut plan, &held);
-        assert!(due, "201's owner is due a read");
     }
-    if between == Between::AnotherPlan {
-        plan.now = NOW + 500.0;
-        plan_with(&mut session, &mut plan, &held);
-    }
-
-    // the host's read, begun at NOW, returned the same record
-    plan.now = NOW + 1_000.0;
-    plan.ownership_read = Some(OwnershipReadAnswer {
-        started_at: NOW,
-        record: (between != Between::NoStoredRecord).then(|| plan.policy.owned.clone()),
-        failed: false,
-    });
-    if between == Between::AnswerOnAnUnknownMarket {
-        let mut elsewhere = plan.clone();
-        elsewhere.symbol = "ETHUSDT".into();
-        let answer = plan_auto_stop(&mut session, &held, &StoreExtras::default(), &elsewhere);
-        assert!(matches!(answer, AutoStopAnswer::NoMarket), "{answer:?}");
-        plan.ownership_read = None;
-        plan.now = NOW + 1_500.0;
-        plan_with(&mut session, &mut plan, &held);
-    } else {
-        plan_with(&mut session, &mut plan, &held);
-    }
-
-    // the trader replaces 201 with their own Full stop at the trigger the record named
-    plan.now = NOW + 2_000.0;
-    plan.ownership_read = None;
-    let mut replaced = traders_whole_stop("202", 59_800.0);
-    replaced.last_update = plan.now;
-    held.orders = vec![replaced];
-    let (whole, _) = plan_with(&mut session, &mut plan, &held);
-    assert_eq!(whole, None, "202 is the trader's");
 }
 
-/// 201's owner is unknown, so a plan asks for a read; the trader holds 202.
-fn a_full_slot_the_trader_holds() -> AlgoStore {
+/// The Bitunix Full slot: 201's owner is unknown and the record names an old trigger at 59,800.
+fn an_unknown_full_slot_stop() -> (AlgoStore, AutoStopRequest) {
     let mut held = store(Some(long(0.1)));
     held.venue = "bitunix".into();
     let mut unknown = traders_whole_stop("201", 59_600.0);
     unknown.last_update = NOW - 60_000.0;
-    held.orders = vec![unknown, traders_whole_stop("202", 59_800.0)];
-    held
+    held.orders = vec![unknown];
+    let mut policy = enforced(true);
+    policy.owned = json!({
+        "fresh": true,
+        "legs": { "main": { format!("{SYMBOL}|long|59800"): NOW - 120_000.0 } },
+    });
+    (held, auto_stop(policy))
 }
 
-fn whole_and_read(
-    session: &mut RiskSession,
-    held: &AlgoStore,
-    plan: &AutoStopRequest,
-) -> (Option<String>, bool) {
-    let AutoStopAnswer::Plan {
-        whole_stop_id,
-        ownership_read_due,
-        ..
-    } = plan_auto_stop(session, held, &StoreExtras::default(), plan)
-    else {
-        panic!("the long is planned");
-    };
-    (whole_stop_id, ownership_read_due)
+/// The trader replaces 201 with their own Full stop at the trigger the record named.
+fn the_trader_replaces_it(held: &mut AlgoStore, at: f64) {
+    let mut replaced = traders_whole_stop("202", 59_800.0);
+    replaced.last_update = at;
+    held.orders = vec![replaced];
+}
+
+#[test]
+fn a_read_the_host_runs_settles_ownership_before_the_give_up() {
+    for record in [true, false] {
+        let (mut held, mut plan) = an_unknown_full_slot_stop();
+        let mut host = HostReader::default();
+        let mut session = RiskSession::default();
+        let (_, due) = host.plan(&mut session, &mut plan, &held, NOW);
+        assert!(due, "201's owner is due a read");
+        let (_, due) = host.plan(&mut session, &mut plan, &held, NOW + 500.0);
+        assert!(!due, "the read is out");
+        // a successful read settles whether or not a record is stored
+        host.succeed(record.then(|| plan.policy.owned.clone()));
+        host.plan(&mut session, &mut plan, &held, NOW + 1_000.0);
+        the_trader_replaces_it(&mut held, NOW + 2_000.0);
+        let (whole, _) = host.plan(&mut session, &mut plan, &held, NOW + 2_000.0);
+        assert_eq!(whole, None, "202 is the trader's (record stored: {record})");
+    }
+}
+
+#[test]
+fn the_pages_read_settles_an_engine_made_after_it() {
+    let (mut held, mut plan) = an_unknown_full_slot_stop();
+    let mut host = HostReader::default();
+    // another account's engine read the record at NOW
+    host.start(NOW);
+    host.succeed(None);
+    let mut session = RiskSession::default();
+    let (_, due) = host.plan(&mut session, &mut plan, &held, NOW + 1_000.0);
+    assert!(!due, "the page's read already covers 201");
+    the_trader_replaces_it(&mut held, NOW + 2_000.0);
+    let (whole, _) = host.plan(&mut session, &mut plan, &held, NOW + 2_000.0);
+    assert_eq!(whole, None, "202 is the trader's");
+}
+
+#[test]
+fn a_failed_page_read_is_retried_on_the_pages_clock() {
+    let (mut held, mut plan) = an_unknown_full_slot_stop();
+    let mut host = HostReader::default();
+    // another account's engine started the page's read at NOW, and it failed
+    host.start(NOW);
+    let mut session = RiskSession::default();
+    let (_, due) = host.plan(&mut session, &mut plan, &held, NOW + 3_000.0);
+    assert!(!due, "the page's read is out");
+    host.fail();
+    let (_, due) = host.plan(&mut session, &mut plan, &held, NOW + 4_000.0);
+    assert!(!due, "a retry waits for the page's interval");
+    let (_, due) = host.plan(&mut session, &mut plan, &held, NOW + 10_000.0);
+    assert!(due, "the page retries on its own clock");
+    host.succeed(None);
+    host.plan(&mut session, &mut plan, &held, NOW + 10_500.0);
+    the_trader_replaces_it(&mut held, NOW + 11_000.0);
+    let (whole, _) = host.plan(&mut session, &mut plan, &held, NOW + 11_000.0);
+    assert_eq!(whole, None, "202 is the trader's");
 }
 
 #[test]
 fn an_older_server_record_never_overrides_the_settings_record() {
-    let held = a_full_slot_the_trader_holds();
-    let taken = json!({ "fresh": true, "ids": { "main": { "202": NOW - 60_000.0 } } });
+    let mut held = store(Some(long(0.1)));
+    held.venue = "bitunix".into();
+    held.orders = vec![traders_whole_stop("202", 59_800.0)];
     let mut policy = enforced(true);
     policy.owned = json!({
         "fresh": true,
         "ids": { "main": { "202": NOW - 60_000.0 } },
         "disowned": { "main": { "202": NOW - 10_000.0 } },
     });
-    let mut session = RiskSession::default();
     let mut plan = auto_stop(policy);
-    let (whole, due) = whole_and_read(&mut session, &held, &plan);
-    assert_eq!((whole, due), (None, true), "the trader took 202 back");
+    let mut host = HostReader::default();
+    let mut session = RiskSession::default();
+    let (whole, _) = host.plan(&mut session, &mut plan, &held, NOW);
+    assert_eq!(whole, None, "the trader took 202 back");
 
-    // a read begun before the trader took it back answers with the older record
-    plan.now = NOW + 1_000.0;
-    plan.ownership_read = Some(OwnershipReadAnswer {
-        started_at: NOW - 20_000.0,
-        record: Some(taken),
-        failed: false,
-    });
-    let (whole, _) = whole_and_read(&mut session, &held, &plan);
+    // a read begun before the trader took it back returns the older record
+    host.start(NOW - 20_000.0);
+    host.succeed(Some(
+        json!({ "fresh": true, "ids": { "main": { "202": NOW - 60_000.0 } } }),
+    ));
+    let (whole, _) = host.plan(&mut session, &mut plan, &held, NOW + 1_000.0);
     assert_eq!(whole, None, "202 stays the trader's");
 }

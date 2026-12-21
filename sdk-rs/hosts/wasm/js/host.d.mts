@@ -841,7 +841,7 @@ export type EnforcedRiskOpeningRequest = {
    */
   inProgressOrders?: unknown[];
   /** As the Auto SL request's. */
-  ownershipRead?: EnforcedRiskOwnershipReadAnswer;
+  ownershipReader?: EnforcedRiskOwnershipReader;
 };
 export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }
@@ -879,16 +879,22 @@ export type EnforcedRiskAutoStopRequest = {
   /** Read only. */
   reservations?: EnforcedRiskReservationsWire;
   inProgressOrders?: unknown[];
-  /** A read of the server's ownership record the host completed (`ownershipReadDue` asks for one). */
-  ownershipRead?: EnforcedRiskOwnershipReadAnswer;
+  /** The page's ownership reader as the host runs it; absent, it has never read. */
+  ownershipReader?: EnforcedRiskOwnershipReader;
 };
 /**
- * A read of the server's `trade.enforcedRiskAutoStopOwned` the host completed: when it began (epoch ms), the record it
- * read (absent when none is stored) and whether it failed. The web runs one reader for the page, so pass every read the
- * host ran after this engine was created, whichever engine asked for it. `policy.owned` stays the settings' record;
- * the engine merges the read over it.
+ * The page's one reader of the server's `trade.enforcedRiskAutoStopOwned` (the web's `readServerRecord`), which the
+ * host runs and passes to every engine alike: when its latest successful read began, when it last tried (epoch ms,
+ * absent when never), whether a read is out, and every successful read's record merged (absent while none is stored).
+ * Reset it when the signed-in owner changes. `policy.owned` stays the settings' record; the engine merges the read over
+ * it.
  */
-export type EnforcedRiskOwnershipReadAnswer = { startedAt: number; record?: unknown; failed?: boolean };
+export type EnforcedRiskOwnershipReader = {
+  foldedStartedAt?: number;
+  attemptAt?: number;
+  inFlight?: boolean;
+  record?: unknown;
+};
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }
   | { kind: 'none'; reason: EnforcedRiskAutoStopReason; minStopDistancePct?: number }
@@ -909,6 +915,10 @@ export type EnforcedRiskAutoStopAnswer =
      * before the next plan. The engine keeps the rest of Auto SL's memory between calls itself.
      */
     owned: unknown;
-    /** A read of the server's ownership record is due: pass it as `ownershipRead` on a later call. */
+    /**
+     * Start the page reader's read now: `attemptAt` is this request's `now` and it is in flight. A success raises
+     * `foldedStartedAt` to that `now` and merges its record; a failure only ends the flight. The maintainer around the
+     * plan (the web's flat marker after a flat plan, the writes) stays the host's.
+     */
     ownershipReadDue: boolean;
   };

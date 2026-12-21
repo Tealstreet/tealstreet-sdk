@@ -19,7 +19,7 @@ use super::opening::{
     AutoStopRefusalReason, OpeningDecision, OpeningOptions, auto_stop_worded,
     decide_enforced_risk_opening,
 };
-use super::state::{AutoStopState, HostPosition, OwnershipRead};
+use super::state::{AutoStopState, HostPosition};
 use crate::cli_gate::{build_cli_enforced_risk_book, reserve_store_book};
 use crate::port::{StoreExtras, TradeRead, order_of, position_of, read_trade};
 use crate::reservations::{Reservations, no_reservations};
@@ -96,31 +96,32 @@ impl PolicyRecord {
 #[derive(Default)]
 pub struct RiskSession {
     state: Option<AutoStopState>,
-    /// Whether the session asked for a read of the server's record no answer has met yet.
-    read_due: bool,
 }
 
-/// A read of the server's ownership record the host completed: when it began, and the record it
-/// read (absent when none is stored) unless it failed. The web runs one reader for the page, so
-/// any read the host ran after this engine was created answers it, whichever engine asked.
+/// The page's one reader of the server's ownership record, which the host runs for every engine
+/// (TS readServerRecord): when its latest successful read began, when it last tried, whether a
+/// read is out, and every successful read's record merged. Absent times are never.
 /// `policy.owned` stays the settings' record, as the web's reader merges into page memory.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OwnershipReadAnswer {
-    pub started_at: f64,
+pub struct OwnershipReader {
+    #[serde(default)]
+    pub folded_started_at: Option<f64>,
+    #[serde(default)]
+    pub attempt_at: Option<f64>,
+    #[serde(default)]
+    pub in_flight: bool,
     #[serde(default)]
     pub record: Option<Value>,
-    #[serde(default)]
-    pub failed: bool,
 }
 
 impl RiskSession {
     /// The session's state with `policy`'s settings, as a settings change reaches the web's, and
-    /// the host's answer to its ownership read folded in (TS setAutoStopOwnedReader's reader).
+    /// the page's reader as the host runs it (TS setAutoStopOwnedReader's reader).
     fn state(
         &mut self,
         policy: &PolicyRecord,
-        answered: Option<&OwnershipReadAnswer>,
+        reader: Option<&OwnershipReader>,
     ) -> &mut AutoStopState {
         let state = self.state.get_or_insert_with(|| {
             let mut state = policy.state();
@@ -133,25 +134,19 @@ impl RiskSession {
         state.set_auto_stop_excluded(&policy.excluded);
         // the answer carries the whole record
         state.take_owned_changes();
-        self.read_due |= !state.take_ownership_reads().is_empty();
-        if let Some(answer) = answered {
-            let read = OwnershipRead {
-                generation: state.ownership_read_generation(),
-                started_at: answer.started_at,
-            };
-            let record = answer.record.clone().unwrap_or(Value::Null);
-            state.fold_server_record(read, (!answer.failed).then_some(&record));
-            self.read_due = false;
+        let never = f64::NEG_INFINITY;
+        let reader = reader.cloned().unwrap_or_default();
+        if let Some(record) = &reader.record {
+            state.merge_read_record(record);
         }
+        state.set_page_reader(
+            reader.folded_started_at.unwrap_or(never),
+            reader.attempt_at.unwrap_or(never),
+            reader.in_flight,
+        );
+        // the host runs the read: the plan's answer says when one is due
+        state.take_ownership_reads();
         state
-    }
-
-    /// Whether the session waits on a read of the server's record.
-    fn read_due(&mut self) -> bool {
-        if let Some(state) = self.state.as_mut() {
-            self.read_due |= !state.take_ownership_reads().is_empty();
-        }
-        self.read_due
     }
 }
 
@@ -187,9 +182,9 @@ pub struct OpeningRequest {
     /// and `rest`): placements, cancels and amends the store may not show yet.
     #[serde(default, deserialize_with = "host_rows")]
     pub in_progress_orders: Vec<engine::Order>,
-    /// The host's answer to the ownership read the last answer asked for.
+    /// The page's ownership reader as the host runs it; absent, it has never read.
     #[serde(default)]
-    pub ownership_read: Option<OwnershipReadAnswer>,
+    pub ownership_reader: Option<OwnershipReader>,
 }
 
 /// What [`decide_opening`] answers, tagged by `kind`.
@@ -248,9 +243,9 @@ pub struct AutoStopRequest {
     /// As [`OpeningRequest::in_progress_orders`].
     #[serde(default, deserialize_with = "host_rows")]
     pub in_progress_orders: Vec<engine::Order>,
-    /// The host's answer to the ownership read the last answer asked for.
+    /// As [`OpeningRequest::ownership_reader`].
     #[serde(default)]
-    pub ownership_read: Option<OwnershipReadAnswer>,
+    pub ownership_reader: Option<OwnershipReader>,
 }
 
 /// A stop row's terms while an amend of it may or may not have landed: the farthest trigger, the
@@ -287,8 +282,7 @@ pub enum AutoStopAnswer {
         frozen: Value,
         /// The ownership record after this plan (`trade.enforcedRiskAutoStopOwned`).
         owned: Value,
-        /// A read of the server's ownership record is due: answer it with `ownershipRead` on a
-        /// later call.
+        /// Start the page reader's read now, begun at this request's `now`.
         ownership_read_due: bool,
     },
 }
@@ -542,7 +536,7 @@ pub fn decide_opening(
     request: &OpeningRequest,
 ) -> OpeningAnswer {
     let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
-    let state = &*session.state(&request.policy, request.ownership_read.as_ref());
+    let state = &*session.state(&request.policy, request.ownership_reader.as_ref());
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return OpeningAnswer::NoMarket;
     };
@@ -642,7 +636,7 @@ pub fn plan_auto_stop(
     // on the host's book
     let venue_rows = store;
     let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
-    let state = session.state(&request.policy, request.ownership_read.as_ref());
+    let state = session.state(&request.policy, request.ownership_reader.as_ref());
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return AutoStopAnswer::NoMarket;
     };
@@ -708,13 +702,14 @@ pub fn plan_auto_stop(
     };
     let frozen = state.frozen().clone();
     let owned = state.owned().to_json();
+    let ownership_read_due = !state.take_ownership_reads().is_empty();
     AutoStopAnswer::Plan {
         result: plan.result,
         open: plan.open,
         whole_stop_id: plan.whole.map(|o| o.id.clone()),
         frozen,
         owned,
-        ownership_read_due: session.read_due(),
+        ownership_read_due,
     }
 }
 

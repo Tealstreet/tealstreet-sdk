@@ -1204,23 +1204,31 @@ impl AutoStopState {
         });
     }
 
-    /// The generation a read begun now belongs to; an answer from an older one is ignored.
-    pub fn ownership_read_generation(&self) -> u64 {
-        self.read_generation
-    }
-
     /// The answer to a queued read: the stored record, or `None` when it failed.
     pub fn fold_server_record(&mut self, read: OwnershipRead, stored: Option<&Value>) {
         if read.generation != self.read_generation {
             return;
         }
         if let Some(stored) = stored {
-            self.page = merge_auto_stop_owned(&self.page, &read_auto_stop_owned(stored))
-                .unwrap_or_default();
-            self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
+            self.merge_read_record(stored);
             self.folded_read_started_at = math_max(self.folded_read_started_at, read.started_at);
         }
         self.read_in_flight = false;
+    }
+
+    /// A record the server read returned, merged into page memory (TS readServerRecord's fold).
+    pub fn merge_read_record(&mut self, stored: &Value) {
+        self.page =
+            merge_auto_stop_owned(&self.page, &read_auto_stop_owned(stored)).unwrap_or_default();
+        self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
+    }
+
+    /// The page's one reader as a host runs it for every engine (TS readServerRecord's module
+    /// state): when its latest successful read began, its last attempt, and whether one is out.
+    pub fn set_page_reader(&mut self, folded_started_at: f64, attempt_at: f64, in_flight: bool) {
+        self.folded_read_started_at = folded_started_at;
+        self.read_attempt_at = attempt_at;
+        self.read_in_flight = in_flight;
     }
 
     // ports JS `!(a > b)`, which NaN satisfies
