@@ -61,5 +61,6 @@ An IP-whitelisted key authenticated from an unlisted IP: WS auth does not enforc
 subscription sent right after the login, so only an order change after that makes it unsafe. It is
 never trusted while a write is unfinished (`trading.settled()`): it may show either side of that write,
 and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out and
-`loaded.ordersStale` stays set. Reconnect with backoff for a new account snapshot once trading
-is settled. Keep the stream open while a stop replacement still needs it for the cancel.
+`loaded.ordersStale` stays set. A skipped row for a potentially working order is also incomplete.
+Reconnect with backoff for a new account snapshot once trading is settled.
+Keep the stream open while a stop replacement still needs it for the cancel.

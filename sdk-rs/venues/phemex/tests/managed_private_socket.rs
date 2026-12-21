@@ -402,6 +402,49 @@ fn an_unsafe_first_snapshot_preserves_newer_rows_until_the_next_covering_snapsho
 }
 
 #[test]
+fn an_unrecognized_working_order_keeps_the_snapshot_stale_until_a_retry() {
+    let mut h = Harness::new();
+    h.advance(NOW + 4_000.);
+    let first = h.socket();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    assert!(!h.e.store().loaded().orders_stale);
+
+    h.event(Event::WsClosed {
+        socket: first,
+        code: 1006,
+    });
+    h.advance(NOW + 10_000.);
+    let replacement = h.socket();
+    assert_ne!(replacement, first);
+    h.open();
+    h.message(AUTHED);
+    let incomplete = snapshot(1)
+        .replace("one", "unread-stop")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2");
+    h.message(&incomplete);
+    assert!(h.e.store().order("unread-stop").is_none());
+    assert!(
+        h.e.store().loaded().orders_stale,
+        "an unreadable stop can still rest"
+    );
+    assert!(
+        h.e.store().order("one").is_some(),
+        "the old rows are still the last known coverage"
+    );
+
+    h.advance(NOW + 20_000.);
+    assert_ne!(h.socket(), replacement);
+    h.open();
+    h.message(AUTHED);
+    h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+    assert!(!h.e.store().loaded().orders_stale);
+    assert!(h.e.store().order("one").is_none());
+}
+
+#[test]
 fn account_ping_and_aop_require_accepted_login() {
     let mut h = Harness::new();
     let socket = h.socket();

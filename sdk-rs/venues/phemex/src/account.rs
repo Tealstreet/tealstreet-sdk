@@ -1514,19 +1514,20 @@ impl PhemexPerpetuals {
                 return true;
             }
         };
-        let skipped = orders.iter().flatten().filter(|row| {
-            cx.store.market(&row.symbol.to_ascii_uppercase()).is_some() && row.unrecognized()
-        });
-        let skipped = skipped
-            .map(|row| {
+        let mut skipped_working_order = false;
+        for row in orders.iter().flatten() {
+            if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() || !row.unrecognized() {
+                continue;
+            }
+            skipped_working_order |= !row.terminal();
+            cx.notice(
+                Level::Warn,
+                code::ROW_SKIPPED,
                 format!(
                     "Phemex skipped order {} with unsupported status {} or type {}",
                     row.order_id, row.status, row.kind
-                )
-            })
-            .collect::<Vec<_>>();
-        for message in skipped {
-            cx.notice(Level::Warn, code::ROW_SKIPPED, message);
+                ),
+            );
         }
         if orders.as_ref().is_some_and(|rows| {
             rows.iter().any(|row| {
@@ -1685,6 +1686,7 @@ impl PhemexPerpetuals {
         }
         if let Some(rows) = orders {
             let safe_snapshot = snapshot
+                && !skipped_working_order
                 && self.account.snapshot_revision == Some(self.account.order_revision)
                 && self.trading.settled();
             let mut staged = Vec::new();
