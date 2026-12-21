@@ -62,6 +62,11 @@ rows revoke prior edit provenance rather than borrowing missing fields, and v1
 frames cannot grant it. A complete accepted native row can grant it again.
 The shared engine reports this refusal as a warning only with no write effects.
 
+A position-tied stop (native amount 0: a filled bracket's legs, or a position TP/SL
+from Lighter's own site) closes the whole position and is a valid original (TEAL-942).
+It moves only by native ModifyOrder with amount 0 while it waits on MARK, price only:
+a size change, or any edit that would need a cancel and replacement, refuses `NotSent`.
+
 ## Builder-fee exemptions
 
 Attributed Lighter orders carry Tealstreet's builder fee (`builder()` in

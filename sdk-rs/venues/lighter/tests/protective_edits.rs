@@ -1328,3 +1328,117 @@ fn only_the_references_a_row_carries_are_observed() {
     );
     assert_eq!(seen(&e), [NOW + 1.0, NOW + 4.0, NOW + 4.0]);
 }
+
+/// TEAL-942: a bracket's TP leg, once its entry fills, is a position-tied TP (native
+/// amount 0, standalone links) beside a sized TP added later. Both move by tx17.
+/// `tied_left` is the whole-position leg's `remaining_base_amount`: '0', or the size it closes.
+fn bracket_and_later_tp(trigger_status: &str, tied_left: &str) -> (Engine<Lighter>, Feeds, Timers) {
+    let (mut e, feeds, timers) = boot();
+    let tp = |id: &str, client: &str, amount: &str, left: &str| {
+        let mut row = original();
+        row["order_index"] = json!(id);
+        row["client_order_index"] = json!(client);
+        row["type"] = json!(4);
+        row["trigger_status"] = json!(trigger_status);
+        row["trigger_price"] = json!("120");
+        row["price"] = json!("118.8");
+        row["initial_base_amount"] = json!(amount);
+        row["remaining_base_amount"] = json!(left);
+        row
+    };
+    message(
+        &mut e,
+        feeds.private,
+        NOW,
+        &json!({"channel":"account_all_orders","orders":[tp("50","124","0",tied_left),tp("51","125","2","2")]})
+            .to_string(),
+    );
+    drain_at(&mut e, &mut vec![], NOW);
+    (e, feeds, timers)
+}
+fn amend_tp(e: &mut Engine<Lighter>, id: &str, amount: Option<f64>) -> Vec<Action> {
+    e.handle(
+        NOW,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: id.into(),
+            price: Some(110.),
+            amount,
+        }),
+    );
+    safe_cex_engine::test_support::prepared_actions(e, NOW)
+}
+#[test]
+fn a_bracket_tp_and_a_later_standalone_tp_both_move_by_native_modify() {
+    for (id, amount, base, tied_left) in [
+        ("50", None, 0, "0"),
+        ("50", None, 0, "2"),
+        ("50", Some(0.), 0, "2"),
+        ("51", None, 2000, "0"),
+    ] {
+        let (mut e, _, mut t) = bracket_and_later_tp("mark-price", tied_left);
+        let out = amend_tp(&mut e, id, amount);
+        let n = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.contains("nextNonce") => Some(r.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{id}/{amount:?}/{tied_left}: {:?}", failures(&out)));
+        reply_at(&mut e, NOW, &n, 200, r#"{"code":200,"nonce":10}"#);
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let r = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.contains("sendTx") => Some(r.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{id}/{amount:?}/{tied_left}: {:?}", failures(&out)));
+        assert_eq!(new_type(&r), 17, "{id}");
+        let wire = tx(&r);
+        assert_eq!(wire["Index"], id.parse::<u64>().unwrap());
+        assert_eq!(
+            wire["BaseAmount"], base,
+            "{id}: a whole-position TP stays whole"
+        );
+        assert_eq!(wire["TriggerPrice"], 11_000);
+        assert_eq!(wire["Price"], 10_890);
+        ack(&mut e, &r, NOW);
+        let out = advance(&mut e, &mut t, NOW + 1000.);
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, .. }))),
+            "{id}: {out:?}"
+        );
+    }
+}
+#[test]
+fn a_whole_position_tp_refuses_a_size_change_or_a_replacement_before_any_write() {
+    for (status, amount, words) in [
+        ("mark-price", Some(1.), "only its price can change"),
+        ("untriggered", None, "waits on the mark price"),
+    ] {
+        let (mut e, _, _) = bracket_and_later_tp(status, "2");
+        let out = amend_tp(&mut e, "50", amount);
+        assert!(
+            !out.iter().any(|a| matches!(a, Action::Http(_))),
+            "{status}: {out:?}"
+        );
+        assert!(
+            out.iter().any(
+                |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.outcome == Some(Outcome::NotSent) && error.message.contains(words))
+            ),
+            "{status}: {out:?}"
+        );
+        assert!(e.store().order("50").is_some());
+    }
+}
+fn failures(out: &[Action]) -> Vec<String> {
+    out.iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.message.clone()),
+            _ => None,
+        })
+        .collect()
+}

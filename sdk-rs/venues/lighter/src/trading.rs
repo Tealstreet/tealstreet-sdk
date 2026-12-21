@@ -642,7 +642,23 @@ impl Lighter {
                     );
                     return;
                 }
+                let original = self
+                    .protection
+                    .originals
+                    .get(&old.id)
+                    .filter(|original| original.observed == old);
+                let tied = original.is_some_and(protection::Original::position_tied);
+                if tied && amount.is_some_and(|total| total != old.amount) {
+                    refuse(
+                        cx,
+                        not_sent(
+                            "Lighter stop not changed: it closes the whole position, so only its price can change",
+                        ),
+                    );
+                    return;
+                }
                 let left = match amount
+                    .filter(|_| !tied)
                     .map(|total| safe_cex_engine::num::left_of_total(total, old.filled))
                     .transpose()
                 {
@@ -653,11 +669,6 @@ impl Lighter {
                     }
                 };
                 let kind = old.kind;
-                let original = self
-                    .protection
-                    .originals
-                    .get(&old.id)
-                    .filter(|original| original.observed == old);
                 let max_slippage_pct = original.and_then(protection::Original::market_slippage_pct);
                 if original.is_some_and(|original| matches!(original.native.order_type, 2 | 4))
                     && max_slippage_pct.is_none()
@@ -693,7 +704,12 @@ impl Lighter {
                     implied_volatility: None,
                     attached_stop_scope: None,
                 };
-                let mut steps = match self.prepare_orders(cx, vec![opts]) {
+                let prepared = if tied {
+                    self.prepare_tied(cx, opts, &old)
+                } else {
+                    self.prepare_orders(cx, vec![opts])
+                };
+                let mut steps = match prepared {
                     Ok(steps) => steps,
                     Err(error) => {
                         refuse(cx, not_sent(error));
@@ -783,6 +799,15 @@ impl Lighter {
                         },
                         trigger_price: orders[0].native.trigger_price,
                     })]);
+                } else if tied {
+                    // A replacement could not be put back whole-position; only a modify keeps it.
+                    refuse(
+                        cx,
+                        not_sent(
+                            "Lighter stop not changed: a whole-position stop can only be moved while it waits on the mark price; re-place it",
+                        ),
+                    );
+                    return;
                 } else if protection.is_some() {
                     steps.push_front(Step::Cancel(Box::new(old.clone())));
                 } else {
@@ -2530,6 +2555,30 @@ impl Lighter {
             grouping: if orders.len() == 3 { 3 } else { 1 },
             orders,
         })
+    }
+
+    /// The edit of a whole-position stop: one leg priced as placement prices it, sent with
+    /// native amount 0 so it keeps closing the whole position, like a bracket's legs.
+    fn prepare_tied(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        mut opts: PlaceOrderOpts,
+        old: &Order,
+    ) -> Result<VecDeque<Step>, String> {
+        let market = cx
+            .store
+            .market(&opts.symbol)
+            .ok_or_else(|| format!("Market {} not found", opts.symbol))?;
+        // Sizes only the pricing; the amount sent is 0.
+        opts.amount = market.precision.amount;
+        let mut legs = self.prepare_native(cx, &opts, true)?;
+        let (Some(mut leg), true) = (legs.pop(), legs.is_empty()) else {
+            return Err("Lighter stop not changed: split edit unsupported".into());
+        };
+        leg.native.amount = 0;
+        leg.order.amount = old.amount;
+        leg.order.remaining = old.remaining;
+        Ok(VecDeque::from([Step::Place(vec![leg])]))
     }
 
     fn prepare_one(
