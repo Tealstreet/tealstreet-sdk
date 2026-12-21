@@ -982,6 +982,8 @@ impl Okx {
         ord_id: &str,
         algo_id: &str,
     ) {
+        // A later page may fail before the census can publish its coverage.
+        cx.hold_order_coverage();
         let ids: Vec<&str> = [ord_id, algo_id]
             .into_iter()
             .filter(|id| !id.is_empty())
@@ -1350,11 +1352,10 @@ impl Okx {
                 // Keep the fences and cancel routes the census cannot resolve.
                 let mut unproven = std::mem::take(&mut self.account.census_unproven);
                 let stream_gap = self.connections.iter().any(|connection| connection.order_gap);
-                if !clean || stream_gap {
-                    unproven.push(String::new());
-                }
+                let whole_account = [String::new()];
+                let uncovered = if !clean || stream_gap { &whole_account[..] } else { &unproven };
                 if cx
-                    .commit_orders_read_from(earliest, scope, |_| true, rows, &unproven)
+                    .commit_orders_read_from(earliest, scope, |_| true, rows, uncovered)
                     .is_none()
                 {
                     self.census_follow_up(cx, started + CENSUS_FOLLOW_UP_MS);
@@ -1362,10 +1363,10 @@ impl Okx {
                 }
                 let incomplete_first_list = !cx.store.loaded().orders && !refused.is_empty();
                 cx.store.set_orders_loaded();
-                if !unproven.is_empty() || incomplete_first_list {
+                if !uncovered.is_empty() || incomplete_first_list {
                     cx.hold_order_coverage();
                 }
-                if !stream_gap && !unproven.is_empty() {
+                if !stream_gap && !uncovered.is_empty() {
                     let delay = CENSUS_FOLLOW_UP_MS * f64::from(1 << self.account.unproven_census_streak.min(4));
                     self.account.unproven_census_streak = self.account.unproven_census_streak.saturating_add(1);
                     self.census_follow_up(cx, cx.now + delay);
@@ -1373,7 +1374,10 @@ impl Okx {
                     self.account.unproven_census_streak = 0;
                 }
                 unproven.extend(refused.iter().cloned());
-                cx.orders_reconciled_except(&unproven, epoch);
+                cx.orders_reconciled_except(
+                    if stream_gap { &whole_account } else { &unproven },
+                    epoch,
+                );
                 for (id, observed) in algos {
                     if cx.store.order(&id) == Some(&observed.order)
                         && !self.account.order_versions.get(&id).is_some_and(|(v, _, _)| *v > version)
@@ -1387,6 +1391,8 @@ impl Okx {
                     .acknowledged
                     .retain(|_, order| {
                         order.version > version
+                            || !clean
+                            || stream_gap
                             || unproven.iter().any(|symbol| symbol.is_empty() || symbol == &order.symbol)
                     });
                 self.account.ready = cx.store.loaded().positions && cx.store.loaded().balance;
@@ -1957,6 +1963,7 @@ impl Okx {
     fn unlisted_order(&mut self, cx: &mut Cx<'_, Pending>, inst_id: &str, invalid: &mut bool) {
         if self.unlisted_exposure(cx, inst_id) {
             *invalid = true;
+            cx.hold_order_coverage();
             cx.notice(
                 Level::Warn,
                 code::SNAPSHOT_DISCARDED,
