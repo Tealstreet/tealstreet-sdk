@@ -19,6 +19,13 @@ fn snapshot(sequence: u64) -> String {
     format!(r#"{{"type":"snapshot","sequence":{sequence},"orders_p":[{ORDER}]}}"#)
 }
 
+fn replaced_out_order() -> String {
+    ORDER.replace(
+        r#""ordStatus":"New""#,
+        r#""ordStatus":"Canceled","execStatus":"ReplaceToCanceled""#,
+    )
+}
+
 const CANCELLED: &str = r#"{"code":0,"data":{"orderID":"one","ordStatus":"Canceled"}}"#;
 
 fn protected_long(e: &mut Engine<PhemexPerpetuals>) {
@@ -470,6 +477,51 @@ fn an_unknown_status_on_an_uncatalogued_linear_order_cannot_prove_coverage() {
     h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
     assert!(!h.e.store().loaded().orders_stale);
     assert!(h.e.store().order("one").is_none());
+}
+
+#[test]
+fn an_unmatched_replace_row_cannot_cover_the_order_book() {
+    for symbol in ["BTCUSDT", "OTHERUSDT"] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(AUTHED);
+        h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+        assert!(!h.e.store().loaded().orders_stale);
+        let first = h.socket();
+        h.event(Event::WsClosed {
+            socket: first,
+            code: 1006,
+        });
+        h.advance(NOW + 10_000.);
+        h.open();
+        h.message(AUTHED);
+        let replaced = replaced_out_order().replace("BTCUSDT", symbol);
+        h.message(&format!(
+            r#"{{"type":"snapshot","sequence":1,"orders_p":[{replaced}]}}"#
+        ));
+        assert!(
+            h.e.store().loaded().orders_stale,
+            "the replaced {symbol} order may still rest"
+        );
+        assert!(h.e.store().order("one").is_none());
+    }
+}
+
+#[test]
+fn a_working_successor_in_the_same_snapshot_covers_the_replace() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let replaced = replaced_out_order();
+    let successor = ORDER.replace(
+        r#""ordStatus":"New""#,
+        r#""ordStatus":"New","execStatus":"ReAdded""#,
+    );
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{replaced},{successor}]}}"#
+    ));
+    assert!(h.e.store().loaded().orders && !h.e.store().loaded().orders_stale);
+    assert!(h.e.store().order("one").is_some());
 }
 
 #[test]

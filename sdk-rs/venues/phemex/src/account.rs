@@ -1515,8 +1515,19 @@ impl PhemexPerpetuals {
             }
         };
         let mut skipped_working_order = false;
+        let mut awaiting_replacement = HashSet::new();
         for row in orders.iter().flatten() {
-            if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() || !row.unrecognized() {
+            if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
+                continue;
+            }
+            if snapshot {
+                if row.replaced_out() {
+                    awaiting_replacement.insert(row.order_id.as_ref());
+                } else {
+                    awaiting_replacement.remove(row.order_id.as_ref());
+                }
+            }
+            if !row.unrecognized() {
                 continue;
             }
             skipped_working_order |= !row.terminal();
@@ -1533,7 +1544,8 @@ impl PhemexPerpetuals {
             rows.iter().any(|row| {
                 let symbol = row.symbol.to_ascii_uppercase();
                 (symbol.ends_with("USDT") || symbol.ends_with("USDC"))
-                    && matches!(row.status(), None | Some(OrderStatus::Open))
+                    && (row.replaced_out()
+                        || matches!(row.status(), None | Some(OrderStatus::Open)))
                     && cx.store.market(&symbol).is_none()
             })
         }) {
@@ -1685,9 +1697,11 @@ impl PhemexPerpetuals {
         if let Some(sequence) = message.sequence {
             self.account.sequence = Some(sequence);
         }
+        let replacement_pending = !awaiting_replacement.is_empty();
         if let Some(rows) = orders {
             let safe_snapshot = snapshot
                 && !skipped_working_order
+                && !replacement_pending
                 && self.account.snapshot_revision == Some(self.account.order_revision)
                 && self.trading.settled();
             let mut staged = Vec::new();
