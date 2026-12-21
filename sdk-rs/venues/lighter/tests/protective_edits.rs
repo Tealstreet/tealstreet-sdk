@@ -1329,10 +1329,10 @@ fn only_the_references_a_row_carries_are_observed() {
     assert_eq!(seen(&e), [NOW + 1.0, NOW + 4.0, NOW + 4.0]);
 }
 
-/// TEAL-942: a bracket's TP leg, once its entry fills, is a position-tied TP (native
-/// amount 0, standalone links) beside a sized TP added later. Both move by tx17.
+/// TEAL-942: a whole-position TP (native amount 0, standalone links), as Lighter's own site
+/// sets on a position and a filled bracket leg becomes, beside a sized TP. Both move by tx17.
 /// `tied_left` is the whole-position leg's `remaining_base_amount`: '0', or the size it closes.
-fn bracket_and_later_tp(trigger_status: &str, tied_left: &str) -> (Engine<Lighter>, Feeds, Timers) {
+fn whole_and_sized_tp(trigger_status: &str, tied_left: &str) -> (Engine<Lighter>, Feeds, Timers) {
     let (mut e, feeds, timers) = boot();
     let tp = |id: &str, client: &str, amount: &str, left: &str| {
         let mut row = original();
@@ -1369,14 +1369,14 @@ fn amend_tp(e: &mut Engine<Lighter>, id: &str, amount: Option<f64>) -> Vec<Actio
     safe_cex_engine::test_support::prepared_actions(e, NOW)
 }
 #[test]
-fn a_bracket_tp_and_a_later_standalone_tp_both_move_by_native_modify() {
+fn a_whole_position_tp_and_a_sized_tp_both_move_by_native_modify() {
     for (id, amount, base, tied_left) in [
         ("50", None, 0, "0"),
         ("50", None, 0, "2"),
         ("50", Some(0.), 0, "2"),
         ("51", None, 2000, "0"),
     ] {
-        let (mut e, _, mut t) = bracket_and_later_tp("mark-price", tied_left);
+        let (mut e, _, mut t) = whole_and_sized_tp("mark-price", tied_left);
         let out = amend_tp(&mut e, id, amount);
         let n = out
             .iter()
@@ -1418,7 +1418,7 @@ fn a_whole_position_tp_refuses_a_size_change_or_a_replacement_before_any_write()
         ("mark-price", Some(1.), "only its price can change"),
         ("untriggered", None, "waits on the mark price"),
     ] {
-        let (mut e, _, _) = bracket_and_later_tp(status, "2");
+        let (mut e, _, _) = whole_and_sized_tp(status, "2");
         let out = amend_tp(&mut e, "50", amount);
         assert!(
             !out.iter().any(|a| matches!(a, Action::Http(_))),
@@ -1441,4 +1441,80 @@ fn failures(out: &[Action]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+/// TEAL-942 as reported: a TP placed on its own after the entry from Tealstreet. Until a
+/// census, its optimistic copy under the client index is listed beside the streamed row;
+/// dragging that copy refused, as it has no original. It now edits the named row.
+#[test]
+fn a_tp_placed_after_the_entry_moves_when_its_returned_id_is_dragged() {
+    let (mut e, feeds, mut t) = boot();
+    let tp: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(json!(
+        {"symbol":"ETH","type":"take_profit_market","side":"sell","amount":2,"price":120,"reduceOnly":true}
+    ))
+    .unwrap();
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![tp],
+        }),
+    );
+    let n = request(&mut e, NOW, "nextNonce");
+    reply_at(&mut e, NOW, &n, 200, r#"{"code":200,"nonce":10}"#);
+    let send = request(&mut e, NOW, "sendTx");
+    let placed = tx(&send);
+    let client = placed["ClientOrderIndex"].to_string();
+    ack(&mut e, &send, NOW);
+    let proof = request(&mut e, NOW, "accountOrders");
+    let mut row = original();
+    row["order_index"] = json!("900");
+    row["client_order_index"] = json!(client);
+    row["type"] = json!("take-profit");
+    row["time_in_force"] = json!("immediate-or-cancel");
+    row["trigger_status"] = json!("mark-price");
+    row["trigger_price"] = json!("120");
+    row["price"] = json!(format!("{:.2}", placed["Price"].as_f64().unwrap() / 100.));
+    message(
+        &mut e,
+        feeds.private,
+        NOW,
+        &json!({"channel":"account_all_orders","orders":[row.clone()]}).to_string(),
+    );
+    reply_at(
+        &mut e,
+        NOW,
+        &proof,
+        200,
+        &json!({"code":200,"orders":[row]}).to_string(),
+    );
+    let out = advance(&mut e, &mut t, NOW + 200.);
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. }))),
+        "{:?}",
+        failures(&out)
+    );
+    assert!(e.store().order(&client).is_some() && e.store().order("900").is_some());
+    mark(&mut e, &feeds, NOW + 200., json!({"mark_price":"100"}));
+    e.handle(
+        NOW + 200.,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: client,
+            price: Some(110.),
+            amount: None,
+        }),
+    );
+    // The placement's nonce is cached, so the modify goes straight out.
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 200.);
+    let r = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("sendTx") => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{:?}", failures(&out)));
+    assert_eq!(new_type(&r), 17);
+    assert_eq!(tx(&r)["Index"], 900);
+    assert_eq!(tx(&r)["BaseAmount"], 2000);
 }

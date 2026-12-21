@@ -67,6 +67,10 @@ from Lighter's own site) closes the whole position and is a valid original (TEAL
 It moves only by native ModifyOrder with amount 0 while it waits on MARK, price only:
 a size change, or any edit that would need a cancel and replacement, refuses `NotSent`.
 
+An edit by the ID a placement returned (its client index) targets the native row once the
+stream has named it. Our optimistic copy under that index stays listed until the next
+census but holds no original, so editing it always refused (TEAL-942).
+
 ## Builder-fee exemptions
 
 Attributed Lighter orders carry Tealstreet's builder fee (`builder()` in

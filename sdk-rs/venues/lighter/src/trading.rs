@@ -576,11 +576,21 @@ impl Lighter {
                 price,
                 amount,
             } => {
-                // The ID a placement returned is its client index.
-                let id = if cx.store.order(&id).is_some() {
-                    id
-                } else {
-                    self.account.client_orders.get(&id).cloned().unwrap_or(id)
+                // The ID a placement returned is its client index. Once the stream names the
+                // native row, that row holds the original, not our optimistic copy (TEAL-942).
+                let named = self.account.client_orders.get(&id).filter(|native| {
+                    **native != id
+                        && cx.store.order(native).is_some()
+                        && self.account.records.contains_key(&id)
+                        && cx
+                            .store
+                            .order(&id)
+                            .is_none_or(|o| o.client_order_id.is_none())
+                });
+                let id = match named {
+                    Some(native) => native.clone(),
+                    None if cx.store.order(&id).is_some() => id,
+                    None => self.account.client_orders.get(&id).cloned().unwrap_or(id),
                 };
                 if self
                     .trading
