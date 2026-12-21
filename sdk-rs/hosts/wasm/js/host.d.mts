@@ -840,6 +840,8 @@ export type EnforcedRiskOpeningRequest = {
    * replacement and in-place checks): safe-cex `Order`s. The export merges them as the web's open-order list does.
    */
   inProgressOrders?: unknown[];
+  /** As the Auto SL request's. */
+  ownershipRead?: EnforcedRiskOwnershipReadAnswer;
 };
 export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }
@@ -877,7 +879,14 @@ export type EnforcedRiskAutoStopRequest = {
   /** Read only. */
   reservations?: EnforcedRiskReservationsWire;
   inProgressOrders?: unknown[];
+  /** The answer to the read a plan asked for with `ownershipReadDue`. */
+  ownershipRead?: EnforcedRiskOwnershipReadAnswer;
 };
+/**
+ * The host's read of the stored `trade.enforcedRiskAutoStopOwned`: when it began (epoch ms) and whether it failed. On
+ * success, the request's `policy.owned` is the record it read.
+ */
+export type EnforcedRiskOwnershipReadAnswer = { startedAt: number; failed?: boolean };
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }
   | { kind: 'none'; reason: EnforcedRiskAutoStopReason; minStopDistancePct?: number }
@@ -898,4 +907,6 @@ export type EnforcedRiskAutoStopAnswer =
      * before the next plan. The engine keeps the rest of Auto SL's memory between calls itself.
      */
     owned: unknown;
+    /** Read the stored ownership record now, and pass the read as `ownershipRead` on the next call. */
+    ownershipReadDue: boolean;
   };

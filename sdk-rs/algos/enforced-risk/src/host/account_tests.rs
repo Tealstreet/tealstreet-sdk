@@ -139,6 +139,7 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         stop_terms: Vec::new(),
         reservations: None,
         in_progress_orders: Vec::new(),
+        ownership_read: None,
     }
 }
 
@@ -1228,4 +1229,54 @@ fn a_stop_the_host_shows_open_is_priced_from_its_venue_row_while_that_row_reads_
     request.in_progress_orders = vec![acknowledged];
     let wire = opening_wire(&held, &request);
     assert!(!sends(&wire), "{wire}");
+}
+
+#[test]
+fn a_read_the_host_answers_settles_ownership_before_the_give_up() {
+    let mut held = store(Some(long(0.1)));
+    held.venue = "bitunix".into();
+    let mut theirs = traders_whole_stop("201", 59_600.0);
+    theirs.last_update = NOW - 60_000.0;
+    held.orders = vec![theirs];
+    let mut policy = enforced(true);
+    policy.owned = json!({
+        "fresh": true,
+        "legs": { "main": { format!("{SYMBOL}|long|59800"): NOW - 120_000.0 } },
+    });
+    let mut session = RiskSession::default();
+    let mut plan = auto_stop(policy);
+    let plan_with = |session: &mut RiskSession, plan: &mut AutoStopRequest, held: &AlgoStore| {
+        let AutoStopAnswer::Plan {
+            frozen,
+            owned,
+            whole_stop_id,
+            ownership_read_due,
+            ..
+        } = plan_auto_stop(session, held, &StoreExtras::default(), plan)
+        else {
+            panic!("the long is planned");
+        };
+        plan.policy.frozen = frozen;
+        plan.policy.owned = owned;
+        (whole_stop_id, ownership_read_due)
+    };
+    let (_, due) = plan_with(&mut session, &mut plan, &held);
+    assert!(due, "201's owner is due a read");
+
+    // the host's read, begun at NOW, returned the same record
+    plan.now = NOW + 1_000.0;
+    plan.ownership_read = Some(OwnershipReadAnswer {
+        started_at: NOW,
+        failed: false,
+    });
+    plan_with(&mut session, &mut plan, &held);
+
+    // the trader replaces 201 with their own Full stop at the trigger the record named
+    plan.now = NOW + 2_000.0;
+    plan.ownership_read = None;
+    let mut replaced = traders_whole_stop("202", 59_800.0);
+    replaced.last_update = plan.now;
+    held.orders = vec![replaced];
+    let (whole, _) = plan_with(&mut session, &mut plan, &held);
+    assert_eq!(whole, None, "202 is the trader's");
 }
