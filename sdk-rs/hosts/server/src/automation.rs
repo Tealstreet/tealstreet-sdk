@@ -421,6 +421,10 @@ pub async fn fold_brackets(
         Work::Chase(_) | Work::Nothing => Ok(None),
     };
     let started = std::time::Instant::now();
+    // The route acts only while both the envelope and its intent are live.
+    let deadline = crate::order_contract::key_time(&dispatch.intent_id)
+        .map_or(0, |created| created + ENVELOPE_TTL_MS)
+        .min(dispatch.expires_at_ms);
     let result = match (opening.as_ref(), folder) {
         (Ok(None), _) => return Ok(None),
         (Err(cause), _) => Err(*cause),
@@ -433,7 +437,7 @@ pub async fn fold_brackets(
                         &signed.signature,
                         labels,
                         opening,
-                        dispatch.expires_at_ms,
+                        deadline,
                         now_ms,
                     )
                     .await
@@ -450,10 +454,7 @@ pub async fn fold_brackets(
     } else {
         "unacknowledged"
     };
-    println!(
-        "{}",
-        crate::audit::line(who, "automation", &fields, outcome.into())
-    );
+    crate::audit::log(who, "automation", &fields, outcome.into());
     result.map(Some).map_err(|cause| match cause {
         Unacknowledged::Expired => Reason::Expired,
         _ => Reason::BracketUnacknowledged,
@@ -484,9 +485,9 @@ pub async fn admit_governed(
         return Ok(None);
     }
     let now = clock();
-    if now >= dispatch.expires_at_ms
-        || crate::order_contract::check_key(&dispatch.intent_id, now).is_err()
-    {
+    let intent_live = crate::order_contract::key_time(&dispatch.intent_id)
+        .is_some_and(|created| crate::order_contract::key_age(created, now).is_ok());
+    if now >= dispatch.expires_at_ms || !intent_live {
         return Err(Reason::Expired);
     }
     if registry.drain_state() != crate::accounts::Drain::Off {

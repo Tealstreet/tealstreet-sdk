@@ -21,8 +21,8 @@ pub const TOKEN_ENV: &str = "TEALSTREET_FARTHEST_BRACKET_TOKEN";
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// More labels than this refuses the opening rather than folding a subset.
 pub const MAX_LABELS: usize = 32;
-/// The route's answer is one small record per label.
-const RESPONSE_MAX: usize = 64 * 1024;
+/// The route's answer is two small records per label.
+const RESPONSE_MAX: usize = 128 * 1024;
 /// The route's own bounds (`farthest-brackets/route.ts`, the table's checks), counted in UTF-16
 /// units as zod counts them, never fewer than the table's characters.
 const ACCOUNT_MAX: usize = 256;
@@ -36,6 +36,13 @@ pub enum Side {
 }
 
 impl Side {
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Long => Self::Short,
+            Self::Short => Self::Long,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Long => "long",
@@ -68,6 +75,9 @@ pub struct Folded {
     pub side: Side,
     /// The farthest stop the record holds for the side across every label, `None` if none does.
     pub farthest: Option<f64>,
+    /// The same for the other side, read and never folded: a decision may need both, as the web
+    /// host's does.
+    pub opposite: Option<f64>,
     pub labels: usize,
     pub round_trip: Duration,
 }
@@ -174,24 +184,36 @@ impl Folder {
         let records = serde_json::from_slice::<Records>(&body)
             .map_err(|_| Unacknowledged::Malformed)?
             .records;
-        if records.len() != labels.len() {
+        // Per label, the opening's side (folded, or read) and then the other side (read).
+        if records.len() != 2 * labels.len() {
             return Err(Unacknowledged::Malformed);
         }
-        let mut farthest: Option<f64> = None;
-        for (record, label) in records.iter().zip(labels) {
-            let price = record
-                .answers(label, opening)
-                .ok_or(Unacknowledged::Malformed)?;
-            if let Some(price) = price
-                && farthest.is_none_or(|known| opening.side.at_least_as_far(price, known))
-            {
-                farthest = Some(price);
+        let other = Opening {
+            symbol: opening.symbol.clone(),
+            side: opening.side.opposite(),
+            stop: None,
+        };
+        let (mut farthest, mut opposite) = (None, None);
+        for (pair, label) in records.chunks(2).zip(labels) {
+            for (record, asked, held) in [
+                (&pair[0], opening, &mut farthest),
+                (&pair[1], &other, &mut opposite),
+            ] {
+                let price = record
+                    .answers(label, asked)
+                    .ok_or(Unacknowledged::Malformed)?;
+                if let Some(price) = price
+                    && held.is_none_or(|known| asked.side.at_least_as_far(price, known))
+                {
+                    *held = Some(price);
+                }
             }
         }
         Ok(Folded {
             symbol: opening.symbol.clone(),
             side: opening.side,
             farthest,
+            opposite,
             labels: labels.len(),
             round_trip,
         })

@@ -33,18 +33,21 @@ and the router fence (`fenced`).
 governed opening (`enforcedRiskOn`) before this step. The step runs once TEAL-835 sizes governed
 openings down instead of refusing them. TEAL-835 then owns:
 
-- **Ordering: decide, fold, decide again, send.** That is the web host's order
-  (`decideOpening`, then `beforeSend` folds, then a fresh decision in `refuse` mode that refuses
-  if the size or stop changed). The first decision picks the stop, Auto SL's included, so this
-  step can fold it. The second reads `Folded::farthest`.
+- **Ordering: read, decide, fold, decide again, send.** The web host decides on the records it
+  already holds (`readFarthestBrackets`), then `beforeSend` loads and folds, then decides again in
+  `refuse` mode and refuses if the size or stop changed. The box holds no records, so TEAL-835
+  first sends a read-only request (`price: null`) for the same intent, decides on its answer
+  (which picks the stop, Auto SL's included), then sends the fold, which this step already does,
+  and decides again on `Folded`. The route allows one read and one fold per intent (below).
 - **The planned stop.** It folds the planned stop or Auto SL stop as the web host does: it puts that
   stop on the order before this step, or passes it in. The web host folds the planned stop whenever
   no part already carries it.
 - **Governed, per market.** The step's condition today is the account-level `enforced` flag of the
   interim's report. TEAL-835 replaces it with the per-account, per-market decision
   (`isEnforcedRiskGoverned`: overrides and exemptions).
-- **Both sides.** `Folded` holds the opening's side only. A decision that also needs the other
-  side's record (a one-way flip) reads it too, or fails closed.
+- **Both sides.** Every answer carries both sides for every label: `Folded::farthest` for the
+  opening's side and `Folded::opposite`, read and never folded, for the other, as the web host
+  loads both before deciding.
 
 ## Request
 
@@ -96,22 +99,27 @@ holds it with the same care:
   a holder of a valid envelope and a box bearer can, once per intent, widen the envelope owner's
   record on one side for any market (only signed `limits.symbols` narrows it) under up to 32
   labels, to any price. That pins those budgets until the trader clears them; it never loosens one.
-- **Single use.** A given `intentId` is acted on once, in a record shared across the route's
-  instances (a table or KV, kept until `expiresAtMs` plus the skew allowance), not in memory. A
-  repeat of the byte-identical body must be answered: the box never retries, but its pooled HTTP
-  client may resend a request whose idle connection died. A repeat may fold again (the version
-  rises, nothing else changes). A different body under the same `intentId` is refused.
+- **Single use.** A given `intentId` gets at most one read-only request (`price: null`) and one
+  fold, recorded in a store shared across the route's instances (a table or KV, kept until
+  `expiresAtMs` plus the skew allowance), not in memory. A repeat of a byte-identical body must be
+  answered: the box never retries, but its pooled HTTP client may resend a request whose idle
+  connection died. A repeated fold may fold again (the version rises, nothing else changes). Any
+  other body under the same `intentId` is refused.
 - **Nothing persists the body.** No log, trace or error report stores it: within its 10 s it
   would run the order again on a box.
 - **Fold only.** It never clears.
 
 ## Answer
 
-`200` with one record per label, in request order, as `fn_fold_enforced_risk_farthest_bracket`
-(fold) or `fn_read_enforced_risk_farthest_bracket` (read) returns it, plus the identity it answers:
+`200` with two records per label, in request order. First comes the request's side, as
+`fn_fold_enforced_risk_farthest_bracket` (fold) or `fn_read_enforced_risk_farthest_bracket` (read)
+returns it. Then comes the other side, always read. Each record carries the identity it answers:
 
 ```json
-{ "records": [{ "account": "Main", "symbol": "BTCUSDT", "side": "long", "price": 85000, "version": "7", "generation": "0" }] }
+{ "records": [
+  { "account": "Main", "symbol": "BTCUSDT", "side": "long", "price": 85000, "version": "7", "generation": "0" },
+  { "account": "Main", "symbol": "BTCUSDT", "side": "short", "price": null, "version": "0", "generation": "0" }
+] }
 ```
 
 A read of an absent row answers `price: null, version: "0", generation: "0"`, as the existing
@@ -124,19 +132,21 @@ trips to the database.
 The box accepts the answer only when every record meets all of these:
 
 - it names its label, the symbol and the side;
-- its `version` and `generation` are decimal;
+- its `version` and `generation` are canonical decimal bigints (digits, no leading zero, within
+  the signed 64-bit range), as Postgres prints them;
 - its `price` is null or finite positive;
-- after a fold, its price is non-null and at least as far as the price folded (a fold only
+- after a fold, the request side's record has a non-null price and at least as far as the price folded (a fold only
   widens), and its `version` is positive.
 
 Anything else leaves the opening refused:
 
 - another status;
 - a missing, extra, reordered, foreign or nearer record;
-- a malformed body, or one over 64 KiB;
+- a malformed body, or one over 128 KiB;
 - a timeout or a transport error.
 
-`Folded::farthest` is the farthest price across the labels, or `None`.
+`Folded::farthest` and `Folded::opposite` are the farthest prices across the labels for each side,
+or `None`.
 
 A fold whose opening is then refused (a later check failed, or the answer did not verify) leaves
 the record wider than the orders resting, as it does on the client host. The record only widens,

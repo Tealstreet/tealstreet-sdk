@@ -8,14 +8,18 @@ fn key() -> [u8; 32] {
     safe_cex_crypto::ed25519::public_key(&SEED).unwrap()
 }
 
-/// A UUIDv7 minted now, as the DO mints one just before each dispatch.
-fn fresh_intent() -> String {
-    let ms = format!("{:012x}", crate::accounts::now_ms());
+/// A UUIDv7 minted `age_ms` ago; the DO mints one just before each dispatch.
+fn intent_aged(age_ms: u64) -> String {
+    let ms = format!("{:012x}", crate::accounts::now_ms() - age_ms);
     format!("{}-{}-7000-8000-00000000000a", &ms[..8], &ms[8..])
 }
 
 fn body(owner: &str, digest: &str, action: Value) -> Vec<u8> {
-    let intent = fresh_intent();
+    body_aged(owner, digest, action, 0)
+}
+
+fn body_aged(owner: &str, digest: &str, action: Value, intent_age_ms: u64) -> Vec<u8> {
+    let intent = intent_aged(intent_age_ms);
     let envelope = serde_json::to_vec(&json!({
         "v": 1, "owner": owner, "accountDigest": digest, "triggerId": "trg_1",
         "automationId": "auto_1", "source": "webhook", "intentId": intent,
@@ -148,13 +152,22 @@ fn fold_route_meanwhile(
     let log = seen.clone();
     let transport: crate::farthest_brackets::Transport = Arc::new(move |body, _| {
         let request: Value = serde_json::from_slice(&body).unwrap();
+        let other = if request["side"] == "long" {
+            "short"
+        } else {
+            "long"
+        };
         let records: Vec<Value> = request["labels"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|label| {
-                json!({"account": label, "symbol": request["symbol"], "side": request["side"],
-                    "price": request["price"], "version": "1", "generation": "0"})
+            .flat_map(|label| {
+                [
+                    json!({"account": label, "symbol": request["symbol"], "side": request["side"],
+                        "price": request["price"], "version": "1", "generation": "0"}),
+                    json!({"account": label, "symbol": request["symbol"], "side": other,
+                        "price": null, "version": "0", "generation": "0"}),
+                ]
             })
             .collect();
         log.lock().unwrap().push(request);
@@ -256,6 +269,51 @@ async fn what_the_round_trip_outlived_refuses_the_opening_after_an_acknowledgeme
             );
             assert_eq!(late.await, Err(crate::automation::Reason::Expired));
             assert_eq!(seen.lock().unwrap().len(), 1, "it was asked and answered");
+
+            // The intent ages out before the envelope does: during the round trip, then before it.
+            let old = body_aged("A", &account.notify_scope().account_digest, buy(), 8_000);
+            let (aged, _) = crate::automation::verify(&old, &key(), start).unwrap();
+            assert!(aged.expires_at_ms > start + 2_500);
+            let asked = std::sync::atomic::AtomicBool::new(false);
+            let clock = move || {
+                if asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    start + 2_500
+                } else {
+                    start
+                }
+            };
+            let (folder, seen) = fold_route(200);
+            let stale = crate::automation::admit_governed(
+                &registry,
+                &account,
+                Some(&folder),
+                &old,
+                &aged,
+                &work,
+                &clock,
+            );
+            assert_eq!(stale.await, Err(crate::automation::Reason::Expired));
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                1,
+                "asked while the intent was live"
+            );
+            let later = move || start + 2_500;
+            let (folder, seen) = fold_route(200);
+            let unasked = crate::automation::admit_governed(
+                &registry,
+                &account,
+                Some(&folder),
+                &old,
+                &aged,
+                &work,
+                &later,
+            );
+            assert_eq!(unasked.await, Err(crate::automation::Reason::Expired));
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "a dead intent is never asked about"
+            );
 
             // The box starts draining during the round trip.
             let draining = registry.clone();

@@ -694,13 +694,22 @@ fn acknowledging() -> (
     let log = seen.clone();
     let transport: crate::farthest_brackets::Transport = std::sync::Arc::new(move |body, _| {
         let request: Value = serde_json::from_slice(&body).unwrap();
+        let other = if request["side"] == "long" {
+            "short"
+        } else {
+            "long"
+        };
         let records: Vec<Value> = request["labels"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|label| {
-                json!({"account": label, "symbol": request["symbol"], "side": request["side"],
-                    "price": request["price"], "version": "1", "generation": "0"})
+            .flat_map(|label| {
+                [
+                    json!({"account": label, "symbol": request["symbol"], "side": request["side"],
+                        "price": request["price"], "version": "1", "generation": "0"}),
+                    json!({"account": label, "symbol": request["symbol"], "side": other,
+                        "price": null, "version": "0", "generation": "0"}),
+                ]
             })
             .collect();
         log.lock().unwrap().push(request);

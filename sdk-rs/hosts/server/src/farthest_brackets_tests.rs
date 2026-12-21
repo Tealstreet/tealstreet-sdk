@@ -5,35 +5,56 @@ const NOW: u64 = 1_800_000_000_000;
 
 type Seen = Arc<Mutex<Vec<(Value, Duration)>>>;
 
-/// A route that reads or folds as the record's RPCs do over `stored` `(label, price)` rows.
-fn route(stored: &[(&str, f64)]) -> (Transport, Seen) {
-    let stored: Vec<(String, f64)> = stored
+/// A route that answers as the record's RPCs do over `stored` `(label, side, price)` rows: per
+/// label the opening's side, folded or read, then the other side, read.
+fn route(stored: &[(&str, Side, f64)]) -> (Transport, Seen) {
+    let stored: Vec<(String, Side, f64)> = stored
         .iter()
-        .map(|(label, price)| ((*label).to_owned(), *price))
+        .map(|(label, side, price)| ((*label).to_owned(), *side, *price))
         .collect();
     answering(move |request| {
-        let long = request["side"] == "long";
-        let records: Vec<Value> = request["labels"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|label| {
+        let side = if request["side"] == "long" {
+            Side::Long
+        } else {
+            Side::Short
+        };
+        let mut records = Vec::new();
+        for label in request["labels"].as_array().unwrap() {
+            for (asked, fold) in [(side, request["price"].as_f64()), (side.opposite(), None)] {
                 let held = stored
                     .iter()
-                    .find(|(stored, _)| label == stored.as_str())
-                    .map(|(_, price)| *price);
-                let price = match (held, request["price"].as_f64()) {
-                    (Some(held), Some(fold)) if long => Some(held.min(fold)),
+                    .find(|(stored, held_side, _)| label == stored.as_str() && *held_side == asked)
+                    .map(|(.., price)| *price);
+                let price = match (held, fold) {
+                    (Some(held), Some(fold)) if asked == Side::Long => Some(held.min(fold)),
                     (Some(held), Some(fold)) => Some(held.max(fold)),
                     (held, fold) => held.or(fold),
                 };
-                json!({"account": label, "symbol": request["symbol"], "side": request["side"],
-                    "price": price, "version": if price.is_some() { "2" } else { "0" },
-                    "generation": "0"})
-            })
-            .collect();
+                records.push(json!({"account": label, "symbol": request["symbol"],
+                    "side": asked.as_str(), "price": price,
+                    "version": if price.is_some() { "2" } else { "0" }, "generation": "0"}));
+            }
+        }
         (200, json!({ "records": records }))
     })
+}
+
+/// Each record followed by a valid read of the other side for its label.
+fn paired(records: &[Value]) -> Value {
+    let mut out = Vec::new();
+    for record in records {
+        let other = if record["side"] == "long" {
+            "short"
+        } else {
+            "long"
+        };
+        out.push(record.clone());
+        out.push(
+            json!({"account": record["account"], "symbol": record["symbol"], "side": other,
+            "price": null, "version": "0", "generation": "0"}),
+        );
+    }
+    json!({ "records": out })
 }
 
 fn answering(answer: impl Fn(&Value) -> (u16, Value) + Send + Sync + 'static) -> (Transport, Seen) {
@@ -132,7 +153,10 @@ fn an_opening_the_box_cannot_read_is_refused_rather_than_sent_unfolded() {
 
 #[tokio::test]
 async fn every_label_answers_in_one_request_and_the_farthest_record_governs() {
-    let (transport, seen) = route(&[("Main", 85_000.0)]);
+    let (transport, seen) = route(&[
+        ("Main", Side::Long, 85_000.0),
+        ("Main", Side::Short, 120_000.0),
+    ]);
     let folded = fold(
         transport,
         &labels(&["Main", "Phone"]),
@@ -140,8 +164,9 @@ async fn every_label_answers_in_one_request_and_the_farthest_record_governs() {
     )
     .await
     .unwrap();
-    // `Main` already held a farther stop than this opening carries.
+    // `Main` already held a farther stop than this opening carries; the other side is read too.
     assert_eq!(folded.farthest, Some(85_000.0));
+    assert_eq!(folded.opposite, Some(120_000.0));
     assert_eq!((folded.labels, folded.side), (2, Side::Long));
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "one round trip");
@@ -156,7 +181,10 @@ async fn every_label_answers_in_one_request_and_the_farthest_record_governs() {
 
 #[tokio::test]
 async fn a_short_takes_the_highest_stop_across_labels() {
-    let (transport, _) = route(&[("Main", 112_000.0), ("Phone", 111_000.0)]);
+    let (transport, _) = route(&[
+        ("Main", Side::Short, 112_000.0),
+        ("Phone", Side::Short, 111_000.0),
+    ]);
     let folded = fold(
         transport,
         &labels(&["Main", "Phone", "Tab"]),
@@ -169,7 +197,7 @@ async fn a_short_takes_the_highest_stop_across_labels() {
 
 #[tokio::test]
 async fn an_opening_without_a_stop_reads_the_record_under_every_label() {
-    let (transport, seen) = route(&[("Phone", 84_000.0)]);
+    let (transport, seen) = route(&[("Phone", Side::Long, 84_000.0)]);
     let folded = fold(
         transport,
         &labels(&["Main", "Phone"]),
@@ -221,60 +249,93 @@ async fn an_answer_that_does_not_acknowledge_every_label_refuses() {
             503,
             json!({"error": "Risk record unavailable"}),
         ),
-        ("one label missing", 200, json!({"records": [main_ok]})),
+        (
+            "one label missing",
+            200,
+            paired(std::slice::from_ref(&main_ok)),
+        ),
         (
             "an extra record",
             200,
-            json!({"records": [main_ok, phone(json!(90_000.0)), phone(json!(90_000.0))]}),
+            paired(&[
+                main_ok.clone(),
+                phone(json!(90_000.0)),
+                phone(json!(90_000.0)),
+            ]),
         ),
         (
             "labels out of order",
             200,
-            json!({"records": [phone(json!(90_000.0)), main_ok]}),
+            paired(&[phone(json!(90_000.0)), main_ok.clone()]),
         ),
         (
             "another label",
             200,
-            json!({"records": [main_ok, record("Tab", "BTCUSDT", "long", json!(90_000.0))]}),
+            paired(&[
+                main_ok.clone(),
+                record("Tab", "BTCUSDT", "long", json!(90_000.0)),
+            ]),
         ),
         (
             "another market",
             200,
-            json!({"records": [main_ok, record("Phone", "ETHUSDT", "long", json!(90_000.0))]}),
+            paired(&[
+                main_ok.clone(),
+                record("Phone", "ETHUSDT", "long", json!(90_000.0)),
+            ]),
         ),
         (
             "the other side",
             200,
-            json!({"records": [main_ok, record("Phone", "BTCUSDT", "short", json!(90_000.0))]}),
+            paired(&[
+                main_ok.clone(),
+                record("Phone", "BTCUSDT", "short", json!(90_000.0)),
+            ]),
         ),
         (
             "a record nearer than the fold",
             200,
-            json!({"records": [main_ok, phone(json!(95_000.0))]}),
+            paired(&[main_ok.clone(), phone(json!(95_000.0))]),
         ),
         (
             "no price after a fold",
             200,
-            json!({"records": [main_ok, phone(Value::Null)]}),
+            paired(&[main_ok.clone(), phone(Value::Null)]),
         ),
         (
             "a negative price",
             200,
-            json!({"records": [main_ok, phone(json!(-1.0))]}),
+            paired(&[main_ok.clone(), phone(json!(-1.0))]),
         ),
         (
             "a counter that is not a decimal",
             200,
-            json!({"records": [main_ok, {"account": "Phone", "symbol": "BTCUSDT", "side": "long",
-                "price": 90_000.0, "version": 1, "generation": "0"}]}),
+            paired(&[
+                main_ok.clone(),
+                json!({"account": "Phone", "symbol": "BTCUSDT", "side": "long",
+                "price": 90_000.0, "version": 1, "generation": "0"}),
+            ]),
         ),
         (
             "a fold with no version",
             200,
-            json!({"records": [main_ok, {"account": "Phone", "symbol": "BTCUSDT", "side": "long",
-                "price": 90_000.0, "version": "0", "generation": "0"}]}),
+            paired(&[
+                main_ok.clone(),
+                json!({"account": "Phone", "symbol": "BTCUSDT", "side": "long",
+                "price": 90_000.0, "version": "0", "generation": "0"}),
+            ]),
         ),
         ("not a record list", 200, json!({"ok": true})),
+        (
+            "the other side folded rather than read for the right label",
+            200,
+            json!({"records": [main_ok.clone(),
+                {"account": "Main", "symbol": "BTCUSDT", "side": "long", "price": null,
+                    "version": "0", "generation": "0"},
+                phone(json!(90_000.0)),
+                {"account": "Phone", "symbol": "BTCUSDT", "side": "short", "price": null,
+                    "version": "0", "generation": "0"}]}),
+        ),
     ];
     for (case, status, answer) in cases {
         let expected = if status == 200 {
@@ -290,8 +351,10 @@ async fn an_answer_that_does_not_acknowledge_every_label_refuses() {
     let (transport, _) = answering(|_| {
         (
             200,
-            json!({"records": [{"account": "Main", "symbol": "BTCUSDT", "side": "short",
-            "price": 109_000.0, "version": "2", "generation": "0"}]}),
+            paired(&[
+                json!({"account": "Main", "symbol": "BTCUSDT", "side": "short",
+            "price": 109_000.0, "version": "2", "generation": "0"}),
+            ]),
         )
     });
     let short = fold(
@@ -359,6 +422,7 @@ fn the_journal_fields_measure_the_round_trip_and_name_no_label_or_price() {
         symbol: "BTCUSDT".into(),
         side: Side::Long,
         farthest: Some(85_000.0),
+        opposite: None,
         labels: 2,
         round_trip: Duration::from_micros(41_250),
     });
