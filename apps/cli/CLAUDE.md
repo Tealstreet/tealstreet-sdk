@@ -350,7 +350,9 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   from what the change started from (`movedSince`): then the read decides. A change built on this process's own
   write is checked from the read after that write landed, and starts from that write's start if it did not land. A
   write taken with no counter in its answer counts from its base and holds further writes until the read after it; a
-  round over a read that already passed a write still out starts from that read, never from the write. The core's record is the stored one with
+  round over a read that already passed a write still out starts from that read, never from the write. A change
+  queued behind its own write stays over a read that shows that write, and a change made over a read newer than the
+  write's base waits for the read after that write's answer. The core's record is the stored one with
   the unconfirmed sides over it, so another device's side on the same account stays; an acknowledged side is kept
   over it until a read sent after the write is installed. No read resets the record while a round or tighten is
   running. **When the grant's read is installed, an unsent change from before it is checked against the side it

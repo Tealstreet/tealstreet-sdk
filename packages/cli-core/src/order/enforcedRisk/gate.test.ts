@@ -484,6 +484,18 @@ describe('settlement releases a reservation only on evidence', () => {
       ]),
     ).toEqual([undefined, undefined]);
     expect(released()).toBe(false);
+    // a batch whose every entry surely never went releases every order without ids: nothing of it was placed
+    await answeredBy(
+      [
+        { role: 'entry', clientOrderId: 'x', status: 'rejected' },
+        { role: 'stopLoss', status: 'notSent' },
+        { role: 'entry', clientOrderId: 'y', status: 'notSent' },
+      ],
+      [undefined, undefined],
+    );
+    expect(
+      calls.filter((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op === 'releaseNotSent'),
+    ).toHaveLength(2);
     // orders sent without client ids bind none either, however the counts line up
     expect(
       await answeredBy(

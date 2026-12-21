@@ -617,8 +617,10 @@ interface BatchEntryOutcome {
 
 /**
  * A failed batch's entry outcomes, per order: an order's is the one entry element carrying its own client order id. A
- * venue may plan a batch out of input order (Binance USD-M places regular orders before algo ones), so position and
- * count prove nothing; an order with no id, or none or several matching, is told apart from none.
+ * venue may plan a batch out of input order (Binance USD-M places regular orders before algo ones), so position
+ * proves nothing; an order with no id, or none or several matching, is told apart from none. Where every order carries
+ * attached legs (so each plans an entry element) and the journal holds one entry per order, all of them surely never
+ * placed, the whole batch placed nothing, in any order (GRVT mints its own ids).
  */
 const batchEntryOutcomes = (
   error: unknown,
@@ -629,17 +631,23 @@ const batchEntryOutcomes = (
   const entries = (elements as (PlacementElement & { clientOrderId?: unknown })[]).filter(
     (element) => element?.role === 'entry',
   );
-  return orders.map((order) => {
-    const id = order.clientOrderId;
-    if (!id || orders.filter((other) => other.clientOrderId === id).length !== 1) return undefined;
-    const own = entries.filter((entry) => entry.clientOrderId === id);
-    if (own.length !== 1) return undefined;
-    const [entry] = own;
+  const outcomeOf = (entry: PlacementElement): BatchEntryOutcome => {
     const ids = Array.isArray(entry.orderIds) ? entry.orderIds : [];
     return {
       placed: placedEntryIds({ elements: [entry] }),
       unsent: (entry.status === 'notSent' || entry.status === 'rejected') && ids.length === 0,
     };
+  };
+  const noneWent =
+    entries.length === orders.length &&
+    orders.every((order) => order.stopLoss !== undefined || order.takeProfit !== undefined) &&
+    entries.every((entry) => outcomeOf(entry).unsent);
+  return orders.map((order) => {
+    if (noneWent) return { placed: [], unsent: true };
+    const id = order.clientOrderId;
+    if (!id || orders.filter((other) => other.clientOrderId === id).length !== 1) return undefined;
+    const own = entries.filter((entry) => entry.clientOrderId === id);
+    return own.length === 1 ? outcomeOf(own[0]) : undefined;
   });
 };
 

@@ -1860,6 +1860,94 @@ describe('Auto SL freeze write answers (review of #4355 at 3d0e823c)', () => {
   });
 });
 
+describe('Auto SL freezes behind a write a read already shows (review of #4355 at 391ecb25)', () => {
+  const holdWrites = () => {
+    const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
+    persistFrozen = (change, base) => {
+      persisted.push(change);
+      persistedBases.push(base);
+      const next = deferred<FrozenWriteOutcome | 'refused'>();
+      writes.push(next);
+      return next.promise;
+    };
+    return writes;
+  };
+
+  it('prices on a freeze queued behind its own write once a read shows that write', async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes = holdWrites();
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    // the trade closes and reopens while the write is out: a new freeze is queued behind it
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(250));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = undefined;
+    // the write lands, and a read showing it is installed before its answer
+    const answer = serverWrite({ main: { BTCUSDT: { long: record(300) } } }, 0);
+    landRead();
+    holdReads = true;
+    await driver.tightenThenAdmit({
+      exchange: venue.exchange,
+      account: 'main',
+      inputOf: () => ({ order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {}, held: 0 }) as never,
+      apply: (result) => result,
+    });
+    expect(frozenHeld).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+    persistFrozen = persistOnServer;
+    holdReads = false;
+    writes[0].resolve(answer);
+    await vi.advanceTimersByTimeAsync(0);
+    venue.change();
+    await run(4_000);
+    await driver.idle();
+    expect(storedFrozen).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+  });
+
+  it("holds a freeze made over a read newer than its own write's late answer, and sends it on the next read", async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes = holdWrites();
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    // the write lands at 1, another device moves the record to 2, and a read at 2 is installed before the answer
+    const answer = serverWrite({ main: { BTCUSDT: { long: record(300) } } }, 0);
+    storedFrozen = { main: { BTCUSDT: { long: record(999) } } };
+    frozenCounter++;
+    landRead();
+    // a round over that read freezes the side afresh
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(250));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = undefined;
+    persistFrozen = persistOnServer;
+    holdReads = true;
+    writes[0].resolve(answer);
+    await vi.advanceTimersByTimeAsync(0);
+    // the late answer's counter (1) is behind the read the freeze was made over: nothing goes on it
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(persistedBases.slice(1)).not.toContain(1);
+    landRead();
+    venue.change();
+    await run(4_000);
+    await driver.idle();
+    expect(storedFrozen).toEqual({ main: { BTCUSDT: { long: record(250) } } });
+  });
+});
+
 describe('Auto SL replaced account instance (review of #4355, S5)', () => {
   it("never sends or overlays the old instance's freeze on the replacement", async () => {
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
