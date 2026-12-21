@@ -1718,7 +1718,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
   amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. They trigger
   on mark wherever the venue's metadata lists mark (`sl_trigger_type`, from the crate's
-  `auto_stop_trigger`, TEAL-755); elsewhere no source is sent and the venue's default stands. A journal
+  `auto_stop_trigger`, TEAL-755); elsewhere no source is sent and the venue's default stands.
+  KuCoin Futures keeps its default (last) until it keeps mark fresh without an open book. The
+  price is still chosen against last, so a stop within the mark/last spread may trigger at once. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
   backs off); anything else, an unreadable placement answer included, may rest. A placement that

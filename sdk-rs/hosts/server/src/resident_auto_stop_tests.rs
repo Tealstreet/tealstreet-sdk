@@ -2097,6 +2097,7 @@ async fn places_the_auto_stop_on_mark_where_the_venue_offers_it() {
         ("blofin", Some(engine::StopTriggerType::MarkPrice)),
         ("apexomni", None),
         ("hyperliquid", None),
+        ("kucoin", None),
     ] {
         let mut world = world();
         world.venue.store.borrow_mut().venue = venue.into();
