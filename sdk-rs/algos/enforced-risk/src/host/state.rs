@@ -437,6 +437,13 @@ impl AutoStopState {
         self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
     }
 
+    /// Resident deliveries can carry independent copies of the shared ownership record.
+    pub fn merge_stored_owned(&mut self, value: &Value) {
+        self.stored =
+            merge_auto_stop_owned(&self.stored, &read_auto_stop_owned(value)).unwrap_or_default();
+        self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
+    }
+
     /// The record every ownership read sees (TS `readOwned`).
     pub fn owned(&self) -> &AutoStopOwned {
         &self.owned
@@ -537,16 +544,26 @@ impl AutoStopState {
         self.record_ids(OwnedMap::Ids, account, &recorded_ids_of(id), now);
     }
 
-    /// Rust only (TEAL-875): `remember_own_auto_stop` for a placement recorded held at `held_at`
-    /// and restored later. An id the trader took after that stays the trader's, under either of
-    /// a Bitunix stop's names (TEAL-959).
-    pub fn remember_restored_auto_stop(&mut self, id: &str, account: &str, held_at: f64, now: f64) {
-        let disowned = recorded_ids_of(id)
+    /// Reconcile an unresolved resident placement. A trader claim can have an older timestamp
+    /// than the hold or its acknowledgement because it came from a different clock. A held
+    /// venue id alone cannot distinguish the original placement from a reused slot.
+    pub fn reconcile_held_auto_stop(&mut self, id: &str, account: &str, now: f64) {
+        let names = recorded_ids_of(id);
+        if names
             .iter()
-            .filter_map(|name| recorded_at(&self.owned, OwnedMap::Disowned, account, name))
-            .reduce(math_max);
-        if disowned.is_none_or(|at| at <= held_at) {
-            self.remember_own_auto_stop(id, account, now);
+            .any(|name| recorded_at(&self.owned, OwnedMap::Disowned, account, name).is_some())
+        {
+            // An acknowledgement may already have claimed the slot. Tie its ownership time
+            // so the trader wins without making a replayed claim newer than necessary.
+            if let Some(at) = names
+                .iter()
+                .filter_map(|name| recorded_at(&self.owned, OwnedMap::Ids, account, name))
+                .reduce(math_max)
+            {
+                self.record_ids(OwnedMap::Disowned, account, &names, at);
+            }
+        } else {
+            self.record_ids(OwnedMap::Ids, account, &names, now);
         }
     }
 

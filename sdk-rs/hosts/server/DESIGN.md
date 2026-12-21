@@ -1784,16 +1784,22 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `{autoStopOwned: {holds}}`; the client merges it into its ownership record and saves it.
   A delivered policy's `owned` is merged into the box's record (the box's own later releases win,
   so a stale copy never revives a hold) and every side it holds that the box does not is held
-  again. What copies may carry is bounded: they never take the account past 200 held
+  again. Ownership merges on every delivery, including repeated and older policy revisions.
+  The policy settings, planned stops, frozen loss and exclusions still require a newer revision.
+  TEAL-656 must forward ownership updates through ingress even when the policy revision is repeated.
+  What copies may carry is bounded: they never take the account past 200 held
   sides, a side with over 16 ids is held without them, and a time ahead of this box's clock counts
   as now. A restored hold reconciles like any other, and also ends once its
   write is past `WRITE_ANSWER` and an authoritative orders read shows no live protective stop of
   its symbol and side under any id, so an id-less one does not hold for ever. A hold of this box's
   own that another box released ends the same way. Until then it is recorded held after that
-  release, so a saved copy keeps it, and without ids, which at the new time could claim a stop the
-  trader took before it. Where another box later held a different placement of the side, either may
-  rest, so the side is held without ids and ends only on that evidence. A restored hold found resting claims its ids
-  as the resident's own only where the trader has not taken them (`disowned`) since it was held.
+  release so a saved copy keeps it. The new record carries no ids that a successor could claim
+  before it receives the trader's ownership update. When another box later held a different
+  placement on the same side, either order may rest. The side stays held without ids until an
+  authoritative read shows no live stop on it. When any held stop is
+  found resting, a trader claim (`disowned`) takes precedence over the hold and its acknowledgement.
+  The client and server clocks cannot order those facts reliably. This can leave a reused slot with
+  the trader when its old claim is still recorded.
   An account whose last hold ended loses its release times with the registry entry, so a stale
   copy can hold a side again after a rebuild; that fails closed and ends as above.
   **The gap:** the record reaches

@@ -184,21 +184,18 @@ impl Policy {
         }
     }
 
-    /// A newer delivery replaces the policy, the planned stops, the trader's exclusions and the
-    /// frozen max loss, and its ownership record merges under the resident's own. Only a client
-    /// that holds the account delivers, and while one does it is the writer: its freeze is the
-    /// one for the trade now open, which the resident may not have seen start.
-    fn take(&mut self, delivery: &Delivery) -> bool {
+    /// Ownership copies merge independently of policy revisions. A newer revision also
+    /// replaces the policy, planned stops, exclusions and frozen max loss.
+    fn take(&mut self, delivery: &Delivery) {
+        self.state.merge_stored_owned(&delivery.owned);
         if delivery.revision <= self.revision {
-            return false;
+            return;
         }
         self.revision = delivery.revision;
         self.state.mode = with_enforced_risk_defaults(&delivery.mode);
         self.state.set_frozen_max_loss(&delivery.frozen);
         self.state.set_auto_stop_excluded(&delivery.excluded);
-        self.state.set_stored_owned(&delivery.owned);
         self.planned = delivery.planned_stops.clone();
-        true
     }
 }
 
@@ -519,8 +516,7 @@ fn side_key(symbol: &str, side: engine::OrderSide) -> String {
 }
 
 /// Drops the holds an authoritative read of the orders reconciles: a resting one hands its ids to
-/// `state` as the resident's own first, so a successor that inherited the hold moves that stop
-/// rather than placing a second; an ended one leaves nothing live on its side.
+/// `state` for ownership reconciliation first. An ended one leaves nothing live on its side.
 fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut AutoStopState) {
     let mut held = holds
         .lock()
@@ -533,11 +529,7 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
         None => !placement.restored_gone(store, now),
         Some(Reconciled::Resting(shown)) => {
             for id in placement.ids.iter().chain(&shown) {
-                match placement.restored {
-                    // a record can be old enough for the trader to have taken the slot since
-                    Some(at) => state.remember_restored_auto_stop(id, account, at, now),
-                    None => state.remember_own_auto_stop(id, account, now),
-                }
+                state.reconcile_held_auto_stop(id, account, now);
             }
             false
         }
