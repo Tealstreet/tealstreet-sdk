@@ -54,9 +54,10 @@ mints nothing. It also puts a cloid on every order it sends, so the WS handler
 can identify its own orders — see `src/exchanges/hyperliquid/CLAUDE.md`.
 
 ‡ Coinbase Advanced Trade takes no reduce-only flag and reports none, so the
-engine mints `tealstreet-ro-…` for a derivative reduce-only or close order and
-reads a row with that ID as reduce-only (TEAL-955). A caller ID with that
-prefix on any other order is refused before sending.
+engine reads a derivative row whose ID starts `tealstreet-ro-` as reduce-only
+(TEAL-955). The engine and `mintClientOrderId` (Coinbase, not Coinbase Spot)
+mint that prefix for a reduce-only or close order; the engine refuses it, before
+sending, on an order that is not reduce-only.
 
 **Refuse caller IDs** (`mintClientOrderId` → `undefined`): Lighter, Kraken
 (+spot), MEXC, AsterDEX, HyroTrader, Polymarket.

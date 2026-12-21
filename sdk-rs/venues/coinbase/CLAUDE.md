@@ -121,11 +121,17 @@ ACK, so a host resending that ID would get through, and a missed event leaks.
 ## Reduce-only and stop scope (TEAL-955)
 
 Advanced Trade has no reduce-only field on create, order reads or the user
-feed. A derivative reduce-only or close order the engine mints gets the client
-ID prefix `tealstreet-ro-` (`trading::REDUCE_ONLY_ID_PREFIX`); every row with
-that ID reads `reduce_only`, so it survives stream updates and reloads. Spot
-never gets it. A caller ID with the prefix on a plain order is refused NotSent.
-A caller-ID reduce-only order keeps reduce-only only until its first row update.
+feed. A reduce-only or close order gets the client ID prefix `tealstreet-ro-`
+(`trading::REDUCE_ONLY_ID_PREFIX`), minted by the engine or by the SDK's
+`mintClientOrderId`; every derivative row with that ID reads `reduce_only`, so
+it survives stream updates and reloads. Spot rows never do. A caller ID with the
+prefix on an order not asking for reduce-only is refused NotSent. Any other
+caller ID keeps reduce-only only until its first row update.
+Coinbase does not enforce reduce-only, yet enforced risk now trusts these rows:
+a stop left larger than the position (a partial close on Coinbase's own site,
+or a refused resize) can open a reverse position the risk gate does not count.
+Auto SL stops placed before TEAL-955 keep plain IDs, still read as attached,
+and are neither recognised nor consolidated; cancel them by hand.
 Every row names its client ID as `parent_id`; a reduce-only stop also carries
 `stop_scope: Standalone`, so Auto SL reads it as the position's own stop and the
 parent still marks it protective. Coinbase cannot edit a stop, so Auto SL's move

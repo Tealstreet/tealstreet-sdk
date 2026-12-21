@@ -3263,7 +3263,25 @@ fn reduce_only_ids_stay_ours_and_spot_never_mints_one() {
     let mut s = Session::new("DEFAULT", true).ready();
     let mut sell = opts("BTC-USD", OrderType::Limit, OrderSide::Sell, 1.0);
     sell.reduce_only = Some(true);
-    let r = s.place(603, sell);
+    let r = s.place(603, sell.clone());
     let client = create_wire(&r).client_order_id;
     assert!(!client.starts_with("tealstreet-ro-"), "{client}");
+    s.reply(
+        r,
+        200,
+        r#"{"success":true,"success_response":{"order_id":"spot-plain"}}"#,
+    );
+    assert!(s.done(603).is_ok());
+    // the SDK mints the prefix from intent alone; on spot it stays a plain order
+    sell.client_order_id = Some("tealstreet-ro-sdk".into());
+    let r = s.place(604, sell);
+    assert_eq!(create_wire(&r).client_order_id, "tealstreet-ro-sdk");
+    s.reply(
+        r,
+        200,
+        r#"{"success":true,"success_response":{"order_id":"spot-ro"}}"#,
+    );
+    assert!(s.done(604).is_ok());
+    assert!(!s.e.store().order("spot-ro").unwrap().reduce_only);
+    assert_eq!(stop_scope(&s, "spot-ro"), None);
 }

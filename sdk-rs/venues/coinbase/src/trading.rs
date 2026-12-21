@@ -344,7 +344,8 @@ impl Coinbase {
                     "Coinbase caller ID requires one ordinary order and 1..128 non-whitespace characters".into(),
                 );
             }
-            if id.starts_with(REDUCE_ONLY_ID_PREFIX) && !reduce_only {
+            // The SDK mints this prefix from the caller's intent; a spot market reads it as plain.
+            if id.starts_with(REDUCE_ONLY_ID_PREFIX) && opts.reduce_only != Some(true) {
                 return Err(format!(
                     "Coinbase caller IDs starting {REDUCE_ONLY_ID_PREFIX} are kept for reduce-only orders"
                 ));

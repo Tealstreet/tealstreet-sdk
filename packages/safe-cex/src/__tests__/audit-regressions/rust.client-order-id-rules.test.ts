@@ -290,3 +290,20 @@ describe('Rust Bitrue minted IDs for auto stop loss (TEAL-547)', () => {
     expect(command).not.toHaveBeenCalled();
   });
 });
+
+describe('Rust Coinbase minted IDs carry reduce-only (TEAL-955)', () => {
+  // Coinbase stores no reduce-only flag; the engine reads it back from a `tealstreet-ro-` client ID.
+  it('mints `tealstreet-ro-` for reduce-only and close orders, and plain IDs otherwise', () => {
+    const { exchange } = setup('coinbase');
+    expect(exchange.mintClientOrderId(order({ reduceOnly: true }))).toMatch(/^tealstreet-ro-\S+$/);
+    expect(exchange.mintClientOrderId(order({ type: OrderType.Market, close: true }))).toMatch(/^tealstreet-ro-/);
+    const plain = exchange.mintClientOrderId(order());
+    expect(plain).toMatch(/^tealstreet-/);
+    expect(plain).not.toMatch(/^tealstreet-ro-/);
+  });
+
+  it('never mints the reduce-only prefix on Coinbase Spot', () => {
+    const { exchange } = setup('coinbasespot');
+    expect(exchange.mintClientOrderId(order({ reduceOnly: true }))).not.toMatch(/^tealstreet-ro-/);
+  });
+});
