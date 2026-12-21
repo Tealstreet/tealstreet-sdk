@@ -1408,7 +1408,26 @@ impl Resident {
                 .insert(TAKEOVER_RECHECK.to_owned(), self.settle_until);
             return SendResult::AccountChanged;
         }
+        let sides: Vec<String> = match &action {
+            Action::Amend { order, .. } => vec![side_key(&order.symbol, engine_side(order.side))],
+            Action::Cancel { orders } => orders
+                .iter()
+                .map(|order| side_key(&order.symbol, engine_side(order.side)))
+                .collect(),
+            Action::PlaceStop { symbol, side, .. } => vec![side_key(symbol, engine_side(*side))],
+        };
+        let held_before: Vec<String> = {
+            let held = self.held();
+            sides
+                .into_iter()
+                .filter(|key| held.contains_key(key))
+                .collect()
+        };
         settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
+        // #4464 review H: a hold that ended just now showed a stop this write was planned without
+        if held_before.iter().any(|key| !self.held().contains_key(key)) {
+            return SendResult::AccountChanged;
+        }
         // the sides this write changes, each with the hold it takes until its outcome shows
         // (TEAL-898 3: an amend or cancel too, so an unknown one is never resent)
         let mut changes: BTreeMap<String, Unresolved> = BTreeMap::new();
