@@ -672,9 +672,27 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
     };
     await ladder(vi.fn(async () => ['rung-1', 'rung-2']));
     expect(noteOwnEntry.mock.calls.map((call) => call[2].entryIds)).toEqual([['rung-1'], ['rung-2']]);
+    // review of e9903d56 (Codex 3): each rung's reservation is answered with its own id, for its fills to release
+    const answered = calls
+      .filter((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op === 'acknowledgeSend')
+      .map((c) => (c.input.op as { ack: { venueOrderIds?: string[] } }).ack.venueOrderIds);
+    expect(answered).toEqual([['rung-1'], ['rung-2']]);
     noteOwnEntry.mockClear();
     await ladder(vi.fn(async () => ['rung-1', 'rung-1-stop', 'rung-2']));
     expect(noteOwnEntry.mock.calls.map((call) => call[2].entryIds)).toEqual([[], []]);
+  });
+
+  // review of e9903d56 (Codex 2): a caller's position scope would make Auto SL's stop the position's Full stop on fill
+  it("sends Auto SL's bracket scoped to its own entry, whatever scope the caller asked", () => {
+    autoStopWith({ active: vi.fn(() => false) });
+    admit = admitting(1, { stopLoss: 59_000, autoStopLeg: { trigger: 59_000, restless: false } });
+    const entry = { ...marketBuy(1), type: OrderType.Limit, price: 59_950, attachedStopScope: 'position' as const };
+    expect(prepareCliOrder(exchangeWith(), entry)).toMatchObject({ stopLoss: 59_000, attachedStopScope: 'order' });
+    // the trader's own stop keeps the scope they asked
+    admit = admitting(1, { stopLoss: 58_000 });
+    expect(prepareCliOrder(exchangeWith(), { ...entry, stopLoss: 58_000 })).toMatchObject({
+      attachedStopScope: 'position',
+    });
   });
 
   // review of a3c5ad6d (Codex 3): a mixed script batch settles each opening on its own receipt
@@ -700,7 +718,7 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
     expect(noteOwnEntry.mock.calls.map((call) => [call[2].entryIds, call[2].mayBePlaced])).toEqual([
       [['entry-1'], true],
       [[], false],
-      [[], true],
+      [['entry-3'], true],
     ]);
     // the placed one is answered with its id, the refused one released
     const steps = calls

@@ -794,6 +794,26 @@ fn a_market_add_goes_bare_while_the_traders_full_stop_sits_within_max_loss() {
     }
 }
 
+/// Review of #4355 at e9903d56: the venue cancels a Full stop with its position, so a stale row covers nothing.
+#[test]
+fn a_full_stop_covers_an_add_only_while_its_position_is_open() {
+    for venue in ["bybit", "hyrotrader"] {
+        // flat, the previous position's Full stop still listed: the opening carries its own stop
+        let mut m = over_trader_slot(venue, 59_900.0);
+        let mut flat = admit_on(venue, market_add(), vec![trader_slot(venue, 59_900.0)]);
+        flat["trade"]["positions"] = json!([]);
+        let admitted = admit_with(&mut m, flat);
+        assert_eq!(admitted["kind"], "admitted", "{venue}: {admitted}");
+        assert!(admitted["stopLoss"].is_number(), "{venue}: {admitted}");
+        // a script leg whose close already went out may have flattened the side: the same
+        let mut m = over_trader_slot(venue, 59_900.0);
+        let mut after_close = admit_on(venue, market_add(), vec![trader_slot(venue, 59_900.0)]);
+        after_close["order"]["opening"] = json!(true);
+        let admitted = admit_with(&mut m, after_close);
+        assert!(admitted["stopLoss"].is_number(), "{venue}: {admitted}");
+    }
+}
+
 #[test]
 fn a_market_add_is_refused_while_the_traders_full_stop_sits_past_it() {
     for venue in ["bybit", "hyrotrader"] {

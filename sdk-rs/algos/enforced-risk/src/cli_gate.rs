@@ -1165,6 +1165,17 @@ fn full_stop_covering(
     })
 }
 
+/// The side the opening grows holds a position this order's own closing part (already sent) cannot have flattened.
+fn side_still_open(trade: &TradeRead, order: &CliOrder) -> bool {
+    let side = position_side(order.side);
+    order.opening != Some(true)
+        && trade.positions.iter().any(|p| {
+            p.symbol == order.symbol
+                && p.side == side
+                && native_position_size(p, &trade.market).is_some_and(|size| size > 0.0)
+        })
+}
+
 /// TS: fullStopRefusal. The refusal for a Full stop the bracket cannot be sent beside.
 fn full_stop_refusal(covering: Option<FullStopCovering>, stop: f64) -> Option<String> {
     let message = match covering? {
@@ -1564,6 +1575,10 @@ fn auto_order_decision(
         ),
         _ => None,
     };
+    // A Full stop covers only a position still open on the side: the venue cancels it with the position, so a row
+    // left from a closed one, or one a close the caller already sent may have flattened, covers nothing
+    let covering = covering
+        .filter(|covering| *covering != FullStopCovering::Covered || side_still_open(trade, order));
     if let Some(refusal) = bracket.and_then(|stop| full_stop_refusal(covering, stop)) {
         return Err(refusal);
     }

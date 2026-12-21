@@ -326,15 +326,18 @@ const applyAdmission = (
   const strayKucoinTpSource =
     opening && exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit === undefined;
   const { tpTriggerType: _strayTpSource, ...unbracketed } = order;
+  const leg = outcome.autoStopLeg;
   const sent: PlaceOrderOpts = {
     ...(strayKucoinTpSource ? unbracketed : order),
     amount: outcome.amount,
     ...(outcome.reduceOnly ? { reduceOnly: true } : {}),
     ...(stopLoss !== undefined ? { stopLoss, slTriggerType } : {}),
+    // Auto SL's stop covers its own entry: a caller's position scope would make it the position's Full stop on fill
+    // (Bybit), replacing the trader's, which the crate priced beside it
+    ...(leg ? { attachedStopScope: 'order' as const } : {}),
   };
   // past every refusal: the order goes, so say what it was sized down to
   if (outcome.sizing) gate.host.report(outcome.sizing.reason);
-  const leg = outcome.autoStopLeg;
   return {
     sent,
     account,
@@ -549,14 +552,25 @@ export const admitCliOpeningOrders = (
         // an acknowledged dispatch names each order's own receipt: its opening settles on that, as a single send
         const own = outcome.results?.find((row) => row.index === index)?.parts.find((part) => part.kind === 'opening');
         if (own && own.outcome === 'accepted') settle(slot, { ids: own.orderIds }, false);
-        // a refusal that still placed part of the order (an entry beside a refused leg) is not a definitive one
-        else if (own && (own.outcome === 'notSent' || own.outcome === 'rejected'))
-          settle(slot, { error: { outcome: own.outcome, partialOrderIds: own.orderIds } }, false);
+        // a failure that still placed part of the order (an entry beside a refused leg) keeps what it placed
+        else if (own) settle(slot, { error: partError(own) }, false);
         else settle(slot, outcome, batch, batch ? idOfOrder(outcome.ids, orders.length, index) : outcome.ids);
       }
     },
   };
 };
+
+/**
+ * A failed part as the settlement reads one: what it placed may be live, and the first id it placed is its entry (a
+ * venue places a bracket's legs after their entry), as a single send's placement journal says.
+ */
+const partError = (part: { readonly outcome: string; readonly orderIds: readonly string[] }) => ({
+  outcome: part.outcome,
+  partialOrderIds: part.orderIds,
+  ...(part.orderIds.length > 0
+    ? { elements: [{ role: 'entry', status: 'placed', orderIds: [part.orderIds[0]] }] }
+    : {}),
+});
 
 /** Release the reservations of prepared orders that will not be sent (a later check refused the command). */
 export const releaseUnsentCliOrders = (orders: readonly PlaceOrderOpts[]): void => {
@@ -639,8 +653,8 @@ const settle = (
       // a refusal that placed part of the order still holds what it placed
       if (!mayHaveTakenEffect(result.error)) releaseCliSend(account, sendId);
       else unansweredCliSend(account, sendId);
-    } else if (!batch && result.ids && result.ids.length > 0) answerCliSend(account, sendId, result.ids);
-    // a batch answer cannot be mapped to its legs: each waits for a venue read
+    } else if (ownIds && ownIds.length > 0) answerCliSend(account, sendId, ownIds);
+    // a batch answer that cannot be mapped to its orders: each waits for a venue read
     else unansweredCliSend(account, sendId);
   }
 };
