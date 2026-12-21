@@ -2143,6 +2143,41 @@ async fn a_stop_with_no_store_row_cancels_by_symbol_on_a_by_id_venue() {
     .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_phemex_capacity_refused_requote_cancel_is_not_retried_by_cleanup() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        let (factory, _cx) = start(&port, BUY_ONE);
+        let id = factory.book().active_chasers()[0].id.clone();
+        settle(1100).await;
+        let can_cancel = cancels_fail_until(
+            &port,
+            VenueError::new("Phemex trading is busy")
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        port.set_ticker(101.0, 101.5);
+        settle(2000).await;
+        can_cancel.set(true);
+        settle(30_000).await;
+
+        assert_eq!(port.cancels(), ["o1"]);
+        assert_eq!(port.placements().len(), 1);
+        assert_eq!(completions(&port), 1);
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended && progress.order_may_be_open);
+        assert!(
+            warnings(&port)
+                .iter()
+                .any(|warning| warning.contains("Cancel it from your open orders"))
+        );
+        assert!(port.errors().is_empty());
+    })
+    .await;
+}
+
 /// The stop reason stays true when a later attempt's cancel goes through.
 #[tokio::test(start_paused = true)]
 async fn a_requote_cancel_that_later_succeeds_says_an_attempt_failed() {

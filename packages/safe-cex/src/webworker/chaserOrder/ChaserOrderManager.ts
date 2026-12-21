@@ -607,6 +607,20 @@ export class ChaserOrderManager {
                 await exchange?.cancelOrders(ordersToCancel);
                 if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
               } catch (cancelError: any) {
+                if (isPhemexTradingCapacityRefusal(cancelError)) {
+                  // These orders may still rest. Cleanup must not send their refused cancel again.
+                  const refusedIds = new Set(ordersToCancel.map((order) => order.id));
+                  instance.currentOrderIds = instance.currentOrderIds.filter((id) => !refusedIds.has(id));
+                  if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
+                  instance.markComplete(cancelError.message);
+                  cleanup();
+                  exchange.emitter.emit(
+                    'warning',
+                    `The chase stopped. ${instance.options.symbol} orders ${[...refusedIds].join(', ')} may still be open. Cancel them from your open orders.`,
+                  );
+                  await this.cleanupInstance(instance);
+                  return;
+                }
                 if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
                 // For Hyperliquid: "already canceled, or filled" is expected when order was filled
                 // before we could cancel it - check fills via REST to confirm
@@ -975,7 +989,13 @@ export class ChaserOrderManager {
             ({ id: orderId, symbol: instance.options.symbol } as Order);
           try {
             await exchange.cancelOrders([order]);
-          } catch {
+          } catch (error) {
+            if (isPhemexTradingCapacityRefusal(error)) {
+              exchange.emitter.emit(
+                'warning',
+                `The chase could not cancel ${order.symbol} order ${orderId}. It may still be open. Cancel it from your open orders.`,
+              );
+            }
             // already cancelled / filled / never placed — fine
           }
         }

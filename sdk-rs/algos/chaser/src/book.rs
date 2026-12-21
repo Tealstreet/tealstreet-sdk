@@ -203,9 +203,16 @@ fn post_only_reject(order: &Order) -> bool {
             == Some(RejectReason::PostOnly)
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+fn phemex_capacity_refusal(error: &VenueError) -> bool {
+    error.cause_code == Some(ErrorCause::PhemexTradingCapacity)
+        && error.kind == Some(ErrorKind::RateLimited)
+        && error.outcome == Some(Outcome::NotSent)
+}
+
 fn cancel_retryable(error: &VenueError) -> bool {
     #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
-    if error.cause_code == Some(ErrorCause::PhemexTradingCapacity) {
+    if phemex_capacity_refusal(error) {
         return false;
     }
     matches!(
@@ -602,11 +609,17 @@ impl ChaserBook {
             .collect();
         let told = !gone && !open.is_empty();
         if told {
-            self.error(&format!(
+            let message = format!(
                 "Chase couldn’t confirm cancellation of {symbol} order {}: {}. {CANCEL_WAY_OUT}",
                 open.join(", "),
                 error.message
-            ));
+            );
+            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            if phemex_capacity_refusal(error) {
+                self.warn(&message);
+                return told;
+            }
+            self.error(&message);
         }
         told
     }
@@ -1196,7 +1209,28 @@ impl ChaserBook {
         }));
         if !to_cancel.is_empty() {
             self.log(chase, "cancelling orders");
-            for (ids, error) in self.cancel(&chase.options.symbol, &to_cancel).await {
+            let refusals = self.cancel(&chase.options.symbol, &to_cancel).await;
+            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            {
+                let mut capacity_refused = false;
+                for (ids, error) in &refusals {
+                    if phemex_capacity_refusal(error) {
+                        capacity_refused = true;
+                        for id in ids {
+                            // Keep the refusal for completion and remove its ID from cleanup.
+                            chase.note_cancel_refused(id, &chase.options.symbol, error.clone());
+                            chase.drop_current(id);
+                        }
+                    }
+                }
+                if capacity_refused {
+                    if !chase.is_stopped() {
+                        chase.mark_complete("Phemex was too busy to cancel the chase orders");
+                    }
+                    return Ok(());
+                }
+            }
+            for (ids, error) in refusals {
                 if stop_twap_unknown_cancel(chase, &error) {
                     return Ok(());
                 }
@@ -1551,11 +1585,7 @@ impl ChaserBook {
             if let Err(error) = &placed {
                 last_refusal = Some(error.message.clone());
                 #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
-                if error.cause_code == Some(ErrorCause::PhemexTradingCapacity)
-                    && error.outcome == Some(Outcome::NotSent)
-                    && ids.is_empty()
-                    && !lost
-                {
+                if phemex_capacity_refusal(error) && ids.is_empty() && !lost {
                     if !chase.is_stopped() {
                         chase.mark_complete(&error.message);
                         self.warn(&format!(

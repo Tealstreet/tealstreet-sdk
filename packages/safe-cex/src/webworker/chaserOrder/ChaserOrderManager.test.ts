@@ -422,6 +422,37 @@ describe('ChaserOrderManager', () => {
     expect(exchange.placeOrder).toHaveBeenCalledTimes(1);
   });
 
+  it('does not retry a Phemex capacity-refused repricing cancel during cleanup', async () => {
+    const { emit, exchange, order, store } = createMockExchange();
+    Object.assign(exchange, { name: 'phemex' });
+    const manager = new ChaserOrderManager();
+    const instance = new ChaserOrderInstance(exchange, {
+      symbol: 'BTCUSDT',
+      size: 1,
+      side: OrderSide.Buy,
+      maxAttempts: 10,
+      reduceOnly: false,
+      delay: 5000,
+    });
+    vi.mocked(exchange.cancelOrders).mockRejectedValueOnce(Object.assign(new Error('Phemex trading is busy'), {
+      kind: 'rateLimited', outcome: 'notSent', causeCode: 'PHEMEX_TRADING_CAPACITY',
+    }));
+
+    manager.add(instance);
+    await vi.advanceTimersByTimeAsync(1000);
+    await emit('update', store);
+    Object.assign(store.tickersBySymbol.BTCUSDT, { bid: 101, ask: 102 });
+    store.updateIds.orders += 1;
+    await emit('update', store);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([order]);
+    expect(exchange.placeOrder).toHaveBeenCalledTimes(1);
+    expect(manager.instances).not.toContain(instance);
+    expect(order.status).toBe(OrderStatus.Open);
+    expect(exchange.emitter.emit).toHaveBeenCalledWith('warning', expect.stringMatching(/still be open/i));
+  });
+
   it('rate-limits the follow-up check queued during an in-flight order update', async () => {
     const { emit, exchange, store } = createMockExchange();
     const manager = new ChaserOrderManager();
