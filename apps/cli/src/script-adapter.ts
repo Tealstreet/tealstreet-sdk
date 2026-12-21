@@ -13,6 +13,7 @@ import {
   admitCliOpeningOrders,
   cliClassifyExposure,
   executeCommand,
+  installCliEnforcedRiskSettlement,
   type CLIPlatformAdapter,
   type CLISession,
   type ExchangeLike,
@@ -89,7 +90,10 @@ export const createStandaloneHostBindings = (
   return {
     getExchange: (account): HostExchange | undefined => {
       checkSession();
-      return exchangeManager.getExchange(account) as unknown as HostExchange | undefined;
+      const exchange = exchangeManager.getExchange(account);
+      // before the adapter reads `placeOrder`: a script's size-less stop hands Auto SL's Full slot over at its send
+      if (exchange) installCliEnforcedRiskSettlement(exchange as unknown as ExchangeLike);
+      return exchange as unknown as HostExchange | undefined;
     },
     getStore: (account) => {
       checkSession();

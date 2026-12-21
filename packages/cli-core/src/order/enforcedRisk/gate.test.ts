@@ -12,6 +12,7 @@ import {
   admitCliOpeningOrders,
   EnforcedRiskRefusalError,
   gateCliAlgoStart,
+  installCliEnforcedRiskSettlement,
   noteCliEnforcedRiskFill,
   resetCliEnforcedRiskLedgers,
 } from './gate';
@@ -794,24 +795,44 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
       expect(restoreFullSlot).toHaveBeenCalledTimes(1);
     });
 
-    // review of 71a50e05 (Codex 3): a script's size-less stop goes through the admission, not the wrapper
-    it("hands a script's stop the slot when its send is reserved, and back on a definitive refusal", () => {
+    // review of 71a50e05 (Codex 3) and 3e082e92 (Codex 1, 2): a script sends a fresh object through the wrapper
+    it("hands the slot over for any size-less stop the wrapper sends, a script's included, and refuses it there", async () => {
       const takeFullSlot = vi.fn(() => ({ taken: ['auto-1'] }));
       const restoreFullSlot = vi.fn();
       autoStopWith({ takeFullSlot, restoreFullSlot });
-      const exchange = bybit(vi.fn(async () => ['stop-1']));
-      const admission = admitCliOpeningOrders(exchange, [fullStop])!;
-      expect(admission).toBeDefined();
-      expect(takeFullSlot).not.toHaveBeenCalled();
-      const settleSent = admission.reserve();
+      const placeOrder = vi.fn(async () => ['stop-1']);
+      const exchange = bybit(placeOrder);
+      installCliEnforcedRiskSettlement(exchange);
+      expect(admitCliOpeningOrders(exchange, [fullStop])).toBeUndefined();
+      await exchange.placeOrder!({ ...fullStop });
       expect(takeFullSlot).toHaveBeenCalledWith(exchange, ACCOUNT, MARKET.symbol, 'long');
-      settleSent({ ids: ['stop-1'] });
-      expect(restoreFullSlot).not.toHaveBeenCalled();
-      admission.reserve()({ error: Object.assign(new Error('rejected'), { outcome: 'rejected' }) });
-      expect(restoreFullSlot).toHaveBeenCalledWith(exchange, ACCOUNT, ['auto-1']);
-
       takeFullSlot.mockReturnValue({ refused: 'Not sent. A resting order carries auto stop loss’s stop.' } as never);
-      expect(() => admitCliOpeningOrders(exchange, [fullStop])!.reserve()).toThrow(EnforcedRiskRefusalError);
+      await expect(exchange.placeOrder!({ ...fullStop })).rejects.toThrow(EnforcedRiskRefusalError);
+      expect(placeOrder).toHaveBeenCalledTimes(1);
+    });
+
+    // review of 3e082e92 (Codex 5): an older refused stop never takes back a slot a later stop took
+    it('hands the slot back on a refusal only if no later stop on the side took it since', async () => {
+      const takeFullSlot = vi
+        .fn()
+        .mockReturnValueOnce({ taken: ['auto-1'] })
+        .mockReturnValueOnce({ taken: [] });
+      const restoreFullSlot = vi.fn();
+      autoStopWith({ takeFullSlot, restoreFullSlot });
+      let refuseFirst!: (error: unknown) => void;
+      const placeOrder = vi
+        .fn()
+        .mockImplementationOnce(() => new Promise((_resolve, reject) => (refuseFirst = reject)))
+        .mockResolvedValueOnce(['stop-2']);
+      const exchange = bybit(placeOrder);
+      installCliEnforcedRiskSettlement(exchange);
+      const first = exchange.placeOrder!({ ...fullStop });
+      await expect(exchange.placeOrder!({ ...fullStop, price: 59_500, triggerPrice: 59_500 })).resolves.toEqual([
+        'stop-2',
+      ]);
+      refuseFirst(Object.assign(new Error('rejected'), { outcome: 'rejected' }));
+      await expect(first).rejects.toThrow('rejected');
+      expect(restoreFullSlot).not.toHaveBeenCalled();
     });
   });
 

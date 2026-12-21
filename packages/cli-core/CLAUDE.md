@@ -320,13 +320,14 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   records the entries and the leg in the maintainer and sends the record. The crate sends an add bare where the
   side's Full stop covers it and refuses one over the trader's Full stop farther out, or any resting or triggered
   add over the trader's HyroTrader slot (its entry stop takes that slot on fill).
-- The trader's size-less stop loss (`stop` with no `$` size, `breakeven`): `gateCliOrder` routes it through the
-  wrapper, which calls `autoStop.takeFullSlot` right before the send (the slot is the trader's from then on, so
-  Auto SL never moves it) and `restoreFullSlot` only on a definitive refusal; refused while an own HyroTrader entry's
-  bracket rests on the side, and that refusal is asked already while preparing (`fullSlotRefusal`), so `breakeven`
-  never cancels the stop it replaces for an order it would refuse. A resend of the same order after a definitive
-  refusal (breakeven's fenced retry) hands the slot over again. A script's size-less stop hands it over in its
-  admission's `reserve`, right before the send. Without the hooks the stop simply goes (R3).
+- The trader's size-less stop loss (`stop` with no `$` size, `breakeven`, a script's): the settlement wrapper reads it
+  from the order itself and calls `autoStop.takeFullSlot` right before each send, a retry, a batch member or a
+  script's fresh object included (the slot is the trader's from then on, so Auto SL never moves it), and
+  `restoreFullSlot` only on a definitive refusal, and only if no later stop on the side took the slot since. It is
+  refused while an own HyroTrader entry's bracket rests on the side; `gateCliOrder` asks that already while preparing
+  (`fullSlotRefusal`), so `breakeven` does not cancel the stop it replaces for an order it would refuse. Known gap:
+  an own bracket placed during breakeven's cancel still refuses the replacement at its send. The CLI script host
+  installs the wrapper in `getExchange`. Without the hooks the stop simply goes (R3).
 - An opening algo on a side Auto SL runs goes to `autoStop.algoStart` (the side's frozen max loss, refused during a
   takeover or on settings that are not current); a host without it refuses such a start.
 - The CLI script adapter binds `admitOpeningOrders` to `admitCliOpeningOrders`: script sends settle through the

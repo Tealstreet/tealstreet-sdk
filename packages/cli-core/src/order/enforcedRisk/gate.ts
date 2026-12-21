@@ -401,7 +401,6 @@ interface PendingSend {
   readonly exchange: ExchangeLike;
   readonly deferred?: Deferred;
   readonly ownEntry?: OwnEntry;
-  readonly traderFullStop?: TraderFullStop;
 }
 
 const pendingSends = new WeakMap<PlaceOrderOpts, PendingSend>();
@@ -416,23 +415,17 @@ const pendingOf = (exchange: ExchangeLike, held: Admitted): PendingSend => ({
 /**
  * A stop the trader sets for the whole position (web `createStopLossOrder`, TEAL-645): Bybit keeps one Full slot per
  * position and may keep Auto SL's id in it, so the slot must become the trader's or Auto SL would move their stop.
- * Refused here, while it is prepared, where the hand-off would refuse it: `breakeven` prepares before it cancels the
- * stop it replaces, so a refusal must not cost the position that stop. The send checks again.
+ * Read from the order itself, so every send of it (a command's, a script's, a batch's, a retry) hands the slot over.
  */
 const traderFullStopOf = (exchange: ExchangeLike, order: PlaceOrderOpts): TraderFullStop | undefined => {
   if (order.type !== OrderType.StopLoss || !(order.amount === 0 || order.close === true)) return undefined;
   const host = cliEnforcedRiskHost();
   if (!host?.autoStop?.takeFullSlot) return undefined;
   const account = host.accountOf(exchange);
-  if (!account) return undefined;
   // a sell stop guards a long
-  const stop: TraderFullStop = {
-    account,
-    symbol: order.symbol,
-    side: order.side === OrderSide.Sell ? 'long' : 'short',
-  };
-  const refused = host.autoStop.fullSlotRefusal?.(exchange, account, stop.symbol, stop.side);
-  return refused ? refuse(refused) : stop;
+  return account
+    ? { account, symbol: order.symbol, side: order.side === OrderSide.Sell ? 'long' : 'short' }
+    : undefined;
 };
 
 /** A deferred send admitted now: the order to send and the reservation to settle (none when ungoverned). */
@@ -455,10 +448,13 @@ const resolvePending = async (
 export const gateCliOrder = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpts): PlaceOrderOpts => {
   const traderFullStop = traderFullStopOf(exchange, order);
   if (traderFullStop) {
-    const sent = { ...order };
-    pendingSends.set(sent, { sendIds: [], exchange, traderFullStop });
+    // asked while preparing too: `breakeven` prepares before it cancels the stop it replaces, so an order the hand-off
+    // would refuse must not cost the position that stop. The send asks again as it takes the slot.
+    const { account, symbol, side } = traderFullStop;
+    const refused = cliEnforcedRiskHost()?.autoStop?.fullSlotRefusal?.(exchange, account, symbol, side);
+    if (refused) refuse(refused);
     installCliEnforcedRiskSettlement(exchange);
-    return sent;
+    return order;
   }
   const admitted = admitGated(exchange, market, order);
   if (!admitted) return order;
@@ -491,8 +487,6 @@ export const admitCliOpeningOrders = (
   const releaseAll = (slots: readonly (PendingSend | undefined)[]) => {
     for (const slot of slots) for (const sendId of slot?.sendIds ?? []) releaseCliSend(slot!.account!, sendId);
   };
-  // the script's own size-less stops hand the Full slot over as a command's do; refused here before anything reserves
-  const fullStops = orders.flatMap((order) => traderFullStopOf(exchange, order) ?? []);
   try {
     for (const order of orders) {
       const market = exchange.store?.markets?.find((m) => m.symbol === order.symbol);
@@ -502,7 +496,7 @@ export const admitCliOpeningOrders = (
     releaseAll(admitted.map((held) => (held && !('deferred' in held) ? pendingOf(exchange, held) : undefined)));
     throw error;
   }
-  if (admitted.every((held) => held === undefined) && fullStops.length === 0) return undefined;
+  if (admitted.every((held) => held === undefined)) return undefined;
   const batch = orders.length > 1;
   const sizing = admitted.flatMap((held) => (held && !('deferred' in held) && held.sizing ? [held.sizing] : []));
   const slots: (PendingSend | undefined)[] = admitted.map((held) =>
@@ -538,24 +532,11 @@ export const admitCliOpeningOrders = (
     }),
     ...(sizing.length > 0 ? { sizing } : {}),
     ...(slots.some((slot) => slot?.deferred) ? { beforeSend: admitDeferred } : {}),
-    // called right before the send: the trader's stops take their slots then, handed back on a definitive refusal
-    reserve: () => {
-      const taken: { readonly stop: TraderFullStop; readonly ids: readonly string[] }[] = [];
-      try {
-        for (const stop of fullStops) taken.push({ stop, ids: takeFullSlot(exchange, stop) });
-      } catch (error) {
-        for (const { stop, ids } of taken) restoreFullSlot(exchange, stop, ids);
-        releaseAll(slots.filter((slot) => !slot?.deferred));
-        throw error;
-      }
-      return (outcome) => {
-        settled = true;
-        for (const [index, slot] of slots.entries())
-          if (slot && !slot.deferred)
-            settle(slot, outcome, batch, batch ? idOfOrder(outcome.ids, orders.length, index) : outcome.ids);
-        if (outcome.error !== undefined && !mayHaveTakenEffect(outcome.error))
-          for (const { stop, ids } of taken) restoreFullSlot(exchange, stop, ids);
-      };
+    reserve: () => (outcome) => {
+      settled = true;
+      for (const [index, slot] of slots.entries())
+        if (slot && !slot.deferred)
+          settle(slot, outcome, batch, batch ? idOfOrder(outcome.ids, orders.length, index) : outcome.ids);
     },
   };
 };
@@ -662,20 +643,34 @@ const sendTraderFullStop = async <T>(
   try {
     return await send();
   } catch (error) {
-    if (!mayHaveTakenEffect(error)) restoreFullSlot(exchange, stop, taken);
+    if (!mayHaveTakenEffect(error)) restoreFullSlot(exchange, taken);
     throw error;
   }
 };
 
+interface TakenSlot {
+  readonly stop: TraderFullStop;
+  readonly ids: readonly string[];
+  readonly generation: number;
+}
+
+/** Each side's hand-offs, counted: a refused stop hands the slot back only if no later stop took it since. */
+const slotGenerations = new Map<string, number>();
+const slotKey = ({ account, symbol, side }: TraderFullStop) => JSON.stringify([account, symbol, side]);
+
 /** The slot is the trader's from now on: the ids taken from Auto SL. Throws the refusal when it may not be. */
-const takeFullSlot = (exchange: ExchangeLike, stop: TraderFullStop): readonly string[] => {
+const takeFullSlot = (exchange: ExchangeLike, stop: TraderFullStop): TakenSlot => {
   const handoff = cliEnforcedRiskHost()?.autoStop?.takeFullSlot?.(exchange, stop.account, stop.symbol, stop.side);
   if (handoff && 'refused' in handoff) return refuse(handoff.refused);
-  return handoff?.taken ?? [];
+  const generation = (slotGenerations.get(slotKey(stop)) ?? 0) + 1;
+  slotGenerations.set(slotKey(stop), generation);
+  return { stop, ids: handoff?.taken ?? [], generation };
 };
 
-const restoreFullSlot = (exchange: ExchangeLike, stop: TraderFullStop, taken: readonly string[]) => {
-  if (taken.length > 0) cliEnforcedRiskHost()?.autoStop?.restoreFullSlot?.(exchange, stop.account, taken);
+const restoreFullSlot = (exchange: ExchangeLike, { stop, ids, generation }: TakenSlot) => {
+  // a later trader stop on the side took the slot since: it is theirs, whatever happened to this one
+  if (ids.length === 0 || slotGenerations.get(slotKey(stop)) !== generation) return;
+  cliEnforcedRiskHost()?.autoStop?.restoreFullSlot?.(exchange, stop.account, ids);
 };
 
 /**
@@ -692,15 +687,8 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
     exchange.placeOrder = async function wrappedPlaceOrder(opts: PlaceOrderOpts) {
       const prepared = pendingSends.get(opts);
       pendingSends.delete(opts);
-      if (prepared?.traderFullStop) {
-        try {
-          return await sendTraderFullStop(exchange, prepared.traderFullStop, () => placeOrder.call(exchange, opts));
-        } catch (error) {
-          // nothing went (a refusal, or a fenced send a caller retries): the same order hands the slot over again
-          if (error instanceof EnforcedRiskRefusalError || !mayHaveTakenEffect(error)) pendingSends.set(opts, prepared);
-          throw error;
-        }
-      }
+      const traderFullStop = traderFullStopOf(exchange, opts);
+      if (traderFullStop) return sendTraderFullStop(exchange, traderFullStop, () => placeOrder.call(exchange, opts));
       const { order, pending } = await resolvePending(exchange, opts, prepared);
       try {
         const ids = await placeOrder.call(exchange, order);
@@ -715,26 +703,23 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
     exchange.placeOrders = async function wrappedPlaceOrders(opts: PlaceOrderOpts[]) {
       const sends: PlaceOrderOpts[] = [];
       const pending: { readonly found: PendingSend; readonly index: number }[] = [];
-      const fullStops: { readonly opt: PlaceOrderOpts; readonly prepared: PendingSend }[] = [];
-      const taken: { readonly stop: TraderFullStop; readonly ids: readonly string[] }[] = [];
-      // nothing went: the trader's stops' slots go back to Auto SL, and the same orders hand them over again
+      const taken: TakenSlot[] = [];
+      // nothing went: the trader's stops' slots go back to Auto SL
       const handBack = () => {
-        for (const { stop, ids } of taken) restoreFullSlot(exchange, stop, ids);
-        for (const { opt, prepared } of fullStops) pendingSends.set(opt, prepared);
+        for (const slot of taken) restoreFullSlot(exchange, slot);
       };
       try {
         for (const opt of opts) {
           const prepared = pendingSends.get(opt);
           pendingSends.delete(opt);
-          if (prepared?.traderFullStop) fullStops.push({ opt, prepared });
           const resolved = await resolvePending(exchange, opt, prepared);
           if (resolved.pending) pending.push({ found: resolved.pending, index: sends.length });
           sends.push(resolved.order);
         }
         // as a single stop's: the slot is the trader's just before the send
-        for (const { prepared } of fullStops) {
-          const stop = prepared.traderFullStop!;
-          taken.push({ stop, ids: takeFullSlot(exchange, stop) });
+        for (const send of sends) {
+          const stop = traderFullStopOf(exchange, send);
+          if (stop) taken.push(takeFullSlot(exchange, stop));
         }
       } catch (error) {
         handBack();
