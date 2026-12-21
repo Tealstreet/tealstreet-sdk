@@ -697,6 +697,10 @@ pub struct Loaded {
     pub positions: bool,
     #[serde(rename = "positionsComplete")]
     pub positions_complete: bool,
+    /// The private stream dropped and no full order list has arrived since: `orders` stays
+    /// loaded with the last rows, which may miss what changed during the gap.
+    #[serde(rename = "ordersStale")]
+    pub orders_stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]

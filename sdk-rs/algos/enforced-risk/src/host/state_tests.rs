@@ -90,7 +90,33 @@ fn owns_only_tagged_stops() {
         parent_id: Some("entry".into()),
         ..sl
     };
-    assert_eq!(whole(vec![attached]), None);
+    assert_eq!(whole(vec![attached.clone()]), None);
+    // a venue that names a group as the parent marks the stop (Orderly, TEAL-936)
+    let marked = Order {
+        extra: Some(OrderExtra {
+            stop_scope: Some(crate::types::OrderStopScope::Standalone),
+            conditional_order_price: None,
+        }),
+        ..attached
+    };
+    assert_eq!(whole(vec![marked]), Some("stop".into()));
+}
+
+/// TEAL-936: ownership of a marked stop comes from its own history, not from a missing entry.
+#[test]
+fn a_marked_stop_is_not_read_as_an_entrys_leg() {
+    let marked = |scope| Order {
+        parent_id: Some("group".into()),
+        extra: Some(OrderExtra {
+            stop_scope: scope,
+            conditional_order_price: None,
+        }),
+        ..untagged(stop("stop", 59_000.0))
+    };
+    assert!(marked(None).is_attached());
+    assert!(marked(Some(crate::types::OrderStopScope::Position)).is_attached());
+    assert!(!marked(Some(crate::types::OrderStopScope::Standalone)).is_attached());
+    assert!(!untagged(stop("stop", 59_000.0)).is_attached());
 }
 
 // TS: "keeps the same Full stop on every device: the position slot, then the lowest venue id"
@@ -490,6 +516,28 @@ fn adopts_the_older_builds_whole_stop_within_the_window() {
         T0 + LEGACY_ADOPTION_WINDOW_MS + 1.0,
     );
     assert!(!state.owns_auto_stop(&second[0], &second, "late", T0));
+}
+
+// TS: NO_LEGACY_ADOPTION_VENUES — a whole stop there is the trader's (TEAL-939)
+#[test]
+fn adopts_no_whole_stop_where_it_could_be_the_traders() {
+    for venue in [
+        "woofi", "kodiakfi", "mode", "what", "woo", "blofin", "bitunix",
+    ] {
+        let mut state = state();
+        let orders = rcs(vec![untagged(stop("traders", 57_000.0))]);
+        state.adopt_legacy_auto_stops(ACCOUNT, venue, &orders, true, T0);
+        assert!(
+            !state.owns_auto_stop(&orders[0], &orders, ACCOUNT, T0),
+            "{venue}"
+        );
+        // The account's one adoption is still spent, as on the web.
+        state.adopt_legacy_auto_stops(ACCOUNT, "mexc", &orders, true, T0);
+        assert!(
+            !state.owns_auto_stop(&orders[0], &orders, ACCOUNT, T0),
+            "{venue} adopted again"
+        );
+    }
 }
 
 // TS: markAutoStopOwnershipFresh — turned on in this build, nothing already there is adopted

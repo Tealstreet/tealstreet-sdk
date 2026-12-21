@@ -983,11 +983,17 @@ impl Account {
     /// The revision is published to the account before the algo host reads it, so a resident
     /// round on an older one stops before its next write. False when no algo host reads it.
     pub fn deliver_risk_policy(&self, delivery: crate::resident_auto_stop::Delivery) -> bool {
-        if !self
-            .running
-            .report_risk_policy(delivery.revision, delivery.mode["enabled"] == true)
         {
-            return false;
+            // under the holders lock, as the resident gate admits: a write on an older revision
+            // is queued wholly before this one is published, or refused
+            // a poisoned lock refuses every resident write, so publishing without it is safe
+            let _holders = self.holders.lock();
+            if !self
+                .running
+                .report_risk_policy(delivery.revision, delivery.mode["enabled"] == true)
+            {
+                return false;
+            }
         }
         self.algos.as_ref().is_some_and(|algos| {
             algos
@@ -1063,17 +1069,19 @@ impl Account {
     }
 }
 
-/// How an account's algo host reaches its sockets, without a cycle back to it.
 /// TEAL-835: the resident Auto SL gate a private account's algo host gets while the box flag is
-/// on. It holds the signer and account weakly, so it never extends either's life, and reads at
-/// each write whether this account is still published (its holders not yet disposed) and the
-/// resident key can still sign: false once retired, COSIGNED, revoked or wiped. Retirement is
-/// read from the holders, not the algo host's `Dispose`, which arrives later; a settings
-/// successor sharing the key keeps it signing, so the key alone cannot fence the old account.
-pub(crate) fn resident_auto_stop_gate(
+/// on. It holds the signer, account and registry weakly, so it never extends their lives, and
+/// reads at each write whether this account is still published (the registry's current entry
+/// for its key, its holders not yet disposed) and the resident key can still sign: false once
+/// replaced, retired, COSIGNED, revoked or wiped. Replacement is read from the registry, which
+/// installs a successor before the old account's holders are disposed, and retirement from the
+/// holders, not the algo host's `Dispose`, which arrives later; a settings successor sharing the
+/// key keeps it signing, so the key alone cannot fence the old account.
+fn resident_auto_stop_gate(
     public_only: bool,
     signing: &Arc<AccountSigner>,
     owner: &Arc<Mutex<Option<std::sync::Weak<Account>>>>,
+    registry: &Arc<LabelState<AccountEntries>>,
     holds: crate::resident_auto_stop::Holds,
 ) -> Option<crate::resident_auto_stop::Gate> {
     resident_auto_stop_gate_when(
@@ -1081,6 +1089,7 @@ pub(crate) fn resident_auto_stop_gate(
         public_only,
         signing,
         owner,
+        registry,
         holds,
     )
 }
@@ -1091,12 +1100,14 @@ fn resident_auto_stop_gate_when(
     public_only: bool,
     signing: &Arc<AccountSigner>,
     owner: &Arc<Mutex<Option<std::sync::Weak<Account>>>>,
+    registry: &Arc<LabelState<AccountEntries>>,
     holds: crate::resident_auto_stop::Holds,
 ) -> Option<crate::resident_auto_stop::Gate> {
     if !enabled || public_only {
         return None;
     }
     let (signing, owner) = (Arc::downgrade(signing), owner.clone());
+    let (registry, publishing) = (Arc::downgrade(registry), Arc::downgrade(registry));
     let account = move || {
         owner
             .lock()
@@ -1108,7 +1119,11 @@ fn resident_auto_stop_gate_when(
     Some(crate::resident_auto_stop::Gate {
         may_write: Arc::new(move || {
             current().is_some_and(|account| {
-                account
+                publishing.upgrade().is_some_and(|entries| {
+                    entries
+                        .lock()
+                        .is_ok_and(|accounts| is_current(&accounts, &account))
+                }) && account
                     .holders
                     .lock()
                     .is_ok_and(|holders| !holders.disposed)
@@ -1116,10 +1131,17 @@ fn resident_auto_stop_gate_when(
                 .upgrade()
                 .is_some_and(|signing| signing.resident_available())
         }),
-        admit: Arc::new(move |enqueue| {
+        admit: Arc::new(move |revision, enqueue| {
             let account = account()?;
+            // the accounts lock before the holders lock, as `stop` takes them
+            let entries = registry.upgrade()?;
+            let accounts = entries.lock().ok()?;
             let holders = account.holders.lock().ok()?;
-            if holders.disposed || holders.by_id.values().any(Option::is_some) {
+            if !is_current(&accounts, &account)
+                || holders.disposed
+                || holders.by_id.values().any(Option::is_some)
+                || account.running.risk_revision() > revision
+            {
                 return None;
             }
             let hold = admitting.upgrade()?.hold_resident()?;
@@ -1133,6 +1155,15 @@ fn resident_auto_stop_gate_when(
     })
 }
 
+/// Whether `account` is still the registry's entry for its key: a replacement installs its
+/// successor before the old account's holders are disposed.
+fn is_current(accounts: &AccountEntries, account: &Arc<Account>) -> bool {
+    accounts
+        .get(&(account.user.clone(), account.registry_name().to_owned()))
+        .is_some_and(|current| Arc::ptr_eq(current, account))
+}
+
+/// How an account's algo host reaches its sockets, without a cycle back to it.
 fn algo_reach(
     owner: Arc<Mutex<Option<std::sync::Weak<Account>>>>,
 ) -> (crate::algos::Emit, crate::algos::Broadcast) {
@@ -3004,6 +3035,7 @@ impl Registry {
             public_only,
             &signing,
             &algo_owner,
+            &self.accounts,
             self.resident_holds(user, registry_name),
         );
         let (algos, algo_inbox) = if public_only {
@@ -3515,7 +3547,6 @@ impl Registry {
                     .is_none_or(|labels| labels.contains_key(label)))
     }
 
-    /// Disposes regardless of other holders (a rebuilt init or a fatal signer).
     /// The held placements of `(user, registry_name)`'s resident Auto SL, shared by every
     /// account built for it on this box. An entry lives while a hold does: one with none left
     /// is dropped when the next account for it is built.
@@ -3534,6 +3565,7 @@ impl Registry {
             .clone()
     }
 
+    /// Disposes regardless of other holders (a rebuilt init or a fatal signer).
     pub fn dispose(&self, account: &Arc<Account>, disposal: Disposal) {
         self.dispose_for(account, disposal, "account disposed", None);
     }
@@ -5265,6 +5297,32 @@ pub mod testing {
         notify: Option<crate::algo_notify::AlgoNotify>,
     ) -> Arc<Account> {
         run_algos_with(account, link, inbox, notify, None)
+    }
+
+    /// Whether a signature or resident write in flight holds the account's signer, which refuses
+    /// a return to the browser `Busy`.
+    #[cfg(test)]
+    pub(crate) fn signer_busy(account: &Account) -> bool {
+        matches!(
+            account.signing.return_to_browser(0, Arc::new(|_| true)),
+            Err(crate::envelope::ModeTransitionRefusal::Busy)
+        )
+    }
+
+    /// The resident Auto SL gate the flag on gives `account`, published in `registry` (TEAL-835).
+    #[cfg(test)]
+    pub(crate) fn resident_auto_stop_gate_on(
+        registry: &Registry,
+        account: &Arc<Account>,
+    ) -> Option<crate::resident_auto_stop::Gate> {
+        super::resident_auto_stop_gate_when(
+            true,
+            account.public_only,
+            &account.signing,
+            &account.algo_owner,
+            &registry.accounts,
+            Default::default(),
+        )
     }
 
     /// `run_algos_notifying` with the resident Auto SL gate the build would give (TEAL-835).

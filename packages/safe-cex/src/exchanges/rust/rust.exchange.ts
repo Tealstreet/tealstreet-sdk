@@ -578,6 +578,9 @@ export const PAGE_ORDERS_LOADING =
  * Page writes that find their target in the page engine's orders. A symbol cancel names
  * no order, and a nuke sends one per symbol, so it never waits.
  */
+/** Refused until orders are re-read; nothing was sent, and the placement's caller reports or repeats it. */
+const isOrderFenced = (error: unknown): boolean =>
+  (error as { causeCode?: unknown } | null | undefined)?.causeCode === 'ORDER_FENCED';
 const PAGE_ORDER_WRITES: ReadonlySet<string> = new Set(['updateOrder', 'cancelOrders']);
 /** Engine ops that can change a page engine's restart state (BingX bracket links, TEAL-501). */
 const RESTART_STATE_OPS: ReadonlySet<string> = new Set([
@@ -701,6 +704,12 @@ export class RustEngineExchange extends BaseExchange {
   /** Why a start that never finishes has not: a venue answer is not a slow connection. */
   lastReadFailure?: string;
   lastFailedPrivateReadKind?: FailedPrivateReadKind;
+  private detectedBitgetAccountMode?: 'classic' | 'uta';
+
+  get bitgetAccountMode() {
+    return this.detectedBitgetAccountMode;
+  }
+
   private nativeStartupTags: Record<string, string> = {};
   private nativeStartupSampleAt?: number;
   private httpStartupDiagnostics?: () => Record<string, string>;
@@ -2600,7 +2609,7 @@ export class RustEngineExchange extends BaseExchange {
       return await send();
     } catch (error) {
       const callerReports =
-        this.options.callerReportsPlacementFailures &&
+        (this.options.callerReportsPlacementFailures || isOrderFenced(error)) &&
         (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId');
       if (!callerReports) {
         const requestId = method === 'cancelOrders' ? cancelTelemetryId(args[1]) : undefined;
@@ -3272,6 +3281,10 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   private receiveEvent = (event: EngineEvent) => {
+    if (event.code === 'bitget.account.mode') {
+      const mode = event.fields?.accountMode;
+      if (mode === 'classic' || mode === 'uta') this.detectedBitgetAccountMode = mode;
+    }
     if (event.code === 'http.request_failed') event = { ...event, fields: { ...event.fields, venue: this.name } };
 
     if (event.code === 'startup.incomplete') {
@@ -3590,6 +3603,8 @@ export class RustEngineExchange extends BaseExchange {
     } catch (error) {
       // The web's placement failure names the order; a second raw report would only repeat it.
       const callerReports = command.op === 'placeOrders' && this.options.callerReportsPlacementFailures;
+      // Nothing was sent and the caller gets the rejection: break-even tries again and may still succeed.
+      const fencedPlacement = command.op === 'placeOrders' && isOrderFenced(error);
       // A history the venue cannot give (MEXC income other than funding) is no failure to show.
       const unsupportedHistory =
         PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
@@ -3606,6 +3621,8 @@ export class RustEngineExchange extends BaseExchange {
         markErrorReported(error);
         const label = candleKind === 'unsupported' ? 'candle read unavailable' : 'candle read rate limited';
         diagnosticConsole.warn(label, error);
+      } else if (fencedPlacement) {
+        diagnosticConsole.warn('placement waits for a fresh orders read', error);
       } else if (report && !callerReports && !unsupportedHistory) {
         if (cancelRequestId) this.reportCommandError(error, command.op, cancelRequestId);
         else this.reportCommandError(error, command.op);

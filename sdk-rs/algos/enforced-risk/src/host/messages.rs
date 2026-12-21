@@ -275,7 +275,7 @@ const AUTO_MOVE_FAILED: Entry = (
 );
 const AUTO_TRADER_FULL_STOP_PAST: Entry = (
     "trade.enforced-risk-runtime-auto-trader-full-stop-past",
-    "your own Full stop sits past your max loss. This venue keeps one Full stop per position, so auto stop loss cannot add its own beside it. Move your stop to {{price}} or nearer, or cancel it.",
+    "your own Full stop sits past your max loss. This venue keeps one Full stop per position, so auto stop loss cannot add its own beside it. Move your stop to {{price}} or nearer.",
 );
 const AUTO_TIGHTEN_KEPT: Entry = (
     "trade.enforced-risk-runtime-auto-tighten-kept",

@@ -101,7 +101,7 @@ pub(crate) fn native(code: Option<Code>, message: String, write: bool) -> VenueE
     }
     error
 }
-pub(crate) const NO_DATA: &str = "Bitunix response has no data";
+const NO_DATA: &str = "Bitunix response has no data";
 
 pub(crate) fn unproven_evidence(
     response: Response<'_>,
@@ -125,11 +125,23 @@ pub(crate) fn unproven_evidence(
     }
 }
 
+pub(crate) fn empty_success(response: &Response<'_>) -> bool {
+    (200..300).contains(&response.status)
+        && response.body.trim_start().starts_with('{')
+        && serde_json::from_str::<Envelope<'_>>(response.body)
+            .is_ok_and(|envelope| envelope.code.0 == 0 && envelope.data.is_none())
+}
+
 pub(crate) fn response_data<'a>(
     response: &Response<'a>,
     write: bool,
 ) -> Result<&'a str, VenueError> {
-    let parsed = serde_json::from_str::<Envelope<'a>>(response.body);
+    let parsed = response
+        .body
+        .trim_start()
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Envelope<'a>>(response.body).ok())
+        .flatten();
     if !(200..300).contains(&response.status) {
         // Preserve the old native-message/HTTP-message selection, but HTTP owns classification.
         let message = crate::wire::data(response.body)
@@ -145,7 +157,7 @@ pub(crate) fn response_data<'a>(
             _ => ErrorKind::Internal,
         };
         let mut error = VenueError::new(message).kind(kind);
-        if let Ok(envelope) = parsed
+        if let Some(envelope) = parsed
             && envelope.code.0 != 0
         {
             error = error
@@ -175,7 +187,7 @@ pub(crate) fn response_data<'a>(
         }
         return Err(error);
     }
-    let envelope = parsed.map_err(|_| {
+    let envelope = parsed.ok_or_else(|| {
         malformed(
             crate::wire::data(response.body)
                 .err()

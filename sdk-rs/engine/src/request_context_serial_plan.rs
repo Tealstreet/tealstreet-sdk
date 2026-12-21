@@ -548,15 +548,25 @@ impl crate::engine::CoreCx<'_> {
                     && wake == Next::Now => {}
             _ => return Err(Error::Revoked),
         }
-        let leg = (context.operation() == Operation::Mutation).then(|| context.leg());
+        let mut leg = (context.operation() == Operation::Mutation).then(|| context.leg());
+        let mut reconciliation = None;
         if !self.io.core.request_contexts.independent_live(plan.owner()) {
-            self.io
+            let writes = self
+                .io
                 .core
                 .request_contexts
                 .owner_entry(plan.owner())
                 .and_then(|owner| owner.writes.as_ref())
-                .ok_or(Error::State)?
-                .validate_serial_continuation(leg)?;
+                .ok_or(Error::State)?;
+            if next.operation == Operation::Read
+                && wake == Next::Now
+                && leg.is_some_and(|leg| writes.can_read_pending_identity(leg))
+            {
+                // Retain the original write fact for the read's identity proof.
+                reconciliation = leg.take();
+            } else {
+                writes.validate_serial_continuation(leg)?;
+            }
         }
         let attempts = u64::from(next.attempts);
         let signed = body
@@ -584,6 +594,15 @@ impl crate::engine::CoreCx<'_> {
                 Next::Parked => 0,
             },
         })?;
+        if let Some(leg) = reconciliation {
+            self.io
+                .core
+                .request_contexts
+                .owner_entry_mut(plan.owner())
+                .and_then(|owner| owner.writes.as_mut())
+                .expect("validated serial journal")
+                .retain_serial_identity_for_read(leg);
+        }
         self.commit_serial_continuation(plan, context, leg, next, schedule, wake)
     }
 
@@ -616,9 +635,15 @@ impl crate::engine::CoreCx<'_> {
                     .expect("validated serial journal")
                     .compact_serial(leg);
             }
-            owner
+        }
+        if context.operation() == Operation::Mutation {
+            self.io
+                .core
+                .request_contexts
+                .owner_entry_mut(plan.owner())
+                .expect("validated serial owner")
                 .leg_intents
-                .retain(|(intent_leg, _)| *intent_leg != leg);
+                .retain(|(intent_leg, _)| *intent_leg != context.leg());
         }
         let attempts = u64::from(next.attempts);
         let mut ids = self

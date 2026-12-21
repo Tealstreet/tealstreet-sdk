@@ -134,14 +134,21 @@ fn parse_delegated_order_frames(value: Option<&str>) -> Result<bool, String> {
 }
 
 /// TEAL-835: whether a DELEGATED resident may maintain Auto SL itself. Startup-only, like
-/// `TEALSTREET_DELEGATED_ORDER_FRAMES`; off by default.
+/// `TEALSTREET_DELEGATED_ORDER_FRAMES`; on by default (Sam, 2026-12-18), `0` turns it off. It is
+/// inert until TEAL-656 delivers a risk policy.
 pub(crate) fn resident_auto_stop_from_env() -> Result<bool, String> {
-    parse_switch(
-        "TEALSTREET_RESIDENT_AUTO_STOP",
+    parse_resident_auto_stop(
         std::env::var("TEALSTREET_RESIDENT_AUTO_STOP")
             .ok()
             .as_deref(),
     )
+}
+
+fn parse_resident_auto_stop(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None | Some("") => Ok(true),
+        value => parse_switch("TEALSTREET_RESIDENT_AUTO_STOP", value),
+    }
 }
 
 fn parse_switch(name: &str, value: Option<&str>) -> Result<bool, String> {
@@ -163,7 +170,9 @@ fn release_label(value: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResidentLimits, parse_delegated_order_frames, parse_switch, release_label};
+    use super::{
+        ResidentLimits, parse_delegated_order_frames, parse_resident_auto_stop, release_label,
+    };
 
     #[test]
     fn resident_limits_use_defaults_or_strict_positive_overrides() {
@@ -215,19 +224,19 @@ mod tests {
     }
 
     #[test]
-    fn resident_auto_stop_is_default_off_and_strict() {
+    fn resident_auto_stop_is_default_on_and_strict() {
         const NAME: &str = "TEALSTREET_RESIDENT_AUTO_STOP";
         for (value, expected) in [
-            (None, false),
-            (Some(""), false),
+            (None, true),
+            (Some(""), true),
             (Some("0"), false),
             (Some("1"), true),
         ] {
-            assert_eq!(parse_switch(NAME, value), Ok(expected), "{value:?}");
+            assert_eq!(parse_resident_auto_stop(value), Ok(expected), "{value:?}");
         }
-        for value in ["true", "on", " 1", "2"] {
+        for value in ["true", "off", " 0", "2"] {
             assert_eq!(
-                parse_switch(NAME, Some(value)),
+                parse_resident_auto_stop(Some(value)),
                 Err(format!("{NAME} must be 0 or 1"))
             );
         }

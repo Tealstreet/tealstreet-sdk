@@ -659,9 +659,7 @@ pub fn auto_stop_book(book: &Book, side: PositionSide, price: f64) -> Book {
     let standalone: Vec<&Rc<Order>> = tightened
         .orders
         .iter()
-        .filter(|order| {
-            &order.symbol == symbol && guards_side(order, side) && order.parent_id.is_none()
-        })
+        .filter(|order| &order.symbol == symbol && guards_side(order, side) && !order.is_attached())
         .collect();
     // the host stops the rest only beside sized position stops (its gap stop); anything else the
     // gate judges as it stands
