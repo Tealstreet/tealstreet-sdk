@@ -140,15 +140,23 @@ pub(crate) fn write<'a>(
         w.f64s(projected.iter().map(|row| row[column].unwrap_or(f64::NAN)));
     }
     w.u32s(orders.iter().map(|order| {
+        use crate::model::order_trigger_word as word;
         let (tp, sl) = triggers(order);
         let trigger = |value: Option<StopTriggerType>| value.map_or(0, |v| v as u32 + 1);
+        let flag = |set: fn(&crate::model::OrderExtra) -> bool, bit| {
+            if order.extra.as_ref().is_some_and(set) {
+                bit
+            } else {
+                0
+            }
+        };
         trigger(tp)
-            | (trigger(sl) << crate::model::order_trigger_word::SL_SHIFT)
-            | crate::model::order_trigger_word::scope_word(
-                order.extra.as_ref().and_then(|extra| extra.stop_scope),
-            )
-            | if order.extra.as_ref().is_some_and(|e| e.native_algo) {
-                crate::model::order_trigger_word::NATIVE_ALGO
+            | (trigger(sl) << word::SL_SHIFT)
+            | word::scope_word(order.extra.as_ref().and_then(|extra| extra.stop_scope))
+            | flag(|e| e.native_algo, word::NATIVE_ALGO)
+            // A stop-loss price outranks a stale absence claim.
+            | if order.stop_loss.is_none() {
+                flag(|e| e.stop_loss_absent, word::STOP_LOSS_ABSENT)
             } else {
                 0
             }

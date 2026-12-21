@@ -739,6 +739,7 @@ fn orders(
             conditional_order_price: present(column(10)),
             reject_reason: optional(&REJECT, flags >> 4)?,
             native_algo: tp_sl & word::NATIVE_ALGO != 0,
+            stop_loss_absent: tp_sl & word::STOP_LOSS_ABSENT != 0,
         };
         orders.push(Order {
             id: strings.required(id)?.to_owned(),
@@ -2600,6 +2601,39 @@ pub(crate) mod tests {
             assert_eq!(encoded & 0xffff, 0);
         }
         assert_eq!(word::stop_scope(3 << word::STOP_SCOPE_SHIFT), None);
+    }
+
+    /// TEAL-963: bit 19 carries a venue's "no stop-loss" both ways, and a priced stop-loss
+    /// outranks it, so no reader sees both.
+    #[test]
+    fn stop_loss_absence_round_trips_and_yields_to_a_stop_price() {
+        use crate::model::{OrderExtra, order_trigger_word as word};
+        let row = |id: &str, stop_loss| {
+            let mut order = crate::model::CancelOrderRef {
+                id: id.into(),
+                symbol: "BTCUSDT".into(),
+            }
+            .limit_stand_in();
+            order.stop_loss = stop_loss;
+            order.extra = Some(OrderExtra {
+                stop_loss_absent: true,
+                ..OrderExtra::default()
+            });
+            order
+        };
+        let mut source = Store::default();
+        source.set_orders(vec![row("bare", None), row("priced", Some(90.0))]);
+        let (store, _) = round_trip(&source);
+        let absent = |id: &str| {
+            let extra = store.order(id).unwrap().extra.as_ref();
+            extra.is_some_and(|extra| extra.stop_loss_absent)
+        };
+        assert!(absent("bare"));
+        assert!(!absent("priced"));
+        assert_eq!(store.order("priced").unwrap().stop_loss, Some(90.0));
+        let encoded = word::encode(source.orders()[0].extra.as_ref().unwrap());
+        assert_eq!(encoded, word::STOP_LOSS_ABSENT);
+        assert_eq!(word::stop_scope(encoded), None);
     }
 
     #[test]

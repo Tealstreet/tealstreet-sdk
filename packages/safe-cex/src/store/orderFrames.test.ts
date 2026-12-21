@@ -146,6 +146,20 @@ describe('Rust Order output through the packed frame and FrameStore consumer', (
     expect(readOrderFrame(new Frame(transferred), new FrameStore())).toEqual(rows);
   });
 
+  it("publishes a venue's own no-stop-loss as an own undefined stopLoss, never beside a price (TEAL-963)", () => {
+    const [bare, priced] = decodedOrders(frame(frames[8]), new FrameStore());
+    expect(Object.hasOwn(bare, 'stopLoss')).toBe(true);
+    expect(bare.stopLoss).toBeUndefined();
+    expect(bare).not.toHaveProperty('extra');
+    expect(priced.stopLoss).toBe(90);
+    expect(Object.hasOwn(structuredClone(bare), 'stopLoss')).toBe(true);
+    expect(orders(frame(frames[8])).stopLossAbsent?.(0)).toBe(true);
+    // rows without the bit keep omitting an absent stopLoss
+    for (const row of decodedOrders(frame(frames[0]), new FrameStore())) {
+      if (row.stopLoss === undefined) expect(Object.hasOwn(row, 'stopLoss')).toBe(false);
+    }
+  });
+
   it('keeps native Partial quantity separate from its position lifetime in the risk walk', () => {
     const partial = decodedOrders(frame(frames[0]), new FrameStore())[1];
     expect(partial.close).toBe(false);
