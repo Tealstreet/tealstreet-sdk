@@ -139,6 +139,7 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         stop_terms: Vec::new(),
         reservations: None,
         canceling_ids: Vec::new(),
+        updating_prices: Vec::new(),
     }
 }
 
@@ -611,4 +612,37 @@ fn a_flip_gets_closing_credit_only_where_the_web_sends_reduce_only_markets() {
     // Phemex lists reduce-only markets, but the web sends none there: the whole flip is an opening
     let phemex = flip("phemex");
     assert!(sends(&phemex) && !credited(&phemex), "{phemex}");
+}
+
+#[test]
+fn an_entry_whose_price_amend_is_out_is_priced_at_its_new_price() {
+    let mut held = store(Some(long(0.1)));
+    held.orders.push(owned_long_stop(59_400.0).0);
+    let mut entry = engine::CancelOrderRef {
+        id: "entry".into(),
+        symbol: SYMBOL.into(),
+    }
+    .limit_stand_in();
+    entry.side = engine::OrderSide::Buy;
+    entry.price = 59_500.0;
+    entry.amount = 0.03;
+    entry.remaining = 0.03;
+    entry.stop_loss = Some(59_400.0);
+    held.orders.push(entry);
+    let mut policy = enforced(false);
+    policy.planned_stops =
+        serde_json::from_value(json!({ "main": { SYMBOL: { "long": 59_400.0 } } })).unwrap();
+    let mut request = opening(policy, 0.03);
+    request.gate_mode = GateMode::Cap;
+    request.candidate.attached_stop = Some(59_400.0);
+    request.farthest_brackets.long = Some(59_400.0);
+    let wire = opening_wire(&held, &request);
+    assert_eq!(wire["outcome"]["nativeSize"], 0.03, "{wire}");
+
+    // the entry is being moved to 59,999; the store still shows 59,500
+    request.updating_prices =
+        vec![serde_json::from_value(json!({ "id": "entry", "price": 59_999.0 })).unwrap()];
+    let wire = opening_wire(&held, &request);
+    let sent = wire["outcome"]["nativeSize"].as_f64().unwrap_or(0.0);
+    assert!(sent < 0.03, "{wire}");
 }

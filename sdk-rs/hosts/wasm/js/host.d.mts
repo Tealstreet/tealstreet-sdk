@@ -823,10 +823,15 @@ export type EnforcedRiskOpeningRequest = {
   /** The host's farthest-bracket record for this symbol (`readFarthestBrackets`), as it holds it: absent is unknown. */
   farthestBrackets?: { long?: number; short?: number };
   stopTerms?: EnforcedRiskStopTermsWire[];
-  /** The ledger after `withAdoptedSendRows`; the answer carries it back with the resting orders reserved. */
+  /**
+   * The ledger after `withAdoptedSendRows`; the answer carries it back with the resting orders reserved. A web host
+   * must pass it: without it the host's own sends in flight are not reserved.
+   */
   reservations?: EnforcedRiskReservationsWire;
   /** Orders whose cancel the host sent that the store may still list as working. */
   cancelingIds?: string[];
+  /** Entries whose price amend the host sent, at their new price (the `Updating` overlay). */
+  updatingPrices?: { id: string; price: number }[];
 };
 export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }
@@ -864,6 +869,7 @@ export type EnforcedRiskAutoStopRequest = {
   /** Read only. */
   reservations?: EnforcedRiskReservationsWire;
   cancelingIds?: string[];
+  updatingPrices?: { id: string; price: number }[];
 };
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }
