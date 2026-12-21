@@ -599,8 +599,8 @@ fn an_amend_with_no_application_id_resolves_the_account_before_its_read() {
 #[test]
 fn a_frame_fed_protective_amend_resolves_identity_and_size_before_cancellation() {
     let (mut source, socket) = ready_custom("disabled", false, None, "30");
-    // TEAL-950: an approved source. Without one this page (no application id) cannot read
-    // the approval, so it refuses the cancel-then-replace before cancelling anything.
+    // TEAL-950: an approved source. Without one, the approval is read beside the sizing read
+    // (`an_unconfirmed_page_amend_reads_the_approval_after_its_role_read`).
     message(
         &mut source,
         socket,
@@ -874,8 +874,8 @@ fn a_source_approval_releases_an_amend_waiting_on_its_read() {
 #[test]
 fn a_retired_amend_role_cannot_resolve_or_release_its_successor() {
     let (mut source, socket) = ready_custom("disabled", false, None, "30");
-    // TEAL-950: an approved source. Without one this page (no application id) cannot read
-    // the approval, so it refuses the cancel-then-replace before cancelling anything.
+    // TEAL-950: an approved source. Without one, the approval is read beside the sizing read
+    // (`an_unconfirmed_page_amend_reads_the_approval_after_its_role_read`).
     message(
         &mut source,
         socket,

@@ -464,8 +464,8 @@ impl Hyperliquid {
         account_request: Request,
         streamed: bool,
     ) {
-        // Frame-fed: account state arrives as frames; only an unknown builder
-        // approval is read, once, before the first placement.
+        // Frame-fed: account state arrives as frames; only the builder approval
+        // a cancel-then-replace amend needs, and that amend's own reads, are read.
         if cx.frame_fed() {
             match &account_request {
                 Request::Builder { .. }
