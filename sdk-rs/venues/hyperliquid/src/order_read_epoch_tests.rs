@@ -547,8 +547,21 @@ fn a_placement_after_a_stale_refusal_carries_the_builder_without_reading_it() {
             _ => None,
         })
         .expect("the order is not held");
-    let body: serde_json::Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["action"]["builder"]["f"], 10, "{body}");
+    #[derive(serde::Deserialize)]
+    struct Body {
+        action: Act,
+    }
+    #[derive(serde::Deserialize)]
+    struct Act {
+        builder: Option<Fee>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Fee {
+        f: u32,
+    }
+    let body = write.body.as_deref().unwrap();
+    let parsed: Body = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed.action.builder.map(|b| b.f), Some(10), "{body}");
 }
 
 fn queued_census_uses_a_bounded_slot(spot: bool, refresh_ask: bool) {

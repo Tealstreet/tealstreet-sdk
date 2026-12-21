@@ -173,6 +173,8 @@ enum ApprovalRead {
     NotAsked,
     Pending,
     Answered,
+    /// No approval read can be issued (no account address): the amend is not gated.
+    Unreadable,
 }
 enum Step {
     ScheduleCancel {
@@ -324,6 +326,8 @@ pub(crate) const SOURCE_ENDED: &str =
 /// A cancel-then-replace amend's replacement carries the builder, which Hyperliquid
 /// would refuse without an approval only after the source is gone.
 const BUILDER_WAIT_MARGIN_MS: f64 = 250.0;
+/// Hyperliquid's spot asset ids: 10000 plus the spot pair's index.
+const SPOT_ASSETS: std::ops::Range<u32> = 10_000..100_000;
 const BUILDER_UNAPPROVED: &str = "Builder fee has not been approved.";
 const BUILDER_UNCONFIRMED: &str =
     "the builder fee approval is not confirmed; approve the builder fee, then retry";
@@ -981,7 +985,9 @@ impl Hyperliquid {
         flush(&mut steps, &mut batch);
         steps
     }
-    /// The DEX a plain order trades on: core perps, spot, or one HIP-3 DEX.
+    /// The DEX a plain order trades on: core perps, spot, or one HIP-3 DEX. Without a confirmed
+    /// approval a reducing order carries no builder where an opening one must, so the two
+    /// never share an action then (the builder is per action).
     fn batch_class(&self, order: &PlaceOrderOpts) -> Option<u32> {
         let plain = matches!(order.kind, OrderType::Limit | OrderType::Market)
             && [order.stop_loss, order.take_profit]
@@ -989,11 +995,31 @@ impl Hyperliquid {
                 .flatten()
                 .all(|price| price == 0.0);
         let asset = *self.assets.get(&order.symbol)?;
-        plain.then_some(match asset {
+        let dex = match asset {
             0..10_000 => 0,
             10_000..100_000 => 1,
             _ => asset / 10_000,
-        })
+        };
+        let split = self.opening_builder().is_some()
+            && self.reducing_builder().is_none()
+            && self.only_reduces(order);
+        plain.then_some(dex << 1 | u32::from(split))
+    }
+    /// An order that only reduces or protects: reduce-only, or a position TP/SL. Spot has
+    /// no reduce-only flag and no shorts, so a spot sell is one (TEAL-950).
+    fn only_reduces(&self, opts: &PlaceOrderOpts) -> bool {
+        let spot = self.spot
+            || self
+                .assets
+                .get(&opts.symbol)
+                .is_some_and(|asset| SPOT_ASSETS.contains(asset));
+        if spot {
+            opts.side == OrderSide::Sell
+        } else {
+            opts.reduce_only == Some(true)
+                || (matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss)
+                    && opts.amount == 0.0)
+        }
     }
     /// A spot pair, in the standalone spot venue or merged into the perp account.
     pub(crate) fn spot_market(&self, cx: &Cx<'_, Pending>, symbol: &str) -> bool {
@@ -1198,14 +1224,18 @@ impl Hyperliquid {
             }
             // Asked beside the sizing read: a read issued from its reply would be revoked.
             // A page with no account address reads the approval once the amend's role read
-            // resolves one (`builder_after_role`); with neither, no answer can come, so the
-            // amend refuses at once instead of waiting out its bound.
-            let confirm = self.unconfirmed_builder(self.trading.active.as_ref().unwrap())
+            // resolves one (`builder_after_role`). With neither (a vault saved with no
+            // application id) no answer can come: the amend is not gated on one, and the
+            // venue decides, since losing an entry never adds risk.
+            let gated = self.unconfirmed_builder(self.trading.active.as_ref().unwrap());
+            let read = gated
                 && (self.check_builder(cx)
                     || (self.user().is_none() && self.options.key.is_some()));
             let job = self.trading.active.as_mut().unwrap();
-            if confirm {
+            if read {
                 job.builder_read = ApprovalRead::Pending;
+            } else if gated {
+                job.builder_read = ApprovalRead::Unreadable;
             }
             job.amend_read = true;
             // FIFO time uses the caller's bound; only eligible sizing spends this budget.
@@ -1438,9 +1468,10 @@ impl Hyperliquid {
                 let records = placement_records(cx, &opts.symbol, &wires);
                 Ok((
                     Action::Order {
+                        // Decided before `wires` moves into the action.
+                        builder: self.placement_builder(&wires),
                         orders: wires,
                         grouping,
-                        builder: self.placement_builder(),
                     },
                     Effect::Place(records),
                 ))
@@ -1465,9 +1496,10 @@ impl Hyperliquid {
                 }
                 Ok((
                     Action::Order {
+                        // Decided before `wires` moves into the action.
+                        builder: self.placement_builder(&wires),
                         orders: wires,
                         grouping: "na",
-                        builder: self.placement_builder(),
                     },
                     Effect::Place(records),
                 ))
@@ -1600,15 +1632,39 @@ impl Hyperliquid {
             }
         }
     }
-    /// Every non-exempt order carries the builder, whatever the approval read says:
-    /// Hyperliquid refuses an unapproved one, so none fills fee-free (TEAL-950).
-    fn placement_builder(&self) -> Option<Builder> {
+    /// An action that opens or increases a position carries the builder whatever the approval
+    /// read says: Hyperliquid refuses an unapproved one, so none fills fee-free. One that only
+    /// reduces or protects carries it only with a confirmed approval, so a trader is never
+    /// refused for reducing risk (TEAL-950, lead decision 2026-12-21).
+    fn placement_builder(&self, wires: &[OrderWire]) -> Option<Builder> {
+        let opens = wires.iter().any(|wire| {
+            if SPOT_ASSETS.contains(&wire.a) {
+                wire.b
+            } else {
+                !wire.r
+            }
+        });
+        if opens {
+            self.opening_builder()
+        } else {
+            self.reducing_builder()
+        }
+    }
+    fn opening_builder(&self) -> Option<Builder> {
         (!self.options.skip_builder_fee).then(|| self.builder())
     }
-    /// A cancel-then-replace amend whose replacement would carry an unconfirmed builder.
+    fn reducing_builder(&self) -> Option<Builder> {
+        (self.account.builder_approved == Some(true))
+            .then(|| self.opening_builder())
+            .flatten()
+    }
+    /// A cancel-then-replace amend whose opening replacement would carry an unconfirmed
+    /// builder. A reducing replacement carries none then, so it is never gated.
     fn unconfirmed_builder(&self, job: &Job) -> bool {
         job.amend_source.is_some()
             && matches!(job.steps.front(), Some(Step::Cancel(_)))
+            && job.builder_read != ApprovalRead::Unreadable
+            && matches!(job.steps.get(1), Some(Step::Place(opts)) if !self.only_reduces(opts))
             && !self.options.skip_builder_fee
             && self.account.builder_approved != Some(true)
     }
@@ -1639,6 +1695,9 @@ impl Hyperliquid {
             .as_ref()
             .is_some_and(|job| job.builder_read == ApprovalRead::Pending);
         if waiting && self.account.builder_approved != Some(true) && !self.check_builder(cx) {
+            if let Some(job) = self.trading.active.as_mut() {
+                job.builder_read = ApprovalRead::Unreadable;
+            }
             self.builder_result(cx);
         }
     }

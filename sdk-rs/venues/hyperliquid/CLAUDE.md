@@ -78,24 +78,34 @@ native length and charset limits are unchanged. This guarantees bracket-local di
 not global uniqueness against arbitrary unrelated user-selected venue IDs. Short minted output is padded
 within those limits before the full namespace and leg marker are applied.
 
-**Every non-exempt order carries the builder, perp and spot alike, whatever
-`maxBuilderFee` says (TEAL-950).** Hyperliquid itself refuses an order whose builder the
-user has not approved at that rate (`Builder fee has not been approved.`, mainnet
+**Every non-exempt order that opens or increases carries the builder, perp and spot alike,
+whatever `maxBuilderFee` says (TEAL-950).** Hyperliquid itself refuses an order whose builder
+the user has not approved at that rate (`Builder fee has not been approved.`, mainnet
 2026-12-21), so an account added before the add-account gate, a revoked approval or a CLI
-account can no longer fill fee-free. Do not reintroduce "attach only when approved": that
-read was the hole. Placements never read or wait on the approval. **A cancel-then-replace
-amend is the exception that still needs it**: its replacement would be refused only after
-the source is cancelled (a protective restore re-places the original as it was, with no
-builder), so unless `builder_approved` is `Some(true)`
-it asks for a fresh read beside its sizing read (a read issued from a reply callback is
-revoked), waits for it within the amend's own bound, and is refused unsent if the approval
-is still unconfirmed. The wait ends 250 ms before the amend's bound so the refusal names the
-approval, not an expired amend. A page with no account address reads the approval after the
-amend's role read resolves one (`builder_after_role`); with no way to read it the amend refuses
-at once. A source VENUE_STATE confirming the approval releases the wait, and the venue's own
-`Builder fee has not been approved.` refusal sets `builder_approved` to `Some(false)` (held
-like an own read), so a revoked approval is re-read before the next cancel. The startup read
-and VENUE_STATE `[1, builder]` stay for that, and for page engines pinned before this change,
+account can no longer open fee-free. Do not reintroduce "attach only when approved" for an
+opening order: that read was the hole. **A trader is never blocked from reducing risk** (lead
+decision, TEAL-950 item 5): an action whose every row only reduces (perp `r`, a spot sell;
+`placement_builder`) carries the builder only when `builder_approved` is `Some(true)`, so
+reduce-only, close, TP/SL, Auto SL, enforced-risk stops and protective restores go out
+fee-free rather than refused. The builder is per ACTION, so `batch_class` splits reducing rows
+from opening ones only when the two decisions differ; an approved account batches as before.
+The standalone spot venue never reads the approval, so its buys carry the builder and its
+sells never do (its replay tape keeps the TS reference's builder-free body as `tsRequestBody`).
+Placements never read or wait on the approval. **A cancel-then-replace amend whose
+replacement opens still needs it**: that replacement would be refused only after the source
+is cancelled, so unless `builder_approved` is `Some(true)` it asks for a fresh read beside its
+sizing read (a read issued from a reply callback is revoked), waits for it within the amend's
+own bound, and is refused unsent if the approval is still unconfirmed. A reducing replacement
+(a stop or TP move) is never gated. The wait ends 250 ms before the amend's bound so the
+refusal names the approval, not an expired amend. A page with no account address reads the
+approval after the amend's role read resolves one (`builder_after_role`). **With no way to
+read it at all** (a vault saved with no applicationId) the amend is `ApprovalRead::Unreadable`
+and goes through ungated: the venue decides, and its refusal reopens the banner. No path may
+depend on an approval read it cannot issue. A source VENUE_STATE confirming the approval
+releases the wait, and the venue's own `Builder fee has not been approved.` refusal sets
+`builder_approved` to `Some(false)` (held like an own read), so a revoked approval is re-read
+before the next opening amend. The startup read and VENUE_STATE `[1, builder]` stay for that,
+for the reducing decision, and for page engines pinned before this change,
 which still decide placements from it.
 
 `Options::skip_builder_fee` (the registry's resolved builder-fee decision)
