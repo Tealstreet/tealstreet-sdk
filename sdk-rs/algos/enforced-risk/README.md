@@ -110,7 +110,10 @@ trade-room `refused` at the floor's own price, where the floor puts the open tra
 past its max loss. That `refused` is still decided on the real book, the trader's
 stops put back, and the host words it `auto_no_fit_distance` only where the gate
 refuses there. A floor `noFit` is final and worded the same; without the field,
-`auto_no_fit` and the gate's own wording stay.
+`auto_no_fit` and the gate's own wording stay. Either way the host first checks that
+one lot fits on the real book with its stop one tick past every entry the search walks
+past (`auto_stop_entry_prices`: working entries, extra entries and the order's legs),
+so a resting entry deeper than the order cannot hide the floor (TEAL-858).
 
 The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
 harnesses supply a positive distance small enough to leave that bound in force.
