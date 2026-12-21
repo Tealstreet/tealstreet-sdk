@@ -260,8 +260,11 @@ struct Owed {
     /// TP/SL rows BloFin refused under envelope 0: the rest still go, then the command
     /// fails with them rather than ending as an empty success (TEAL-954).
     tpsl_refused: Option<String>,
-    /// One of them was a put-back whose held leg BloFin had already cancelled.
-    tpsl_unprotected: bool,
+    /// Held legs whose put-back BloFin definitely refused after cancelling them, with
+    /// gone-stop words for every terminal (TEAL-954).
+    put_back_gone: Vec<(String, String)>,
+    /// Held legs an accepted put-back carried again: none of them is gone.
+    put_back_placed: HashSet<String>,
 }
 /// A journal row the account can name: a placement by its symbol (from its caller identity),
 /// or a cancel by its reason. Other rows (an amend, a setting) have their own fallbacks.
@@ -1002,6 +1005,51 @@ impl Job {
                 .any(|target| target.store_ids.contains(&kept.order.id))
                 && !kept.holds(store, sources)
         })
+    }
+    /// The held legs a put-back step carries again.
+    fn put_back_legs(&self, step: &Step) -> Vec<String> {
+        step.receipts
+            .iter()
+            .filter_map(|receipt| self.owed.put_backs.get(&receipt.identity))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+    /// A definitely refused put-back: each held leg it carried that BloFin cancelled, and
+    /// no accepted put-back carried again, is gone.
+    fn put_back_refused(&mut self, store: &safe_cex_engine::Store, step: &Step) {
+        for leg in self.put_back_legs(step) {
+            let cancelled = store
+                .order(&leg)
+                .is_none_or(|order| order.status == OrderStatus::Canceled);
+            if !cancelled
+                || self.owed.put_back_placed.contains(&leg)
+                || self.owed.put_back_gone.iter().any(|(gone, _)| *gone == leg)
+            {
+                continue;
+            }
+            if let Some(kept) = self
+                .kept_protection
+                .iter()
+                .find(|kept| kept.order.id == leg)
+            {
+                let order = &kept.order;
+                let text = safe_cex_engine::error::stop_gone_text(
+                    &order.symbol,
+                    order.side,
+                    order.kind,
+                    false,
+                );
+                self.owed.put_back_gone.push((leg, text));
+            }
+        }
+    }
+    /// An accepted put-back carries its held legs again.
+    fn put_back_accepted(&mut self, step: &Step) {
+        for leg in self.put_back_legs(step) {
+            self.owed.put_back_gone.retain(|(gone, _)| *gone != leg);
+            self.owed.put_back_placed.insert(leg);
+        }
     }
     /// A queued placement that needs no unsent chunk: an independent order, or a put-back
     /// every one of whose held legs BloFin acknowledged cancelling. Plain read-backs end
@@ -3679,6 +3727,23 @@ impl Blofin {
                         safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, unknown)
                     })
                     .or(order_gone);
+                // Legs a refused put-back left cancelled, whatever else ended the command.
+                let gone = std::mem::take(&mut active.job.owed.put_back_gone);
+                if !gone.is_empty() && !unknown && error.outcome != Some(Outcome::Unknown) {
+                    error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
+                    // Protection presents the error's own words: keep the command's account.
+                    if let Some(words) = &words {
+                        error.message = words.clone();
+                    }
+                }
+                let stop_gone = gone.into_iter().map(|(_, text)| text).fold(
+                    stop_gone,
+                    |note, leg| match note {
+                        Some(note) if note.contains(&leg) => Some(note),
+                        Some(note) => Some(format!("{note}; {leg}")),
+                        None => Some(leg),
+                    },
+                );
                 match words {
                     // BloFin presents its own Unknown; a definite one replaces the journal's.
                     Some(words) if error.outcome == Some(Outcome::Unknown) => error.message = words,
@@ -3729,11 +3794,7 @@ impl Blofin {
             .chain(refused)
             .reduce(|a, b| format!("{a}; {b}"))
         {
-            let mut error = VenueError::new(words).partial_ids(&active.job.ids);
-            if active.job.owed.tpsl_unprotected {
-                error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
-                error.presents = true;
-            }
+            let error = VenueError::new(words).partial_ids(&active.job.ids);
             return self.end(cx, active, current, error);
         }
         self.cleanup_job(cx, &active.job);
@@ -4331,6 +4392,9 @@ impl Blofin {
                             Some(native(&reply.code, &reply.msg)),
                             &mut error,
                         );
+                        if *family == 1 && definite_refusal(&error) {
+                            job.put_back_refused(cx.store, &request.step);
+                        }
                         return Err(error);
                     }
                     let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
@@ -4464,6 +4528,7 @@ impl Blofin {
                     let message = error.clone().unwrap_or_default();
                     let _ = cx.http_write_batch(context, &CODES, *count, &items, message, None);
                 }
+                let any_accepted = !accepted.is_empty();
                 for id in accepted {
                     if cx.store.order(&id).is_none() {
                         self.trading.acknowledged.insert(
@@ -4480,43 +4545,16 @@ impl Blofin {
                     }
                     job.ids.push(id);
                 }
+                if *family == 1 && refused && !unproven && !maybe_live {
+                    job.put_back_refused(cx.store, &request.step);
+                } else if *family == 1 && !refused && any_accepted {
+                    job.put_back_accepted(&request.step);
+                }
                 if !dispatch_failed {
                     if *family == 1
                         && refused
                         && let Some(words) = error
                     {
-                        // A refused put-back leaves each held leg it carried cancelled.
-                        let gone: Vec<String> = request
-                            .step
-                            .receipts
-                            .iter()
-                            .filter_map(|receipt| job.owed.put_backs.get(&receipt.identity))
-                            .flatten()
-                            .filter(|leg| {
-                                cx.store
-                                    .order(leg)
-                                    .is_none_or(|order| order.status == OrderStatus::Canceled)
-                            })
-                            .filter_map(|leg| {
-                                job.kept_protection
-                                    .iter()
-                                    .find(|kept| kept.order.id == *leg)
-                            })
-                            .map(|kept| {
-                                let order = &kept.order;
-                                safe_cex_engine::error::stop_gone_text(
-                                    &order.symbol,
-                                    order.side,
-                                    order.kind,
-                                    false,
-                                )
-                            })
-                            .collect();
-                        job.owed.tpsl_unprotected |= !gone.is_empty();
-                        let words = std::iter::once(words)
-                            .chain(gone)
-                            .collect::<Vec<_>>()
-                            .join("; ");
                         job.owed.tpsl_refused = Some(match job.owed.tpsl_refused.take() {
                             Some(earlier) => format!("{earlier}; {words}"),
                             None => words,
