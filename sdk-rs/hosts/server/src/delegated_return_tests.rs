@@ -1381,3 +1381,72 @@ async fn nothing_holds_the_resident_key_after_a_cosigned_return() {
         })
         .await;
 }
+
+fn writes_auto_stop(account: &Account) -> bool {
+    account.holders.lock().unwrap().client_writes_auto_stop()
+}
+
+// TEAL-838: a DELEGATED client that stands down keeps standing down when it resumes its parked
+// session on a new socket, and only a DELEGATED request can stand down.
+#[tokio::test]
+async fn a_resumed_delegated_client_still_stands_down() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (phone_out, _phone) = capture();
+            let name = f.account.name.clone();
+            assert!(
+                writes_auto_stop(&f.account),
+                "a holder that never said it stands down writes"
+            );
+            f.account
+                .note_auto_stop_stand_down(7, &name, Some(true), Cosigned);
+            assert!(
+                writes_auto_stop(&f.account),
+                "only a DELEGATED request stands down"
+            );
+            f.account
+                .note_auto_stop_stand_down(7, &name, Some(true), Delegated);
+            assert_eq!(
+                f.account
+                    .hold_registration(7, phone_out.clone(), None, &name, Delegated),
+                HoldOutcome::Held
+            );
+            assert!(!writes_auto_stop(&f.account));
+
+            registry.park("phone-resume".into(), "A", vec![(f.account.clone(), 7)]);
+            registry.bind_resume_proof("phone-resume", "proof");
+            assert!(
+                registry
+                    .resume(
+                        "phone-resume",
+                        "A",
+                        13,
+                        ("synthetic-valid-token".into(), u64::MAX),
+                        &|_| phone_out.clone()
+                    )
+                    .is_empty()
+            );
+            let resume = InitPayload {
+                auto_stop_stands_down: Some(true),
+                resume_proof: Some("proof".into()),
+                ..delegated_reinit("phone")
+            };
+            let resumed = registry.resume_delegated(
+                "phone-resume",
+                "A",
+                13,
+                ("synthetic-valid-token".into(), u64::MAX),
+                &resume,
+                phone_out,
+            );
+            assert!(resumed.is_some_and(|account| Arc::ptr_eq(&account, &f.account)));
+            assert!(
+                !writes_auto_stop(&f.account),
+                "the resumed socket stands down, so the resident keeps writing"
+            );
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}

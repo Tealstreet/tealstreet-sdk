@@ -2191,3 +2191,31 @@ async fn a_hold_another_box_wrote_after_can_end_here() {
     }
     set_current(previous);
 }
+
+// TEAL-838 review: a resident that stops hands Auto SL back to the clients standing down for it.
+#[tokio::test]
+async fn a_stopping_resident_tells_its_clients_they_write_again() {
+    let world = world();
+    let venue = world.venue.clone();
+    let frames = world.frames.clone();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let task = tokio::task::spawn_local(world.resident.run(rx));
+            tx.send(Input::Deliver(Box::new(delivery(1, true))))
+                .unwrap();
+            while venue.sent.borrow().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            tx.send(Input::Stop).unwrap();
+            task.await.unwrap();
+        })
+        .await;
+    let writers: Vec<Value> = frames
+        .borrow()
+        .iter()
+        .filter(|frame| frame["d"]["op"] == "auto-stop-writer")
+        .map(|frame| frame["d"]["data"]["autoStopWriter"].clone())
+        .collect();
+    assert_eq!(writers, vec![json!("resident"), json!("client")]);
+}

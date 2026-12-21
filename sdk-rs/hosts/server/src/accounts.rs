@@ -929,6 +929,9 @@ impl Account {
             }
             Some(_) => {
                 holders.delegated_holds.remove(&(id, label.to_owned()));
+                holders
+                    .auto_stop_stands_down
+                    .remove(&(id, label.to_owned()));
             }
             None => {}
         }
@@ -1021,10 +1024,19 @@ impl Account {
         })
     }
 
-    /// TEAL-838: records whether this registration stands its Auto SL maintainer down. Called
-    /// before its hold, so it never counts as a writer for a moment; `auto_stop_holders_changed`
-    /// after the hold tells the resident.
-    pub(crate) fn note_auto_stop_stand_down(&self, socket: u64, label: &str, stands_down: bool) {
+    /// TEAL-838: records whether this registration stands its Auto SL maintainer down. Only a
+    /// DELEGATED request can: any other mode maintains. Every hold path calls it before its hold,
+    /// under its own lock, so the joiner never counts as a writer for a moment;
+    /// `auto_stop_holders_changed` after the hold tells the resident.
+    pub(crate) fn note_auto_stop_stand_down(
+        &self,
+        socket: u64,
+        label: &str,
+        init_stands_down: Option<bool>,
+        requested: crate::envelope::AccountSigningMode,
+    ) {
+        let stands_down = init_stands_down == Some(true)
+            && requested == crate::envelope::AccountSigningMode::Delegated;
         let Ok(mut holders) = self.holders.lock() else {
             return;
         };
@@ -2702,6 +2714,12 @@ impl Registry {
                             account.broadcast_signing_mode();
                         }
                     }
+                    account.note_auto_stop_stand_down(
+                        holder,
+                        &init.account_name,
+                        init.auto_stop_stands_down,
+                        requested,
+                    );
                     match account.hold_requested(
                         holder,
                         Live { outbox, token },
@@ -2720,6 +2738,12 @@ impl Registry {
                 }
                 if account.fingerprint == fingerprint && account.is_public() == public_only {
                     crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
+                    account.note_auto_stop_stand_down(
+                        holder,
+                        &init.account_name,
+                        init.auto_stop_stands_down,
+                        requested,
+                    );
                     match account.hold_requested(
                         holder,
                         Live { outbox, token },
@@ -2798,6 +2822,12 @@ impl Registry {
             return Err("The user is draining; reconnecting".into());
         }
         *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(&account));
+        account.note_auto_stop_stand_down(
+            holder,
+            &init.account_name,
+            init.auto_stop_stands_down,
+            requested,
+        );
         if !account.hold_before_publication(holder, live, &init.account_name, requested) {
             account.handle.dispose();
             return Err("account stopped".into());
@@ -4694,6 +4724,13 @@ impl Registry {
             .unwrap()
             .get(&(user.to_owned(), account.registry_name().to_owned()))
             .is_some_and(|current| Arc::ptr_eq(current, &account));
+        // The resumed socket is new: say again that it stands down, before it holds (TEAL-838).
+        account.note_auto_stop_stand_down(
+            socket,
+            label,
+            init.auto_stop_stands_down,
+            crate::envelope::AccountSigningMode::Delegated,
+        );
         // A disposed, replaced or expired account is never revived by a resume.
         (current
             && account.hold_requested(

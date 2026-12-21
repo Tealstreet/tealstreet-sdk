@@ -584,11 +584,6 @@ impl Session {
                         self.out.retire_account(&completed.account_name);
                     }
                     out = out.account(&completed.account_name);
-                    account.note_auto_stop_stand_down(
-                        self.socket,
-                        &completed.account_name,
-                        probe.init.auto_stop_stands_down == Some(true),
-                    );
                     if !self.commit_join_hold(
                         &account,
                         &out,
@@ -1795,7 +1790,8 @@ impl Session {
                 account.note_auto_stop_stand_down(
                     self.socket,
                     &init.account_name,
-                    init.auto_stop_stands_down == Some(true),
+                    init.auto_stop_stands_down,
+                    requested_mode,
                 );
                 if account.hold_registration(
                     self.socket,

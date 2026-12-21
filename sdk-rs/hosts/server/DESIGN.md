@@ -1692,19 +1692,20 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   resident key can still sign (`ResidentCopy::available`, false on a poisoned lock), the account
   is still the published one (its holders not disposed: a settings successor sharing the key
   keeps it signing, and the old host reads its `Dispose` only later), the account's disposal has
-  not begun, and no client holds it live. Each send rechecks, so a client that attaches mid-round
+  not begun, and no live client writes it (a standing-down holder does not). Each send rechecks, so a client that attaches mid-round
   ends the round, as does a delivery queued during it; queued deliveries are all applied before
   the next round. `Account::deliver_risk_policy` is the one ingress (TEAL-656 wires its message
   to it): it publishes the revision on the account (`Running::risk_revision`) before the algo
   host reads it, so a round on an older revision yields, and stops before its next write, even
-  while the newer one still waits in the host's inbox. A client whose init carries
-  `autoStopStandsDown: true` (TEAL-838: web and mobile send it for a DELEGATED registration) does
-  not count as a writer (`Presence { live, writing }`); any other live holder makes the account
+  while the newer one still waits in the host's inbox. A client whose DELEGATED init (or resume)
+  carries `autoStopStandsDown: true` (TEAL-838; web and mobile send it for a DELEGATED registration)
+  does not count as a writer; every hold path records it before the hold, and any other mode clears it (`Presence { live, writing }`); any other live holder makes the account
   the client's. It never takes the TEAL-648 lease.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
-  even when it did not change. A standing-down client stops its own maintainer while it reads
-  `resident`; an older box sends nothing and an older client sends no flag, so both fail toward the
+  even when it did not change, and says `client` when it stops. A standing-down client stops its
+  own maintainer while it reads `resident`, and holds back after each init or reconnect until it
+  hears (5 s at most); an older box sends nothing and an older client sends no flag, so both fail toward the
   client writing.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
@@ -1773,7 +1774,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `accounts` lock, then the account's holders lock, the order `stop` takes them. It checks that
   the account is still the registry's current entry for its key (a replacement is installed
   before the old account's holders are disposed), that its holders are not disposed, that no
-  client is live, and that no revision newer than the round's was delivered
+  live client writes it (`Holders::client_writes_auto_stop`), and that no revision newer than the round's was delivered
   (`deliver_risk_policy` publishes under the holders lock). Then it holds the resident key
   (`AccountSigner::hold_resident`, the barrier a signature in flight uses) and queues the command.
   A client attaching, a replacement, retirement or a delivery lands wholly before or after it. The

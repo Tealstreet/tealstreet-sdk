@@ -678,6 +678,8 @@ impl Resident {
             // a delivery taken mid-round ended that round: maintain again on the newest policy
             loop {
                 if self.stopped.get() {
+                    // clients that heard "resident" take Auto SL back now, not on their next init (TEAL-838)
+                    self.advertise(Writer::Client);
                     return;
                 }
                 let delivered = self.apply_queued();
