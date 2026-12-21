@@ -1193,14 +1193,15 @@ impl AutoStopState {
             .filter(|o| self.owns_auto_stop(o, orders, account, now))
             .map(|o| o.id.clone())
             .collect();
-        // TS: isTraderBracketedEntry: a row with a stop, neither tagged nor recorded as ours
-        let traders: Vec<String> = orders
-            .iter()
-            .filter(|o| {
-                o.stop_loss.is_some_and(|stop| stop > 0.0) && !self.is_own_entry(o, account)
-            })
-            .map(|o| o.id.clone())
-            .collect();
+        // TS: isTraderBracketedEntry, asked of the entry the core passes, its legs folded in: a
+        // stop the venue keeps on a child row (Bybit) is the entry's too
+        let recorded = self.owned.clone();
+        let account_name = account.to_owned();
+        let is_traders = move |o: &Order| {
+            o.stop_loss.is_some_and(|stop| stop > 0.0)
+                && !is_auto_stop_client_order_id(o.client_order_id.as_deref())
+                && recorded_at(&recorded, OwnedMap::Entries, &account_name, &o.id).is_none()
+        };
         AutoStopOptions {
             stop_order_id: self
                 .whole_stop_of(account, orders, symbol, side, now)
@@ -1213,7 +1214,7 @@ impl AutoStopState {
                 move |entry: BracketEntry<'_>| match entry {
                     // a working entry carries no `stopLoss`, so it is never the trader's bracketed row
                     BracketEntry::Entry(_) => true,
-                    BracketEntry::Order(order) => !traders.contains(&order.id),
+                    BracketEntry::Order(order) => !is_traders(order),
                 },
             ))),
             ..AutoStopOptions::default()

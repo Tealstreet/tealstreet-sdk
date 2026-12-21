@@ -740,3 +740,78 @@ fn a_protective_stop_is_priced_as_the_venue_lists_it_never_as_the_hosts_row() {
     let wire = opening_wire(&held, &request);
     assert!(!sends(&wire), "{wire}");
 }
+
+fn planned_price(store: &AlgoStore, request: &AutoStopRequest) -> AutoStopOrRefused {
+    match plan_auto_stop(store, &StoreExtras::default(), request) {
+        AutoStopAnswer::Plan { result, .. } => result,
+        other => panic!("the side is planned: {other:?}"),
+    }
+}
+
+#[test]
+fn a_traders_entry_with_its_stop_on_a_child_row_keeps_its_stop_out_of_auto_sls_hands() {
+    let mut held = store(Some(long(0.05)));
+    let (mut sl, owned) = owned_long_stop(59_500.0);
+    sl.amount = 0.0;
+    held.orders.push(sl);
+    let mut entry = engine::CancelOrderRef {
+        id: "entry".into(),
+        symbol: SYMBOL.into(),
+    }
+    .limit_stand_in();
+    entry.side = engine::OrderSide::Buy;
+    entry.price = 59_900.0;
+    entry.amount = 0.05;
+    entry.remaining = 0.05;
+    let mut leg = entry.clone();
+    leg.id = "entry__stop_loss".into();
+    leg.parent_id = Some("entry".into());
+    leg.kind = engine::OrderType::StopLoss;
+    leg.side = engine::OrderSide::Sell;
+    leg.price = 58_500.0;
+    held.orders.push(entry.clone());
+    held.orders.push(leg);
+    let mut policy = enforced(true);
+    policy.owned = owned;
+    let request = auto_stop(policy.clone());
+    let child = planned_price(&held, &request);
+
+    // the same entry with the stop on its own row is the trader's: the core leaves it be
+    held.orders.truncate(2);
+    held.orders[1].stop_loss = Some(58_500.0);
+    let parent = planned_price(&held, &request);
+    assert!(!matches!(parent, AutoStopOrRefused::Price(_)), "{parent:?}");
+    assert_eq!(child, parent);
+}
+
+#[test]
+fn a_side_whose_venue_entry_is_mid_replace_is_flat_for_its_frozen_record() {
+    let mut flat = store(None);
+    flat.venue = "hyperliquid".into();
+    let mut entry = engine::CancelOrderRef {
+        id: "entry".into(),
+        symbol: SYMBOL.into(),
+    }
+    .limit_stand_in();
+    entry.side = engine::OrderSide::Buy;
+    entry.price = 59_900.0;
+    entry.amount = 0.1;
+    entry.remaining = 0.1;
+    let mut ghost = entry.clone();
+    ghost.status = engine::OrderStatus::Updating;
+    let mut request = auto_stop(enforced(true));
+    request.in_progress_orders = vec![ghost];
+    // the venue row is gone mid cancel-replace; only the host's row holds the entry
+    let fresh = planned_price(&flat, &request);
+
+    request.policy.frozen = json!({ "main": { SYMBOL: { "long": {
+        "value": 200.0,
+        "from": { "kind": "percentOfAdjustedBalance", "value": 1 },
+        "resting": true,
+    } } } });
+    let held_record = planned_price(&flat, &request);
+    assert_eq!(
+        held_record, fresh,
+        "no venue entry rests, so the record clears"
+    );
+}

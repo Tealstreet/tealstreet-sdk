@@ -517,6 +517,9 @@ pub fn plan_auto_stop(
     extras: &StoreExtras,
     request: &AutoStopRequest,
 ) -> AutoStopAnswer {
+    // TS planSide decides the trade's state and its stops from the venue's own rows, and prices
+    // on the host's book
+    let venue_rows = store;
     let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return AutoStopAnswer::NoMarket;
@@ -545,9 +548,13 @@ pub fn plan_auto_stop(
         },
     )
     .0;
-    let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
+    let orders: Vec<Rc<Order>> = venue_rows
+        .orders
+        .iter()
+        .map(|o| Rc::new(order_of(o)))
+        .collect();
     let positions = host_positions(store, extras, &request.symbol);
-    let native: HashMap<&str, f64> = store
+    let native: HashMap<&str, f64> = venue_rows
         .orders
         .iter()
         .filter_map(|o| Some((o.id.as_str(), o.extra.as_ref()?.remaining_native?)))
