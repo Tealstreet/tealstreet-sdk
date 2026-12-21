@@ -359,6 +359,19 @@ fn a_zero_size_does_not_list_a_stop_whole() {
     assert_eq!(listed(&e, "whole").0, 0.01);
 }
 
+/// Only the pending list is proven to null the unpriced leg's size, so a typeless push never
+/// proves a position TP/SL by shape (TEAL-960).
+#[test]
+fn a_typeless_push_with_an_unpriced_size_keeps_its_size() {
+    let (mut e, socket) = reloaded(NO_TPSL);
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"CREATE","symbol":"BTCUSDT","orderId":"pushed","positionId":"position-1","side":"BUY","status":"NEW","tpQty":"0.004","slQty":"0.004","slStopType":"MARK_PRICE","slPrice":"101000"}}"#,
+    );
+    assert_eq!(listed(&e, "pushed"), (0.004, 0.004, true, 101000.0));
+}
+
 /// A live update after a reload, typed or not, never puts its size on the position stop (TEAL-960).
 #[test]
 fn a_sized_live_update_after_a_reload_keeps_the_position_stop_whole() {
