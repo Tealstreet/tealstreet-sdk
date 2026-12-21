@@ -693,10 +693,11 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       );
       for (const [key, change] of batch) {
         // a newer change to the side replaced this one while it was out: that one is sent next. Built on this write,
-        // it starts from what this write started from once this write failed
+        // it starts from what this write started from once this write did not land (failed, refused or conflicted)
         const newer = frozenChanges.get(key);
         if (newer !== change) {
-          if (newer && outcome === 'failed' && !newer.sent && newer.ackedUntilSeq === undefined && !newer.fromStore)
+          const landed = outcome !== 'failed' && outcome !== 'refused' && !conflicted.has(key);
+          if (newer && !landed && !newer.sent && newer.ackedUntilSeq === undefined && !newer.fromStore)
             frozenChanges.set(key, {
               ...newer,
               changedFrom: change.changedFrom,

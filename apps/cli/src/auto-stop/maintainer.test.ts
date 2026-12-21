@@ -1579,6 +1579,44 @@ describe('Auto SL failed freeze write against a newer read (review of #4355 at f
   });
 });
 
+describe('Auto SL freeze queued behind a write that did not land (review of #4355 at eac8974b)', () => {
+  it("never overwrites another device's freeze once the write it was built on conflicted", async () => {
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+    const writes: Deferred<FrozenWriteOutcome | 'refused'>[] = [];
+    persistFrozen = (change, base) => {
+      persisted.push(change);
+      persistedBases.push(base);
+      const next = deferred<FrozenWriteOutcome | 'refused'>();
+      writes.push(next);
+      return next.promise;
+    };
+    driver.start();
+    await run(4_500);
+    await driver.idle();
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(300));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    expect(writes).toHaveLength(1);
+    // another device freezes the side while the write is out, and a second round re-freezes it here
+    storedFrozen = { main: { BTCUSDT: { long: record(999) } } };
+    frozenCounter++;
+    freezeInRun = freeze('main', 'BTCUSDT', 'long', record(250));
+    venue.change();
+    await run(2_000);
+    await driver.idle();
+    freezeInRun = undefined;
+    persistFrozen = persistOnServer;
+    // the first write conflicts; the read it asks for lands with the other device's freeze
+    writes[0].resolve(serverWrite({ main: { BTCUSDT: { long: record(300) } } }, 0));
+    await vi.advanceTimersByTimeAsync(0);
+    venue.change();
+    await run(4_000);
+    await driver.idle();
+    expect(storedFrozen).toEqual({ main: { BTCUSDT: { long: record(999) } } });
+  });
+});
+
 describe('Auto SL replaced account instance (review of #4355, S5)', () => {
   it("never sends or overlays the old instance's freeze on the replacement", async () => {
     freezeInRun = freeze('main', 'BTCUSDT', 'long', record(500));
