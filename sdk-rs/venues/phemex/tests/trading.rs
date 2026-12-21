@@ -1406,6 +1406,68 @@ fn cancel_ack_cumulative_fill_prevents_replacement_without_ws_echo() {
 }
 
 #[test]
+fn selective_cancel_reports_final_fill_evidence_without_changing_the_result_array() {
+    for (status, exec, quantity, expected) in [
+        ("Canceled", "Canceled", None, None),
+        ("Canceled", "Canceled", Some("0.05"), Some(0.05)),
+        ("New", "PendingCancel", Some("0"), None),
+    ] {
+        let mut e = engine();
+        e.store_mut().upsert_order(order("old"));
+        let a = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: vec!["old".into()],
+            },
+        );
+        let mut row = json!({"orderID":"old","ordStatus":status,"execStatus":exec,"execQty":"0"});
+        if let Some(quantity) = quantity {
+            row["cumQtyRq"] = json!(quantity);
+        }
+        let a = respond(&mut e, &writes(&a)[0], json!({"code":0,"data":row}));
+        assert_eq!(done(&a).unwrap(), "[]");
+        let old = e.store().order("old").unwrap();
+        assert_eq!(
+            old.extra.as_ref().and_then(|e| e.filled_in_placement_units),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_rowless_placement_gets_explicit_zero_fill_evidence_from_its_terminal_cancel() {
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts("late")],
+        },
+    );
+    let create = &writes(&a)[0];
+    let mut response = ack(create, "late-order");
+    response["data"]["ordStatus"] = json!("Init");
+    let a = respond(&mut e, create, response);
+    assert_eq!(done(&a).unwrap(), r#"["late-order"]"#);
+    assert!(e.store().order("late-order").is_none());
+
+    let a = cancel_named(&mut e, "late-order", "BTCUSDT");
+    let a = respond(
+        &mut e,
+        &writes(&a)[0],
+        json!({"code":0,"data":{"orderID":"late-order","ordStatus":"Canceled","cumQtyRq":"0"}}),
+    );
+    assert_eq!(done(&a).unwrap(), "[]");
+    let row = e.store().order("late-order").unwrap();
+    assert_eq!(row.status, OrderStatus::Canceled);
+    assert_eq!(
+        row.extra.as_ref().unwrap().filled_in_placement_units,
+        Some(0.)
+    );
+}
+
+#[test]
 fn cancel_array_checks_every_requested_identity() {
     let mut e = engine();
     for id in ["one", "two"] {

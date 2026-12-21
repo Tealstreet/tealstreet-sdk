@@ -1,10 +1,14 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { TwapInstance } from './TwapInstance';
-import { TwapOptions } from './TwapOptions';
-import { OrderSide, OrderType, Market } from '../../types';
-import { Exchange } from '../../exchanges/base';
-import { chaserOrderManagerInstance } from '../chaserOrder/ChaserOrderManager';
+import type { Order, StoreData } from '../../types';
 import type { ChaserOrderInstance } from '../chaserOrder/ChaserOrderInstance';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { Exchange } from '../../exchanges/base';
+import { Market, OrderSide, OrderStatus, OrderType } from '../../types';
+import { chaserOrderManagerInstance } from '../chaserOrder/ChaserOrderManager';
+import { TwapInstance } from './TwapInstance';
+import { twapManager } from './TwapManager';
+import { TwapOptions } from './TwapOptions';
 
 const market: Market = {
   reduceOnlyMarket: false,
@@ -315,5 +319,188 @@ describe('TwapInstance — twap chase timeout/fail policy', () => {
       expect(mkts).toHaveLength(1);
       expect(mkts[0].reduceOnly).toBe(true);
     });
+  });
+});
+
+describe('Phemex CLI chaser settlement', () => {
+  const clientOrderId = 'Tealstreet_slice';
+  const timeoutMs = 2_000;
+  let twap: TwapInstance;
+  let exchange: Exchange;
+
+  const venueOrder = (status: OrderStatus, cumulative?: number): Order => ({
+    id: 'maker',
+    clientOrderId,
+    symbol: market.symbol,
+    type: OrderType.Limit,
+    side: OrderSide.Buy,
+    status,
+    price: 49995,
+    amount: 0.3,
+    filled: cumulative ?? 0,
+    remaining: 0.3 - (cumulative ?? 0),
+    lastUpdate: 0,
+    reduceOnly: false,
+    ...(cumulative !== undefined && { extra: { filledInPlacementUnits: cumulative } }),
+  });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    exchange = Object.assign(makeExchange(), {
+      name: 'phemex',
+      mintClientOrderId: vi.fn().mockReturnValue(clientOrderId),
+      findOrderByClientOrderId: vi.fn().mockResolvedValue({ found: false, definitive: false }),
+    });
+    Object.assign(exchange.store, { subscribeAccountObservations: vi.fn().mockReturnValue(vi.fn()) });
+    vi.mocked(exchange.placeOrder).mockResolvedValueOnce(['maker']);
+    twap = new TwapInstance(
+      exchange,
+      makeWorker(),
+      baseOptions({ duration: 1, ordersCount: 3, timeoutPct: 10 }),
+      vi.fn(),
+    );
+  });
+
+  afterEach(async () => {
+    await twap.terminate();
+    chaserOrderManagerInstance.cleanupExchange(exchange);
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+  });
+
+  it.each([true, false])('joins a lost placement before falling back (order found: %s)', async (found) => {
+    const placement = Promise.withResolvers<string[]>();
+    vi.mocked(exchange.placeOrder).mockReset().mockReturnValueOnce(placement.promise).mockResolvedValue(['market']);
+    if (found) {
+      vi.mocked(exchange.findOrderByClientOrderId).mockResolvedValueOnce({
+        found: true,
+        order: venueOrder(OrderStatus.Open),
+      });
+      vi.mocked(exchange.cancelOrders).mockImplementationOnce(async () => {
+        exchange.store.orders.push(venueOrder(OrderStatus.Canceled, 0.05));
+      });
+    }
+    await twap.placeOrder(0.2);
+    await vi.advanceTimersByTimeAsync(timeoutMs);
+    expect(marketCalls(exchange)).toHaveLength(0);
+    placement.reject(Object.assign(new Error('placement reply lost'), { outcome: 'unknown' }));
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(exchange.findOrderByClientOrderId).toHaveBeenCalledWith(market.symbol, clientOrderId);
+    if (found) {
+      expect(exchange.cancelOrders).toHaveBeenCalledTimes(1);
+      expect(marketCalls(exchange)).toMatchObject([{ amount: 0.15 }]);
+    } else {
+      expect(exchange.cancelOrders).not.toHaveBeenCalled();
+      expect(marketCalls(exchange)).toHaveLength(0);
+      expect(exchange.emitter.emit).toHaveBeenCalledWith('error', expect.stringContaining('may still be open'));
+    }
+  });
+
+  it('waits out PendingCancel and includes the intervening fills in the reprice', async () => {
+    await twap.terminate();
+    twap = new TwapInstance(exchange, makeWorker(), baseOptions(), vi.fn());
+    await twap.placeOrder(0.3);
+    exchange.store.orders.push(venueOrder(OrderStatus.Open));
+    vi.mocked(exchange.cancelOrders).mockImplementationOnce(async () => {
+      exchange.store.orders.splice(0, 1, venueOrder(OrderStatus.Canceling));
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    Object.assign(exchange.store.tickersBySymbol[market.symbol], { bid: 49996 });
+    const update = vi.mocked(exchange.on).mock.calls.find(([event]) => event === 'update')?.[1] as (
+      data: StoreData,
+    ) => Promise<void>;
+    const repricing = update(exchange.store as unknown as StoreData);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(exchange.cancelOrders).toHaveBeenCalledTimes(1);
+    expect(exchange.placeOrder).toHaveBeenCalledTimes(1);
+
+    exchange.store.orders.splice(0, 1, venueOrder(OrderStatus.Canceled, 0.07));
+    await vi.advanceTimersByTimeAsync(1_250);
+    await repricing;
+    expect(exchange.placeOrder).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ amount: 0.23, type: OrderType.Limit }),
+    );
+  });
+
+  it.each([true, false])('does not size from a status-only cancel (final history available: %s)', async (found) => {
+    await twap.placeOrder(0.2);
+    exchange.store.orders.push(venueOrder(OrderStatus.Open));
+    vi.mocked(exchange.cancelOrders).mockImplementationOnce(async () => {
+      exchange.store.orders.splice(0, 1, venueOrder(OrderStatus.Canceled));
+    });
+    if (found) {
+      vi.mocked(exchange.findOrderByClientOrderId).mockResolvedValueOnce({
+        found: true,
+        order: venueOrder(OrderStatus.Canceled, 0.05),
+      });
+    }
+    await vi.advanceTimersByTimeAsync(timeoutMs + 5_000);
+
+    expect(exchange.cancelOrders).toHaveBeenCalledTimes(1);
+    expect(marketCalls(exchange)).toMatchObject(found ? [{ amount: 0.15 }] : []);
+    if (!found) {
+      expect(exchange.emitter.emit).toHaveBeenCalledWith('error', expect.stringContaining('final fills'));
+    }
+  });
+
+  it('uses the explicit zero-fill cancel of a late rowless placement exactly once', async () => {
+    const placement = Promise.withResolvers<string[]>();
+    vi.mocked(exchange.placeOrder).mockReset().mockReturnValueOnce(placement.promise).mockResolvedValue(['market']);
+    vi.mocked(exchange.cancelOrders).mockImplementationOnce(async () => {
+      exchange.store.orders.push(venueOrder(OrderStatus.Canceled, 0));
+    });
+    await twap.placeOrder(0.2);
+    await vi.advanceTimersByTimeAsync(timeoutMs);
+    expect(marketCalls(exchange)).toHaveLength(0);
+    expect(exchange.store.orders).toHaveLength(0);
+
+    placement.resolve(['maker']);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(exchange.cancelOrders).toHaveBeenCalledTimes(1);
+    expect(exchange.findOrderByClientOrderId).not.toHaveBeenCalled();
+    expect(marketCalls(exchange)).toMatchObject([{ amount: 0.2 }]);
+  });
+
+  it('keeps the final slice stoppable while its timeout is settling', async () => {
+    const placement = Promise.withResolvers<string[]>();
+    vi.mocked(exchange.placeOrder).mockReset().mockReturnValueOnce(placement.promise).mockResolvedValue(['market']);
+    vi.mocked(exchange.cancelOrders).mockImplementationOnce(async () => {
+      exchange.store.orders.push(venueOrder(OrderStatus.Canceled, 0));
+    });
+    await twap.terminate();
+    twap = new TwapInstance(
+      exchange,
+      makeWorker(),
+      baseOptions({ size: 0.2, duration: 1, ordersCount: 1, timeoutPct: 10 }),
+      vi.fn(),
+    );
+    twapManager.add(twap);
+    await twap.start();
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(twapManager.getById(twap.id)).toBe(twap);
+    await twap.terminate();
+
+    placement.resolve(['maker']);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(exchange.cancelOrders).toHaveBeenCalledTimes(1);
+    expect(marketCalls(exchange)).toHaveLength(0);
+    expect(twapManager.getById(twap.id)).toBeUndefined();
+  });
+
+  it('honors fail market after ordinary post-only rejections', async () => {
+    twap.options.timeoutAction = 'next';
+    twap.options.failAction = 'market';
+    vi.mocked(exchange.placeOrder)
+      .mockReset()
+      .mockImplementation(async ({ type }) => {
+        if (type === OrderType.Market) return ['market'];
+        throw Object.assign(new Error('post-only order would have taken liquidity'), { outcome: 'rejected' });
+      });
+    await twap.placeOrder(0.2);
+    await vi.advanceTimersByTimeAsync(timeoutMs);
+    expect(exchange.cancelOrders).not.toHaveBeenCalled();
+    expect(marketCalls(exchange)).toMatchObject([{ amount: 0.2 }]);
   });
 });
