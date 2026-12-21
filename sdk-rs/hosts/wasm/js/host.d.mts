@@ -798,6 +798,13 @@ export type EnforcedRiskOutcomeWire =
   | { send: true; nativeSize: number; capped: boolean; decision: Record<string, unknown>; sends: Record<string, unknown>[] }
   | { send: false; decision: Record<string, unknown>; message: string; messageInfo?: Record<string, unknown> };
 export type EnforcedRiskAutoStopReason = 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation';
+/** A stop row's terms while an amend of it is unsettled (`resolveUncertainStops`), keyed by the row's id. */
+export type EnforcedRiskStopTermsWire = { id: string; price: number; nativeSize: number; whole: boolean };
+/**
+ * The web gate's `planOpening` decision on the store book. The caller keeps what only it runs: the unconfirmed-stop
+ * latch, algo admission (an algo's plan and `algoRefused`), the market-minimum refusal of a sized-down send, and the
+ * preview's Full-stop check.
+ */
 export type EnforcedRiskOpeningRequest = {
   account: string;
   symbol: string;
@@ -805,12 +812,15 @@ export type EnforcedRiskOpeningRequest = {
   candidate: EnforcedRiskCandidateWire;
   gateMode: 'cap' | 'refuse';
   preview?: boolean;
+  /** An order that only opens (a program's): no part of it is credited as closing. */
+  opening?: boolean;
   /** Epoch ms. */
   now: number;
-  /** Openings the host sent that the store does not show yet, reserved like resting ones. */
+  /** Opening size the store does not show: unobserved sends, running chases and unsent TWAP slices. */
   extraEntries?: EnforcedRiskWorkingEntryWire[];
-  /** The host's farthest-bracket record for this symbol (`readFarthestBrackets`). */
+  /** The host's farthest-bracket record for this symbol (`readFarthestBrackets`), as it holds it: absent is unknown. */
   farthestBrackets?: { long?: number; short?: number };
+  stopTerms?: EnforcedRiskStopTermsWire[];
 };
 export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }
@@ -837,6 +847,7 @@ export type EnforcedRiskAutoStopRequest = {
   /** As the opening request's: the side is priced with them. */
   extraEntries?: EnforcedRiskWorkingEntryWire[];
   farthestBrackets?: { long?: number; short?: number };
+  stopTerms?: EnforcedRiskStopTermsWire[];
 };
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }

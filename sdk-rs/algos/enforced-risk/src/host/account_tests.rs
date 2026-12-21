@@ -136,6 +136,7 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         now: NOW,
         extra_entries: Vec::new(),
         farthest_brackets: PerSide::default(),
+        stop_terms: Vec::new(),
     }
 }
 
@@ -363,13 +364,59 @@ fn an_unread_bracket_is_priced_at_the_hosts_farthest_record() {
     policy.planned_stops =
         serde_json::from_value(json!({ "main": { SYMBOL: { "long": 59_400.0 } } })).unwrap();
     let mut request = opening(policy, 0.01);
-    request.candidate.attached_stop = Some(59_400.0);
+
+    // no record: the unread bracket is unknown, never assumed to be the plan
     let wire = opening_wire(&held, &request);
-    assert!(sends(&wire), "priced at the plan, the add fits: {wire}");
+    assert!(!sends(&wire), "{wire}");
+    assert_eq!(
+        wire["outcome"]["decision"]["reason"], "unknownBracket",
+        "{wire}"
+    );
+
+    request.farthest_brackets.long = Some(59_400.0);
+    let wire = opening_wire(&held, &request);
+    assert!(sends(&wire), "recorded at the plan, the add fits: {wire}");
 
     request.farthest_brackets.long = Some(58_000.0);
     let wire = opening_wire(&held, &request);
     assert!(!sends(&wire), "{wire}");
+}
+
+#[test]
+fn a_stop_amend_in_flight_is_priced_at_its_farther_trigger() {
+    let mut held = store(Some(long(0.1)));
+    held.orders.push(owned_long_stop(59_400.0).0);
+    let mut request = opening(enforced(false), 0.01);
+    request.gate_mode = GateMode::Cap;
+    request.candidate.attached_stop = Some(59_400.0);
+    let wire = opening_wire(&held, &request);
+    assert_eq!(wire["outcome"]["nativeSize"], 0.01, "{wire}");
+
+    // the host moved the stop to 59,080; the store still shows 59,400
+    request.stop_terms = vec![
+        serde_json::from_value(json!({
+            "id": "sl", "price": 59_080.0, "nativeSize": 0.1, "whole": true,
+        }))
+        .unwrap(),
+    ];
+    let wire = opening_wire(&held, &request);
+    let sent = wire["outcome"]["nativeSize"].as_f64().unwrap_or(0.0);
+    assert!(sent < 0.01, "{wire}");
+}
+
+#[test]
+fn a_traders_stop_outside_auto_sl_rides_a_resting_order_only_where_the_venue_rests_it() {
+    let mut flat = store(None);
+    flat.venue = "phemex".into();
+    let mut request = opening(enforced(false), 0.01);
+    request.candidate.legs[0].price = 59_900.0;
+    request.candidate.legs[0].market_filled = false;
+    request.candidate.attached_stop = Some(59_400.0);
+    let wire = opening_wire(&flat, &request);
+    assert_eq!(
+        wire["outcome"]["decision"]["reason"], "restingNeedsStop",
+        "{wire}"
+    );
 }
 
 #[test]
@@ -440,4 +487,20 @@ fn auto_sl_prices_a_side_with_the_hosts_sends_not_in_the_store_yet() {
 fn a_null_planned_stops_record_reads_as_none() {
     let policy: PolicyRecord = serde_json::from_value(json!({ "plannedStops": null })).unwrap();
     assert!(policy.planned_stops.is_empty());
+}
+
+#[test]
+fn an_opening_only_order_is_never_credited_as_closing() {
+    let mut held = store(Some(long(0.1)));
+    held.markets.get_mut(SYMBOL).unwrap().reduce_only_market = true;
+    held.orders.push(owned_long_stop(59_400.0).0);
+    let mut request = opening(enforced(false), 0.05);
+    request.candidate.side = OrderSide::Sell;
+    let wire = opening_wire(&held, &request);
+    assert!(sends(&wire), "a plain sell reduces the long: {wire}");
+
+    // a program's opening order: the long it reads may already be closing
+    request.opening = true;
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
 }

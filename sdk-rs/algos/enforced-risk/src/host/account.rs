@@ -3,10 +3,13 @@
 //! shares (`port::read_trade` and `cli_gate::read_store_book`, as the CLI gate and the resident read
 //! it). A host passes only its synced policy record and the order; the wasm engine exports both.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
+use safe_cex_engine::model as engine;
+use safe_cex_num::{math_max, math_min};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -77,6 +80,10 @@ pub struct OpeningRequest {
     pub gate_mode: GateMode,
     #[serde(default)]
     pub preview: bool,
+    /// An order that only opens (a program's): no part of it is credited as closing (TS
+    /// planOpening's `opening`).
+    #[serde(default)]
+    pub opening: bool,
     pub now: f64,
     /// The host's openings sent but not in the store yet, which the gate reserves like resting ones.
     #[serde(default)]
@@ -84,6 +91,9 @@ pub struct OpeningRequest {
     /// The host's record of each side's farthest entry bracket (`readFarthestBrackets`).
     #[serde(default)]
     pub farthest_brackets: PerSide,
+    /// The host's terms for stops with an amend not yet settled (`resolveUncertainStops`).
+    #[serde(default)]
+    pub stop_terms: Vec<StopTerms>,
 }
 
 /// What [`decide_opening`] answers, tagged by `kind`.
@@ -127,6 +137,20 @@ pub struct AutoStopRequest {
     /// As [`OpeningRequest::farthest_brackets`].
     #[serde(default)]
     pub farthest_brackets: PerSide,
+    /// As [`OpeningRequest::stop_terms`].
+    #[serde(default)]
+    pub stop_terms: Vec<StopTerms>,
+}
+
+/// A stop row's terms while an amend of it may or may not have landed: the farthest trigger, the
+/// smallest size and whole-position coverage only if every state it may be in covers the position.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopTerms {
+    pub id: String,
+    pub price: f64,
+    pub native_size: f64,
+    pub whole: bool,
 }
 
 /// What [`plan_auto_stop`] answers, tagged by `kind`.
@@ -169,6 +193,66 @@ fn host_positions(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Vec<
         .collect()
 }
 
+/// `store` with each stop row priced at the host's terms, folded with the row so it is never
+/// nearer or larger than the venue shows it (TS resolveUncertainStops, pricedRow).
+fn with_stop_terms<'a>(store: &'a AlgoStore, terms: &[StopTerms]) -> Cow<'a, AlgoStore> {
+    if terms.is_empty() {
+        return Cow::Borrowed(store);
+    }
+    let mut priced = store.clone();
+    priced.orders.retain_mut(|row| {
+        let stop_like = matches!(
+            row.kind,
+            engine::OrderType::StopLoss | engine::OrderType::TrailingStopLoss
+        );
+        let Some(terms) = terms.iter().find(|t| stop_like && t.id == row.id) else {
+            return true;
+        };
+        let farther = match row.side {
+            engine::OrderSide::Sell => math_min(row.price, terms.price),
+            engine::OrderSide::Buy => math_max(row.price, terms.price),
+        };
+        let row_native = row
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.remaining_native)
+            .unwrap_or(row.remaining);
+        let native = math_min(terms.native_size, row_native);
+        let whole = terms.whole && (row.close == Some(true) || row.amount == 0.0);
+        let extra = row.extra.get_or_insert_with(Default::default);
+        extra.remaining_native = Some(native);
+        row.price = farther;
+        if whole {
+            row.amount = 0.0;
+            return true;
+        }
+        // an unreadable (NaN) size is kept for the core to answer unknown, which fails closed
+        if native <= 0.0 {
+            return false;
+        }
+        if row.amount == 0.0 {
+            row.amount = native;
+        }
+        row.close = Some(false);
+        row.reduce_only = true;
+        true
+    });
+    Cow::Owned(priced)
+}
+
+/// TS withOrderStop: the side's planned stop becomes the farther of the plan and `own`.
+fn with_order_stop(mut book: Book, side: PositionSide, own: Option<f64>) -> Book {
+    let Some(own) = own else { return book };
+    let planned = book.planned_stops.get_or_insert_with(PerSide::default);
+    match side {
+        PositionSide::Long => planned.long = Some(planned.long.map_or(own, |p| math_min(p, own))),
+        PositionSide::Short => {
+            planned.short = Some(planned.short.map_or(own, |p| math_max(p, own)))
+        }
+    }
+    book
+}
+
 fn store_book(
     trade: &TradeRead,
     state: &AutoStopState,
@@ -184,7 +268,7 @@ fn store_book(
         now,
     } = request;
     let policy_of_account = resolve_enforced_risk_account(&state.mode, account);
-    // TS buildEnforcedRiskBook: the host's farthest-bracket record counts only under enforcement
+    // TS buildEnforcedRiskBook: the host's farthest-bracket record is read only under enforcement
     let farthest = match policy_of_account {
         AccountPolicy::Enforced(_) => farthest_brackets,
         _ => PerSide::default(),
@@ -194,9 +278,12 @@ fn store_book(
         account,
         policy_of_account,
         Some(&policy.planned_stops),
-        farthest,
+        PerSide::default(),
         extra_entries.iter().cloned().map(Rc::new).collect(),
     );
+    // the record as the host holds it, never folded with the plan: without one, an unread
+    // bracket is unknown (TS readFarthestBrackets drops a record a new row invalidates)
+    base.farthest_brackets = farthest;
     base.attached_stop_on_resting = attaches_stop_on_resting(venue, conditional);
     reserve_store_book(&base, account, now)
 }
@@ -218,6 +305,7 @@ pub fn decide_opening(
     extras: &StoreExtras,
     request: &OpeningRequest,
 ) -> OpeningAnswer {
+    let store = &*with_stop_terms(store, &request.stop_terms);
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return OpeningAnswer::NoMarket;
     };
@@ -232,7 +320,7 @@ pub fn decide_opening(
     // TS autoStopActiveForSide: an excluded side is the trader's own
     let auto_stop_loss = state.auto_stop_active(account, Some(&trade.market), exchange)
         && !state.is_auto_stop_excluded(account, &request.symbol, side);
-    let book = store_book(
+    let mut book = store_book(
         &trade,
         &state,
         exchange,
@@ -245,13 +333,20 @@ pub fn decide_opening(
             now: request.now,
         },
     );
+    // without a reduce-only market the core credits no part of the order as closing
+    if request.opening {
+        book.reduce_only_market = false;
+    }
     // TS planOpening: under Auto SL the add is held to the side's frozen max loss, and the
     // trader's own stop on the order takes the auto stop's place for it (TEAL-478)
     let own_stop_under_auto = auto_stop_loss && candidate.attached_stop.is_some();
+    let mut candidate = candidate.clone();
     let book = if auto_stop_loss {
         state.with_frozen_max_loss(&book, account, &request.symbol, false)
     } else {
-        book
+        // TS withOrderStop: outside Auto SL the order's own stop is the side's plan, so it rides a
+        // resting order only where the venue rests one
+        with_order_stop(book, side, candidate.attached_stop.take())
     };
     let positions = host_positions(store, extras, &request.symbol);
     let options = OpeningOptions {
@@ -262,7 +357,7 @@ pub fn decide_opening(
     match decide_enforced_risk_opening(
         &state,
         &book,
-        candidate,
+        &candidate,
         request.gate_mode,
         auto_stop_loss && !own_stop_under_auto,
         options,
@@ -297,6 +392,7 @@ pub fn plan_auto_stop(
     extras: &StoreExtras,
     request: &AutoStopRequest,
 ) -> AutoStopAnswer {
+    let store = &*with_stop_terms(store, &request.stop_terms);
     let Some(trade) = read_trade(store, extras, &request.symbol) else {
         return AutoStopAnswer::NoMarket;
     };

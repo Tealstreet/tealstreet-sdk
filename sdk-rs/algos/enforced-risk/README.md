@@ -15,8 +15,12 @@ exports them as `enforcedRiskOpening` and `enforcedRiskAutoStop`
 maintainer do: Auto SL only on a side it is active for and not excluded, an add held
 to the side's frozen max loss, a trader's own stop in the auto stop's place, and the
 venue's rule for a stop riding a resting limit. What only the host holds comes in the
-request: its sends not in the store yet (`extraEntries`) and its farthest-bracket
-record (`farthestBrackets`). Switching web and mobile to them, and deleting the
+request: opening size the store does not show (`extraEntries`), its farthest-bracket
+record as it holds it (`farthestBrackets`), the terms of stops with an unsettled amend
+(`stopTerms`) and whether the order only opens (`opening`). Outside Auto SL the order's
+own stop folds into the side's plan, as `withOrderStop` does. The caller keeps the
+unconfirmed-stop latch, algo admission, the market-minimum refusal and the preview's
+Full-stop check. Switching web and mobile to them, and deleting the
 TypeScript, happen in later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                      |
