@@ -545,7 +545,7 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
                         Fill(..) => r#","tradeId":700"#,
                         MatchOnly(..) => r#","match_id":701"#,
                         MatchAndTrade(..) => r#","tradeId":700,"match_id":701"#,
-                        DistinctMatchAndTrade(..) => r#","tradeId":700,"match_id":702"#,
+                        DistinctMatchAndTrade(..) => r#","tradeId":800,"match_id":702"#,
                         _ => "",
                     };
                     let time = if at == 0 {
