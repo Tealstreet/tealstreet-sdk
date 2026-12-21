@@ -1108,8 +1108,13 @@ impl Resident {
         let confirmed = self.held().confirmed();
         self.taken_on
             .retain(|id| confirmed.iter().any(|stop| stop.id == *id));
+        let scoped: BTreeSet<String> = state
+            .scoped_own_stops(&self.account)
+            .map(|stop| stop.id)
+            .collect();
         for stop in confirmed {
-            if self.taken_on.insert(stop.id.clone()) {
+            // its own scoped stops keep their last-seen time
+            if self.taken_on.insert(stop.id.clone()) && !scoped.contains(&stop.id) {
                 let scope = (stop.symbol.as_str(), stop.side);
                 state.remember_restored_auto_stop(&stop.id, &self.account, scope, stop.at, stop.at);
             }

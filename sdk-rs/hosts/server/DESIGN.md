@@ -1914,6 +1914,14 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     rows: a placement the page had in flight that shows after `TAKEOVER_SETTLE` (2 s), or whose
     outcome stayed Unknown with no row, is not seen, and the resident may place beside it. The
     page's Unknown intents live in the router ledger, which the box does not read;
+  - ownership times across clocks and symbols (#4464 reviews). The crate records an answered
+    write's ids at the answer, on the box's clock, and a disown carries the page's clock, so a
+    disown made while the write was out, or stamped by a page clock behind the box, loses to it.
+    Disowns are account-wide while the resident's ids are scoped, so on a venue whose ids repeat
+    across symbols a disown of an id on one symbol disowns the resident's same id on another. Past
+    `MAX_RECORDED_PER_ACCOUNT` scoped ids the oldest falls back to the account-wide record. An amend
+    that stays Unknown on a venue that amends by re-placing (Bitget UTA) holds its side until the
+    position closes, since the replacement's id is never named;
   - clients saving `auto-stop-owned` into the ownership record, and the settings route
     and SQL merge keeping its `holds` map (TEAL-918; the box half, TEAL-875, is in place). Until then an
     unknown placement's side is free again after a full **box restart**, and its stop may be sent
