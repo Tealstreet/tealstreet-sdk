@@ -1,7 +1,7 @@
 //! Runners for `parity/families.ts`: the policy core over generated books.
 
 use super::book;
-use super::wire::{Res, Wire};
+use super::wire::{Res, Wire, obj};
 use crate as er;
 use crate::types::{
     AssumedFill, AutoStopOpeningOptions, AutoStopOptions, Candidate, ClassifyOptions,
@@ -24,6 +24,8 @@ pub const FAMILIES: &[&str] = &[
     "autoStopPrice",
     "autoStopBook",
     "autoStopOpening",
+    "autoStopOpeningFloor",
+    "autoStopPriceFloor",
     "decideEntryStopAmend",
     "decideStopEdit",
     "decideStopCloser",
@@ -157,6 +159,36 @@ fn answer(family: &str, input: &Wire) -> Res<Wire> {
             (options.owns_stop, options.owns_entry_bracket) =
                 ownership(&built, input.get("options"))?;
             Wire::of(&er::auto_stop_opening(&built, side, &legs, &options))
+        }
+        "autoStopOpeningFloor" => {
+            let side: PositionSide = input.get("side").read()?;
+            let legs: Vec<Leg> = input.get("legs").read()?;
+            let built = book::build(input.get("book"))?;
+            let mut options: AutoStopOpeningOptions = input.get("options").read()?;
+            (options.owns_stop, options.owns_entry_bracket) =
+                ownership(&built, input.get("options"))?;
+            let floor = match er::auto_stop_add_floor(&built, side) {
+                Some((price, percent)) => {
+                    obj([("price", Wire::Num(price)), ("percent", Wire::Num(percent))])
+                }
+                None => Wire::Null,
+            };
+            obj([
+                ("floor", floor),
+                (
+                    "opening",
+                    Wire::of(&er::auto_stop_opening(&built, side, &legs, &options)),
+                ),
+            ])
+        }
+        "autoStopPriceFloor" => {
+            let side: PositionSide = input.get("side").read()?;
+            let built = book::build(input.get("book"))?;
+            let mut options: AutoStopOptions = input.get("options").read()?;
+            options.candidate_legs = Some(input.get("legs").read()?);
+            (options.owns_stop, options.owns_entry_bracket) =
+                ownership(&built, input.get("options"))?;
+            Wire::of(&er::auto_stop_price(&built, side, &options))
         }
         "decideEntryStopAmend" => {
             let side: PositionSide = input.get("side").read()?;

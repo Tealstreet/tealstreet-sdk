@@ -6,7 +6,7 @@ import type { CliAdmitOutcome, CliAlgoStartOutcome, EnforcedRiskReservation, Enf
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex/src/types';
 import { prepareCliOrder } from '../prepareCliOrder';
 import {
   admitCliOpeningOrders,
@@ -300,6 +300,88 @@ describe('the host sends the store as data and applies the answer', () => {
     admit = () => ({ kind: 'refused', message: 'Not sent. The trade has no stop loss.' });
     expect(() => prepareCliOrder(exchangeWith(), marketBuy(1))).toThrow('Not sent. The trade has no stop loss.');
     expect(report).not.toHaveBeenCalled();
+  });
+});
+
+describe("the host sends the crate's stop on the venue's protective trigger (TEAL-755)", () => {
+  const stopped = () => admitting(0.01, { stopLoss: 59_000 });
+  const venue = (name: string, extra: Record<string, unknown> = {}) =>
+    ({ ...exchangeWith(), name, ...extra }) as unknown as ExchangeLike;
+
+  it('overrides an explicit Last stop for a governed opening and preserves it outside enforced risk', () => {
+    admit = stopped();
+    const order = marketBuy(0.01, { stopLoss: 59_000, slTriggerType: OrderStopTriggerType.LastPrice });
+    expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
+    setCliEnforcedRiskHost(undefined);
+    expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.LastPrice);
+  });
+
+  it.each([
+    ['uta', OrderStopTriggerType.MarkPrice],
+    ['classic', OrderStopTriggerType.LastPrice],
+    [undefined, OrderStopTriggerType.LastPrice],
+  ] as const)('selects the supported Bitget %s entry stop trigger', (bitgetAccountMode, expected) => {
+    admit = stopped();
+    const sent = prepareCliOrder(
+      venue('bitget', { bitgetAccountMode }),
+      marketBuy(0.01, { slTriggerType: OrderStopTriggerType.LastPrice }),
+    );
+    expect(sent).toMatchObject({ stopLoss: 59_000, slTriggerType: expected });
+  });
+
+  it.each([
+    ['bitget', 'uta'],
+    ['bitget', 'classic'],
+    ['bitgetusdc', 'uta'],
+    ['bitgetusdc', 'classic'],
+    ['bitgetinverse', undefined],
+  ] as const)('refuses an Index stop on %s (%s) instead of sending it as Mark, and releases its send', (name, mode) => {
+    admit = stopped();
+    const exchange = venue(name, { bitgetAccountMode: mode });
+    const order = marketBuy(0.01, { slTriggerType: OrderStopTriggerType.IndexPrice });
+    expect(() => exchange.placeOrder!(prepareCliOrder(exchange, order))).toThrow(/cannot trigger from Index price/);
+    expect(exchange.placeOrder).not.toHaveBeenCalled();
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  it.each([
+    [undefined, undefined],
+    [OrderStopTriggerType.LastPrice, OrderStopTriggerType.LastPrice],
+  ])("leaves a governed KuCoin bracket on the caller's TP/SL sources (%s, %s)", (slTriggerType, tpTriggerType) => {
+    admit = stopped();
+    const sent = prepareCliOrder(
+      venue('kucoin'),
+      marketBuy(0.01, { takeProfit: 62_000, slTriggerType, tpTriggerType }),
+    );
+    expect(sent).toMatchObject({ stopLoss: 59_000, takeProfit: 62_000 });
+    expect(sent.slTriggerType).toBe(slTriggerType);
+    expect(sent.tpTriggerType).toBe(tpTriggerType);
+  });
+
+  it('uses Mark for a governed KuCoin stop without a TP, dropping a stray TP source', () => {
+    // KuCoin sends one shared source, the TP's when one is set, so a stray TP source would override Mark
+    admit = stopped();
+    const sent = prepareCliOrder(venue('kucoin'), marketBuy(0.01, { tpTriggerType: OrderStopTriggerType.LastPrice }));
+    expect(sent.slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
+    expect(sent.tpTriggerType).toBeUndefined();
+  });
+
+  it.each(['binance', 'kucoin'])("keeps the caller's sources on a %s buy the crate sends reduce-only", (name) => {
+    admit = admitting(0.01, { reduceOnly: true });
+    const sent = prepareCliOrder(
+      venue(name),
+      marketBuy(0.01, {
+        stopLoss: 59_000,
+        slTriggerType: OrderStopTriggerType.LastPrice,
+        takeProfit: 62_000,
+        tpTriggerType: OrderStopTriggerType.LastPrice,
+      }),
+    );
+    expect(sent).toMatchObject({
+      reduceOnly: true,
+      slTriggerType: OrderStopTriggerType.LastPrice,
+      tpTriggerType: OrderStopTriggerType.LastPrice,
+    });
   });
 });
 

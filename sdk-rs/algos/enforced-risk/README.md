@@ -5,8 +5,10 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 (no clock, threads or I/O: callers pass `now`), builds for wasm32, and reaches
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
 policy book from an `AlgoStore`). The CLI runs it through the combined wasm
-engine (TEAL-751, below); switching the web's resident maintainer to it and
-deleting the web's TypeScript happen in later TEAL-657 rows.
+engine (TEAL-751, below). The hosted server links it for the DELEGATED
+resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md`
+"Resident Auto SL"). Switching the web's maintainer to it and deleting the web's
+TypeScript happen in later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                         |
 | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -124,13 +126,39 @@ For an add to an open position, Auto SL caps size using a stop at least
 `minStopDistancePct` away from the current reference price. The field is
 optional in enforced risk settings and in governed account overrides. Missing
 or invalid overrides inherit the global setting, and the effective default is
-0.5%. Values must be greater than zero and less than 100. When the floor falls
+0.5%. Values must be greater than zero and less than 75, Auto SL's band
+(`MAX_MIN_STOP_DISTANCE_PERCENT`, TEAL-844). When the floor falls
 between ticks, the stop rounds away from market. The max-loss and liquidation
 checks still apply, and closes and reduce-only orders bypass add sizing.
 
-The TypeScript parity fixtures still use the legacy Auto SL policy. For those
-comparisons, the harnesses (`tests/parity/legacy.rs` and the wasm test) put a
-positive distance small enough to leave the existing tick bound in force on the
-case they hand to `call`. `call` itself is the production op and always applies
-the real floor. Rust opening tests cover the active default, account
-configuration, and sizing at the floor.
+Where no whole lot fits under the floor, and the smallest size fits without it, the
+opening carries `minStopDistancePct` (TEAL-844): on `noFit`, or on the gate's
+trade-room `refused` at the floor's own price, where the floor puts the open trade
+past its max loss. That `refused` is still decided on the real book, the trader's
+stops put back, and the host words it `auto_no_fit_distance` only where the gate
+refuses there. A floor `noFit` is final and worded the same; without the field,
+`auto_no_fit` and the gate's own wording stay. Either way the host first checks that
+one lot fits on the real book with its stop one tick past every entry the search walks
+past (`auto_stop_entry_prices`: working entries, extra entries and the order's legs),
+so a resting entry deeper than the order cannot hide the floor (TEAL-858).
+
+The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
+harnesses (`tests/parity/legacy.rs` and the wasm test) put a positive distance
+small enough to leave that bound in force on the case they hand to `call`.
+`call` itself is the production op and always applies the real floor.
+The `autoStopOpeningFloor` and `autoStopPriceFloor` families keep the floor live
+(TEAL-828): default, configured and invalid floors, with the reference set so the
+floor lands exactly on a tick or between ticks. They compare the floor price, every
+result field, and `minStopDistancePct`, which is present only when the floor
+lowered the admitted whole-lot count. At the default seed and scale the suite
+fails if a draw stops reaching any of these: a floor-caused cap; an at-floor size
+that keeps its lots; a cap on a tick or between ticks; the short-side reference
+2.2 at tick 0.001, whose floor is 2.211; a floor past a learned venue band; a
+floor past the liquidation buffer; or a no-fit or a refusal that names the floor
+(TEAL-844).
+
+Floors beyond the venue band or liquidation follow the TypeScript. The band
+clamps to the floor. An add that fits its max loss at the floor, but whose
+floor lies past the liquidation buffer, answers `liquidation` and is not sized
+down. An add too large for its max loss at the floor is a `noFit` first and is
+capped as usual.

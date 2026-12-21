@@ -4,6 +4,8 @@ Terminal-based crypto trading interface built on Bun. Interactive REPL for direc
 
 **Remote signing lives in `services/exchange-server/`.** The legacy in-CLI `serve` mode + `serve-config.ts` (instance keypair, paired sessions, relay config) was deleted in the listener rebuild — only `src/tasks-store.ts` survives from that subtree for `~/.tealstreet/tasks.json` persistence. **The local loopback listener (`src/listener/`) is the WS+HTTP surface the browser talks to** on `127.0.0.1:53219`. Bound when the REPL launches, closed on REPL exit. See [`operations/listener.md`](../documentation/cli/operations/listener.md) for the end-to-end spec — wire shapes, auth, kill switches, ops.
 
+TradingView webhook delivery is unavailable on the current Tealstreet service. The standalone CLI still contains the old relay client pending its removal. Local HTTP hooks and browser-to-CLI loopback pairing are available.
+
 ## ⚠️ RULE — keep the user-facing docs in sync
 
 **User-facing CLI docs live in [`apps/documentation/cli/`](../documentation/cli/)** as a dedicated Docusaurus content-docs instance and ship to `docs.tealstreet.io/cli` on the next build. They are committed directly — no sync script, no mirror.

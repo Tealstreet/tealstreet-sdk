@@ -19,7 +19,8 @@ pub mod walk;
 pub use crate::core::ENFORCED_RISK_FALLBACK_TAKER_FEE;
 pub use crate::core::auto_stop::{
     AUTO_STOP_MAX_ADVERSE_MOVE_BPS, AUTO_STOP_ORDER_ID, AUTO_STOP_REMAINDER_ORDER_ID,
-    DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS, auto_stop_book, auto_stop_opening, auto_stop_price,
+    DEFAULT_AUTO_STOP_LIQUIDATION_BUFFER_BPS, auto_stop_add_floor, auto_stop_book,
+    auto_stop_opening, auto_stop_price,
 };
 pub use crate::core::budget::{
     max_loss_stop_price, read_enforced_risk_budget, read_enforced_risk_venue_floor,

@@ -612,17 +612,67 @@ fn read_book(scene: &CliScene, governed: &Governed, ledger: &CliLedger, at: f64)
         }
         None => no_reservations(),
     };
-    let base = build_cli_enforced_risk_book(
+    reserved_book(
         trade,
         account,
         AccountPolicy::Enforced(governed.policy.clone()),
         Some(governed.planned_stops),
         ledger.sent_brackets,
         running_cli_algo_entries(scene.chases, scene.twaps, symbol, trade.reference_price),
+        &state,
+        at,
+    )
+}
+
+/// The book of a host that knows only the account's store and its running algos: the
+/// resident's Auto SL maintainer's (TEAL-835). Every resting opening order is reserved on a fresh
+/// ledger stamped `at`.
+pub fn read_store_book(
+    trade: &TradeRead,
+    account: &str,
+    policy: AccountPolicy,
+    planned_stops: Option<&PlannedStops>,
+    extra_entries: Vec<Rc<WorkingEntry>>,
+    at: f64,
+) -> Book {
+    let fresh = no_reservations();
+    reserved_book(
+        trade,
+        account,
+        policy,
+        planned_stops,
+        PerSide::default(),
+        extra_entries,
+        &fresh,
+        at,
+    )
+    .book
+}
+
+/// The store's book with every resting opening order reserved on `state`, then read through it.
+#[allow(clippy::too_many_arguments)]
+fn reserved_book(
+    trade: &TradeRead,
+    account: &str,
+    policy: AccountPolicy,
+    planned_stops: Option<&PlannedStops>,
+    sent_brackets: PerSide,
+    extra_entries: Vec<Rc<WorkingEntry>>,
+    state: &Reservations,
+    at: f64,
+) -> ReadBook {
+    let symbol = trade.market.symbol.as_str();
+    let base = build_cli_enforced_risk_book(
+        trade,
+        account,
+        policy,
+        planned_stops,
+        sent_brackets,
+        extra_entries,
     );
     let hedged = is_hedged(&base);
     let options = RestingOptions { at, hedged };
-    let state = reserve_resting_entries(&state, &base, account, symbol, &options);
+    let state = reserve_resting_entries(state, &base, account, symbol, &options);
     ReadBook {
         book: with_reservations(&base, &state, account, symbol),
         ledger: state,

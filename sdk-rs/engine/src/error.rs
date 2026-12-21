@@ -118,6 +118,13 @@ pub enum ErrorCause {
     /// The venue says the target order was already filled or cancelled, and this
     /// write changed nothing: an expected refusal, never set on an Unknown outcome.
     OrderGone,
+    /// The venue refused the signed transaction's sequence number (nonce) even after a
+    /// fresh resync, so it was not accepted: an expected refusal, never on an Unknown.
+    /// A tag on an ordinary refusal, not `classify::Verdict::NonceRefused` (NotSent, no resend).
+    StaleNonce,
+    /// Refused before entry: an earlier order on the symbol waits for a fresh orders read,
+    /// after which the same order may be sent. Nothing went out.
+    OrderFenced,
     ProtectiveAmendRefused,
     #[serde(rename = "WRITE_HTTP_4XX")]
     WriteHttp4xx,
@@ -166,7 +173,7 @@ impl ErrorCause {
     }
 
     pub(crate) fn expected_refusal(self) -> bool {
-        self == Self::OrderGone || self.order_refusal_str().is_some()
+        matches!(self, Self::OrderGone | Self::StaleNonce) || self.order_refusal_str().is_some()
     }
 }
 

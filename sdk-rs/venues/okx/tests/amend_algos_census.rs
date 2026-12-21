@@ -625,3 +625,115 @@ fn an_edit_of_a_gone_algo_refused_by_the_whole_envelope_is_the_same_expected_ref
     answer(&mut e, pages, None, 260.0);
     assert!(ids(&e).is_empty(), "{:?}", ids(&e));
 }
+
+enum Due {
+    Read(Action),
+    Timer(TimerId),
+    /// OKX pushes the stop it did cancel, which can overtake the re-read.
+    CancelPush,
+    Place,
+}
+
+/// Milliseconds from the cancel's answer to the replacement stop being sent, trying every
+/// 250 ms as break-even does. One old stop was gone (51400), its sibling cancelled.
+fn replacement_sent_after(rtt: f64, push: f64) -> Option<f64> {
+    const STOP: &str = r#"{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":36500,"triggerPrice":36500,"reduceOnly":true}"#;
+    let (mut e, business) = live();
+    let row = |id: &str, state: &str, updated| {
+        full("conditional", "36000", "", updated)
+            .replace(r#""77""#, &format!(r#""{id}""#))
+            .replace(r#""live""#, &format!(r#""{state}""#))
+    };
+    frame(&mut e, business, &row("77", "live", 1000), 5.);
+    frame(&mut e, business, &row("78", "live", 1000), 5.);
+    let mut due: Vec<(f64, Due)> = Vec::new();
+    let schedule = |due: &mut Vec<(f64, Due)>, out: Vec<Action>, now: f64| {
+        for action in out {
+            match action {
+                Action::Http(ref r) if r.method == Method::Get => {
+                    due.push((now + rtt, Due::Read(action)))
+                }
+                Action::SetTimer { timer, at_ms } => due.push((at_ms.max(now), Due::Timer(timer))),
+                _ => {}
+            }
+        }
+    };
+    e.handle(
+        10_000.,
+        Event::Command(Command::CancelOrders {
+            command: 1,
+            ids: vec!["77_sl".into(), "78_sl".into()],
+        }),
+    );
+    let out = prepared(&mut e, 10_000.);
+    let cancel = writes(&out)[0].clone();
+    schedule(&mut due, out, 10_000.);
+    let answered = 10_001.;
+    let gone = r#"{"algoId":"77","sCode":"51400","sMsg":"gone"}"#;
+    let cancelled = r#"{"algoId":"78","sCode":"0","sMsg":""}"#;
+    let body = format!(r#"{{"code":"0","data":[{gone},{cancelled}]}}"#);
+    let out = respond(&mut e, &cancel, 200, &body, answered);
+    schedule(&mut due, out, answered);
+    due.push((answered + push, Due::CancelPush));
+    due.push((answered, Due::Place));
+    let mut command = 100;
+    loop {
+        let next = (0..due.len()).min_by(|a, b| due[*a].0.total_cmp(&due[*b].0))?;
+        let (at, event) = due.remove(next);
+        if at > answered + 20_000. {
+            return None;
+        }
+        let placing = matches!(event, Due::Place);
+        match event {
+            Due::Read(read) => {
+                let Action::Http(request) = &read else {
+                    unreachable!()
+                };
+                let rows = if request.url.contains("account-position-risk") {
+                    r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#
+                } else {
+                    ""
+                };
+                reply(&mut e, &read, &envelope(rows), at);
+            }
+            Due::Timer(timer) => e.handle(at, Event::TimerFired { timer }),
+            Due::CancelPush => {
+                let data = row("78", "canceled", 2000);
+                let text = format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{data}]}}"#);
+                e.handle(
+                    at,
+                    Event::WsMessage {
+                        socket: business,
+                        text: &text,
+                    },
+                );
+            }
+            Due::Place => {
+                command += 1;
+                let orders = vec![serde_json::from_str(STOP).unwrap()];
+                e.handle(at, Event::Command(Command::PlaceOrders { command, orders }));
+                due.push((at + 250., Due::Place));
+            }
+        }
+        let out = prepared(&mut e, at);
+        if placing && !writes(&out).is_empty() {
+            return Some(at - answered);
+        }
+        schedule(&mut due, out, at);
+    }
+}
+
+/// TEAL-929: break-even tries its replacement stop for 6 s (`FENCED_REPLACEMENT_WAIT_MS`).
+/// A cancel push during the re-read makes OKX read again at 2 s, so 3 s was too short.
+#[test]
+fn a_replacement_stop_is_sent_within_break_evens_wait_on_a_slow_connection() {
+    for rtt in [50., 150., 300., 400.] {
+        for push in [30., 120., 19_000.] {
+            let sent = replacement_sent_after(rtt, push);
+            assert!(
+                sent.is_some_and(|ms| ms > 0. && ms <= 5_000.),
+                "rtt {rtt}, push at {push}: {sent:?}"
+            );
+        }
+    }
+}

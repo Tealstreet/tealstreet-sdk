@@ -56,6 +56,11 @@ pub const CORE_CREDITS_TRADER_STOPS: bool = false;
 
 const FULL_STOP_VENUES: [&str; 4] = ["bybit", "bybitinverse", "bybitdemo", "hyrotrader"];
 const SLOT_VENUES: [&str; 3] = ["bybit", "bybitinverse", "bybitdemo"];
+/// TS: NO_LEGACY_ADOPTION_VENUES. Their list cannot tell an older build's whole stop from the
+/// trader's, so it is taken as the trader's (TEAL-939).
+const NO_LEGACY_ADOPTION_VENUES: [&str; 7] = [
+    "woofi", "kodiakfi", "mode", "what", "woo", "blofin", "bitunix",
+];
 
 /// TS: AutoStopTradeState (`undefined` is `None` at the call).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,13 +209,13 @@ pub fn is_position_full_stop(order: &Order) -> bool {
 pub fn is_position_partial_stop(order: &Order) -> bool {
     order.extra.as_ref().and_then(|extra| extra.stop_scope) == Some(OrderStopScope::Position)
         && !is_full_stop(order)
-        && order.parent_id.is_none()
+        && !order.is_attached()
 }
 
 /// TS: isFullSlotStop.
 pub fn is_full_slot_stop(order: &Order, exchange_name: &str) -> bool {
     if exchange_name == "hyrotrader" {
-        order.parent_id.is_none() && is_full_stop(order)
+        !order.is_attached() && is_full_stop(order)
     } else {
         is_position_full_stop(order)
     }
@@ -262,7 +267,7 @@ fn utf16_cmp(a: &str, b: &str) -> Ordering {
 
 /// TS: mayBeUnrecordedAutoStop.
 fn may_be_unrecorded_auto_stop(order: &Order, exchange_name: &str) -> bool {
-    if order.parent_id.is_some() || is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
+    if order.is_attached() || is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
         return false;
     }
     if !is_loss_stop_for(order, &order.symbol, stop_guards_side(order)) {
@@ -328,6 +333,20 @@ impl AutoStopState {
             owned_changes: Vec::new(),
             reads: Vec::new(),
         }
+    }
+
+    /// The stored frozen max loss changed (`trade.enforcedRiskAutoStopFrozen`): replaced whole.
+    pub fn set_frozen_max_loss(&mut self, frozen: &Value) {
+        self.frozen = if frozen.is_object() {
+            frozen.clone()
+        } else {
+            Value::Object(Map::new())
+        };
+    }
+
+    /// The stored exclusions changed (`trade.enforcedRiskAutoStopExcluded`, TEAL-600): replaced whole.
+    pub fn set_auto_stop_excluded(&mut self, excluded: &Value) {
+        self.excluded = read_auto_stop_excluded(excluded);
     }
 
     /// The settings' ownership record changed (a profile load): page memory still merges over it.
@@ -448,6 +467,15 @@ impl AutoStopState {
     /// TS: rememberOwnAutoStop. TS default: `at` `Date.now()`.
     pub fn remember_own_auto_stop(&mut self, id: &str, account: &str, now: f64) {
         self.record_ids(OwnedMap::Ids, account, &[id.to_owned()], now);
+    }
+
+    /// Rust only (TEAL-875): `remember_own_auto_stop` for a placement recorded held at `held_at`
+    /// and restored later. An id the trader took after that stays the trader's.
+    pub fn remember_restored_auto_stop(&mut self, id: &str, account: &str, held_at: f64, now: f64) {
+        let disowned = recorded_at(&self.owned, OwnedMap::Disowned, account, id);
+        if disowned.is_none_or(|at| at <= held_at) {
+            self.remember_own_auto_stop(id, account, now);
+        }
     }
 
     /// TS: keepOwnAutoStopsRecorded. Own stops still resting stay among the newest recorded ids.
@@ -578,7 +606,7 @@ impl AutoStopState {
             .client_order_id
             .as_deref()
             .is_some_and(|id| !id.is_empty())
-            || order.parent_id.is_some()
+            || order.is_attached()
         {
             return false;
         }
@@ -798,7 +826,7 @@ impl AutoStopState {
                 .iter()
                 .filter(|o| {
                     o.status == OrderStatus::Open
-                        && o.parent_id.is_none()
+                        && !o.is_attached()
                         && !is_auto_stop_client_order_id(o.client_order_id.as_deref())
                         && self.recorded_ownership(account, &o.id).is_none()
                         && is_loss_stop_for(o, &o.symbol, stop_guards_side(o))
@@ -819,7 +847,7 @@ impl AutoStopState {
                         }
                     }
                 }
-            } else {
+            } else if !NO_LEGACY_ADOPTION_VENUES.contains(&exchange_name) {
                 for o in standalone.iter().filter(|o| is_full_stop(o)) {
                     adopt(&o.id);
                 }
@@ -867,7 +895,7 @@ impl AutoStopState {
             .find(|o| {
                 o.status == OrderStatus::Open
                     && is_loss_stop_for(o, symbol, side)
-                    && o.parent_id.is_none()
+                    && !o.is_attached()
                     && is_full_slot_stop(o, exchange_name)
                     && !self.owns_auto_stop(o, orders, account, now)
             })
@@ -889,7 +917,8 @@ impl AutoStopState {
         if is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
             return true;
         }
-        if let Some(parent_id) = &order.parent_id
+        if order.is_attached()
+            && let Some(parent_id) = &order.parent_id
             && *parent_id != order.id
         {
             return orders
@@ -1032,9 +1061,7 @@ impl AutoStopState {
         exchange_name: &str,
         now: f64,
     ) {
-        if order.parent_id.is_some()
-            || is_auto_stop_client_order_id(order.client_order_id.as_deref())
-        {
+        if order.is_attached() || is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
             return;
         }
         if !may_be_unrecorded_auto_stop(order, exchange_name) {
@@ -1097,7 +1124,7 @@ impl AutoStopState {
             .iter()
             .filter(|o| {
                 is_loss_stop_for(o, symbol, side)
-                    && o.parent_id.is_none()
+                    && !o.is_attached()
                     && (is_full_stop(o) || o.reduce_only)
                     && self.owns_auto_stop(o, orders, account, now)
             })

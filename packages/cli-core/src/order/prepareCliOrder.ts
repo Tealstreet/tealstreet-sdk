@@ -1,5 +1,5 @@
 import type { ExchangeLike } from '../types';
-import type { ExchangeName, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 import { tradfiPreflightMessage } from '@tealstreet/safe-cex/src/instrument-class/describe';
 import { classifyMarket } from '@tealstreet/safe-cex/src/instrument-class/resolve';
@@ -34,6 +34,8 @@ import { gateCliOrder, releaseUnsentCliOrders } from './enforcedRisk/gate';
 export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number }>(
   exchange: ExchangeLike,
   opts: T,
+  // Orders this one replaces: cancelled first, so they reserve no position size.
+  replacing: readonly Order[] = [],
 ): PlaceOrderOpts => {
   const market = exchange.store?.markets?.find((m) => m.symbol === opts.symbol);
   if (!market) throw new ScriptValidationError(`Market not found for ${opts.symbol}`);
@@ -58,7 +60,7 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
     market,
     exchangeName,
     positions: exchange.store?.positions ?? [],
-    restingOrders: exchange.store?.orders ?? [],
+    restingOrders: (exchange.store?.orders ?? []).filter((order) => !replacing.some(({ id }) => id === order.id)),
     ticker: exchange.store?.tickers?.find((t) => t.symbol === opts.symbol),
   });
 

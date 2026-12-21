@@ -160,6 +160,7 @@ impl Harness {
                 Action::ClearTimer { timer } => self.timers.retain(|(t, _)| *t != timer),
                 Action::Notice(
                     Notice::AccountAuth { .. }
+                    | Notice::BackgroundRead { .. }
                     | Notice::OrderTriggered { .. }
                     | Notice::OrderNativeId { .. }
                     | Notice::PlacementNativeId { .. },

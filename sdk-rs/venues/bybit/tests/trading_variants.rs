@@ -1686,6 +1686,28 @@ fn cancel_all_omitting_a_stop_the_venue_already_removed_succeeds_after_the_read(
     assert!(!h.notices.iter().any(|n| matches!(n, safe_cex_engine::Notice::Event(event) if event.code == "order.outcome_unknown")));
 }
 
+/// Another market's order drops only that market from the list: this cancel is still answered.
+#[test]
+fn cancel_all_is_confirmed_by_a_read_refused_for_another_market() {
+    let mut h = cancel_all_omitting_a_stop(94);
+    h.message(
+        "/v5/private",
+        r#"{"topic":"order","data":[{"category":"linear","symbol":"ETHUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"99","qty":"1","cumExecQty":"0","leavesQty":"1"}]}"#,
+    );
+    assert!(
+        h.engine.store().order("other").is_some(),
+        "the other market is listed"
+    );
+    h.respond("settleCoin=USDT&limit=50", 200, EMPTY);
+    h.respond("settleCoin=USDC&limit=50", 200, EMPTY);
+    h.advance(0.0);
+    assert_eq!(h.result(94), Some(&Ok("[]".into())));
+    assert!(
+        h.engine.store().order("other").is_some(),
+        "its market was refused"
+    );
+}
+
 #[test]
 fn cancel_all_omitting_a_stop_the_venue_still_lists_names_it() {
     let mut h = cancel_all_omitting_a_stop(97);

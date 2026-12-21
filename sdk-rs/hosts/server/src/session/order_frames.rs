@@ -530,7 +530,7 @@ pub(crate) fn strip_roles(mut legs: Vec<Value>) -> Vec<Value> {
 }
 
 /// Native evidence that some part of the command took effect at the venue.
-fn partial_effects(error: &Value) -> bool {
+pub(crate) fn partial_effects(error: &Value) -> bool {
     error["partial"].is_object()
         || error["partialOrderIds"]
             .as_array()

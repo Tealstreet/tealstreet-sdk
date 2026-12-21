@@ -801,6 +801,7 @@ impl Hyperliquid {
             && self.user().is_some()
             && !self.options.public_data_only
         {
+            self.owe_orders_behind_open_reads(cx);
             self.refresh_account(cx);
         }
         self.finish_mode_refresh(cx);

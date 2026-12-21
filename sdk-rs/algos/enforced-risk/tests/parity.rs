@@ -4,6 +4,7 @@
 
 mod parity {
     pub mod diff;
+    pub mod floor;
     pub mod legacy;
 }
 
@@ -11,7 +12,7 @@ use parity::diff::diff;
 use parity::legacy::legacy_auto_stop_case;
 use safe_cex_enforced_risk::js::wire::Wire;
 use safe_cex_enforced_risk::js::{FAMILIES, call};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -57,6 +58,7 @@ fn enforced_risk_matches_the_typescript_oracle() {
     let mut cases: BTreeMap<String, usize> = BTreeMap::new();
     let mut failures: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut unknown: Vec<String> = Vec::new();
+    let mut floor_shapes: BTreeSet<&str> = BTreeSet::new();
     for line in BufReader::new(stdout).lines() {
         let line = line.expect("oracle line");
         let case = Wire::parse(&line).expect("oracle JSON");
@@ -65,6 +67,7 @@ fn enforced_risk_matches_the_typescript_oracle() {
         let input = case.get("input");
         let expected = case.get("output");
         *cases.entry(family.clone()).or_default() += 1;
+        floor_shapes.extend(parity::floor::floor_shapes(&family, input, expected));
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&family, input)));
         let found = match outcome {
@@ -130,6 +133,21 @@ fn enforced_risk_matches_the_typescript_oracle() {
         "families Rust runs but the oracle printed no case for: {silent:?}"
     );
     assert!(total > 0, "the oracle printed no cases");
+    // A generator change that stops reaching the binding floor would otherwise compare nothing there.
+    // Held at the default seed and scale, where every shape is known to be drawn.
+    let default_draw = ["ENFORCED_RISK_PARITY_SEED", "ENFORCED_RISK_PARITY_SCALE"]
+        .iter()
+        .all(|name| std::env::var_os(name).is_none());
+    if default_draw && cases.contains_key("autoStopOpeningFloor") {
+        let missing: Vec<&&str> = parity::floor::FLOOR_SHAPES
+            .iter()
+            .filter(|shape| !floor_shapes.contains(*shape))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "autoStopOpeningFloor drew no case of {missing:?}"
+        );
+    }
     if !failures.is_empty() {
         let report: Vec<String> = failures
             .values()

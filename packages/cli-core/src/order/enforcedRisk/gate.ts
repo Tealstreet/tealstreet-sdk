@@ -1,5 +1,5 @@
 import type { ExchangeLike } from '../../types';
-import type { Market, OrderFillEvent, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Market, OrderFillEvent, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
 import type {
   HostAdmittedOpening,
@@ -17,7 +17,8 @@ import type {
   EnforcedRiskReservations,
 } from './policy';
 
-import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex/src/types';
+import { getExchangeMetadata, resolveEnforcedRiskStopTrigger } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
 import { cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
@@ -256,6 +257,8 @@ interface Admitted {
   readonly ownEntry?: OwnEntry;
 }
 
+const BITGET_VENUES: readonly string[] = ['bitget', 'bitgetusdc', 'bitgetinverse'];
+
 /** An Auto SL opening whose admission waits for the send: tighten, then admit, as web does. */
 interface Deferred {
   readonly deferred: true;
@@ -281,15 +284,48 @@ const applyAdmission = (
     if (outcome.ledger && gate.account) writeCliLedger(gate.account, outcome.ledger);
     return refuse(outcome.message);
   }
+  const stopLoss = outcome.stopLoss ?? order.stopLoss;
+  // Native Bitget refuses an Index trigger on every product and account mode. Refuse an Index stop here, before
+  // Mark replaces it; an Index take-profit is passed through for the native refusal.
+  if (
+    BITGET_VENUES.includes(exchange.name) &&
+    stopLoss !== undefined &&
+    order.slTriggerType === OrderStopTriggerType.IndexPrice
+  ) {
+    // NotSent: keep the resting reservations the book read wrote, and release this send's own
+    if (gate.account) {
+      writeCliLedger(gate.account, outcome.ledger);
+      if (outcome.reserved) releaseCliSend(gate.account, sendId);
+    }
+    return refuse('Bitget TP/SL cannot trigger from Index price. Choose Last or Mark price.');
+  }
   const account = holdLedger(gate.account, exchange, outcome.ledger);
   storeSentBrackets(account, order.symbol, outcome.sentBrackets);
   if (outcome.reserved) noteCliSendReserved(account, exchange, sendId, order.symbol);
-  const stopLoss = outcome.stopLoss ?? order.stopLoss;
+
+  // Only an opening carries the enforced-risk stop; a reducing part keeps the caller's sources. KuCoin
+  // encodes one source for both attached legs, so a bracket with a TP keeps the caller's pair as sent.
+  const opening = !outcome.reduceOnly;
+  const kucoinBracket = exchange.name === 'kucoin' && order.takeProfit !== undefined;
+  const slTriggerType =
+    stopLoss === undefined
+      ? undefined
+      : opening && !kucoinBracket
+        ? (resolveEnforcedRiskStopTrigger(
+            getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode: exchange.bitgetAccountMode }),
+            order.slTriggerType,
+          ) ?? order.slTriggerType)
+        : order.slTriggerType;
+
+  // KuCoin sends the TP's source when one is set, so a stop without a TP drops a stray TP source.
+  const strayKucoinTpSource =
+    opening && exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit === undefined;
+  const { tpTriggerType: _strayTpSource, ...unbracketed } = order;
   const sent: PlaceOrderOpts = {
-    ...order,
+    ...(strayKucoinTpSource ? unbracketed : order),
     amount: outcome.amount,
     ...(outcome.reduceOnly ? { reduceOnly: true } : {}),
-    ...(stopLoss !== undefined ? { stopLoss } : {}),
+    ...(stopLoss !== undefined ? { stopLoss, slTriggerType } : {}),
   };
   // past every refusal: the order goes, so say what it was sized down to
   if (outcome.sizing) gate.host.report(outcome.sizing.reason);

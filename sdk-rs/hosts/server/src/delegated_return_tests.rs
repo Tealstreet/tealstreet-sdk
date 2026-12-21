@@ -993,6 +993,7 @@ async fn a_barred_resume_carrying_claim_delegated_is_still_told_mode_released() 
                     resume_from: Some("phone-resume".into()),
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 },
                 out,
             );
@@ -1042,6 +1043,7 @@ async fn a_delegated_resume_whose_token_expires_mid_join_releases_its_hold_and_a
                     resume_from: Some("phone-resume".into()),
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 },
                 out,
             );
@@ -1113,6 +1115,7 @@ async fn a_refused_post_join_hold_releases_obtains_hold_and_the_stopped_account_
                     resume_from: None,
                     resumable: true,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 },
                 out,
             );
@@ -1353,6 +1356,27 @@ async fn an_in_place_only_release_still_returns_an_upgraded_account_in_place() {
             assert!(Arc::ptr_eq(&joined, &f.account));
             assert!(joined.delegated().is_none());
             assert!(f.inbox.try_recv().is_err(), "its algos keep running");
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// Claude r2 N11: a return to COSIGNED in place erases the resident key, so nothing can hold it
+// for a resident write afterwards, though the account stays published.
+#[tokio::test]
+async fn nothing_holds_the_resident_key_after_a_cosigned_return() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            assert!(
+                f.account.signing.hold_resident().is_some(),
+                "control: the resident key is held for a write"
+            );
+            let (joined, _browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(Arc::ptr_eq(&joined, &f.account), "returned in place");
+            assert!(f.account.signing.hold_resident().is_none());
             registry.dispose(&joined, Disposal::PageDisposed);
         })
         .await;
