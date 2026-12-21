@@ -764,6 +764,13 @@ impl AccountHandle {
             .is_ok()
     }
 
+    /// Confirms what the resident's order view could establish at the time of this read.
+    pub async fn confirms_order_view(&self, orders_revision: u64) -> bool {
+        self.read(move |store| has_order_view(store, orders_revision))
+            .await
+            == Some(true)
+    }
+
     /// The current levels of `symbols`' books; unknown symbols are omitted.
     pub async fn books(&self, symbols: Vec<String>) -> Option<Vec<BookLevels>> {
         let (reply, result) = oneshot::channel();
@@ -824,6 +831,11 @@ impl Outgoing {
             Self::Text(text) => Message::text(text.to_string()),
         }
     }
+}
+
+fn has_order_view(store: &safe_cex_engine::Store, orders_revision: u64) -> bool {
+    let loaded = store.loaded();
+    loaded.orders && !loaded.orders_stale && store.orders_revision() == orders_revision
 }
 
 enum Control {
@@ -1953,10 +1965,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
     }
 
     fn command_from_order_view(&mut self, client: u64, command: Command, orders_revision: u64) {
-        let store = self.host.engine.store();
-        let loaded = store.loaded();
         if self.host.terminal.is_none()
-            && (!loaded.orders || loaded.orders_stale || store.orders_revision() != orders_revision)
+            && !has_order_view(self.host.engine.store(), orders_revision)
         {
             if let Some(command) = command.completion_id() {
                 let error = VenueError::new(RESIDENT_ORDER_VIEW_CHANGED)

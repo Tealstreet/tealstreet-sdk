@@ -266,6 +266,7 @@ fn world_gated(gate: Gate) -> World {
             let marked = marked.clone();
             Box::new(move |id| marked.borrow_mut().push(id))
         },
+        Box::new(|| Box::pin(async { true })),
     );
     World {
         venue,
@@ -2233,6 +2234,46 @@ async fn a_restored_hold_ends_once_nothing_of_its_side_can_rest() {
         1,
         "control: the side is maintained again"
     );
+    set_current(previous);
+}
+
+#[tokio::test]
+async fn an_aged_restored_hold_waits_for_native_coverage_before_publishing_release() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut first = world();
+    *first.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[]))));
+    first.resident.deliver(&delivery(1, true));
+    first.resident.round(true).await;
+    let record = first.joined_record().await;
+
+    let mut restarted = world();
+    restarted.held.set(true);
+    restarted.resident.deliver(&delivery_with(&record));
+    restarted.resident.round(false).await;
+    assert_eq!(restarted.owned_frames().len(), 1);
+    assert!(!restarted.resident.held().is_empty());
+    clock.0.set(1_000_000.0 + WRITE_ANSWER.as_millis() as f64);
+    assert!(current_orders(&restarted.venue.store()));
+    let native_current = Rc::new(Cell::new(false));
+    let check_state = native_current.clone();
+    restarted.resident.check_order_view = Box::new(move || {
+        let is_current = check_state.get();
+        Box::pin(async move { is_current })
+    });
+
+    restarted.resident.round(false).await;
+    assert!(
+        !restarted.resident.held().is_empty(),
+        "an unconfirmed order view cannot release the restored hold"
+    );
+    assert_eq!(restarted.owned_frames().len(), 1);
+    native_current.set(true);
+    restarted.resident.round(false).await;
+    assert!(restarted.resident.held().is_empty());
+    assert_eq!(restarted.owned_frames().len(), 2);
     set_current(previous);
 }
 

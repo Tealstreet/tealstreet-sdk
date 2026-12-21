@@ -1827,6 +1827,7 @@ pub(crate) async fn run_with_identity(
             }),
             resident_stopped.clone(),
             resident_marker(&port),
+            resident_order_check(&port),
         );
         let account = name.clone();
         cx.spawn(async move {
@@ -2512,6 +2513,18 @@ fn resident_marker(port: &Rc<Port>) -> Box<dyn Fn(CommandId)> {
     })
 }
 
+fn resident_order_check(port: &Rc<Port>) -> crate::resident_auto_stop::OrderViewCheck {
+    let port = port.clone();
+    Box::new(move || {
+        let port = port.clone();
+        let revision = port.orders_revision.get();
+        Box::pin(async move {
+            port.handle.confirms_order_view(revision).await
+                && port.orders_revision.get() == revision
+        })
+    })
+}
+
 /// A chase's or TWAP's own end: without it a page reads the vanished row as lost.
 fn is_algo_end(op: &str) -> bool {
     matches!(op, "chaser:complete" | "twap:complete")
@@ -2627,6 +2640,7 @@ mod tests {
                         Box::new(|_| {}),
                         Rc::new(Cell::new(false)),
                         resident_marker(&port),
+                        resident_order_check(&port),
                     );
                     let (tx, rx) = mpsc::unbounded_channel();
                     tokio::task::spawn_local(resident.run(rx));

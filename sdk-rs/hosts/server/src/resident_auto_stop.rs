@@ -11,6 +11,8 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -36,6 +38,8 @@ use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+pub(crate) type OrderViewCheck = Box<dyn Fn() -> Pin<Box<dyn Future<Output = bool>>>>;
 
 /// Memory-key lifetime (`m` = `lifetime\0k`): one per resident maintainer.
 const LIFETIME: &str = "resident";
@@ -367,6 +371,7 @@ pub(crate) struct Resident {
     /// Marks a command as the resident's on the algo port, which then settles the account's own
     /// pre-dispatch refusal of it and keeps its partial-effect evidence (other algos keep theirs).
     mark: Box<dyn Fn(CommandId)>,
+    check_order_view: OrderViewCheck,
     /// Held sides already warned about, so a planner retrying one each round warns once.
     warned: BTreeSet<String>,
     /// The holds record change last sent to live holders (`auto-stop-owned`); None resends.
@@ -614,6 +619,7 @@ impl Resident {
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId)>,
+        check_order_view: OrderViewCheck,
     ) -> Self {
         let unresolved = gate.holds.clone();
         Resident {
@@ -643,6 +649,7 @@ impl Resident {
             unresolved,
             round_revision: 0,
             mark,
+            check_order_view,
             warned: BTreeSet::new(),
             published: None,
         }
@@ -844,7 +851,18 @@ impl Resident {
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
-        if let Some(policy) = self.policy.as_mut() {
+        let may_settle_holds = self.policy.is_some() && {
+            let store = self.port.store();
+            let now = executor::now_ms();
+            current_orders(&store)
+                && self.held().values().any(|placement| {
+                    placement.reconciled(&store).is_some() || placement.restored_gone(&store, now)
+                })
+        };
+        let order_view_confirmed = !may_settle_holds || (self.check_order_view)().await;
+        if !order_view_confirmed {
+            self.waiting_for_orders = true;
+        } else if may_settle_holds && let Some(policy) = self.policy.as_mut() {
             settle_shown(
                 &self.unresolved,
                 &self.port.store(),
@@ -869,7 +887,7 @@ impl Resident {
         if writer == Writer::Resident && std::mem::take(&mut self.client_may_write) {
             self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
         }
-        if writer != Writer::Resident || !(woken || became) {
+        if !order_view_confirmed || writer != Writer::Resident || !(woken || became) {
             return;
         }
         if executor::now_ms() < self.settle_until {
@@ -1040,7 +1058,7 @@ impl Resident {
                 None => self.step(policy, &symbol, &mut pass, |pass, ctx| pass.next(ctx)),
             };
             while let PassStep::Send(action) = step {
-                let result = self.send(&mut policy.state, action).await;
+                let result = self.send(action).await;
                 step = self.step(policy, &symbol, &mut pass, |pass, ctx| {
                     pass.resolve(ctx, result)
                 });
@@ -1139,7 +1157,7 @@ impl Resident {
         waited
     }
 
-    async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
+    async fn send(&mut self, action: Action) -> SendResult {
         // a newer delivery or a stop that arrived during this round ends it before it writes
         if self.take_inputs()
             || (self.gate.delivered)() > self.round_revision
@@ -1166,7 +1184,6 @@ impl Resident {
                 .insert(TAKEOVER_RECHECK.to_owned(), self.settle_until);
             return SendResult::AccountChanged;
         }
-        settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
         // a placement that may rest unseen holds its side: nothing there is moved or cancelled,
         // since a stop it cannot tell from its own may be the trader's (Codex r3 2)
         let touched: Vec<(&str, engine::OrderSide)> = match &action {
