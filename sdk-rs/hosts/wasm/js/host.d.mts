@@ -794,6 +794,8 @@ export type EnforcedRiskOpeningRequest = {
   preview?: boolean;
   /** Epoch ms. */
   now: number;
+  /** Openings the host sent that the store does not show yet, reserved like resting ones: script-api-core's `EnforcedRiskWorkingEntry`. */
+  extraEntries?: Record<string, unknown>[];
 };
 export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }

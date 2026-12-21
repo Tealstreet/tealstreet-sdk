@@ -78,6 +78,7 @@ fn store(position: Option<engine::Position>) -> AlgoStore {
             tickers: true,
             positions: true,
             positions_complete: true,
+            orders_stale: false,
         }),
         positions: position.into_iter().collect(),
         ..AlgoStore::default()
@@ -249,4 +250,46 @@ fn another_symbols_liquidation_never_bounds_the_stop() {
     let with_eth = plan_auto_stop(&both, &StoreExtras::default(), &auto_stop(enforced(true)));
     assert!(matches!(alone, AutoStopAnswer::Plan { .. }), "{alone:?}");
     assert_eq!(with_eth, alone);
+}
+
+#[test]
+fn a_send_the_store_does_not_show_yet_counts_against_the_opening() {
+    // a stopped 0.01 BTC long risks 10 USDT of the 100 USDT budget
+    let mut alone = opening(enforced(false), 0.01);
+    alone.candidate.attached_stop = Some(59_000.0);
+    let answer = serde_json::to_value(decide_opening(
+        &store(None),
+        &StoreExtras::default(),
+        &alone,
+    ))
+    .unwrap();
+    assert_eq!(answer["outcome"]["send"], true, "{answer}");
+
+    // the host's own opening, sent but not in the store yet, already risks 100 USDT
+    let in_flight: OpeningRequest = serde_json::from_value(json!({
+        "account": "main",
+        "symbol": SYMBOL,
+        "policy": {},
+        "candidate": {
+            "side": "buy",
+            "legs": [{ "price": 60_000.0, "nativeSize": 0.01, "marketFilled": true }],
+            "attachedStop": 59_000.0,
+        },
+        "gateMode": "refuse",
+        "now": NOW,
+        "extraEntries": [{
+            "price": 60_000.0, "nativeSize": 0.1, "marketFilled": true, "side": "buy", "stop": 59_000.0,
+        }],
+    }))
+    .unwrap();
+    let answer = serde_json::to_value(decide_opening(
+        &store(None),
+        &StoreExtras::default(),
+        &OpeningRequest {
+            policy: enforced(false),
+            ..in_flight
+        },
+    ))
+    .unwrap();
+    assert_eq!(answer["outcome"]["send"], false, "{answer}");
 }

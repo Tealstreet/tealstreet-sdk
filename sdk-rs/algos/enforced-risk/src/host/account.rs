@@ -21,6 +21,7 @@ use crate::port::{StoreExtras, TradeRead, order_of, position_of, read_trade};
 use crate::settings::{PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults};
 use crate::types::{
     AutoStopOpeningAt, AutoStopOrRefused, Book, Candidate, GateMode, Order, Outcome, PositionSide,
+    WorkingEntry,
 };
 
 /// The account's synced policy record: each member is the stored `trade.*` settings value.
@@ -67,6 +68,9 @@ pub struct OpeningRequest {
     #[serde(default)]
     pub preview: bool,
     pub now: f64,
+    /// The host's openings sent but not in the store yet, which the gate reserves like resting ones.
+    #[serde(default)]
+    pub extra_entries: Vec<WorkingEntry>,
 }
 
 /// What [`decide_opening`] answers, tagged by `kind`.
@@ -151,6 +155,7 @@ fn store_book(
     state: &AutoStopState,
     account: &str,
     policy: &PolicyRecord,
+    extra_entries: &[WorkingEntry],
     now: f64,
 ) -> Book {
     read_store_book(
@@ -158,7 +163,7 @@ fn store_book(
         account,
         resolve_enforced_risk_account(&state.mode, account),
         Some(&policy.planned_stops),
-        Vec::new(),
+        extra_entries.iter().cloned().map(Rc::new).collect(),
         now,
     )
 }
@@ -176,7 +181,14 @@ pub fn decide_opening(
     let account = request.account.as_str();
     let exchange = store.venue.as_str();
     let auto_stop_loss = state.auto_stop_active(account, Some(&trade.market), exchange);
-    let book = store_book(&trade, &state, account, &request.policy, request.now);
+    let book = store_book(
+        &trade,
+        &state,
+        account,
+        &request.policy,
+        &request.extra_entries,
+        request.now,
+    );
     let positions = host_positions(store, extras, &request.symbol);
     let options = OpeningOptions {
         preview: request.preview,
@@ -221,7 +233,7 @@ pub fn plan_auto_stop(
     };
     let mut state = request.policy.state();
     let account = request.account.as_str();
-    let book = store_book(&trade, &state, account, &request.policy, request.now);
+    let book = store_book(&trade, &state, account, &request.policy, &[], request.now);
     let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
     let positions = host_positions(store, extras, &request.symbol);
     let native: HashMap<&str, f64> = store
