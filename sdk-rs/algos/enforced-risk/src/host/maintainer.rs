@@ -935,8 +935,15 @@ impl MaintainerState {
     }
 
     /// TS: noteSharedStops. Keeps `shared_stops` (Bitunix only) from the list as it is now, on
-    /// `owner`'s keys.
-    fn note_shared_stops(&mut self, owner: &str, account: &str, view: &StoreView<'_>, now: f64) {
+    /// `owner`'s keys. Passes call it; a host also calls it on every orders change, maintaining or
+    /// not, as the web does on every frame: a side handed over mid-put-back must still wait.
+    pub fn note_shared_stops(
+        &mut self,
+        owner: &str,
+        account: &str,
+        view: &StoreView<'_>,
+        now: f64,
+    ) {
         if !view.orders_loaded {
             return;
         }

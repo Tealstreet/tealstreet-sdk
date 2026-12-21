@@ -245,7 +245,7 @@ fn pair_marks(text: &str) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// The order id of a Bitunix stop named `<order>__<position>__sl` (TS `/^(.+?)__.+__sl$/`).
-fn shared_order_id_of(id: &str) -> Option<&str> {
+pub fn shared_order_id_of(id: &str) -> Option<&str> {
     let rest = id.strip_suffix("__sl")?;
     if !js_dot_all(id) {
         return None;
@@ -260,6 +260,12 @@ fn recorded_ids_of(id: &str) -> Vec<String> {
         Some(order) => vec![id.to_owned(), order.to_owned()],
         None => vec![id.to_owned()],
     }
+}
+
+/// Where a stop sharing its order with a take profit may be put back by the venue's engine
+/// (`UNMARKED_SLOT_VENUES`): a host notes those stops on every orders change (TS `noteSharedStops`).
+pub fn puts_stops_back(exchange_name: &str) -> bool {
+    UNMARKED_SLOT_VENUES.contains(&exchange_name)
 }
 
 /// TS: sharesOrderWithTakeProfit. Cancelling only the take profit cancels that order, and the
