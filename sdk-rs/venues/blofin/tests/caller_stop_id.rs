@@ -75,6 +75,66 @@ fn a_stop_with_a_redundant_trigger_price_keeps_the_caller_id() {
     assert_eq!(p["clientOrderId"], CALLER, "{p}");
 }
 
+#[test]
+fn a_tpsl_placement_needs_its_exact_client_id_echo() {
+    use safe_cex_engine::write_plan::ElementResult;
+    use serde_json::json;
+
+    for echo in [
+        Some(CALLER),
+        Some("straystopfromotherrequest"),
+        Some(""),
+        None,
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.1,"price":55000,"clientOrderId":"{CALLER}"}}]"#
+            ),
+        );
+        let request = h.take("order-tpsl");
+        let mut row = json!({"code":"0","tpslId":"43691"});
+        if let Some(echo) = echo {
+            row["clientOrderId"] = json!(echo);
+        }
+        h.respond(request, &json!({"code":"0","data":row}).to_string());
+
+        if echo == Some(CALLER) {
+            assert!(h.failures.is_empty());
+            assert!(h.actions.iter().any(|action| matches!(
+                action,
+                Action::Notice(Notice::CommandDone { command: 7, result })
+                    if result == r#"["43691"]"#
+            )));
+        } else {
+            let error = refused(&h);
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{echo:?}");
+            assert!(matches!(
+                error.elements.as_ref().unwrap()[0].result,
+                ElementResult::Unknown { .. }
+            ));
+            assert!(error.partial.is_none());
+            let before = writes(&h);
+            h.handle(
+                h.now,
+                Event::Command(Command::CancelOrders {
+                    command: 8,
+                    ids: vec!["43691".into()],
+                }),
+            );
+            h.collect();
+            assert_eq!(
+                writes(&h),
+                before,
+                "the uncorrelated ID must not be routable"
+            );
+        }
+    }
+}
+
 /// The full-position merge cancels the held leg and re-places both on one TP/SL
 /// order, whose single `clientOrderId` would then also tag the other leg.
 #[test]

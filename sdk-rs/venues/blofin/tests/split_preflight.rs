@@ -90,10 +90,7 @@ fn positional_zero_protection_remains_explicit() {
     let request = h.take("order-tpsl");
     let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert_eq!(payload["size"], "-1");
-    h.respond(
-        request,
-        r#"{"code":"0","data":[{"tpslId":"100","code":"0"}]}"#,
-    );
+    h.accept_tpsl(request, "100");
     assert!(h.failures.is_empty());
     assert_eq!(h.pending.len(), 0);
 }

@@ -229,7 +229,9 @@ failures and failing envelopes stop. A TP/SL row refused under envelope `0` (cod
 reason instead of an empty success (TEAL-954). On `order-tpsl`, an exact
 `102114` in an HTTP success reply to a size `-1` placement proves a duplicate
 refusal only when there is no acceptance evidence or conflicting row identity
-(TEAL-969). The journal retains earlier confirmed placements.
+(TEAL-969). A TP/SL placement acknowledgement requires the exact submitted
+`clientOrderId`. A partial-success batch retains each confirmed, correlated
+placement in the journal, even if another row has no usable order ID.
 A put-back definitely refused (a row under
 envelope `0`, an error envelope or HTTP refusal, or refused before release) after BloFin
 cancelled its held leg leaves that leg gone unless another accepted put-back carried it.

@@ -169,10 +169,8 @@ fn protective_children_continue_after_a_row_refusal_but_stop_on_envelope_failure
             pause(&mut h, 350);
             assert_eq!(writes(&h), ["order-tpsl", "order-tpsl"]);
             // The refused child still fails the command once the rest are sent (TEAL-954).
-            h.reply(
-                "order-tpsl",
-                r#"{"code":"0","data":[{"tpslId":"92","code":"0"}]}"#,
-            );
+            let request = h.take("order-tpsl");
+            h.accept_tpsl(request, "92");
             let [error] = h.failures.as_slice() else {
                 panic!("expected one terminal failure: {:?}", h.failures);
             };
@@ -196,10 +194,8 @@ fn duplicate_whole_position_stop_does_not_hide_an_accepted_child() {
             {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":54000}
         ]),
     );
-    h.reply(
-        "order-tpsl",
-        r#"{"code":"0","data":{"tpslId":"100","code":"0"}}"#,
-    );
+    let request = h.take("order-tpsl");
+    h.accept_tpsl(request, "100");
     pause(&mut h, 350);
     h.reply(
         "order-tpsl",
@@ -233,10 +229,8 @@ fn contradictory_duplicate_stop_acknowledges_only_the_confirmed_child() {
             {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":54000}
         ]),
     );
-    h.reply(
-        "order-tpsl",
-        r#"{"code":"0","data":{"tpslId":"100","code":"0"}}"#,
-    );
+    let request = h.take("order-tpsl");
+    h.accept_tpsl(request, "100");
     pause(&mut h, 350);
     h.reply(
         "order-tpsl",
@@ -381,10 +375,7 @@ fn refused_cancel_row_skips_only_its_own_put_back() {
     let request = h.take("order-tpsl");
     let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["slTriggerPrice"], "56000");
-    h.respond(
-        request,
-        r#"{"code":"0","data":{"tpslId":"300","code":"0"}}"#,
-    );
+    h.accept_tpsl(request, "300");
     assert_eq!(writes(&h), ["cancel-tpsl", "order-tpsl"]);
     let error = h.failures.last().expect("the refused cancel is reported");
     assert!(error.message.contains("still open"), "{}", error.message);
@@ -420,10 +411,7 @@ fn a_skipped_put_back_is_named_unsent_when_a_later_chunk_is_refused() {
     for id in 0..9 {
         pause(&mut h, if id == 0 { 1000 } else { 350 });
         let request = h.take("order-tpsl");
-        h.respond(
-            request,
-            &json!({"code":"0","data":{"tpslId":(300 + id).to_string(),"code":"0"}}).to_string(),
-        );
+        h.accept_tpsl(request, 300 + id);
     }
     pause(&mut h, 350);
     h.reply(
@@ -501,10 +489,7 @@ fn a_skipped_put_back_ends_cleanly_after_an_oversized_accepted_id() {
     );
     pause(&mut h, 1000);
     let request = h.take("order-tpsl");
-    h.respond(
-        request,
-        &json!({"code":"0","data":{"tpslId":"3".repeat(1025),"code":"0"}}).to_string(),
-    );
+    h.accept_tpsl(request, "3".repeat(1025));
     assert_eq!(writes(&h), ["cancel-tpsl", "order-tpsl"]);
     assert_eq!(h.failures.len(), 1);
 }
@@ -543,10 +528,7 @@ fn a_put_back_still_goes_when_the_read_back_shows_its_leg_gone() {
         let request = h.take("order-tpsl");
         let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(body["slTriggerPrice"], "55000");
-        h.respond(
-            request,
-            r#"{"code":"0","data":{"tpslId":"300","code":"0"}}"#,
-        );
+        h.accept_tpsl(request, "300");
         assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl", "order-tpsl"]);
         assert!(h.failures.is_empty(), "{:?}", h.failures);
     }
@@ -805,16 +787,30 @@ fn grouped_batches_stop_after_an_unknown_row() {
 }
 
 #[test]
+fn partial_batch_keeps_a_confirmed_row_beside_an_unusable_id() {
+    for unusable_id in [json!("0"), json!(""), json!(" "), Value::Null] {
+        let mut h = setup(5);
+        place(&mut h, json!([normal(1), normal(1)]));
+        let request = h.take("batch-orders");
+        let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let response = json!({"code":"2","msg":"partially succeeded","data":[
+            {"orderId":unusable_id,"clientOrderId":payload[1]["clientOrderId"],"code":"0"},
+            {"orderId":"50711","clientOrderId":payload[0]["clientOrderId"],"code":"0"}
+        ]});
+        h.respond(request, &response.to_string());
+        assert_unknown_halt(&mut h, &["batch-orders"], 1, &["50711".into()]);
+    }
+}
+
+#[test]
 fn protective_children_stop_after_an_unknown_row() {
     // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/blofin/blofin.exchange.ts:2295-2315.
     let mut h = setup(5);
     let child =
         json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":1,"price":55000});
     place(&mut h, json!([child, child, child]));
-    h.reply(
-        "order-tpsl",
-        r#"{"code":"0","data":{"tpslId":"100","code":"0"}}"#,
-    );
+    let request = h.take("order-tpsl");
+    h.accept_tpsl(request, "100");
     pause(&mut h, 350);
     h.reply(
         "order-tpsl",

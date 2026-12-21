@@ -1301,6 +1301,10 @@ impl Step {
     fn is_tpsl_place(&self) -> bool {
         matches!(self.effect, Effect::Place { family: 1, .. })
     }
+    fn matches_single_client_id(&self, echoed: &str) -> bool {
+        !echoed.is_empty()
+            && matches!(self.receipts.as_slice(), [receipt] if receipt.identity == echoed)
+    }
     fn intent(&self) -> Intent {
         match self.effect {
             Effect::Place { .. } => Intent::Place,
@@ -4387,21 +4391,18 @@ impl Blofin {
             let whole_position = request.step.placement.as_ref().is_some_and(
                 |write| matches!(write.payloads.as_slice(), [payload] if payload.size == "-1"),
             );
-            let proven =
-                whole_position
-                    && match rows.as_slice() {
-                        [] => reply.code == "102114",
-                        [row] => {
-                            matches!(&*reply.code, "0" | "1" | "102114")
-                                && row.code == "102114"
-                                && matches!(&*row.tpsl_id, "" | "0")
-                                && (row.client_order_id.is_empty()
-                                    || request.step.receipts.first().is_some_and(|receipt| {
-                                        receipt.identity == row.client_order_id
-                                    }))
-                        }
-                        _ => false,
-                    };
+            let proven = whole_position
+                && match rows.as_slice() {
+                    [] => reply.code == "102114",
+                    [row] => {
+                        matches!(&*reply.code, "0" | "1" | "102114")
+                            && row.code == "102114"
+                            && matches!(&*row.tpsl_id, "" | "0")
+                            && (row.client_order_id.is_empty()
+                                || request.step.matches_single_client_id(&row.client_order_id))
+                    }
+                    _ => false,
+                };
             if !proven {
                 let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
                 return Err(unknown(UNKNOWN_WRITE));
@@ -4485,8 +4486,12 @@ impl Blofin {
                     let refused = !row.code.is_empty() && row.code != "0";
                     let gone = matches!(&*row.code, "1000" | "102068");
                     let odd = row.has_unproven_error();
+                    // TP/SL acceptance must echo the submitted ID. A refusal may omit its echo.
+                    let uncorrelated_tpsl = *family == 1
+                        && (!refused || !row.client_order_id.is_empty())
+                        && !request.step.matches_single_client_id(&row.client_order_id);
                     let mut row_native = native(&row.code, row.message());
-                    if refused && !gone {
+                    if refused && !gone && !uncorrelated_tpsl {
                         if row_native.code == duplicate
                             && envelope.code == duplicate
                             && row_native.message.trim().is_empty()
@@ -4500,7 +4505,8 @@ impl Blofin {
                         items.push(BatchItem::Native(row_native));
                         error = Some(format!("BloFin placement rejected: {reason}"));
                     } else if refused
-                        || id.is_empty()
+                        || uncorrelated_tpsl
+                        || id.trim().is_empty()
                         || id == "0"
                         || !seen.insert(id.to_string())
                         || odd
@@ -4520,14 +4526,9 @@ impl Blofin {
                         });
                     }
                 }
-                let mut accepted: Vec<String> = items
+                let refused = items
                     .iter()
-                    .filter_map(|item: &BatchItem<'_>| match item {
-                        BatchItem::Accepted(id) => Some((*id).to_owned()),
-                        BatchItem::Native(_) => None,
-                    })
-                    .collect();
-                let refused = items.len() != accepted.len();
+                    .any(|item| matches!(item, BatchItem::Native(_)));
                 if *count > 1 && rows.iter().any(|row| !row.client_order_id.is_empty()) {
                     let mut aligned = vec![None; *count];
                     for (row, result) in rows.iter().zip(results) {
@@ -4564,25 +4565,25 @@ impl Blofin {
                             })
                         })
                         .collect();
-                    accepted = results
-                        .iter()
-                        .filter_map(|result| match result {
-                            ElementResult::Placed { order_ids } => order_ids.first().cloned(),
-                            _ => None,
-                        })
-                        .collect();
                 }
-                // A failed envelope over all-accepted rows is a contradiction.
-                let contradiction = reply.code != "0" && !refused;
+                // A partial-success envelope can contain a confirmed row beside an unproven one.
+                let contradiction =
+                    reply.code != "0" && !refused && (reply.code != "2" || !unproven);
                 unproven |= contradiction;
                 if contradiction {
-                    accepted.clear();
                     for result in &mut results {
                         *result = ElementResult::Unknown {
                             error: Box::new(unknown(message.clone())),
                         };
                     }
                 }
+                let accepted: Vec<String> = results
+                    .iter()
+                    .filter_map(|result| match result {
+                        ElementResult::Placed { order_ids } => order_ids.first().cloned(),
+                        _ => None,
+                    })
+                    .collect();
                 job.settle_write(request.write_index, results);
                 if multi_position {
                     error = Some(MULTI_POSITION_MESSAGE.to_owned());
@@ -4595,7 +4596,16 @@ impl Blofin {
                 }
                 if unproven {
                     let message = error.clone().unwrap_or_else(|| message.clone());
-                    let _ = cx.http_write_unproven(context, message);
+                    if accepted.is_empty() {
+                        let _ = cx.http_write_unproven(context, message);
+                    } else {
+                        // The incomplete acknowledgement keeps only the correlated, accepted IDs.
+                        let confirmed: Vec<_> =
+                            accepted.iter().map(|id| BatchItem::Accepted(id)).collect();
+                        debug_assert!(confirmed.len() < *count);
+                        let _ =
+                            cx.http_write_batch(context, codes, *count, &confirmed, message, None);
+                    }
                 } else {
                     let message = error.clone().unwrap_or_default();
                     let _ = cx.http_write_batch(context, codes, *count, &items, message, None);
