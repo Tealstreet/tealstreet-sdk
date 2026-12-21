@@ -1296,6 +1296,9 @@ impl Step {
     fn is_place(&self) -> bool {
         matches!(self.effect, Effect::Place { .. })
     }
+    fn is_tpsl_place(&self) -> bool {
+        matches!(self.effect, Effect::Place { family: 1, .. })
+    }
     fn intent(&self) -> Intent {
         match self.effect {
             Effect::Place { .. } => Intent::Place,
@@ -4070,7 +4073,7 @@ impl Blofin {
                     error.venue_code.as_deref().unwrap_or_default(),
                 );
                 active.job.settle_unreleased(&error);
-                if matches!(request.step.effect, Effect::Place { family: 1, .. }) {
+                if request.step.is_tpsl_place() {
                     active.job.put_back_refused(cx.store, &request.step);
                 }
                 // Refused before release (the release check): the Plan still carries the
@@ -4095,7 +4098,7 @@ impl Blofin {
                 if request.step.is_place() {
                     cx.store.invalidate_order_snapshots();
                 }
-                if matches!(request.step.effect, Effect::Place { family: 1, .. }) {
+                if request.step.is_tpsl_place() {
                     active.job.put_back_carried(&request.step);
                 }
             }
@@ -4261,7 +4264,7 @@ impl Blofin {
             if request.step.is_place() {
                 cx.store.invalidate_order_snapshots();
             }
-            if matches!(request.step.effect, Effect::Place { family: 1, .. }) {
+            if request.step.is_tpsl_place() {
                 if definite_refusal(&error) {
                     active.job.put_back_refused(cx.store, &request.step);
                 } else {
