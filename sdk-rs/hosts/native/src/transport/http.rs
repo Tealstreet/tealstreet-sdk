@@ -51,6 +51,18 @@ pub trait PreparedHttp: Send + fmt::Debug {
 pub trait BoundHttp: Send + fmt::Debug {
     fn ready(&self) -> bool;
     fn dispatch(self: Box<Self>, events: Events) -> AbortHandle;
+
+    /// Carry command authority to the last controllable send for deferred transports.
+    fn dispatch_with_fence(
+        self: Box<Self>,
+        events: Events,
+        fence: Option<crate::CommandFence>,
+    ) -> Option<AbortHandle> {
+        if fence.as_ref().is_some_and(|check| check().is_err()) {
+            return None;
+        }
+        Some(self.dispatch(events))
+    }
 }
 
 struct Prepared {
@@ -471,6 +483,23 @@ impl BoundHttp for Bound {
             && super::io_allowed(&self.guard)
     }
 
+    fn dispatch_with_fence(
+        mut self: Box<Self>,
+        events: Events,
+        fence: Option<crate::CommandFence>,
+    ) -> Option<AbortHandle> {
+        if let Some(check) = fence {
+            if check().is_err() {
+                return None;
+            }
+            let account_guard = self.guard.take();
+            self.guard = Some(std::sync::Arc::new(move || {
+                super::io_allowed(&account_guard) && check().is_ok()
+            }));
+        }
+        Some(self.dispatch(events))
+    }
+
     fn dispatch(self: Box<Self>, events: Events) -> AbortHandle {
         let Self {
             started: request_started,
@@ -815,6 +844,43 @@ mod tests {
                 .unwrap()
                 .contains("/private/order")
         );
+    }
+
+    #[tokio::test]
+    async fn expired_command_fence_stops_a_scheduled_native_http_send() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (url, server) = answer_once("200 OK", "ok").await;
+        let transport = NetworkTransport::new().with_io_guard(Arc::new(|| true));
+        let packet = request(&url);
+        let bound = transport
+            .prepare_http(packet.clone(), RoutingIntent::Primary)
+            .await
+            .unwrap()
+            .bind(packet)
+            .unwrap();
+        let expired = Arc::new(AtomicBool::new(false));
+        let gate = expired.clone();
+        let fence = Arc::new(move || {
+            if gate.load(Ordering::Acquire) {
+                Err("deadline expired")
+            } else {
+                Ok(())
+            }
+        });
+        let (events, mut replies) = mpsc::unbounded_channel();
+
+        assert!(bound.dispatch_with_fence(events, Some(fence)).is_some());
+        expired.store(true, Ordering::Release);
+
+        let event = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, HostEvent::HttpFailed(_, _)));
+        assert!(!server.is_finished());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]

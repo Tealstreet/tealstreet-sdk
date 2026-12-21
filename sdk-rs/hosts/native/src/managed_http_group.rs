@@ -176,18 +176,16 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 assert_eq!(members.len(), releases.len(), "group release cardinality");
                 for (member, release) in members.iter_mut().zip(releases) {
                     let packet = member.packet.take().unwrap();
-                    let events = self.events.clone();
                     let clock = &self.clock;
                     member.task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let raw_now = clock();
                         if !raw_now.is_finite()
                             || !release.send_before.is_finite()
                             || raw_now >= release.send_before
-                            || self.write_fence(member.request).is_err()
                         {
                             return None;
                         }
-                        Some(packet.dispatch(events))
+                        self.dispatch_http_packet(member.request, packet)
                     }))
                     .ok()
                     .flatten();

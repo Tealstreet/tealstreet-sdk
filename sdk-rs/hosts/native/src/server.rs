@@ -1073,7 +1073,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 unstarted = false;
                 self.host.turn(|host| host.engine.start((host.clock)()));
                 for (client, command, fence) in held_commands.drain(..) {
-                    self.command(client, command, fence);
+                    self.command_with_fence(client, command, fence);
                 }
                 self.execute();
             }
@@ -1086,7 +1086,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     Some(Control::Command { client, command, fence }) if unstarted => {
                         held_commands.push((client, command, fence));
                     }
-                    Some(Control::Command { client, command, fence }) => self.command(client, command, fence),
+                    Some(Control::Command { client, command, fence }) => self.command_with_fence(client, command, fence),
                     Some(Control::NetworkRestored) => {
                         self.host.turn(|host| {
                             let now = (host.clock)();
@@ -1950,7 +1950,17 @@ impl<V: Venue, T: Transport> Account<V, T> {
             .turn(|host| host.engine.handle((host.clock)(), Event::Command(command)));
     }
 
-    fn command(&mut self, client: u64, mut command: Command, fence: Option<CommandFence>) {
+    #[cfg(test)]
+    fn command(&mut self, client: u64, command: Command) {
+        self.command_with_fence(client, command, None);
+    }
+
+    fn command_with_fence(
+        &mut self,
+        client: u64,
+        mut command: Command,
+        fence: Option<CommandFence>,
+    ) {
         if let Some(error) = self.host.terminal.clone() {
             if let Some(command) = command_id(&mut command) {
                 let text = encode_notice(ServerNotice::Done {

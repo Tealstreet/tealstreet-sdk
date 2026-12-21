@@ -2024,8 +2024,10 @@ are retained as reconciliation evidence. Break-even warns
 of missing protection if the old stops may have been removed and the new stop
 was unsent or unconfirmed. The initiating guard follows queued commands to
 managed native release, including sequential batches and nuke cleanup cancels.
-It permits the exchange reply to settle work already handed off. The typed
-action receipt still reports admission separately.
+Direct HTTP and HOW recheck the guard when the send begins. Exchange replies
+can still settle released work. Legacy venue writes without command ownership
+are only fenced at command admission. The typed action receipt still reports
+admission separately.
 
 Typed action outcomes are `applied`, `refused` with a proven `notSent`, or
 `unknown`. Multi-leg failures and errors lacking no-dispatch proof are unknown.
