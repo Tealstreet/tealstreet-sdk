@@ -1438,7 +1438,7 @@ impl AutoStopState {
     }
 
     /// TS: autoStopOptionsOf. The core asks `ownsStop`/`ownsEntryBracket` only of the book's own
-    /// rows, so both are answered from this snapshot of `orders` (by id), read when it is taken.
+    /// rows; each is answered lazily for the order the core passes.
     pub fn auto_stop_options_of(
         &self,
         account: &str,

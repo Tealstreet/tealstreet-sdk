@@ -431,7 +431,7 @@ fn a_stop_amend_in_flight_is_priced_at_its_farther_trigger() {
     // the host moved the stop to 59,080; the store still shows 59,400
     request.stop_terms = vec![
         serde_json::from_value(json!({
-            "id": "sl", "price": 59_080.0, "nativeSize": 0.1, "whole": true,
+            "id": "sl", "symbol": SYMBOL, "price": 59_080.0, "nativeSize": 0.1, "whole": true,
         }))
         .unwrap(),
     ];
@@ -795,6 +795,17 @@ fn a_protective_stop_is_priced_as_the_venue_lists_it_never_as_the_hosts_row() {
     held.orders = vec![elsewhere];
     let wire = opening_wire(&held, &request);
     assert!(!sends(&wire), "{wire}");
+
+    // nor another market's amend record under its id
+    held.orders.clear();
+    request.stop_terms = vec![
+        serde_json::from_value(json!({
+            "id": "sl", "symbol": "BTCUSDC", "price": 59_400.0, "nativeSize": 0.1, "whole": true,
+        }))
+        .unwrap(),
+    ];
+    let wire = opening_wire(&held, &request);
+    assert!(!sends(&wire), "{wire}");
 }
 
 fn planned_price(store: &AlgoStore, request: &AutoStopRequest) -> AutoStopOrRefused {
@@ -888,7 +899,7 @@ fn amending_stop_row() -> Value {
 }
 
 fn amending_stop_terms() -> Value {
-    json!([{ "id": "sl", "price": 59_800.0, "nativeSize": 0.0, "whole": true }])
+    json!([{ "id": "sl", "symbol": SYMBOL, "price": 59_800.0, "nativeSize": 0.0, "whole": true }])
 }
 
 #[test]

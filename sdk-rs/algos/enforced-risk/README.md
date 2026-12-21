@@ -20,7 +20,7 @@ venue's rule for a stop riding a resting limit. What only the host holds comes i
 request: its reservation ledger (`reservations`, which an opening's answer returns with
 the resting orders reserved), opening size neither shows (`extraEntries`), its
 farthest-bracket record as it holds it (`farthestBrackets`), the terms of stops with an
-unsettled amend (`stopTerms`), its in-progress order rows (`inProgressOrders`, merged as
+unsettled amend (`stopTerms`, matched by id and symbol), its in-progress order rows (`inProgressOrders`, merged as
 the web's open-order list merges them) and whether
 the order only opens (`opening`). A protective stop is priced from its amend record and
 the venue's own row, never the host's row, and protects nothing with neither, and

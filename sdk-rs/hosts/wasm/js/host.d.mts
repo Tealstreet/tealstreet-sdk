@@ -801,11 +801,18 @@ export type EnforcedRiskAutoStopReason = 'notEnforced' | 'flat' | 'unknown' | 'p
 /** script-api-core's `EnforcedRiskReservations`: the host's ledger for the account. */
 export type EnforcedRiskReservationsWire = { sends: unknown[]; journals: unknown[] };
 /** A stop row's terms while an amend of it is unsettled (`resolveUncertainStops`), keyed by the row's id. */
-export type EnforcedRiskStopTermsWire = { id: string; price: number; nativeSize: number; whole: boolean };
+export type EnforcedRiskStopTermsWire = {
+  id: string;
+  symbol: string;
+  price: number;
+  nativeSize: number;
+  whole: boolean;
+};
 /**
- * The web gate's `planOpening` decision on the store book. The caller keeps what only it runs: the unconfirmed-stop
- * latch, algo admission (an algo's plan and `algoRefused`), the market-minimum refusal of a sized-down send, and the
- * preview's Full-stop check.
+ * The web gate's `planOpening` decision on the store book, for an order that is not an algo: it prices the side's
+ * planned stop and the order's own stop, which an algo never carries. The caller keeps what only it runs: the
+ * unconfirmed-stop latch, algo admission (an algo's plan and `algoRefused`), the market-minimum refusal of a
+ * sized-down send, and the preview's Full-stop check.
  */
 export type EnforcedRiskOpeningRequest = {
   account: string;
@@ -822,6 +829,7 @@ export type EnforcedRiskOpeningRequest = {
   extraEntries?: EnforcedRiskWorkingEntryWire[];
   /** The host's farthest-bracket record for this symbol (`readFarthestBrackets`), as it holds it: absent is unknown. */
   farthestBrackets?: { long?: number; short?: number };
+  /** Stops with an unsettled amend, matched to a row by id and symbol. */
   stopTerms?: EnforcedRiskStopTermsWire[];
   /**
    * The ledger after `withAdoptedSendRows`; the answer carries it back with the resting orders reserved. A web host

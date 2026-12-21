@@ -211,6 +211,7 @@ pub struct AutoStopRequest {
 #[serde(rename_all = "camelCase")]
 pub struct StopTerms {
     pub id: String,
+    pub symbol: String,
     pub price: f64,
     pub native_size: f64,
     pub whole: bool,
@@ -304,7 +305,12 @@ fn with_host_rows<'a>(
         let protective = row.reduce_only || covers_whole(row);
         // a protective stop is priced from its amend record and the venue's own row, never the
         // host's row; with neither it protects nothing
-        let (price, native, whole) = match (terms.iter().find(|t| t.id == row.id), venue) {
+        let (price, native, whole) = match (
+            terms
+                .iter()
+                .find(|t| t.id == row.id && t.symbol == row.symbol),
+            venue,
+        ) {
             (None, _) if !protective => return true,
             (None, None) => return false,
             (None, Some(v)) => (v.price, native_of(v), covers_whole(v)),
