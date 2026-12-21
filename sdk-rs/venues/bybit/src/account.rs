@@ -933,18 +933,27 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
     } else {
         None
     };
+    // Bybit sends "" or "0" for an order without a stop-loss; an absent field says nothing.
+    // HyroTrader's empty fields are not proven to mean the same (TEAL-963).
+    let stop_loss_absent = !hyro
+        && o.stop_loss
+            .as_deref()
+            .is_some_and(|text| text.is_empty() || float(text) == 0.0);
     let extra = (inverse
         || reject == Some(POST_ONLY_REJECT_REASON)
         || stop_limit.is_some()
-        || stop_scope.is_some())
-    .then(|| OrderExtra {
-        stop_scope,
-        remaining_native: inverse.then_some(remaining),
-        remaining_notional: inverse.then_some(remaining),
-        reject_reason: (reject == Some(POST_ONLY_REJECT_REASON)).then_some(RejectReason::PostOnly),
-        conditional_order_price: stop_limit,
-        ..OrderExtra::default()
-    });
+        || stop_scope.is_some()
+        || stop_loss_absent)
+        .then(|| OrderExtra {
+            stop_scope,
+            stop_loss_absent,
+            remaining_native: inverse.then_some(remaining),
+            remaining_notional: inverse.then_some(remaining),
+            reject_reason: (reject == Some(POST_ONLY_REJECT_REASON))
+                .then_some(RejectReason::PostOnly),
+            conditional_order_price: stop_limit,
+            ..OrderExtra::default()
+        });
     let id = o.order_id.to_string();
     let parent = Order {
         id: id.clone(),
@@ -4521,6 +4530,50 @@ mod row_class_tests {
                     None
                 );
             }
+        }
+    }
+
+    /// TEAL-963: Bybit's empty or `0` stopLoss says the entry has no stop; an absent
+    /// field, a priced stop or a HyroTrader row says nothing more.
+    #[test]
+    fn empty_or_zero_stop_loss_marks_the_entry_as_having_no_stop() {
+        for (stop_loss, absent) in [
+            (Some(""), true),
+            (Some("0"), true),
+            (Some("0.00"), true),
+            (None, false),
+            (Some("95"), false),
+        ] {
+            let mut value = serde_json::json!({"orderId":"entry", "symbol":"BTCUSDT",
+                "side":"Buy", "orderType":"Limit", "orderStatus":"New", "qty":"1",
+                "leavesQty":"1", "price":"100", "stopOrderType":"", "reduceOnly":false,
+                "closeOnTrigger":false});
+            if let Some(stop_loss) = stop_loss {
+                value["stopLoss"] = stop_loss.into();
+            }
+            let json = value.to_string();
+            let row: OrderRow<'_> = serde_json::from_str(&json).unwrap();
+            let flag = |mapped: &Mapped| {
+                mapped.orders[0]
+                    .extra
+                    .as_ref()
+                    .is_some_and(|extra| extra.stop_loss_absent)
+            };
+            let mapped = map_order(&row, &Store::default(), 1., false).unwrap();
+            assert_eq!(flag(&mapped), absent, "{stop_loss:?}");
+            assert_eq!(mapped.orders[0].stop_loss, None);
+            assert_eq!(
+                mapped.orders.len(),
+                if stop_loss == Some("95") { 2 } else { 1 }
+            );
+            assert!(mapped.orders[1..].iter().all(|leg| {
+                !leg.extra
+                    .as_ref()
+                    .is_some_and(|extra| extra.stop_loss_absent)
+            }));
+            assert!(!flag(
+                &map_order(&row, &Store::default(), 1., true).unwrap()
+            ));
         }
     }
 
