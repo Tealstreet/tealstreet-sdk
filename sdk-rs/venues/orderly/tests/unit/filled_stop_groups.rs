@@ -86,12 +86,14 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
             r#","symbol":"PERP_BTC_USDC","side":"SELL","executedQuantity":1,"executedPrice":49000"#,
             false,
             false,
-            false,
+            None,
         ),
-        ("", false, false, false),
-        ("", true, false, false),
-        ("", false, true, false),
-        ("", true, false, true),
+        ("", false, false, None),
+        ("", true, false, None),
+        ("", false, true, None),
+        ("", true, false, Some(0)),
+        ("", false, true, Some(3200)),
+        ("", false, true, Some(3000)),
     ] {
         let (mut engine, socket, tick) = ready_ticking(ORDER, "[]", POSITIONS);
         for read in requests(&mut engine) {
@@ -118,7 +120,7 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
             r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"algoType":"STOP_LOSS","algoStatus":"FILLED"{terminal_fields}}}}}"#
         );
         let close_and_reopen = |engine: &mut support::Driver| {
-            if rest_close {
+            if let Some(timestamp) = rest_close {
                 engine.handle(3200.0, Event::TimerFired { timer: tick });
                 let positions = requests(engine)
                     .into_iter()
@@ -128,13 +130,15 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
                     engine,
                     &positions,
                     200,
-                    r#"{"success":true,"data":{"rows":[],"total_collateral_value":10000,"free_collateral":10000}}"#,
+                    &format!(
+                        r#"{{"success":true,"timestamp":{timestamp},"data":{{"rows":[],"total_collateral_value":10000,"free_collateral":10000}}}}"#
+                    ),
                 );
                 assert!(engine.store().positions_complete());
                 assert!(engine.store().position("BTCUSDC").is_none());
             }
             for (seq, position_qty) in [(1, 0), (2, 2)] {
-                if rest_close && position_qty == 0 {
+                if rest_close.is_some() && position_qty == 0 {
                     continue;
                 }
                 ws(
@@ -163,9 +167,18 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
             socket,
             r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"FILLED"}}"#,
         );
-        assert!(actions(&mut engine).iter().any(|action| {
+        let after_ack = actions(&mut engine);
+        assert!(after_ack.iter().any(|action| {
             matches!(action, Action::Notice(Notice::CommandDone { command: 1, result }) if result == r#"["600"]"#)
         }));
+        if closes_before_report {
+            for action in after_ack {
+                if let Action::Http(read) = action {
+                    let body = support::account_body(&read.url, ORDER, "[]", POSITIONS);
+                    reply(&mut engine, &read, 200, &body);
+                }
+            }
+        }
         if !before_ack {
             let _ = engine.take_frame(3000.0);
             assert!(engine.store().filled_stop_groups().is_none());
@@ -212,9 +225,11 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         assert_eq!(groups[0].group_id, "600");
         assert_eq!(groups[0].symbol, "BTCUSDC");
         assert_eq!(groups[0].side, OrderSide::Sell);
+        let confirmed =
+            before_ack || (closes_before_report && rest_close.is_none_or(|at| at >= 3100));
         assert_eq!(
-            groups[0].position_closed,
-            before_ack || closes_before_report
+            groups[0].position_closed, confirmed,
+            "REST timestamp {rest_close:?}"
         );
         let frame = engine.take_frame(3100.0).expect("native order wake");
         assert!(
@@ -226,7 +241,10 @@ fn orderly_stop_fill_without_a_trigger_settles_an_acknowledged_group() {
         if !before_ack && !closes_before_report {
             close_and_reopen(&mut engine);
         }
-        assert!(engine.store().filled_stop_groups().unwrap()[0].position_closed);
+        assert_eq!(
+            engine.store().filled_stop_groups().unwrap()[0].position_closed,
+            confirmed || !closes_before_report
+        );
         assert_eq!(engine.store().position("BTCUSDC").unwrap().contracts, 2.0);
     }
 }

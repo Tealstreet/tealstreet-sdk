@@ -125,7 +125,7 @@ struct SparseStopFill {
 #[derive(Clone, Copy)]
 enum StopSideCloseSource {
     Stream(u64),
-    Snapshot(u64),
+    Snapshot { issued: u64, at: u64 },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -133,7 +133,8 @@ impl StopSideCloseSource {
     fn corroborates(self, fill_at: u64, positions_issued: u64) -> bool {
         match self {
             Self::Stream(at) => fill_at != 0 && at >= fill_at,
-            Self::Snapshot(issued) => issued > positions_issued,
+            Self::Snapshot { at, .. } if fill_at != 0 && at != 0 => at >= fill_at,
+            Self::Snapshot { issued, .. } => issued > positions_issued,
         }
     }
 }
@@ -1360,12 +1361,16 @@ impl Orderly {
                 {
                     cx.store.confirm_stop_group_positions(None);
                     if cx.store.positions_complete() {
+                        let at = rest
+                            .timestamp
+                            .and_then(|timestamp| serde_json::from_str(timestamp.get()).ok())
+                            .unwrap_or(0);
                         for (symbol, side) in closed {
                             self.record_stop_side_close(
                                 cx,
                                 symbol,
                                 side,
-                                StopSideCloseSource::Snapshot(issued),
+                                StopSideCloseSource::Snapshot { issued, at },
                             );
                         }
                     }
