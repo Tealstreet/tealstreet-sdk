@@ -7,6 +7,7 @@
 // the exception, as on web (TEAL-648): it runs on the device sending the order, whatever its standing.
 
 import { cliTradeSpec, runningCliChases, runningCliTwaps } from '@tealstreet/cli-core/src/order/enforcedRisk/book';
+import { asAutoStopSend } from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
 import { cliLedgerOf, sentBracketsOf } from '@tealstreet/cli-core/src/order/enforcedRisk/ledger';
 import {
   callEnforcedRisk,
@@ -841,7 +842,9 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
           timeInForce: OrderTimeInForce.GoodTillCancel,
         };
         const clientOrderId = action.clientOrderId ?? autoStopClientOrderId(exchange, opts);
-        ids = await exchange.placeOrder(clientOrderId !== undefined ? { ...opts, clientOrderId } : opts);
+        ids = await exchange.placeOrder(
+          asAutoStopSend(clientOrderId !== undefined ? { ...opts, clientOrderId } : opts),
+        );
       } else if (action.kind === 'amend') {
         if (!exchange.updateOrder)
           throw Object.assign(new Error('this account cannot amend orders'), { outcome: 'notSent' });

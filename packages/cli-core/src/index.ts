@@ -179,6 +179,7 @@ export type {
 } from './order/enforcedRisk/policy';
 export {
   admitCliOpeningOrders,
+  asAutoStopSend,
   EnforcedRiskRefusalError,
   installCliEnforcedRiskSettlement,
   noteCliEnforcedRiskFill,

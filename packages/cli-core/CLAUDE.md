@@ -327,7 +327,8 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   refused while an own HyroTrader entry's bracket rests on the side; `gateCliOrder` asks that already while preparing
   (`fullSlotRefusal`), so `breakeven` does not cancel the stop it replaces for an order it would refuse. Known gap:
   an own bracket placed during breakeven's cancel still refuses the replacement at its send. The CLI script host
-  installs the wrapper in `getExchange`. Without the hooks the stop simply goes (R3).
+  installs the wrapper in `getExchange`. Auto SL's own stops go through the same placement marked `asAutoStopSend`,
+  which skips the hand-off. Without the hooks the stop simply goes (R3).
 - An opening algo on a side Auto SL runs goes to `autoStop.algoStart` (the side's frozen max loss, refused during a
   takeover or on settings that are not current); a host without it refuses such a start.
 - The CLI script adapter binds `admitOpeningOrders` to `admitCliOpeningOrders`: script sends settle through the

@@ -412,6 +412,15 @@ const pendingOf = (exchange: ExchangeLike, held: Admitted): PendingSend => ({
   ...(held.ownEntry ? { ownEntry: held.ownEntry } : {}),
 });
 
+/** Auto SL's own stops: sent through the same placement, never the trader's (web sends them apart too). */
+const autoStopSends = new WeakSet<PlaceOrderOpts>();
+
+/** Mark the maintainer's own stop before it is sent, so the trader's hand-off never takes it for theirs. */
+export const asAutoStopSend = (order: PlaceOrderOpts): PlaceOrderOpts => {
+  autoStopSends.add(order);
+  return order;
+};
+
 /**
  * A stop the trader sets for the whole position (web `createStopLossOrder`, TEAL-645): Bybit keeps one Full slot per
  * position and may keep Auto SL's id in it, so the slot must become the trader's or Auto SL would move their stop.
@@ -419,6 +428,7 @@ const pendingOf = (exchange: ExchangeLike, held: Admitted): PendingSend => ({
  */
 const traderFullStopOf = (exchange: ExchangeLike, order: PlaceOrderOpts): TraderFullStop | undefined => {
   if (order.type !== OrderType.StopLoss || !(order.amount === 0 || order.close === true)) return undefined;
+  if (autoStopSends.has(order)) return undefined;
   const host = cliEnforcedRiskHost();
   if (!host?.autoStop?.takeFullSlot) return undefined;
   const account = host.accountOf(exchange);

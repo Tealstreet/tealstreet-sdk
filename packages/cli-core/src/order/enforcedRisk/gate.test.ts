@@ -10,6 +10,7 @@ import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex
 import { prepareCliOrder } from '../prepareCliOrder';
 import {
   admitCliOpeningOrders,
+  asAutoStopSend,
   EnforcedRiskRefusalError,
   gateCliAlgoStart,
   installCliEnforcedRiskSettlement,
@@ -809,6 +810,17 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
       takeFullSlot.mockReturnValue({ refused: 'Not sent. A resting order carries auto stop loss’s stop.' } as never);
       await expect(exchange.placeOrder!({ ...fullStop })).rejects.toThrow(EnforcedRiskRefusalError);
       expect(placeOrder).toHaveBeenCalledTimes(1);
+    });
+
+    // review of a3c5ad6d (Claude 1): Auto SL's own whole-position stop is never the trader's
+    it("sends Auto SL's own size-less stop without the trader's hand-off", async () => {
+      const takeFullSlot = vi.fn(() => ({ refused: 'Not sent. A resting order carries auto stop loss’s stop.' }));
+      autoStopWith({ takeFullSlot } as never);
+      const placeOrder = vi.fn(async () => ['auto-stop-1']);
+      const exchange = bybit(placeOrder);
+      installCliEnforcedRiskSettlement(exchange);
+      await expect(exchange.placeOrder!(asAutoStopSend({ ...fullStop }))).resolves.toEqual(['auto-stop-1']);
+      expect(takeFullSlot).not.toHaveBeenCalled();
     });
 
     // review of 3e082e92 (Codex 5): an older refused stop never takes back a slot a later stop took
