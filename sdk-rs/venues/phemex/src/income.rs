@@ -109,7 +109,8 @@ impl PhemexPerpetuals {
             return;
         }
         if self.income.active.len() >= 16 || self.income.active.contains(&command) {
-            Self::finish_local_history(cx, Err("Too many active Phemex income queries"));
+            let busy = Self::busy("Too many active Phemex income queries");
+            Self::finish_local_history_result(cx, Err(busy));
             return;
         }
         let Ok(root) = SelectedRead::command_root(

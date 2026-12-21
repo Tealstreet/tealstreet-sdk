@@ -320,11 +320,22 @@ impl PhemexPerpetuals {
         .venue_code("unknown-symbol")
     }
 
+    /// Every slot holds a read: nothing was sent, and the caller backs off and asks again
+    /// (TEALSTREET-NEXT-FCS). Ingestion piled reads up here behind a stalled page.
+    pub(crate) fn busy(text: &str) -> VenueError {
+        VenueError::new(text)
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(safe_cex_engine::Outcome::NotSent)
+    }
+
     pub(crate) fn finish_local_history(cx: &mut Cx<'_, Pending>, result: Result<&str, &str>) {
         Self::finish_local_history_result(cx, result.map_err(VenueError::new));
     }
 
-    fn finish_local_history_result(cx: &mut Cx<'_, Pending>, result: Result<&str, VenueError>) {
+    pub(crate) fn finish_local_history_result(
+        cx: &mut Cx<'_, Pending>,
+        result: Result<&str, VenueError>,
+    ) {
         let Ok(context) = cx.admit_http_command(Policy {
             operation: Operation::Read,
             credential: None,
@@ -413,7 +424,8 @@ impl PhemexPerpetuals {
             return;
         }
         if self.history.active.len() >= 16 || self.history.active.contains(&command) {
-            Self::finish_local_history(cx, Err("Too many active Phemex history queries"));
+            let busy = Self::busy("Too many active Phemex history queries");
+            Self::finish_local_history_result(cx, Err(busy));
             return;
         }
         let native_symbol = self.native_symbol(&symbol).to_owned();

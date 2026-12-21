@@ -132,6 +132,15 @@ fn native(actions: &[Action], owner: u32, expected: Result<&str, &str>) {
         }
     }
 }
+// A full slot table refuses before sending, as a rate limit the caller backs off from.
+fn busy(actions: &[Action], owner: u32, text: &str) {
+    assert_eq!(actions.len(), 1, "a busy refusal sends nothing");
+    let result = terminal(actions, owner);
+    let error = result[0].as_ref().unwrap_err();
+    assert_eq!(error.message, text);
+    assert_eq!(error.kind, Some(ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+}
 fn admission_failure(actions: &[Action], owner: u32, kind: ErrorKind, text: &str) {
     assert_eq!(
         actions.len(),
@@ -362,10 +371,10 @@ fn active_history_capacity_duplicate_and_native_symbol_precedence_preserve_owner
     for owner in 2..=16 {
         dispatch(&mut e, owner, fills(Some(SYMBOL), None));
     }
-    native(
+    busy(
         &query(&mut e, NOW, 603, fills(Some(UNSAFE), None)),
         603,
-        Err(HISTORY_CAPACITY),
+        HISTORY_CAPACITY,
     );
     fail_native_at(&mut e, NOW + 1., 1, &first);
     native(
@@ -384,10 +393,10 @@ fn active_income_capacity_and_duplicate_preserve_original_native_owner() {
     for owner in 2..=16 {
         dispatch(&mut e, owner, income(None, None));
     }
-    native(
+    busy(
         &query(&mut e, NOW, 604, income(None, None)),
         604,
-        Err(INCOME_CAPACITY),
+        INCOME_CAPACITY,
     );
     fail_native_at(&mut e, NOW + 1., 1, &first);
     let replacement = dispatch_at(&mut e, NOW + 2., 604, income(None, None));

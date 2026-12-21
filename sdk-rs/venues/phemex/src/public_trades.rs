@@ -67,13 +67,13 @@ impl PhemexPerpetuals {
             return;
         };
         let error = if self.history.active.len() >= 16 || self.history.active.contains(&command) {
-            Some("Too many active Phemex history queries")
+            Some(Self::busy("Too many active Phemex history queries"))
         } else if !self
             .native_symbol(&symbol)
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         {
-            Some("Unsupported Phemex native history symbol")
+            Some(VenueError::new("Unsupported Phemex native history symbol"))
         } else {
             None
         };

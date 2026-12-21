@@ -49,6 +49,12 @@ ingestion re-asks the same window every hour, so a strict check against a field 
 loses the account's order history for good. Unknown values (other directions, statuses, peg types) still
 fail closed.
 
+History, income and public-trade reads share a 16-slot table. A read refused because every slot is
+taken (`Too many active Phemex history|income queries`) is `rateLimited` / `notSent` (TEALSTREET-NEXT-FCS):
+nothing was sent, so callers back off and ask again instead of reporting an error. Before this it was
+untyped and reached Sentry at error level whenever ingestion piled reads up behind a stalled page.
+A duplicate command id answers the same way; it never sends a second request either.
+
 A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
 failure, and live (2026-12-16) `6012 invalid login token` answered a wrong key, a wrong secret AND an
