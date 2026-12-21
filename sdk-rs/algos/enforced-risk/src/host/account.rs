@@ -279,6 +279,25 @@ fn with_host_rows<'a>(
     Cow::Owned(priced)
 }
 
+/// TS (web gate) takesReduceOnlyMarket: where the web sends a one-way flip's credited part
+/// reduce-only. The market's own flag can only narrow it, never widen it, until TEAL-477
+/// replaces the list on the web.
+fn web_takes_reduce_only_market(venue: &str) -> bool {
+    matches!(
+        venue,
+        "binance"
+            | "binancepm"
+            | "bybit"
+            | "bybitdemo"
+            | "bybitinverse"
+            | "paper"
+            | "okx"
+            | "okxeu"
+            | "bitget"
+            | "hyperliquid"
+    )
+}
+
 /// TS withOrderStop: the side's planned stop becomes the farther of the plan and `own`.
 fn with_order_stop(mut book: Book, side: PositionSide, own: Option<f64>) -> Book {
     let Some(own) = own else { return book };
@@ -325,6 +344,7 @@ fn store_book(
     // bracket is unknown (TS readFarthestBrackets drops a record a new row invalidates)
     base.farthest_brackets = farthest;
     base.attached_stop_on_resting = attaches_stop_on_resting(venue, conditional);
+    base.reduce_only_market = base.reduce_only_market && web_takes_reduce_only_market(venue);
     let fresh = no_reservations();
     reserve_store_book(&base, ledger.unwrap_or(&fresh), account, now)
 }

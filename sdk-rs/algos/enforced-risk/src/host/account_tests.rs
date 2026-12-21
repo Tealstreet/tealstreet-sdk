@@ -586,3 +586,29 @@ fn a_stop_the_host_is_cancelling_protects_nothing() {
     let wire = opening_wire(&held, &request);
     assert!(!sends(&wire), "{wire}");
 }
+
+#[test]
+fn a_flip_gets_closing_credit_only_where_the_web_sends_reduce_only_markets() {
+    let flip = |venue: &str| {
+        let mut held = store(Some(long(0.1)));
+        held.venue = venue.into();
+        held.markets.get_mut(SYMBOL).unwrap().reduce_only_market = true;
+        let mut policy = enforced(false);
+        policy.planned_stops =
+            serde_json::from_value(json!({ "main": { SYMBOL: { "short": 60_600.0 } } })).unwrap();
+        let mut request = opening(policy, 0.25);
+        request.candidate.side = OrderSide::Sell;
+        request.gate_mode = GateMode::Cap;
+        opening_wire(&held, &request)
+    };
+    let credited = |wire: &Value| {
+        wire["outcome"]["sends"]
+            .as_array()
+            .is_some_and(|sends| sends.iter().any(|send| send["reduceOnly"] == true))
+    };
+    let bybit = flip("bybit");
+    assert!(credited(&bybit), "{bybit}");
+    // Phemex lists reduce-only markets, but the web sends none there: the whole flip is an opening
+    let phemex = flip("phemex");
+    assert!(sends(&phemex) && !credited(&phemex), "{phemex}");
+}
