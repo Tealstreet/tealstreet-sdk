@@ -656,6 +656,14 @@ async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
         }));
         world.resident.deliver(&delivery(1, true));
         world.resident.round(true).await;
+        if visible_at_refusal {
+            assert!(world.venue.sent.borrow().is_empty());
+            clock.0.set(
+                clock.0.get() + safe_cex_enforced_risk::host::state::OWNERSHIP_GIVE_UP_MS + 1.0,
+            );
+            world.resident.rechecks.retain(|_, at| *at > clock.0.get());
+            world.resident.round(true).await;
+        }
         assert_eq!(world.placed().len(), 1);
         assert_eq!(world.placed()[0].amount, 0.0);
         assert!(world.resident.rechecks.is_empty(), "no timed retry");

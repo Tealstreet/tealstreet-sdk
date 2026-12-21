@@ -644,6 +644,11 @@ fn blofin_duplicate_stop_waits_for_the_order_view_to_show_the_slot_free() {
         may_have_taken_effect: false,
         venue_code: Some("102114".into()),
     });
+    // Let the existing ownership check settle before testing the venue refusal.
+    world.pass();
+    assert!(world.sent.is_empty());
+    world.advance(crate::host::state::OWNERSHIP_GIVE_UP_MS + 1.0);
+    world.events.clear();
     world.pass();
     assert_eq!(world.placed().len(), 1);
     assert_eq!(world.recheck(), None);
