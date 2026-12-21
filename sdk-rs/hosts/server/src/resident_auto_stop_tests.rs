@@ -719,9 +719,7 @@ async fn replay_blofin_reconnect_relist(clock: &Clock, refused_at: f64, canceled
         store.account_orders_read_at = Some(refused_at - 20.0);
         assert!(store.orders.is_empty());
     }
-    *world.venue.answer.borrow_mut() = Some(Box::new(|_| {
-        Err(refusal(Some(Outcome::Rejected), &[]).venue_code("102114"))
-    }));
+    *world.venue.answer.borrow_mut() = Some(Box::new(hosted_blofin_refusal));
     world.resident.deliver(&delivery(1, true));
     world.resident.round(true).await;
     assert_eq!(world.placed().len(), 1);
@@ -792,6 +790,73 @@ async fn replay_blofin_reconnect_relist(clock: &Clock, refused_at: f64, canceled
         "resume after the complete post-refusal relist"
     );
     assert_eq!(world.venue.sent.borrow().len(), 2);
+}
+
+fn hosted_blofin_refusal(command: &Command) -> Result<String, VenueError> {
+    let Command::PlaceOrders { command, .. } = command else {
+        panic!("expected a placement");
+    };
+    let detail = VenueError::new("TP/SL orders for the entire position are already set.")
+        .kind(safe_cex_engine::ErrorKind::Rejected)
+        .outcome(Outcome::Rejected)
+        .venue_code("102114");
+    crate::algos::resident_completion(&serde_json::json!({
+        "type": "done",
+        "command": command,
+        "error": detail.legacy_text(),
+        "detail": detail,
+    }))
+}
+
+#[tokio::test]
+async fn blofin_cancellation_alone_releases_an_unseen_duplicate_stop() {
+    let refused_at = 1_000_000.0;
+    let clock = Rc::new(Clock(Cell::new(refused_at)));
+    let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.venue = "blofin".into();
+        store.account_orders_read_at = Some(refused_at - 20.0);
+        assert!(store.orders.is_empty());
+    }
+    *world.venue.answer.borrow_mut() = Some(Box::new(hosted_blofin_refusal));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    assert!(world.resident.rechecks.is_empty());
+
+    clock.0.set(refused_at + 100.0);
+    let mut canceled = full_stop_at("91__stop_loss", 57_000.0);
+    canceled.status = engine::OrderStatus::Canceled;
+    canceled.last_update = refused_at - 1.0;
+    let change = Change {
+        orders: true,
+        ..Change::default()
+    };
+    world.venue.store.borrow_mut().orders = vec![canceled.clone()];
+    world.resident.round(world.resident.wakes(&change)).await;
+    assert_eq!(world.placed().len(), 1, "a replay predating the refusal");
+
+    canceled.last_update = clock.0.get();
+    canceled.side = engine::OrderSide::Buy;
+    let mut opposite = canceled.clone();
+    opposite.id = "92__stop_loss".into();
+    world.venue.store.borrow_mut().orders.push(opposite);
+    world.resident.round(world.resident.wakes(&change)).await;
+    assert_eq!(world.placed().len(), 1, "a stop on the opposite side");
+
+    canceled.side = engine::OrderSide::Sell;
+    world.venue.store.borrow_mut().orders = vec![canceled];
+    *world.venue.answer.borrow_mut() = None;
+    world.resident.round(world.resident.wakes(&change)).await;
+    assert_eq!(world.placed().len(), 2, "the cancellation freed the slot");
+    assert_eq!(
+        world.venue.store.borrow().account_orders_read_at,
+        Some(refused_at - 20.0),
+        "no replacement list"
+    );
+    executor::set_current(previous);
 }
 
 #[tokio::test]

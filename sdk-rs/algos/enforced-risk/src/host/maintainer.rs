@@ -732,7 +732,17 @@ impl MaintainerState {
         let relisted = view
             .account_orders_read_at
             .is_some_and(|sent| sent > hold.refused_at);
-        if !occupied && view.orders_loaded && !view.orders_stale && (hold.seen_occupied || relisted)
+        let canceled = view.orders.iter().any(|order| {
+            order.status == OrderStatus::Canceled
+                && order.order_type == OrderType::StopLoss
+                && !order.is_attached()
+                && is_full_stop(order)
+                && is_loss_stop_for(order, symbol, side)
+                && order.last_update > hold.refused_at
+        });
+        if !occupied
+            && (canceled
+                || (view.orders_loaded && !view.orders_stale && (hold.seen_occupied || relisted)))
         {
             self.blofin_stop_slot_holds.remove(m);
             return false;

@@ -806,64 +806,105 @@ fn partial_batch_keeps_a_confirmed_row_beside_an_unusable_id() {
 fn batch_rows_are_attributed_only_by_exact_client_echo() {
     use safe_cex_engine::write_plan::ElementResult;
 
-    for (shape, envelope, rows, placed, refused) in [
+    enum Expected {
+        Placed(&'static str),
+        Refused,
+        Unknown,
+    }
+    use Expected::*;
+
+    let a = (Some(0), "50711", "0");
+    let b = (Some(1), "50712", "0");
+    let refusal = (Some(1), "0", "102014");
+    let foreign_refusal = (Some(99), "0", "102014");
+    let no_echo = (None, "50711", "0");
+    let foreign = (Some(99), "50713", "0");
+
+    for (shape, envelope, rows, expected, uncertain) in [
         (
             "short",
             "0",
-            vec![(Some(0_usize), "50711", "0")],
+            vec![a],
+            vec![Placed(a.1), Unknown, Unknown],
             true,
-            false,
         ),
         (
             "short partial",
             "2",
-            vec![(Some(1), "0", "102014"), (Some(0), "50711", "0")],
-            true,
+            vec![refusal, a],
+            vec![Placed(a.1), Refused, Unknown],
             true,
         ),
         (
             "no echo before matched",
             "2",
-            vec![
-                (None, "50711", "0"),
-                (Some(0), "50711", "0"),
-                (None, "50713", "0"),
-            ],
+            vec![no_echo, a],
+            vec![Placed(a.1), Unknown],
             true,
-            false,
         ),
         (
             "no echo after matched",
             "2",
-            vec![
-                (Some(0), "50711", "0"),
-                (None, "50711", "0"),
-                (None, "50713", "0"),
-            ],
+            vec![a, no_echo],
+            vec![Placed(a.1), Unknown],
             true,
-            false,
         ),
         (
             "no echoes",
             "0",
-            vec![
-                (None, "50711", "0"),
-                (None, "50712", "0"),
-                (None, "50713", "0"),
-            ],
-            false,
+            vec![no_echo, (None, "50712", "0")],
+            vec![Unknown, Unknown],
+            true,
+        ),
+        (
+            "surplus refusal",
+            "2",
+            vec![foreign_refusal, b, a],
+            vec![Placed(a.1), Placed(b.1)],
+            true,
+        ),
+        (
+            "surplus acceptance without echo",
+            "0",
+            vec![b, (None, "50713", "0"), a],
+            vec![Placed(a.1), Placed(b.1)],
+            true,
+        ),
+        (
+            "surplus foreign acceptance",
+            "0",
+            vec![a, b, foreign],
+            vec![Placed(a.1), Placed(b.1)],
+            true,
+        ),
+        (
+            "identical ack with unusable sibling",
+            "0",
+            vec![a, a, (b.0, "0", "0")],
+            vec![Placed(a.1), Unknown],
+            true,
+        ),
+        (
+            "identical ack with confirmed sibling",
+            "0",
+            vec![b, a, a],
+            vec![Placed(a.1), Placed(b.1)],
             false,
         ),
         (
-            "duplicate echo",
+            "conflicting acks",
             "0",
-            vec![(Some(0), "50711", "0"), (Some(0), "50712", "0")],
-            false,
-            false,
+            vec![(a.0, "50713", "0"), b, a],
+            vec![Unknown, Placed(b.1)],
+            true,
         ),
     ] {
         let mut h = setup(5);
-        place(&mut h, json!([normal(1), normal(1), normal(1)]));
+        let mut orders = vec![normal(1); expected.len()];
+        if uncertain {
+            orders.push(json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}));
+        }
+        place(&mut h, json!(orders));
         let request = h.take("batch-orders");
         let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         let rows: Vec<_> = rows
@@ -871,12 +912,33 @@ fn batch_rows_are_attributed_only_by_exact_client_echo() {
             .map(|(client, id, code)| {
                 let mut row = json!({"orderId":id,"code":code});
                 if let Some(index) = client {
-                    row["clientOrderId"] = payload[index]["clientOrderId"].clone();
+                    row["clientOrderId"] = payload
+                        .get(index)
+                        .map_or_else(|| json!("Foreign"), |sent| sent["clientOrderId"].clone());
                 }
                 row
             })
             .collect();
         h.respond(request, &json!({"code":envelope,"data":rows}).to_string());
+        let expected_ids: Vec<_> = expected
+            .iter()
+            .filter_map(|result| match result {
+                Placed(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes(&h), ["batch-orders"], "{shape}");
+        if !uncertain {
+            assert!(h.failures.is_empty(), "{shape}: {:?}", h.failures);
+            assert!(
+                h.actions.iter().any(|action| matches!(action,
+                    Action::Notice(safe_cex_engine::Notice::CommandDone { command: 7, result })
+                        if result.as_str() == json!(expected_ids).to_string()
+                )),
+                "{shape}"
+            );
+            continue;
+        }
         let [error] = h.failures.as_slice() else {
             panic!("{shape}: expected one terminal failure");
         };
@@ -885,37 +947,28 @@ fn batch_rows_are_attributed_only_by_exact_client_echo() {
             .partial
             .as_ref()
             .map_or(&[][..], |p| p.order_ids.as_slice());
-        assert_eq!(
-            ids,
-            if placed { &["50711"][..] } else { &[][..] },
-            "{shape}"
-        );
+        assert_eq!(ids, expected_ids, "{shape}");
         let elements = error.elements.as_deref().unwrap();
-        assert_eq!(elements.len(), 3, "{shape}");
+        assert_eq!(elements.len(), expected.len() + 1, "{shape}");
+        for (element, expectation) in elements.iter().zip(expected) {
+            assert!(
+                match (&element.result, expectation) {
+                    (ElementResult::Placed { order_ids }, Placed(id)) => order_ids == &[id],
+                    (ElementResult::NotSent { error: Some(error) }, Refused) =>
+                        error.venue_code.as_deref() == Some("102014"),
+                    (ElementResult::Unknown { .. }, Unknown) => true,
+                    _ => false,
+                },
+                "{shape}: {element:?}"
+            );
+        }
         assert!(
-            match &elements[0].result {
-                ElementResult::Placed { order_ids } => placed && order_ids == &["50711"],
-                ElementResult::Unknown { .. } => !placed,
-                _ => false,
-            },
-            "{shape}: {:?}",
-            elements[0]
-        );
-        assert!(
-            match &elements[1].result {
-                ElementResult::NotSent { error: Some(error) } =>
-                    refused && error.venue_code.as_deref() == Some("102014"),
-                ElementResult::Unknown { .. } => !refused,
-                _ => false,
-            },
-            "{shape}: {:?}",
-            elements[1]
-        );
-        assert!(
-            matches!(elements[2].result, ElementResult::Unknown { .. }),
+            matches!(
+                elements.last().unwrap().result,
+                ElementResult::NotSent { error: None }
+            ),
             "{shape}"
         );
-        assert_eq!(writes(&h), ["batch-orders"], "{shape}");
     }
 }
 

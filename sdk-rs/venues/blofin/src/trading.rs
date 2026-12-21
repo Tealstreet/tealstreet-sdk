@@ -584,7 +584,7 @@ struct Cancel<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     algo_id: Option<&'a str>,
 }
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct ResultRow<'a> {
     #[serde(borrow, default, deserialize_with = "nullable_text")]
@@ -628,18 +628,29 @@ impl ResultRow<'_> {
 fn correlate_batch_rows<'r, 'a>(
     rows: &'r [ResultRow<'a>],
     receipts: &[OrderIdentityReceipt],
-) -> Vec<Option<&'r ResultRow<'a>>> {
+) -> (Vec<Option<&'r ResultRow<'a>>>, bool) {
     let mut by_client = HashMap::new();
-    for row in rows.iter().filter(|row| !row.client_order_id.is_empty()) {
+    for row in rows {
         by_client
             .entry(row.client_order_id.as_ref())
-            .and_modify(|matched| *matched = None)
+            .and_modify(|matched: &mut Option<&ResultRow<'_>>| {
+                if let Some(prior) = *matched {
+                    if prior.code == "0" && row.code == "0" && prior.order_id == row.order_id {
+                        if row.normal_dispatch_failed() {
+                            *matched = Some(row);
+                        }
+                    } else if prior != row {
+                        *matched = None;
+                    }
+                }
+            })
             .or_insert(Some(row));
     }
-    receipts
+    let matched = receipts
         .iter()
-        .map(|receipt| by_client.get(receipt.identity.as_str()).copied().flatten())
-        .collect()
+        .map(|receipt| by_client.remove(receipt.identity.as_str()).flatten())
+        .collect();
+    (matched, !by_client.is_empty())
 }
 
 impl ResultRow<'_> {
@@ -4459,10 +4470,10 @@ impl Blofin {
                 inst_id,
             } => {
                 let reply_rows_empty = rows.is_empty();
-                let rows: Vec<_> = if *family == 0 {
+                let (rows, surplus) = if *family == 0 {
                     correlate_batch_rows(&rows, &request.step.receipts)
                 } else {
-                    rows.iter().map(Some).collect()
+                    (rows.iter().map(Some).collect(), false)
                 };
                 // Legacy TS:2248-2256 checks normal row messages, :2304 only
                 // checks the TP/SL envelope, and :2045 checks trigger row codes/IDs.
@@ -4512,7 +4523,7 @@ impl Blofin {
                     .filter(|id| !seen.insert(*id))
                     .collect();
                 let mut error = None;
-                let mut unproven = false;
+                let mut unproven = surplus;
                 for row in rows.iter().copied() {
                     let Some(row) = row else {
                         unproven = true;
@@ -4606,12 +4617,13 @@ impl Blofin {
                     if accepted.is_empty() {
                         let _ = cx.http_write_unproven(context, message);
                     } else {
-                        // The incomplete acknowledgement keeps only the correlated, accepted IDs.
-                        let confirmed: Vec<_> =
-                            accepted.iter().map(|id| BatchItem::Accepted(id)).collect();
-                        debug_assert!(confirmed.len() < *count);
-                        let _ =
-                            cx.http_write_batch(context, codes, *count, &confirmed, message, None);
+                        let _ = cx.http_write_unproven_result(context, |evidence| {
+                            for id in &accepted {
+                                if !evidence.order_id(id) {
+                                    break;
+                                }
+                            }
+                        });
                     }
                 } else {
                     let message = error.clone().unwrap_or_default();
@@ -4639,7 +4651,7 @@ impl Blofin {
                 } else if *family == 1 && (any_accepted || unproven || maybe_live) {
                     job.put_back_carried(&request.step);
                 }
-                if !dispatch_failed {
+                if !dispatch_failed && (*family != 0 || !unproven) {
                     if *family == 1
                         && refused
                         && let Some(words) = error

@@ -224,6 +224,23 @@ fn a_stop_row_carries_its_client_order_id_from_rest_and_ws() {
     );
 }
 
+#[test]
+fn a_cancellation_frame_publishes_an_unlisted_whole_stop_with_its_venue_time() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let id = "91__stop_loss";
+    assert!(h.e.store().order(id).is_none());
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","size":null,"side":"sell","orderType":"conditional","slTriggerPrice":"55000","state":"canceled","updateTime":"1200"}]}"#);
+    let stop = h.e.store().order(id).expect("terminal frame is published");
+    assert_eq!(stop.status, safe_cex_engine::model::OrderStatus::Canceled);
+    assert_eq!(stop.kind, OrderType::StopLoss);
+    assert_eq!(stop.amount, 0.0);
+    assert_eq!(stop.last_update, 1200.0);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"92","size":"2","side":"sell","orderType":"conditional","slTriggerPrice":"55000","state":"canceled","updateTime":"1201"}]}"#);
+    assert!(h.e.store().order("92__stop_loss").is_none());
+}
+
 /// The reverse merge: a plain full leg would cancel the caller's stop and re-place its
 /// leg under a minted ID, so the caller's ID would vanish. A broker-prefixed ID still merges.
 #[test]
