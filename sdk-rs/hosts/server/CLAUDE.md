@@ -5,6 +5,12 @@ changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
 `cargo clippy -p safe-cex-exchange-server --all-targets` from `sdk-rs/`.
 
+## Token issuers
+
+The key that verified a token decides its user's namespace (`fs:` for Flowstack), never
+a claim, and `auth::is_flowstack_user` is the only test for it. Contract: `DESIGN.md`
+Authentication.
+
 ## Builder-fee exemption
 
 `builderFeeExempt` comes only from the verified proxy-token claim, per building session,
@@ -952,7 +958,9 @@ ship decision; `0` off), a delivered policy and no live holder. Contract and wha
 ownership record's `holds` map, which clients are to save from `auto-stop-owned` (TEAL-875; TEAL-918).
 Its decisions are the crate's; change policy in the crate (TS
 parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
-before the auto stop caller-id tag, TEAL-838 (client stand-down), TEAL-648 recording of resident
-stops, TEAL-871..875 and TEAL-898 (hold and uncertainty gaps) land; #4425, which delivers it, is
+before the auto stop caller-id tag on every venue (it is sent only where the adapter keeps it on
+a stop; TEAL-871 stays open for the rest), TEAL-648 recording of resident stops and clients saving
+`auto-stop-owned` (TEAL-918) land; the box's fences for TEAL-872..875 and TEAL-898 and the TEAL-838
+stand-down are in place. #4425, which delivers it, is
 gated on them. Until then the resident and a page can both act on one side (DESIGN lists what
 each fences).
