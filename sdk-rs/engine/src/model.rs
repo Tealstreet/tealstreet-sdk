@@ -34,6 +34,15 @@ impl OrderSide {
     }
 }
 
+/// A terminal stop execution and corroborating position close for an acknowledged group.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilledStopGroup {
+    pub group_id: String,
+    pub symbol: String,
+    pub side: OrderSide,
+}
+
 /// A candle interval: the TS `AnyTimeframe` spellings, parsed once where a
 /// command enters the engine. Venues map it to their own codes and reject
 /// what they cannot serve instead of substituting another interval.

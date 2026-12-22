@@ -861,6 +861,191 @@ fn owns_a_recorded_entrys_bracket_as_a_tagged_one_and_leaves_the_traders_alone()
     assert!(!(owns_stop.0)(&traders_stop));
 }
 
+// Rust only (TEAL-871, Codex r4 3): a resident remembers each of its stops by symbol and side as
+// well as id, so another symbol's or side's order sharing that id is not its own. The control is
+// the stop it placed, and the same id remembered without a scope, which stays account-wide.
+#[test]
+fn a_resident_owns_an_id_only_on_the_symbol_and_side_it_placed() {
+    let mut resident = state().resident();
+    resident.remember_own_auto_stop_on("auto-1", ACCOUNT, SYMBOL, PositionSide::Long, T0);
+    let own = untagged(stop("auto-1", 57_000.0));
+    assert!(resident.owns_auto_stop(&own, &[], ACCOUNT, T0), "control");
+    let other_symbol = Order {
+        symbol: "ETHUSDT".into(),
+        ..own.clone()
+    };
+    assert!(!resident.owns_auto_stop(&other_symbol, &[], ACCOUNT, T0));
+    let other_side = Order {
+        side: OrderSide::Buy,
+        ..own.clone()
+    };
+    assert!(!resident.owns_auto_stop(&other_side, &[], ACCOUNT, T0));
+    let mut unscoped = state().resident();
+    unscoped.remember_own_auto_stop("auto-1", ACCOUNT, T0);
+    assert!(
+        unscoped.owns_auto_stop(&other_symbol, &[], ACCOUNT, T0),
+        "control: a record without a scope is the account's"
+    );
+    let mut page = state();
+    page.remember_own_auto_stop_on("auto-1", ACCOUNT, SYMBOL, PositionSide::Long, T0);
+    assert!(
+        page.owns_auto_stop(&other_symbol, &[], ACCOUNT, T0),
+        "control: the page's ownership is unchanged"
+    );
+}
+
+// Rust only (#4464 CodeRabbit): on a venue whose ids repeat across symbols, two resident stops
+// sharing an id are two stops: the second never moves the first's scope away, so both stay its
+// own, and the id on a third symbol is still scoped elsewhere. The control is one stop.
+#[test]
+fn a_resident_owns_one_id_on_each_symbol_it_placed_it() {
+    let mut resident = state().resident();
+    let own = untagged(stop("77", 57_000.0));
+    let second = Order {
+        symbol: "ETHUSDT".into(),
+        ..own.clone()
+    };
+    let third = Order {
+        symbol: "SOLUSDT".into(),
+        ..own.clone()
+    };
+    resident.remember_own_auto_stop_on("77", ACCOUNT, SYMBOL, PositionSide::Long, T0);
+    assert!(
+        !resident.owns_auto_stop(&second, &[], ACCOUNT, T0),
+        "control: scoped to the first"
+    );
+    resident.remember_own_auto_stop_on("77", ACCOUNT, "ETHUSDT", PositionSide::Long, T0 + 1.0);
+    assert!(
+        resident.owns_auto_stop(&own, &[], ACCOUNT, T0 + 1.0),
+        "the first stays its own"
+    );
+    assert!(resident.owns_auto_stop(&second, &[], ACCOUNT, T0 + 1.0));
+    assert!(!resident.owns_auto_stop(&third, &[], ACCOUNT, T0 + 1.0));
+    assert_eq!(resident.scoped_own_stops(ACCOUNT).count(), 2);
+}
+
+// Rust only (#4464 review A3): an id scoped to another symbol drops only its ownership there, never
+// a disown: a tagged stop the trader took under a colliding id stays the trader's.
+#[test]
+fn a_resident_keeps_a_disown_on_an_id_scoped_elsewhere() {
+    let other_symbol = Order {
+        symbol: "ETHUSDT".into(),
+        ..stop("77", 3_000.0)
+    };
+    let mut resident = state().resident();
+    resident.remember_own_auto_stop_on("77", ACCOUNT, SYMBOL, PositionSide::Long, T0);
+    assert!(
+        resident.owns_auto_stop(&other_symbol, &[], ACCOUNT, T0),
+        "control: its tag still names it"
+    );
+    resident.disown_auto_stops(&["77".into()], ACCOUNT, T0 + 10.0);
+    assert!(!resident.owns_auto_stop(&other_symbol, &[], ACCOUNT, T0 + 10.0));
+}
+
+// Rust only (TEAL-871, Codex r4 4): a resident adopts no stop by its shape or price: neither an
+// older build's whole stop nor a HyroTrader Full row at a recorded leg's trigger. The controls are
+// the page's state, which adopts both as TS does.
+#[test]
+fn a_resident_adopts_no_stop_by_its_shape_or_price() {
+    for resident in [false, true] {
+        let fresh = || {
+            if resident {
+                state().resident()
+            } else {
+                state()
+            }
+        };
+        let mut state = fresh();
+        let orders = rcs(vec![untagged(stop("legacy", 57_000.0))]);
+        state.adopt_legacy_auto_stops(ACCOUNT, "mexc", &orders, true, T0);
+        assert_eq!(
+            state.owns_auto_stop(&orders[0], &orders, ACCOUNT, T0),
+            !resident,
+            "legacy, resident {resident}"
+        );
+        let mut state = fresh();
+        state.mark_auto_stop_ownership_fresh();
+        state.remember_own_auto_stop_leg(
+            ACCOUNT,
+            "hyrotrader",
+            SYMBOL,
+            PositionSide::Long,
+            57_000.0,
+            false,
+            T0,
+        );
+        let full_row = Order {
+            close: Some(true),
+            ..untagged(stop("row", 57_000.0))
+        };
+        assert_eq!(
+            state.owns_auto_stop(&full_row, &[], ACCOUNT, T0 + 1.0),
+            !resident,
+            "leg, resident {resident}"
+        );
+    }
+}
+
+// Rust only (TEAL-871, Codex r4 1): the resident's scoped stops read back with the time each was
+// remembered, for a rebuilt account's resident to take as its own; the page keeps none.
+#[test]
+fn a_residents_scoped_stops_read_back_for_its_successor() {
+    let mut resident = state().resident();
+    resident.remember_own_auto_stop_on("auto-1", ACCOUNT, SYMBOL, PositionSide::Long, T0);
+    resident.remember_own_auto_stop_on("other", "second", SYMBOL, PositionSide::Short, T0);
+    let kept: Vec<ScopedStop> = resident.scoped_own_stops(ACCOUNT).collect();
+    assert_eq!(
+        kept,
+        [ScopedStop {
+            id: "auto-1".into(),
+            symbol: SYMBOL.into(),
+            side: PositionSide::Long,
+            at: T0,
+        }]
+    );
+    let mut successor = state().resident();
+    let own = untagged(stop("auto-1", 57_000.0));
+    assert!(!successor.owns_auto_stop(&own, &[], ACCOUNT, T0), "control");
+    for stop in kept {
+        successor.remember_own_auto_stop_on(&stop.id, ACCOUNT, &stop.symbol, stop.side, stop.at);
+    }
+    assert!(successor.owns_auto_stop(&own, &[], ACCOUNT, T0));
+}
+
+// Rust only (#4464 review A6): a resident stop still resting keeps its scope however many ids the
+// resident remembers after it, as its account-wide record is kept fresh, so another symbol's order
+// sharing its id never becomes its own once the scoped map is full. The control is the same stop
+// before the map fills.
+#[test]
+fn a_resting_resident_stop_keeps_its_scope_past_the_cap() {
+    let mut resident = state().resident();
+    resident.remember_own_auto_stop_on("auto-1", ACCOUNT, SYMBOL, PositionSide::Long, T0);
+    let own = untagged(stop("auto-1", 57_000.0));
+    let elsewhere = Order {
+        symbol: "ETHUSDT".into(),
+        ..own.clone()
+    };
+    assert!(
+        !resident.owns_auto_stop(&elsewhere, &[], ACCOUNT, T0),
+        "control"
+    );
+    let resting = rcs(vec![own.clone()]);
+    for i in 0..MAX_RECORDED_PER_ACCOUNT {
+        let at = T0 + 1.0 + i as f64;
+        resident.remember_own_auto_stop_on(
+            &format!("n{i}"),
+            ACCOUNT,
+            SYMBOL,
+            PositionSide::Long,
+            at,
+        );
+        resident.keep_own_auto_stops_recorded(ACCOUNT, &resting, at);
+    }
+    let now = T0 + 1.0 + MAX_RECORDED_PER_ACCOUNT as f64;
+    assert!(resident.owns_auto_stop(&own, &resting, ACCOUNT, now));
+    assert!(!resident.owns_auto_stop(&elsewhere, &[], ACCOUNT, now));
+}
+
 /// TS `slotStop('bitunix', id, price)`: the trader's whole stop, as Bitunix lists it.
 fn bitunix_slot(id: &str, price: f64) -> Order {
     untagged(stop(id, price))
@@ -947,13 +1132,25 @@ fn orderly_owns_a_stop_under_an_own_entrys_group() {
 fn a_restored_hold_never_retakes_a_bitunix_stop_the_trader_took() {
     let mut state = state();
     state.disown_auto_stops(&["77".into()], ACCOUNT, T0 + 10.0);
-    state.remember_restored_auto_stop("77__9__sl", ACCOUNT, T0, T0 + 20.0);
+    state.remember_restored_auto_stop(
+        "77__9__sl",
+        ACCOUNT,
+        (SYMBOL, PositionSide::Long),
+        T0,
+        T0 + 20.0,
+    );
     let paired = Rc::new(bitunix_slot("77__9__sl", 58_000.0));
     assert!(!state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0));
     // the control: disowned before the hold, it is the resident's again
     let mut state = state_with(json!({}));
     state.disown_auto_stops(&["77".into()], ACCOUNT, T0 - 10.0);
-    state.remember_restored_auto_stop("77__9__sl", ACCOUNT, T0, T0 + 20.0);
+    state.remember_restored_auto_stop(
+        "77__9__sl",
+        ACCOUNT,
+        (SYMBOL, PositionSide::Long),
+        T0,
+        T0 + 20.0,
+    );
     assert!(state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0));
 }
 
