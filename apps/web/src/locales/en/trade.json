@@ -24,7 +24,7 @@
     "enforced-risk-runtime-auto-no-fit-distance": "Not sent. Even the smallest size of this order would put the stop closer than {{percent}}% from price.",
     "enforced-risk-runtime-below-minimum-distance": "Not sent. Sized down to keep the stop at least {{percent}}% from price, this order would be {{sentOpening}}, below the market's minimum of {{minimum}}.",
     "enforced-risk-runtime-ladder-below-minimum-distance": "Not sent. Sized down to keep the stop at least {{percent}}% from price, this ladder's smallest order would be {{smallest}}, below the market's minimum of {{minimum}}. Use fewer orders.",
-    "enforced-risk-auto-stop-loss-description": "Places and keeps the stop loss at your max loss on every trade, moving it as you add or cancel entries. Your own stops on those trades are replaced. Turning it off leaves the stop as an ordinary stop.",
+    "enforced-risk-auto-stop-loss-description": "Places and keeps the stop loss at your max loss on every trade, moving it as you add or cancel entries. Turning it off leaves the stop as an ordinary stop. Your own stops are kept and count toward the trade's risk. For a tighter stop, place your own stop loss.",
     "enforced-risk-auto-sl-badge": "Auto SL",
     "enforced-risk-auto-sl-own-stop": "Auto stop loss keeps this stop at your max loss. To use a tighter stop, place your own stop loss.",
     "enforced-risk-runtime-auto-own-stop": "Not changed. Auto stop loss keeps this stop at your max loss. To use a tighter stop, place your own stop loss.",
