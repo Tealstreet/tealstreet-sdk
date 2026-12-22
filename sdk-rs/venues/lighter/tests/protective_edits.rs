@@ -1412,6 +1412,59 @@ fn a_whole_position_tp_and_a_sized_tp_both_move_by_native_modify() {
         );
     }
 }
+/// TEALSTREET-NEXT-FC4: a whole-position take-profit-limit, as Lighter's own site sets, had no
+/// original, so its drag refused as an unsupported stop-limit. It keeps its limit and amount 0.
+#[test]
+fn a_whole_position_take_profit_limit_moves_by_native_modify_keeping_its_limit() {
+    let (mut e, feeds, _) = boot();
+    let mut row = original();
+    row["order_index"] = json!("50");
+    row["client_order_index"] = json!("124");
+    row["type"] = json!("take-profit-limit");
+    row["time_in_force"] = json!("immediate-or-cancel");
+    row["trigger_status"] = json!("mark-price");
+    row["trigger_price"] = json!("120");
+    row["price"] = json!("119");
+    row["initial_base_amount"] = json!("0");
+    row["remaining_base_amount"] = json!("0");
+    message(
+        &mut e,
+        feeds.private,
+        NOW,
+        &json!({"channel":"account_all_orders","orders":[row]}).to_string(),
+    );
+    drain_at(&mut e, &mut vec![], NOW);
+    e.handle(
+        NOW,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: "50".into(),
+            price: Some(119.),
+            amount: None,
+        }),
+    );
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+    let n = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("nextNonce") => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{:?}", failures(&out)));
+    reply_at(&mut e, NOW, &n, 200, r#"{"code":200,"nonce":10}"#);
+    let r = request(&mut e, NOW, "sendTx");
+    assert_eq!(new_type(&r), 17);
+    let wire = tx(&r);
+    assert_eq!(
+        (
+            wire["Index"].clone(),
+            wire["BaseAmount"].clone(),
+            wire["Price"].clone(),
+            wire["TriggerPrice"].clone()
+        ),
+        (json!(50), json!(0), json!(11_900), json!(11_900))
+    );
+}
 #[test]
 fn a_whole_position_tp_refuses_a_size_change_or_a_replacement_before_any_write() {
     for (status, amount, words) in [
