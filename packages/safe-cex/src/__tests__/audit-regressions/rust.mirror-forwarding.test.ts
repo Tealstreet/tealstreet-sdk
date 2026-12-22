@@ -128,6 +128,8 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   setActiveTickerSymbols: 'mirror',
   setOptionInterest: 'mirror',
   getOptionInterest: 'mirror',
+  setTickerInterest: 'mirror',
+  getTickerInterest: 'mirror',
   getAllSockets: 'mirror',
   getPublicSockets: 'mirror',
   getPrivateSockets: 'mirror',

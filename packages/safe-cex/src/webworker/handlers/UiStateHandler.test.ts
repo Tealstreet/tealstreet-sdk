@@ -123,16 +123,23 @@ describe('UiStateHandler', () => {
         expect(mockSetActiveTickerSymbols, 'option rows never enter the UI ticker set').not.toHaveBeenCalled();
       });
 
-      it('should merge activeSymbols with existing tracked symbols', () => {
+      it('replaces the tracked symbols, so one no longer on screen stops streaming (TEAL-943)', () => {
         mockGetActiveTickerSymbols.mockReturnValue(['BTCUSDT', 'SOLUSDT']);
-        const payload: StoreWorkerPayload = {
-          op: 'ui:state',
-          data: { activeSymbols: ['BTCUSDT', 'ETHUSDT'] },
-        };
+        handler.handle({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT', 'ETHUSDT'] } });
+        expect(mockSetActiveTickerSymbols).toHaveBeenCalledWith(['BTCUSDT', 'ETHUSDT']);
+      });
 
-        handler.handle(payload);
+      it('ignores an empty activeSymbols, which would stream every market', () => {
+        handler.handle({ op: 'ui:state', data: { activeSymbols: [] } });
+        expect(mockSetActiveTickerSymbols).not.toHaveBeenCalled();
+      });
 
-        expect(mockSetActiveTickerSymbols).toHaveBeenCalledWith(['BTCUSDT', 'SOLUSDT', 'ETHUSDT']);
+      it('forwards the ticker interest: a list, an empty list or all, and nothing else', () => {
+        const setTickerInterest = vi.fn();
+        (mockExchange as { setTickerInterest?: unknown }).setTickerInterest = setTickerInterest;
+        for (const tickerInterest of [['BTCUSDT', 7], [], 'all', 'every', undefined])
+          handler.handle({ op: 'ui:state', data: { tickerInterest } });
+        expect(setTickerInterest.mock.calls).toEqual([[['BTCUSDT']], [[]], ['all']]);
       });
 
       it('should not fetch if fetchLeverageOnMarginSymbolChange is false', () => {
