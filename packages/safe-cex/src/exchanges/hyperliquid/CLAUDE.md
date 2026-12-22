@@ -1117,7 +1117,9 @@ the standalone `spot` mode is unchanged. Every per-order decision reads
   coin balances valued by the TS `getSpotCollateralMarkPrice` ladder, written
   only when the valuation changes. Each coin's `total/used/free` publishes, in both
   account modes, at `balance.info.spotCollateralCurrencies`, keyed by venue token name
-  (`UBTC`), and is what sizes spot orders (TEAL-1013). Never publish it as
+  (`UBTC`), and is what sizes spot orders (TEAL-1013). `free` is `total - hold`, except USDC in
+  unified/portfolio mode: its total includes open perp PnL, so `free` is exactly token 0's
+  `tokenToAvailableAfterMaintenance`, and absent (unknown) when that is missing. Never publish it as
   `balance.currencies`: `getBalanceSlice` would size perps from the spot USDC row.
 - **Orders and fills**: spot rows from `frontendOpenOrders`/`orderUpdates` are
   kept. Cancels use the spot asset id (10000 + index). A spot fill emits a fill

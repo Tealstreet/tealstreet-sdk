@@ -344,7 +344,9 @@ pub struct Account {
     /// Merged spot holdings (coin, total, hold) from the last spot state.
     spot_holdings: Option<Vec<(String, f64, f64)>>,
     published_coins: Option<Vec<CoinBalance>>,
-    /// `spot_holdings` changed since its per-coin free amounts were last published.
+    /// Token 0's `tokenToAvailableAfterMaintenance` from that same state.
+    spot_usdc_available: Option<f64>,
+    /// `spot_holdings` or the account mode changed since its per-coin free amounts were last published.
     spot_free_due: bool,
     spot_fill_queue: VecDeque<u64>,
     notify_fills: HashSet<u64>,
@@ -1720,6 +1722,8 @@ impl Hyperliquid {
                     return;
                 }
                 self.account.mode = mode;
+                self.account.spot_free_due = true;
+                self.publish_spot_free(cx);
                 self.mode_ready(cx);
             }
             Request::Builder { .. } => {
@@ -2972,6 +2976,8 @@ impl Hyperliquid {
     }
     /// TS `balance.info.spotCollateralCurrencies`: what each coin holds and has free, by venue
     /// token name. Not `currencies`: perp sizing reads `currencies.USDC` as its margin.
+    /// Unified and portfolio USDC totals include open perp profit, so there its free is only ever
+    /// what the venue reports available, and is left out (unknown) when that is missing.
     fn publish_spot_free(&mut self, cx: &mut Cx<'_, Pending>) {
         if !self.account.spot_free_due || !cx.store.loaded().balance {
             return;
@@ -2983,7 +2989,8 @@ impl Hyperliquid {
         struct Coin {
             total: f64,
             used: f64,
-            free: f64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            free: Option<f64>,
             upnl: f64,
         }
         #[derive(Serialize)]
@@ -2991,18 +2998,29 @@ impl Hyperliquid {
         struct Info<'a> {
             spot_collateral_currencies: std::collections::BTreeMap<&'a str, Coin>,
         }
-        let spot_collateral_currencies = holdings
+        let mut spot_collateral_currencies: std::collections::BTreeMap<&str, Coin> = holdings
             .iter()
             .map(|(coin, total, hold)| {
                 let row = Coin {
                     total: *total,
                     used: *hold,
-                    free: (total - hold).max(0.0),
+                    free: Some((total - hold).max(0.0)),
                     upnl: 0.0,
                 };
                 (coin.as_str(), row)
             })
             .collect();
+        if self.account.mode != Mode::Standard {
+            spot_collateral_currencies
+                .entry("USDC")
+                .or_insert(Coin {
+                    total: 0.0,
+                    used: 0.0,
+                    free: None,
+                    upnl: 0.0,
+                })
+                .free = self.account.spot_usdc_available;
+        }
         cx.store.set_balance_info_json(
             serde_json::to_string(&Info {
                 spot_collateral_currencies,
@@ -3164,6 +3182,7 @@ impl Hyperliquid {
                     .map(|b| (b.coin.trim().to_owned(), b.total, b.hold))
                     .collect(),
             );
+            self.account.spot_usdc_available = available.filter(|free| free.is_finite());
             self.account.spot_free_due = true;
             self.publish_spot_free(cx);
             if self.account.mode == Mode::Standard {
