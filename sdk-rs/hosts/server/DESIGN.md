@@ -2140,6 +2140,32 @@ Retirement fences new legs and drops stale outcomes; already handed-off work
 remains uncertain. An aborted/abandoned nuke settles unknown on
 its captured output, never another owner's registration.
 
+Hosted typed EXEC uses the same 10-second dispatch deadline. It can still
+report the venue's reply to a request handed off before expiry while the
+initiating registration and token are valid. The outcome notice and correlated
+EXEC reply describe the known effects and any skipped steps. Partial order IDs
+are retained as reconciliation evidence. Break-even warns
+of missing protection if the old stops may have been removed and the new stop
+was unsent or unconfirmed. The initiating guard follows queued commands to
+the final native send, including sequential batches and nuke cleanup cancels.
+Direct HTTP and HOW recheck the guard when the send begins. Exchange replies
+can still settle released work, and reads that settle it are never fenced. The
+typed action receipt still reports admission separately.
+
+Unmanaged venue writes keep the same guard: `Venue::http_write_command` names the
+command behind each one, so a write queued behind a session refresh (Paradex's
+JWT) or later in the same job is refused as `notSent` once that command expires.
+Shared prerequisites such as the refresh itself name no command. A venue that
+adds an unmanaged write must name its owner there. A managed write refused after
+the engine's release claim, between that claim and the transport's own recheck,
+never reaches the venue but is reported as unconfirmed, because the claim has
+already recorded it as released.
+
+This deadline guard is separate from a resident write's send authority (TEAL-872):
+the authority is a revocable signing lease that only venues with fenced writes
+accept, while the deadline covers every venue. A command can carry either or both
+(`AccountHandle::command_guarded`).
+
 Typed action outcomes are `applied`, `refused` with a proven `notSent`, or
 `unknown`. Multi-leg failures and errors lacking no-dispatch proof are unknown.
 An engine `rejected` error (every released leg definitively refused by the venue)

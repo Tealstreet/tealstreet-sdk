@@ -3166,6 +3166,7 @@ fn hosted_budget_trade_refusal_keeps_typed_rate_limit() {
         s.e.legacy_http_budget_class(request.id, &request.url),
         safe_cex_engine::request_budget::RequestClass::OrderWrite
     );
+    assert_eq!(s.e.http_write_commands(request.id), [501]);
     s.e.legacy_http_budget_refused(s.now, request.id, "Allowance reached. Try again shortly.");
     assert!(s.done(501).is_err());
     assert_eq!(
