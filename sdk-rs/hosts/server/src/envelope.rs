@@ -114,6 +114,14 @@ pub struct InitPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub okx_broker_id: Option<String>,
+    /// The client's Crypto.com sub-broker code, untrusted like `okx_broker_id`: only a
+    /// valid `broker_id` reaches a Crypto.com engine.
+    #[serde(
+        default,
+        deserialize_with = "lenient_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cryptocom_broker_id: Option<String>,
     /// Diagnostics only; excluded from the init fingerprint.
     #[serde(skip_serializing)]
     pub verbose: Option<bool>,

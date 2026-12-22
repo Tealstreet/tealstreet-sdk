@@ -1855,16 +1855,21 @@ pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
             json!({"address": builder.address, "feeTenthsBps": builder.fee_tenths_bps as u32}),
         );
     }
-    // An affiliate's OKX sub-broker code, as the page's `extra.okxBrokerId`; anything
-    // that is not a valid OKX `tag` stays off the engine, which then sends the main code.
-    if let Some(code) = init
-        .okx_broker_id
-        .as_ref()
-        .filter(|code| valid_okx_broker_code(code))
-        && !public_only
-        && OKX_VENUES.contains(&init.exchange_name.as_str())
-    {
-        options.insert("extra".into(), json!({ "okxBrokerId": code }));
+    // An affiliate's sub-broker code, as the page's `extra`; anything that is not a valid
+    // code for that venue stays off the engine, which then sends Tealstreet's own code.
+    if !public_only {
+        let extra: serde_json::Map<String, Value> = BROKER_CODES
+            .iter()
+            .filter(|broker| broker.venues.contains(&init.exchange_name.as_str()))
+            .filter_map(|broker| {
+                (broker.code)(init)
+                    .filter(|code| (broker.valid)(code))
+                    .map(|code| (broker.extra_key.to_owned(), Value::from(code)))
+            })
+            .collect();
+        if !extra.is_empty() {
+            options.insert("extra".into(), Value::Object(extra));
+        }
     }
     // Lighter promotes a failing direct socket to read-only, never a routed one.
     if init.exchange_name.starts_with("lighter") && init.tealstreet_ws_route == Some(true) {
@@ -2052,6 +2057,38 @@ pub fn prepare(
 fn valid_okx_broker_code(code: &str) -> bool {
     (1..=16).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
+
+/// Crypto.com's `broker_id`: 1-32 ASCII alphanumerics or `_`, as the venue crate checks.
+fn valid_cryptocom_broker_code(code: &str) -> bool {
+    (1..=32).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// A per-account broker code an init may carry: the venues whose engine reads it, the
+/// `extra` key it reads it under, and that venue's format.
+struct BrokerCode {
+    venues: &'static [&'static str],
+    extra_key: &'static str,
+    code: fn(&InitPayload) -> Option<&str>,
+    valid: fn(&str) -> bool,
+}
+
+const BROKER_CODES: [BrokerCode; 2] = [
+    BrokerCode {
+        venues: &OKX_VENUES,
+        extra_key: "okxBrokerId",
+        code: |init| init.okx_broker_id.as_deref(),
+        valid: valid_okx_broker_code,
+    },
+    BrokerCode {
+        venues: &["cryptocom"],
+        extra_key: "cryptocomBrokerId",
+        code: |init| init.cryptocom_broker_id.as_deref(),
+        valid: valid_cryptocom_broker_code,
+    },
+];
 
 fn usable_builder(builder: &crate::envelope::HyperliquidBuilder) -> bool {
     let address = builder.address.as_bytes();
@@ -7675,6 +7712,84 @@ pub(crate) mod tests {
             differing_fields(&okx_init("okx", "").fingerprint(), &assigned.fingerprint()),
             ["extra"]
         );
+    }
+
+    const CRYPTOCOM_SUB_BROKER: &str = "TEAL_9IM7WW8Y";
+
+    #[test]
+    fn a_valid_cryptocom_sub_broker_code_reaches_the_cryptocom_engine_options() {
+        let init = okx_init(
+            "cryptocom",
+            &format!(r#","cryptocomBrokerId":"{CRYPTOCOM_SUB_BROKER}""#),
+        );
+        let native: safe_cex_venues::EngineOptions =
+            serde_json::from_value(engine_options(&init, false)).unwrap();
+        assert_eq!(
+            native
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.cryptocom_broker_id.as_deref()),
+            Some(CRYPTOCOM_SUB_BROKER)
+        );
+        let cosigned = prepare(&init, false, Some(SignerLink::new(8, Arc::new(|_| true))))
+            .unwrap()
+            .options;
+        let cosigned: Value = serde_json::from_str(&cosigned).unwrap();
+        assert_eq!(
+            cosigned["extra"],
+            json!({"cryptocomBrokerId": CRYPTOCOM_SUB_BROKER})
+        );
+        assert_eq!(
+            differing_fields(
+                &okx_init("cryptocom", "").fingerprint(),
+                &init.fingerprint()
+            ),
+            ["extra"]
+        );
+    }
+
+    #[test]
+    fn an_invalid_absent_or_off_venue_cryptocom_sub_broker_code_is_never_sent() {
+        let absent = okx_init("cryptocom", "");
+        for broker in [
+            "",
+            r#","cryptocomBrokerId":null"#,
+            r#","cryptocomBrokerId":"""#,
+            r#","cryptocomBrokerId":"TEAL-9IM7WW8Y""#,
+            r#","cryptocomBrokerId":"TEAL 9IM7WW8Y""#,
+            r#","cryptocomBrokerId":"TEALTEALTEALTEALTEALTEALTEALTEALT""#,
+            r#","cryptocomBrokerId":7"#,
+        ] {
+            let init = okx_init("cryptocom", broker);
+            assert!(
+                engine_options(&init, false).get("extra").is_none(),
+                "{broker}"
+            );
+            assert_eq!(init.fingerprint(), absent.fingerprint(), "{broker}");
+        }
+        let code = format!(r#","cryptocomBrokerId":"{CRYPTOCOM_SUB_BROKER}""#);
+        assert!(
+            engine_options(&okx_init("cryptocom", &code), true)
+                .get("extra")
+                .is_none()
+        );
+        // Each venue reads only its own code: OKX ignores Crypto.com's and the reverse.
+        for (venue, broker) in [
+            ("okx", code.clone()),
+            ("bybit", code.clone()),
+            ("cryptocom", format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#)),
+        ] {
+            let init = okx_init(venue, &broker);
+            assert!(
+                engine_options(&init, false).get("extra").is_none(),
+                "{venue}"
+            );
+            assert_eq!(
+                init.fingerprint(),
+                okx_init(venue, "").fingerprint(),
+                "{venue}"
+            );
+        }
     }
 
     #[test]
