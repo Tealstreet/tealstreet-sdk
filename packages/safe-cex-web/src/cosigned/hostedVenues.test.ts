@@ -1,18 +1,30 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 
-import { hostedOkxBrokerId, OKX_BROKER_VENUES } from './hostedInitFields';
+import { hostedOkxBrokerId } from './hostedInitFields';
 import { refusesCosignedInit } from './hostedVenues';
 
-it.each(['paradex', 'derive', 'okxspot', 'okxdemospot'])('refuses %s until a live hosted test passes', (name) => {
-  expect(refusesCosignedInit(name)).toBe(true);
+// Every venue here has remote signing on, so only the live-test hold can refuse one.
+vi.mock('@tealstreet/safe-cex/src/exchanges/rust/construction-rules.json', () => {
+  const names = ['bybit', 'paradex', 'derive', 'okxspot', 'okxdemospot'];
+  return { default: { venues: Object.fromEntries(names.map((name) => [name, { remoteSigning: { enabled: true } }])) } };
 });
 
-it('runs a venue whose signing is proven and refuses an unknown one', () => {
+it.each(['paradex', 'derive', 'okxspot', 'okxdemospot'])(
+  'refuses %s until a live hosted test passes, even with remote signing on',
+  (name) => {
+    expect(refusesCosignedInit(name)).toBe(true);
+  },
+);
+
+it('runs a venue with remote signing and refuses one without it', () => {
   expect(refusesCosignedInit('bybit')).toBe(false);
   expect(refusesCosignedInit('not-a-venue')).toBe(true);
 });
 
 it('attributes the OKX cash aliases like every other OKX venue', () => {
-  expect(OKX_BROKER_VENUES.has('okxspot') && OKX_BROKER_VENUES.has('okxdemospot')).toBe(true);
-  expect(hostedOkxBrokerId('bybit', { extra: { okxBrokerId: 'abc123' } })).toBeUndefined();
+  const options = { extra: { okxBrokerId: 'abc123' } };
+  expect(hostedOkxBrokerId('okx', options)).toBe('abc123');
+  expect(hostedOkxBrokerId('okxspot', options)).toBe('abc123');
+  expect(hostedOkxBrokerId('okxdemospot', options)).toBe('abc123');
+  expect(hostedOkxBrokerId('bybit', options)).toBeUndefined();
 });
