@@ -439,6 +439,77 @@ fn place_split(port: &Rc<FakePort>) {
     });
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_phemex_split_refusal_is_kept_while_the_other_cancel_is_pending() {
+    local(async {
+        for shutdown in [false, true] {
+            let port = FakePort::new("phemex");
+            port.accept_placements();
+            place_split(&port);
+            let weak = Rc::downgrade(&port);
+            let mut original = std::mem::replace(
+                &mut *port.responder.borrow_mut(),
+                Box::new(|_| Ok("[]".into())),
+            );
+            let mut attempted = std::collections::HashSet::new();
+            *port.responder.borrow_mut() = Box::new(move |command| {
+                let id = match command {
+                    Command::CancelOrders { ids, .. } => &ids[0],
+                    Command::CancelOrdersWithSymbols { orders, .. } => &orders[0].id,
+                    _ => return original(command),
+                };
+                if !attempted.insert(id.clone()) {
+                    return original(command);
+                }
+                // The listed leg answers immediately. The lost leg holds its reply.
+                weak.upgrade().unwrap().cancel_answer_ms.set(5_000);
+                Err(VenueError::new("Phemex trading is busy")
+                    .kind(ErrorKind::RateLimited)
+                    .outcome(Outcome::NotSent)
+                    .cause_code(ErrorCause::PhemexTradingCapacity))
+            });
+            let (factory, cx) = start(&port, BUY_ONE);
+            let id = factory.book().active_chasers()[0].id.clone();
+            settle(1100).await;
+            port.store
+                .borrow_mut()
+                .orders
+                .retain(|order| order.id != "o2");
+            port.set_ticker(101.0, 101.5);
+            settle(100).await;
+            assert_eq!(port.cancels(), ["o1", "o2"]);
+            assert!(factory.book().progress(&id).unwrap().order_may_be_open);
+            assert!(warnings(&port).iter().any(|warning| warning.contains("o1")
+                && warning.contains("Cancel it from your open orders")));
+
+            let teardown = if shutdown {
+                let book = factory.book().clone();
+                Some(tokio::task::spawn_local(async move {
+                    book.shutdown("Account stopped").await
+                }))
+            } else {
+                stop(&factory, &cx);
+                None
+            };
+            settle(100).await;
+            assert_eq!(port.cancels(), ["o1", "o2"], "shutdown={shutdown}");
+            settle(10_000).await;
+            if let Some(teardown) = teardown {
+                teardown.await.unwrap();
+            }
+            assert_eq!(port.cancels(), ["o1", "o2"], "shutdown={shutdown}");
+            assert_eq!(port.placements().len(), 1);
+            assert_eq!(completions(&port), 1);
+            assert!(factory.book().progress(&id).unwrap().order_may_be_open);
+            for order in ["o1", "o2"] {
+                assert!(warnings(&port).iter().any(|warning| warning.contains(order)
+                    && warning.contains("Cancel it from your open orders")));
+            }
+        }
+    })
+    .await;
+}
+
 /// The requote cancels the lost part on its own, by id on OKX. Its refusal stops the
 /// chase before any replacement, while the listed part's cancel stands.
 #[tokio::test(start_paused = true)]
