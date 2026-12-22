@@ -1302,6 +1302,83 @@ fn arriving_by_id_never_owns_a_stop_at_the_sent_price() {
     assert!(amended.is_empty(), "{amended:?}");
 }
 
+fn writes(world: &World) -> Vec<&'static str> {
+    world
+        .sent
+        .iter()
+        .map(|action| match action {
+            Action::PlaceStop { .. } => "place",
+            Action::Cancel { .. } => "cancel",
+            Action::Amend { .. } => "amend",
+        })
+        .collect()
+}
+
+// TEAL-898 4: a host that may never leave two stops live (the DELEGATED resident) reprices on a
+// place-then-cancel venue by cancelling first, and places only once that cancel is answered and
+// the old stop is gone from the store. A refused or unknown cancel places nothing. The control
+// is TS's order: the new stop first, then the old one cancelled.
+#[test]
+fn cancelling_first_never_places_beside_the_stop_it_reprices() {
+    for exchange in ["hyperliquid", "bitrue"] {
+        let world_with = |maintainer: MaintainerState| {
+            let mut world = World::new();
+            world.exchange = exchange.into();
+            world.maintainer = maintainer;
+            world.set_orders(vec![if exchange == "bitrue" {
+                sized("a", 1.0, 57_000.0)
+            } else {
+                stop("a", 57_000.0)
+            }]);
+            world
+        };
+        let mut control = world_with(MaintainerState::default());
+        control.pass();
+        assert_eq!(
+            writes(&control),
+            ["place", "cancel"],
+            "control on {exchange}"
+        );
+
+        let mut world = world_with(MaintainerState::arriving_by_id().cancelling_first());
+        world.pass();
+        assert_eq!(writes(&world), ["cancel"], "{exchange}");
+        assert_eq!(world.cancelled(), ["a"]);
+        // still shown after its cancel was answered: nothing more until the store drops it
+        world.advance(WHOLE_PENDING_MS + 1.0);
+        world.pass();
+        assert_eq!(
+            writes(&world),
+            ["cancel"],
+            "{exchange}: waits for the store"
+        );
+        world.set_orders(Vec::new());
+        world.advance(WHOLE_PENDING_MS + 1.0);
+        world.pass();
+        assert_eq!(writes(&world), ["cancel", "place"], "{exchange}");
+        assert_eq!(world.placed()[0].0, 58_000.0);
+
+        for answer in [false, true] {
+            let mut refused = world_with(MaintainerState::arriving_by_id().cancelling_first());
+            refused.venue = Box::new(move |action, orders| match action {
+                Action::Cancel { .. } => SendResult::Failed {
+                    message: "cancel failed".into(),
+                    may_have_taken_effect: answer,
+                    venue_code: None,
+                },
+                other => ok_venue(other, orders),
+            });
+            refused.pass();
+            assert_eq!(writes(&refused), ["cancel"], "{exchange} unknown={answer}");
+            assert!(
+                refused.warnings()[0].text.contains("current stop is kept"),
+                "{:?}",
+                refused.warnings()
+            );
+        }
+    }
+}
+
 // TS: "protects the side by itself when none comes" (TEAL-939): only its take profit was cancelled,
 // so Bitunix may place the trader's stop again; nothing of ours goes into that gap for 5 s
 #[test]
@@ -1376,7 +1453,12 @@ fn orderly_slot_stop(id: &str, group: &str, price: f64) -> Order {
 
 /// Auto SL places its whole stop on Orderly and sees it rest under group `g1`.
 fn orderly_with_own_stop() -> World {
+    orderly_with_own_stop_in(state())
+}
+
+fn orderly_with_own_stop_in(state: AutoStopState) -> World {
     let mut world = World::new();
+    world.state = state;
     world.exchange = "woofi".into();
     world.state.mark_auto_stop_ownership_fresh();
     world.set_orders(Vec::new());
@@ -1440,4 +1522,26 @@ fn orderly_takes_no_rebuilt_stop_at_another_price_or_side() {
         ACCOUNT,
         world.now
     ));
+}
+
+// TEAL-871 keeps the resident from adopting any stop by price, so the stop Orderly rebuilds under a
+// new id reads as the trader's there: the resident neither places a second stop nor moves it.
+#[test]
+fn orderly_resident_stands_aside_on_its_rebuilt_stop() {
+    let mut world = orderly_with_own_stop_in(state().resident());
+    let rebuilt = orderly_slot_stop("rebuilt", "g2", 58_000.0);
+    world.set_orders(vec![rebuilt.clone()]);
+    world.pricing.price.set(58_500.0);
+    world.advance(31_000.0);
+    world.pass();
+    assert!(
+        world.sent.is_empty(),
+        "the resident stands aside: {:?}",
+        world.sent
+    );
+    assert!(
+        !world
+            .state
+            .owns_auto_stop(&rebuilt, &world.orders, ACCOUNT, world.now)
+    );
 }

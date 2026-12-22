@@ -976,6 +976,9 @@ jobs:
         run: |
           corepack yarn ${{ matrix.private_script }}
           corepack yarn -s rust:gate:record --venue ${{ matrix.venue }} --tape sdk-rs/harness/tapes/${{ matrix.venue }}-private.jsonl --books ''
+      - name: Grid proof runner (scripted venue only)
+        if: matrix.venue == 'hyperliquid'
+        run: corepack yarn rust:test-grid-proof
       - name: Hyperliquid spot-enabled account and trading (correctness)
         if: matrix.venue == 'hyperliquid'
         run: |
@@ -1480,6 +1483,9 @@ jobs:
         run: |
           corepack yarn ${{ matrix.private_script }}
           corepack yarn -s rust:gate:record --venue ${{ matrix.venue }} --tape sdk-rs/harness/tapes/${{ matrix.venue }}-private.jsonl --runs "$PRIVATE_REPLAY_RUNS" --books ''
+      - name: Grid proof runner (scripted venue only)
+        if: matrix.venue == 'hyperliquid'
+        run: corepack yarn rust:test-grid-proof
       - name: Hyperliquid spot-enabled account and trading (correctness)
         if: matrix.venue == 'hyperliquid'
         run: |

@@ -36,6 +36,8 @@ struct Probe {
     preparation_failures: Vec<(Error, Option<crate::Outcome>)>,
     grants: Vec<bool>,
     reconciles: usize,
+    /// Commands dispatched to the venue, each issuing its own context there.
+    issued: Vec<(CommandId, bool)>,
 }
 
 impl Default for Probe {
@@ -59,11 +61,15 @@ impl Default for Probe {
             preparation_failures: vec![],
             grants: vec![],
             reconciles: 0,
+            issued: vec![],
         }
     }
 }
 
 impl Venue for Probe {
+    fn fences_command_writes() -> bool {
+        true
+    }
     type Pending = Pending;
     fn capture_http_reconciliation(
         &self,
@@ -195,7 +201,22 @@ impl Venue for Probe {
     fn on_timer(&mut self, _: &mut Cx<'_, Pending>, _: TimerId) {
         panic!("engine timer leaked to venue");
     }
-    fn on_command(&mut self, _: &mut Cx<'_, Pending>, _: Command) {}
+    fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+        let Some(id) = command.completion_id() else {
+            return;
+        };
+        let issued = cx
+            .http_context(Scope::Command(id), policy(Operation::Mutation))
+            .ok()
+            .is_some_and(|context| {
+                cx.io
+                    .core
+                    .request_contexts
+                    .authorize(context.owner())
+                    .is_ok()
+            });
+        self.issued.push((id, issued));
+    }
     fn reconcile_uncertain(&mut self, _: &mut Cx<'_, Pending>, _: Option<&[String]>) {
         self.reconciles += 1;
     }
@@ -1243,6 +1264,250 @@ fn a_parked_command_keeps_completion_authority_past_its_deadline() {
     );
     engine.handle(parked.deadline() + 1., Event::TimerFired { timer });
     assert_eq!(engine.venue.completions, [Ok(())]);
+}
+
+/// TEAL-872 (Codex r1 5, 6; Claude r4 1): a host authority binds to the command entry its
+/// command creates. A command still live cannot be given another, retiring an expired entry
+/// never takes the next command's with it, and a bound entry past its deadline is not retired by
+/// a fresh command (its authority is still the host's) but goes with its own completion.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_command_authority_binds_to_its_own_entry() {
+    use crate::test_support::Revocable;
+    let mut engine = engine();
+    let old = owner(&mut engine, Scope::Command(7), 1_000, 1.);
+    assert!(
+        !engine.set_command_authority(1., 7, Revocable::default().authority()),
+        "a live command is not given another's"
+    );
+    assert!(!engine.has_command_authority(7));
+    let late = old.deadline() + 1.;
+    assert!(engine.set_command_authority(late, 7, Revocable::default().authority()));
+    assert!(
+        engine
+            .io
+            .core
+            .request_contexts
+            .prepare_command_entry(7, late)
+    );
+    assert!(
+        engine.has_command_authority(7),
+        "retiring the expired entry keeps the next command's"
+    );
+
+    let mut engine = self::engine();
+    assert!(engine.set_command_authority(1., 8, Revocable::default().authority()));
+    let bound = owner(&mut engine, Scope::Command(8), 1_000, 1.);
+    let late = bound.deadline() + 1.;
+    assert!(
+        !engine
+            .io
+            .core
+            .request_contexts
+            .prepare_command_entry(8, late),
+        "a fresh command never retires a bound entry"
+    );
+    assert!(engine.has_command_authority(8));
+    with(&mut engine, late, |cx| cx.done(8, "null".into()));
+    assert!(
+        !engine.has_command_authority(8),
+        "a completed entry's authority goes with it"
+    );
+}
+
+/// TEAL-872 (Claude r2 2, #4426): pruning a command's expired entry keeps its authority, and the
+/// command's next entry rebinds it: revoked, that entry's send is refused; still held, it is
+/// authorized, never refused for the pruned generation.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_pruned_commands_next_entry_keeps_its_authority() {
+    use crate::test_support::Revocable;
+    for revoked in [true, false] {
+        let mut engine = engine();
+        let host = Revocable::default();
+        assert!(engine.set_command_authority(1., 7, host.authority()));
+        let first = owner(&mut engine, Scope::Command(7), 1_000, 1.);
+        let late = first.deadline() + 1.;
+        engine.io.core.request_contexts.prune(late);
+        assert!(
+            engine.has_command_authority(7),
+            "the host command is still pending"
+        );
+        if revoked {
+            assert!(host.revoke());
+        }
+        let next = owner(&mut engine, Scope::Command(7), 1_000, late);
+        assert_ne!(next.owner(), first.owner(), "a fresh generation");
+        let authorized = engine.io.core.request_contexts.authorize(next.owner());
+        if revoked {
+            assert!(
+                matches!(authorized, Err(Error::Revoked)),
+                "{:?}",
+                authorized.map(|_| ())
+            );
+        } else {
+            assert!(authorized.is_ok(), "{:?}", authorized.map(|_| ()));
+        }
+    }
+}
+
+/// TEAL-872 (Codex r3 2, #4426): another command's retirement never takes a pruned command's
+/// authority with it. Bind 7, prune its entry, revoke it, complete an unrelated 8: 7's next
+/// context is still refused.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn another_commands_retirement_keeps_a_pruned_commands_authority() {
+    use crate::test_support::Revocable;
+    let mut engine = engine();
+    let host = Revocable::default();
+    assert!(engine.set_command_authority(1., 7, host.authority()));
+    let first = owner(&mut engine, Scope::Command(7), 1_000, 1.);
+    let late = first.deadline() + 1.;
+    engine.io.core.request_contexts.prune(late);
+    assert!(host.revoke());
+    owner(&mut engine, Scope::Command(8), 1_000, late);
+    with(&mut engine, late, |cx| cx.done(8, "null".into()));
+    assert!(engine.has_command_authority(7));
+    let next = owner(&mut engine, Scope::Command(7), 1_000, late);
+    let authorized = engine.io.core.request_contexts.authorize(next.owner());
+    assert!(
+        matches!(authorized, Err(Error::Revoked)),
+        "{:?}",
+        authorized.map(|_| ())
+    );
+}
+
+/// TEAL-872 (Codex r3 3, Claude r4 1, #4426): a fresh command reusing the id of a command whose
+/// authority is bound is refused, whether that entry was pruned or is still there past its
+/// deadline, so it never takes the authority over nor retires it; once the host clears it, the
+/// id is free.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_fresh_command_never_takes_a_pruned_commands_authority() {
+    use crate::test_support::Revocable;
+    for pruned in [true, false] {
+        let mut engine = engine();
+        assert!(engine.set_command_authority(1., 7, Revocable::default().authority()));
+        let first = owner(&mut engine, Scope::Command(7), 1_000, 1.);
+        let late = first.deadline() + 1.;
+        if pruned {
+            engine.io.core.request_contexts.prune(late);
+        }
+        assert!(
+            !engine
+                .io
+                .core
+                .request_contexts
+                .prepare_command_entry(7, late),
+            "pruned={pruned}"
+        );
+        assert!(engine.has_command_authority(7), "pruned={pruned}: kept");
+        engine.clear_command_authority(7);
+        assert!(
+            engine
+                .io
+                .core
+                .request_contexts
+                .prepare_command_entry(7, late),
+            "control, pruned={pruned}: the host cleared it"
+        );
+    }
+}
+
+/// TEAL-872 (Codex r4 2, Claude r4 1, #4426): a fresh command reusing the id of a command whose
+/// authority is bound (its entry pruned, or still there past its deadline) is refused at
+/// receipt, before the venue issues any context of its own for it. The host's command keeps
+/// its fence: revoked, its next context is refused (its own continuation keeps the authority:
+/// `a_pruned_commands_next_entry_keeps_its_authority`). Once the host clears the binding, the
+/// id dispatches.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_fresh_command_on_a_pruned_id_is_refused_before_dispatch() {
+    use crate::test_support::Revocable;
+    let fresh = || {
+        Event::Command(Command::SetLeverage {
+            command: 7,
+            symbol: "BTC-USDT".into(),
+            leverage: 5.,
+            side: None,
+        })
+    };
+    for pruned in [true, false] {
+        let mut engine = engine();
+        let host = Revocable::default();
+        assert!(engine.set_command_authority(1., 7, host.authority()));
+        let first = owner(&mut engine, Scope::Command(7), 1_000, 1.);
+        let late = first.deadline() + 1.;
+        if pruned {
+            engine.io.core.request_contexts.prune(late);
+        }
+        engine.handle(late, fresh());
+        assert!(
+            engine.venue().issued.is_empty(),
+            "pruned={pruned}: never dispatched"
+        );
+        assert!(
+            engine.drain_actions().any(|action| matches!(&action,
+                Action::Notice(Notice::Event(event)) if event.code == crate::log::code::COMMAND_DUPLICATE)),
+            "pruned={pruned}: refused as the pending command's duplicate"
+        );
+        assert!(host.revoke());
+        let next = owner(&mut engine, Scope::Command(7), 1_000, late);
+        let authorized = engine.io.core.request_contexts.authorize(next.owner());
+        assert!(
+            matches!(authorized, Err(Error::Revoked)),
+            "pruned={pruned}: the host's command keeps its fence: {:?}",
+            authorized.map(|_| ())
+        );
+        engine.clear_command_authority(7);
+        with(&mut engine, late, |cx| cx.done(7, "null".into()));
+        engine.handle(late + 2_000., fresh());
+        assert_eq!(
+            engine.venue().issued,
+            [(7, true)],
+            "control, pruned={pruned}: the host cleared it"
+        );
+    }
+}
+
+/// A venue keeping the default: one of its command writes may be unmanaged.
+struct Unfenced;
+
+impl Venue for Unfenced {
+    type Pending = ();
+    fn start(&mut self, _: &mut Cx<'_, ()>) {}
+    fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+    fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+    fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+    fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+    fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+    fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: crate::TimerId) {}
+    fn on_command(&mut self, _: &mut Cx<'_, ()>, _: crate::Command) {}
+    fn book(&self, _: &str) -> Option<&crate::book::Book> {
+        None
+    }
+    fn books(&self) -> Box<dyn Iterator<Item = (&str, &crate::book::Book)> + '_> {
+        Box::new(std::iter::empty())
+    }
+}
+
+/// TEAL-872 (Claude r2 1, #4426): a host cannot fence a venue with unmanaged command writes, so
+/// it is never given an authority there and refuses the command `notSent` instead.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_unfenced_venue_takes_no_command_authority() {
+    use crate::test_support::Revocable;
+    let mut unfenced = crate::test_support::seeded_engine(Unfenced);
+    assert!(!unfenced.set_command_authority(1., 7, Revocable::default().authority()));
+    assert!(!unfenced.has_command_authority(7));
+    let mut fenced = engine();
+    assert!(
+        fenced.set_command_authority(1., 7, Revocable::default().authority()),
+        "control: a fenced venue takes it"
+    );
+    // Claude r4 2: the engine reads the declaration once, for its unguarded write paths
+    assert!(!unfenced.io.core.fences_command_writes);
+    assert!(fenced.io.core.fences_command_writes);
 }
 
 #[test]
