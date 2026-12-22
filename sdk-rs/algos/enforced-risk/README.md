@@ -140,6 +140,19 @@ floor lies past the liquidation buffer, answers `liquidation` and is not sized
 down. An add too large for its max loss at the floor is a `noFit` first and is
 capped as usual.
 
+### A resting entry's max loss
+
+While only entries rest on a side, their own stops keep the max loss the entry was placed at; a balance
+move never amends them (TEAL-633). The rule and its cases are the web's (NX `apps/web/src/order/CLAUDE.md`):
+a side not proven flat freezes too without touching an open trade's record, a percentage max loss is read
+without the walk when the walk cannot price the entries, and an opening in the book's `extra_entries` counts
+as an entry until its row shows. `host/flat_side_tests.rs` holds the cases; the web parity never moves the
+balance or drops `positionsComplete`, so it does not.
+
+One bound differs. The web waits 15 s for an out-of-date order list and starts that wait over when the
+private socket reconnects; `begin_account_round` sees no socket health, so it waits 15 s from the first
+round that saw the list stale.
+
 ### Auto SL resize amounts
 
 `host::maintainer::placement_amount_of` converts a sized stop's native target back to the amount

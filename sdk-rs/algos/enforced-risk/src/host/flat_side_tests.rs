@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use super::fixtures::*;
 use super::maintainer::{
-    Action, CorePricing, MaintainerState, PassContext, PassStep, SendResult, SidePass, StoreView,
-    plan_side,
+    Action, CorePricing, MaintainerState, ORDERS_WAIT_MS, PassContext, PassStep, SendResult,
+    SidePass, StoreView, opening_on_its_way, plan_side,
 };
 use super::state::{AutoStopState, AutoStopTradeState, HostPosition};
 use crate::attached_legs::fold_attached_legs;
@@ -115,6 +115,7 @@ impl Scene {
     }
 
     fn begin_round(&mut self) -> Vec<String> {
+        let book = self.book();
         self.maintainer.begin_account_round(
             &mut self.state,
             ACCOUNT,
@@ -124,6 +125,8 @@ impl Scene {
             self.positions_loaded,
             self.positions_complete,
             self.orders_loaded,
+            self.orders_stale,
+            &|symbol, side| symbol == SYMBOL && opening_on_its_way(&book, side),
             self.now,
         )
     }
@@ -332,6 +335,44 @@ fn the_next_trade_is_priced_from_the_balance_at_its_first_entry() {
         let moves = scene.round();
         assert_eq!(moves.len(), 1);
         assert!(moves[0] > at_ten_k, "1% of 5,000 is a nearer stop");
+    }
+}
+
+// The web round's `ordersRead`: a stale list may miss the entry, so it proves none gone for 15 s
+#[test]
+fn a_stale_order_list_drops_a_resting_record_only_after_the_wait() {
+    for positions_complete in [true, false] {
+        let mut scene = Scene::new();
+        scene.positions_complete = positions_complete;
+        scene.round();
+        scene.orders.clear();
+        scene.orders_stale = true;
+        scene.begin_round();
+        scene.now += ORDERS_WAIT_MS - 1.0;
+        scene.begin_round();
+        assert_eq!(scene.frozen(true), Some(100.0));
+        scene.now += 1.0;
+        scene.begin_round();
+        assert_eq!(scene.frozen(true), None);
+    }
+}
+
+// `planSide`'s `ordersRead`: only a loaded, current list with no entry ends a resting record
+#[test]
+fn a_pass_drops_an_unproven_sides_resting_record_only_on_a_read_order_list() {
+    for (loaded, stale, kept) in [
+        (false, false, true),
+        (true, true, true),
+        (true, false, false),
+    ] {
+        let mut scene = Scene::new();
+        scene.positions_complete = false;
+        scene.round();
+        scene.orders.clear();
+        (scene.orders_loaded, scene.orders_stale) = (loaded, stale);
+        let mut pass = SidePass::new(ACCOUNT, SYMBOL, PositionSide::Long, K, M);
+        scene.step(|ctx| pass.begin(ctx));
+        assert_eq!(scene.frozen(true).is_some(), kept, "{loaded} {stale}");
     }
 }
 
