@@ -77,8 +77,10 @@ openings down instead of refusing them. TEAL-835 then owns:
   a label to the envelope's `accountDigest`; it takes the box's labels under the envelope's owner
   only, as it takes the box's bearer.
 - Bounds: 1–32 labels of 1–256 UTF-16 units each, a symbol of 1–128, a finite positive price.
-  These are the existing route's bounds as zod counts them (UTF-16 units), which also keeps within
-  the table's character checks. Past them the box refuses rather than ask for a subset.
+  These are the existing route's bounds as zod counts them (UTF-16 units). The box checks them in
+  characters (Rust host code carries no UTF-16 emulation), so a label with astral characters can
+  pass the box and be refused by the route; either way the opening is refused, never asked for a
+  subset.
 
 The box waits at most 5 s (the web host's fold timeout), never past the envelope's `expiresAtMs`
 or the intent's 10 s life, whichever ends first.

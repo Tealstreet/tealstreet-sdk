@@ -4144,7 +4144,7 @@ dependencies = [
  "safe-cex-exchange-server",
  "safe-cex-exec",
  "safe-cex-native",
- "safe-cex-num",
+ "safe-cex-position-math",
  "safe-cex-remote-signer",
  "safe-cex-store-frames",
  "safe-cex-symbols",

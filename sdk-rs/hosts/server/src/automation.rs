@@ -864,15 +864,14 @@ impl<'a> Sizing<'a> {
             raw
         } else {
             let precision = self.market.precision.amount;
-            safe_cex_num::adjust(raw, if precision > 0.0 { precision } else { 1e-8 })
+            safe_cex_engine::num::adjust(raw, if precision > 0.0 { precision } else { 1e-8 })
         }
     }
 
     /// `prepareCliAmendPrice`: tick-rounded, finite and positive, at or above the minimum.
     fn round_price(&self, price: f64) -> Result<f64, Reason> {
         let tick = self.market.precision.price;
-        let rounded =
-            safe_cex_num::round_to_nearest_multiple(price, if tick > 0.0 { tick } else { 1e-8 });
+        let rounded = round_to_nearest_multiple(price, if tick > 0.0 { tick } else { 1e-8 });
         if !rounded.is_finite()
             || rounded <= 0.0
             || self
@@ -911,7 +910,9 @@ impl<'a> Sizing<'a> {
                 let base = self.anchor(anchor)?;
                 match offset {
                     None => base,
-                    Some(Offset::Amount { amount }) => safe_cex_num::add(base, amount),
+                    Some(Offset::Amount { amount }) => {
+                        safe_cex_engine::num::decimal_subtract(base, -amount)
+                    }
                     Some(Offset::Percent { percent }) => base + base * percent / 100.0,
                 }
             }
@@ -938,13 +939,13 @@ impl<'a> Sizing<'a> {
     }
 
     fn native_position(&self, position: &Position) -> Result<f64, Reason> {
-        let native = safe_cex_num::native_position_size(
-            &safe_cex_num::NativeSizeInputs {
+        let native = safe_cex_position_math::native_position_size(
+            &safe_cex_position_math::NativeSizeInputs {
                 contracts: Some(position.contracts),
                 notional: Some(position.notional),
                 contracts_native: None,
             },
-            &safe_cex_num::NativeSizeMarket {
+            &safe_cex_position_math::NativeSizeMarket {
                 contract_size: self.market.contract_size,
                 is_inverse: self.market.is_inverse,
             },
@@ -1005,7 +1006,7 @@ impl<'a> Sizing<'a> {
                             if percent == 100.0 {
                                 full
                             } else {
-                                safe_cex_num::round_to_nearest_multiple_down(
+                                round_to_nearest_multiple_down(
                                     full * (percent / 100.0),
                                     self.step(),
                                 )
@@ -1063,6 +1064,29 @@ impl<'a> Sizing<'a> {
             return Err(Reason::OverSizeCap);
         }
         Ok(())
+    }
+}
+
+/// TS `roundToNearestMultiple` (`@tealstreet/math`), through `handleRoundingError`.
+fn round_to_nearest_multiple(n: f64, m: f64) -> f64 {
+    rounding_error(safe_cex_engine::num::round_half_up(n / m) * m)
+}
+
+/// TS `roundToNearestMultipleDown`: floors to a multiple, except a quotient within a relative
+/// 1e-12 of an integer is that integer.
+fn round_to_nearest_multiple_down(n: f64, m: f64) -> f64 {
+    let quotient = n / m;
+    let nearest = safe_cex_engine::num::round_half_up(quotient);
+    let exact = (quotient - nearest).abs() <= quotient.abs().max(1.0) * 1e-12;
+    rounding_error((if exact { nearest } else { quotient.floor() }) * m)
+}
+
+/// TS `handleRoundingError`: `Number(value.toFixed(10))`, NaN as zero.
+fn rounding_error(value: f64) -> f64 {
+    if value.is_nan() {
+        0.0
+    } else {
+        format!("{value:.10}").parse().unwrap_or(value)
     }
 }
 

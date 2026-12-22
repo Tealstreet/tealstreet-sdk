@@ -23,8 +23,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_LABELS: usize = 32;
 /// The route's answer is two small records per label.
 const RESPONSE_MAX: usize = 128 * 1024;
-/// The route's own bounds (`farthest-brackets/route.ts`, the table's checks), counted in UTF-16
-/// units as zod counts them, never fewer than the table's characters.
+/// The route's own bounds (`farthest-brackets/route.ts`, the table's checks), in characters. The
+/// route counts UTF-16 units and stays the authority: an astral label it refuses refuses there.
 const ACCOUNT_MAX: usize = 256;
 const SYMBOL_MAX: usize = 128;
 
@@ -150,8 +150,7 @@ impl Folder {
             return Err(Unacknowledged::TooManyLabels);
         }
         // A label or market the route's schema refuses would refuse the whole request there.
-        let bounded =
-            |text: &str, max: usize| !text.is_empty() && text.encode_utf16().count() <= max;
+        let bounded = |text: &str, max: usize| !text.is_empty() && text.chars().count() <= max;
         if !labels.iter().all(|label| bounded(label, ACCOUNT_MAX))
             || !bounded(&opening.symbol, SYMBOL_MAX)
             || opening.stop.is_some_and(|stop| !valid_price(stop))
