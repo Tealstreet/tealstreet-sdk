@@ -24,22 +24,73 @@ impl ResidentLimits {
 
     fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let defaults = Self::default();
-        let limit = |name, default| {
-            var(name)
-                .filter(|value| !value.is_empty())
-                .map_or(Ok(default), |value| {
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|value| *value > 0)
-                        .ok_or_else(|| format!("{name} must be a positive integer"))
-                })
-        };
         Ok(Self {
-            per_user: limit("TEALSTREET_DELEGATED_RESIDENTS_PER_USER", defaults.per_user)?,
-            per_box: limit("TEALSTREET_DELEGATED_RESIDENTS_PER_BOX", defaults.per_box)?,
+            per_user: positive(
+                &var,
+                "TEALSTREET_DELEGATED_RESIDENTS_PER_USER",
+                defaults.per_user,
+            )?,
+            per_box: positive(
+                &var,
+                "TEALSTREET_DELEGATED_RESIDENTS_PER_BOX",
+                defaults.per_box,
+            )?,
         })
     }
+}
+
+/// Accounts Flowstack's users may hold on this box at once, together and per app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowstackLimits {
+    pub(crate) per_box: usize,
+    pub(crate) per_app: usize,
+}
+
+impl Default for FlowstackLimits {
+    fn default() -> Self {
+        Self {
+            per_box: 20,
+            per_app: 5,
+        }
+    }
+}
+
+impl FlowstackLimits {
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let defaults = Self::default();
+        Ok(Self {
+            per_box: positive(
+                &var,
+                "TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX",
+                defaults.per_box,
+            )?,
+            per_app: positive(
+                &var,
+                "TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP",
+                defaults.per_app,
+            )?,
+        })
+    }
+}
+
+fn positive(
+    var: impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: usize,
+) -> Result<usize, String> {
+    var(name)
+        .filter(|value| !value.is_empty())
+        .map_or(Ok(default), |value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| format!("{name} must be a positive integer"))
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -171,7 +222,8 @@ fn release_label(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ResidentLimits, parse_delegated_order_frames, parse_resident_auto_stop, release_label,
+        FlowstackLimits, ResidentLimits, parse_delegated_order_frames, parse_resident_auto_stop,
+        release_label,
     };
 
     #[test]
@@ -201,6 +253,21 @@ mod tests {
                     .unwrap_err();
                 assert_eq!(error, format!("{name} must be a positive integer"));
             }
+        }
+    }
+
+    #[test]
+    fn flowstack_limits_use_defaults_or_strict_positive_overrides() {
+        let limits = |per_box, per_app| Ok(FlowstackLimits { per_box, per_app });
+        assert_eq!(FlowstackLimits::from_vars(|_| None), limits(20, 5));
+        assert_eq!(
+            FlowstackLimits::from_vars(|_| Some(String::new())),
+            limits(20, 5)
+        );
+        let configured = |name: &str| Some(if name.ends_with("BOX") { "50" } else { "7" }.into());
+        assert_eq!(FlowstackLimits::from_vars(configured), limits(50, 7));
+        for value in ["0", "-1", "1.5", " 2", "off"] {
+            assert!(FlowstackLimits::from_vars(|_| Some(value.into())).is_err());
         }
     }
 
