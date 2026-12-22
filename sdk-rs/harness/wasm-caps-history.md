@@ -5620,3 +5620,16 @@ separately. The deadline-report code itself is native-only (`cfg(not(target_arch
 | blofin | 2427870 | 2426880 | 2438144 | 10274 | `864256ad307a92d877a728d441fda49f22b0d96f28db0b8f2683be893d99c3c3` |
 | derive | 2188676 | 2188288 | 2199552 | 10876 | `00af2a22b2a0ffe8bf9af1e076ed3ccb63e983271a67f0e3c972c102a8c647ea` |
 | orderly | 2036123 | 2034688 | 2046976 | 10853 | `cefd1951424cf199a03054e3a2607858fb9cf160f365ba1475fbe7a79a8bdf9c` |
+
+## 2026-12-22 — TEAL-943 Bybit ticker interest (#4507)
+
+Commit `53a1cf727af`, measured by its own CI family job (run 51195956621, job 158127807641), 28,622 B over
+the cap and 35,675 B above master `145407dcb32` (2,960,499 B, run 51189392323). Only part of that is this
+change: built on one machine with the same tools, master is 2,982,054 B and `53a1cf727af` is 2,988,976 B,
++6,922 B. The rest is unexplained: the same master source already differs by 21,555 B between CI and that
+machine. The later review fixes add 1,746 B locally and use the reserve. Other families stay under their caps:
+only Bybit builds decode the command. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bybit | 2996174 | 2967552 | 3006464 | 10290 | `61cc6f534ac77eb6d2aa4000b1dc4bf49fd7c438587d5d664cd2f1e401fda381` |
