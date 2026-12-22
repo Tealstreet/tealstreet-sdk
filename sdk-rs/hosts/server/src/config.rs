@@ -39,11 +39,12 @@ impl ResidentLimits {
     }
 }
 
-/// Accounts Flowstack's users may hold on this box at once, together and per app.
+/// Accounts Flowstack's users may hold on this box at once: together, per app and per user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlowstackLimits {
     pub(crate) per_box: usize,
     pub(crate) per_app: usize,
+    pub(crate) per_user: usize,
 }
 
 impl Default for FlowstackLimits {
@@ -51,11 +52,17 @@ impl Default for FlowstackLimits {
         Self {
             per_box: 20,
             per_app: 5,
+            per_user: 2,
         }
     }
 }
 
 impl FlowstackLimits {
+    /// Always leaves a slot of an app's share for its other users, however these are set.
+    pub(crate) fn user_share(&self) -> usize {
+        self.per_user.min(self.per_app.saturating_sub(1)).max(1)
+    }
+
     pub fn from_env() -> Result<Self, String> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -72,6 +79,11 @@ impl FlowstackLimits {
                 &var,
                 "TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP",
                 defaults.per_app,
+            )?,
+            per_user: positive(
+                &var,
+                "TEALSTREET_FLOWSTACK_ACCOUNTS_PER_USER",
+                defaults.per_user,
             )?,
         })
     }
@@ -258,14 +270,35 @@ mod tests {
 
     #[test]
     fn flowstack_limits_use_defaults_or_strict_positive_overrides() {
-        let limits = |per_box, per_app| Ok(FlowstackLimits { per_box, per_app });
-        assert_eq!(FlowstackLimits::from_vars(|_| None), limits(20, 5));
+        let limits = |per_box, per_app, per_user| {
+            Ok(FlowstackLimits {
+                per_box,
+                per_app,
+                per_user,
+            })
+        };
+        assert_eq!(FlowstackLimits::from_vars(|_| None), limits(20, 5, 2));
         assert_eq!(
             FlowstackLimits::from_vars(|_| Some(String::new())),
-            limits(20, 5)
+            limits(20, 5, 2)
         );
-        let configured = |name: &str| Some(if name.ends_with("BOX") { "50" } else { "7" }.into());
-        assert_eq!(FlowstackLimits::from_vars(configured), limits(50, 7));
+        let configured = |name: &str| {
+            let value = match name.rsplit('_').next() {
+                Some("BOX") => "50",
+                Some("APP") => "7",
+                _ => "3",
+            };
+            Some(value.into())
+        };
+        assert_eq!(FlowstackLimits::from_vars(configured), limits(50, 7, 3));
+        for (per_app, per_user, share) in [(5, 2, 2), (5, 5, 4), (5, 9, 4), (2, 2, 1), (1, 2, 1)] {
+            let limits = FlowstackLimits {
+                per_box: 20,
+                per_app,
+                per_user,
+            };
+            assert_eq!(limits.user_share(), share);
+        }
         for value in ["0", "-1", "1.5", " 2", "off"] {
             assert!(FlowstackLimits::from_vars(|_| Some(value.into())).is_err());
         }

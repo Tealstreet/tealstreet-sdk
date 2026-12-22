@@ -896,6 +896,9 @@ pub(crate) enum ResidentRefusal {
     /// One Flowstack app's share of that cap.
     #[serde(rename = "flowstack-app-limit")]
     FlowstackApp,
+    /// One Flowstack user's share of their app's.
+    #[serde(rename = "flowstack-user-limit")]
+    FlowstackUser,
 }
 
 impl ResidentRefusal {
@@ -914,12 +917,19 @@ impl ResidentRefusal {
             Self::FlowstackApp => {
                 "This app's hosted account limit has been reached. Please try again shortly"
             }
+            Self::FlowstackUser => {
+                "Your hosted account limit for this app has been reached. Close an account to open another"
+            }
         }
     }
 
-    /// Capacity others may free: retrying later can succeed.
+    /// Capacity that frees up without a new choice by the user, so retrying later can succeed.
+    /// A Flowstack user's own closed accounts leave their share when their resume window ends.
     pub(crate) fn transient(self) -> bool {
-        matches!(self, Self::Box | Self::FlowstackBox | Self::FlowstackApp)
+        matches!(
+            self,
+            Self::Box | Self::FlowstackBox | Self::FlowstackApp | Self::FlowstackUser
+        )
     }
 
     pub(crate) fn from_message(message: &str) -> Option<Self> {
@@ -929,6 +939,7 @@ impl ResidentRefusal {
             Self::Replacement,
             Self::FlowstackBox,
             Self::FlowstackApp,
+            Self::FlowstackUser,
         ]
         .into_iter()
         .find(|reason| reason.message() == message)
@@ -1491,6 +1502,7 @@ mod resident_refusal_tests {
             ResidentRefusal::Replacement,
             ResidentRefusal::FlowstackBox,
             ResidentRefusal::FlowstackApp,
+            ResidentRefusal::FlowstackUser,
         ] {
             let frame: Value =
                 serde_json::from_str(&init_resident_refused("account", reason)).unwrap();

@@ -4710,6 +4710,7 @@ mod tests {
         .with_flowstack_limits(crate::config::FlowstackLimits {
             per_box: 1,
             per_app: 1,
+            per_user: 1,
         });
         crate::accounts::testing::set_join_admission(&mut registry, false);
         let registry = Arc::new(registry);
@@ -4724,7 +4725,7 @@ mod tests {
         session.init(public("two")).await.unwrap();
         let mut refused = false;
         while let Ok(frame) = sent.try_recv() {
-            refused |= format!("{frame:?}").contains("flowstack-app-limit");
+            refused |= format!("{frame:?}").contains("flowstack-user-limit");
         }
         assert!(refused);
         assert_eq!(registry.account_count(), 1);
