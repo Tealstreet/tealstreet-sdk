@@ -125,6 +125,9 @@ pub enum ErrorCause {
     /// Refused before entry: an earlier order on the symbol waits for a fresh orders read,
     /// after which the same order may be sent. Nothing went out.
     OrderFenced,
+    /// The Phemex trading table is full. The refused write was never dispatched.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    PhemexTradingCapacity,
     ProtectiveAmendRefused,
     #[serde(rename = "WRITE_HTTP_4XX")]
     WriteHttp4xx,
