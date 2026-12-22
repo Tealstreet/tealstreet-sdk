@@ -1771,6 +1771,9 @@ impl PhemexPerpetuals {
                     if !snapshot {
                         let version = order_row_version(row, message.timestamp);
                         self.account_fill(cx, row, version);
+                        if row.terminal() {
+                            self.end_unreadable_order(cx, row, version);
+                        }
                     }
                     continue;
                 }
@@ -2998,6 +3001,30 @@ impl PhemexPerpetuals {
             amount: row.exec_qty,
         });
     }
+    /// A finished status is final even when the order type is unreadable: the stored copy
+    /// and its legs end, so a current list never keeps an order a frame reported over.
+    fn end_unreadable_order(&mut self, cx: &mut Cx<'_, Pending>, row: &OrderRow<'_>, version: u64) {
+        let Some(status) = row.status() else { return };
+        self.account
+            .remember_terminal(row.order_id.to_string(), version);
+        if cx
+            .store
+            .order(&row.order_id)
+            .is_some_and(|o| o.status == OrderStatus::Open)
+        {
+            cx.store.set_order_status(&row.order_id, status);
+        }
+        for suffix in ["__stop_loss", "__take_profit"] {
+            let leg = format!("{}{suffix}", row.order_id);
+            if cx
+                .store
+                .order(&leg)
+                .is_some_and(|o| o.status == OrderStatus::Open)
+            {
+                cx.store.set_order_status(&leg, OrderStatus::Canceled);
+            }
+        }
+    }
     fn arm_order_snapshot_retry(&mut self, cx: &mut Cx<'_, Pending>) {
         if cx.store.loaded().orders_stale && self.account.snapshot_retry.is_none() {
             let delay = 5_000. * f64::from(1 << self.account.snapshot_retry_attempt.min(3));
@@ -3273,7 +3300,6 @@ fn forget_finished(
         .enumerate()
         .filter(|(index, row)| {
             !replacement_rows.skipped.contains(index)
-                && !row.unrecognized()
                 && row.terminal()
                 && !account
                     .order_replacements

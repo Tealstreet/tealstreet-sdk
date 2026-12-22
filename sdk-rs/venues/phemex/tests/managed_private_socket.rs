@@ -877,6 +877,30 @@ fn a_covering_snapshot_never_keeps_an_order_it_reports_cancelled() {
 }
 
 #[test]
+fn an_incremental_cancel_of_unreadable_type_cannot_leave_the_order_current() {
+    let canceled = ORDER
+        .replace("1700000000000000001", "1700000000000000002")
+        .replace("Limit", "FutureKind")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    assert!(!h.e.store().loaded().orders_stale);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{canceled}]}}"#
+    ));
+    let open =
+        h.e.store()
+            .order("one")
+            .is_some_and(|order| order.status == OrderStatus::Open);
+    assert!(
+        h.e.store().loaded().orders_stale || !open,
+        "a current list cannot keep an order a frame reports cancelled"
+    );
+}
+
+#[test]
 fn a_rejected_packet_holding_replacement_evidence_keeps_orders_stale() {
     let mut h = Harness::new();
     h.open();

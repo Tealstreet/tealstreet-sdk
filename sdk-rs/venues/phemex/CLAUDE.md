@@ -63,7 +63,8 @@ never trusted while a write is unfinished (`trading.settled()`): it may show eit
 and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out and
 `loaded.ordersStale` stays set. Skipped working orders and replacements without a successor row
 also leave the list incomplete. A list taken as current holds only rows the snapshot itself maps:
-a cached copy never survives it, so an unreadable row reporting a finished order ends that order.
+a cached copy never survives it. A row with a finished status ends its order and legs even when its
+order type is unreadable, in a snapshot or an incremental frame.
 A frame refused before its orders land still holds coverage while replacement evidence is pending.
 Reconnect with backoff for a new account snapshot once trading is settled.
 Keep the stream open while a stop replacement still needs it for the cancel.
