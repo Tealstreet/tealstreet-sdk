@@ -3139,6 +3139,8 @@ impl Registry {
         let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let algo_held = held.clone();
         let running = Arc::new(crate::algos::Running::new(self.algos_ended.clone()));
+        let resident_signer = Arc::downgrade(&signing);
+        running.set_resident_signer(Arc::new(move || resident_signer.upgrade()?.hold_resident()));
         let identity = if public_only {
             None
         } else {

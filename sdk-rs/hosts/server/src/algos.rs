@@ -186,9 +186,16 @@ pub struct Running {
     /// The newest risk policy revision delivered to the account (TEAL-835), published before
     /// the algo host reads it, so a resident round on an older one yields before its next write.
     risk_revision: std::sync::atomic::AtomicU64,
+    /// Holds the resident (DELEGATED) signer for one background write; None while the
+    /// browser signs, so a COSIGNED browser is never asked to sign the referral code.
+    resident_signer: OnceLock<ResidentSigner>,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
+
+/// `AccountSigner::hold_resident` for one account, without keeping its signer alive.
+pub(crate) type ResidentSigner =
+    Arc<dyn Fn() -> Option<crate::resident_auto_stop::WriteHold> + Send + Sync>;
 
 impl Running {
     pub fn new(ended: Arc<tokio::sync::watch::Sender<u64>>) -> Self {
@@ -206,9 +213,18 @@ impl Running {
             release_marked: Mutex::new(None),
             unheard_budget: &UNHEARD,
             risk_revision: std::sync::atomic::AtomicU64::new(0),
+            resident_signer: OnceLock::new(),
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
+    }
+
+    pub(crate) fn set_resident_signer(&self, hold: ResidentSigner) {
+        let _ = self.resident_signer.set(hold);
+    }
+
+    fn hold_resident_signer(&self) -> Option<crate::resident_auto_stop::WriteHold> {
+        self.resident_signer.get().and_then(|hold| hold())
     }
 
     pub(crate) fn note_risk_revision(&self, revision: u64) {
@@ -1551,14 +1567,33 @@ pub fn balance_info(payload: Option<&Value>, tier: Option<&Value>) -> Option<Val
     info
 }
 
-/// Once the account has loaded, as the browser engine does at startup. The venue
-/// sends at most one `setReferrer` per engine and logs any refusal itself.
+/// How often, and for how many ticks in all, the referral code is asked for while the
+/// venue answers `"pending"` (its read is out, or trading is not yet quiet).
+#[cfg(not(test))]
+const REFERRER_EVERY: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const REFERRER_EVERY: Duration = Duration::from_millis(400);
+const REFERRER_TRIES: u32 = 30;
+
+/// DELEGATED only: each ask holds the resident signer until it settles, so a return to
+/// COSIGNED waits for it and a browser, which may predate the action, never signs it.
+/// The venue sends at most one `setReferrer` per engine; no outcome is reported.
 async fn ensure_referrer(port: Rc<Port>) {
-    let mut every = tokio::time::interval(BALANCE_INFO_EVERY);
-    while !port.store().loaded.is_some_and(|loaded| loaded.balance) {
+    let mut every = tokio::time::interval(REFERRER_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    for _ in 0..REFERRER_TRIES {
         every.tick().await;
+        if !port.store().loaded.is_some_and(|loaded| loaded.balance) {
+            continue;
+        }
+        let Some(_hold) = port.running.hold_resident_signer() else {
+            continue;
+        };
+        let answer = venue_read(&port, VenueAction::EnsureReferrer).await;
+        if answer.as_ref().and_then(Value::as_str) != Some("pending") {
+            return;
+        }
     }
-    let _ = venue_read(&port, VenueAction::EnsureReferrer).await;
 }
 
 /// Engine cache reads (Bybit's last wallet poll, Lighter's last limits read): no
