@@ -1747,8 +1747,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   price is still chosen against last, so a stop within the mark/last spread may trigger at once. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
-  backs off); anything else, an unreadable placement answer included, may rest. A placement that
-  is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
+  backs off); anything else, an unreadable placement answer included, may rest. Hosted completion
+  retains the refusal kind and venue code. After a definite BloFin whole-stop refusal with
+  `102114`, a current order view showing the observed stop gone, a complete post-refusal relist,
+  or a same-side whole-stop cancellation dated after the refusal can release the hold once the slot
+  is empty. A whole-position take profit on that side fills the slot too. A new read cover wakes a held side even if the order rows are unchanged (TEAL-969).
+  A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
   the command is queued, so a task cut short mid-write leaves it held; only a proven no-effect
   answer frees it. Nothing on a held side is maintained (no placement, amend or cancel), past the
   maintainer's 10 s frame hold too. An acknowledged one holds until an authoritative read of the
