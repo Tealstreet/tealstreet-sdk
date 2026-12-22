@@ -66,9 +66,10 @@ impl Referral {
 
 impl Hyperliquid {
     /// The master address a referral belongs to, when this engine may set one: a
-    /// private mainnet account trading as itself, not a vault or a sub-account.
+    /// private mainnet perps account trading as itself, not a vault or a sub-account.
     pub(crate) fn referrer_master(&self) -> Option<&str> {
-        (!self.options.public_data_only
+        (!self.spot
+            && !self.options.public_data_only
             && !self.options.testnet
             && !self.account.sub_account
             && self.options.vault.as_deref().is_none_or(str::is_empty))
