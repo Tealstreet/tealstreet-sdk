@@ -354,6 +354,8 @@ impl World {
             positions_loaded: true,
             positions_complete: self.positions_complete,
             orders_loaded: true,
+            orders_stale: false,
+            account_orders_read_at: None,
             market: Some(&self.market),
             live_book: Some(&book),
             remaining_native: &remaining_native,

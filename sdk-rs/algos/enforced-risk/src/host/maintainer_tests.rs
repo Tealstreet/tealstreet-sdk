@@ -635,6 +635,76 @@ fn backs_off_first_stop_refusals_capped_at_three_minutes() {
     }
 }
 
+#[test]
+fn blofin_duplicate_stop_waits_for_the_order_view_to_show_the_slot_free() {
+    let mut world = World::new();
+    world.exchange = "blofin".into();
+    world.positions = vec![long(1.0)];
+    world.set_orders(vec![full("trader", 57_000.0)]);
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "TP/SL orders for the entire position are already set.".into(),
+        may_have_taken_effect: false,
+        fields: FailureFields {
+            venue_code: Some("102114".into()),
+            ..Default::default()
+        },
+    });
+    // Let the existing ownership check settle before testing the venue refusal.
+    world.pass();
+    assert!(world.sent.is_empty());
+    world.advance(crate::host::state::OWNERSHIP_GIVE_UP_MS + 1.0);
+    world.events.clear();
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.recheck(), None);
+    world.advance(FIRST_STOP_MAX_BACKOFF_MS * 3.0);
+    world.pass();
+    assert_eq!(world.sent.len(), 1);
+    world.set_orders(Vec::new());
+    world.pass();
+    assert_eq!(world.placed().len(), 2);
+}
+
+// TEAL-969: the refused stop's blocker shows up only later, as an own whole stop; when it goes,
+// a fresh view frees the slot although no relist or dated cancellation follows.
+#[test]
+fn blofin_duplicate_stop_resumes_after_a_kept_blocker_goes() {
+    let mut world = World::new();
+    world.exchange = "blofin".into();
+    world.positions = vec![long(1.0)];
+    world.set_orders(Vec::new());
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "TP/SL orders for the entire position are already set.".into(),
+        may_have_taken_effect: false,
+        fields: FailureFields {
+            venue_code: Some("102114".into()),
+            ..Default::default()
+        },
+    });
+    world.pass();
+    world.advance(crate::host::state::OWNERSHIP_GIVE_UP_MS + 1.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    // an own whole stop is kept, so its passes never reach the placement wait
+    world
+        .state
+        .set_stored_owned(&serde_json::json!({ "ids": { ACCOUNT: ["blocker"] }, "fresh": true }));
+    world.set_orders(vec![full("blocker", 57_000.0)]);
+    for _ in 0..4 {
+        world.advance(FIRST_STOP_MAX_BACKOFF_MS);
+        world.pass();
+    }
+    assert_eq!(world.placed().len(), 1, "the slot holds a whole stop");
+    world.set_orders(Vec::new());
+    world.advance(FIRST_STOP_MAX_BACKOFF_MS);
+    world.pass();
+    assert_eq!(
+        world.placed().len(),
+        2,
+        "the slot was seen taken, then free"
+    );
+}
+
 // TS: "does not loosen a stop another session has just tightened for an add it cannot see"
 #[test]
 fn holds_loosening_after_another_session_tightens() {
@@ -1046,6 +1116,8 @@ fn view_of<'a>(
         positions_loaded: true,
         positions_complete: true,
         orders_loaded: true,
+        orders_stale: false,
+        account_orders_read_at: None,
         market: Some(market),
         live_book: None,
         remaining_native,
@@ -1143,6 +1215,8 @@ fn a_tighten_moves_only_looser_own_stops() {
         positions_loaded: true,
         positions_complete: true,
         orders_loaded: true,
+        orders_stale: false,
+        account_orders_read_at: None,
         market: Some(&world.market),
         live_book: Some(&book),
         remaining_native: &remaining_native,
@@ -1234,6 +1308,83 @@ fn arriving_by_id_never_owns_a_stop_at_the_sent_price() {
     let (owned, amended) = moved(MaintainerState::arriving_by_id());
     assert!(!owned);
     assert!(amended.is_empty(), "{amended:?}");
+}
+
+fn writes(world: &World) -> Vec<&'static str> {
+    world
+        .sent
+        .iter()
+        .map(|action| match action {
+            Action::PlaceStop { .. } => "place",
+            Action::Cancel { .. } => "cancel",
+            Action::Amend { .. } => "amend",
+        })
+        .collect()
+}
+
+// TEAL-898 4: a host that may never leave two stops live (the DELEGATED resident) reprices on a
+// place-then-cancel venue by cancelling first, and places only once that cancel is answered and
+// the old stop is gone from the store. A refused or unknown cancel places nothing. The control
+// is TS's order: the new stop first, then the old one cancelled.
+#[test]
+fn cancelling_first_never_places_beside_the_stop_it_reprices() {
+    for exchange in ["hyperliquid", "bitrue"] {
+        let world_with = |maintainer: MaintainerState| {
+            let mut world = World::new();
+            world.exchange = exchange.into();
+            world.maintainer = maintainer;
+            world.set_orders(vec![if exchange == "bitrue" {
+                sized("a", 1.0, 57_000.0)
+            } else {
+                stop("a", 57_000.0)
+            }]);
+            world
+        };
+        let mut control = world_with(MaintainerState::default());
+        control.pass();
+        assert_eq!(
+            writes(&control),
+            ["place", "cancel"],
+            "control on {exchange}"
+        );
+
+        let mut world = world_with(MaintainerState::arriving_by_id().cancelling_first());
+        world.pass();
+        assert_eq!(writes(&world), ["cancel"], "{exchange}");
+        assert_eq!(world.cancelled(), ["a"]);
+        // still shown after its cancel was answered: nothing more until the store drops it
+        world.advance(WHOLE_PENDING_MS + 1.0);
+        world.pass();
+        assert_eq!(
+            writes(&world),
+            ["cancel"],
+            "{exchange}: waits for the store"
+        );
+        world.set_orders(Vec::new());
+        world.advance(WHOLE_PENDING_MS + 1.0);
+        world.pass();
+        assert_eq!(writes(&world), ["cancel", "place"], "{exchange}");
+        assert_eq!(world.placed()[0].0, 58_000.0);
+
+        for answer in [false, true] {
+            let mut refused = world_with(MaintainerState::arriving_by_id().cancelling_first());
+            refused.venue = Box::new(move |action, orders| match action {
+                Action::Cancel { .. } => SendResult::Failed {
+                    message: "cancel failed".into(),
+                    may_have_taken_effect: answer,
+                    fields: Default::default(),
+                },
+                other => ok_venue(other, orders),
+            });
+            refused.pass();
+            assert_eq!(writes(&refused), ["cancel"], "{exchange} unknown={answer}");
+            assert!(
+                refused.warnings()[0].text.contains("current stop is kept"),
+                "{:?}",
+                refused.warnings()
+            );
+        }
+    }
 }
 
 // TS: "protects the side by itself when none comes" (TEAL-939): only its take profit was cancelled,
