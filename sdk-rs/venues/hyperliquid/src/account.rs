@@ -344,6 +344,8 @@ pub struct Account {
     /// Merged spot holdings (coin, total, hold) from the last spot state.
     spot_holdings: Option<Vec<(String, f64, f64)>>,
     published_coins: Option<Vec<CoinBalance>>,
+    /// `spot_holdings` changed since its per-coin free amounts were last published.
+    spot_free_due: bool,
     spot_fill_queue: VecDeque<u64>,
     notify_fills: HashSet<u64>,
     notify_queue: VecDeque<u64>,
@@ -2968,9 +2970,34 @@ impl Hyperliquid {
         cx.store.set_balance(balance);
         self.publish_spot_holdings(cx);
     }
+    /// TS `balance.info.spotCollateralCurrencies`: what each coin holds and has free, by venue
+    /// token name. Not `currencies`: perp sizing reads `currencies.USDC` as its margin.
+    fn publish_spot_free(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.account.spot_free_due || !cx.store.loaded().balance {
+            return;
+        }
+        let Some(holdings) = &self.account.spot_holdings else {
+            return;
+        };
+        let currencies: serde_json::Map<String, serde_json::Value> = holdings
+            .iter()
+            .map(|(coin, total, hold)| {
+                let free = (total - hold).max(0.0);
+                (
+                    coin.clone(),
+                    serde_json::json!({"total": total, "used": hold, "free": free, "upnl": 0.0}),
+                )
+            })
+            .collect();
+        cx.store.set_balance_info_json(
+            serde_json::json!({ "spotCollateralCurrencies": currencies }).to_string(),
+        );
+        self.account.spot_free_due = false;
+    }
     /// TS publishes merged spot holdings as `balance.coins`, valued on each balance
     /// update; only a changed valuation reaches the store.
     fn publish_spot_holdings(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.publish_spot_free(cx);
         let Some(holdings) = &self.account.spot_holdings else {
             return;
         };
@@ -3120,6 +3147,8 @@ impl Hyperliquid {
                     .map(|b| (b.coin.trim().to_owned(), b.total, b.hold))
                     .collect(),
             );
+            self.account.spot_free_due = true;
+            self.publish_spot_free(cx);
             if self.account.mode == Mode::Standard {
                 // Standard spot is holdings only, never collateral (TS).
                 self.account.spot_revision += 1;

@@ -258,6 +258,50 @@ fn spot_holdings_publish_as_coins_while_standard_balance_stays_perp_only() {
     assert_eq!(coin("HYPE").notional, 10.0 * 30.1);
 }
 
+/// Per-coin free amounts size spot orders (TEAL-1013). They stay out of `currencies`, whose
+/// USDC row perp sizing would read as its own margin.
+#[test]
+fn merged_spot_publishes_each_coins_free_amount_apart_from_perp_margin() {
+    let mut r = run(true, Some(SPOT_META), false);
+    let info = |r: &Run| -> Value {
+        serde_json::from_str(r.e.store().balance_info_json().unwrap()).unwrap()
+    };
+    assert_eq!(
+        info(&r)["spotCollateralCurrencies"],
+        serde_json::json!({
+            "USDC": {"total": 500.0, "used": 0.0, "free": 500.0, "upnl": 0.0},
+            "UBTC": {"total": 0.5, "used": 0.1, "free": 0.4, "upnl": 0.0},
+            "HYPE": {"total": 10.0, "used": 0.0, "free": 10.0, "upnl": 0.0},
+        })
+    );
+    assert!(r.e.store().currency_balances().is_none());
+    let perp = r.e.store().balance().clone();
+
+    // A push replaces the whole set: a resting buy holds USDC and the sold coins are gone.
+    message(
+        &mut r.e,
+        r.socket,
+        2000.0,
+        r#"{"channel":"spotState","data":{"user":"0x14791697260e4c9a71f18484c9f997b308e59325","spotState":{"balances":[{"coin":"USDC","token":0,"total":"500","hold":"450"}]}}}"#,
+    );
+    assert_eq!(
+        info(&r)["spotCollateralCurrencies"],
+        serde_json::json!({"USDC": {"total": 500.0, "used": 450.0, "free": 50.0, "upnl": 0.0}})
+    );
+    assert_eq!(*r.e.store().balance(), perp);
+}
+
+#[test]
+fn a_spot_disabled_account_publishes_no_spot_free_amounts() {
+    assert!(
+        run(false, None, false)
+            .e
+            .store()
+            .balance_info_json()
+            .is_none()
+    );
+}
+
 #[test]
 fn spot_fills_move_holdings_never_positions() {
     let mut r = run(true, Some(SPOT_META), false);
