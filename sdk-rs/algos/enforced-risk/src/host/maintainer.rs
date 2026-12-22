@@ -684,8 +684,16 @@ impl MaintainerState {
                     (o.id.clone(), tagged, stop_trigger_of(o))
                 })
                 .collect();
-            self.telemetry
-                .observe_stops(k, &side, &stops, plan.open, now, &mut self.events);
+            let complete = view.orders_loaded && !view.orders_stale;
+            self.telemetry.observe_stops(
+                k,
+                &side,
+                &stops,
+                complete,
+                plan.open,
+                now,
+                &mut self.events,
+            );
         }
     }
 

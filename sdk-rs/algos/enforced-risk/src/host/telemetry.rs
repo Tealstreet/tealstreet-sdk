@@ -23,6 +23,9 @@ pub const UNPROTECTED_REPORT_AFTER_MS: f64 = 20_000.0;
 const MAX_MESSAGE: usize = 300;
 /// TS: MAX_OWN_PLACED.
 const MAX_OWN_PLACED: usize = 512;
+/// Rust only (TS never forgets an adopted id): the taken-over stops each side remembers after they
+/// leave it, so one that comes back is not adopted again.
+const MAX_GONE_ADOPTED: usize = 64;
 
 /// TS: AutoStopWhere. `account` is the host's account label, never a credential.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -572,6 +575,9 @@ pub struct AutoStopTelemetry {
     last_error: BTreeMap<String, WriteError>,
     seen_stops: BTreeMap<String, BTreeSet<String>>,
     adopted: BTreeSet<String>,
+    /// Each side's adopted stops gone from it, oldest first: a stop owned again or relisted is the
+    /// same stop, not a new one taken over.
+    adopted_gone: BTreeMap<String, VecDeque<String>>,
     /// Ids the maintainer's own placements came back with: never a stop taken over.
     own_placed: VecDeque<String>,
     /// Stops whose cancel the maintainer sent: their leaving is not `stopGone`.
@@ -765,17 +771,22 @@ impl AutoStopTelemetry {
 
     /// TS: observeAutoStopStops. A stop seen before and gone now without our cancel (the venue
     /// cancelled it, it triggered or filled) is `stopGone`; one not placed by the maintainer and
-    /// not tagged as its own is `adopted`, once.
+    /// not tagged as its own is `adopted`, once. A list not loaded or stale (`orders_complete`
+    /// false) is no observation: it would call every stop it misses gone.
     #[allow(clippy::too_many_arguments)] // TS's own parameters
     pub fn observe_stops(
         &mut self,
         k: &str,
         side: &AutoStopWhere,
         stops: &[(String, bool, Option<f64>)],
+        orders_complete: bool,
         position_open: Option<bool>,
         now: f64,
         out: &mut Vec<Event>,
     ) {
+        if !orders_complete {
+            return;
+        }
         let current: BTreeSet<String> = stops.iter().map(|(id, _, _)| id.clone()).collect();
         let before = self.seen_stops.remove(k).unwrap_or_default();
         for id in before.difference(&current) {
@@ -796,7 +807,15 @@ impl AutoStopTelemetry {
         }
         for (id, tagged, price) in stops {
             let key = entry(k, id);
-            if *tagged || self.own_placed.contains(&key) || !self.adopted.insert(key) {
+            if *tagged || self.own_placed.contains(&key) || self.adopted.contains(&key) {
+                continue;
+            }
+            let returned = self.adopted_gone.get_mut(k).and_then(|gone| {
+                let at = gone.iter().position(|held| held == id)?;
+                gone.remove(at)
+            });
+            self.adopted.insert(key);
+            if returned.is_some() {
                 continue;
             }
             self.lifecycle(
@@ -812,10 +831,27 @@ impl AutoStopTelemetry {
                 out,
             );
         }
-        // A stop gone from the side does not come back, so neither set needs it: a trader's own
-        // bot re-placing its stop all month, or a cancel of an order never among the side's stops,
-        // leaves the side holding no more entries than its live stops.
-        retain_live(&mut self.adopted, k, &current);
+        // A trader's own bot re-placing its stop all month, or a cancel of an order never among the
+        // side's stops, leaves the side its live stops plus at most MAX_GONE_ADOPTED gone ones. A
+        // stop can leave the side and return (its ownership flips back), so gone ones are kept.
+        let gone: Vec<String> = self
+            .adopted
+            .iter()
+            .filter_map(|key| match key.rsplit_once('\u{0}') {
+                Some((of, id)) if of == k && !current.contains(id) => Some(id.to_owned()),
+                _ => None,
+            })
+            .collect();
+        if !gone.is_empty() {
+            let held = self.adopted_gone.entry(k.to_owned()).or_default();
+            for id in gone {
+                self.adopted.remove(&entry(k, &id));
+                held.push_back(id);
+            }
+            while held.len() > MAX_GONE_ADOPTED {
+                held.pop_front();
+            }
+        }
         retain_live(&mut self.cancelled, k, &current);
         self.seen_stops.insert(k.to_owned(), current);
     }
@@ -974,6 +1010,7 @@ impl AutoStopTelemetry {
         self.sides
             .retain(|k, _| !gone(k) || self.episodes.contains_key(k));
         self.adopted.retain(|key| !gone(&side_of_entry(key)));
+        self.adopted_gone.retain(|k, _| !gone(k));
         self.cancelled.retain(|key| !gone(&side_of_entry(key)));
         self.own_placed.retain(|key| !gone(&side_of_entry(key)));
     }

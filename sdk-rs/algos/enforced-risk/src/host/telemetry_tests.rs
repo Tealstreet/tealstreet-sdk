@@ -379,6 +379,7 @@ fn a_stop_gone_is_told_from_our_own_cancel_and_a_taken_over_stop_once() {
         K,
         &side(),
         &stops(&["ours", "theirs", "cut"]),
+        true,
         Some(true),
         T0,
         &mut out,
@@ -387,6 +388,7 @@ fn a_stop_gone_is_told_from_our_own_cancel_and_a_taken_over_stop_once() {
         K,
         &side(),
         &stops(&["ours", "theirs", "cut"]),
+        true,
         Some(true),
         T0,
         &mut out,
@@ -396,7 +398,15 @@ fn a_stop_gone_is_told_from_our_own_cancel_and_a_taken_over_stop_once() {
         ..WriteDetails::default()
     };
     telemetry.write_sent(K, &side(), WriteAction::Cancel, cancel, T0, &mut out);
-    telemetry.observe_stops(K, &side(), &stops(&["theirs"]), Some(true), T0, &mut out);
+    telemetry.observe_stops(
+        K,
+        &side(),
+        &stops(&["theirs"]),
+        true,
+        Some(true),
+        T0,
+        &mut out,
+    );
     let lifecycle: Vec<(String, String)> = records(&out)
         .into_iter()
         .filter_map(|record| match record.body {
@@ -436,7 +446,7 @@ fn an_own_placement_is_never_adopted() {
     assert_eq!(value["orderIds"], json!(["placed"]));
     out.clear();
     let seen = [("placed".to_owned(), false, None)];
-    telemetry.observe_stops(K, &side(), &seen, Some(true), T0, &mut out);
+    telemetry.observe_stops(K, &side(), &seen, true, Some(true), T0, &mut out);
     assert!(records(&out).is_empty());
 }
 
@@ -532,7 +542,7 @@ fn a_side_keeps_no_memory_of_stops_gone_from_it() {
     let other = AutoStopWhere::of_key(OTHER, "bybit").unwrap();
     let (mut telemetry, mut out) = (AutoStopTelemetry::default(), Vec::new());
     let foreign = [("held".to_owned(), false, Some(3_000.0))];
-    telemetry.observe_stops(OTHER, &other, &foreign, Some(true), T0, &mut out);
+    telemetry.observe_stops(OTHER, &other, &foreign, true, Some(true), T0, &mut out);
     let on_side = |set: &BTreeSet<String>| set.iter().filter(|key| key.starts_with(K)).count();
     for cycle in 0..1_000 {
         let live = [
@@ -544,9 +554,11 @@ fn a_side_keeps_no_memory_of_stops_gone_from_it() {
             ..WriteDetails::default()
         };
         telemetry.write_sent(K, &side(), WriteAction::Cancel, extra, T0, &mut out);
-        telemetry.observe_stops(K, &side(), &live, Some(true), T0, &mut out);
+        telemetry.observe_stops(K, &side(), &live, true, Some(true), T0, &mut out);
         assert!(on_side(&telemetry.adopted) <= live.len(), "{cycle}");
         assert!(on_side(&telemetry.cancelled) <= live.len(), "{cycle}");
+        let gone = telemetry.adopted_gone.get(K).map_or(0, VecDeque::len);
+        assert!(gone <= MAX_GONE_ADOPTED, "{cycle}");
     }
     let events = |wanted: LifecycleEvent| {
         records(&out)
@@ -561,7 +573,7 @@ fn a_side_keeps_no_memory_of_stops_gone_from_it() {
     assert_eq!(events(LifecycleEvent::StopGone), 999);
     // another side's stops are left alone: still held, so never adopted twice
     out.clear();
-    telemetry.observe_stops(OTHER, &other, &foreign, Some(true), T0, &mut out);
+    telemetry.observe_stops(OTHER, &other, &foreign, true, Some(true), T0, &mut out);
     assert!(records(&out).is_empty());
     assert_eq!(telemetry.adopted.len(), 2);
 }
@@ -581,4 +593,76 @@ fn a_write_error_keeps_only_a_plain_venue_code() {
         let error = WriteError::of(&with(odd), "refused");
         assert_eq!(error.fields.venue_code, None, "{odd}");
     }
+}
+
+fn lifecycle_events(out: &[Event]) -> Vec<(LifecycleEvent, String)> {
+    records(out)
+        .into_iter()
+        .filter_map(|record| match record.body {
+            RecordBody::Lifecycle {
+                event, order_id, ..
+            } => Some((event, order_id.unwrap_or_default())),
+            _ => None,
+        })
+        .collect()
+}
+
+// #4311 review A: a stop the maintainer stops owning (a newer disowned record) or misses for a pass,
+// and then sees again, is the same stop on the venue: gone once, never taken over twice.
+#[test]
+fn a_stop_that_leaves_the_side_and_returns_is_adopted_once() {
+    let (mut telemetry, mut out) = (AutoStopTelemetry::default(), Vec::new());
+    let held = [("x".to_owned(), false, Some(47_000.0))];
+    telemetry.observe_stops(K, &side(), &held, true, Some(true), T0, &mut out);
+    telemetry.observe_stops(K, &side(), &[], true, Some(true), T0, &mut out);
+    telemetry.observe_stops(K, &side(), &held, true, Some(true), T0, &mut out);
+    telemetry.observe_stops(K, &side(), &held, true, Some(true), T0, &mut out);
+    assert_eq!(
+        lifecycle_events(&out),
+        [
+            (LifecycleEvent::Adopted, "x".to_owned()),
+            (LifecycleEvent::StopGone, "x".to_owned()),
+        ]
+    );
+    // back on the side, it is live again rather than remembered as gone
+    assert!(telemetry.adopted.contains(&format!("{K}\u{0}x")));
+    assert!(telemetry.adopted_gone.get(K).is_none_or(VecDeque::is_empty));
+}
+
+// #4311 review B #1: an order list still loading, or a retained stale one, misses live stops. It
+// records nothing and forgets nothing: no stopGone, no cancel consumed, no second adoption.
+#[test]
+fn an_incomplete_order_list_is_no_observation() {
+    let (mut telemetry, mut out) = (AutoStopTelemetry::default(), Vec::new());
+    let both = [
+        ("x".to_owned(), false, Some(47_000.0)),
+        ("cut".to_owned(), true, Some(47_500.0)),
+    ];
+    telemetry.observe_stops(K, &side(), &both, true, Some(true), T0, &mut out);
+    let cancel = WriteDetails {
+        order_ids: Some(vec!["cut".into()]),
+        ..WriteDetails::default()
+    };
+    telemetry.write_sent(K, &side(), WriteAction::Cancel, cancel, T0, &mut out);
+    out.clear();
+    let before = (
+        telemetry.seen_stops.clone(),
+        telemetry.adopted.clone(),
+        telemetry.adopted_gone.clone(),
+        telemetry.cancelled.clone(),
+    );
+    telemetry.observe_stops(K, &side(), &[], false, Some(true), T0, &mut out);
+    let partial = [("y".to_owned(), false, Some(46_000.0))];
+    telemetry.observe_stops(K, &side(), &partial, false, Some(true), T0, &mut out);
+    assert!(records(&out).is_empty());
+    let after = (
+        telemetry.seen_stops.clone(),
+        telemetry.adopted.clone(),
+        telemetry.adopted_gone.clone(),
+        telemetry.cancelled.clone(),
+    );
+    assert_eq!(before, after);
+    // once the list is whole again, our cancel is still ours and the stop is still adopted once
+    telemetry.observe_stops(K, &side(), &both[..1], true, Some(true), T0, &mut out);
+    assert!(records(&out).is_empty());
 }

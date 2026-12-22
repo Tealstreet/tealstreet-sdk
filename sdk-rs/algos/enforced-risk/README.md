@@ -118,8 +118,10 @@ existing diagnostic path. No host builds them.
   (with ids), `rejected` or `unknown` (with `SendResult::Failed`'s `fields`: outcome, kind, SDK
   cause code, venue code), or `accountChanged`. A refusal's backoff is recorded as `retryScheduled`.
 - **Lifecycle.** `tightened` and `loosened` (from and to), `resized`, `adopted` (a stop the
-  maintainer did not place, once), `stopGone` (gone without the maintainer's cancel: the venue
-  cancelled it, it triggered or it filled) and `warning`.
+  maintainer did not place, once, even when it leaves the maintainer's stops and comes back),
+  `stopGone` (gone without the maintainer's cancel: the venue cancelled it, it triggered or it
+  filled) and `warning`. Stops are observed only on a loaded, current order list: one still
+  loading or stale records nothing.
 - **Unprotected windows.** An open side with no working standalone loss stop starts a window with
   its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation` or `placing`.
   It ends with `stopLive`, `flat`, `inactive`, `excluded` or `handedOver`. A window still open after
