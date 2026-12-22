@@ -171,6 +171,12 @@ pub enum RuleProblem {
     ArmedWithoutStamp,
     /// No venue account key, or no edit stamp: no host could claim a firing of it.
     Unstamped,
+    /// An `open` with the `chase` style: a chase cannot attach Auto SL's stop (§6).
+    OpeningChase {
+        action: usize,
+    },
+    /// A spot market: reduce-only is not enforced there, so a close could buy (§1).
+    SpotMarket,
     /// Written under this label for a venue account whose key has changed since (a rotated API
     /// key, a re-added account): it runs nowhere until it is saved again.
     KeyChanged,
@@ -194,6 +200,8 @@ impl RuleProblem {
             RuleProblem::RestTime { .. } => "rest time",
             RuleProblem::ArmedWithoutStamp => "armed",
             RuleProblem::Unstamped | RuleProblem::KeyChanged => "account",
+            RuleProblem::OpeningChase { .. } => "execution",
+            RuleProblem::SpotMarket => "symbol",
             RuleProblem::DuplicateId => "id",
             RuleProblem::TooManyRules => "rules",
             RuleProblem::UnknownSymbol => "symbol",
@@ -244,6 +252,13 @@ pub fn validate(rule: &SpikeRule) -> Result<(), RuleProblem> {
         return Err(RuleProblem::TooManyActions);
     }
     for (action, spec) in rule.actions.iter().enumerate() {
+        if let SpikeActionSpec::Open {
+            execution: Execution::Chase {},
+            ..
+        } = spec
+        {
+            return Err(RuleProblem::OpeningChase { action });
+        }
         match spec {
             SpikeActionSpec::Close { percent, .. } => {
                 if !(percent.is_finite() && (1.0..=100.0).contains(percent)) {
@@ -577,6 +592,23 @@ mod tests {
             problem(with(sams_rule(), &["trigger", "windowMs"], json!(10_000.5))),
             RuleProblem::Window
         );
+    }
+
+    #[test]
+    fn an_opening_chase_is_refused() {
+        let rule = with(
+            sams_rule(),
+            &["actions", "2", "execution"],
+            json!({ "style": "chase" }),
+        );
+        assert_eq!(problem(rule), RuleProblem::OpeningChase { action: 2 });
+        // a reduce-only chase is fine
+        let rule = with(
+            sams_rule(),
+            &["actions", "1", "execution"],
+            json!({ "style": "chase" }),
+        );
+        assert!(parse_rules(&[rule]).remove(0).is_ok());
     }
 
     #[test]

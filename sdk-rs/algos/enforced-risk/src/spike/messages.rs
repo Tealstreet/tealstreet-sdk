@@ -266,6 +266,21 @@ fn skip_reason(skip: PlanSkip) -> RuntimeMessage {
             "the position is locked",
             [],
         ),
+        PlanSkip::Spot => runtime(
+            "trade.spike-trigger-skip-spot",
+            "spike rules do not trade spot markets",
+            [],
+        ),
+        PlanSkip::NoAutoStop => runtime(
+            "trade.spike-trigger-skip-no-auto-stop",
+            "this device does not maintain Auto SL for the rule's account",
+            [],
+        ),
+        PlanSkip::OpeningChase => runtime(
+            "trade.spike-trigger-skip-opening-chase",
+            "an opening cannot be chased",
+            [],
+        ),
     }
 }
 
@@ -431,6 +446,7 @@ fn field_message(problem: &RuleProblem) -> RuntimeMessage {
         "id" => ("trade.spike-trigger-field-id", "id"),
         "rules" => ("trade.spike-trigger-field-rules", "number of rules"),
         "symbol" => ("trade.spike-trigger-field-symbol", "symbol"),
+        "execution" => ("trade.spike-trigger-field-execution", "order style"),
         "account" => (
             "trade.spike-trigger-field-account",
             "account (save it again)",

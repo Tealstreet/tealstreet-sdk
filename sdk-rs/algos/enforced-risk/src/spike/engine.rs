@@ -93,6 +93,9 @@ pub enum RecordResult {
     ClaimedElsewhere,
     /// The stored rule is no longer armed, or was edited since this host read it.
     RuleChanged,
+    /// The critical settings moved since the revision this host planned on (a lock elsewhere):
+    /// nothing is spent; the host reads them again and the crossing is claimed once more.
+    SettingsMoved,
     Failed,
 }
 
@@ -110,11 +113,13 @@ pub enum ActionResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filled: Option<f64>,
     },
-    /// A chase started.
+    /// A chase started; `job` names it for a later stop.
     #[serde(rename_all = "camelCase")]
     ChaseStarted {
         #[serde(default)]
         sent: Option<f64>,
+        #[serde(default)]
+        job: Option<String>,
     },
     /// A resting limit or a chase finished (filled fully, or ended), with how much filled.
     #[serde(rename_all = "camelCase")]
@@ -149,16 +154,33 @@ pub enum Step {
         account: String,
         action: SpikeAction,
     },
-    /// A resting limit's time is up (or its rule stopped): cancel what remains, then answer `Ended`
-    /// with its proven fill. With no order ids it asks a running chase to stop.
+    /// A resting limit's time is up, or its firing stopped: cancel one target, then answer `Ended`
+    /// with its proven fill. Never "everything in the firing".
     #[serde(rename_all = "camelCase")]
     Cancel {
         id: u64,
         rule_id: String,
         firing_id: String,
-        order_ids: Vec<String>,
+        target: CancelTarget,
     },
     Event(SpikeEvent),
+}
+
+/// What one `Step::Cancel` stops (§5.1).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum CancelTarget {
+    /// A placement, by the client ids its lots were authorized with (phase 3) and the venue ids
+    /// known so far.
+    #[serde(rename_all = "camelCase")]
+    Placement {
+        action: u64,
+        client_order_ids: Vec<String>,
+        order_ids: Vec<String>,
+    },
+    /// A running chase job: stop it and cancel its working child.
+    #[serde(rename_all = "camelCase")]
+    Chase { action: u64, job: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -277,6 +299,8 @@ struct Order {
     pending: Pending,
     /// When the host must have answered a send or a cancel; past it the order is unknown.
     answer_by: Option<f64>,
+    /// The chase job the host named when the chase started.
+    job: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -439,7 +463,11 @@ fn cancel_order(order: &mut Order, now: f64, steps: &mut Vec<Step>) {
                 id: order.id,
                 rule_id: order.rule_id.clone(),
                 firing_id: order.firing_id.clone(),
-                order_ids: order_ids.clone(),
+                target: CancelTarget::Placement {
+                    action: order.id,
+                    client_order_ids: Vec::new(),
+                    order_ids: order_ids.clone(),
+                },
             });
             order.pending = Pending::Cancelling {
                 sent: *sent,
@@ -452,7 +480,10 @@ fn cancel_order(order: &mut Order, now: f64, steps: &mut Vec<Step>) {
                 id: order.id,
                 rule_id: order.rule_id.clone(),
                 firing_id: order.firing_id.clone(),
-                order_ids: Vec::new(),
+                target: CancelTarget::Chase {
+                    action: order.id,
+                    job: order.job.clone().unwrap_or_default(),
+                },
             });
             order.pending = Pending::StoppingChase;
             order.answer_by = Some(now + ORDER_ANSWER_MS);
@@ -687,6 +718,20 @@ impl SpikeEngine {
                     continue;
                 }
             };
+            if view
+                .market(&rule.symbol)
+                .is_some_and(|market| market.is_spot == Some(true))
+            {
+                self.report_refusal(
+                    &RuleRefusal {
+                        rule_id: Some(rule.id.clone()),
+                        problem: RuleProblem::SpotMarket,
+                    },
+                    &mut reported,
+                    &mut steps,
+                );
+                continue;
+            }
             if !view.markets.is_empty() && view.market(&rule.symbol).is_none() {
                 self.report_refusal(
                     &RuleRefusal {
@@ -907,6 +952,27 @@ impl SpikeEngine {
         steps
     }
 
+    /// Trade provenance for `symbol` was lost (a reconnect, a fall back to the mid): its windows
+    /// start over, and the next trade is a new baseline (§3).
+    pub fn reset_symbol(&mut self, symbol: &str, now: f64) {
+        for (key, window) in self.windows.iter_mut().filter(|(key, _)| key.0 == symbol) {
+            *window = PriceWindow::new(window.window_ms());
+            if let Some(watch) = self.watches.get_mut(key) {
+                *watch = Watch {
+                    since: now,
+                    reported: false,
+                };
+            }
+        }
+        for state in self
+            .rules
+            .iter_mut()
+            .filter(|state| state.rule.symbol == symbol)
+        {
+            state.crossed = false;
+        }
+    }
+
     fn eligibility(&self, state: &RuleState, now: f64) -> Result<(), NotFiredReason> {
         match self.standing {
             Standing::Holder => {}
@@ -1070,6 +1136,14 @@ impl SpikeEngine {
                 event.not_fired = Some(reason);
                 steps.push(Step::Event(event));
             }
+            RecordResult::SettingsMoved => {
+                let state = &mut self.rules[index];
+                let firing = state.firing.take().expect("claiming");
+                // nothing was claimed: no cooldown, and the crossing waits for the re-read
+                state.last_fired_at = firing.previous_fired_at;
+                state.held = Some((firing.firing.crossing, now + SETTINGS_WAIT_MS));
+                self.settings_current = false;
+            }
             RecordResult::Failed => self.claim_failed(index, &mut steps),
         }
         steps
@@ -1150,6 +1224,7 @@ impl SpikeEngine {
                 active.next_action += 1;
                 match plan(
                     spec,
+                    &rule.account,
                     &rule.symbol,
                     active.firing.crossing.price,
                     rule.trigger.window_ms,
@@ -1221,6 +1296,7 @@ impl SpikeEngine {
                 action: action.clone(),
                 pending: Pending::Placement,
                 answer_by: Some(now + ORDER_ANSWER_MS),
+                job: None,
             });
             steps.push(Step::Send {
                 id,
@@ -1281,6 +1357,17 @@ impl SpikeEngine {
         let mut unknown = false;
         let mut done = false;
         match (&order.pending, result) {
+            (Pending::Placement, ActionResult::Placed { filled: None, .. })
+                if order.action.execution() == PlannedExecution::Market =>
+            {
+                // a market order's fill is proven from its own fills, never assumed (§5.1)
+                events.push((
+                    SpikeEventKind::Unknown,
+                    messages::unknown(&summary, Some("its fill was not confirmed")),
+                ));
+                unknown = true;
+                done = true;
+            }
             (
                 Pending::Placement,
                 ActionResult::Placed {
@@ -1330,11 +1417,12 @@ impl SpikeEngine {
                     }
                 }
             }
-            (Pending::Placement, ActionResult::ChaseStarted { sent })
+            (Pending::Placement, ActionResult::ChaseStarted { sent, job })
                 if order.action.execution() == PlannedExecution::Chase =>
             {
                 placed_action = true;
                 order.answer_by = None;
+                order.job = job;
                 if let Some(sent) = sent
                     && sent + 1e-12 < requested
                 {
@@ -1547,7 +1635,11 @@ impl SpikeEngine {
                         id: order.id,
                         rule_id: order.rule_id.clone(),
                         firing_id: order.firing_id.clone(),
-                        order_ids: order_ids.clone(),
+                        target: CancelTarget::Placement {
+                            action: order.id,
+                            client_order_ids: Vec::new(),
+                            order_ids: order_ids.clone(),
+                        },
                     });
                     order.pending = Pending::Cancelling {
                         sent: *sent,
