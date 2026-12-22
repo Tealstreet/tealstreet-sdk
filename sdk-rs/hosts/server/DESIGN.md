@@ -1698,10 +1698,12 @@ A current DELEGATED registration sends `{"t":"risk.policy","d":{"accountName":..
 `enabled` and `autoStopLoss` booleans and, for a governed account, its resolved
 max loss, buffer and floor. Off and exempt both report disabled. It is bound to
 the socket's joined registration and supplies no order authority. Absent
-reports remain distinct from a reported revision zero. The highest report
-reaches `Account::deliver_risk_policy` and its ingress revision mailbox.
-Dispatch can read `Running::automation_risk_policy` for the gate before an
-automated opening. Per-side Auto SL state and resident activation remain with
+reports remain distinct from a reported revision zero. The session drops a
+frame no newer than the account's highest report. `Account::deliver_risk_policy`
+itself still forwards every delivery to the algo host (the resident restores
+each one's ownership record, TEAL-873); its revision mailbox and
+`Running::automation_risk_policy`, which dispatch reads for the gate before an
+automated opening, keep the highest. Per-side Auto SL state and resident activation remain with
 their respective rollout prerequisites.
 
 ### Resident Auto SL (TEAL-835)

@@ -2293,6 +2293,11 @@ impl Session {
             || joined.admitted_mode != envelope::AccountSigningMode::Delegated
             || joined.account.delegated().is_none()
             || !joined.account.running.io_allowed()
+            || joined
+                .account
+                .running
+                .automation_risk_policy()
+                .is_some_and(|(reported, _)| reported >= policy.revision)
             || self.pending_verifications.contains_key(name)
             || self.moved_by_drain()
             || !joined.out.order_binding(policy.instance_id.as_deref())

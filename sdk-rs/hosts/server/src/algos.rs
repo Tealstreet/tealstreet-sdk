@@ -213,14 +213,14 @@ impl Running {
         }
     }
 
-    pub(crate) fn report_risk_policy(&self, revision: u64, enforced: bool) -> bool {
-        let mut stored = self.automation_risk_policy.lock().unwrap();
-        if stored.is_some_and(|(previous, _)| previous >= revision) {
-            return false;
-        }
+    /// Keeps the highest report for dispatch; an older one is still forwarded to the algo host,
+    /// whose resident restores each delivery's ownership record (TEAL-873).
+    pub(crate) fn report_risk_policy(&self, revision: u64, enforced: bool) {
         self.note_risk_revision(revision);
-        *stored = Some((revision, enforced));
-        true
+        let mut stored = self.automation_risk_policy.lock().unwrap();
+        if stored.is_none_or(|(previous, _)| previous < revision) {
+            *stored = Some((revision, enforced));
+        }
     }
 
     /// Latest report for dispatch admission: revision and whether enforced risk governs this account.
