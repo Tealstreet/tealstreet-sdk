@@ -665,6 +665,88 @@ fn an_unreadable_working_algo_on_the_stream_holds_coverage_and_is_told_once() {
     assert_eq!(cleared, ["orders.readable"]);
 }
 
+/// Runs a census whose pages answer empty and, once its conditional page has answered, the
+/// stream reports `UNREADABLE_STOP`. Returns the census's effects, the actions that report
+/// left, and how many censuses read the pending page.
+fn census_outrun_by_an_unreadable_stop(
+    e: &mut Engine<Okx>,
+    business: SocketId,
+    fire_follow_up: bool,
+) -> (Vec<Action>, Vec<Action>, usize) {
+    e.handle(
+        10.,
+        Event::Command(Command::Venue {
+            command: 30,
+            action: VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    let actions = prepared(e, 10.);
+    let (mut conditional_seen, mut reported, mut pending_reads) = (false, Vec::new(), 0);
+    let effects = census_with(e, 10., actions, |e, http| {
+        if http.url.contains("orders-pending") {
+            pending_reads += 1;
+        }
+        if conditional_seen && reported.is_empty() {
+            let frame = format!(
+                r#"{{"arg":{{"channel":"orders-algo","instType":"SWAP"}},"data":[{UNREADABLE_STOP}]}}"#
+            );
+            e.handle(
+                10.,
+                Event::WsMessage {
+                    socket: business,
+                    text: &frame,
+                },
+            );
+            reported = prepared(e, 10.);
+            if fire_follow_up {
+                for action in &reported {
+                    if let Action::SetTimer { timer, .. } = action {
+                        e.handle(10., Event::TimerFired { timer: *timer });
+                    }
+                }
+            }
+        }
+        conditional_seen |= http.url.contains("ordType=conditional");
+        envelope("")
+    });
+    assert!(!reported.is_empty(), "the stop arrived during the census");
+    (effects, reported, pending_reads)
+}
+
+/// CodeRabbit (#4482): a follow-up asked for while a census runs is owed after it, so an older
+/// census that cannot cover the stream's stop is followed by one that can.
+#[test]
+fn a_follow_up_that_meets_a_running_census_is_owed_after_it() {
+    let (mut e, business) = engine_with_business();
+    let (_, _, pending_reads) = census_outrun_by_an_unreadable_stop(&mut e, business, true);
+    assert_eq!(pending_reads, 2, "the follow-up was dropped");
+    assert!(!e.store().loaded().orders_stale);
+}
+
+/// CodeRabbit (#4482): a census started before the stream reported an unreadable stop cannot
+/// clear that stop's notice; one started after it can.
+#[test]
+fn a_census_older_than_an_unreadable_stop_keeps_its_notice() {
+    let (mut e, business) = engine_with_business();
+    let (effects, reported, _) = census_outrun_by_an_unreadable_stop(&mut e, business, false);
+    assert_eq!(unreadable_notices(&reported), ["orders.unreadable"]);
+    assert!(
+        unreadable_notices(&effects).is_empty(),
+        "an older census cleared the notice"
+    );
+    let follow_up = reported
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*at_ms, *timer)),
+            _ => None,
+        })
+        .expect("a follow-up census");
+    e.handle(follow_up.0, Event::TimerFired { timer: follow_up.1 });
+    let actions = prepared(&mut e, follow_up.0);
+    let effects = census(&mut e, follow_up.0, actions, "");
+    assert_eq!(unreadable_notices(&effects), ["orders.readable"]);
+}
+
 /// TEAL-935: an unreadable working row in a census is told once across retries.
 #[test]
 fn an_unreadable_census_row_is_told_once_across_retries() {

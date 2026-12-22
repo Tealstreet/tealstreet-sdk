@@ -292,6 +292,9 @@ pub struct AccountState {
     census_unproven: Vec<String>,
     /// Working orders this census listed but could not read: their notices stay up.
     census_unreadable: Vec<String>,
+    /// Working orders the stream reported unreadable, with when: a census started earlier
+    /// cannot prove them gone.
+    stream_unreadable: HashMap<String, f64>,
     /// OKX acctLv (1 spot, 2 spot and futures, 3 multi-currency, 4 portfolio); 0 until read.
     pub account_level: u8,
     pub revision: u64,
@@ -1377,7 +1380,14 @@ impl Okx {
                     return;
                 }
                 // A committed census lists every working order: an unreadable one it no longer lists is gone.
-                let still: Vec<&str> = self.account.census_unreadable.iter().map(String::as_str).collect();
+                let account = &mut self.account;
+                account.stream_unreadable.retain(|_, seen| *seen >= started);
+                let still: Vec<&str> = account
+                    .census_unreadable
+                    .iter()
+                    .chain(account.stream_unreadable.keys())
+                    .map(String::as_str)
+                    .collect();
                 cx.unreadable_orders_listed(&still);
                 let incomplete_first_list = !cx.store.loaded().orders && !refused.is_empty();
                 cx.store.set_orders_loaded();
@@ -1885,7 +1895,10 @@ impl Okx {
         }
         if self.account.census_follow_up == Some(timer) {
             self.account.census_follow_up = None;
-            if self.account.configured {
+            // A census already running may predate what asked for this one: owe one after it.
+            if self.account.orders_in_flight {
+                self.account.source_orders_owed = true;
+            } else if self.account.configured {
                 self.census(cx);
             }
             return true;
@@ -2319,6 +2332,7 @@ impl Okx {
         cx.hold_order_coverage();
         if !id.is_empty() {
             cx.order_unreadable(id, &symbol);
+            self.account.stream_unreadable.insert(id.to_owned(), cx.now);
         }
         self.census_follow_up(cx, cx.now + CENSUS_FOLLOW_UP_MS);
     }
@@ -2384,11 +2398,13 @@ impl Okx {
                         );
                         return;
                     }
-                    cx.order_readable(if row.algo_id.is_empty() {
+                    let id = if row.algo_id.is_empty() {
                         row.ord_id
                     } else {
                         row.algo_id
-                    });
+                    };
+                    self.account.stream_unreadable.remove(id);
+                    cx.order_readable(id);
                     // Finality protects order state, not execution delivery order.
                     self.execution(cx, &row);
                     let failed = matches!(row.state, "order_failed" | "partially_failed");
