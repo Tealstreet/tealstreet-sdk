@@ -118,13 +118,26 @@ settles `builder_approved` as refused at construction: no action carries `builde
 `maxBuilderFee` read is issued (startup, recheck or amend), nothing waits on the
 approval, and a frame source's VENUE_STATE approval is ignored.
 
-**Referral code (`ensureReferrer`, capability `referrer`).** Hosts send it once per account
-start from the engine that owns the account (safe-cex `completeStartup`, the server's
-`algos::ensure_referrer`), never from a mirror. The venue sends one agent-signed
-`setReferrer {code: "TEALSTREET"}` per engine (`trading/referrer.rs`), skipped for vaults,
-testnet and public accounts, and skipped when the bootstrap `referral` read (chained after
-`userFees`, so startup never holds a third ancillary read) already shows a referrer. HL itself
-refuses a second set ("Referrer already set"), so a missing read only costs a signature. Its
-three proven refusals are `REFUSALS`, all Rejected: a wallet HL does not know yet is not an
-auth failure, and is retried by the next account start, logged once as `referrer.unset`.
-Agent signing was proven on mainnet 2026-12-22: HL applied it to the master account.
+**Referral code (`ensureReferrer`, capability `referrer`, perps only).** It is a signed write
+no user asked for, so `trading/referrer.rs` holds four rules; do not relax one without the lead.
+- **Positive proof only.** It sends only when the bootstrap `referral` read (chained after
+  `userFees`, so startup never holds a third ancillary read) returned an object whose
+  `referredBy` key is present and `null`. A missing key, a non-object, a failed, refused or
+  unanswered read is `Referral::Unknown`/`Unread`: never a send. Standalone spot reads no
+  fees, so it reads no referral and does not advertise the capability.
+- **Never ahead of a user write.** The venue answers `"pending"` until the read has settled and
+  the trade queue has been idle for `QUIET_MS`; hosts ask again (safe-cex `ensureReferrer`,
+  the server's `algos::ensure_referrer`, both bounded). It is enqueued only into an empty queue.
+- **Silent.** Every outcome is quiet: no rejection report (`report_trade_failure`), no
+  `order.outcome_unknown` (the engine's `background_write` mark, and the venue's own report is
+  skipped for a job with `result`), no order reconcile, no credential evidence and no Warn.
+  Only a proven refusal logs, once at Info (`referrer.unset`); an unproven one is Debug.
+- **Only where it is ours to set.** Skipped for vaults, sub-accounts (`userRole` subAccount),
+  testnet, public, frame-fed engines and any second call in one engine. The hosted device
+  signs it only as exactly `{type, code: "TEALSTREET"}` with no vault (`statement::derive`).
+  The server asks only while it holds the resident (DELEGATED) signer; a COSIGNED browser is
+  never asked, since no browser advertises that it can sign it.
+
+HL's three proven refusals are `REFUSALS`, all Rejected: a wallet HL does not know yet is not
+an auth failure and is retried by the next account start. Agent signing was proven on mainnet
+2026-12-22: HL applied it to the master account.
