@@ -190,3 +190,7 @@ f8a99b6f8ac5dd0f7eb3756ac23e84054942293c:sdk-rs/registry/tests/construction.rs:g
 # (lighter-go b1223ce oracle); never a credential (TEAL-515, PR #4210).
 53f6272e2788b2482e17ee0184f972d48c415298:packages/lighter-sdk/src/signer/fixtures/lighter-go-ecdsa.go.txt:generic-api-key:39
 53f6272e2788b2482e17ee0184f972d48c415298:packages/lighter-sdk/src/signer/fixtures/lighter-go-ecdsa.json:generic-api-key:11
+# Hyperliquid cold-start test: the public address of private key 1 (already the
+# file's account-0 key) in a variable named "key", renamed in the next commit
+# (TEAL-798, PR #4407). Exact historical fingerprint only.
+51084562b7e2c869660150ded267cfb91b321c73:packages/safe-cex/src/transport/hyperliquidColdStart.wasm.test.ts:generic-api-key:478

@@ -128,6 +128,8 @@ test('write paths always run combined consumers, even when selection is otherwis
   // #3785 (Hyperliquid) and #3523 (a write-routing test only) each skipped the job.
   for (const path of ['sdk-rs/venues/hyperliquid/src/trading/write_plan.rs',
     'sdk-rs/hosts/native/src/own_placements.rs', 'sdk-rs/hosts/native/tests/own_placements_okx.rs',
+    'sdk-rs/hosts/server/src/accounts.rs', 'sdk-rs/hosts/server/src/http.rs',
+    'sdk-rs/hosts/server/src/user_drain.rs',
     'sdk-rs/venues/hyperliquid/tests/batched_placements.rs', 'sdk-rs/venues/bitget/benches/sign.rs',
     'packages/safe-cex/src/exchanges/rust/rust.exchange.ts',
     'packages/safe-cex/src/__tests__/audit-regressions/rust.beta-manual-write-routing.test.ts',

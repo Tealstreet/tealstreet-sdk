@@ -56,6 +56,16 @@ stays reserved until evidence tied to it releases it, never on a timer) and
 captured account binding; nothing here reads a store. Rules worth knowing
 before editing:
 
+- Auto SL adds to an open side use `minStopDistancePct` (default 0.5%) as the minimum
+  distance from the reference price. A valid governed account floor takes precedence over the global floor.
+  The opening search applies the floor at venue ticks and
+  reports the percentage only when the same request could send more size without the floor.
+  Where no whole lot fits under the floor but the smallest fits without it, the opening carries
+  `minStopDistancePct` (TEAL-844): on `noFit`, or on the gate's trade-room `refused` at the floor's
+  own price. That `refused` stays a refusal the host decides again on the real book (the trader's
+  stops put back), so the floor is named only where the gate still refuses there. A floor must be
+  below `MAX_MIN_STOP_DISTANCE_PCT` (75%, the auto stop band).
+
 - **A max loss number never crosses kinds.** `maxLossByKind` remembers the
   last value per kind (exempt overrides keep theirs); switching kinds takes
   `enforcedRiskMaxLossValueFor`, which returns that kind's own value, 1%, or
@@ -291,14 +301,20 @@ before)`; an unbounded trade bounds nothing, so there only an amend that
   the last stop (review A of #4216, seed 2,100,001 run 2,516, long: a whole
   stop at 60,059 past the market, `far` moved 57,465 → 57,599 across a
   reservation resting at 57,548.5 takes the venue from 6.87 to unbounded), so
-  it keeps the gap's refusal. Refusing every crossing edit over-refuses: with
-  no model, crossing is the only stranding signal provable. In a 2,000-run
-  sample of seed 2,100,001, 8 of the 10 crossing edits this check refused would
-  have raised no venue worst case (review A of #4216). TEAL-512 narrows this
-  once the model covers these books. A smaller stop, or a stop-limit whose kept limit
-  is worse than a market exit at the new trigger, is not closer. A known
-  model's closer refusals (`beyondLastStop`, `exceedsMaxLoss`, TEAL-485) are
-  unchanged (TEAL-512). Cancels never reach the gate, so they are always
+  it keeps the gap's refusal unless the exact listing proves the crossing safe.
+  TEAL-695 lists an immediate stop beside indivisible at-once fills: stops may
+  fire before, between or after those fills, preserving each world's fixed
+  relative fill order. It compares the same kept entries, bracket scopes and
+  flat-drop behavior before and after. At-once fills that can split, unread
+  brackets and multi-term reservations remain outside this proof. A smaller
+  stop, or a stop-limit whose kept limit is worse than a market exit at the new
+  trigger, still needs the model. Known-model closer refusals (`beyondLastStop`,
+  `exceedsMaxLoss`) also pass when the exact listing clears them. For same-size
+  closer edits it now includes independent resting reservations at one known
+  set of terms, with a known bracket or known absence of one; shared order/send
+  identities, older terms and possible unheard fills remain unlisted. A bounded
+  proof suppresses the strict walk's spurious unbounded warning on that edit.
+  Cancels never reach the gate, so they are always
   admitted; reduce-only closes pass as `reducing`. An opening that fills at
   once beside a stop past the market still refuses `pastMarket`; one that rests
   on the loss side with its own stop, where nothing else fills at once, fills
@@ -1576,6 +1592,9 @@ outward. Rules worth knowing:
   When no smaller order fits, `noFit` takes its `blockedBy` from one lot per
   leg, not the full request: a large add can exceed the entry bound even when
   an unmoved bracket is what refuses the smallest size (TEAL-736 review).
+  Under a binding add floor (TEAL-844) that lot is asked without the floor:
+  where it fits, `minStopDistancePct` names the floor, and only where it fails
+  too does `blockedBy` name the market or entry. The two never appear together.
   **It names the bound only where the bound binds**: with every stop and entry
   bracket on the side at that tick, the trader's and the ones the tighten
   cannot move (a partly filled, unread or removed bracket) too, the trade

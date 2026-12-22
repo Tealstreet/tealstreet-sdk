@@ -16243,6 +16243,62 @@ describe("Luke's review (TEAL-485)", () => {
   });
 });
 
+describe('TEAL-695: independent venue worlds for newly modelled closer edits', () => {
+  for (const side of [LONG, SHORT]) {
+    const isLong = side === LONG;
+    const at = (price: number) => (isLong ? price : 200 - price);
+    const stop = (price: number, size: number | 'whole'): VenueStop => ({ price: at(price), exit: at(price), size });
+    const worlds = (
+      stops: readonly VenueStop[],
+      entries: readonly VenueEntry[],
+      mode: 'perOrder' | 'wholeStops' | 'everyStop',
+      dropOnFlat: false | 'brackets' | 'all',
+    ) => {
+      let worst = -Infinity;
+      for (let mask = 0; mask < 1 << entries.length; mask++)
+        worst = Math.max(
+          worst,
+          walkVenue({
+            isLong,
+            fee: 0,
+            buffer: 0,
+            held: [{ id: 'held', size: 1, price: 100 }],
+            stops,
+            entries: entries.filter((_, i) => mask & (1 << i)),
+            mode,
+            dropOnFlat,
+          }).loss,
+        );
+      return worst;
+    };
+    it(`${side}: each single-term bracket scope and flat-drop world loses no more than before`, () => {
+      const entries = [{ id: 'entry', size: 0.5, price: at(85), bracket: at(60) }];
+      for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const)
+        for (const drop of [false, 'brackets', 'all'] as const) {
+          const before = worlds([stop(70, 2)], entries, mode, drop);
+          const after = worlds([stop(85, 2)], entries, mode, drop);
+          expect(after).toBeLessThanOrEqual(Math.max(5, before));
+        }
+    });
+    it(`${side}: immediate events include stop-first and fill-first outcomes, and expose a real strand`, () => {
+      const pending = { id: 'pending', size: 0.5, price: 100, at: 100 };
+      const entry = { id: 'entry', size: 0.5, price: at(95), bracket: at(80) };
+      const before = [stop(100, 'whole'), stop(90, 'whole')];
+      const after = [stop(100, 'whole'), stop(96, 'whole')];
+      expect(worlds(before, [pending, entry], 'perOrder', false)).toBe(7.5);
+      expect(worlds(after, [pending, entry], 'perOrder', false)).toBe(9.5);
+      for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const)
+        for (const drop of [false, 'brackets', 'all'] as const)
+          expect(worlds(after, [pending, entry], mode, drop)).toBeLessThanOrEqual(
+            Math.max(20, worlds(before, [pending, entry], mode, drop)),
+          );
+      const bare = { id: entry.id, size: entry.size, price: entry.price };
+      expect(Number.isFinite(worlds(before, [pending, bare], 'perOrder', false))).toBe(true);
+      expect(worlds(after, [pending, bare], 'perOrder', false)).toBe(Infinity);
+    });
+  }
+});
+
 describe('TEAL-551: the unbounded trade warning', () => {
   const heardFill = {
     side: OrderSide.Buy,

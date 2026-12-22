@@ -464,7 +464,7 @@ Phase 3: Start WebSocket connections (non-blocking)
     └── if unified/portfolio: requestUnifiedSpotCollateralRefresh(true)
 
 Phase 4: Async initial data enrichment (fire-and-forget)
-├── fetchOrders()              — core perps + all HIP-3 dex frontendOpenOrders
+├── fetchOrders()              — core perps + all HIP-3 dex frontendOpenOrders (TS reference adapter)
 └── fetchAllHip3Positions()    — clearinghouseState per HIP-3 dex (sequential)
 
 Phase 5: Start tick loop
@@ -989,6 +989,14 @@ Reference: `HyperliquidExchange.refreshHip3OrdersWithRetry`.
 
 ### Fetch Orders Deduplication
 
+**Under the Rust page engine `fetchOrders()` makes no venue read.** `RustExchange.fetchOrders`
+(`exchanges/rust/rust.exchange.ts`) waits for the native ORDERS section and returns
+`store.orders`, so its answer can be as old as the last orders frame. A caller that needs the
+venue's current orders asks `requestOrdersRead(symbols)` and waits for
+`store.hasOrdersReadCover(symbol, token)` (SDK #4386): only that cover proves the store is at least
+as new as the venue when the read was asked. The deduplication, `fetchOrdersInternal()` and
+`refreshOrders()` below describe the TypeScript reference adapter.
+
 Overlapping `fetchOrders()` calls are collapsed into a single in-flight request via `_fetchOrdersInFlight` promise. The second caller receives the same promise result as the first.
 
 Hyperliquid is the narrow legacy exception to the package's pure-fetch
@@ -1274,7 +1282,7 @@ Spot collateral freshness:
 
 ### Order Reconciliation
 
-**REST as source of truth** (`fetchOrdersInternal`):
+**REST as source of truth** (`fetchOrdersInternal`, TypeScript reference adapter; the Rust page engine's `fetchOrders` reads its store, see "Fetch Orders Deduplication"):
 
 1. Fetch core perp orders + per-DEX HIP-3 orders
 2. For each fetched order, reconcile with cancel suppression:
@@ -1289,7 +1297,7 @@ Spot collateral freshness:
 
 - `orderUpdates` is the only live order feed for core and HIP-3.
 - Updates omit order type fields. Our own orders are identified by their cloid record; for frames without one, pending/pre-placement caches preserve known metadata and unknown orders trigger the bounded REST retry chain.
-- Order removal comes from terminal `orderUpdates` states and authoritative `fetchOrders()` reconciliation.
+- Order removal comes from terminal `orderUpdates` states and authoritative `fetchOrders()` reconciliation (TypeScript reference adapter).
 
 **Cancellation Suppression** (`_cancelledOrders` map):
 
@@ -1726,8 +1734,8 @@ replacement's freshly minted cloid as `clientOrderId`. Callers reading
 `result[0]` are unaffected. The cancelled order's cloid is never reused.
 
 **Lookup** (`findOrderByClientOrderId`) asks `orderStatus` with the cloid as
-`oid`, which also answers for filled and cancelled orders and, unlike
-`fetchOrders` here, never writes the store. A miss is still never definitive,
+`oid`, which also answers for filled and cancelled orders and, unlike the
+TypeScript adapter's `fetchOrders`, never writes the store. A miss is still never definitive,
 and neither is a found `*Rejected` row: Hyperliquid keeps no cloid unique, even
 among open orders, and `orderStatus` answers with the latest order under it
 (live capture 2026-12-01, TEAL-43), so a rejected row can hide a live one.

@@ -96,6 +96,7 @@ pub(super) struct UnknownOutcomeSource {
     /// Only the sealed write journal made this Unknown: the venue saw a
     /// definite terminal, so the engine reports it unless the venue did.
     pub journal: bool,
+    pub cause: Option<crate::ErrorCause>,
     /// A journal projection with no unreleased resend behind it (ID budget,
     /// unproven rows): reported only for a venue with its own projection.
     pub projected: bool,
@@ -118,6 +119,7 @@ impl UnknownOutcomeSource {
                 request,
                 status: Some(status),
                 journal: true,
+                cause: None,
                 projected: false,
             }),
             None if !venue_unknown => {
@@ -127,6 +129,7 @@ impl UnknownOutcomeSource {
                         request,
                         status,
                         journal: true,
+                        cause: None,
                         projected: true,
                     })
             }

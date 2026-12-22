@@ -437,8 +437,11 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
         reason: 'noFit',
         blockedBy: { kind: 'entry', price: 49_000 },
       });
-      // the trade has room, but not even one lot more fits one tick from the market
-      expect(autoStopOpening(longAt(1, 50.1), Long, marketAt(50_000, 5), options)).toEqual({
+      // the trade has room, but not even one lot more fits one tick from the market (without the add floor, TEAL-844,
+      // which leaves this trade itself over its max loss at the floor's price)
+      const tight = longAt(1, 50.1);
+      const unfloored = { ...tight, policy: { ...tight.policy, minStopDistancePct: 1e-12 } };
+      expect(autoStopOpening(unfloored, Long, marketAt(50_000, 5), options)).toEqual({
         kind: 'none',
         reason: 'noFit',
         blockedBy: { kind: 'market', price: 50_000 },
@@ -454,6 +457,24 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
         kind: 'none',
         reason: 'pastMaxLoss',
         blockedBy: { kind: 'entry', price: 49_000 },
+      });
+      // the default add floor is the nearest tick here, and one lot fails without it too: the market binds, not the floor
+      const coarse = { ...longAt(1, 400), lotStep: 100 };
+      expect(autoStopOpening(coarse, Long, marketAt(50_000, 500), options)).toEqual({
+        kind: 'none',
+        reason: 'noFit',
+        blockedBy: { kind: 'market', price: 50_000 },
+      });
+      expect(autoStopOpening(coarse, Long, marketAt(50_000, 100), options)).toEqual({
+        kind: 'none',
+        reason: 'noFit',
+        blockedBy: { kind: 'market', price: 50_000 },
+      });
+      // one lot fits without the floor: the floor binds, and neither the market nor an entry is blamed
+      expect(autoStopOpening({ ...longAt(1, 400), lotStep: 1 }, Long, marketAt(50_000, 5), options)).toEqual({
+        kind: 'none',
+        reason: 'noFit',
+        minStopDistancePct: 0.5,
       });
       // only those two reasons carry it
       expect(autoStopOpening(longAt(0.1, 100), Long, marketAt(50_000, 0.1), options)).not.toHaveProperty('blockedBy');

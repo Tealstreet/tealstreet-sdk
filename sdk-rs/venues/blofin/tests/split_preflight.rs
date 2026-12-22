@@ -90,10 +90,7 @@ fn positional_zero_protection_remains_explicit() {
     let request = h.take("order-tpsl");
     let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert_eq!(payload["size"], "-1");
-    h.respond(
-        request,
-        r#"{"code":"0","data":[{"tpslId":"100","code":"0"}]}"#,
-    );
+    h.accept_tpsl(request, "100");
     assert!(h.failures.is_empty());
     assert_eq!(h.pending.len(), 0);
 }
@@ -256,8 +253,7 @@ fn assert_outcomes(h: &Harness, ambiguous: bool) {
 #[test]
 fn runtime_rejection_reports_placed_failed_and_unsent_elements() {
     let mut h = three_write_plan();
-    h.reply(
-        "batch-orders",
+    h.reply_batch(
         r#"{"code":"1","data":[{"orderId":"0","code":"103003","msg":"Insufficient balance"}]}"#,
     );
     assert_outcomes(&h, false);
@@ -302,8 +298,7 @@ fn mixed_batch_preserves_each_classified_row_and_stops_the_next_write() {
                 "symbol":"BTCUSDT", "type":"stop_market", "side":"sell", "amount":4, "price":55000
             }]),
         );
-        h.reply(
-            "batch-orders",
+        h.reply_batch(
             &json!({"code":"2", "data":[
                 {"orderId":"100", "code":"0"},
                 {"orderId":"0", "code":code, "msg":"row refused"},
@@ -544,10 +539,7 @@ fn legacy_grouped_late_native_refusal_keeps_the_accepted_prefix() {
     place(&mut h, json!(rows));
     accept_batch(&mut h, 100);
     next_batch(&mut h);
-    h.reply(
-        "batch-orders",
-        r#"{"code":"1","data":[{"orderId":"0","code":"102014","msg":"below minSize"}]}"#,
-    );
+    h.reply_batch(r#"{"code":"1","data":[{"orderId":"0","code":"102014","msg":"below minSize"}]}"#);
     let error = h.failures.last().expect("venue refusal");
     let elements = error.elements.as_ref().expect("reporting only");
     assert_eq!(elements.len(), 21);
@@ -639,6 +631,141 @@ fn legacy_unknown_protection_reference_normalizes_to_last() {
             2
         );
     }
+}
+
+#[test]
+fn a_frame_omitting_an_unchanged_legs_source_keeps_its_reported_mark() {
+    // TEAL-755: a later stream row that keeps the stop's price but omits its source must
+    // not reset a reported mark to BloFin's default last on the next move.
+    let mut h = harness(1.0, 20.0, 1.0);
+    let frame = |protection: Value| {
+        json!({"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"500","orderType":"trigger","side":"buy","marginMode":"cross","positionSide":"net","size":"4","orderPrice":"-1","triggerPrice":"61000","triggerPriceType":"last","state":"live","attachAlgoOrders":[protection]}]}).to_string()
+    };
+    h.ws(&frame(
+        json!({"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark"}),
+    ));
+    h.ws(&frame(
+        json!({"slTriggerPrice":"55000","slOrderPrice":"-1"}),
+    ));
+    assert_eq!(
+        h.e.store()
+            .order("500")
+            .unwrap()
+            .extra
+            .as_ref()
+            .unwrap()
+            .sl_trigger_type,
+        Some(safe_cex_engine::model::StopTriggerType::MarkPrice)
+    );
+    h.e.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 60000.0;
+        ticker.index = 60000.0;
+        ticker.last = 60000.0;
+    });
+    h.requests.clear();
+    h.handle(
+        1.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: "500".into(),
+            price: Some(62000.0),
+            amount: None,
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-algo",
+        r#"{"code":"0","data":[{"algoId":"500","code":"0"}]}"#,
+    );
+    next_batch(&mut h);
+    let request = h.take("order-algo");
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body["attachAlgoOrders"][0]["slTriggerPriceType"], "mark",
+        "{body}"
+    );
+}
+
+#[test]
+fn a_rest_refresh_omitting_an_unchanged_legs_source_keeps_its_reported_mark() {
+    // TEAL-755: the stream's own order refresh reads the stop at the same price with no
+    // source; the next move must still send the reported mark, as a stream row would.
+    let mut h = harness(1.0, 20.0, 1.0);
+    let row = |protection: Value| json!({"instId":"BTC-USDT","algoId":"500","orderType":"trigger","side":"buy","marginMode":"cross","positionSide":"net","size":"4","orderPrice":"-1","triggerPrice":"61000","triggerPriceType":"last","state":"live","attachAlgoOrders":[protection]});
+    h.ws(&json!({"arg":{"channel":"orders-algo"},"data":[row(
+        json!({"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark"}),
+    )]})
+    .to_string());
+    let (timer, at) = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            safe_cex_engine::Action::SetTimer { timer, at_ms } if *at_ms > h.now => {
+                Some((*timer, *at_ms))
+            }
+            _ => None,
+        })
+        .expect("the stream schedules its own refresh");
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+    let untyped =
+        json!({"code":"0","data":[row(json!({"slTriggerPrice":"55000","slOrderPrice":"-1"}))]});
+    for path in ["orders-pending", "orders-tpsl-pending"] {
+        if h.pending.iter().any(|r| r.url.contains(path)) {
+            h.reply(path, r#"{"code":"0","data":[]}"#);
+        }
+    }
+    h.reply("orders-algo-pending", &untyped.to_string());
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        if h.pending.iter().any(|r| r.url.contains(path)) {
+            h.reply(path, r#"{"code":"0","data":[]}"#);
+        }
+    }
+    assert!(
+        !h.pending.iter().any(|r| r.url.contains("pending")),
+        "{:?}",
+        h.pending.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        h.e.store()
+            .order("500")
+            .and_then(|o| o.extra.clone())
+            .unwrap()
+            .sl_trigger_type,
+        Some(safe_cex_engine::model::StopTriggerType::MarkPrice)
+    );
+    h.e.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 60000.0;
+        ticker.index = 60000.0;
+        ticker.last = 60000.0;
+    });
+    h.requests.clear();
+    h.handle(
+        at + 1.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: "500".into(),
+            price: Some(62000.0),
+            amount: None,
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-algo",
+        r#"{"code":"0","data":[{"algoId":"500","code":"0"}]}"#,
+    );
+    next_batch(&mut h);
+    let request = h.take("order-algo");
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body["attachAlgoOrders"][0]["slTriggerPriceType"], "mark",
+        "{body}"
+    );
 }
 
 #[test]

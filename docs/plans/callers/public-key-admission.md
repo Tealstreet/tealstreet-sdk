@@ -199,6 +199,10 @@ which contains only the original request ID and signature. A proof expires withi
 the original statement's 15-second budget and the existing five-second signing
 capture limit. Completion is single-use; malformed output, cancellation, expiry
 and replacement retire the capture. There is no HTTP or socket fallback.
+The device accepts a statement issued up to 5 seconds ahead of its own protocol
+clock (TEAL-842): the page's `virtualClock` ignores drift under one second, so a
+fresh challenge from a server whose clock leads the page's read as future-dated
+and its proof was refused. The server still enforces its own deadline on the reply.
 
 The SDK retains its original worker owner/generation, initialization promise and
 signing host across deferred work. An installed unbound owner refuses; callers

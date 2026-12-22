@@ -628,7 +628,7 @@ fn builder_zero_rate_omits_attribution_and_testnet_placeholder_disables_it() {
 #[test]
 fn builder_fee_exempt_omits_builder_and_fee_rate_on_entry_and_bracket() {
     let mut options = v3_options();
-    options.builder_fee_exempt = true;
+    options.skip_builder_fee = true;
     // An exempt account never validates the fee config it does not send.
     options.builder_fee_rate_taker = Some("1e-4".into());
     let mut h = Harness::options(options);

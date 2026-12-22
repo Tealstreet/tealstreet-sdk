@@ -107,6 +107,15 @@ pub(crate) struct ExactOpening {
     pub(crate) attached_stop: Option<f64>,
 }
 
+#[derive(Default)]
+pub(crate) struct ExactOptions<'a> {
+    pub(crate) stop_override: Option<&'a StopOverride>,
+    pub(crate) opening: Option<&'a ExactOpening>,
+    pub(crate) budget: Option<&'a ExactBudget>,
+    /// Same-size closer proof: independent single-term reservations and indivisible at-once ties.
+    pub(crate) closer_terms: bool,
+}
+
 /// A `RangeError` thrown inside the listing: past its budget, or a walk that branches within a fill.
 struct Abort;
 
@@ -177,6 +186,8 @@ struct Venue<'a> {
     budget: &'a ExactBudget,
     stops: &'a [ExactStop],
     buffer: f64,
+    /// At-once fills join the event queue, preserving their world's relative order.
+    at_once_reference: Option<f64>,
 }
 
 /// One world's walk state (`walkWorld`'s closures).
@@ -211,6 +222,10 @@ impl Venue<'_> {
         -pnl_in_risk_currency(self.ctx, size, entry, exit, self.is_long)
     }
 
+    fn event_price(&self, entry: &ExactEntry) -> Option<f64> {
+        entry.price.or(self.at_once_reference)
+    }
+
     /// TS: walkWorld (exact).
     fn walk_world(
         &self,
@@ -237,6 +252,11 @@ impl Venue<'_> {
             stranded: Vec::new(),
             leaves: Vec::new(),
         };
+        let initial_order = if self.at_once_reference.is_some() {
+            &[]
+        } else {
+            order
+        };
         let lots: Vec<WalkLot> = self
             .position
             .lots
@@ -246,20 +266,22 @@ impl Venue<'_> {
                 price: lot.price,
                 id: "position".into(),
             })
-            .chain(order.iter().map(|entry| WalkLot {
+            .chain(initial_order.iter().map(|entry| WalkLot {
                 sizes: world.sizes_of(entry),
                 price: entry.fill_price,
                 id: entry.id.clone(),
             }))
             .collect();
-        let total = order.iter().fold(vec![0.0; configs], |total, entry| {
-            let sizes = world.sizes_of(entry);
-            total
-                .iter()
-                .enumerate()
-                .map(|(c, value)| value + self.fee(sizes[c], entry.fill_price))
-                .collect()
-        });
+        let total = initial_order
+            .iter()
+            .fold(vec![0.0; configs], |total, entry| {
+                let sizes = world.sizes_of(entry);
+                total
+                    .iter()
+                    .enumerate()
+                    .map(|(c, value)| value + self.fee(sizes[c], entry.fill_price))
+                    .collect()
+            });
         let initial: Vec<Rc<LiveStop>> = self
             .stops
             .iter()
@@ -278,12 +300,13 @@ impl Venue<'_> {
                 })
             })
             .collect();
-        let live = order
+        let live = initial_order
             .iter()
             .fold(initial, |live, entry| world.bracket_on(&live, entry));
         let queue: Vec<Rc<ExactEntry>> = filled
             .iter()
             .filter(|entry| entry.price.is_some())
+            .chain(order.iter().filter(|_| self.at_once_reference.is_some()))
             .cloned()
             .collect();
         world.walk(lots, total, live, queue)?;
@@ -390,7 +413,7 @@ impl WorldWalk<'_, '_> {
         let mut price: Option<f64> = None;
         for at in queue
             .iter()
-            .filter_map(|entry| entry.price)
+            .filter_map(|entry| venue.event_price(entry))
             .chain(live.iter().map(|stop| stop.price))
         {
             if price.is_none_or(|price| venue.after(price, at)) {
@@ -426,7 +449,15 @@ impl WorldWalk<'_, '_> {
             return Ok(());
         };
         for entry in &queue {
-            if entry.price != Some(price) {
+            if venue.event_price(entry) != Some(price) {
+                continue;
+            }
+            if entry.price.is_none()
+                && !queue
+                    .iter()
+                    .find(|other| other.price.is_none())
+                    .is_some_and(|first| Rc::ptr_eq(first, entry))
+            {
                 continue;
             }
             let sizes = self.sizes_of(entry);
@@ -560,10 +591,14 @@ pub(crate) fn exact_venue_worlds(
     side: PositionSide,
     policy: &EnforcedPolicy,
     position: &SidePosition,
-    stop_override: Option<&StopOverride>,
-    opening: Option<&ExactOpening>,
-    budget: Option<&ExactBudget>,
+    options: ExactOptions<'_>,
 ) -> Option<ExactWorlds> {
+    let ExactOptions {
+        stop_override,
+        opening,
+        budget,
+        closer_terms,
+    } = options;
     let fresh = ExactBudget::fresh();
     let budget = budget.unwrap_or(&fresh);
     let ctx = &book.ctx;
@@ -748,12 +783,29 @@ pub(crate) fn exact_venue_worlds(
                 == Some(OrderStopScope::Position),
         });
     }
-    // a market send in flight fills at once, if at all, at the market less the buffer; a heard one surely does
+    let mut extra_ids = Vec::new();
+    let mut extra_sends = Vec::new();
+    let added_entry_worlds = closer_terms
+        && (fires_at_once
+            || book.extra_entries.iter().flatten().any(|entry| {
+                entry.side == entry_side
+                    && !entry.close_only
+                    && entry.native_size != 0.0
+                    && !entry.market_filled
+            }));
     for entry in book.extra_entries.iter().flatten() {
         if entry.side != entry_side || entry.close_only || entry.native_size == 0.0 {
             continue;
         }
-        if !valid_size(Some(entry.native_size)) || !entry.market_filled || entry.trigger.is_some() {
+        if !valid_size(Some(entry.native_size)) || entry.trigger.is_some() {
+            return None;
+        }
+        if !entry.market_filled
+            && (!closer_terms
+                || entry.filled
+                || !valid_price(Some(entry.price))
+                || !after(entry.price, reference))
+        {
             return None;
         }
         if entry.worst_fill.is_some()
@@ -763,9 +815,43 @@ pub(crate) fn exact_venue_worlds(
         {
             return None;
         }
+        if added_entry_worlds {
+            let reservation = book.reservation_of.as_ref().and_then(|of| of(entry));
+            let mut ids = Vec::new();
+            for id in entry.id.iter().chain(
+                reservation
+                    .as_ref()
+                    .and_then(|reservation| reservation.order_id.as_ref()),
+            ) {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+            for id in ids {
+                if extra_ids.contains(&id) || book.orders.iter().any(|row| row.id == id) {
+                    return None;
+                }
+                extra_ids.push(id);
+            }
+            if let Some(reservation) = reservation {
+                if extra_sends.contains(&reservation.send_id) {
+                    return None;
+                }
+                extra_sends.push(reservation.send_id);
+            }
+        }
         let bracket = entry.stop?;
-        if bracket.is_some_and(|bracket| !(valid_price(Some(bracket)) && after(bracket, reference)))
-        {
+        if bracket.is_some_and(|bracket| {
+            !(valid_price(Some(bracket))
+                && after(
+                    bracket,
+                    if entry.market_filled {
+                        reference
+                    } else {
+                        entry.price
+                    },
+                ))
+        }) {
             return None;
         }
         if entry
@@ -784,8 +870,12 @@ pub(crate) fn exact_venue_worlds(
                 optional += 1;
                 Some(optional - 1)
             },
-            price: None,
-            fill_price: at_once_fill(entry.price),
+            price: (!entry.market_filled).then_some(entry.price),
+            fill_price: if entry.market_filled {
+                at_once_fill(entry.price)
+            } else {
+                entry.price
+            },
             size: entry.native_size,
             partial: !entry.filled && may_part(entry.native_size),
             bracket,
@@ -822,9 +912,18 @@ pub(crate) fn exact_venue_worlds(
         return None;
     }
     // what fills at once may fill before a stop that fires at once or after it: the gate prices neither order
-    if fires_at_once && entries.iter().any(|entry| entry.price.is_none()) {
-        return None;
-    }
+    let at_once_reference = if fires_at_once && entries.iter().any(|entry| entry.price.is_none()) {
+        if !closer_terms
+            || entries
+                .iter()
+                .any(|entry| entry.price.is_none() && entry.partial)
+        {
+            return None;
+        }
+        Some(reference)
+    } else {
+        None
+    };
     // a part filling at a stop's price before it fires and the rest after it is no world listed here
     let triggers: Vec<f64> = stops
         .iter()
@@ -897,6 +996,7 @@ pub(crate) fn exact_venue_worlds(
         budget,
         stops: &stops,
         buffer,
+        at_once_reference,
     };
     let mut worlds: Vec<ExactWorld> = Vec::new();
     for kept in 0..1u32 << optional {

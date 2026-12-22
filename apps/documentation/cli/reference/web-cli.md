@@ -95,7 +95,7 @@ A few cases where the web CLI is the wrong tool:
 | Want                                                            | Use                                                                      |
 | --------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | Watch a TWAP from a `wp --all` panel without leaving your shell | Standalone, `wp --all`                                                   |
-| Check current TradingView webhook status                        | [Hooks & webhooks](../operations/hooks-and-webhooks.md)                  |
+| Run a command through a local HTTP hook                         | Standalone (see [Local hooks](../operations/hooks-and-webhooks.md))     |
 | Record an L2 orderbook to SQLite                                | Standalone (see [Recording](../operations/recording.md))                 |
 | Leave the listener up overnight while the browser is asleep     | Standalone — pair it with the web tab                                    |
 
