@@ -2681,6 +2681,8 @@
     "notifications-news-group": "Market-moving news",
     "notifications-news": "News on this phone",
     "notifications-news-details": "A news item must match every condition you set; any entry in a list counts. Impact and confidence only match items that were scored.",
+    "notifications-market-events": "Market moves and US data",
+    "notifications-market-events-details": "Get a push when news moves the market and when a scheduled US number such as CPI or jobs is due or released.",
     "notifications-min-impact": "Minimum impact",
     "notifications-impact-high": "High",
     "notifications-impact-medium": "Medium and high",
