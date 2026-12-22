@@ -25,6 +25,7 @@ mod settings;
 mod signing;
 pub(crate) use settings::SettingsConflict;
 use signing::AccountSigner;
+mod flowstack_cap;
 mod proof_queue;
 mod resident_budget;
 mod retention;
@@ -1415,6 +1416,7 @@ struct InitAttempt<'a> {
     _probe: Option<ProbePermit>,
     budget: &'a resident_budget::Budget,
     resident_reservation: Option<resident_budget::Reservation<'a>>,
+    _flowstack_slot: Option<flowstack_cap::Reservation>,
     retired_resident: Option<Arc<Account>>,
 }
 
@@ -1511,6 +1513,7 @@ pub struct Registry {
     pending_inits: PendingInits,
     proof_queues: proof_queue::ProofQueues,
     resident_budget: resident_budget::Budget,
+    flowstack_cap: flowstack_cap::FlowstackCap,
     parked: Mutex<HashMap<String, Parked>>,
     /// Only an init carrying an explicit Delegated choice (`claimDelegated`) lifts one.
     /// Lock order: `accounts` before this.
@@ -2105,6 +2108,7 @@ impl Registry {
             pending_inits: Arc::default(),
             proof_queues: Default::default(),
             resident_budget: Default::default(),
+            flowstack_cap: Default::default(),
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
@@ -2144,6 +2148,20 @@ impl Registry {
     pub fn with_resident_limits(mut self, limits: crate::config::ResidentLimits) -> Self {
         self.resident_budget = resident_budget::Budget::new(limits);
         self
+    }
+
+    pub fn with_flowstack_limits(mut self, limits: crate::config::FlowstackLimits) -> Self {
+        self.flowstack_cap = flowstack_cap::FlowstackCap::new(limits);
+        self
+    }
+
+    /// See [`flowstack_cap::FlowstackCap::open_socket`].
+    pub(crate) fn open_flowstack_socket(
+        &self,
+        user: &str,
+        limit: usize,
+    ) -> Result<Option<Arc<()>>, ()> {
+        self.flowstack_cap.open_socket(user, limit)
     }
 
     pub fn with_router_lease(mut self, config: crate::router_lease::Config) -> Self {
@@ -2477,6 +2495,10 @@ impl Registry {
         };
         authority.check_admission()?;
         let key = (user.to_owned(), name.to_owned());
+        let flowstack_slot = self
+            .flowstack_cap
+            .reserve(&self.accounts, &key)
+            .map_err(|reason| reason.message().to_owned())?;
         {
             let mut pending = self.pending_inits.lock().unwrap();
             let incarnation = pending
@@ -2508,6 +2530,7 @@ impl Registry {
             _probe: None,
             budget: &self.resident_budget,
             resident_reservation: None,
+            _flowstack_slot: flowstack_slot,
             retired_resident: None,
         })
     }
@@ -2640,6 +2663,10 @@ impl Registry {
             return Err("The server is restarting; reconnecting".into());
         }
         let delegated = setup.is_some();
+        // The session refuses this first; no other caller may install such a key either.
+        if delegated && crate::auth::is_flowstack_user(user) {
+            return Err(crate::envelope::DELEGATED_NOT_OFFERED.into());
+        }
         let requested = if delegated {
             crate::envelope::AccountSigningMode::Delegated
         } else {

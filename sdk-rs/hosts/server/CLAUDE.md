@@ -5,6 +5,12 @@ changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
 `cargo clippy -p safe-cex-exchange-server --all-targets` from `sdk-rs/`.
 
+## Token issuers
+
+The key that verified a token decides its user's namespace (`fs:` for Flowstack), never
+a claim, and `auth::is_flowstack_user` is the only test for it. Contract: `DESIGN.md`
+Authentication.
+
 ## Builder-fee exemption
 
 `builderFeeExempt` comes only from the verified proxy-token claim, per building session,
