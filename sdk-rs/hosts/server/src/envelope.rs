@@ -736,6 +736,26 @@ pub(crate) fn delegated_not_offered(account_name: &str) -> String {
     )
 }
 
+/// This user's app may not open accounts on the exchange the init names.
+pub(crate) fn exchange_not_offered(account_name: &str, message: &str) -> String {
+    msg(
+        account_name,
+        "error",
+        json!([
+            message,
+            {
+                "forceToast": true,
+                "initRefused": true,
+                "kind": "admission",
+                "reason": "exchange_not_offered",
+                "transient": false,
+                "outcome": "notSent",
+                "attached": false,
+            }
+        ]),
+    )
+}
+
 /// Resident mode describes the account, not authority granted to this candidate.
 pub fn init_mode_transition_refused(
     account_name: &str,

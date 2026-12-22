@@ -72,6 +72,13 @@ impl FlowstackCap {
         Ok(())
     }
 
+    /// Why this user may not open an account on `venue`; Tealstreet's users may use any.
+    pub(super) fn exchange_refusal(&self, user: &str, venue: &str) -> Option<String> {
+        is_flowstack_user(user)
+            .then(|| self.limits.exchange_refusal(venue))
+            .flatten()
+    }
+
     /// `None` for Tealstreet's users, who are outside the cap and never take the lock.
     pub(super) fn reserve(
         &self,
