@@ -163,6 +163,13 @@ pub struct AutoStopState {
     read_generation: u64,
     owned_changes: Vec<AutoStopOwned>,
     reads: Vec<OwnershipRead>,
+    /// TS learnedBands (TEAL-643): the nearer band a venue's distance refusal taught each side, in
+    /// bps from the reference, keyed `account\0symbol\0side`. Memory only, like the web's.
+    learned_bands: BTreeMap<String, f64>,
+}
+
+fn band_key(account: &str, symbol: &str, side: PositionSide) -> String {
+    format!("{account}\u{0}{symbol}\u{0}{}", side_name(side))
 }
 
 fn side_name(side: PositionSide) -> &'static str {
@@ -414,6 +421,7 @@ impl AutoStopState {
             read_generation: 0,
             owned_changes: Vec::new(),
             reads: Vec::new(),
+            learned_bands: BTreeMap::new(),
         }
     }
 
@@ -1561,7 +1569,54 @@ impl AutoStopState {
         }
     }
 
-    /// TS: withFrozenMaxLoss. TS default: `includeResting` false.
+    /// TS: learnedAutoStopBand.
+    pub fn learned_auto_stop_band(
+        &self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) -> Option<f64> {
+        self.learned_bands
+            .get(&band_key(account, symbol, side))
+            .copied()
+    }
+
+    /// TS: learnAutoStopBand.
+    pub fn learn_auto_stop_band(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        bps: f64,
+    ) {
+        self.learned_bands
+            .insert(band_key(account, symbol, side), bps);
+    }
+
+    /// TS: forgetLearnedAutoStopBand.
+    pub fn forget_learned_auto_stop_band(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) {
+        self.learned_bands.remove(&band_key(account, symbol, side));
+    }
+
+    /// TS: withLearnedAutoStopBand. The book with each side's learned band, if any.
+    pub fn with_learned_auto_stop_band(&self, book: Book, account: &str, symbol: &str) -> Book {
+        let long = self.learned_auto_stop_band(account, symbol, PositionSide::Long);
+        let short = self.learned_auto_stop_band(account, symbol, PositionSide::Short);
+        if long.is_none() && short.is_none() {
+            return book;
+        }
+        Book {
+            auto_stop_max_adverse_move_bps: Some(PerSide { long, short }),
+            ..book
+        }
+    }
+
+    /// TS: withFrozenMaxLoss, with any learned band (TEAL-643). TS default: `includeResting` false.
     pub fn with_frozen_max_loss(
         &self,
         book: &Book,
@@ -1578,7 +1633,7 @@ impl AutoStopState {
                     &policy.max_loss,
                     include_resting,
                 ));
-                out
+                self.with_learned_auto_stop_band(out, account, symbol)
             }
             _ => book.clone(),
         }
