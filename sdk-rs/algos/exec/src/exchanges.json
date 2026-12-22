@@ -211,24 +211,6 @@
     ]
   },
   {
-    "name": "okxeu",
-    "displayName": "OKX EU",
-    "requiredFields": [
-      "apiKey",
-      "apiSecret",
-      "passphrase"
-    ]
-  },
-  {
-    "name": "okxeudemo",
-    "displayName": "OKX EU Demo",
-    "requiredFields": [
-      "apiKey",
-      "apiSecret",
-      "passphrase"
-    ]
-  },
-  {
     "name": "okxspot",
     "displayName": "OKX Spot",
     "requiredFields": [
@@ -240,6 +222,24 @@
   {
     "name": "okxdemospot",
     "displayName": "OKX Demo Spot",
+    "requiredFields": [
+      "apiKey",
+      "apiSecret",
+      "passphrase"
+    ]
+  },
+  {
+    "name": "okxeu",
+    "displayName": "OKX EU",
+    "requiredFields": [
+      "apiKey",
+      "apiSecret",
+      "passphrase"
+    ]
+  },
+  {
+    "name": "okxeudemo",
+    "displayName": "OKX EU Demo",
     "requiredFields": [
       "apiKey",
       "apiSecret",

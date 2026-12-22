@@ -519,6 +519,8 @@ mod activation_tests {
             "okxdemo",
             "okxeu",
             "okxeudemo",
+            "okxspot",
+            "okxdemospot",
             "bitget",
             "bitgetusdc",
             "bitgetinverse",

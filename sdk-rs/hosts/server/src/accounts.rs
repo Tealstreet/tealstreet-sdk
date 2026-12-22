@@ -7580,7 +7580,14 @@ pub(crate) mod tests {
     #[test]
     fn a_valid_okx_sub_broker_code_reaches_the_okx_engine_options() {
         let code = format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#);
-        for venue in ["okx", "okxeu", "okxdemo", "okxeudemo"] {
+        for venue in [
+            "okx",
+            "okxeu",
+            "okxdemo",
+            "okxeudemo",
+            "okxspot",
+            "okxdemospot",
+        ] {
             let init = okx_init(venue, &code);
             // DELEGATED construction parses these same options before adding its signer.
             let native: safe_cex_venues::EngineOptions =

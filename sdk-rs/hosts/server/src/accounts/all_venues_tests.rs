@@ -59,7 +59,7 @@ fn hosted_identity_covers_each_declared_remote_venue() {
         );
         alias = first.clone();
         alias.testnet = Some(true);
-        if matches!(venue.as_str(), "okxdemo" | "okxeudemo") {
+        if matches!(venue.as_str(), "okxdemo" | "okxeudemo" | "okxdemospot") {
             assert_eq!(digest(&alias), id, "effective demo: {venue}");
         } else {
             assert_ne!(digest(&alias), id, "networks: {venue}");
@@ -73,7 +73,7 @@ fn hosted_identity_covers_each_declared_remote_venue() {
         checked += 1;
     }
     // Derive enabled remote signing in the wallet list; its identity test is below.
-    assert_eq!(checked, 32);
+    assert_eq!(checked, 34);
 }
 
 #[test]
@@ -209,6 +209,8 @@ fn hosted_identity_scopes_related_markets_and_separates_sites_and_demo() {
         &["bitget", "bitgetinverse", "bitgetusdc"][..],
         &["kucoin", "kucoinspot"][..],
         &["coinbase", "coinbasespot"][..],
+        &["okx", "okxspot"][..],
+        &["okxdemo", "okxdemospot"][..],
     ] {
         let id = digest(&init(family[0], "synthetic-key"));
         for venue in family {
@@ -220,6 +222,7 @@ fn hosted_identity_scopes_related_markets_and_separates_sites_and_demo() {
         ("okx", "okxeu"),
         ("okx", "okxdemo"),
         ("okxeu", "okxeudemo"),
+        ("okxspot", "okxdemospot"),
     ] {
         assert_ne!(
             digest(&init(main, "synthetic-key")),
@@ -306,7 +309,7 @@ fn captured_passphrases_change_settings_but_not_public_identity() {
         assert!(!first.fingerprint().contains("synthetic-passphrase-A"));
         checked += 1;
     }
-    assert_eq!(checked, 9);
+    assert_eq!(checked, 11);
 
     let mut kucoin = init("kucoin", "synthetic-key-A");
     kucoin.passphrase = Some("device-derived-control-A".into());
@@ -467,7 +470,11 @@ fn hosted_identity_uses_effective_demo_network_not_redundant_flags() {
     };
     assert_eq!(network("bybit", true), network("bybitdemo", true));
     assert_ne!(network("bybitdemo", false), network("bybitdemo", true));
-    for (main, demo) in [("okx", "okxdemo"), ("okxeu", "okxeudemo")] {
+    for (main, demo) in [
+        ("okx", "okxdemo"),
+        ("okxeu", "okxeudemo"),
+        ("okxspot", "okxdemospot"),
+    ] {
         assert_eq!(network(main, true), network(demo, false));
         assert_eq!(network(main, true), network(demo, true));
         assert_ne!(network(main, false), network(demo, false));
