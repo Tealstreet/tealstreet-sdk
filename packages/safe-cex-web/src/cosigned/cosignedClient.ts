@@ -1,0 +1,398 @@
+/**
+ * A COSIGNED client for one page: the hosted server runs each account's streams and algos,
+ * and this page keeps the secret, answers the server's signing requests and sends manual
+ * orders itself. Order calls go through the returned exchange, whose store the server feeds.
+ */
+import type { BaseExchange } from '@tealstreet/safe-cex/src/exchanges/base';
+import type { ExchangeName, ExchangeOptions } from '@tealstreet/safe-cex/src/types';
+import type { HostSignRefusalReport } from './signRefusal';
+
+import { ReconnectingWebSocket } from '@tealstreet/reconnecting-websocket/src/ReconnectingWebsocket';
+import { createExchange } from '@tealstreet/safe-cex/src';
+
+import { frameFedReady, ingestSourceFrame } from './frameFed';
+import {
+  acceptFrameAccountSnapshot,
+  configureFrameClient,
+  forgetFrameAccount,
+  processFrame,
+  registerFrameAccount,
+  requestFrameAccountSnapshot,
+  resetAllFrameState,
+} from './hostedFrameClient';
+import { buildHostedInitPayload } from './hostedInitPayload';
+import {
+  answerEcho,
+  appendQueryParam,
+  DRAINING_CLOSE_CODE,
+  notSentReply,
+  PING_INTERVAL_MS,
+  PONG_FRAME_PREFIX,
+  PONG_TIMEOUT_MS,
+  readSessionFrame,
+  SESSION_FRAME_PREFIX,
+  withResumeParams,
+} from './hostedProtocol';
+import { refusesCosignedInit } from './hostedVenues';
+import { respondToJoinProof } from './joinProofTransport';
+import { forgetSigningAccount, isSignRequestFrame, registerSigningExchange } from './signingHost';
+import { createSignRequestResponder, type SignResponderAccount } from './signRequestResponder';
+
+/** Engine events the server acts on. Order calls are not among them: the page sends those itself. */
+const FORWARDED_OPS = [
+  'callMethod',
+  'updatePositions',
+  'chaser:start',
+  'chaser:terminate',
+  'chaser:amend',
+  'twap:start',
+  'twap:resume',
+  'twap:pause',
+  'twap:stop',
+  'twap:amend',
+] as const;
+
+/** Server events whose `data` is the emitted value itself. */
+const VALUE_EVENTS: ReadonlySet<unknown> = new Set(['callMethod:done', 'updatePositions:done']);
+/** Server events whose `data` is an argument list. */
+const LIST_EVENTS: ReadonlySet<unknown> = new Set([
+  'error',
+  'warning',
+  'log',
+  'fill',
+  'chaser:amended',
+  'chaser:complete',
+  'twap:complete',
+]);
+
+/** An account the server still does not list this long after its init is sent again. */
+const REINIT_AFTER_MS = 30_000;
+
+export interface CosignedClientOptions {
+  /** The hosted account socket, e.g. `wss://host/account`. */
+  url: string;
+  /** A current access token for that server; asked for on every connection attempt. */
+  getToken: () => string | Promise<string>;
+  onConnection?: (connected: boolean) => void;
+  /** A signing request this page refused, or one that is running slowly. */
+  onSignIssue?: (report: HostSignRefusalReport) => void;
+}
+
+export interface CosignedAccountOptions {
+  accountName: string;
+  exchangeName: ExchangeName;
+  /** The account's safe-cex options. `secret` stays in this page. */
+  options: ExchangeOptions;
+}
+
+export interface CosignedAccount {
+  exchange: BaseExchange;
+  /** Resolves with the server's first snapshot; rejects if the server refuses the account. */
+  ready: Promise<void>;
+  dispose(): void;
+}
+
+interface Entry extends SignResponderAccount {
+  accountName: string;
+  instanceId: string;
+  initPayload: Record<string, unknown>;
+  exchange: BaseExchange;
+  attached: boolean;
+  initSentAt: number;
+  publishing: boolean;
+  resolve(): void;
+  refuse(error: Error): void;
+  dispose(): void;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+let pageHasClient = false;
+
+/** Opens the socket. One client per page: frame and signing state are shared by account name. */
+export function createCosignedClient({ url, getToken, onConnection, onSignIssue }: CosignedClientOptions) {
+  if (pageHasClient) throw new Error('This page already has a COSIGNED client; add the account to it');
+  pageHasClient = true;
+
+  const accounts = new Map<string, Entry>();
+  const adding = new Set<string>();
+  let closed = false;
+  let connected = false;
+  let generation = 0;
+  let nextPortId = 0;
+  let resumeId: string | null = null;
+  let resumeProof: string | null = null;
+  let lastInboundAt = 0;
+  let pingTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const ws = new ReconnectingWebSocket(
+    async () => withResumeParams(appendQueryParam(url, 'proxyToken', await getToken()), resumeId),
+    undefined,
+    {
+      minReconnectionDelay: 1000 + Math.random() * 2000,
+      maxReconnectionDelay: 10_000,
+      connectionTimeout: 10_000,
+      // Every open re-sends what the session needs, and a command must never reach a later connection.
+      maxEnqueuedMessages: 0,
+    },
+  );
+  const isOpen = () => !closed && ws.readyState === ws.OPEN;
+  const send = (message: object): boolean => {
+    if (!isOpen()) return false;
+    ws.send(JSON.stringify(message));
+    return true;
+  };
+
+  const responder = createSignRequestResponder<Entry>({
+    accounts,
+    generation: () => generation,
+    isOpen,
+    send,
+    report: (report) => onSignIssue?.(report),
+    forward(portId, payload) {
+      const entry = [...accounts.values()].find((candidate) => candidate.portId === portId);
+      if (!entry) return;
+      const { instanceId } = entry;
+      if (payload.op === 'join_proof_request') {
+        const token = payload.joinProofToken as number;
+        void respondToJoinProof(
+          payload.data as string,
+          { accountName: entry.accountName, exchangeName: entry.exchangeName, instanceId },
+          entry.exchange,
+          () => accounts.get(entry.accountName) === entry,
+          (response) => responder.acceptJoinProof(portId, token, instanceId, response),
+        );
+        return;
+      }
+      // Every account here signs in place, so only a request of an unknown kind is handed on.
+      const { id } = (payload.data ?? {}) as { id?: unknown };
+      const refusal = { id, error: 'This page cannot sign this kind of request', reason: 'unsupported_type' };
+      responder.acceptReply(portId, { instanceId, data: refusal, signRoute: payload.signRoute });
+    },
+  });
+
+  configureFrameClient({
+    requestSnapshot(accountName) {
+      const entry = accounts.get(accountName);
+      if (!entry?.attached) return false;
+      return send({ t: 'msg', d: { op: 'sendSnapshot', accountName, instanceId: entry.instanceId } });
+    },
+  });
+
+  function sendInit(entry: Entry): void {
+    if (send({ t: 'init', d: entry.initPayload })) entry.initSentAt = performance.now();
+  }
+
+  /** Nothing sent, signed or decoded on one connection carries over to another. */
+  function connectionChanged(): void {
+    generation++;
+    responder.connectionChanged();
+    resetAllFrameState();
+    for (const entry of accounts.values()) {
+      entry.admissionRevision++;
+      entry.attached = false;
+      entry.exchange.store.invalidateOrdersReadProof();
+    }
+  }
+
+  function schedulePing(): void {
+    clearTimeout(pingTimer);
+    const scheduledAt = Date.now();
+    pingTimer = setTimeout(() => {
+      const now = Date.now();
+      // A suspended page wakes to an old timestamp: give the socket one fresh window first.
+      if (now - scheduledAt > PING_INTERVAL_MS * 2) lastInboundAt = now;
+      if (now - lastInboundAt > PONG_TIMEOUT_MS) {
+        ws.reconnect();
+        return;
+      }
+      send({ t: 'ping', d: { accounts: [...accounts.keys()] } });
+      schedulePing();
+    }, PING_INTERVAL_MS);
+  }
+
+  function deliver(entry: Entry, payload: Record<string, unknown>): void {
+    const { exchange } = entry;
+    const { op, data } = payload;
+    if (op === 'frame' && data instanceof ArrayBuffer) {
+      const snapshot = payload.snapshot === true;
+      entry.publishing = true;
+      try {
+        if (!ingestSourceFrame(exchange, data, snapshot)) return;
+      } finally {
+        entry.publishing = false;
+      }
+      if (!snapshot) return;
+      acceptFrameAccountSnapshot(entry.accountName, data);
+      entry.attached = true;
+      entry.resolve();
+    } else if (op === 'frame:gap') {
+      exchange.store.invalidateOrdersReadProof();
+    } else if (VALUE_EVENTS.has(op)) {
+      exchange.emitter.emit(op as string, data);
+    } else if (op === 'engine-event') {
+      const [event] = Array.isArray(data) ? data : [data];
+      if (event) exchange.emitter.emit('engine-event', event, 'source');
+    } else if (LIST_EVENTS.has(op)) {
+      const args: unknown[] = Array.isArray(data) ? data : [data];
+      exchange.emitter.emit(op as string, ...args);
+      if (op === 'error' && isRecord(args[1]) && args[1].initRefused === true) entry.refuse(new Error(String(args[0])));
+    }
+  }
+
+  ws.onopen = () => {
+    const presentedProof = resumeProof;
+    connectionChanged();
+    connected = true;
+    lastInboundAt = Date.now();
+    // Always the first frame of a resumed session.
+    if (presentedProof) send({ t: 'resume', d: { resumeProof: presentedProof } });
+    for (const entry of accounts.values()) sendInit(entry);
+    schedulePing();
+    onConnection?.(true);
+  };
+
+  ws.onclose = (event) => {
+    clearTimeout(pingTimer);
+    // A draining server released the session instead of parking it.
+    if (event.code === DRAINING_CLOSE_CODE) {
+      resumeId = null;
+      resumeProof = null;
+    }
+    if (!connected) return;
+    connected = false;
+    connectionChanged();
+    onConnection?.(false);
+  };
+
+  ws.onmessage = (event: MessageEvent) => {
+    const raw: unknown = event.data;
+    if (closed || typeof raw !== 'string' || answerEcho(raw, send)) return;
+    lastInboundAt = Date.now();
+    if (raw.startsWith(SESSION_FRAME_PREFIX)) {
+      const session = readSessionFrame(raw);
+      if (session?.resumeId) resumeId = session.resumeId;
+      if (session) ({ resumeProof } = session);
+      return;
+    }
+    let frame: { t?: unknown; d?: unknown };
+    try {
+      frame = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    const data = isRecord(frame.d) ? frame.d : undefined;
+    if (isSignRequestFrame(raw)) {
+      responder.receive(raw, data);
+    } else if (raw.startsWith(PONG_FRAME_PREFIX)) {
+      if (!Array.isArray(data?.accounts)) return;
+      const held = new Set<unknown>(data.accounts);
+      for (const entry of accounts.values())
+        if (!held.has(entry.accountName) && performance.now() - entry.initSentAt > REINIT_AFTER_MS) sendInit(entry);
+    } else if (frame.t === 'msg' && data) {
+      const entry = accounts.get(data.accountName as string);
+      if (!entry || (data.instanceId !== undefined && data.instanceId !== entry.instanceId)) return;
+      for (const payload of processFrame(data, entry.accountName, entry.instanceId)) deliver(entry, payload);
+    }
+  };
+
+  function forwardToServer(entry: Entry, op: string, data: unknown): void {
+    const { accountName, instanceId, exchange } = entry;
+    if (entry.attached && send({ t: 'msg', d: { op, data, instanceId, accountName } })) return;
+    const reason = 'Not connected to the exchange server; nothing was sent.';
+    const reply = notSentReply(op, data, instanceId, reason);
+    // The caller attaches its reply listener around this event.
+    queueMicrotask(() => {
+      if (reply) exchange.emitter.emit(reply.op, reply.data);
+      else exchange.emitter.emit('error', `${op} was not run: ${reason}`, { forceToast: true, outcome: 'notSent' });
+    });
+  }
+
+  async function addAccount({ accountName, exchangeName, options }: CosignedAccountOptions): Promise<CosignedAccount> {
+    if (closed) throw new Error('The COSIGNED client is closed');
+    // Asked before anything is sent: an init carries the API key and passphrase.
+    if (refusesCosignedInit(exchangeName)) throw new Error(`${exchangeName} cannot run COSIGNED`);
+    if (options.signingMode === 'delegated') throw new Error('A DELEGATED account does not sign in this page');
+    if (!options.key || !options.secret) throw new Error('A COSIGNED account needs its key and secret in this page');
+    if (accounts.has(accountName) || adding.has(accountName)) throw new Error(`${accountName} is already added`);
+    adding.add(accountName);
+    let exchange: BaseExchange;
+    try {
+      // `workerMirror`: the server owns the streams, so this engine is fed frames and never `start()`ed.
+      exchange = await createExchange(exchangeName, { ...options, workerMirror: true });
+      // The page's engine must be able to sign before the server is asked to run the account.
+      const canSign = await frameFedReady(exchange);
+      if (closed || !canSign) {
+        exchange.dispose();
+        throw new Error(
+          closed ? 'The COSIGNED client is closed' : `${exchangeName} could not start its signer in this page`,
+        );
+      }
+    } finally {
+      adding.delete(accountName);
+    }
+
+    const instanceId = crypto.randomUUID();
+    let resolve!: () => void;
+    let refuse!: (error: Error) => void;
+    const ready = new Promise<void>((onReady, onRefused) => {
+      resolve = onReady;
+      refuse = onRefused;
+    });
+    // The refusal also reaches the exchange's `error` event, so an unread `ready` is not a crash.
+    ready.catch(() => undefined);
+
+    const listeners = FORWARDED_OPS.map((op) => [op, (data: unknown) => forwardToServer(entry, op, data)] as const);
+    const onNeedsSnapshot = () => requestFrameAccountSnapshot(accountName, true, entry.publishing);
+    const entry: Entry = {
+      accountName,
+      exchangeName,
+      instanceId,
+      portId: ++nextPortId,
+      initPayload: { ...buildHostedInitPayload(accountName, exchangeName, { ...options }), instanceId },
+      admissionRevision: 0,
+      joinProofOnPage: true,
+      exchange,
+      attached: false,
+      initSentAt: -Infinity,
+      publishing: false,
+      resolve,
+      refuse,
+      dispose() {
+        if (accounts.get(accountName) !== entry) return;
+        send({ t: 'dispose', d: { accountName } });
+        accounts.delete(accountName);
+        entry.stopNoticesRetired = true;
+        forgetSigningAccount(accountName);
+        forgetFrameAccount(accountName);
+        for (const [op, listener] of listeners) exchange.off(op, listener);
+        exchange.off('frameFed:needsSnapshot', onNeedsSnapshot);
+        refuse(new Error(`${accountName} was closed`));
+        exchange.dispose();
+      },
+    };
+    for (const [op, listener] of listeners) exchange.on(op, listener);
+    exchange.on('frameFed:needsSnapshot', onNeedsSnapshot);
+    registerFrameAccount(accountName, exchangeName, undefined);
+    registerSigningExchange(accountName, exchange);
+    accounts.set(accountName, entry);
+    sendInit(entry);
+    return { exchange, ready, dispose: entry.dispose };
+  }
+
+  return {
+    addAccount,
+    /** Stops every account's session on the server, then closes the socket. */
+    close(): void {
+      if (closed) return;
+      for (const entry of [...accounts.values()]) entry.dispose();
+      closed = true;
+      pageHasClient = false;
+      clearTimeout(pingTimer);
+      ws.close();
+    },
+  };
+}
+
+export type CosignedClient = ReturnType<typeof createCosignedClient>;
