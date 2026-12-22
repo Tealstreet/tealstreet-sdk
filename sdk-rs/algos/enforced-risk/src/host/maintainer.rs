@@ -27,7 +27,8 @@ use crate::types::{
     PositionSide, is_positive_finite,
 };
 use crate::venues::{
-    AutoStopKind, AutoStopVenueSupport, auto_stop_places_before_cancel, auto_stop_venue_support,
+    AutoStopKind, AutoStopRefusalInput, AutoStopVenueSupport, auto_stop_move_after_refusal,
+    auto_stop_places_before_cancel, auto_stop_refused_for_distance, auto_stop_venue_support,
 };
 use crate::{auto_stop_opening, auto_stop_price, read_enforced_risk_budget};
 
@@ -100,6 +101,14 @@ pub enum Event {
     RecheckAfter { k: String, delay_ms: f64 },
     /// The recheck of `k` is no longer wanted (TS clearFirstStopRefusal).
     CancelRecheck { k: String },
+    /// TS recordAutoStopLifecycle `repricedToBand` (TEAL-643): the venue refused the stop at `from`
+    /// for its distance, and the side now prices within `max_adverse_move_bps`.
+    RepricedToBand {
+        k: String,
+        from: Option<f64>,
+        max_adverse_move_bps: f64,
+        message: String,
+    },
 }
 
 /// A venue write the pass asks for. Every stop it places is reduce-only and minted with the
@@ -230,6 +239,20 @@ struct Backoff {
     retry_at: f64,
 }
 
+/// TS: RefusedPrice. A stop price the venue refused for its distance, held back until `until`.
+#[derive(Clone, Debug, PartialEq)]
+struct RefusedPrice {
+    price: f64,
+    reason: String,
+    hold_ms: f64,
+    until: f64,
+}
+
+/// TS: REFUSED_PRICES_KEPT.
+const REFUSED_PRICES_KEPT: usize = 8;
+/// TS: MAX_REPRICES_PER_PASS. Learning a band re-plans in the same pass at most this often.
+pub const MAX_REPRICES_PER_PASS: u32 = 4;
+
 #[derive(Clone, Copy, Debug)]
 struct BlofinStopSlotHold {
     refused_at: f64,
@@ -282,6 +305,12 @@ pub struct MaintainerState {
     warned: BTreeMap<String, String>,
     /// Sides whose stop last shared its order with a take profit (Bitunix, TEAL-939).
     shared_stops: BTreeMap<String, SharedStop>,
+    /// TS refusedPrices and lastSentPrice (TEAL-643): prices the venue refused for their distance,
+    /// and the price this pass last wrote, which a refusal is read against.
+    refused_prices: BTreeMap<String, Vec<RefusedPrice>>,
+    last_sent_price: BTreeMap<String, f64>,
+    /// When each side's recheck asked for is due (TS `recheckTimers`).
+    recheck_due: BTreeMap<String, f64>,
     events: Vec<Event>,
     /// A sent stop arrives only by an id its answer returned, never by its price: see
     /// [`MaintainerState::arriving_by_id`].
@@ -604,7 +633,9 @@ impl MaintainerState {
         }
     }
 
-    fn recheck_after(&mut self, k: &str, delay_ms: f64) {
+    fn recheck_after(&mut self, k: &str, delay_ms: f64, now: f64) {
+        self.recheck_due
+            .insert(k.to_owned(), now + delay_ms + 100.0);
         self.events.push(Event::RecheckAfter {
             k: k.to_owned(),
             delay_ms,
@@ -622,8 +653,112 @@ impl MaintainerState {
         self.no_loosen_until.get(k).copied().unwrap_or(0.0) > now
     }
 
+    /// TS `recheckTimers.has(k)`: a recheck of the side not yet due.
+    fn recheck_pending(&self, k: &str, now: f64) -> bool {
+        self.recheck_due.get(k).is_some_and(|due| *due > now)
+    }
+
+    /// TS: forgetLearnedBand.
+    fn forget_learned_band(
+        &mut self,
+        state: &mut AutoStopState,
+        k: &str,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) {
+        state.forget_learned_auto_stop_band(account, symbol, side);
+        self.refused_prices.remove(k);
+        self.last_sent_price.remove(k);
+    }
+
+    /// TS: heldRefusal. The refusal of `price` still holding it back, if any.
+    fn held_refusal(&self, k: &str, price: f64, market: &Market, now: f64) -> Option<RefusedPrice> {
+        self.refused_prices
+            .get(k)?
+            .iter()
+            .find(|r| r.until > now && same_price(Some(r.price), price, market))
+            .cloned()
+    }
+
+    /// TS: learnBandFromRefusal. Where the venue refused the side's stop for its distance, hold
+    /// the refused price back for its backoff and, when `relearn`, keep the nearer band the
+    /// refusal teaches and lift the first stop's backoff. True when it learned one.
+    #[allow(clippy::too_many_arguments)] // the TS function's own parameters
+    fn learn_band_from_refusal(
+        &mut self,
+        state: &mut AutoStopState,
+        k: &str,
+        m: &str,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        message: &str,
+        plan: &SidePlan,
+        relearn: bool,
+        now: f64,
+    ) -> bool {
+        let Some(reference) = plan.reference else {
+            return false;
+        };
+        if !auto_stop_refused_for_distance(message) {
+            return false;
+        }
+        let rejected_price = self.last_sent_price.get(k).copied();
+        if let Some(rejected) = rejected_price {
+            let held = self.refused_prices.remove(k).unwrap_or_default();
+            let prior = held
+                .iter()
+                .find(|r| same_price(Some(r.price), rejected, &plan.market))
+                .map(|r| r.hold_ms);
+            let mut kept: Vec<RefusedPrice> = held
+                .into_iter()
+                .filter(|r| !same_price(Some(r.price), rejected, &plan.market))
+                .collect();
+            let hold_ms = math_min(
+                prior.unwrap_or(WHOLE_PENDING_MS / 2.0) * 2.0,
+                FIRST_STOP_MAX_BACKOFF_MS,
+            );
+            kept.push(RefusedPrice {
+                price: rejected,
+                reason: message.to_owned(),
+                hold_ms,
+                until: now + hold_ms,
+            });
+            let excess = kept.len().saturating_sub(REFUSED_PRICES_KEPT);
+            kept.drain(..excess);
+            self.refused_prices.insert(k.to_owned(), kept);
+            // an amend refusal arms no backoff of its own: look again when the hold ends, frame or not
+            if !self.recheck_pending(k, now) {
+                self.recheck_after(k, hold_ms, now);
+            }
+        }
+        if !relearn {
+            return false;
+        }
+        let Some(learned) = auto_stop_move_after_refusal(&AutoStopRefusalInput {
+            is_long: side == PositionSide::Long,
+            reference,
+            message: message.to_owned(),
+            rejected_price,
+            max_adverse_move_bps: state.learned_auto_stop_band(account, symbol, side),
+        }) else {
+            return false;
+        };
+        state.learn_auto_stop_band(account, symbol, side, learned);
+        self.clear_first_stop_refusal(k, m);
+        self.events.push(Event::RepricedToBand {
+            k: k.to_owned(),
+            from: rejected_price,
+            max_adverse_move_bps: learned,
+            message: message.to_owned(),
+        });
+        true
+    }
+
     /// TS: noteOwnWrite. This session is about to write a loss stop at `price` on the side.
     pub fn note_own_write(&mut self, k: &str, price: f64, now: f64) {
+        self.last_sent_price.insert(k.to_owned(), price);
         let writes = self.own_writes.entry(k.to_owned()).or_default();
         writes.retain(|w| w.until > now);
         writes.push(OwnWrite {
@@ -718,6 +853,7 @@ impl MaintainerState {
 
     fn clear_first_stop_refusal(&mut self, k: &str, m: &str) {
         if self.first_stop_refusals.remove(m).is_some() {
+            self.recheck_due.remove(k);
             self.events.push(Event::CancelRecheck { k: k.to_owned() });
         }
     }
@@ -774,7 +910,7 @@ impl MaintainerState {
         } else {
             awaiting.extend(ids.iter().cloned());
         }
-        self.recheck_after(k, WHOLE_PENDING_MS);
+        self.recheck_after(k, WHOLE_PENDING_MS, now);
     }
 
     fn whole_pending(&self, k: &str, now: f64) -> bool {
@@ -1116,6 +1252,9 @@ impl MaintainerState {
 
     /// TS: forgetAutoStopState with a user change: what `m` told the user goes with its lifetime.
     pub fn forget_memory(&mut self, m: &str) {
+        let k = m.split_once('\u{0}').map_or("", |(_, k)| k);
+        self.refused_prices.remove(k);
+        self.last_sent_price.remove(k);
         self.first_stop_refusals.remove(m);
         self.blofin_stop_slot_holds.remove(m);
         self.consolidate_retry.remove(m);
@@ -1298,6 +1437,8 @@ pub struct SidePass {
     claimed: BTreeSet<String>,
     pending_before_pass: bool,
     stage: Stage,
+    /// TS runPasses' `repriced`: bands learned this round (TEAL-643).
+    repriced: u32,
 }
 
 impl SidePass {
@@ -1317,6 +1458,7 @@ impl SidePass {
             claimed: BTreeSet::new(),
             pending_before_pass: false,
             stage: Stage::Done,
+            repriced: 0,
         }
     }
 
@@ -1371,6 +1513,8 @@ impl SidePass {
         {
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
             ctx.maintainer.forget_consolidation(&m);
+            ctx.maintainer
+                .forget_learned_band(ctx.state, &k, &account, &symbol, side);
             return Some(PassStep::Finished);
         }
         // TEAL-600: an excluded side is the trader's until it is seen flat
@@ -1436,6 +1580,8 @@ impl SidePass {
         let Some(plan) = plan else {
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
             ctx.maintainer.forget_consolidation(&m);
+            ctx.maintainer
+                .forget_learned_band(ctx.state, &k, &account, &symbol, side);
             return Some(PassStep::Finished);
         };
         if plan.open == Some(false) {
@@ -1443,6 +1589,8 @@ impl SidePass {
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
             ctx.maintainer.blofin_stop_slot_holds.remove(&m);
             ctx.maintainer.forget_consolidation(&m);
+            ctx.maintainer
+                .forget_learned_band(ctx.state, &k, &account, &symbol, side);
         }
         match &plan.result {
             AutoStopOrRefused::None(none) => {
@@ -1451,7 +1599,19 @@ impl SidePass {
             }
             // only an opening order is refused, and a pass prices none
             AutoStopOrRefused::Refused(_) => Some(PassStep::Finished),
-            AutoStopOrRefused::Price(_) => {
+            AutoStopOrRefused::Price(at) => {
+                // TEAL-643: a price the venue refused on this side waits out its backoff, warned
+                let price = at.price;
+                if let Some(refusal) = ctx.maintainer.held_refusal(&k, price, &plan.market, now) {
+                    let reason = Param::reason(Param::Text(refusal.reason));
+                    ctx.maintainer
+                        .warn_once(&m, messages::auto_move_failed(&symbol, side, price, reason));
+                    if !ctx.maintainer.recheck_pending(&k, now) {
+                        ctx.maintainer.recheck_after(&k, refusal.until - now, now);
+                    }
+                    return Some(PassStep::Finished);
+                }
+                ctx.maintainer.last_sent_price.remove(&k);
                 self.stop_ids = plan.stops.iter().map(|o| o.id.clone()).collect();
                 self.initial = Some(plan);
                 self.stage = Stage::Start;
@@ -1569,10 +1729,7 @@ impl SidePass {
             match step {
                 Ok(None) => continue,
                 Ok(Some(action)) => return PassStep::Send(action),
-                Err(error) => {
-                    self.finish(ctx, Err(error));
-                    return PassStep::Finished;
-                }
+                Err(error) => return self.fail(ctx, error),
             }
         }
     }
@@ -1684,7 +1841,7 @@ impl SidePass {
                         ctx.maintainer
                             .cancelled_first
                             .insert(side_entry(&k, &stop.id));
-                        ctx.maintainer.recheck_after(&k, WHOLE_PENDING_MS);
+                        ctx.maintainer.recheck_after(&k, WHOLE_PENDING_MS, now);
                         Ok(after)
                     }
                 }
@@ -1707,7 +1864,7 @@ impl SidePass {
                             retry_at: now + delay,
                         },
                     );
-                    ctx.maintainer.recheck_after(&k, delay);
+                    ctx.maintainer.recheck_after(&k, delay, now);
                     Err(PassError::OldStopKept(Param::Text(message)))
                 }
                 _ => {
@@ -1770,7 +1927,7 @@ impl SidePass {
                                 retry_at: now + delay,
                             },
                         );
-                        ctx.maintainer.recheck_after(&k, delay);
+                        ctx.maintainer.recheck_after(&k, delay, now);
                     }
                     Err(PassError::Move(Param::Text(message)))
                 }
@@ -1815,11 +1972,37 @@ impl SidePass {
                 self.finish(ctx, Ok(None));
                 PassStep::Finished
             }
-            Err(error) => {
-                self.finish(ctx, Err(error));
-                PassStep::Finished
-            }
+            Err(error) => self.fail(ctx, error),
         }
+    }
+
+    /// TS runPasses' catch: a refusal naming the venue's band re-plans the side at once, at most
+    /// [`MAX_REPRICES_PER_PASS`] times; any other failure warns.
+    fn fail(&mut self, ctx: &mut PassContext<'_, '_>, error: PassError) -> PassStep {
+        if self.tighten.is_none()
+            && let PassError::Move(Param::Text(message))
+            | PassError::OldStopKept(Param::Text(message)) = &error
+            && let Some(plan) = self.initial.clone()
+            && ctx.maintainer.learn_band_from_refusal(
+                ctx.state,
+                &self.k,
+                &self.m,
+                &self.account,
+                &self.symbol,
+                self.side,
+                message,
+                &plan,
+                self.repriced < MAX_REPRICES_PER_PASS,
+                ctx.now,
+            )
+        {
+            let repriced = self.repriced + 1;
+            *self = SidePass::new(&self.account, &self.symbol, self.side, &self.k, &self.m);
+            self.repriced = repriced;
+            return self.begin(ctx);
+        }
+        self.finish(ctx, Err(error));
+        PassStep::Finished
     }
 
     /// TS applySide before its loop: drop records of stops gone, settle frame waits.
@@ -1922,7 +2105,7 @@ impl SidePass {
         let (k, now) = (self.k.clone(), ctx.now);
         // moved by another session: it may be the trader's now; not moved until a read shows
         if let Some(wait) = ctx.state.auto_stop_move_recheck(&stop, &self.account, now) {
-            ctx.maintainer.recheck_after(&k, wait);
+            ctx.maintainer.recheck_after(&k, wait, now);
             return Ok(None);
         }
         let pending_key = side_entry(&k, &stop.id);
@@ -1958,7 +2141,7 @@ impl SidePass {
                 .copied()
                 .unwrap_or(now);
             ctx.maintainer
-                .recheck_after(&k, math_max(until - now, hold_left));
+                .recheck_after(&k, math_max(until - now, hold_left), now);
             return Ok(None);
         }
         if places_before_cancel(ctx.view.exchange_name) {
@@ -2103,7 +2286,8 @@ impl SidePass {
             .cancelled_first
             .contains(&side_entry(&self.k, &stop.id))
         {
-            ctx.maintainer.recheck_after(&self.k, WHOLE_PENDING_MS);
+            ctx.maintainer
+                .recheck_after(&self.k, WHOLE_PENDING_MS, ctx.now);
             return self.continue_after(after);
         }
         self.stage = Stage::AwaitCancelFirst {
@@ -2128,6 +2312,8 @@ impl SidePass {
             }
             ctx.maintainer.cancel_accepted.remove(&pending_key); // still shown after the wait
         }
+        // a cancel: a refusal of it says nothing about the replacement's price
+        ctx.maintainer.last_sent_price.remove(&self.k);
         self.stage = Stage::AwaitReplaceCancel {
             stop: Rc::clone(&stop),
             after,
@@ -2180,7 +2366,7 @@ impl SidePass {
                 .cancelled_first
                 .contains(&side_entry(&k, &o.id))
         }) {
-            ctx.maintainer.recheck_after(&k, WHOLE_PENDING_MS);
+            ctx.maintainer.recheck_after(&k, WHOLE_PENDING_MS, now);
             return self.done(ctx);
         }
         let view = ctx.view;
@@ -2222,7 +2408,7 @@ impl SidePass {
         ctx.maintainer.clear_first_stop_refusal(&k, &m);
         if let Some(late) = side_late_ownership_read(ctx.state, &account, &view, &symbol, side, now)
         {
-            ctx.maintainer.recheck_after(&k, late);
+            ctx.maintainer.recheck_after(&k, late, now);
         }
         // nothing is cancelled while a stop another session moved may have changed hands
         let moved: Vec<f64> = plan
@@ -2231,7 +2417,7 @@ impl SidePass {
             .filter_map(|o| ctx.state.auto_stop_move_recheck(o, &account, now))
             .collect();
         if !moved.is_empty() {
-            ctx.maintainer.recheck_after(&k, math_min_of(moved));
+            ctx.maintainer.recheck_after(&k, math_min_of(moved), now);
             return self.done(ctx);
         }
         let maintainer = &mut *ctx.maintainer;
@@ -2255,6 +2441,8 @@ impl SidePass {
                 if places_before_cancel(view.exchange_name) {
                     return self.replace(ctx, kept, price, &plan, Some(sized), After::Done);
                 }
+                // a size change: a refusal of it says nothing about the stop's price
+                ctx.maintainer.last_sent_price.remove(&k);
                 self.stage = Stage::AwaitAmend(After::Done);
                 return Ok(Some(Action::Amend {
                     order: kept,
@@ -2298,13 +2486,13 @@ impl SidePass {
                 ctx.maintainer
                     .consolidate_seen
                     .insert(m.clone(), (picture, now));
-                ctx.maintainer.recheck_after(&k, CONSOLIDATE_SETTLE_MS);
+                ctx.maintainer.recheck_after(&k, CONSOLIDATE_SETTLE_MS, now);
                 return self.done(ctx);
             }
         };
         let settling = since + CONSOLIDATE_SETTLE_MS - now;
         if settling > 0.0 {
-            ctx.maintainer.recheck_after(&k, settling);
+            ctx.maintainer.recheck_after(&k, settling, now);
             return self.done(ctx);
         }
         self.stage = Stage::AwaitExtras(extras.clone());
@@ -2337,12 +2525,12 @@ impl SidePass {
         // after the waits above: a recheck replaces any earlier one of the side, and this one would end theirs
         let put_back_left = ctx.maintainer.stop_put_back_left(&k, &account, &view, now);
         if put_back_left > 0.0 {
-            ctx.maintainer.recheck_after(&k, put_back_left);
+            ctx.maintainer.recheck_after(&k, put_back_left, now);
             return self.done(ctx);
         }
         // a stop another session may have placed and not yet recorded: none is placed beside it
         if let Some(wait) = side_ownership_pending(ctx.state, &account, &view, &symbol, side, now) {
-            ctx.maintainer.recheck_after(&k, wait);
+            ctx.maintainer.recheck_after(&k, wait, now);
             return self.done(ctx);
         }
         // the trader holds the side's one Full slot: auto stop loss leaves the side to it
@@ -2528,3 +2716,7 @@ pub fn tighten_settled(
 #[cfg(test)]
 #[path = "maintainer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "maintainer_band_tests.rs"]
+mod band_tests;

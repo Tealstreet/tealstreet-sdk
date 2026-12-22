@@ -1743,6 +1743,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   starts again from the refusal, with a recheck when it ends (#4464 review J2).
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
+- **Distance refusals (TEAL-971).** A stop the venue refuses for its distance is re-priced
+  inside the band the refusal teaches, in the same round, as the web does (TEAL-643); a refused
+  price waits out its backoff before it is sent again. The policy is the crate's (its README,
+  "Auto SL distance refusals"); the resident only journals the learned band, never the venue's text.
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
   amount 0 for a Full stop, carrying the auto stop tag where the venue keeps it (below) and no
   caller id elsewhere; the resident remembers the ids it placed. They trigger

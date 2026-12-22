@@ -568,7 +568,9 @@ impl Replay {
                     self.timers
                         .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
                 }
-                Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
+                Event::ClearWarning { .. }
+                | Event::NearLiquidation { .. }
+                | Event::RepricedToBand { .. } => {}
             }
         }
     }

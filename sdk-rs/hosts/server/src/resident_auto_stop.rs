@@ -1436,6 +1436,14 @@ impl Resident {
                 "{}: resident auto stop: {}",
                 self.account, message.key
             )),
+            // TEAL-971: the venue's own text stays out of the journal
+            Event::RepricedToBand {
+                max_adverse_move_bps,
+                ..
+            } => crate::state::Log::info(&format!(
+                "{}: resident auto stop: repriced to a {max_adverse_move_bps} bps venue band",
+                self.account
+            )),
             Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
         }
     }

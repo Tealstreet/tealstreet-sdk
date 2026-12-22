@@ -1,0 +1,322 @@
+//! Ports of `enforcedRiskAutoStop.maintainer.test.ts` "auto stop loss past the venue stop band
+//! (TEAL-643)": a stop the venue refuses for its distance is re-priced nearer (TEAL-971).
+
+use super::*;
+use crate::host::fixtures::*;
+use crate::types::PerSide;
+
+const LIMIT: &str = "Order price is not within the price limit";
+
+fn refuse(message: &str) -> SendResult {
+    SendResult::Failed {
+        message: message.into(),
+        may_have_taken_effect: false,
+        venue_code: None,
+    }
+}
+
+/// TS `bandedLong`: a long's auto stop against the 60,000 reference, never past the book's band.
+fn banded_long(auto_price: f64) -> Box<dyn Fn(&Book) -> AutoStopOrRefused> {
+    Box::new(move |book: &Book| {
+        let bps = math_min(
+            book.auto_stop_max_adverse_move_bps
+                .and_then(|bps| bps.long)
+                .unwrap_or(7_500.0),
+            7_500.0,
+        );
+        let edge = (60_000.0 * (1.0 - bps / 10_000.0) * 10.0).round() / 10.0;
+        AutoStopOrRefused::Price(AutoStopAt {
+            price: if auto_price < edge { edge } else { auto_price },
+            clamped_by_liquidation: false,
+            clamped_by_venue_band: auto_price < edge,
+        })
+    })
+}
+
+/// TS beforeEach: OKX, no stops, a max loss the position cannot lose (the core's 0.1 search floor).
+fn okx() -> World {
+    let mut world = World::new();
+    world.exchange = "okx".into();
+    world.set_orders(Vec::new());
+    *world.pricing.answer.borrow_mut() = Some(banded_long(0.1));
+    world
+}
+
+/// A venue that refuses every placement nearer the market than 40,000 for its distance.
+fn refuses_below_40k(action: &Action, _: &mut Vec<Rc<Order>>) -> SendResult {
+    match action {
+        Action::PlaceStop { price, .. } if *price < 40_000.0 => refuse(LIMIT),
+        _ => ok_venue(action, &mut Vec::new()),
+    }
+}
+
+fn band(world: &World) -> Option<f64> {
+    world
+        .state
+        .learned_auto_stop_band(ACCOUNT, SYMBOL, PositionSide::Long)
+}
+
+fn sent_prices(world: &World) -> Vec<f64> {
+    world.placed().into_iter().map(|(price, _)| price).collect()
+}
+
+// TS: "places the stop at the core's band edge, never the 0.1 search floor"
+#[test]
+fn places_at_the_band_edge() {
+    let mut world = okx();
+    world.pass();
+    assert_eq!(sent_prices(&world), vec![15_000.0]);
+    assert_eq!(band(&world), None);
+}
+
+// TS: "re-prices inside the band a refusal teaches, in the same pass, never sending a refused price again"
+#[test]
+fn reprices_inside_the_band_a_refusal_teaches_in_the_same_pass() {
+    let mut world = okx();
+    world.venue = Box::new(refuses_below_40k);
+    world.pass();
+    // 75% refused, then half of it, then the 25% floor the venue takes
+    assert_eq!(sent_prices(&world), vec![15_000.0, 37_500.0, 45_000.0]);
+    assert_eq!(band(&world), Some(2_500.0));
+    assert!(world.warnings().is_empty());
+    let repriced: Vec<(Option<f64>, f64)> = world
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::RepricedToBand {
+                from,
+                max_adverse_move_bps,
+                ..
+            } => Some((*from, *max_adverse_move_bps)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        repriced,
+        vec![(Some(15_000.0), 3_750.0), (Some(37_500.0), 2_500.0)]
+    );
+}
+
+// TS: "reads a band the refusal names, with or without the refused price (Bybit's share of base)"
+#[test]
+fn reads_a_band_the_refusal_names() {
+    let mut world = okx();
+    let mut first = true;
+    world.venue = Box::new(move |action, orders| {
+        if std::mem::take(&mut first) {
+            return refuse("StopLoss(0):150000000 < 30_pcnt of base:600000000");
+        }
+        ok_venue(action, orders)
+    });
+    world.pass();
+    assert_eq!(sent_prices(&world), vec![15_000.0, 22_200.0]);
+}
+
+// TS: "holds a refused price for its backoff once a refusal teaches nothing nearer, then sends it again"
+#[test]
+fn holds_a_refused_price_for_its_backoff_then_sends_it_again() {
+    let mut world = okx();
+    world.venue = Box::new(|_, _| refuse(LIMIT));
+    world.pass();
+    assert_eq!(sent_prices(&world), vec![15_000.0, 37_500.0, 45_000.0]);
+    let warned = world.warnings();
+    assert_eq!(warned.len(), 1);
+    assert!(warned[0].text.contains(LIMIT), "{}", warned[0].text);
+    // inside its 10 s backoff the refused 45,000 is not sent again, however often a pass runs
+    world.advance(5_000.0);
+    world.pass();
+    world.pass();
+    assert_eq!(world.placed().len(), 3);
+    // past it, it is sent again, and its next refusal holds it twice as long
+    world.advance(6_000.0);
+    world.pass();
+    assert_eq!(
+        sent_prices(&world),
+        vec![15_000.0, 37_500.0, 45_000.0, 45_000.0]
+    );
+    world.advance(15_000.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 4);
+    world.advance(6_000.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 5);
+}
+
+// TS: "never leaves a side with no stop after one distance refusal of a fixed max-loss price"
+#[test]
+fn never_leaves_a_side_with_no_stop_after_one_refusal() {
+    let mut world = okx();
+    *world.pricing.answer.borrow_mut() = Some(banded_long(50_000.0));
+    let mut first = true;
+    world.venue = Box::new(move |action, orders| {
+        if std::mem::take(&mut first) {
+            return refuse(LIMIT);
+        }
+        if let Action::PlaceStop { price, .. } = action {
+            *orders = vec![Rc::new(stop("placed", *price))];
+            return SendResult::Done {
+                ids: vec!["placed".into()],
+            };
+        }
+        ok_venue(action, orders)
+    });
+    world.pass();
+    assert_eq!(sent_prices(&world), vec![50_000.0]);
+    assert!(world.warnings()[0].text.contains(LIMIT));
+    assert_eq!(band(&world), None);
+    for _ in 0..6 {
+        world.advance(200_000.0);
+        world.pass();
+    }
+    assert_eq!(sent_prices(&world), vec![50_000.0, 50_000.0]);
+}
+
+// TS: "holds a refused amend price for its backoff, which an amend has none of its own"
+#[test]
+fn holds_a_refused_amend_price_and_arms_its_own_recheck() {
+    let mut world = okx();
+    world.set_orders(vec![stop("a", 50_000.0)]);
+    world.venue = Box::new(|action, orders| match action {
+        Action::Amend { .. } => refuse(LIMIT),
+        _ => ok_venue(action, orders),
+    });
+    for _ in 0..6 {
+        world.pass();
+    }
+    let amended = |world: &World| -> Vec<Option<f64>> {
+        world
+            .amends()
+            .into_iter()
+            .map(|(_, price, _)| price)
+            .collect()
+    };
+    // a pass inside the 10 s hold sends nothing: the refused 45,000 is sent once
+    assert_eq!(
+        amended(&world),
+        vec![Some(15_000.0), Some(37_500.0), Some(45_000.0)]
+    );
+    // the hold armed the side's recheck: the host comes back when it ends
+    assert_eq!(world.recheck(), Some(10_000.0));
+    world.advance(10_100.0);
+    world.pass();
+    assert_eq!(
+        amended(&world),
+        vec![
+            Some(15_000.0),
+            Some(37_500.0),
+            Some(45_000.0),
+            Some(45_000.0)
+        ]
+    );
+}
+
+// TS: "never blames a refused resize on the price the pass moved the stop to just before"
+#[test]
+fn never_blames_a_refused_resize_on_the_price_just_moved_to() {
+    let mut world = okx();
+    world.exchange = "weex".into();
+    *world.pricing.answer.borrow_mut() = Some(banded_long(58_000.0));
+    let sized = |price: f64| Order {
+        amount: 0.5,
+        remaining: 0.5,
+        ..stop("a", price)
+    };
+    world.set_orders(vec![sized(57_000.0)]);
+    world.venue = Box::new(move |action, orders| match action {
+        Action::Amend {
+            amount: Some(_), ..
+        } => refuse(LIMIT),
+        Action::Amend {
+            price: Some(price), ..
+        } => {
+            *orders = vec![Rc::new(sized(*price))];
+            SendResult::Done { ids: Vec::new() }
+        }
+        _ => ok_venue(action, orders),
+    });
+    world.pass();
+    let first = world.amends();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].1, Some(58_000.0));
+    assert!(first[1].2.is_some());
+    world.pass();
+    // the accepted 58,000 is not held back and teaches no band: the next pass resizes again
+    assert_eq!(band(&world), None);
+    assert_eq!(world.amends().len(), 3);
+    assert!(world.amends()[2].2.is_some());
+}
+
+// TS: "forgets the learned band when the side goes flat, so the next trade is priced inside the full band"
+#[test]
+fn forgets_the_band_when_the_side_goes_flat() {
+    let mut world = okx();
+    let mut first = true;
+    world.venue = Box::new(move |action, orders| {
+        if std::mem::take(&mut first) {
+            return refuse(LIMIT);
+        }
+        if let Action::PlaceStop { price, .. } = action {
+            *orders = vec![Rc::new(stop("placed", *price))];
+        }
+        ok_venue(action, orders)
+    });
+    world.pass();
+    assert_eq!(sent_prices(&world), vec![15_000.0, 37_500.0]);
+    assert_eq!(band(&world), Some(3_750.0));
+    // the trade closes, its stop still showing for a frame
+    world.positions = Vec::new();
+    world.pass();
+    assert_eq!(band(&world), None);
+    world.set_orders(Vec::new());
+    world.positions = vec![long(1.0)];
+    world.advance(60_000.0);
+    world.pass();
+    assert_eq!(sent_prices(&world), vec![15_000.0, 37_500.0, 15_000.0]);
+}
+
+// TS: "backs off as before on a refusal that is not about distance, learning nothing"
+#[test]
+fn backs_off_as_before_on_a_refusal_not_about_distance() {
+    let mut world = okx();
+    world.venue = Box::new(|_, _| refuse("Trigger order count exceeds limit"));
+    world.pass();
+    assert_eq!(sent_prices(&world), vec![15_000.0]);
+    assert_eq!(band(&world), None);
+}
+
+// TS: "forgets the learned band when auto stop loss stops managing the side"
+#[test]
+fn forgets_the_band_when_auto_stop_loss_stops_managing_the_side() {
+    let mut world = okx();
+    let mut first = true;
+    world.venue = Box::new(move |action, orders| {
+        if std::mem::take(&mut first) {
+            return refuse(LIMIT);
+        }
+        ok_venue(action, orders)
+    });
+    world.pass();
+    assert_eq!(band(&world), Some(3_750.0));
+    world.state.mode.auto_stop_loss = false;
+    world.pass();
+    assert_eq!(band(&world), None);
+}
+
+// TS: withFrozenMaxLoss stamps the learned band, so the gate prices inside it too
+#[test]
+fn the_learned_band_rides_the_book() {
+    let mut world = okx();
+    world.venue = Box::new(refuses_below_40k);
+    world.pass();
+    let live = book(&[], crate::settings::MaxLoss::Amount { value: 100.0 });
+    let stamped = world
+        .state
+        .with_frozen_max_loss(&live, ACCOUNT, SYMBOL, false);
+    assert_eq!(
+        stamped.auto_stop_max_adverse_move_bps,
+        Some(PerSide {
+            long: Some(2_500.0),
+            short: None
+        })
+    );
+}

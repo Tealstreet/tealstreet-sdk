@@ -140,6 +140,20 @@ floor lies past the liquidation buffer, answers `liquidation` and is not sized
 down. An add too large for its max loss at the floor is a `noFit` first and is
 capped as usual.
 
+### Auto SL distance refusals
+
+A stop the venue refuses for its distance (`auto_stop_refused_for_distance`) is
+re-priced as the web's TEAL-643 maintainer does (TEAL-971). The refused price is
+held, warned `autoMoveFailed`, for a backoff doubling from 10 s to 180 s with its
+own recheck, then sent again. A refusal that teaches a nearer band
+(`auto_stop_move_after_refusal`, bps from the reference) lifts the first-stop
+backoff and re-plans the same `SidePass`, at most `MAX_REPRICES_PER_PASS` (4)
+times, emitting `Event::RepricedToBand`. The band lives in `AutoStopState` per
+account, symbol and side and rides every book through `with_frozen_max_loss`, so
+the gate prices inside it too. It is memory only, forgotten when the side goes
+flat or Auto SL stops managing it. The web maintainer family answers some writes
+with distance refusals, so the two hosts are held together.
+
 ### Auto SL resize amounts
 
 `host::maintainer::placement_amount_of` converts a sized stop's native target back to the amount
