@@ -1771,8 +1771,17 @@ impl PhemexPerpetuals {
                     if !snapshot {
                         let version = order_row_version(row, message.timestamp);
                         self.account_fill(cx, row, version);
+                        // An older native version cannot end the order, as for a readable row.
+                        let superseded = row.version() > 0
+                            && self
+                                .account
+                                .order_versions
+                                .get(row.order_id.as_ref())
+                                .is_some_and(|last| row.version() < *last);
                         if row.terminal() {
-                            self.end_unreadable_order(cx, row, version);
+                            if !superseded {
+                                self.end_unreadable_order(cx, row, version);
+                            }
                         } else if row.unrecognized() {
                             // It can still rest, as in a snapshot: the list no longer covers it.
                             cx.hold_order_coverage();

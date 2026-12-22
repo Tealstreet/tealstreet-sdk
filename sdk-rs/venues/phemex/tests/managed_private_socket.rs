@@ -900,6 +900,32 @@ fn an_incremental_cancel_of_unreadable_type_cannot_leave_the_order_current() {
     );
 }
 
+/// CodeRabbit (#4482): an unreadable finished row older than the stored order's native version
+/// cannot end it, as an ordinary older row cannot; a later readable row still applies.
+#[test]
+fn an_older_unreadable_cancel_cannot_end_a_newer_order() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let older = ORDER
+        .replace("1700000000000000001", "1700000000000000000")
+        .replace("Limit", "FutureKind")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{older}]}}"#
+    ));
+    assert_eq!(h.e.store().order("one").unwrap().status, OrderStatus::Open);
+    let moved = ORDER
+        .replace("1700000000000000001", "1700000000000000002")
+        .replace("69000", "69100");
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":3,"orders_p":[{moved}]}}"#
+    ));
+    let order = h.e.store().order("one").unwrap();
+    assert_eq!((order.status, order.price), (OrderStatus::Open, 69100.));
+}
+
 #[test]
 fn a_rejected_packet_holding_replacement_evidence_keeps_orders_stale() {
     let mut h = Harness::new();
