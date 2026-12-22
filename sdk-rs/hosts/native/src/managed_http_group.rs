@@ -164,7 +164,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
         }
         if let Err(message) = members
             .iter()
-            .try_for_each(|member| self.write_fence(member.request))
+            .try_for_each(|member| self.check_write_fence(member.request))
         {
             self.restore_group_resources(members, None);
             self.refuse_expired_write(first_token, message);
