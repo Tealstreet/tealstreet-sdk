@@ -895,6 +895,28 @@ fn orderly_stop_fill_distinct_executions_may_report_different_last_quantities() 
 }
 
 #[test]
+fn orderly_stop_fill_copies_of_a_later_execution_must_agree() {
+    for (third_last, confirmed) in [("0.6", true), ("0.8", false)] {
+        let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
+        for (trade, last) in [(700, "0.4"), (701, "0.6"), (701, third_last)] {
+            ws(
+                &mut engine,
+                socket,
+                &format!(
+                    r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":{last},"executedPrice":49000,"tradeId":{trade}}}}}"#
+                ),
+            );
+        }
+        stream_position(&mut engine, socket, 3200, 0, 1);
+        let settled = engine
+            .store()
+            .filled_stop_groups()
+            .is_some_and(|groups| groups.iter().any(|g| g.group_id == "600"));
+        assert_eq!(settled, confirmed, "third last {third_last}");
+    }
+}
+
+#[test]
 fn orderly_stop_fills_settled_by_one_flat_update_all_publish() {
     let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
     for group in [600, 610, 620] {

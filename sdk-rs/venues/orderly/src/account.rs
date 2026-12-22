@@ -121,6 +121,8 @@ struct PreparedFill {
 struct StopFill {
     leaf_id: String,
     execution_ids: [Option<String>; 2],
+    // Native executions after the first, each with its own last quantity (bounded).
+    later_executions: Vec<([Option<String>; 2], Option<f64>)>,
     group_id: String,
     symbol: Option<String>,
     side: Option<OrderSide>,
@@ -261,33 +263,61 @@ impl StopFill {
         }
     }
 
+    const LATER_EXECUTIONS: usize = 64;
+
     fn quantities_agree(&self) -> bool {
+        let total = self.cumulative.or(self.size);
         self.size
             .zip(self.cumulative)
             .is_none_or(|(size, total)| size == total)
-            && self
-                .last
-                .zip(self.cumulative.or(self.size))
-                .is_none_or(|(last, total)| last <= total)
+            && std::iter::once(self.last)
+                .chain(self.later_executions.iter().map(|(_, last)| *last))
+                .all(|last| last.zip(total).is_none_or(|(last, total)| last <= total))
             && self.cumulative.is_none_or(|total| total > 0.0)
+    }
+
+    fn same_execution(known: &[Option<String>; 2], incoming: &[Option<String>; 2]) -> bool {
+        known
+            .iter()
+            .zip(incoming)
+            .any(|(known, incoming)| known.is_some() && known == incoming)
+    }
+
+    fn adopt_ids(known: &mut [Option<String>; 2], incoming: [Option<String>; 2]) {
+        for (known, incoming) in known.iter_mut().zip(incoming) {
+            if known.is_none() {
+                *known = incoming;
+            }
+        }
     }
 
     fn merge(&mut self, incoming: Self) {
         self.consistent &= incoming.consistent && self.group_id == incoming.group_id;
-        // Reports naming disjoint native executions each carry their own last quantity.
-        let distinct = self.execution_ids.iter().any(Option::is_some)
-            && incoming.execution_ids.iter().any(Option::is_some)
-            && !self
-                .execution_ids
-                .iter()
-                .zip(&incoming.execution_ids)
-                .any(|(known, incoming)| known.is_some() && known == incoming);
-        if !distinct {
-            for (known, incoming) in self.execution_ids.iter_mut().zip(incoming.execution_ids) {
-                if known.is_none() {
-                    *known = incoming;
-                }
+        // Reports naming disjoint native executions each carry their own last quantity; copies of
+        // one execution must agree on it.
+        let identified = incoming.execution_ids.iter().any(Option::is_some);
+        let later = self
+            .later_executions
+            .iter()
+            .position(|(known, _)| Self::same_execution(known, &incoming.execution_ids));
+        if identified
+            && !Self::same_execution(&self.execution_ids, &incoming.execution_ids)
+            && let Some(index) = later
+        {
+            let (ids, last) = &mut self.later_executions[index];
+            Self::adopt_ids(ids, incoming.execution_ids);
+            self.consistent &= Self::merge_quantity(last, incoming.last);
+        } else if identified
+            && self.execution_ids.iter().any(Option::is_some)
+            && !Self::same_execution(&self.execution_ids, &incoming.execution_ids)
+        {
+            if self.later_executions.len() == Self::LATER_EXECUTIONS {
+                self.later_executions.remove(0);
             }
+            self.later_executions
+                .push((incoming.execution_ids, incoming.last));
+        } else {
+            Self::adopt_ids(&mut self.execution_ids, incoming.execution_ids);
             self.consistent &= Self::merge_quantity(&mut self.last, incoming.last);
         }
         if let Some(symbol) = incoming.symbol {
@@ -1959,6 +1989,7 @@ impl Orderly {
         let mut proof = StopFill {
             leaf_id: leaf.into(),
             execution_ids: Self::native_fill_ids(r, leaf),
+            later_executions: Vec::new(),
             group_id: group.into(),
             symbol,
             side,
