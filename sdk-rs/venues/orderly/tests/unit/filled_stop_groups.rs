@@ -746,3 +746,150 @@ fn orderly_stop_fill_requires_consistent_terminal_evidence() {
         );
     }
 }
+
+fn settled_stop(engine: &mut support::Driver, socket: safe_cex_engine::SocketId, n: u64, seq: u64) {
+    let (group, child, at) = (100_000 + 2 * n, 100_001 + 2 * n, 10_000 + 10 * n);
+    ws(
+        engine,
+        socket,
+        &format!(
+            r#"{{"topic":"algoexecutionreportv2","ts":{at},"data":{{"algoOrderId":{child},"rootAlgoOrderId":{group},"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":{child},"match_id":{group}}}}}"#
+        ),
+    );
+    stream_position(engine, socket, at + 5, 0, seq);
+    let frame = engine.take_frame(at as f64).unwrap();
+    assert_eq!(safe_cex_engine::wire::fills(frame).unwrap().len(), 1);
+    assert!(
+        engine
+            .store()
+            .filled_stop_groups()
+            .is_some_and(|groups| groups.iter().any(|g| g.group_id == group.to_string()))
+    );
+}
+
+/// A stop that never settles: undated and unpriced, or delivered while its side stays open.
+fn unsettled_stop(
+    engine: &mut support::Driver,
+    socket: safe_cex_engine::SocketId,
+    n: u64,
+    delivered: bool,
+) {
+    let (group, child) = (900_000 + 2 * n, 900_001 + 2 * n);
+    let (time, details) = if delivered {
+        (
+            format!(r#","ts":{}"#, 5_000 + n),
+            format!(
+                r#","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":{child}"#
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    ws(
+        engine,
+        socket,
+        &format!(
+            r#"{{"topic":"algoexecutionreportv2"{time},"data":{{"algoOrderId":{child},"rootAlgoOrderId":{group},"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL"{details}}}}}"#
+        ),
+    );
+}
+
+#[test]
+fn orderly_stop_fill_replay_past_the_retirement_window_is_unknown() {
+    let trade = r#"{"topic":"algoexecutionreportv2","ts":3100,"data":{"algoOrderId":601,"rootAlgoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":700}}"#;
+    let trade_and_match = trade.replace(r#""tradeId":700"#, r#""tradeId":700,"match_id":701"#);
+    let match_only = trade.replace(r#""tradeId":700"#, r#""match_id":701"#);
+    let distinct = trade.replace(r#""tradeId":700"#, r#""tradeId":799"#);
+    let undated = trade.replace(r#""ts":3100,"#, "");
+    for settled in [true, false] {
+        let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
+        ws(&mut engine, socket, trade);
+        ws(&mut engine, socket, &trade_and_match);
+        let frame = engine.take_frame(3100.0).unwrap();
+        assert_eq!(
+            safe_cex_engine::wire::fills(frame).unwrap().len(),
+            1,
+            "settled={settled}"
+        );
+        let mut seq = 0;
+        if settled {
+            seq += 1;
+            stream_position(&mut engine, socket, 3200, 0, seq);
+            // Overflow the retired-child window with ordinary settled stops.
+            for n in 0..4_200 {
+                seq += 1;
+                settled_stop(&mut engine, socket, n, seq);
+            }
+        } else {
+            // Overflow the unsettled-child bound with stops that can never settle.
+            for n in 0..300 {
+                unsettled_stop(&mut engine, socket, n, true);
+            }
+        }
+        let _ = engine.take_frame(100_000.0);
+        let revision = engine.venue().account.positions_revision;
+        for replay in [trade, &trade_and_match, &match_only, &distinct, &undated] {
+            ws(&mut engine, socket, replay);
+        }
+        let fills = engine.take_frame(100_000.0).map_or(0, |frame| {
+            safe_cex_engine::wire::fills(frame).unwrap().len()
+        });
+        assert_eq!(fills, 0, "settled={settled}");
+        assert_eq!(engine.venue().account.positions_revision, revision);
+        assert!(
+            !engine
+                .store()
+                .filled_stop_groups()
+                .is_some_and(|groups| groups.iter().any(|g| g.group_id == "600")),
+            "settled={settled}"
+        );
+
+        // A stop filled after the window still delivers and settles.
+        seq += 1;
+        settled_stop(&mut engine, socket, 50_000, seq);
+    }
+}
+
+#[test]
+fn orderly_stop_fill_evidence_stays_bounded_in_a_long_lived_account() {
+    let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
+    for n in 0..5_000 {
+        settled_stop(&mut engine, socket, n, n + 1);
+        if n % 5 == 0 {
+            unsettled_stop(&mut engine, socket, n, n % 2 == 0);
+            let _ = engine.take_frame(0.0);
+        }
+    }
+    let (live, retired) = engine.venue().account.stop_evidence_len();
+    assert!(live <= 256, "{live} unsettled children retained");
+    assert!(retired <= 4096, "{retired} retired children retained");
+    let groups = engine.store().filled_stop_groups().unwrap();
+    assert!(groups.len() <= 2, "{} published closures", groups.len());
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.group_id == (100_000 + 2 * 4_999).to_string())
+    );
+}
+
+#[test]
+fn orderly_stop_fill_distinct_executions_may_report_different_last_quantities() {
+    for (second_trade, confirmed) in [(701, true), (700, false)] {
+        let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
+        for (trade, last) in [(700, "0.4"), (second_trade, "0.6")] {
+            ws(
+                &mut engine,
+                socket,
+                &format!(
+                    r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":601,"rootAlgoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":{last},"executedPrice":49000,"tradeId":{trade}}}}}"#
+                ),
+            );
+        }
+        stream_position(&mut engine, socket, 3200, 0, 1);
+        let settled = engine
+            .store()
+            .filled_stop_groups()
+            .is_some_and(|groups| groups.iter().any(|g| g.group_id == "600"));
+        assert_eq!(settled, confirmed, "second trade {second_trade}");
+    }
+}

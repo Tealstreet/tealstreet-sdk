@@ -174,6 +174,52 @@ impl TerminalDeliveries {
     }
 }
 
+/// Children whose delivery history was dropped. A report for one of them, or for an untracked
+/// child no later than `forgotten_through` (undated included), is unknown: never delivered.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct RetiredStopFills {
+    children: HashSet<String>,
+    order: VecDeque<(String, Option<NonZeroU64>)>,
+    forgotten_through: Option<u64>,
+    // The latest settled closure per symbol and side, which a lagging resident may still read.
+    closures: Vec<FilledStopGroup>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RetiredStopFills {
+    const CHILDREN: usize = 4096;
+
+    fn forget(&mut self, at: Option<NonZeroU64>) {
+        let through = self.forgotten_through.get_or_insert(0);
+        *through = (*through).max(at.map_or(0, NonZeroU64::get));
+    }
+
+    fn retire(&mut self, fill: &StopFill, closure: Option<FilledStopGroup>) {
+        if self.children.insert(fill.leaf_id.clone()) {
+            self.order.push_back((fill.leaf_id.clone(), fill.at));
+        }
+        if self.order.len() > Self::CHILDREN
+            && let Some((leaf, at)) = self.order.pop_front()
+        {
+            self.children.remove(&leaf);
+            self.forget(at);
+        }
+        if let Some(closure) = closure {
+            self.closures
+                .retain(|prior| prior.symbol != closure.symbol || prior.side != closure.side);
+            self.closures.push(closure);
+        }
+    }
+
+    fn unknown(&self, leaf: &str, at: Option<NonZeroU64>) -> bool {
+        self.children.contains(leaf)
+            || self
+                .forgotten_through
+                .is_some_and(|through| at.is_none_or(|at| at.get() <= through))
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl StopFill {
     fn scope(&self) -> Option<(&str, OrderSide)> {
@@ -211,10 +257,21 @@ impl StopFill {
 
     fn merge(&mut self, incoming: Self) {
         self.consistent &= incoming.consistent && self.group_id == incoming.group_id;
-        for (known, incoming) in self.execution_ids.iter_mut().zip(incoming.execution_ids) {
-            if known.is_none() {
-                *known = incoming;
+        // Reports naming disjoint native executions each carry their own last quantity.
+        let distinct = self.execution_ids.iter().any(Option::is_some)
+            && incoming.execution_ids.iter().any(Option::is_some)
+            && !self
+                .execution_ids
+                .iter()
+                .zip(&incoming.execution_ids)
+                .any(|(known, incoming)| known.is_some() && known == incoming);
+        if !distinct {
+            for (known, incoming) in self.execution_ids.iter_mut().zip(incoming.execution_ids) {
+                if known.is_none() {
+                    *known = incoming;
+                }
             }
+            self.consistent &= Self::merge_quantity(&mut self.last, incoming.last);
         }
         if let Some(symbol) = incoming.symbol {
             self.consistent &= self.symbol.as_ref().is_none_or(|prior| *prior == symbol);
@@ -226,7 +283,6 @@ impl StopFill {
         }
         self.consistent &= Self::merge_quantity(&mut self.size, incoming.size);
         self.consistent &= Self::merge_quantity(&mut self.cumulative, incoming.cumulative);
-        self.consistent &= Self::merge_quantity(&mut self.last, incoming.last);
         self.consistent &= self.quantities_agree();
         self.at = self.at.max(incoming.at);
     }
@@ -375,7 +431,7 @@ pub struct Account {
     #[cfg(not(target_arch = "wasm32"))]
     stop_fills: VecDeque<StopFill>,
     #[cfg(not(target_arch = "wasm32"))]
-    retired_stop_fills: HashMap<String, FilledStopGroup>,
+    retired_stop_fills: RetiredStopFills,
     #[cfg(not(target_arch = "wasm32"))]
     stop_side_closes: VecDeque<(String, PositionSide, NonZeroU64)>,
     authenticated: bool,
@@ -393,6 +449,15 @@ pub struct Account {
     terminal_order: VecDeque<String>,
     positions_guard: StaleGuard,
     positions_issued: u64,
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl Account {
+    pub(crate) fn stop_evidence_len(&self) -> (usize, usize) {
+        (
+            self.stop_fills.len(),
+            self.retired_stop_fills.children.len(),
+        )
+    }
 }
 impl Default for Account {
     fn default() -> Self {
@@ -412,7 +477,7 @@ impl Default for Account {
             #[cfg(not(target_arch = "wasm32"))]
             stop_fills: VecDeque::new(),
             #[cfg(not(target_arch = "wasm32"))]
-            retired_stop_fills: HashMap::new(),
+            retired_stop_fills: RetiredStopFills::default(),
             #[cfg(not(target_arch = "wasm32"))]
             stop_side_closes: VecDeque::new(),
             authenticated: false,
@@ -1771,12 +1836,15 @@ impl Orderly {
         let position_observed = terminal_stop && event.starts_with("cumulative:");
         #[cfg(not(target_arch = "wasm32"))]
         let position_observed = if terminal_stop {
-            let stop = self
+            // This report can settle its child, and a newer settled child on its side retires it.
+            let Some(stop) = self
                 .account
                 .stop_fills
                 .iter_mut()
                 .find(|stop| stop.leaf_id == order.id)
-                .expect("terminal observation recorded before delivery");
+            else {
+                return;
+            };
             let native_match = stop.execution_ids.iter().flatten().any(|id| *id == event);
             let previously_delivered = !stop.deliveries.identities.is_empty();
             let already_delivered = duplicate || stop.deliveries.identities.contains(&event);
@@ -1927,58 +1995,100 @@ impl Orderly {
             {
                 self.account.positions_revision += 1;
             }
-            self.retire_settled_stop_fills(cx);
+            self.retire_stop_fills(cx, 1);
             self.account.stop_fills.push_back(fill);
         }
         self.publish_stop_closures(cx);
     }
 
+    /// A terminal report for a child this account no longer tracks, which must not deliver.
     #[cfg(not(target_arch = "wasm32"))]
-    fn retire_settled_stop_fills(&mut self, cx: &Cx<'_, Pending>) {
-        const RECENT_STOP_FILLS: usize = 256;
-        let mut excess = self
+    fn stop_fill_unknown(&self, fill: &StopFill) -> bool {
+        !self
             .account
             .stop_fills
-            .len()
-            .saturating_add(1)
-            .saturating_sub(RECENT_STOP_FILLS);
+            .iter()
+            .any(|tracked| tracked.leaf_id == fill.leaf_id)
+            && self
+                .account
+                .retired_stop_fills
+                .unknown(&fill.leaf_id, fill.at)
+    }
+
+    /// The closure a child proves: consistent and dated before a dated close, with fresh orders
+    /// showing no live leg of its group. It has settled once its fill was also delivered.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_closure(cx: &Cx<'_, Pending>, fill: &StopFill) -> Option<FilledStopGroup> {
         let loaded = cx.store.loaded();
-        if excess == 0 || !loaded.orders || loaded.orders_stale {
-            return;
-        }
-        let retired = &mut self.account.retired_stop_fills;
-        self.account.stop_fills.retain(|fill| {
-            let settled = !fill.deliveries.identities.is_empty()
-                && fill.consistent
-                && fill
-                    .at
-                    .zip(fill.closed_at)
-                    .is_some_and(|(at, close_at)| close_at >= at);
-            if excess == 0
-                || !settled
-                || cx.store.orders().iter().any(|order| {
-                    !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
-                        && (order.id == fill.leaf_id
-                            || order.parent_id.as_ref() == Some(&fill.group_id))
-                })
+        let (symbol, side) = fill.scope()?;
+        (loaded.orders
+            && !loaded.orders_stale
+            && fill.consistent
+            && fill
+                .at
+                .zip(fill.closed_at)
+                .is_some_and(|(at, close_at)| close_at >= at)
+            && !cx.store.orders().iter().any(|order| {
+                !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                    && (order.id == fill.leaf_id
+                        || order.parent_id.as_ref() == Some(&fill.group_id))
+            }))
+        .then(|| FilledStopGroup {
+            group_id: fill.group_id.clone(),
+            symbol: symbol.into(),
+            side,
+        })
+    }
+
+    /// Tracked children are bounded by live position sides and the stops still settling on them.
+    /// A side keeps only its newest settled child. Capacity retires settled children first, then
+    /// stalled ones and ones without a closure, then the oldest. A retired child leaves only a
+    /// bounded tombstone and its side's latest closure.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retire_stop_fills(&mut self, cx: &Cx<'_, Pending>, incoming: usize) {
+        const TRACKED_STOP_FILLS: usize = 256;
+        let fills = std::mem::take(&mut self.account.stop_fills);
+        let closures: Vec<_> = fills
+            .iter()
+            .map(|fill| Self::stop_closure(cx, fill))
+            .collect();
+        let delivered = |fill: &StopFill| !fill.deliveries.identities.is_empty();
+        let mut keep = vec![true; fills.len()];
+        let mut sides = Vec::new();
+        for (index, closure) in closures.iter().enumerate().rev() {
+            if let Some(closure) = closure
+                && delivered(&fills[index])
             {
-                return true;
+                let side = (&closure.symbol, closure.side);
+                keep[index] = !sides.contains(&side);
+                sides.push(side);
             }
-            let Some((symbol, side)) = fill.scope() else {
-                return true;
-            };
-            // Only the settled proof and its child ID survive delivery-history retirement.
-            retired.insert(
-                fill.leaf_id.clone(),
-                FilledStopGroup {
-                    group_id: fill.group_id.clone(),
-                    symbol: symbol.into(),
-                    side,
-                },
-            );
-            excess -= 1;
-            false
-        });
+        }
+        let mut excess = (keep.iter().filter(|kept| **kept).count() + incoming)
+            .saturating_sub(TRACKED_STOP_FILLS);
+        let stalled = |fill: &StopFill| !fill.consistent || fill.at.is_none() || !delivered(fill);
+        for pass in 0..4 {
+            for (index, fill) in fills.iter().enumerate() {
+                let closed = closures[index].is_some();
+                let candidate = match pass {
+                    0 => closed && delivered(fill),
+                    1 => !closed && stalled(fill),
+                    2 => !closed,
+                    _ => true,
+                };
+                if excess > 0 && keep[index] && candidate {
+                    keep[index] = false;
+                    excess -= 1;
+                }
+            }
+        }
+        for ((fill, kept), closure) in fills.into_iter().zip(keep).zip(closures) {
+            if kept {
+                self.account.stop_fills.push_back(fill);
+            } else {
+                self.account.retired_stop_fills.retire(&fill, closure);
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2003,12 +2113,10 @@ impl Orderly {
     #[cfg(not(target_arch = "wasm32"))]
     fn publish_stop_closures(&mut self, cx: &mut Cx<'_, Pending>) {
         let closes = &self.account.stop_side_closes;
-        let mut groups = VecDeque::new();
         for fill in &mut self.account.stop_fills {
-            if !fill.consistent {
-                continue;
-            }
-            let (Some((symbol, side)), Some(at)) = (fill.scope(), fill.at) else {
+            // An undated fill cannot order itself against a close.
+            let (true, Some((symbol, side)), Some(_)) = (fill.consistent, fill.scope(), fill.at)
+            else {
                 continue;
             };
             let observed_at = closes
@@ -2017,28 +2125,32 @@ impl Orderly {
                     (closed_symbol == symbol && *closed_side == guarded_side(side))
                         .then_some(*close_at)
                 });
-            let closed_at = fill.closed_at.max(observed_at);
-            if closed_at.is_some_and(|close_at| close_at >= at)
-                && !groups.iter().any(|group: &FilledStopGroup| {
-                    group.group_id == fill.group_id && group.symbol == symbol && group.side == side
-                })
+            fill.closed_at = fill.closed_at.max(observed_at);
+        }
+        self.retire_stop_fills(cx, 0);
+        let mut groups: VecDeque<_> = self
+            .account
+            .retired_stop_fills
+            .closures
+            .iter()
+            .cloned()
+            .collect();
+        for fill in &self.account.stop_fills {
+            let (Some((symbol, side)), Some(at)) = (fill.scope(), fill.at) else {
+                continue;
+            };
+            let group = FilledStopGroup {
+                group_id: fill.group_id.clone(),
+                symbol: symbol.into(),
+                side,
+            };
+            if fill.consistent
+                && fill.closed_at.is_some_and(|close_at| close_at >= at)
+                && !groups.contains(&group)
             {
-                groups.push_back(FilledStopGroup {
-                    group_id: fill.group_id.clone(),
-                    symbol: symbol.into(),
-                    side,
-                });
+                groups.push_back(group);
             }
-            fill.closed_at = closed_at;
         }
-        let retired = &self.account.retired_stop_fills;
-        if cx.store.filled_stop_groups().is_some_and(|previous| {
-            previous.len() == groups.len() + retired.len()
-                && previous.iter().take(groups.len()).eq(groups.iter())
-        }) {
-            return;
-        }
-        groups.extend(retired.values().cloned());
         cx.store.set_filled_stop_groups(groups);
     }
 
@@ -2312,7 +2424,7 @@ impl Orderly {
         let terminal_stop = false;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(fill) = prepared.sparse_stop_fill {
-            if self.account.retired_stop_fills.contains_key(&fill.leaf_id) {
+            if self.stop_fill_unknown(&fill) {
                 return;
             }
             self.record_stop_fill(cx, fill);
@@ -2356,7 +2468,7 @@ impl Orderly {
             } => {
                 let SparseExecution { order, fill } = *execution;
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.account.retired_stop_fills.contains_key(&order.id) {
+                if self.account.retired_stop_fills.children.contains(&order.id) {
                     return;
                 }
                 if let Some(fill) = fill {
@@ -2376,7 +2488,7 @@ impl Orderly {
         for (mapped, fill) in rows {
             let order = mapped.order;
             #[cfg(not(target_arch = "wasm32"))]
-            if algo && self.account.retired_stop_fills.contains_key(&order.id) {
+            if algo && self.account.retired_stop_fills.children.contains(&order.id) {
                 continue;
             }
             let timestamp = mapped.timestamp.unwrap_or(ts);
@@ -2391,6 +2503,9 @@ impl Orderly {
                         cx.store.order(&order.id),
                         timestamp,
                     ) {
+                    if self.stop_fill_unknown(&proof) {
+                        continue;
+                    }
                     self.record_stop_fill(cx, proof);
                     true
                 } else {
