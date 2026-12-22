@@ -5603,3 +5603,16 @@ bitunix and blofin have 5,615 B, 6,097 B and 9,264 B left.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | combined | 19942674 | 19942400 | 19953664 | 10990 | `77d1f2e1a4fffd3f4903952fe103234e924b6fbbe06353be9c04812ec930d900` |
+
+## 2026-12-22 — TEAL-756 OKX Spot and OKX Demo Spot (#4361)
+
+Commit `c704c15308` measured by its own CI family artifacts (run 51078200838; okx job 157718126841,
+orderly job 157718126966). The okx growth is the cash Spot catalogue, balances, orders and history that
+both new venues share. Orderly passes a cap that was nearly full; this PR changes only shared registry
+and metadata code there. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families fit
+their caps, and so does the combined module: 19,891,716 B at `1987610124` (run 51074353480).
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| okx | 2427189 | 2415616 | 2438144 | 10955 | `614aa630992e38ad4702118fcedd3e6867025663b4ee6e06d5dc4454cf53cdb8` |
+| orderly | 2034861 | 2034688 | 2045952 | 11091 | `547877b2c012fa5806664134ef29cf3277da4a5493a54c77f1f48e818088d418` |
