@@ -444,7 +444,7 @@ pub(crate) struct Resident {
     /// Held sides already warned about, so a planner retrying one each round warns once.
     warned: BTreeSet<String>,
     /// The confirmed stops on this box already taken on (`take_on_confirmed`).
-    taken_on: BTreeSet<String>,
+    taken_on: BTreeSet<(String, String, &'static str)>,
     /// The holds record change last sent to live holders (`auto-stop-owned`); None resends.
     published: Option<u64>,
 }
@@ -1133,14 +1133,16 @@ impl Resident {
     fn take_on_confirmed(&mut self, state: &mut AutoStopState) {
         let confirmed = self.held().confirmed();
         self.taken_on
-            .retain(|id| confirmed.iter().any(|stop| stop.id == *id));
-        let scoped: BTreeSet<String> = state
+            .retain(|key| confirmed.iter().any(|stop| stop.key() == *key));
+        let scoped: BTreeSet<_> = state
             .scoped_own_stops(&self.account)
-            .map(|stop| stop.id)
+            .map(|stop| stop.key())
             .collect();
         for stop in confirmed {
-            // its own scoped stops keep their last-seen time
-            if self.taken_on.insert(stop.id.clone()) && !scoped.contains(&stop.id) {
+            // its own scoped stops keep their last-seen time; one id on two symbols is two stops
+            let key = stop.key();
+            let fresh = !scoped.contains(&key);
+            if self.taken_on.insert(key) && fresh {
                 let scope = (stop.symbol.as_str(), stop.side);
                 state.remember_restored_auto_stop(&stop.id, &self.account, scope, stop.at, stop.at);
             }
@@ -1821,7 +1823,8 @@ impl Resident {
     }
 
     /// A joiner or stop taken while the write waited is told now, after the write's hold is
-    /// recorded and published, so a page told `client` knows the resident's stop by its record.
+    /// recorded and published, so the record naming the resident's stop reaches a page before
+    /// `client` does (a page reads it only once TEAL-918 lands).
     /// A client that maintained and came and went during the write starts the settle.
     fn after_write(&mut self) {
         self.note_maintainers();

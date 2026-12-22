@@ -1875,7 +1875,7 @@ fn full_stop_at(id: &str, price: f64) -> engine::Order {
     stop
 }
 
-fn resting_stop(id: &str) -> engine::Order {
+pub(crate) fn resting_stop(id: &str) -> engine::Order {
     let mut stop = CancelOrderRef {
         id: id.into(),
         symbol: SYMBOL.into(),

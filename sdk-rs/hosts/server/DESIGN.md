@@ -1722,8 +1722,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   from its hold on. While a write waits, a joiner (one that maintains Auto SL itself included) and a
   stop are answered with the writer the resident acts as (a stop sends nothing until then); the
   change goes out once that write
-  settles, after its hold is recorded and the holds record (`auto-stop-owned`) published, so a page
-  told `client` knows the resident's stop. It says `client` on every exit: a stop, and a panic (the
+  settles, after its hold is recorded and the holds record (`auto-stop-owned`) published, so the
+  record that names the resident's stop goes out before a page is told `client`. A page knows the
+  stop from it only once clients read that record (TEAL-918, below). It says `client` on every exit: a stop, and a panic (the
   algo host's task guard); an abort (dropping the resident: an algo host dispose or router fence)
   says it at once, even with a write unanswered, since nothing runs after it. A standing-down
   client stops its own maintainer while it reads `resident`, and holds back after each init or
@@ -1893,6 +1894,14 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   refused `notSent` once the account was replaced or retired, a client holds it live, a newer
   revision was delivered (TEAL-873), or the key was returned to the browser or erased (TEAL-872);
   a held lease keeps a return to the browser `mode_transition_busy` for one signature or claim.
+  Retirement (`Registry::stop`) does not wait for a held lease: it sets `disposed` under the
+  locks every lease is taken under, so a lease is either taken before it began or refused, and a
+  claim already under way may finish after it returns, its side held in the shared holds for a
+  successor. Waiting there would deadlock against a claim reading a second observer's authority
+  under those locks, or block an async thread for a native signing task's lease. A command
+  carrying a host authority cannot join a shared execution (a HyroTrader intent) while its write
+  is signing (`Cx::join_execution` refuses `State`): the signature's guards were taken from the
+  members present when it began (#4464 CodeRabbit).
   A `notSent` or `rejected` answer whose authority no longer yields a guard is the gate ending
   after admission, not the venue refusing: the resident answers the maintainer `AccountChanged`,
   so it never enters the maintainer's first-stop refusal backoff (10 s doubling to 180 s). It
