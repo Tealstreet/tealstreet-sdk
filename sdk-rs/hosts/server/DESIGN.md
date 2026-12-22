@@ -1596,6 +1596,7 @@ This has landed as the crate `safe-cex-remote-signer` (`sdk-rs/hosts/remote-sign
   - `lighter-tx`;
   - `paradex-public` and `paradex-stark`.
 - **Address and key binding:** Hyperliquid's address and Paradex's Stark key bind through the engine's owned address setup (`create_public_address_setup`). This needs the native host's `address-nonce` feature for those venues.
+- **Unconfirmed address (TEAL-965):** the account actor starts the engine only once that setup settles. A device that did not answer in time (`TimedOut`) is asked once more first (`ADDRESS_SETUP_RETRIES`). If the address is still refused (timed out, unavailable, refused or an undecodable answer), the engine starts anyway, because reads and the page's own COSIGNED writes still work, and every joined client gets one error event `signer.address_unconfirmed` (closed `cause` field), which the journal also records. Without that event, resident-signed work (chases, TWAPs, Auto SL) failed one order at a time with nothing saying why. A setup the host does not support (`Unsupported`) is not reported.
 
 ### Signing correlation in the journal
 

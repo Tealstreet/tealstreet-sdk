@@ -294,3 +294,150 @@ async fn frame_server_reports_actual_setup_cleanup_failure() {
         })
         .await;
 }
+
+/// Scripted device answers to address setup, held until `release`.
+struct Scripted {
+    answers: Mutex<Vec<Result<Vec<u8>, SignError>>>,
+    created: AtomicUsize,
+    release: Arc<AtomicBool>,
+}
+struct Answer {
+    result: Option<Result<Vec<u8>, SignError>>,
+    release: Arc<AtomicBool>,
+}
+impl Signer for Scripted {
+    fn sign(&self, _: SignRequest) -> SignFuture {
+        panic!("setup must use the owned factory")
+    }
+    fn owned_public_address_capability(&self) -> Capability {
+        Capability::Supported
+    }
+    fn create_public_address_setup(&self, _: SignRequest) -> Option<Box<dyn OwnedSetupExecution>> {
+        self.created.fetch_add(1, Ordering::SeqCst);
+        let mut answers = self.answers.lock().unwrap();
+        let result = (!answers.is_empty()).then(|| answers.remove(0));
+        Some(Box::new(Answer {
+            result,
+            release: self.release.clone(),
+        }))
+    }
+}
+impl OwnedSetupExecution for Answer {
+    fn start(&mut self) -> Result<(), SignError> {
+        Ok(())
+    }
+    fn cancel(&mut self) -> Result<(), SignError> {
+        Ok(())
+    }
+    fn poll_result(&mut self, _: &mut Context<'_>) -> Poll<Result<SignResult, SignError>> {
+        if !self.release.load(Ordering::SeqCst) {
+            return Poll::Pending;
+        }
+        match self.result.take() {
+            Some(result) => {
+                Poll::Ready(result.map(|bytes| SignResult::new(vec![bytes], Default::default())))
+            }
+            None => Poll::Pending,
+        }
+    }
+    fn poll_joined(&mut self, _: &mut Context<'_>) -> Poll<Result<(), SignError>> {
+        if self.release.load(Ordering::SeqCst) {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Runs an account whose device gives `answers`, returning how many setup
+/// requests it made and the notice codes a joined client heard, through the
+/// venue's own start notice.
+async fn account_setup(answers: Vec<Result<Vec<u8>, SignError>>) -> (usize, Vec<String>) {
+    let release = Arc::new(AtomicBool::new(false));
+    let signer = Arc::new(Scripted {
+        answers: Mutex::new(answers),
+        created: AtomicUsize::new(0),
+        release: release.clone(),
+    });
+    let mut engine = safe_cex_engine::test_support::seeded_engine(Probe);
+    engine
+        .set_identities(Identities {
+            primary: Some(Identity::new(
+                KeyRef("credential".into()),
+                Some(KeyRef("signing".into())),
+            )),
+            secondary: None,
+        })
+        .unwrap();
+    engine.set_signer(Some(signer.clone())).unwrap();
+    let (handle, _task) =
+        safe_cex_native::spawn_account(Host::new(engine, NoTransport), Default::default()).unwrap();
+    let mut link = handle.join(1, false).await.unwrap();
+    release.store(true, Ordering::SeqCst);
+    let mut codes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = link.outgoing.recv().await {
+            let safe_cex_native::Outgoing::Text(text) = message else {
+                continue;
+            };
+            let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if let Some(code) = notice["code"].as_str() {
+                codes.push(code.to_owned());
+                if code == "held_setup" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the account starts");
+    (signer.created.load(Ordering::SeqCst), codes)
+}
+
+/// TEAL-965: a device that missed its first address request gets one more
+/// before the account starts, and a signer that still cannot confirm its
+/// address is reported to the joined client instead of starting silently.
+#[tokio::test]
+async fn timed_out_address_setup_retries_once_then_reports_the_unconfirmed_signer() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (requests, codes) =
+                account_setup(vec![Err(SignError::TimedOut), Ok(vec![7; 20])]).await;
+            assert_eq!(requests, 2, "one retry after a timeout");
+            assert!(
+                !codes
+                    .iter()
+                    .any(|code| code == "signer.address_unconfirmed"),
+                "{codes:?}"
+            );
+
+            let (requests, codes) =
+                account_setup(vec![Err(SignError::TimedOut), Err(SignError::TimedOut)]).await;
+            assert_eq!(requests, 2, "the retry is bounded");
+            assert!(
+                codes
+                    .iter()
+                    .any(|code| code == "signer.address_unconfirmed"),
+                "{codes:?}"
+            );
+
+            let (requests, codes) = account_setup(vec![Err(SignError::Refused)]).await;
+            assert_eq!(requests, 1, "a refusal is not retried");
+            assert!(
+                codes
+                    .iter()
+                    .any(|code| code == "signer.address_unconfirmed"),
+                "{codes:?}"
+            );
+
+            let (requests, codes) = account_setup(vec![Ok(vec![7; 20])]).await;
+            assert_eq!(requests, 1);
+            assert!(
+                !codes
+                    .iter()
+                    .any(|code| code == "signer.address_unconfirmed"),
+                "{codes:?}"
+            );
+        })
+        .await;
+}
