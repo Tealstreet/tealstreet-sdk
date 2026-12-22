@@ -1,0 +1,382 @@
+//! Ports of `enforcedRiskAutoStop.flatSide.test.ts` (TEAL-633): a resting entry's stop keeps the max loss
+//! it was placed at, on the real core and through whole account rounds. Each test names the TS test it ports.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use super::fixtures::*;
+use super::maintainer::{
+    Action, CorePricing, MaintainerState, PassContext, PassStep, SendResult, SidePass, StoreView,
+    plan_side,
+};
+use super::state::{AutoStopState, AutoStopTradeState, HostPosition};
+use crate::attached_legs::fold_attached_legs;
+use crate::settings::MaxLoss;
+use crate::types::{Book, Leg, Order, OrderSide, PositionSide, WorkingEntry};
+
+const FAR_STOP: f64 = 50_000.0;
+
+fn percent(value: f64) -> MaxLoss {
+    MaxLoss::PercentOfAdjustedBalance { value }
+}
+
+/// The TS suite's module state: one account, a resting long of 0.01 at 59,000 and its attached stop.
+struct Scene {
+    state: AutoStopState,
+    maintainer: MaintainerState,
+    orders: Vec<Rc<Order>>,
+    positions: Vec<HostPosition>,
+    positions_loaded: bool,
+    positions_complete: bool,
+    orders_loaded: bool,
+    orders_stale: bool,
+    balance: f64,
+    max_loss: MaxLoss,
+    /// An unread bracket makes the budget unreadable.
+    unread: bool,
+    /// An opening order sent that no row shows yet.
+    sending: Vec<Rc<WorkingEntry>>,
+    now: f64,
+}
+
+impl Scene {
+    fn new() -> Self {
+        let mut scene = Scene {
+            state: state(),
+            maintainer: MaintainerState::default(),
+            orders: Vec::new(),
+            positions: Vec::new(),
+            positions_loaded: true,
+            positions_complete: true,
+            orders_loaded: true,
+            orders_stale: false,
+            balance: 10_000.0,
+            max_loss: percent(1.0),
+            unread: false,
+            sending: Vec::new(),
+            now: T0,
+        };
+        scene.state.mode.max_loss = percent(1.0);
+        scene.rest(FAR_STOP);
+        scene
+    }
+
+    /// The entry rests, its own stop at `price`.
+    fn rest(&mut self, price: f64) {
+        let sized = |order: Order| Order {
+            amount: 0.01,
+            remaining: 0.01,
+            ..order
+        };
+        let entry = Order {
+            price: 59_000.0,
+            ..sized(entry("e1", Some("tsasl1234567890123456")))
+        };
+        self.orders = vec![
+            Rc::new(entry),
+            Rc::new(sized(leg("e1__stop_loss", "e1", price))),
+        ];
+    }
+
+    fn stop(&self) -> f64 {
+        self.orders[1].price
+    }
+
+    fn book(&self) -> Book {
+        let mut book = book(&fold_attached_legs(&self.orders), self.max_loss.clone());
+        book.adjusted_balance = self.balance;
+        book.positions = self.positions.iter().map(|p| p.position.clone()).collect();
+        book.positions_loaded = self.positions_loaded;
+        book.extra_entries = Some(self.sending.clone());
+        if self.unread {
+            book.bracket_unread_of = Some(Rc::new(|_: &Rc<Order>| true));
+        }
+        book
+    }
+
+    fn view<T>(&mut self, run: impl FnOnce(&mut Self, StoreView<'_>) -> T) -> T {
+        let (book, market) = (self.book(), market());
+        let (orders, positions) = (self.orders.clone(), self.positions.clone());
+        let remaining_native = |_: &Order| None;
+        let view = StoreView {
+            exchange_name: "bybit",
+            orders: &orders,
+            positions: &positions,
+            positions_loaded: self.positions_loaded,
+            positions_complete: self.positions_complete,
+            orders_loaded: self.orders_loaded,
+            orders_stale: self.orders_stale,
+            account_orders_read_at: None,
+            market: Some(&market),
+            live_book: Some(&book),
+            remaining_native: &remaining_native,
+        };
+        run(self, view)
+    }
+
+    fn begin_round(&mut self) -> Vec<String> {
+        self.maintainer.begin_account_round(
+            &mut self.state,
+            ACCOUNT,
+            "bybit",
+            &self.orders,
+            &self.positions,
+            self.positions_loaded,
+            self.positions_complete,
+            self.orders_loaded,
+            self.now,
+        )
+    }
+
+    /// One account round; any amend lands on the leg, as the venue's next frame would show it.
+    fn round(&mut self) -> Vec<f64> {
+        let moves = Cell::new(Vec::new());
+        for symbol in self.begin_round() {
+            let mut pass = SidePass::new(ACCOUNT, &symbol, PositionSide::Long, K, M);
+            let mut step = self.step(|ctx| pass.begin(ctx));
+            while let PassStep::Send(action) = step {
+                if let Action::Amend {
+                    price: Some(price), ..
+                } = action
+                {
+                    let mut sent = moves.take();
+                    sent.push(price);
+                    moves.set(sent);
+                    self.rest(price);
+                }
+                step = self.step(|ctx| pass.resolve(ctx, SendResult::Done { ids: Vec::new() }));
+            }
+        }
+        // past every loosening hold and wait
+        self.now += 60_000.0;
+        moves.into_inner()
+    }
+
+    fn step(&mut self, run: impl FnOnce(&mut PassContext<'_, '_>) -> PassStep) -> PassStep {
+        self.view(|scene, view| {
+            run(&mut PassContext {
+                pricing: &CorePricing,
+                maintainer: &mut scene.maintainer,
+                state: &mut scene.state,
+                view,
+                settings_current: true,
+                now: scene.now,
+            })
+        })
+    }
+
+    /// TS `tightenAutoStopBeforeOpening`'s plan: the opening is priced and its record renewed.
+    fn price_opening(&mut self, leg: &Leg) {
+        self.view(|scene, view| {
+            plan_side(
+                &CorePricing,
+                &mut scene.state,
+                ACCOUNT,
+                &view,
+                SYMBOL,
+                PositionSide::Long,
+                Some(std::slice::from_ref(leg)),
+                scene.now,
+            )
+        });
+    }
+
+    fn note_open(&mut self, resolved: f64) {
+        self.state.note_auto_stop_trade(
+            ACCOUNT,
+            SYMBOL,
+            PositionSide::Long,
+            Some(AutoStopTradeState::Open),
+            &self.max_loss.clone(),
+            Some(resolved),
+            false,
+        );
+    }
+
+    fn frozen(&self, include_resting: bool) -> Option<f64> {
+        self.state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &self.max_loss, include_resting)
+            .long
+    }
+
+    #[track_caller]
+    fn holds_across_balance_moves(&mut self) {
+        assert_eq!(self.round().len(), 1, "the stop moves to its price once");
+        for balance in [9_500.0, 9_000.0, 10_500.0, 11_000.0] {
+            self.balance = balance;
+            assert_eq!(
+                self.round(),
+                Vec::<f64>::new(),
+                "moved at a balance of {balance}"
+            );
+        }
+    }
+}
+
+fn opening_leg() -> Leg {
+    Leg {
+        price: 59_000.0,
+        native_size: 0.01,
+        market_filled: false,
+        trigger: None,
+    }
+}
+
+fn sent_entry(stop: f64) -> Rc<WorkingEntry> {
+    Rc::new(WorkingEntry {
+        price: 59_000.0,
+        native_size: 0.01,
+        market_filled: false,
+        trigger: None,
+        side: OrderSide::Buy,
+        id: None,
+        stop: Some(Some(stop)),
+        known_stops: None,
+        bracket_unread: false,
+        close_only: false,
+        filled: false,
+        worst_fill: None,
+        latest_rest: None,
+        alternate_terms: false,
+    })
+}
+
+// TS: "never amends the entry stop because the balance moved"
+#[test]
+fn a_balance_move_never_moves_the_entry_stop_on_a_flat_side() {
+    Scene::new().holds_across_balance_moves();
+}
+
+// TS: "moves it when the max loss setting changes"
+#[test]
+fn a_new_max_loss_setting_moves_the_entry_stop() {
+    let mut scene = Scene::new();
+    scene.round();
+    let before = scene.stop();
+    scene.max_loss = percent(0.5);
+    scene.state.mode.max_loss = percent(0.5);
+    let moves = scene.round();
+    assert_eq!(moves.len(), 1);
+    assert!(moves[0] > before, "half the loss is a nearer stop");
+}
+
+// TS: "never amends the entry stop on a balance move while the side is not proven flat"
+#[test]
+fn a_balance_move_never_moves_the_entry_stop_while_the_side_is_unproven() {
+    let mut scene = Scene::new();
+    scene.positions_complete = false;
+    scene.holds_across_balance_moves();
+}
+
+// TS: "never amends the entry stop on a balance move while the budget cannot be read"
+#[test]
+fn a_balance_move_never_moves_the_entry_stop_while_the_budget_is_unread() {
+    let mut scene = Scene::new();
+    scene.unread = true;
+    scene.holds_across_balance_moves();
+}
+
+// TS: "keeps the max loss the entry was placed at while its row has not shown"
+#[test]
+fn a_sent_entry_keeps_its_max_loss_until_its_row_shows() {
+    for positions_complete in [true, false] {
+        let mut scene = Scene::new();
+        scene.positions_complete = positions_complete;
+        scene.round();
+        let at_ten_k = scene.stop();
+        scene.orders.clear();
+        scene.round();
+        // placed at a balance of 10,000, its stop priced from it
+        scene.price_opening(&opening_leg());
+        scene.sending = vec![sent_entry(at_ten_k)];
+        // the balance moves, and rounds run, before the entry's row arrives
+        scene.balance = 9_500.0;
+        scene.round();
+        scene.rest(at_ten_k);
+        scene.sending.clear();
+        assert_eq!(
+            scene.round(),
+            Vec::<f64>::new(),
+            "positions_complete {positions_complete}"
+        );
+    }
+}
+
+// The same gap in a pass: an excluded or otherwise visited symbol plans its side with no row to see
+#[test]
+fn a_pass_over_a_sent_entry_keeps_its_max_loss() {
+    let mut scene = Scene::new();
+    scene.orders.clear();
+    scene.price_opening(&opening_leg());
+    assert_eq!(scene.frozen(true), Some(100.0));
+    scene.sending = vec![sent_entry(FAR_STOP)];
+    scene.balance = 9_500.0;
+    let mut pass = SidePass::new(ACCOUNT, SYMBOL, PositionSide::Long, K, M);
+    scene.step(|ctx| pass.begin(ctx));
+    assert_eq!(scene.frozen(true), Some(100.0));
+}
+
+// TS: "prices a new trade from the balance at its first entry, not a stale one", and "… on a side never
+// proven flat"
+#[test]
+fn the_next_trade_is_priced_from_the_balance_at_its_first_entry() {
+    for positions_complete in [true, false] {
+        let mut scene = Scene::new();
+        scene.positions_complete = positions_complete;
+        scene.round();
+        let at_ten_k = scene.stop();
+        scene.orders.clear();
+        scene.round();
+        scene.balance = 5_000.0;
+        scene.rest(FAR_STOP);
+        let moves = scene.round();
+        assert_eq!(moves.len(), 1);
+        assert!(moves[0] > at_ten_k, "1% of 5,000 is a nearer stop");
+    }
+}
+
+// TS: "never takes an open trade's record for a resting one while its position is not shown", and "keeps an
+// open trade's record while positions are not loaded yet (orders first on a reload)"
+#[test]
+fn an_open_trades_record_outlives_a_position_that_does_not_show() {
+    for positions_loaded in [true, false] {
+        let mut scene = Scene::new();
+        scene.note_open(100.0);
+        scene.balance = 20_000.0;
+        scene.positions_loaded = positions_loaded;
+        scene.positions_complete = false;
+        scene.round();
+        assert_eq!(scene.frozen(false), Some(100.0));
+        scene.orders.clear();
+        scene.round();
+        assert_eq!(scene.frozen(false), Some(100.0));
+    }
+}
+
+// TS: "drops the closed trade's record when the add's budget cannot be read on the closing pass"
+#[test]
+fn an_unread_add_takes_its_own_max_loss_not_the_closed_trades() {
+    let mut scene = Scene::new();
+    scene.note_open(100.0);
+    scene.balance = 5_000.0;
+    scene.unread = true;
+    let moves = scene.round();
+    assert_eq!(scene.frozen(false), None);
+    assert_eq!(scene.frozen(true), Some(50.0));
+    assert_eq!(moves.len(), 1);
+    assert!((moves[0] - 54_000.0).abs() < 200.0, "{}", moves[0]);
+}
+
+// TS: "prices the position at its fill from the current max loss, not the one frozen for the resting entry"
+#[test]
+fn a_fill_takes_the_current_max_loss() {
+    let mut scene = Scene::new();
+    scene.positions_complete = false;
+    scene.round();
+    assert_eq!(scene.frozen(true), Some(100.0));
+    scene.balance = 5_000.0;
+    scene.positions = vec![long(0.01)];
+    scene.orders.clear();
+    scene.round();
+    assert_eq!(scene.frozen(false), Some(50.0));
+}
