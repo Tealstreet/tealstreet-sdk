@@ -12,12 +12,12 @@ import { installNativeStartupFrames } from './rust.native-startup.fixtures';
 
 afterEach(() => vi.unstubAllEnvs());
 
-/** Starts a BloFin bridge and returns the engine options JSON it constructs with. */
-const constructedOptions = async (options: Record<string, unknown>) => {
+/** Starts a venue bridge (BloFin by default) and returns the engine options JSON it constructs with. */
+const constructedOptions = async (options: Record<string, unknown>, venue: 'blofin' | 'cryptocom' = 'blofin') => {
   const noop = () => '[]';
   const nativeLoaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
   const engine: WasmEngineLike = {
-    capabilities: () => engineCapabilities('blofin'),
+    capabilities: () => engineCapabilities(venue),
     start: noop,
     command: noop,
     takeFrame: () => new Uint8Array(consumerFrame({ loaded: nativeLoaded })),
@@ -45,7 +45,7 @@ const constructedOptions = async (options: Record<string, unknown>) => {
     ),
   );
   const exchange = new RustEngineExchange(
-    'blofin',
+    venue,
     { key: 'fixture-key', secret: 'fixture-secret', passphrase: 'fixture-pass', ...options },
     store,
   );
@@ -78,4 +78,14 @@ it.each([
 ])('BloFin forwards the per-account BrokerID %j into the engine JSON', async (extra, expected) => {
   vi.stubEnv('NODE_ENV', 'production');
   expect((await constructedOptions({ extra })).extra?.blofinBrokerId).toBe(expected);
+});
+
+// Crypto.com sends the account's sub-broker code as `params.broker_id` on every create
+// (sdk-rs/venues/cryptocom `broker_code`); absent stays absent and the engine sends TEAL.
+it.each([
+  [{ cryptocomBrokerId: 'TEAL_9IM7WW8Y' }, 'TEAL_9IM7WW8Y'],
+  [{}, undefined],
+])('Crypto.com forwards the per-account sub-broker code %j into the engine JSON', async (extra, expected) => {
+  vi.stubEnv('NODE_ENV', 'production');
+  expect((await constructedOptions({ extra }, 'cryptocom')).extra?.cryptocomBrokerId).toBe(expected);
 });

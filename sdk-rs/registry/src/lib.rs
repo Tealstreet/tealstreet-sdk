@@ -2798,6 +2798,10 @@ pub fn build_with_signer_in_context<T: Visit>(
                         .map(safe_cex_engine::ReadCredentials::status),
                     testnet: options.testnet,
                     public_data_only: options.public_data_only,
+                    broker_id: options
+                        .extra
+                        .take()
+                        .and_then(|extra| extra.cryptocom_broker_id),
                 }),
                 entropy,
             )?;
@@ -2902,7 +2906,8 @@ pub struct DisplayTuning {
     feature = "kucoin",
     feature = "kucoinspot",
     feature = "okx",
-    feature = "blofin"
+    feature = "blofin",
+    feature = "cryptocom"
 ))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2919,6 +2924,10 @@ pub struct EngineExtra {
     #[cfg(feature = "blofin")]
     #[serde(default)]
     pub blofin_broker_id: Option<String>,
+    /// Crypto.com sub-broker code; the venue keeps only a valid broker code.
+    #[cfg(feature = "cryptocom")]
+    #[serde(default)]
+    pub cryptocom_broker_id: Option<String>,
 }
 
 #[cfg(any(
@@ -3131,7 +3140,8 @@ pub struct EngineOptions {
         feature = "kucoin",
         feature = "kucoinspot",
         feature = "okx",
-        feature = "blofin"
+        feature = "blofin",
+        feature = "cryptocom"
     ))]
     #[serde(default)]
     pub extra: Option<EngineExtra>,
