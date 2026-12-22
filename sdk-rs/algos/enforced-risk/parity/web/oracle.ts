@@ -512,11 +512,11 @@ const maintainerCase = async (rng: Rng) => {
       loaded: { positions: true, positionsComplete: true, orders: true },
     },
   };
-  const book = () =>
-    ({
-      market,
-      book: buildBook({ ...spec, positions: engine.store.positions, orders: engine.store.orders } as never),
-    }) as const;
+  const book = () => {
+    const read = buildBook({ ...spec, positions: engine.store.positions, orders: engine.store.orders } as never);
+    // the maintainer plans on `bookAsRead` (TEAL-843); a loaded account's two books are one
+    return { market, book: read, bookAsRead: read } as const;
+  };
   const priced = () => {
     const result = autoStopPrice(book().book, side);
     return result.kind === 'price' ? result.price : scene.center * (1 + lossSign(side) * 0.02);
