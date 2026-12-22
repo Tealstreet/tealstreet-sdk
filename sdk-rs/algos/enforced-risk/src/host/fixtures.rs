@@ -7,7 +7,8 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 
 use super::maintainer::{
-    Action, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult, SidePass, StoreView,
+    Action, Event, MaintainerState, OrdersRead, PassContext, PassStep, Pricing, SendResult,
+    SidePass, StoreView,
 };
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
@@ -282,8 +283,8 @@ pub struct World {
     pub now: f64,
     pub sent: Vec<Action>,
     pub events: Vec<Event>,
-    /// The orders reads whose cover the store holds.
-    pub covered: Vec<u64>,
+    /// Where each orders read stands.
+    pub orders_read: Box<dyn Fn(u64) -> OrdersRead>,
     /// The venue's answer to each write; `Done { ids: ["stop"] }` for a placement by default.
     pub venue: VenueAnswer,
 }
@@ -319,7 +320,7 @@ impl World {
             now: T0,
             sent: Vec::new(),
             events: Vec::new(),
-            covered: Vec::new(),
+            orders_read: Box::new(|_| OrdersRead::Pending),
             venue: Box::new(ok_venue),
         }
     }
@@ -359,7 +360,7 @@ impl World {
             orders_loaded: true,
             orders_stale: false,
             account_orders_read_at: None,
-            orders_read_covers: &|read| self.covered.contains(&read),
+            orders_read: &|read| (self.orders_read)(read),
             market: Some(&self.market),
             live_book: Some(&book),
             remaining_native: &remaining_native,

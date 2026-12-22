@@ -27,19 +27,25 @@ struct Venue {
     reads: Cell<usize>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     /// How the venue answers an orders read, and the tokens asked for (TEAL-1002).
-    orders_read: Cell<OrdersRead>,
+    orders_read: Cell<ReadAnswer>,
     asked: RefCell<Vec<String>>,
     /// Rows the next covering read brings in: what the store had not shown.
     unseen: RefCell<Vec<engine::Order>>,
+    /// The warnings sent to clients.
+    warned: RefCell<Vec<String>>,
 }
 
 /// How the fixture answers an orders read.
 #[derive(Clone, Copy, PartialEq)]
-enum OrdersRead {
+enum ReadAnswer {
     /// It lands at once: the store holds its rows and cover.
     Covers,
     Hangs,
     Refused,
+    /// The venue's engine cannot prove a read (`Venue::refreshes_orders` false).
+    Unsupported,
+    /// It lands, and an order row changing anywhere withdraws its cover before the next pass.
+    Withdrawn,
 }
 
 impl Venue {
@@ -71,7 +77,7 @@ impl Venue {
     async fn round(&self, resident: &mut Resident, woken: bool) {
         let asked = self.asked.borrow().len();
         resident.round(woken).await;
-        if self.asked.borrow().len() > asked && self.orders_read.get() == OrdersRead::Covers {
+        if self.asked.borrow().len() > asked && self.orders_read.get() == ReadAnswer::Covers {
             resident.round(true).await;
         }
     }
@@ -99,12 +105,20 @@ impl AccountPort for Venue {
         {
             self.asked.borrow_mut().push(token.clone());
             return match self.orders_read.get() {
-                OrdersRead::Covers => {
+                ReadAnswer::Covers => {
                     self.cover(symbols, token);
                     Box::pin(async { Ok("null".to_owned()) })
                 }
-                OrdersRead::Hangs => Box::pin(async { Ok("null".to_owned()) }),
-                OrdersRead::Refused => {
+                ReadAnswer::Unsupported => Box::pin(async {
+                    Err(refusal(Some(Outcome::NotSent), &[]).kind(ErrorKind::Unsupported))
+                }),
+                ReadAnswer::Withdrawn => {
+                    self.cover(symbols, token);
+                    self.store.borrow_mut().orders_read_covers.clear();
+                    Box::pin(async { Ok("null".to_owned()) })
+                }
+                ReadAnswer::Hangs => Box::pin(async { Ok("null".to_owned()) }),
+                ReadAnswer::Refused => {
                     Box::pin(async { Err(refusal(Some(Outcome::NotSent), &[])) })
                 }
             };
@@ -144,7 +158,11 @@ impl AccountPort for Venue {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities::BASE
     }
-    fn emit(&self, _: &str, _: String) {}
+    fn emit(&self, op: &str, data: String) {
+        assert_eq!(op, "warning");
+        let text = serde_json::from_str(&data).expect("a notice is a JSON string");
+        self.warned.borrow_mut().push(text);
+    }
 }
 
 fn market() -> engine::Market {
@@ -195,9 +213,10 @@ fn venue() -> Rc<Venue> {
         silent: Cell::new(false),
         reads: Cell::new(0),
         subscribers: RefCell::default(),
-        orders_read: Cell::new(OrdersRead::Covers),
+        orders_read: Cell::new(ReadAnswer::Covers),
         asked: RefCell::default(),
         unseen: RefCell::default(),
+        warned: RefCell::default(),
     })
 }
 
@@ -4587,7 +4606,7 @@ async fn a_device_replacing_the_stop_never_gets_a_second_one_from_the_resident()
     let kept_at = control.placed()[0].trigger_price.unwrap();
 
     let mut world = hyperliquid_world();
-    world.venue.orders_read.set(OrdersRead::Hangs);
+    world.venue.orders_read.set(ReadAnswer::Hangs);
     world
         .venue
         .store
@@ -4605,18 +4624,17 @@ async fn a_device_replacing_the_stop_never_gets_a_second_one_from_the_resident()
         .unseen
         .borrow_mut()
         .push(device_stop("new", kept_at + 300.0));
-    for step in 1..=40 {
-        clock.set(1_000_000.0 + 500.0 * f64::from(step));
+    for step in 1..=4 {
+        clock.set(1_000_000.0 + 600.0 * f64::from(step));
         world.round(true).await;
+        assert!(
+            world.venue.sent.borrow().is_empty(),
+            "nothing is placed beside a stop it cannot see"
+        );
     }
-    assert_eq!(
-        world.placed().len(),
-        0,
-        "20 s with no read: nothing is placed beside a stop it cannot see"
-    );
 
     world.venue.cover_last();
-    clock.set(1_020_500.0);
+    clock.set(1_002_500.0);
     world.round(true).await;
     assert!(
         world.venue.sent.borrow().is_empty(),
@@ -4629,7 +4647,7 @@ async fn a_device_replacing_the_stop_never_gets_a_second_one_from_the_resident()
 async fn a_first_stop_is_placed_once_and_only_when_its_read_shows_none() {
     let clock = ClockGuard::at(1_000_000.0);
     let mut world = hyperliquid_world();
-    world.venue.orders_read.set(OrdersRead::Hangs);
+    world.venue.orders_read.set(ReadAnswer::Hangs);
     world.resident.deliver(&delivery(1, true));
     world.round(true).await;
     assert_eq!(world.venue.asked.borrow().len(), 1);
@@ -4655,56 +4673,155 @@ async fn a_first_stop_is_placed_once_and_only_when_its_read_shows_none() {
     assert!(!world.resident.maintainer.awaits_orders_read());
 }
 
-// Its read refused (a venue that cannot prove one, a busy source), the first stop is held and the
-// read asked again, backing off; another symbol's cover proves nothing.
+/// Looks at the side as its own rechecks do: how long the first stop took.
+async fn first_stop_after(world: &mut World, clock: &ClockGuard, from: f64) -> f64 {
+    for step in 0..100 {
+        let waited = 600.0 * f64::from(step);
+        clock.set(from + waited);
+        world.round(true).await;
+        if !world.placed().is_empty() {
+            return waited;
+        }
+    }
+    panic!("a side left without a stop for a minute");
+}
+
+// TEAL-1006: no position is left without a stop because its orders cannot be read. A read that is
+// refused, hangs, or loses its cover to an account that keeps changing costs the 3 s wait and two
+// asks under one token; a venue that cannot prove one costs a single look, and then nothing.
 #[tokio::test]
-async fn a_first_stop_without_a_read_is_held_and_its_read_asked_again() {
+async fn a_first_stop_is_placed_though_no_read_covers_it() {
     let clock = ClockGuard::at(1_000_000.0);
-    for answer in [OrdersRead::Refused, OrdersRead::Hangs] {
+    for (answer, longest, asks) in [
+        (ReadAnswer::Refused, 3_600.0, 2),
+        (ReadAnswer::Hangs, 3_600.0, 2),
+        (ReadAnswer::Withdrawn, 3_600.0, 2),
+        (ReadAnswer::Unsupported, 600.0, 1),
+    ] {
         let mut world = hyperliquid_world();
         world.venue.orders_read.set(answer);
         world.resident.deliver(&delivery(1, true));
-        for step in 0..120 {
-            clock.set(1_000_000.0 + 500.0 * f64::from(step));
+        let waited = first_stop_after(&mut world, &clock, 1_000_000.0).await;
+        assert!((600.0..=longest).contains(&waited), "{waited}");
+        let asked = world.venue.asked.borrow().clone();
+        assert_eq!(asked.len(), asks);
+        assert!(
+            asked.iter().all(|token| *token == asked[0]),
+            "one engine slot"
+        );
+        assert_eq!(world.placed().len(), 1);
+        for step in 0..10 {
+            clock.set(1_010_000.0 + 600.0 * f64::from(step));
             world.round(true).await;
         }
-        assert_eq!(world.placed().len(), 0);
-        let asked = world.venue.asked.borrow().len();
-        assert!((6..=10).contains(&asked), "{asked} reads in a minute");
-        let token = world.venue.asked.borrow().last().unwrap().clone();
-        world.venue.cover(Some(vec!["ETHUSDT".into()]), token);
+        assert_eq!(world.placed().len(), 1, "its own hold still stands");
+    }
+}
+
+// Once an engine has refused a symbol's read as unsupported, its next first stop goes at once; so
+// does every first stop of a resident with no randomness to name a read.
+#[tokio::test]
+async fn a_first_stop_never_waits_on_a_read_known_to_be_impossible() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = hyperliquid_world();
+    world.venue.orders_read.set(ReadAnswer::Unsupported);
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    first_stop_after(&mut world, &clock, 1_000_000.0).await;
+    clock.set(1_020_000.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 2, "past its backoff, in one pass");
+    assert_eq!(world.venue.asked.borrow().len(), 1);
+
+    let mut unnamed = hyperliquid_world();
+    unnamed.resident.read_namespace = None;
+    unnamed.resident.deliver(&delivery(1, true));
+    unnamed.round(true).await;
+    assert_eq!(unnamed.placed().len(), 1);
+    assert!(unnamed.venue.asked.borrow().is_empty());
+}
+
+// The bound does not outrank a hold: a stop that may rest unseen is never joined by another.
+#[tokio::test]
+async fn an_unproven_first_stop_still_waits_for_the_sides_hold() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = hyperliquid_world();
+    world.venue.orders_read.set(ReadAnswer::Hangs);
+    *world.venue.answer.borrow_mut() = Some(unknown_answer());
+    world.resident.deliver(&delivery(1, true));
+    first_stop_after(&mut world, &clock, 1_000_000.0).await;
+    for step in 1..200 {
+        clock.set(1_003_000.0 + 600.0 * f64::from(step));
         world.round(true).await;
-        assert_eq!(world.placed().len(), 0);
+    }
+    assert_eq!(world.placed().len(), 1);
+}
+
+// A cover for another symbol, or for a read of another resident, proves nothing here.
+#[tokio::test]
+async fn only_the_sides_own_read_covers_it() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = hyperliquid_world();
+    world.venue.orders_read.set(ReadAnswer::Hangs);
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    let token = world.venue.asked.borrow()[0].clone();
+    world.venue.cover(Some(vec!["ETHUSDT".into()]), token);
+    let other = read_token(&read_namespace().unwrap(), 1);
+    world.venue.cover(None, other);
+    clock.set(1_000_600.0);
+    world.round(true).await;
+    assert!(world.placed().is_empty());
+    world.venue.cover_last();
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+}
+
+// A client that maintained in between may have placed a stop the store has not shown, so the side
+// is read anew. Its watch had already broken once: were it kept, the break the client left would
+// be its second and place at once, with no read. One client is seen live; the other came and went
+// between rounds, so only the count of maintaining holds tells of it.
+#[tokio::test]
+async fn a_client_that_wrote_starts_the_wait_on_a_read_over() {
+    for seen_live in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = hyperliquid_world();
+        world.venue.orders_read.set(ReadAnswer::Hangs);
+        world.resident.deliver(&delivery(1, true));
+        world.round(true).await;
+        clock.set(1_002_500.0);
+        world.round(true).await;
+        assert_eq!(world.venue.asked.borrow().len(), 2, "the watch broke once");
+        clock.set(1_002_600.0);
+        if seen_live {
+            world.held.set(true);
+            world.round(true).await;
+            world.held.set(false);
+        } else {
+            world
+                .maintaining_holds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        world.round(true).await;
+        world.venue.cover_last();
+        clock.set(1_004_700.0);
+        world.round(true).await;
+        assert!(
+            world.placed().is_empty(),
+            "seen_live={seen_live}: neither the old cover nor the old wait counts"
+        );
+        let asked = world.venue.asked.borrow().clone();
+        assert_eq!(asked.len(), 3);
+        assert_ne!(asked[2], asked[1]);
         world.venue.cover_last();
         world.round(true).await;
         assert_eq!(world.placed().len(), 1);
     }
 }
 
-// A client that maintained in between may have placed a stop the store has not shown.
-#[tokio::test]
-async fn a_read_from_before_a_client_wrote_proves_nothing_after_it() {
-    let clock = ClockGuard::at(1_000_000.0);
-    let mut world = hyperliquid_world();
-    world.venue.orders_read.set(OrdersRead::Hangs);
-    world.resident.deliver(&delivery(1, true));
-    world.round(true).await;
-    world.held.set(true);
-    world.round(true).await;
-    world.venue.cover_last();
-    world.held.set(false);
-    world.round(true).await;
-    clock.set(1_002_100.0);
-    world.round(true).await;
-    assert_eq!(world.placed().len(), 0, "the old cover is not used");
-    assert_eq!(world.venue.asked.borrow().len(), 2);
-    world.venue.cover_last();
-    world.round(true).await;
-    assert_eq!(world.placed().len(), 1);
-}
-
-// Another device's send answered Unknown never makes the resident send its own again: its hold
-// stands though every read is covered.
+// The resident's own first stop answered Unknown is never sent again: its hold stands though every
+// read is covered.
 #[tokio::test]
 async fn covered_reads_never_resend_an_unknown_first_stop() {
     let clock = ClockGuard::at(1_000_000.0);
@@ -4720,4 +4837,44 @@ async fn covered_reads_never_resend_an_unknown_first_stop() {
         world.venue.asked.borrow().len() > 1,
         "control: it kept reading"
     );
+}
+
+// Clients stand their own maintainer down, so the resident says when an open side shows no stop:
+// once, and again only after the side has had one.
+#[tokio::test]
+async fn clients_hear_once_that_a_side_has_no_stop() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = hyperliquid_world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    for step in 0..5 {
+        clock.set(1_000_000.0 + 200_000.0 * f64::from(step));
+        world.round(true).await;
+    }
+    assert!(world.placed().len() > 1, "control: refused again and again");
+    assert_eq!(
+        *world.venue.warned.borrow(),
+        [
+            "BTCUSDT long: no stop loss shows for this position, and auto stop loss could not set one. Check your stops."
+        ]
+    );
+    let price = world.placed()[0].trigger_price.unwrap();
+    world.venue.store.borrow_mut().orders = vec![device_stop("a", price)];
+    clock.set(2_000_000.0);
+    world.round(true).await;
+    world.venue.store.borrow_mut().orders.clear();
+    clock.set(2_200_000.0);
+    world.round(true).await;
+    assert_eq!(world.venue.warned.borrow().len(), 2);
+
+    // refused while the old stop still rests: the side is protected, so nothing is said
+    let mut kept = hyperliquid_world();
+    *kept.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    kept.venue.store.borrow_mut().orders = vec![device_stop("a", price - 2_000.0)];
+    kept.resident.deliver(&delivery(1, true));
+    kept.round(true).await;
+    assert_eq!(kept.writes(), ["cancel"]);
+    assert!(kept.venue.warned.borrow().is_empty());
 }

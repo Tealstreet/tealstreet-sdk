@@ -1110,7 +1110,7 @@ fn view_of<'a>(
         orders_loaded: true,
         orders_stale: false,
         account_orders_read_at: None,
-        orders_read_covers: &|_| false,
+        orders_read: &|_| OrdersRead::Pending,
         market: Some(market),
         live_book: None,
         remaining_native,
@@ -1210,7 +1210,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         orders_loaded: true,
         orders_stale: false,
         account_orders_read_at: None,
-        orders_read_covers: &|_| false,
+        orders_read: &|_| OrdersRead::Pending,
         market: Some(&world.market),
         live_book: Some(&book),
         remaining_native: &remaining_native,
@@ -1453,6 +1453,14 @@ fn reads(world: &World) -> Vec<u64> {
         .collect()
 }
 
+fn unproven(world: &World) -> usize {
+    world
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::FirstStopUnproven { .. }))
+        .count()
+}
+
 fn reading_world() -> World {
     let mut world = World::new();
     world.maintainer = MaintainerState::default().reading_before_first_stop();
@@ -1460,10 +1468,33 @@ fn reading_world() -> World {
     world
 }
 
-// TEAL-1002: NX #11900 holds a first stop until an orders read covers the side; the resident never
-// places without one. The control places on its first pass, as TS did.
+fn covering(read: u64) -> Box<dyn Fn(u64) -> OrdersRead> {
+    Box::new(move |asked| {
+        if asked == read {
+            OrdersRead::Covers
+        } else {
+            OrdersRead::Pending
+        }
+    })
+}
+
+/// Looks at the side as its own rechecks do, until it writes: how long that took.
+fn wait_for_the_stop(world: &mut World, step_ms: f64) -> f64 {
+    let from = world.now;
+    for _ in 0..100 {
+        world.pass();
+        if !writes(world).is_empty() {
+            return world.now - from;
+        }
+        world.advance(step_ms);
+    }
+    panic!("no stop after {} ms", world.now - from);
+}
+
+// TEAL-1002, NX #11900: a first stop waits for a read asked for once the side was empty. The
+// control places on its first pass.
 #[test]
-fn reading_before_first_stop_places_only_on_a_covered_read() {
+fn reading_before_first_stop_places_once_its_read_covers() {
     let mut control = World::new();
     control.set_orders(Vec::new());
     control.pass();
@@ -1471,17 +1502,70 @@ fn reading_before_first_stop_places_only_on_a_covered_read() {
     assert!(reads(&control).is_empty());
 
     let mut world = reading_world();
-    for _ in 0..200 {
-        world.pass();
-        world.advance(FIRST_STOP_LOOK_MS + 100.0);
-    }
-    assert!(writes(&world).is_empty(), "two minutes with no cover");
-    assert_eq!(world.recheck(), Some(FIRST_STOP_LOOK_MS));
-    let asked = reads(&world);
-    assert!((12..=18).contains(&asked.len()), "{asked:?}");
-    world.covered.push(asked[asked.len() - 2]);
     world.pass();
-    assert_eq!(writes(&world), ["place"], "any read of the watch covers it");
+    world.advance(FIRST_STOP_LOOK_MS + 100.0);
+    world.pass();
+    assert!(writes(&world).is_empty());
+    assert_eq!(world.recheck(), Some(FIRST_STOP_LOOK_MS));
+    world.orders_read = covering(reads(&world)[0]);
+    world.pass();
+    assert_eq!(writes(&world), ["place"]);
+    assert_eq!(unproven(&world), 0);
+}
+
+// TEAL-1006: no side waits for a read without end. A read that never covers costs 3 s and two asks
+// under one token; one the host can never prove costs nothing.
+#[test]
+fn a_first_stop_is_placed_when_no_read_ever_covers_it() {
+    let mut world = reading_world();
+    let waited = wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+    assert!(
+        (FIRST_STOP_READ_WAIT_MS..FIRST_STOP_READ_WAIT_MS + 700.0).contains(&waited),
+        "{waited}"
+    );
+    assert_eq!(reads(&world), [1, 1], "asked again under one token");
+    assert_eq!(unproven(&world), 1);
+
+    let mut world = reading_world();
+    world.orders_read = Box::new(|_| OrdersRead::Unprovable);
+    assert_eq!(wait_for_the_stop(&mut world, 1.0), 0.0);
+    assert!(reads(&world).is_empty());
+    assert_eq!(unproven(&world), 1);
+}
+
+// Passes too far apart to watch the side, or a clock set back, cannot stretch the wait: the first
+// break reads again and the second places.
+#[test]
+fn breaks_in_the_watch_cannot_hold_a_first_stop_for_good() {
+    let mut slow = reading_world();
+    assert_eq!(wait_for_the_stop(&mut slow, 60_000.0), 120_000.0);
+    assert_eq!(reads(&slow), [1, 2]);
+
+    let mut set_back = reading_world();
+    set_back.pass();
+    set_back.advance(-3_600_000.0);
+    let waited = wait_for_the_stop(&mut set_back, FIRST_STOP_LOOK_MS + 100.0);
+    assert!(waited < FIRST_STOP_READ_WAIT_MS + 700.0, "{waited}");
+}
+
+// Every wait before the gate still comes first: a refused first stop backs off, then its next one
+// reads again rather than reusing the spent bound.
+#[test]
+fn a_refused_unproven_stop_still_waits_out_its_backoff() {
+    let mut world = reading_world();
+    world.venue = Box::new(|_, _| fail("refused"));
+    wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+    world.advance(WHOLE_PENDING_MS - 1.0);
+    world.pass();
+    assert_eq!(writes(&world), ["place"], "backing off");
+    world.advance(2.0);
+    world.pass();
+    assert_eq!(writes(&world), ["place"], "reads first");
+    for _ in 0..6 {
+        world.advance(FIRST_STOP_LOOK_MS + 100.0);
+        world.pass();
+    }
+    assert_eq!(writes(&world), ["place", "place"]);
 }
 
 // A read asked for before the side was unwatched, before it last had a stop, or before another
@@ -1510,14 +1594,13 @@ fn a_first_stop_read_speaks_only_for_one_watched_emptiness() {
     for (case, between) in cases {
         let mut world = reading_world();
         world.pass();
-        let first = reads(&world);
-        assert_eq!(first.len(), 1, "{case}");
+        assert_eq!(reads(&world), [1], "{case}");
         between(&mut world);
-        world.covered = first;
+        world.orders_read = covering(1);
         world.pass();
         assert!(writes(&world).is_empty(), "{case}");
-        world.covered = reads(&world);
-        assert_eq!(world.covered.len(), 2, "{case}: asks a read of its own");
+        assert_eq!(reads(&world), [1, 2], "{case}: asks a read of its own");
+        world.orders_read = covering(2);
         world.pass();
         assert_eq!(writes(&world), ["place"], "{case}");
     }
@@ -1536,7 +1619,7 @@ fn a_replacement_placed_after_its_cancel_waits_for_a_read() {
     world.set_orders(Vec::new());
     world.pass();
     assert_eq!(writes(&world), ["cancel"]);
-    world.covered = reads(&world);
+    world.orders_read = covering(reads(&world)[0]);
     world.pass();
     assert_eq!(writes(&world), ["cancel", "place"]);
 }

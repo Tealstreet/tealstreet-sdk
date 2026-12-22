@@ -2959,7 +2959,7 @@ mod tests {
             store.remove_orders(&["stop"]);
             assert!(
                 store.orders_read_covers().is_empty(),
-                "a row change withdraws it"
+                "any symbol's row change withdraws an account read's cover, ETH's too"
             );
             let delta = drained_sections(&mut store);
             assert!(store.orders().is_empty());

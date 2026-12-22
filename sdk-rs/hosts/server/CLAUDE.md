@@ -950,8 +950,8 @@ DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP` (on by default since S
 ship decision; `0` off), a delivered policy and no live holder. Contract and what is still missing:
 `DESIGN.md` "Resident Auto SL". Held placements outlive a box restart or move only through the
 ownership record's `holds` map, which clients are to save from `auto-stop-owned` (TEAL-875; TEAL-918).
-It places no first stop until a causal orders read shows the side empty, and never falls back to
-placing without one (TEAL-1002), so a venue without `refreshes_orders` gets none.
+A first stop waits up to 3 s for a causal orders read that shows the side empty, then goes without
+one (TEAL-1002, TEAL-1006): never make that wait unbounded, a position must not sit with no stop.
 Its decisions are the crate's; change policy in the crate (TS
 parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
 before the auto stop caller-id tag on every venue (it is sent only where the adapter keeps it on

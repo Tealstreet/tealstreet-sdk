@@ -2645,22 +2645,24 @@ mod tests {
                         resident_marker(&port),
                     );
                     // the orders read a first stop waits on (TEAL-1002) is the port's first command
-                    port.store
-                        .borrow_mut()
-                        .orders_read_covers
-                        .push(resident.first_read_cover());
+                    let cover = resident.first_read_cover();
                     let (tx, rx) = mpsc::unbounded_channel();
                     tokio::task::spawn_local(resident.run(rx));
                     tx.send(Input::Deliver(Box::new(
                         crate::resident_auto_stop::tests::delivery(1, true),
                     )))
                     .unwrap();
-                    let id = loop {
+                    let mut id = None;
+                    for _ in 0..10_000 {
                         tokio::task::yield_now().await;
-                        let id = port.pending.borrow().keys().next().copied();
-                        match id {
+                        let next = port.pending.borrow().keys().next().copied();
+                        match next {
                             Some(1) => {
                                 port.settle(&json!({"type": "done", "command": 1, "result": null}));
+                                port.store
+                                    .borrow_mut()
+                                    .orders_read_covers
+                                    .push(cover.clone());
                                 let read = Change {
                                     orders_read: true,
                                     ..Change::default()
@@ -2669,10 +2671,14 @@ mod tests {
                                     tx.send(read.clone()).unwrap();
                                 }
                             }
-                            Some(id) => break id,
+                            Some(_) => {
+                                id = next;
+                                break;
+                            }
                             None => {}
                         }
-                    };
+                    }
+                    let id = id.expect("the stop reaches the port");
                     assert_eq!(holds.lock().unwrap().len(), 1, "held while it is queued");
                     port.settle(&answer(id));
                     for _ in 0..8 {
