@@ -49,10 +49,14 @@ fn census_with(
 }
 
 fn opening_account() -> (Engine<Okx>, SocketId, SocketId, Vec<Action>) {
+    opening_account_with(MARKET)
+}
+
+fn opening_account_with(catalogue: &str) -> (Engine<Okx>, SocketId, SocketId, Vec<Action>) {
     let mut e = engine(trading_options());
     e.start(0.);
     let markets = take_http(&mut prepared(&mut e, 0.));
-    reply(&mut e, &markets, &envelope(MARKET), 1.);
+    reply(&mut e, &markets, &envelope(catalogue), 1.);
     let mut setup = prepared(&mut e, 1.);
     let tickers = take_http(&mut setup);
     reply(&mut e, &tickers, &envelope(TICKER), 2.);
@@ -80,7 +84,14 @@ fn opening_account() -> (Engine<Okx>, SocketId, SocketId, Vec<Action>) {
 }
 
 fn engine_after_login(ack_business: bool) -> (Engine<Okx>, SocketId, SocketId) {
-    let (mut e, business, private, actions) = opening_account();
+    engine_after_login_with(ack_business, MARKET)
+}
+
+fn engine_after_login_with(
+    ack_business: bool,
+    catalogue: &str,
+) -> (Engine<Okx>, SocketId, SocketId) {
+    let (mut e, business, private, actions) = opening_account_with(catalogue);
     census(&mut e, 3., actions, "");
     for socket in [private, business] {
         e.handle(4., Event::WsOpened { socket });
@@ -745,6 +756,66 @@ fn a_census_older_than_an_unreadable_stop_keeps_its_notice() {
     let actions = prepared(&mut e, follow_up.0);
     let effects = census(&mut e, follow_up.0, actions, "");
     assert_eq!(unreadable_notices(&effects), ["orders.readable"]);
+}
+
+/// CodeRabbit (#4482): a successor census started in the same millisecond as the stream's
+/// unreadable stop still clears its notice once it omits the stop.
+#[test]
+fn a_census_started_in_the_observation_millisecond_clears_its_notice() {
+    let (mut e, business) = engine_with_business();
+    let frame = format!(
+        r#"{{"arg":{{"channel":"orders-algo","instType":"SWAP"}},"data":[{UNREADABLE_STOP}]}}"#
+    );
+    e.handle(
+        10.,
+        Event::WsMessage {
+            socket: business,
+            text: &frame,
+        },
+    );
+    let reported = prepared(&mut e, 10.);
+    assert_eq!(unreadable_notices(&reported), ["orders.unreadable"]);
+    let timer = reported
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, .. } => Some(*timer),
+            _ => None,
+        })
+        .expect("a follow-up census");
+    e.handle(10., Event::TimerFired { timer });
+    let actions = prepared(&mut e, 10.);
+    let effects = census(&mut e, 10., actions, "");
+    assert_eq!(unreadable_notices(&effects), ["orders.readable"]);
+}
+
+/// CodeRabbit (#4482): a working update on an instrument whose catalogue row was malformed (one the
+/// account may hold) leaves the list stale until a census covers it, as a census row would.
+#[test]
+fn a_working_update_on_an_uncatalogued_instrument_holds_coverage() {
+    let malformed = MARKET
+        .replace("BTC-USDT-SWAP", "ETH-USDT-SWAP")
+        .replace(r#""ctType":"linear""#, r#""ctType":"""#);
+    let (mut e, business, _) = engine_after_login_with(true, &format!("{MARKET},{malformed}"));
+    assert!(!e.store().loaded().orders_stale);
+    let stop = LIVE_STOP_77.replace("BTC-USDT-SWAP", "ETH-USDT-SWAP");
+    let frame =
+        format!(r#"{{"arg":{{"channel":"orders-algo","instType":"SWAP"}},"data":[{stop}]}}"#);
+    e.handle(
+        10.,
+        Event::WsMessage {
+            socket: business,
+            text: &frame,
+        },
+    );
+    let actions = prepared(&mut e, 10.);
+    assert!(
+        e.store().loaded().orders_stale,
+        "a working order the catalogue cannot place left the list current"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(a, Action::SetTimer { .. })),
+        "a census is asked for"
+    );
 }
 
 /// TEAL-935: an unreadable working row in a census is told once across retries.

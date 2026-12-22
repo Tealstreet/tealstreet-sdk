@@ -292,9 +292,12 @@ pub struct AccountState {
     census_unproven: Vec<String>,
     /// Working orders this census listed but could not read: their notices stay up.
     census_unreadable: Vec<String>,
-    /// Working orders the stream reported unreadable, with when: a census started earlier
-    /// cannot prove them gone.
-    stream_unreadable: HashMap<String, f64>,
+    /// Working orders the stream reported unreadable, with their observation number: a census
+    /// started before it cannot prove them gone.
+    stream_unreadable: HashMap<String, u64>,
+    /// Counts stream observations of unreadable orders; a census covers those up to its start.
+    unreadable_observations: u64,
+    census_observed_through: u64,
     /// OKX acctLv (1 spot, 2 spot and futures, 3 multi-currency, 4 portfolio); 0 until read.
     pub account_level: u8,
     pub revision: u64,
@@ -568,6 +571,7 @@ impl Okx {
         self.account.orders_generation += 1;
         self.account.census_unproven.clear();
         self.account.census_unreadable.clear();
+        self.account.census_observed_through = self.account.unreadable_observations;
         let generation = self.account.orders_generation;
         self.orders_page(
             cx,
@@ -1381,7 +1385,8 @@ impl Okx {
                 }
                 // A committed census lists every working order: an unreadable one it no longer lists is gone.
                 let account = &mut self.account;
-                account.stream_unreadable.retain(|_, seen| *seen >= started);
+                let through = account.census_observed_through;
+                account.stream_unreadable.retain(|_, seen| *seen > through);
                 let still: Vec<&str> = account
                     .census_unreadable
                     .iter()
@@ -2310,6 +2315,16 @@ impl Okx {
         }
     }
 
+    /// A working order on a market the catalogue lacks, held as a census holds it: one this
+    /// account may hold exposure on leaves the list stale until a census covers it.
+    fn unlisted_stream_order(&mut self, cx: &mut Cx<'_, Pending>, inst_id: &str, state: &str) {
+        if terminal_state(state) || !self.unlisted_exposure(cx, inst_id) {
+            return;
+        }
+        cx.hold_order_coverage();
+        self.census_follow_up(cx, cx.now + CENSUS_FOLLOW_UP_MS);
+    }
+
     /// A working order the stream reported but the SDK cannot read may still rest: the list
     /// no longer covers it, so a census must, and the user is told once (TEAL-935).
     fn unreadable_stream_order(
@@ -2332,7 +2347,9 @@ impl Okx {
         cx.hold_order_coverage();
         if !id.is_empty() {
             cx.order_unreadable(id, &symbol);
-            self.account.stream_unreadable.insert(id.to_owned(), cx.now);
+            self.account.unreadable_observations += 1;
+            let seen = self.account.unreadable_observations;
+            self.account.stream_unreadable.insert(id.to_owned(), seen);
         }
         self.census_follow_up(cx, cx.now + CENSUS_FOLLOW_UP_MS);
     }
@@ -2373,6 +2390,8 @@ impl Okx {
                                 &row.algo_id,
                                 &row.state,
                             );
+                        } else {
+                            self.unlisted_stream_order(cx, &row.inst_id, &row.state);
                         }
                         return;
                     };
@@ -2382,6 +2401,7 @@ impl Okx {
                             code::SNAPSHOT_DISCARDED,
                             "OKX order update market unavailable; preserving previous orders",
                         );
+                        self.unlisted_stream_order(cx, row.inst_id, row.state);
                         return;
                     }
                     // A working row that decodes but maps to no order (an OCO with no trigger)
