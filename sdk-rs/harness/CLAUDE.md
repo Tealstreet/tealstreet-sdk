@@ -36,6 +36,21 @@ certification instructions are not current CI requirements.
 - Fingerprint movers still need fresh optimized web/Node CI size evidence;
   the module must fit its current cap (see Generated WASM caps).
 
+## Hyperliquid grid proof
+
+`grid-proof-hyperliquid.mjs` measures how the venue treats a grid level and its attached
+stop (`normalTpsl`). It is a manual probe: without `--live` it only reads public data, and
+CI runs it only against the scripted `grid-proof-venue.mjs`, which is not venue evidence.
+
+- A case the market did not produce stays `unproven`. Never turn a timeout into a pass.
+- Verdicts come from fresh `/info` reads by client ID. The SDK lookup is reported beside
+  them, so an SDK gap is not mistaken for a venue answer.
+- "No client connected" disposes the engine and its sockets; only address reads continue.
+- Partial fills in `partial-cancel` and `stop-fires` are forced by taking a thin best ask,
+  so those entries are not post-only. The post-only partial in `fills` is not forced.
+- Notional caps are constants. Cleanup asks for every order by its own ID, because the
+  open-order lists can omit a waiting stop.
+
 ## Binance replay isolation (Lever 9)
 
 The former eleven-case Binance suite is partitioned across `binance`,
