@@ -203,6 +203,12 @@ describe('answering the server', () => {
     ask('future-kind');
     await flush();
     expect(latest().of('sign-res')).toMatchObject([{ id: 'r1', reason: 'unsupported_type' }]);
+    expect(onSignIssue).toHaveBeenCalledExactlyOnceWith({
+      reason: 'unsupported_type',
+      accountName: 'Main',
+      exchangeName: 'bybit',
+      kind: 'future-kind',
+    });
   });
 
   it('ignores frames for an earlier registration', async () => {
@@ -297,5 +303,16 @@ describe('reconnecting', () => {
     const quiet = latest();
     await vi.advanceTimersByTimeAsync(45_000);
     expect(latest()).not.toBe(quiet);
+  });
+
+  it('keeps a socket whose only traffic is echoes', async () => {
+    await connected();
+    const busy = latest();
+    for (let elapsed = 0; elapsed < 60_000; elapsed += 5_000) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      busy.receive('echo', { id: elapsed });
+    }
+    expect(latest()).toBe(busy);
+    expect(busy.of('echo-res')).toHaveLength(12);
   });
 });

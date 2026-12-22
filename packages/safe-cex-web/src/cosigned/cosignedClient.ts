@@ -166,9 +166,12 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
         return;
       }
       // Every account here signs in place, so only a request of an unknown kind is handed on.
-      const { id } = (payload.data ?? {}) as { id?: unknown };
+      const { id, type } = (payload.data ?? {}) as { id?: unknown; type?: unknown };
       const refusal = { id, error: 'This page cannot sign this kind of request', reason: 'unsupported_type' };
       responder.acceptReply(portId, { instanceId, data: refusal, signRoute: payload.signRoute });
+      const { accountName, exchangeName } = entry;
+      const kind = typeof type === 'string' ? { kind: type } : {};
+      onSignIssue?.({ reason: 'unsupported_type', accountName, exchangeName, ...kind });
     },
   });
 
@@ -268,8 +271,10 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
 
   ws.onmessage = (event: MessageEvent) => {
     const raw: unknown = event.data;
-    if (closed || typeof raw !== 'string' || answerEcho(raw, send)) return;
+    if (closed || typeof raw !== 'string') return;
+    // Every frame shows the socket is alive, echoes included.
     lastInboundAt = Date.now();
+    if (answerEcho(raw, send)) return;
     if (raw.startsWith(SESSION_FRAME_PREFIX)) {
       const session = readSessionFrame(raw);
       if (session?.resumeId) resumeId = session.resumeId;
