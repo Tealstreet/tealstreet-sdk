@@ -92,21 +92,32 @@ fn direction_message(direction: Direction) -> RuntimeMessage {
 pub fn fired(
     symbol: &str,
     direction: Direction,
+    percent: bool,
     moved: f64,
     window_s: f64,
     price: f64,
 ) -> RuntimeMessage {
-    runtime(
-        "trade.spike-trigger-fired",
-        "Spike rule fired: {{symbol}} moved {{move}} {{direction}} within {{window}} s, to {{price}}",
-        [
-            ("symbol", text(symbol)),
-            ("move", Param::Number(moved)),
-            ("direction", direction_message(direction).into()),
-            ("window", Param::Number(window_s)),
-            ("price", Param::Number(price)),
-        ],
-    )
+    let params = [
+        ("symbol", text(symbol)),
+        // to two decimals: a move of 1.0014005602 reads as 1
+        ("move", Param::Number((moved * 100.0).round() / 100.0)),
+        ("direction", direction_message(direction).into()),
+        ("window", Param::Number(window_s)),
+        ("price", Param::Number(price)),
+    ];
+    if percent {
+        runtime(
+            "trade.spike-trigger-fired-percent",
+            "Spike rule fired: {{symbol}} moved {{move}}% {{direction}} within {{window}} s, to {{price}}",
+            params,
+        )
+    } else {
+        runtime(
+            "trade.spike-trigger-fired",
+            "Spike rule fired: {{symbol}} moved {{move}} {{direction}} within {{window}} s, to {{price}}",
+            params,
+        )
+    }
 }
 
 pub fn placed(order: &RuntimeMessage) -> RuntimeMessage {

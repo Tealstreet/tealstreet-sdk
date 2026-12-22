@@ -9,7 +9,8 @@ use super::rules::{CloseSide, Execution, Side, SpikeActionSpec};
 use crate::currency::native_position_size;
 use crate::types::{Market, OrderSide, Position, PositionMode, PositionSide};
 
-/// What planning reads: the rule symbol's market and positions.
+/// What planning reads: the account's markets (every one: `configure` refuses a rule whose symbol
+/// none lists), its positions, locks, hedge mode and the labels Auto SL is maintained under.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {

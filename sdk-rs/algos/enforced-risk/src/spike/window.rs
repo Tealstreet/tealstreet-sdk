@@ -81,7 +81,7 @@ impl PriceWindow {
     pub fn feed(&mut self, now: f64) -> bool {
         let reset = self
             .last_feed_at
-            .is_some_and(|at| now - at >= self.max_gap_ms || now < at);
+            .is_some_and(|at| now >= at + self.max_gap_ms || now < at);
         if reset {
             self.reset();
         }
@@ -103,7 +103,7 @@ impl PriceWindow {
     /// Whether the feed has been silent past the gap at `now`.
     pub fn stalled(&self, now: f64) -> bool {
         self.last_feed_at
-            .is_none_or(|at| now - at >= self.max_gap_ms)
+            .is_none_or(|at| now >= at + self.max_gap_ms)
     }
 
     fn pop_front(&mut self) {
