@@ -182,14 +182,15 @@ struct RetiredStopFills {
     children: HashSet<String>,
     order: VecDeque<(String, Option<NonZeroU64>)>,
     forgotten_through: Option<u64>,
-    // Every retired closure that a side's latest close settled, which a lagging resident may
-    // still read. A newer close on that side replaces them.
+    // A side's newest batch of retired closures, keyed by the newest close among them, which a
+    // lagging resident may still read. A child settled by a newer close starts the next batch.
     closures: Vec<(FilledStopGroup, NonZeroU64)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl RetiredStopFills {
     const CHILDREN: usize = 4096;
+    const CLOSURES_PER_SIDE: usize = 4096;
 
     fn forget(&mut self, at: Option<NonZeroU64>) {
         let through = self.forgotten_through.get_or_insert(0);
@@ -209,19 +210,32 @@ impl RetiredStopFills {
         let (Some(closure), Some(closed_at)) = (closure, fill.closed_at) else {
             return;
         };
+        let (symbol, side) = (closure.symbol.clone(), closure.side);
         let same_side = |(prior, _): &(FilledStopGroup, NonZeroU64)| {
-            prior.symbol == closure.symbol && prior.side == closure.side
+            prior.symbol == symbol && prior.side == side
         };
+        // A child settling late joins the side's newest batch, so it is still published.
+        let batch = self
+            .closures
+            .iter()
+            .filter(|entry| same_side(entry))
+            .map(|entry| entry.1)
+            .max()
+            .map_or(closed_at, |newest| newest.max(closed_at));
+        self.closures.retain(|entry| {
+            !same_side(entry) || (entry.1 == batch && entry.0.group_id != closure.group_id)
+        });
+        self.closures.push((closure, batch));
         if self
             .closures
             .iter()
-            .any(|entry| same_side(entry) && (entry.1 > closed_at || entry.0 == closure))
+            .filter(|entry| same_side(entry))
+            .count()
+            > Self::CLOSURES_PER_SIDE
+            && let Some(oldest) = self.closures.iter().position(same_side)
         {
-            return;
+            self.closures.remove(oldest);
         }
-        self.closures
-            .retain(|entry| !same_side(entry) || entry.1 == closed_at);
-        self.closures.push((closure, closed_at));
     }
 
     fn unknown(&self, leaf: &str, at: Option<NonZeroU64>) -> bool {

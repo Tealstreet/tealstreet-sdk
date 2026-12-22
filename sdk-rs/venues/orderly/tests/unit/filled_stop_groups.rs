@@ -925,3 +925,39 @@ fn orderly_stop_fills_settled_by_one_flat_update_all_publish() {
     settled_stop(&mut engine, socket, 1, 4);
     assert_eq!(published(&engine), ["100000", "100002"]);
 }
+
+#[test]
+fn orderly_stop_fill_settling_after_newer_closes_stays_published() {
+    let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
+    let leg = |status: &str, at: u64| {
+        format!(
+            r#"{{"topic":"algoexecutionreportv2","ts":{at},"data":{{"algoOrderId":602,"rootAlgoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"TAKE_PROFIT","algoStatus":"{status}","side":"SELL","triggerPrice":52000,"quantity":1}}}}"#
+        )
+    };
+    ws(&mut engine, socket, &leg("NEW", 3000));
+    assert!(engine.store().order("602").is_some());
+    ws(
+        &mut engine,
+        socket,
+        r#"{"topic":"algoexecutionreportv2","ts":3100,"data":{"algoOrderId":601,"rootAlgoOrderId":600,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":601}}"#,
+    );
+    stream_position(&mut engine, socket, 3200, 0, 1);
+    let published = |engine: &support::Driver, group: &str| {
+        engine
+            .store()
+            .filled_stop_groups()
+            .is_some_and(|groups| groups.iter().any(|g| g.group_id == group))
+    };
+    let _ = engine.take_frame(3200.0);
+    // Two later stops settle at newer closes while group 600's leg still rests.
+    settled_stop(&mut engine, socket, 0, 2);
+    settled_stop(&mut engine, socket, 1, 3);
+    // The leg ends, so group 600 settles after those newer closes were retired.
+    ws(&mut engine, socket, &leg("CANCELLED", 10_100));
+    stream_position(&mut engine, socket, 10_200, 0, 4);
+    assert!(published(&engine, "600"));
+    // It joined the newest retired batch, which a stop settled by a newer close replaces.
+    let _ = engine.take_frame(10_200.0);
+    settled_stop(&mut engine, socket, 2, 5);
+    assert!(!published(&engine, "600"));
+}
