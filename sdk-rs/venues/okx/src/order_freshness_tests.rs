@@ -599,6 +599,82 @@ fn cancel_symbol_cannot_report_an_empty_stale_list_as_cleared() {
     );
 }
 
+fn unreadable_notices(actions: &[Action]) -> Vec<&'static str> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::Event(event))
+                if matches!(event.code, "orders.unreadable" | "orders.readable") =>
+            {
+                Some(event.code)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// TEAL-935: an unreadable working algo on the live stream leaves the list stale, as a census
+/// does, tells the user once, and a clean census then covers the account and clears the notice.
+#[test]
+fn an_unreadable_working_algo_on_the_stream_holds_coverage_and_is_told_once() {
+    let (mut e, business) = engine_with_business();
+    let frame = format!(
+        r#"{{"arg":{{"channel":"orders-algo","instType":"SWAP"}},"data":[{UNREADABLE_STOP}]}}"#
+    );
+    let mut told = Vec::new();
+    let mut effects = Vec::new();
+    for at in [6., 7.] {
+        e.handle(
+            at,
+            Event::WsMessage {
+                socket: business,
+                text: &frame,
+            },
+        );
+        let actions = prepared(&mut e, at);
+        told.extend(unreadable_notices(&actions));
+        effects.extend(actions);
+        assert!(
+            e.store().loaded().orders_stale,
+            "the stream reported a stop it cannot read"
+        );
+    }
+    assert_eq!(told, ["orders.unreadable"], "told once");
+    let mut pending: Vec<_> = effects
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((at_ms, timer)),
+            _ => None,
+        })
+        .collect();
+    pending.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cleared = Vec::new();
+    for (at, timer) in pending {
+        e.handle(at, Event::TimerFired { timer });
+        let actions = prepared(&mut e, at);
+        if actions.iter().any(|a| matches!(a, Action::Http(_))) {
+            let effects = census(&mut e, at, actions, "");
+            cleared.extend(unreadable_notices(&effects));
+            break;
+        }
+    }
+    assert!(
+        !e.store().loaded().orders_stale,
+        "a clean census covers the account again"
+    );
+    assert_eq!(cleared, ["orders.readable"]);
+}
+
+/// TEAL-935: an unreadable working row in a census is told once across retries.
+#[test]
+fn an_unreadable_census_row_is_told_once_across_retries() {
+    let (mut e, _) = engine_with_business();
+    let mut told = unreadable_notices(&refresh(&mut e, 7., UNREADABLE_STOP));
+    told.extend(unreadable_notices(&refresh(&mut e, 8., UNREADABLE_STOP)));
+    assert_eq!(told, ["orders.unreadable"]);
+    assert!(e.store().loaded().orders_stale);
+}
+
 // Reviewer B's offline fixtures from PR #4482 (TEAL-935).
 
 const LIVE_STOP_77: &str = r#"{"instId":"BTC-USDT-SWAP","algoId":"77","ordType":"conditional","state":"live","side":"sell","sz":"1","slTriggerPx":"36000","slOrdPx":"-1","reduceOnly":"true"}"#;

@@ -290,6 +290,8 @@ pub struct AccountState {
     /// Symbols of this census's rejected rows that could be an uncertain write:
     /// no stored copy proves them older. Empty text: the row names no market.
     census_unproven: Vec<String>,
+    /// Working orders this census listed but could not read: their notices stay up.
+    census_unreadable: Vec<String>,
     /// OKX acctLv (1 spot, 2 spot and futures, 3 multi-currency, 4 portfolio); 0 until read.
     pub account_level: u8,
     pub revision: u64,
@@ -562,6 +564,7 @@ impl Okx {
         self.account.orders_in_flight = true;
         self.account.orders_generation += 1;
         self.account.census_unproven.clear();
+        self.account.census_unreadable.clear();
         let generation = self.account.orders_generation;
         self.orders_page(
             cx,
@@ -886,7 +889,8 @@ impl Okx {
                     if o.inst_id.is_empty()
                         || (cx.store.market_by_id(o.inst_id).is_some() && !valid_order(&o))
                     {
-                        self.reject_order(cx, rows, o.inst_id, o.ord_id, o.algo_id);
+                        let working = !terminal_state(o.state);
+                        self.reject_order(cx, rows, o.inst_id, o.ord_id, o.algo_id, working);
                         return;
                     }
                     if cx.store.market_by_id(o.inst_id).is_none() && !terminal_state(o.state) {
@@ -897,7 +901,7 @@ impl Okx {
                     // A working row that decodes but maps to no order (an OCO with
                     // no trigger) keeps its stored legs and proves nothing.
                     if orders.is_empty() && !terminal_state(o.state) {
-                        self.reject_order(cx, rows, o.inst_id, o.ord_id, o.algo_id);
+                        self.reject_order(cx, rows, o.inst_id, o.ord_id, o.algo_id, true);
                         return;
                     }
                     for order in orders {
@@ -930,7 +934,8 @@ impl Okx {
                         }
                         return;
                     }
-                    self.reject_order(cx, rows, &row.inst_id, &row.ord_id, &row.algo_id);
+                    let working = !terminal_state(&row.state);
+                    self.reject_order(cx, rows, &row.inst_id, &row.ord_id, &row.algo_id, working);
                 }
             },
         }
@@ -981,9 +986,19 @@ impl Okx {
         inst_id: &str,
         ord_id: &str,
         algo_id: &str,
+        working: bool,
     ) {
         // A later page may fail before the census can publish its coverage.
         cx.hold_order_coverage();
+        if working && let Some(id) = [algo_id, ord_id].into_iter().find(|id| !id.is_empty()) {
+            let symbol = cx
+                .store
+                .market_by_id(inst_id)
+                .map(|m| m.symbol.clone())
+                .unwrap_or_default();
+            cx.order_unreadable(id, &symbol);
+            self.account.census_unreadable.push(id.to_owned());
+        }
         let ids: Vec<&str> = [ord_id, algo_id]
             .into_iter()
             .filter(|id| !id.is_empty())
@@ -1361,6 +1376,9 @@ impl Okx {
                     self.census_follow_up(cx, started + CENSUS_FOLLOW_UP_MS);
                     return;
                 }
+                // A committed census lists every working order: an unreadable one it no longer lists is gone.
+                let still: Vec<&str> = self.account.census_unreadable.iter().map(String::as_str).collect();
+                cx.unreadable_orders_listed(&still);
                 let incomplete_first_list = !cx.store.loaded().orders && !refused.is_empty();
                 cx.store.set_orders_loaded();
                 if !uncovered.is_empty() || incomplete_first_list {
@@ -2279,6 +2297,32 @@ impl Okx {
         }
     }
 
+    /// A working order the stream reported but the SDK cannot read may still rest: the list
+    /// no longer covers it, so a census must, and the user is told once (TEAL-935).
+    fn unreadable_stream_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        inst_id: &str,
+        ord_id: &str,
+        algo_id: &str,
+        state: &str,
+    ) {
+        if terminal_state(state) {
+            return;
+        }
+        let id = if algo_id.is_empty() { ord_id } else { algo_id };
+        let symbol = cx
+            .store
+            .market_by_id(inst_id)
+            .map(|m| m.symbol.clone())
+            .unwrap_or_default();
+        cx.hold_order_coverage();
+        if !id.is_empty() {
+            cx.order_unreadable(id, &symbol);
+        }
+        self.census_follow_up(cx, cx.now + CENSUS_FOLLOW_UP_MS);
+    }
+
     pub(crate) fn private_message(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2302,7 +2346,22 @@ impl Okx {
                     .flatten();
                 let rows = readable.as_deref().unwrap_or(data.get());
                 let mut applied = false;
-                let _ = json::each::<OrderRow<'_>>(rows, |row| {
+                // Row by row: one the SDK cannot decode must not hide the rows after it.
+                let _ = json::each::<&serde_json::value::RawValue>(rows, |item| {
+                    let Ok(row) = serde_json::from_str::<OrderRow<'_>>(item.get()) else {
+                        let row =
+                            serde_json::from_str::<RowIdentity>(item.get()).unwrap_or_default();
+                        if cx.store.market_by_id(&row.inst_id).is_some() {
+                            self.unreadable_stream_order(
+                                cx,
+                                &row.inst_id,
+                                &row.ord_id,
+                                &row.algo_id,
+                                &row.state,
+                            );
+                        }
+                        return;
+                    };
                     if cx.store.market_by_id(row.inst_id).is_none() {
                         cx.notice(
                             Level::Warn,
@@ -2311,9 +2370,25 @@ impl Okx {
                         );
                         return;
                     }
-                    if !valid_order(&row) {
+                    // A working row that decodes but maps to no order (an OCO with no trigger)
+                    // proves nothing, as in a census: no version or leg moves for it.
+                    if !valid_order(&row)
+                        || (!terminal_state(row.state) && self.orders(cx, &row).is_empty())
+                    {
+                        self.unreadable_stream_order(
+                            cx,
+                            row.inst_id,
+                            row.ord_id,
+                            row.algo_id,
+                            row.state,
+                        );
                         return;
                     }
+                    cx.order_readable(if row.algo_id.is_empty() {
+                        row.ord_id
+                    } else {
+                        row.algo_id
+                    });
                     // Finality protects order state, not execution delivery order.
                     self.execution(cx, &row);
                     let failed = matches!(row.state, "order_failed" | "partially_failed");
