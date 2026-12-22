@@ -1,4 +1,18 @@
 {
+  "builderFee": {
+    "modes": {
+      "trading": ["venue", "none"],
+      "public": ["none", "none"]
+    },
+    "venues": {
+      "asterdex": "asterdex",
+      "grvt": "grvt",
+      "hyperliquid": "hyperliquid",
+      "hyperliquidspot": "hyperliquid",
+      "lighter": "lighter",
+      "lighter-robinhood": "lighter"
+    }
+  },
   "default": {
     "canSign": [["key"], ["secret", "remoteSigner", "payloadSigner"]],
     "privateEligible": [["canSign"]]

@@ -1812,6 +1812,7 @@ impl Okx {
     pub(crate) fn socket_account_ready(&mut self, cx: &mut Cx<'_, Pending>, reopened: bool) {
         if self.account.configured {
             if reopened {
+                cx.orders_stream_resumed();
                 self.account.join = None;
                 self.account.generation += 1;
                 self.account.orders_generation += 1;

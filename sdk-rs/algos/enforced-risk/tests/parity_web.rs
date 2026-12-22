@@ -75,9 +75,11 @@ fn state_of(input: &Wire) -> AutoStopState {
     let mode = input
         .opt("mode")
         .map_or(serde_json::Value::Null, Wire::to_json);
+    let mut settings = with_enforced_risk_defaults(&mode);
+    settings.min_stop_distance_percent = Some(book::LEGACY_STOP_DISTANCE_PERCENT);
     let owned = input.opt("record").or(input.opt("owned"));
     AutoStopState::new(
-        with_enforced_risk_defaults(&mode),
+        settings,
         &owned.map_or(serde_json::Value::Null, Wire::to_json),
         &serde_json::json!({}),
         &serde_json::json!({}),
@@ -272,7 +274,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             let positions = positions_of(input.get("book").get("positions"));
             match decide_enforced_risk_opening(
                 &state,
-                &book::build(input.get("book")),
+                &book::build_for_legacy_auto_stop(input.get("book")),
                 &candidate,
                 mode,
                 input.get("autoStopLoss").is_true(),
@@ -409,6 +411,16 @@ impl Replay {
                     T0 + self.now,
                 );
             }
+            // the group an own Orderly entry's send answered with, recorded as the gate records it
+            if let Some(entries) = event.opt("entries") {
+                let ids: Vec<String> = entries
+                    .arr()
+                    .iter()
+                    .map(|id| id.str().to_string())
+                    .collect();
+                self.state
+                    .remember_own_auto_stop_entries(&ids, ACCOUNT, T0 + self.now);
+            }
             self.orders = orders_of(event.get("orders"));
             self.positions = event.get("positions").clone();
             self.schedule();
@@ -522,6 +534,8 @@ impl Replay {
                 positions_loaded: true,
                 positions_complete: true,
                 orders_loaded: true,
+                orders_stale: false,
+                account_orders_read_at: None,
                 market: Some(&self.market),
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
@@ -600,6 +614,7 @@ impl Replay {
             return SendResult::Failed {
                 message: error.str().to_string(),
                 may_have_taken_effect: answer.get("outcome").str() == "unknown",
+                venue_code: answer.opt("venueCode").map(|code| code.str().to_owned()),
             };
         }
         let placed: Vec<String> = answer

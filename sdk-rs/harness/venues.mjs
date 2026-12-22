@@ -1780,6 +1780,19 @@ export const VENUES = {
     isWrite: (method) => method !== 'GET',
     defaultBodyValues: { tpTriggerPriceType: 'last', slTriggerPriceType: 'last', triggerPriceType: 'last' },
     generatedId: (key, value) => key === 'clientOrderId' && value.startsWith('b3cdedc0a20880ba'),
+    // BloFin echoes each placement's clientOrderId; a taped `<sent>` takes the one this replay minted.
+    echoRequest(text, body) {
+      if (!text.includes('"<sent>"')) return text;
+      const sent = parseRequestJson(ArrayBuffer.isView(body) ? new TextDecoder().decode(body) : body);
+      const reply = JSON.parse(text);
+      const rows = Array.isArray(reply.data) ? reply.data : [reply.data];
+      const requests = Array.isArray(sent) ? sent : [sent];
+      if (rows.length !== requests.length) throw new Error('BloFin echo rows must pair with request rows');
+      rows.forEach((row, i) => {
+        if (row?.clientOrderId === '<sent>') row.clientOrderId = requests[i].clientOrderId;
+      });
+      return JSON.stringify(reply);
+    },
   },
   mexc: {
     rust: 'mexc',

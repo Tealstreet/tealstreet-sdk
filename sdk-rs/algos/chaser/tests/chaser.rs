@@ -10,7 +10,7 @@ use safe_cex_chaser::{
     ChaserFactory, MAX_CHASES_PER_ACCOUNT, Progress, UNCONFIRMED_ORDER_STOP_REASON,
 };
 use safe_cex_engine::engine::{Command, CommandId, Fill};
-use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::{
     Limits, Market, MinMax, Order, OrderSide, OrderStatus, OrderType, Position, PositionSide,
     Precision, Ticker,
@@ -978,6 +978,56 @@ async fn a_binance_post_only_cross_retries_to_its_bound() {
         assert_eq!(tries.get(), 19);
         assert_eq!(port.errors().len(), 1, "{:?}", port.errors());
         assert!(port.errors()[0].contains("after 20 tries"), "{:?}", port.errors());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_phemex_trading_table_stops_placement_without_retry() {
+    local(async {
+        let port = FakePort::new("phemex");
+        let message = "Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.";
+        let tries = refuse_placements(
+            &port,
+            VenueError::new(message)
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        let _chase = start(&port, BUY_ONE);
+        settle(30_000).await;
+        assert_eq!(tries.get(), 1);
+        assert_eq!(port.completes().len(), 1);
+        assert!(port.errors().is_empty());
+        assert_eq!(
+            warnings(&port),
+            [format!(r#""Chaser for BTCUSDT stopped: {message}""#)]
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_capacity_refusal_preserves_the_users_stop() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.place_answer_ms.set(2_000);
+        let tries = refuse_placements(
+            &port,
+            VenueError::new("Phemex trading is busy")
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(500).await;
+        let id = stop(&factory, &cx);
+        settle(2_000).await;
+        assert_eq!(tries.get(), 1);
+        assert!(warnings(&port).is_empty());
+        assert_eq!(port.completes()[0]["stopReason"], "User cancelled");
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended);
     })
     .await;
 }
@@ -2093,6 +2143,41 @@ async fn a_stop_with_no_store_row_cancels_by_symbol_on_a_by_id_venue() {
     .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_phemex_capacity_refused_requote_cancel_is_not_retried_by_cleanup() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        let (factory, _cx) = start(&port, BUY_ONE);
+        let id = factory.book().active_chasers()[0].id.clone();
+        settle(1100).await;
+        let can_cancel = cancels_fail_until(
+            &port,
+            VenueError::new("Phemex trading is busy")
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        port.set_ticker(101.0, 101.5);
+        settle(2000).await;
+        can_cancel.set(true);
+        settle(30_000).await;
+
+        assert_eq!(port.cancels(), ["o1"]);
+        assert_eq!(port.placements().len(), 1);
+        assert_eq!(completions(&port), 1);
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended && progress.order_may_be_open);
+        assert!(
+            warnings(&port)
+                .iter()
+                .any(|warning| warning.contains("Cancel it from your open orders"))
+        );
+        assert!(port.errors().is_empty());
+    })
+    .await;
+}
+
 /// The stop reason stays true when a later attempt's cancel goes through.
 #[tokio::test(start_paused = true)]
 async fn a_requote_cancel_that_later_succeeds_says_an_attempt_failed() {
@@ -2323,6 +2408,65 @@ async fn a_stop_whose_cancel_the_venue_refused_because_it_filled_says_filled() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn phemex_stop_waits_for_shutdown_cancel_before_reporting_completion() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        let (factory, _cx) = start(&port, BUY_ONE);
+        let id = factory.book().active_chasers()[0].id.clone();
+        settle(1100).await;
+        let _ = cancels_fail_until(
+            &port,
+            VenueError::new("Phemex trading is busy")
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        port.cancel_answer_ms.set(5_000);
+        let book = factory.book();
+        let shutdown = tokio::task::spawn_local(async move {
+            book.shutdown("Account stopped").await;
+        });
+        settle(100).await;
+        assert_eq!(port.cancels(), ["o1"]);
+        factory.book().remove(&id);
+        settle(100).await;
+        assert_eq!(completions(&port), 0);
+        settle(6_000).await;
+        shutdown.await.unwrap();
+        assert_eq!(port.cancels(), ["o1"]);
+        assert_eq!(completions(&port), 1);
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended && progress.order_may_be_open);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn phemex_shutdown_waits_for_stop_completion() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.query_answer_ms.set(5_000);
+        stop(&factory, &cx);
+        settle(100).await;
+        assert_eq!(port.cancels(), ["o1"]);
+        assert!(port.completes().is_empty());
+        let book = factory.book();
+        let shutdown =
+            tokio::task::spawn_local(async move { book.shutdown("Account stopped").await });
+        settle(100).await;
+        assert!(!shutdown.is_finished());
+        settle(6_000).await;
+        shutdown.await.unwrap();
+        assert_eq!(completions(&port), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_order_still_open_when_its_cancel_is_refused_is_reported() {
     local(async {
         let port = FakePort::new("bybit");
@@ -2476,6 +2620,28 @@ async fn keep_order_retains_legacy_cancellation_of_late_placement() {
         let id = book.active_chasers()[0].id.clone();
         book.remove_keep_order(&id);
         settle(2_500).await;
+        assert_eq!(port.placements().len(), 1);
+        assert_eq!(port.cancels(), ["o1"]);
+        assert_eq!(port.completes().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn phemex_shutdown_joins_keep_with_a_late_placement() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        port.place_answer_ms.set(2_000);
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(10).await;
+        let book = factory.book();
+        let id = book.active_chasers()[0].id.clone();
+        book.remove_keep_order(&id);
+        settle(100).await;
+        assert!(port.completes().is_empty());
+        book.shutdown("Account stopped").await;
+        cx.scope.dispose();
         assert_eq!(port.placements().len(), 1);
         assert_eq!(port.cancels(), ["o1"]);
         assert_eq!(port.completes().len(), 1);

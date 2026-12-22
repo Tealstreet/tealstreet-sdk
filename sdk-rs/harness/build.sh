@@ -5,6 +5,7 @@
 # pkg/{web,node}/<family>, which browser and Worker loaders fetch per venue.
 set -euo pipefail
 venues="asterdex, binance, bitunix, kucoin, kucoinspot, bybit, hyperliquid, hyperliquidspot, txflow, derive, grvt, okx, cryptocom, weex, bingx, mexc, blofin, backpack, bitget, bitgetusdc, bitrue, phemex, woo, lighter, lighter-robinhood, apexomni, kraken, krakenspot, paradex, coinbase, orderly or polymarket"
+family=
 mutation_barriers=false
 bingx_spot_replay=false
 if [[ ${!#:-} == --bingx-spot-replay ]]; then
@@ -90,11 +91,17 @@ family_args() {
 # 7,367 B on the combined CI artifact, exports and imports unchanged.
 optimize() {
   if command -v wasm-opt >/dev/null; then
+    local features=(--enable-bulk-memory --enable-bulk-memory-opt
+      --enable-mutable-globals --enable-sign-ext --enable-nontrapping-float-to-int
+      --enable-reference-types --enable-multivalue)
     for _ in 1 2; do
-      wasm-opt "${WASM_OPT_LEVEL:--Oz}" --enable-bulk-memory --enable-bulk-memory-opt \
-        --enable-mutable-globals --enable-sign-ext --enable-nontrapping-float-to-int \
-        --enable-reference-types --enable-multivalue "$1" -o "$1"
+      wasm-opt "${WASM_OPT_LEVEL:--Oz}" "${features[@]}" "$1" -o "$1"
     done
+    # Fold repeated instruction sequences into shared functions for artifacts
+    # that include the Phemex cleanup paths.
+    if [[ -z $family || $family == phemex ]]; then
+      wasm-opt --outlining "${WASM_OPT_LEVEL:--Oz}" "${features[@]}" "$1" -o "$1"
+    fi
   elif [[ ${SAFE_CEX_WASM_OPT:-} == required ]]; then
     echo "wasm-opt is required (sdk-rs/harness/install-binaryen.sh)" >&2
     exit 1

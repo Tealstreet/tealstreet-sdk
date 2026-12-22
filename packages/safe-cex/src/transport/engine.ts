@@ -1,3 +1,4 @@
+import type { InfoBudgetOwner } from './hyperliquidInfoBudget';
 import type { DisposableAxiosAdapter, PreparedTunnelRequest } from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
 import type {
   AccountReconnectDiagnostics,
@@ -17,6 +18,7 @@ import { AxiosHeaders } from 'axios';
 
 import {
   FROZEN_EXPIRY_MS,
+  TradeTunnelReadinessError,
   TradeTunnelTimeoutError,
 } from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
 import {
@@ -507,6 +509,17 @@ const untilAborted = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =
   });
 
 /** Reports HTTP preparation, relay or proxy-authorization failure once per streak; an accepted response ends it. */
+/** A public read's tunnel readiness ran out before anything was sent; it re-prepares on the proxy. */
+class TunnelReadinessReroute extends Error {
+  constructor(
+    readonly readiness: TradeTunnelReadinessError,
+    readonly route: RestTransport,
+  ) {
+    super(readiness.message);
+    this.name = 'TunnelReadinessReroute';
+  }
+}
+
 interface ProxyAuthorizationNotice {
   failed(message: string, source?: 'catalogue_coordination'): void;
   accepted(): void;
@@ -606,6 +619,7 @@ const httpTransport = (
   onHttpTiming?: (event: EngineEvent) => void,
 ): {
   mode: 'direct' | 'how';
+  backgroundReadAdmission: NonNullable<Transport['backgroundReadAdmission']>;
   invalidateCatalogue(): void;
   connectionDiagnostic(): ConnectionCloseDiagnostic | undefined;
   hiddenTimerLateness(): TimerLatenessBucket;
@@ -625,7 +639,9 @@ const httpTransport = (
     : undefined;
   let disposed = false;
   const infoBudget =
-    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidInfoBudget() : undefined;
+    exchange === 'hyperliquid' || exchange === 'hyperliquidspot'
+      ? new HyperliquidInfoBudget(undefined, infoFacts?.budgetOwner, infoFacts?.budgetEngine)
+      : undefined;
   const timing =
     infoBudget && onHttpTiming
       ? new HttpTiming(
@@ -734,8 +750,16 @@ const httpTransport = (
     proxyAuthorization?.failed(message);
     throw new Error(message);
   };
-  /** `rerouted` re-prepares an abandoned tunnel preparation on the proxy, within its original deadline. */
-  type Reroute = { abandon?: AbortSignal; rerouted?: { startedAt: number } };
+  /**
+   * `rerouted` re-prepares an abandoned tunnel preparation on the proxy, within its original deadline.
+   * `onReadiness` lets a tunnel preparation whose readiness cap ran out ask for that re-preparation,
+   * which then takes the fleet route validated at that moment rather than resolving another.
+   */
+  type Reroute = {
+    abandon?: AbortSignal;
+    rerouted?: { startedAt: number; route?: RestTransport };
+    onReadiness?: boolean;
+  };
   const prepare = async (request: Request, intent?: CredentialIntent, reroute: Reroute = {}): Promise<PreparedHttp> => {
     if (disposed) throw new Error('Engine transport disposed');
     const note = (stage: HttpPreparationStage, route?: 'direct' | 'proxy' | 'tunnel') => {
@@ -745,11 +769,30 @@ const httpTransport = (
     note('route_resolve');
     let proxyRoute: RestTransport | undefined;
     try {
-      proxyRoute = tunnelProxyRoute(request, intent, reroute.rerouted !== undefined);
+      proxyRoute = reroute.rerouted?.route ?? tunnelProxyRoute(request, intent, reroute.rerouted !== undefined);
     } catch {
       proxyRoute = undefined;
     }
     const tunnelAdapter = proxyRoute ? undefined : adapter;
+    // A read the tunnel never readied may leave only for the trading fleet's own proxy endpoint:
+    // never direct (Binance Futures public reads) or the public CORS proxy (Binance Spot's).
+    const fleetProxyRoute = (): RestTransport | undefined => {
+      if (!isGet(request.method) || requestClass(request.method, request.url, request.requestClass) === 'orderWrite')
+        return undefined;
+      try {
+        const route = tunnelProxyRoute(request, intent, true);
+        const fleet = proxyRouting?.restProxyHost;
+        return route?.proxied &&
+          fleet &&
+          fleet !== provider.publicCorsProxy() &&
+          route.baseURL === `${fleet}/${request.url}` &&
+          proxyFleetForwards(request.url)
+          ? route
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    };
     let failoverRoute: RestTransport | undefined;
     try {
       failoverRoute = proxyRoute ? undefined : directProxyRoute(request, intent);
@@ -1166,6 +1209,7 @@ const httpTransport = (
             if (intent === undefined && packet.url !== preparedUrl) throw new HttpPreparationError('invalid');
           });
           const finalConfig = { ...config, url, headers, data: packet.body, timeout: remaining(), signal };
+          let httpHandedOffAt: number | undefined;
           const network: Request = {
             ...packet,
             ...(intent === undefined ? {} : { route: 'direct' as const }),
@@ -1173,10 +1217,13 @@ const httpTransport = (
             headers: wireHeaders(headers),
             timeoutMs: remaining(),
             signal,
+            ...(admission ? { onHttpHandoff: () => { httpHandedOffAt = Date.now(); } } : {}),
           };
           if (intent === undefined) delete network.timeoutMs;
           let send: () => Promise<HttpResponse>;
           let ready: () => boolean;
+          let wasHandedOff = () => httpHandedOffAt !== undefined;
+          let handedOffAt = () => httpHandedOffAt;
           if (prepared.kind === 'cached') {
             ready = cacheFresh;
             send = () => {
@@ -1185,6 +1232,8 @@ const httpTransport = (
             };
           } else if (prepared.kind === 'tunnel') {
             const inner = beforeRelease(() => validateBound(prepared.resource?.bind(finalConfig)));
+            wasHandedOff = () => inner?.wasHandedOff?.() === true;
+            handedOffAt = () => inner?.handedOffAt?.();
             ready = inner ? () => inner.ready() : () => true;
             send = () => {
               const response = inner
@@ -1234,6 +1283,8 @@ const httpTransport = (
                       }
                     },
                     () => sent,
+                    () => wasHandedOff(),
+                    () => handedOffAt(),
                   ),
                 ),
                 signal,
@@ -1435,7 +1486,15 @@ const httpTransport = (
             `[${exchange}] Local catalogue coordination failed; the public catalogue request was not sent`,
             'catalogue_coordination',
           );
-        else reportRelayFailure(exchange, error, proxyAuthorization);
+        else {
+          const readiness = error instanceof TradeTunnelReadinessError ? error : undefined;
+          const fleetRoute = reroute.onReadiness && readiness && remaining() > 0 ? fleetProxyRoute() : undefined;
+          if (readiness && fleetRoute) {
+            diagnosticConsole.warn(`[${exchange}] ${readiness.message}; the public read moves to the HTTP proxy`);
+            throw new TunnelReadinessReroute(readiness, fleetRoute);
+          }
+          reportRelayFailure(exchange, error, proxyAuthorization);
+        }
       }
       if (intent !== undefined && error instanceof TradeTunnelTimeoutError) throw timeoutError();
       throw error;
@@ -1443,7 +1502,9 @@ const httpTransport = (
   };
   // An unsigned public read has nothing an egress IP vouches for, so once the tunnel is
   // visibly failing it takes the HTTP proxy: at once, or by abandoning a tunnel
-  // preparation still in readiness. Nothing has been sent before a preparation resolves.
+  // preparation still in readiness. A tunnel that never fails a handshake but is still not
+  // ready at the readiness cap (TEAL-819) sends the read there too, within its deadline.
+  // Nothing has been sent before a preparation resolves.
   // Not async: off the tunnel path the preparation resolves exactly as an
   // unwrapped prepare, so the engine's dispatch order stays its own.
   const preparePublic = (request: Request): Promise<PreparedHttp> => {
@@ -1452,21 +1513,37 @@ const httpTransport = (
     if (tunnelFailing()) return prepare(request, 'public', { rerouted: { startedAt } });
     const abandon = new AbortController();
     const stop = onTunnelFailing(() => abandon.abort(ENGINE_CANCEL_REASON()));
-    return prepare(request, 'public', { abandon: abandon.signal }).then(
+    return prepare(request, 'public', { abandon: abandon.signal, onReadiness: true }).then(
       (prepared) => {
         stop();
         return prepared;
       },
       (error) => {
         stop();
-        if (!abandon.signal.aborted || disposed || request.signal?.aborted) throw error;
-        return prepare(request, 'public', { rerouted: { startedAt } });
+        const fleetRoute = error instanceof TunnelReadinessReroute ? error.route : undefined;
+        if ((!abandon.signal.aborted && !fleetRoute) || disposed || request.signal?.aborted) throw error;
+        return prepare(request, 'public', { rerouted: { startedAt, route: fleetRoute } });
       },
     );
   };
   const request: Transport['request'] = async (request) => (await prepare(request)).bind(request).dispatch();
   return {
     mode: adapter ? 'how' : 'direct',
+    backgroundReadAdmission: async (url, weight, core, signal) => {
+      if (!infoBudget) throw new HttpPreparationError('unsupported');
+      const request = { url, method: 'POST', headers: {}, body: undefined };
+      const route =
+        publicPrefix === undefined
+          ? restRoute(provider, exchange, restOptions, restRouting, request, transport.serverHeaders, 'public')
+          : { baseURL: publicPrefix ? `${publicPrefix}/${url}` : url, proxied: false };
+      const target = route.baseURL ?? url;
+      const key = hyperliquidInfoBudgetKey(
+        new URL(url).origin,
+        adapter ? tunnelEgressUrl(routing.howEgress) : target === url ? undefined : target.slice(0, -url.length),
+        Boolean(adapter),
+      );
+      return infoBudget.backgroundIssuance(key, weight, core, signal);
+    },
     invalidateCatalogue: () => {
       for (const origin of catalogueOrigins) void sharedHyperliquidCatalogue.invalidateOrigin(origin);
     },
@@ -1501,11 +1578,16 @@ export const createEngineTransport = (
   onTunnelProxyFallback?: (notice: TunnelProxyFallbackNotice) => void,
   onBybitPublicRateLimit?: (notice: BybitPublicRateLimitNotice) => void,
   onHttpTiming?: (event: EngineEvent) => void,
+  infoOwner: InfoBudgetOwner = options.workerMirror
+    ? 'page-frame-fed-writer'
+    : options.publicDataOnly
+      ? 'public-only'
+      : 'account-worker',
 ): EngineTransport => {
   options = withSecondaryReadKeyPolicy(options);
   assertEngineAccountRouting(options, exchange);
   const infoFacts =
-    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidStartupFacts() : undefined;
+    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidStartupFacts(infoOwner) : undefined;
   const provider = getTransport(options);
   const { routing, restRouting } = resolved(exchange, options, provider);
   const routes = {
@@ -1690,6 +1772,7 @@ export const createEngineTransport = (
       readHttp?.invalidateCatalogue();
       publicReadHttp?.invalidateCatalogue();
     },
+    ...(DIRECT_PUBLIC_READS.has(exchange) ? { backgroundReadAdmission: directHttp.backgroundReadAdmission } : {}),
     httpMode: http.mode,
     reconnectDiagnostics,
     engineOptions: {

@@ -35,3 +35,10 @@ native telemetry. It does not change request construction, signing, dispatch,
 continuation or retry decisions. Regression tests cover ordinary/frame-fed
 HTTP and transport failures, native Unknowns, definite refusals, late replies,
 closed field schemas, unsafe source text and the NX bounds and list caps.
+
+For terminal Unknown errors, the SDK's typed `causeCode` distinguishes an
+unproven HTTP status class (`WRITE_HTTP_4XX` or `WRITE_HTTP_5XX`), a host
+deadline (`WRITE_TIMEOUT`), an interrupted request (`WRITE_INTERRUPTED`),
+and an unproven response decode (`WRITE_DECODE_UNPROVEN`). The code is
+optional when a path cannot prove the trigger. It is diagnostic only and
+does not change the outcome or authorize a retry.
