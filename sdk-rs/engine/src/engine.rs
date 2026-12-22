@@ -710,6 +710,8 @@ pub enum VenueAction {
 
 /// The shared rejection for a venue action the venue does not implement.
 const UNSUPPORTED_VENUE_ACTION: &str = "This action is not supported on this venue";
+/// Unreadable orders told at once; more are still held stale, just not named again.
+const UNREADABLE_ORDERS_TOLD: usize = 32;
 /// A repair on a feed that has carried no data this long reconnects it instead.
 /// Venue data-silence windows that a repair should agree with use this value.
 #[cfg(feature = "managed-sockets")]
@@ -2386,6 +2388,8 @@ struct IoCore {
     delivered_slot: Option<CredentialSlot>,
     /// Each retried read's latest Error time and digit-normalised text, by call site.
     retried_failures: HashMap<&'static str, (f64, String)>,
+    /// Working orders reported `orders.unreadable` and not yet cleared: (id, symbol).
+    unreadable_orders: Vec<(String, String)>,
     #[cfg(feature = "managed-sockets")]
     socket_driver: crate::socket_driver::Driver,
     #[cfg(feature = "managed-sockets")]
@@ -2657,6 +2661,7 @@ impl Default for IoCore {
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
+            unreadable_orders: Vec::new(),
             #[cfg(feature = "managed-sockets")]
             socket_driver: Default::default(),
             #[cfg(feature = "managed-sockets")]
@@ -4002,6 +4007,71 @@ impl<P> Cx<'_, P> {
     /// socket opens says so, or a list read in between would end the stream gap too early.
     pub fn orders_stream_resumed(&mut self) {
         self.io.core.sockets.orders_stale = true;
+    }
+
+    /// A working order the venue reported but the SDK cannot read: the account's order list
+    /// stays stale while it rests, so the user is told once, naming it (TEAL-935).
+    pub fn order_unreadable(&mut self, id: &str, symbol: &str) {
+        let known = &mut self.io.core.unreadable_orders;
+        if known.iter().any(|(known, _)| known == id) || known.len() >= UNREADABLE_ORDERS_TOLD {
+            return;
+        }
+        known.push((id.to_owned(), symbol.to_owned()));
+        let market = if symbol.is_empty() {
+            "an unknown market"
+        } else {
+            symbol
+        };
+        self.event(
+            Level::Warn,
+            log_code::ORDERS_UNREADABLE,
+            format!(
+                "Auto SL is paused: Tealstreet can't read order {id} on {market}, so this \
+                 account's open orders can't be confirmed. Check that order on the exchange."
+            ),
+            vec![
+                ("orderId", Value::from(id)),
+                ("symbol", Value::from(symbol)),
+            ],
+        );
+    }
+
+    /// `id` ended or became readable: clears its `orders.unreadable` notice.
+    pub fn order_readable(&mut self, id: &str) {
+        let known = &mut self.io.core.unreadable_orders;
+        if let Some(index) = known.iter().position(|(known, _)| known == id) {
+            let (id, symbol) = known.remove(index);
+            self.orders_readable_notice(&id, &symbol);
+        }
+    }
+
+    /// A complete listing of the account's orders: every told order not in `still` is gone.
+    pub fn unreadable_orders_listed(&mut self, still: &[&str]) {
+        let known = std::mem::take(&mut self.io.core.unreadable_orders);
+        for (id, symbol) in known {
+            if still.contains(&id.as_str()) {
+                self.io.core.unreadable_orders.push((id, symbol));
+            } else {
+                self.orders_readable_notice(&id, &symbol);
+            }
+        }
+    }
+
+    /// Whether an `orders.unreadable` order is still outstanding.
+    pub fn has_unreadable_orders(&self) -> bool {
+        !self.io.core.unreadable_orders.is_empty()
+    }
+
+    fn orders_readable_notice(&mut self, id: &str, symbol: &str) {
+        self.event(
+            Level::Info,
+            log_code::ORDERS_READABLE,
+            format!("Order {id} no longer blocks Auto SL."),
+            vec![
+                ("orderId", Value::from(id)),
+                ("symbol", Value::from(symbol)),
+            ],
+        );
     }
 
     /// Retain the order freshness marker after a venue publishes an incomplete list.
