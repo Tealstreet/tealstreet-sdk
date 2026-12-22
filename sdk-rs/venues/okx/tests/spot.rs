@@ -530,3 +530,23 @@ fn a_coin_okx_values_at_zero_does_not_hold_back_the_total() {
     assert!(engine.store().loaded().balance);
     assert_eq!(engine.store().balance().total, 180.0);
 }
+
+#[test]
+fn book_sizes_are_base_units_whatever_the_lot_size() {
+    let (mut engine, [_, public], _) = stream_ready_during_the_balance_read();
+    engine.handle(
+        5.0,
+        Event::Command(Command::SubscribeOrderBook {
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    prepared(&mut engine, 5.0);
+    ws(
+        &mut engine,
+        public,
+        r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":[{"bids":[["39999.9","0.41745361","0","3"]],"asks":[["40000.1","0.24074236","0","4"]],"seqId":1,"prevSeqId":-1}]}"#,
+    );
+    let book = engine.book("BTCUSDT").unwrap();
+    assert_eq!(book.bids(), [(39999.9, 0.41745361)]);
+    assert_eq!(book.asks(), [(40000.1, 0.24074236)]);
+}

@@ -836,8 +836,12 @@ impl Okx {
                 return;
             };
             let symbol = m.symbol.clone();
-            // The TS book contract scales by lotSz, unlike orders/fills (ctVal).
-            let step = m.precision.amount;
+            // The TS book contract scales by lotSz, unlike orders/fills (ctVal). Spot sizes are base units already.
+            let step = if self.is_spot() {
+                1.0
+            } else {
+                m.precision.amount
+            };
             let Some(state) = self.books.get_mut(&symbol) else {
                 return;
             };
