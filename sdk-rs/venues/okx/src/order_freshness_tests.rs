@@ -320,6 +320,76 @@ fn unreadable_algo_census_retries_until_a_clean_census_covers_the_gap() {
     assert_census_retries(&mut e, at, &effects);
 }
 
+#[test]
+fn a_census_started_before_the_resubscription_cannot_cover_the_gap() {
+    const LIVE_STOP: &str = r#"{"instId":"BTC-USDT-SWAP","algoId":"77","ordType":"conditional","state":"live","side":"sell","sz":"1","slTriggerPx":"36000","slOrdPx":"-1","reduceOnly":"true"}"#;
+    let (mut e, business) = engine_with_business();
+    let reconnect_actions = close_business(&mut e, business);
+    let (socket, at) = reconnect(&mut e, reconnect_actions);
+    e.handle(
+        at + 1.,
+        Event::WsMessage {
+            socket,
+            text: LOGIN,
+        },
+    );
+    let actions = prepared(&mut e, at + 1.);
+    census(&mut e, at + 1., actions, "");
+    e.handle(
+        at + 2.,
+        Event::Command(Command::Venue {
+            command: 30,
+            action: VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    let early = prepared(&mut e, at + 2.);
+    subscription_ack(&mut e, socket, at + 3., "orders-algo");
+    let resubscribed = subscription_ack(&mut e, socket, at + 3., "algo-advance");
+    // The early read answers after the acknowledgement, without the stop placed in between.
+    census(&mut e, at + 4., early, "");
+    assert!(
+        e.store().loaded().orders_stale,
+        "a read sent before the resubscription cannot prove the stop absent"
+    );
+    census(&mut e, at + 5., resubscribed, LIVE_STOP);
+    assert!(!e.store().loaded().orders_stale);
+    assert!(
+        e.store()
+            .orders()
+            .iter()
+            .any(|order| order.id.starts_with("77"))
+    );
+}
+
+#[test]
+fn a_post_reconnect_census_missing_an_algo_page_stays_stale() {
+    let (mut e, business) = engine_with_business();
+    let reconnect_actions = close_business(&mut e, business);
+    let (socket, at) = reconnect(&mut e, reconnect_actions);
+    e.handle(
+        at,
+        Event::WsMessage {
+            socket,
+            text: LOGIN,
+        },
+    );
+    let actions = prepared(&mut e, at);
+    census(&mut e, at, actions, "");
+    subscription_ack(&mut e, socket, at, "orders-algo");
+    let actions = subscription_ack(&mut e, socket, at, "algo-advance");
+    census_with(&mut e, at, actions, |_, http| {
+        if http.url.contains("ordType=conditional") {
+            r#"{"code":"1","msg":"read refused","data":[]}"#.to_owned()
+        } else {
+            envelope("")
+        }
+    });
+    assert!(
+        e.store().loaded().orders_stale,
+        "the stop endpoint was never read after the resubscription"
+    );
+}
+
 fn first_post_ack_census() -> (Engine<Okx>, Vec<Action>) {
     let (mut e, business, private, mut actions) = opening_account();
     for socket in [private, business] {

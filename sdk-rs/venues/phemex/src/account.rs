@@ -1402,6 +1402,23 @@ impl PhemexPerpetuals {
         socket: SocketId,
         text: &str,
     ) -> bool {
+        let handled = self.account_private_frame(cx, socket, text);
+        // Replacement evidence holds coverage even when its frame was refused before its orders landed.
+        if !self.account.order_replacements.is_empty() {
+            if !cx.store.loaded().orders_stale {
+                cx.hold_order_coverage();
+            }
+            self.arm_order_snapshot_retry(cx);
+        }
+        handled
+    }
+
+    fn account_private_frame(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        socket: SocketId,
+        text: &str,
+    ) -> bool {
         if self
             .account
             .feed
@@ -1749,13 +1766,11 @@ impl PhemexPerpetuals {
                     continue;
                 }
                 if row.unrecognized() || row.replaced_out() {
-                    // Executions stand alone; the store keeps its copy of the order, as it
-                    // does through a replace until the same id's `ReAdded` row.
+                    // Executions stand alone. A covering snapshot stages only rows it maps:
+                    // an unreadable working row already left it unsafe, and a terminal one ends the order.
                     if !snapshot {
                         let version = order_row_version(row, message.timestamp);
                         self.account_fill(cx, row, version);
-                    } else if safe_snapshot && let Some(order) = cx.store.order(&row.order_id) {
-                        staged.push(order.clone());
                     }
                     continue;
                 }
@@ -3263,10 +3278,6 @@ fn forget_finished(
                 && !account
                     .order_replacements
                     .contains_key(row.order_id.as_ref())
-                && account
-                    .order_versions
-                    .get(row.order_id.as_ref())
-                    .is_none_or(|&known| row.version() == 0 || row.version() >= known)
         })
         .flat_map(|(_, row)| {
             let id = row.order_id.to_string();

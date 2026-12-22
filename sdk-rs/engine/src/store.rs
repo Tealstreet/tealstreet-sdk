@@ -91,6 +91,8 @@ pub struct Store {
     /// While `loaded.orders_stale`: when the stream closed or reopened, and the parts of the
     /// account listed by reads sent since.
     orders_gap: (f64, Vec<Box<str>>),
+    /// Advances on every loss of order freshness, which moves no row and so no `orders_revision`.
+    orders_freshness: u64,
     #[cfg(feature = "repair-mutations")]
     snapshot_begins: u64,
     positions: Vec<Position>,
@@ -850,6 +852,11 @@ impl Store {
         self.orders_revision
     }
 
+    /// A view confirmed under one generation says nothing after a gap opened since (TEAL-935).
+    pub fn orders_freshness(&self) -> u64 {
+        self.orders_freshness
+    }
+
     /// Capture once before issuing a logical order read. Exhaustion is permanent.
     pub fn begin_orders_snapshot(&mut self) -> Option<OrderSnapshotToken> {
         #[cfg(feature = "repair-mutations")]
@@ -936,6 +943,7 @@ impl Store {
     /// the account has been listed again.
     pub(crate) fn mark_orders_stale(&mut self, now: f64) {
         self.orders_gap = (now, Vec::new());
+        self.orders_freshness = self.orders_freshness.wrapping_add(1);
         self.set_loaded(|loaded| loaded.orders_stale = loaded.orders);
     }
 
@@ -1143,6 +1151,7 @@ impl Store {
             }
         }
         self.orders_revision = self.orders_revision.saturating_add(1);
+        self.orders_freshness = self.orders_freshness.wrapping_add(1);
         self.read_covers.reset();
         self.positions.clear();
         self.position_native_extras.clear();

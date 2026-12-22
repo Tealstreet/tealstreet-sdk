@@ -749,26 +749,19 @@ impl AccountHandle {
     }
 
     /// Sends a resident write only if its orders still match the native account.
-    pub fn command_from_order_view(
-        &self,
-        client: u64,
-        command: Command,
-        orders_revision: u64,
-    ) -> bool {
+    pub fn command_from_order_view(&self, client: u64, command: Command, view: OrderView) -> bool {
         self.commands
             .try_send(Control::ResidentCommand {
                 client,
                 command,
-                orders_revision,
+                view,
             })
             .is_ok()
     }
 
     /// Confirms what the resident's order view could establish at the time of this read.
-    pub async fn confirms_order_view(&self, orders_revision: u64) -> bool {
-        self.read(move |store| has_order_view(store, orders_revision))
-            .await
-            == Some(true)
+    pub async fn confirms_order_view(&self, view: OrderView) -> bool {
+        self.read(move |store| has_order_view(store, view)).await == Some(true)
     }
 
     /// The current levels of `symbols`' books; unknown symbols are omitted.
@@ -833,9 +826,25 @@ impl Outgoing {
     }
 }
 
-fn has_order_view(store: &safe_cex_engine::Store, orders_revision: u64) -> bool {
+/// The order rows a projection read, and the freshness generation they were current under.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OrderView {
+    revision: u64,
+    freshness: u64,
+}
+
+impl OrderView {
+    pub fn of(store: &safe_cex_engine::Store) -> Self {
+        OrderView {
+            revision: store.orders_revision(),
+            freshness: store.orders_freshness(),
+        }
+    }
+}
+
+fn has_order_view(store: &safe_cex_engine::Store, view: OrderView) -> bool {
     let loaded = store.loaded();
-    loaded.orders && !loaded.orders_stale && store.orders_revision() == orders_revision
+    loaded.orders && !loaded.orders_stale && OrderView::of(store) == view
 }
 
 enum Control {
@@ -854,7 +863,7 @@ enum Control {
     ResidentCommand {
         client: u64,
         command: Command,
-        orders_revision: u64,
+        view: OrderView,
     },
     NetworkRestored,
     PollScaleChanged {
@@ -1100,8 +1109,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         held_commands.push((client, command));
                     }
                     Some(Control::Command { client, command }) => self.command(client, command),
-                    Some(Control::ResidentCommand { client, command, orders_revision }) => {
-                        self.command_from_order_view(client, command, orders_revision);
+                    Some(Control::ResidentCommand { client, command, view }) => {
+                        self.command_from_order_view(client, command, view);
                     }
                     Some(Control::NetworkRestored) => {
                         self.host.turn(|host| {
@@ -1964,10 +1973,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             .turn(|host| host.engine.handle((host.clock)(), Event::Command(command)));
     }
 
-    fn command_from_order_view(&mut self, client: u64, command: Command, orders_revision: u64) {
-        if self.host.terminal.is_none()
-            && !has_order_view(self.host.engine.store(), orders_revision)
-        {
+    fn command_from_order_view(&mut self, client: u64, command: Command, view: OrderView) {
+        if self.host.terminal.is_none() && !has_order_view(self.host.engine.store(), view) {
             if let Some(command) = command.completion_id() {
                 let error = VenueError::new(RESIDENT_ORDER_VIEW_CHANGED)
                     .outcome(safe_cex_engine::error::Outcome::NotSent);
@@ -4064,7 +4071,7 @@ mod tests {
         let mut actor = stub_account(8192);
         let (mut outgoing, _) = peer(&mut actor, 1);
         actor.host.engine.store_mut().set_orders(vec![]);
-        let observed = actor.host.engine.store().orders_revision();
+        let observed = OrderView::of(actor.host.engine.store());
         assert!(!actor.host.engine.store().loaded().orders_stale);
         actor.host.engine.handle(
             1.,
@@ -4097,7 +4104,7 @@ mod tests {
         assert_eq!(notice["detail"]["outcome"], "notSent");
 
         actor.host.engine.store_mut().set_orders(vec![]);
-        let current = actor.host.engine.store().orders_revision();
+        let current = OrderView::of(actor.host.engine.store());
         actor.command_from_order_view(
             1,
             Command::PlaceOrders {

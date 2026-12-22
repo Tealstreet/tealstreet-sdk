@@ -1374,10 +1374,8 @@ impl Okx {
                     self.account.unproven_census_streak = 0;
                 }
                 unproven.extend(refused.iter().cloned());
-                cx.orders_reconciled_except(
-                    if stream_gap { &whole_account } else { &unproven },
-                    epoch,
-                );
+                // A census sent after a write settles it whatever the stream missed since.
+                cx.orders_reconciled_except(&unproven, epoch);
                 for (id, observed) in algos {
                     if cx.store.order(&id) == Some(&observed.order)
                         && !self.account.order_versions.get(&id).is_some_and(|(v, _, _)| *v > version)

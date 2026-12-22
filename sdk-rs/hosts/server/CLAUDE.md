@@ -3,8 +3,9 @@
 Resident Auto SL waits for a loaded, current order list before planning, writing or
 releasing an unresolved stop hold based on order evidence. A frame that restores order
 freshness wakes a waiting resident even when the orders table has identical rows (TEAL-935).
-Native admission checks the resident's projected order revision and live freshness in the
-same actor turn as dispatch. When freshness drops during an await, the resident records the
+Native admission checks the resident's projected order view (`OrderView`: order revision plus
+the store's freshness generation, which every gap advances) and live freshness in the same actor
+turn as dispatch. A hold release needs that view unchanged on the port after the native read. When freshness drops during an await, the resident records the
 write's outcome and stops planning until the next covering frame.
 A matching native order read confirms each hold that was ready to release before that read.
 

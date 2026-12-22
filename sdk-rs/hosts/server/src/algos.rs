@@ -6,7 +6,7 @@ use safe_cex_chaser::ActiveChaser;
 use safe_cex_engine::engine::{Command, CommandId, Fill, VenueAction};
 use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::OrderStatus;
-use safe_cex_native::{AccountHandle, Outgoing};
+use safe_cex_native::{AccountHandle, OrderView, Outgoing};
 use serde_json::Value;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -884,10 +884,10 @@ pub const OPS: [&str; 12] = [
     "exec",
 ];
 
-async fn read_projection(handle: &AccountHandle) -> Option<(Snapshot, u64)> {
+async fn read_projection(handle: &AccountHandle) -> Option<(Snapshot, OrderView)> {
     handle
         .read_with_minimum(|store, minimum| {
-            (projection::project(store, minimum), store.orders_revision())
+            (projection::project(store, minimum), OrderView::of(store))
         })
         .await
 }
@@ -897,7 +897,8 @@ struct Port {
     /// Changes when the feed rejoins after the account dropped it.
     client: Cell<u64>,
     store: RefCell<AlgoStore>,
-    orders_revision: Cell<u64>,
+    /// The native order view the store was last projected from.
+    order_view: Cell<OrderView>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     next: Cell<CommandId>,
     pending: RefCell<HashMap<CommandId, oneshot::Sender<Result<String, VenueError>>>>,
@@ -996,11 +997,8 @@ impl AccountPort for Port {
             self.pending.borrow_mut().insert(id, tx);
         }
         let sent = if resident {
-            self.handle.command_from_order_view(
-                self.client.get(),
-                command,
-                self.orders_revision.get(),
-            )
+            self.handle
+                .command_from_order_view(self.client.get(), command, self.order_view.get())
         } else {
             self.handle.command(self.client.get(), command)
         };
@@ -1350,7 +1348,7 @@ impl Port {
 
     fn apply(
         &self,
-        (snapshot, orders_revision): (Snapshot, u64),
+        (snapshot, order_view): (Snapshot, OrderView),
         fills: Vec<Fill>,
         rejoined: bool,
     ) -> Change {
@@ -1361,7 +1359,7 @@ impl Port {
             .unwrap()
             .note_fills(&fills);
         let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, rejoined);
-        self.orders_revision.set(orders_revision);
+        self.order_view.set(order_view);
         self.placed.sync_markets(self.store.borrow().markets.keys());
         change
     }
@@ -1693,7 +1691,7 @@ pub(crate) async fn run_with_identity(
             venue: who.venue.clone(),
             ..AlgoStore::default()
         }),
-        orders_revision: Cell::new(0),
+        order_view: Cell::default(),
         subscribers: RefCell::default(),
         next: Cell::new(0),
         pending: RefCell::default(),
@@ -2153,9 +2151,9 @@ pub(crate) async fn run_with_identity(
                     }
                     // The engine may have loaded ahead of this store's frames: read it
                     // now, so the nuke never acts on rows older than what was checked.
-                    let seen = read_projection(&handle).await.map(|(snapshot, revision)| {
+                    let seen = read_projection(&handle).await.map(|(snapshot, view)| {
                         let loaded = (snapshot.loaded.markets, snapshot.loaded.positions, snapshot.loaded.orders);
-                        let change = port.apply((snapshot, revision), Vec::new(), false);
+                        let change = port.apply((snapshot, view), Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
                         loaded
                     });
@@ -2517,10 +2515,9 @@ fn resident_order_check(port: &Rc<Port>) -> crate::resident_auto_stop::OrderView
     let port = port.clone();
     Box::new(move || {
         let port = port.clone();
-        let revision = port.orders_revision.get();
+        let view = port.order_view.get();
         Box::pin(async move {
-            port.handle.confirms_order_view(revision).await
-                && port.orders_revision.get() == revision
+            port.handle.confirms_order_view(view).await && port.order_view.get() == view
         })
     })
 }
@@ -2577,7 +2574,7 @@ mod tests {
             handle: account.handle.clone(),
             client: Cell::new(5),
             store: RefCell::default(),
-            orders_revision: Cell::new(0),
+            order_view: Cell::default(),
             subscribers: RefCell::default(),
             next: Cell::new(0),
             pending: RefCell::default(),
@@ -2674,6 +2671,98 @@ mod tests {
                 })
                 .await;
         }
+    }
+
+    /// Loads an empty order list; every venue action opens a native order gap.
+    struct OrderGap;
+    impl safe_cex_engine::Venue for OrderGap {
+        type Pending = ();
+        fn start(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>) {
+            cx.store.set_orders(Vec::new());
+        }
+        fn on_open(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: safe_cex_engine::SocketId) {}
+        fn on_message(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: safe_cex_engine::SocketId,
+            _: &str,
+        ) {
+        }
+        fn on_close(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: safe_cex_engine::SocketId,
+            _: u16,
+        ) {
+        }
+        fn on_response(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: (),
+            _: safe_cex_engine::Response<'_>,
+        ) {
+        }
+        fn on_request_failed(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: (), _: &str) {}
+        fn on_command(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: Command) {}
+        fn on_venue_action(
+            &mut self,
+            cx: &mut safe_cex_engine::Cx<'_, ()>,
+            _: CommandId,
+            _: safe_cex_engine::VenueAction,
+        ) {
+            cx.hold_order_coverage();
+        }
+        fn on_timer(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: safe_cex_engine::TimerId) {}
+        fn book(&self, _: &str) -> Option<&safe_cex_engine::book::Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &safe_cex_engine::book::Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    /// TEAL-935: the native read confirms the resident's view, then the actor opens an order gap
+    /// and the port applies it before the resident resumes. The gap moves no order revision, so
+    /// only a freshness generation can tell the confirmed view from the stale one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gap_after_the_native_confirmation_spoils_the_hold_release() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = crate::accounts::testing::account_on(
+                    OrderGap,
+                    ("A", "main", "bybit"),
+                    None,
+                    "fingerprint".into(),
+                    Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+                );
+                let port = Rc::new(test_port(&account));
+                let _client = account.handle.join(5, false).await.unwrap();
+                let current = read_projection(&account.handle).await.unwrap();
+                assert!(current.0.loaded.orders && !current.0.loaded.orders_stale);
+                port.apply(current, Vec::new(), false);
+                let mut check = resident_order_check(&port)();
+                assert!(
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(check.as_mut().poll(cx)))
+                        .await
+                        .is_pending(),
+                    "the native read is out"
+                );
+                assert!(account.handle.command(
+                    5,
+                    Command::Venue {
+                        command: 1,
+                        action: safe_cex_engine::VenueAction::CancelAccountOrders,
+                    },
+                ));
+                let gap = read_projection(&account.handle).await.unwrap();
+                assert!(gap.0.loaded.orders_stale);
+                port.apply(gap, Vec::new(), false);
+                assert!(
+                    !check.await,
+                    "a confirmation from before the gap cannot release a hold after it"
+                );
+            })
+            .await;
     }
 
     /// CodeRabbit (#4417): the native host refuses a command it never queued (its pending limit,

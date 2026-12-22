@@ -842,6 +842,68 @@ fn a_newer_unreadable_incremental_order_cannot_apply_an_older_cancel() {
 }
 
 #[test]
+fn a_covering_snapshot_never_keeps_an_order_it_reports_cancelled() {
+    let versionless = ORDER.replace(r#","transactTimeNs":1700000000000000001"#, "");
+    for prior in [ORDER.to_string(), versionless] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(AUTHED);
+        h.message(&format!(
+            r#"{{"type":"snapshot","sequence":1,"orders_p":[{prior}]}}"#
+        ));
+        assert_eq!(h.e.store().order("one").unwrap().status, OrderStatus::Open);
+        h.event(Event::WsClosed {
+            socket: h.socket(),
+            code: 1006,
+        });
+        h.advance(NOW + 10_000.);
+        h.open();
+        h.message(AUTHED);
+        let canceled = prior
+            .replace("Limit", "FutureKind")
+            .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+        h.message(&format!(
+            r#"{{"type":"snapshot","sequence":1,"orders_p":[{canceled}]}}"#
+        ));
+        let open =
+            h.e.store()
+                .order("one")
+                .is_some_and(|order| order.status == OrderStatus::Open);
+        assert!(
+            h.e.store().loaded().orders_stale || !open,
+            "a current list cannot keep an order its snapshot reports cancelled"
+        );
+    }
+}
+
+#[test]
+fn a_rejected_packet_holding_replacement_evidence_keeps_orders_stale() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    assert!(!h.e.store().loaded().orders_stale);
+    let replaced = replaced_out_order().replace("1700000000000000001", "1700000000000000002");
+    let canceled = ORDER
+        .replace("1700000000000000001", "1700000000000000003")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{replaced},{canceled}],"positions_p":[{{}}]}}"#
+    ));
+    assert_eq!(h.e.store().order("one").unwrap().status, OrderStatus::Open);
+    assert!(
+        h.e.store().loaded().orders_stale,
+        "the packet's order changes never landed"
+    );
+    h.advance(NOW + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+    assert!(!h.e.store().loaded().orders_stale);
+    assert!(h.e.store().order("one").is_none());
+}
+
+#[test]
 fn account_ping_and_aop_require_accepted_login() {
     let mut h = Harness::new();
     let socket = h.socket();

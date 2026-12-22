@@ -30,8 +30,8 @@ pub use routing::{
 #[cfg(feature = "venues")]
 pub use server::spawn_venue_account;
 pub use server::{
-    AccountHandle, BookLevels, ClientLink, DisposalCause, FrameServer, InputRefused, Outgoing,
-    RESIDENT_ORDER_VIEW_CHANGED, ServerConfig, spawn_account,
+    AccountHandle, BookLevels, ClientLink, DisposalCause, FrameServer, InputRefused, OrderView,
+    Outgoing, RESIDENT_ORDER_VIEW_CHANGED, ServerConfig, spawn_account,
 };
 pub use socket_health::{
     SOCKET_STALE_MS, SocketDiagnostics, SocketHealth, SocketStats, SocketSummary,

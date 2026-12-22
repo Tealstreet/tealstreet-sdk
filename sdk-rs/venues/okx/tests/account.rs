@@ -1544,7 +1544,7 @@ fn losing_the_stop_order_socket_marks_loaded_orders_stale() {
     }
     for action in pending
         .iter()
-        .filter(|a| !is_get(a, "/api/v5/account/config"))
+        .filter(|a| matches!(a, Action::Http(_)) && !is_get(a, "/api/v5/account/config"))
     {
         reply(&mut e, action, &envelope(""), 5.);
     }
