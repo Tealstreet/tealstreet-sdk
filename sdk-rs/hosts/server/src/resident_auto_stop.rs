@@ -196,13 +196,9 @@ fn failure_fields(error: &VenueError) -> FailureFields {
         code: error
             .cause_code
             .and_then(|cause| closed(serde_json::to_value(cause))),
-        // a venue's code is short and plain; anything else could carry text the scrub misses
-        venue_code: error.venue_code.clone().filter(|code| {
-            (1..=32).contains(&code.len())
-                && code
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        }),
+        // as the venue sent it: the BloFin hold compares it, and the crate's `WriteError::of`
+        // keeps only a short, plain one in a record
+        venue_code: error.venue_code.clone(),
     }
 }
 

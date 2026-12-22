@@ -275,13 +275,27 @@ pub struct WriteError {
 }
 
 impl WriteError {
-    /// TS: autoStopWriteError.
+    /// TS: autoStopWriteError. A venue code enters a record only when it is short and plain, for
+    /// every host: anything else could carry text the scrub misses.
     pub fn of(fields: &FailureFields, message: &str) -> Self {
         WriteError {
-            fields: fields.clone(),
+            fields: FailureFields {
+                venue_code: fields
+                    .venue_code
+                    .clone()
+                    .filter(|code| plain_venue_code(code)),
+                ..fields.clone()
+            },
             message: Some(scrubbed(message)).filter(|text| !text.is_empty()),
         }
     }
+}
+
+fn plain_venue_code(code: &str) -> bool {
+    (1..=32).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 /// TS: AutoStopLifecycleEvent.
@@ -571,6 +585,14 @@ fn entry(k: &str, id: &str) -> String {
     format!("{k}\u{0}{id}")
 }
 
+/// Keeps side `k`'s entries only for the ids in `live`; other sides' entries are left alone.
+fn retain_live(set: &mut BTreeSet<String>, k: &str, live: &BTreeSet<String>) {
+    set.retain(|key| match key.rsplit_once('\u{0}') {
+        Some((side, id)) if side == k => live.contains(id),
+        _ => true,
+    });
+}
+
 impl AutoStopTelemetry {
     fn emit(
         &mut self,
@@ -790,6 +812,11 @@ impl AutoStopTelemetry {
                 out,
             );
         }
+        // A stop gone from the side does not come back, so neither set needs it: a trader's own
+        // bot re-placing its stop all month, or a cancel of an order never among the side's stops,
+        // leaves the side holding no more entries than its live stops.
+        retain_live(&mut self.adopted, k, &current);
+        retain_live(&mut self.cancelled, k, &current);
         self.seen_stops.insert(k.to_owned(), current);
     }
 

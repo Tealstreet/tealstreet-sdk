@@ -523,3 +523,62 @@ fn a_reason_names_itself_as_it_serializes() {
         assert_eq!(serde_json::to_value(reason).unwrap(), reason.as_str());
     }
 }
+
+// #4311 review B #1: a trader's own bot re-placing its stop every few seconds, and cancels of
+// orders never among the side's stops, leave the side no more entries than its live stops.
+#[test]
+fn a_side_keeps_no_memory_of_stops_gone_from_it() {
+    const OTHER: &str = "owner\u{0}main\u{0}ETHUSDT\u{0}long";
+    let other = AutoStopWhere::of_key(OTHER, "bybit").unwrap();
+    let (mut telemetry, mut out) = (AutoStopTelemetry::default(), Vec::new());
+    let foreign = [("held".to_owned(), false, Some(3_000.0))];
+    telemetry.observe_stops(OTHER, &other, &foreign, Some(true), T0, &mut out);
+    let on_side = |set: &BTreeSet<String>| set.iter().filter(|key| key.starts_with(K)).count();
+    for cycle in 0..1_000 {
+        let live = [
+            ("ours".to_owned(), true, Some(48_000.0)),
+            (format!("bot-{cycle}"), false, Some(47_900.0)),
+        ];
+        let extra = WriteDetails {
+            order_ids: Some(vec![format!("tp-{cycle}")]),
+            ..WriteDetails::default()
+        };
+        telemetry.write_sent(K, &side(), WriteAction::Cancel, extra, T0, &mut out);
+        telemetry.observe_stops(K, &side(), &live, Some(true), T0, &mut out);
+        assert!(on_side(&telemetry.adopted) <= live.len(), "{cycle}");
+        assert!(on_side(&telemetry.cancelled) <= live.len(), "{cycle}");
+    }
+    let events = |wanted: LifecycleEvent| {
+        records(&out)
+            .into_iter()
+            .filter(|record| {
+                matches!(record.body, RecordBody::Lifecycle { event, .. } if event == wanted)
+            })
+            .count()
+    };
+    // each bot stop is taken over once and gone once it is replaced; nothing else changes
+    assert_eq!(events(LifecycleEvent::Adopted), 1_001);
+    assert_eq!(events(LifecycleEvent::StopGone), 999);
+    // another side's stops are left alone: still held, so never adopted twice
+    out.clear();
+    telemetry.observe_stops(OTHER, &other, &foreign, Some(true), T0, &mut out);
+    assert!(records(&out).is_empty());
+    assert_eq!(telemetry.adopted.len(), 2);
+}
+
+// #4311 review B #2: the plain-venue-code filter is the crate's, so every host gets it.
+#[test]
+fn a_write_error_keeps_only_a_plain_venue_code() {
+    let with = |code: &str| FailureFields {
+        venue_code: Some(code.to_owned()),
+        ..FailureFields::default()
+    };
+    for plain in ["110092", "102114", "E_RATE.limit-1", &"x".repeat(32)] {
+        let error = WriteError::of(&with(plain), "refused");
+        assert_eq!(error.fields.venue_code.as_deref(), Some(plain));
+    }
+    for odd in ["", "code=secret value", "k\u{e9}y", &"x".repeat(33)] {
+        let error = WriteError::of(&with(odd), "refused");
+        assert_eq!(error.fields.venue_code, None, "{odd}");
+    }
+}

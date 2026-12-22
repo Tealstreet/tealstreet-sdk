@@ -4483,9 +4483,11 @@ async fn journals_auto_sl_records_and_reports_an_overdue_window_once() {
     set_current(previous);
 }
 
-// TEAL-631 review: a venue's code reaches telemetry only when it is short and plain.
+// TEAL-631 review: a venue's code reaches telemetry only when it is short and plain. The filter
+// is the crate's `WriteError::of` (#4311 review B #2); the maintainer still reads the raw code.
 #[test]
 fn a_failure_keeps_only_a_plain_venue_code() {
+    use safe_cex_enforced_risk::host::telemetry::WriteError;
     let mut error = refusal(Some(Outcome::Rejected), &[]);
     error.kind = Some(safe_cex_engine::error::ErrorKind::Rejected);
     error.venue_code = Some("110092".into());
@@ -4493,9 +4495,14 @@ fn a_failure_keeps_only_a_plain_venue_code() {
     assert_eq!(fields.outcome.as_deref(), Some("rejected"));
     assert_eq!(fields.kind.as_deref(), Some("rejected"));
     assert_eq!(fields.venue_code.as_deref(), Some("110092"));
+    let recorded = WriteError::of(&fields, "refused").fields;
+    assert_eq!(recorded.venue_code.as_deref(), Some("110092"));
     for odd in ["", "code=secret value", &"x".repeat(33)] {
         error.venue_code = Some(odd.to_owned());
-        assert_eq!(failure_fields(&error).venue_code, None, "{odd}");
+        let fields = failure_fields(&error);
+        assert_eq!(fields.venue_code.as_deref(), Some(odd), "{odd}");
+        let recorded = WriteError::of(&fields, "refused").fields;
+        assert_eq!(recorded.venue_code, None, "{odd}");
     }
 }
 
