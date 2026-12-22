@@ -545,6 +545,57 @@ fn an_unknown_answer_for_a_resting_limit_cancels_it() {
 }
 
 #[test]
+fn an_unknown_answer_for_a_running_chase_stops_it() {
+    let rule = rule_with(
+        json!([{ "kind": "reduceOnly", "side": "sell", "size": 0.5, "execution": { "style": "chase" } }]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (chase, _) = one_send(&host.land(&claim.id));
+    host.resolve(
+        chase,
+        ActionResult::ChaseStarted {
+            sent: None,
+            job: "j".into(),
+        },
+    );
+    let steps = host.resolve(
+        chase,
+        ActionResult::Unknown {
+            reason: Some("lost".into()),
+        },
+    );
+    assert!(
+        kinds(&steps).contains(&SpikeEventKind::Unknown),
+        "{steps:?}"
+    );
+    let jobs: Vec<_> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Cancel {
+                id,
+                target: CancelTarget::Chase { job, .. },
+                ..
+            } => Some((*id, job.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(jobs, vec![(chase, "j".to_string())]);
+    assert!(sends(&steps).is_empty());
+    assert!(host.engine.busy());
+    host.resolve(
+        chase,
+        ActionResult::Ended {
+            filled: 0.0,
+            reason: None,
+        },
+    );
+    assert!(!host.engine.busy());
+}
+
+#[test]
 fn a_limit_that_fills_before_expiry_is_never_cancelled() {
     let rule = rule_with(
         json!([{ "kind": "open", "side": "buy", "size": 0.5, "execution": { "style": "limit", "restMs": 5_000 } }]),
