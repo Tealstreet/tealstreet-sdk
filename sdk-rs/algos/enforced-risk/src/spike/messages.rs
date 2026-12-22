@@ -225,6 +225,15 @@ pub fn unknown(order: &RuntimeMessage, reason: Option<&str>) -> RuntimeMessage {
     )
 }
 
+/// A market order acknowledged without a fill its own fills prove.
+pub fn fill_unproven(order: &RuntimeMessage) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-fill-unproven",
+        "Spike rule: {{order}} was accepted, but its fill could not be confirmed. Check your open orders and positions before trying again; this rule sent nothing more.",
+        [("order", order.clone().into())],
+    )
+}
+
 /// A cancel (or a chase stop) whose outcome is not confirmed: the order may still be working.
 pub fn cancel_unknown(order: &RuntimeMessage) -> RuntimeMessage {
     runtime(

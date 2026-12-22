@@ -208,6 +208,50 @@ fn native_of_base(base: f64, market: &Market, measured: f64) -> Option<f64> {
     native.is_finite().then_some(native)
 }
 
+/// A planned order checked again when it is sent, for what can change while it waits: a lock, the
+/// labels Auto SL is maintained under, a market turning out to be spot.
+pub fn recheck(action: &SpikeAction, label: &str, view: &AccountView) -> Result<(), PlanSkip> {
+    let symbol = match action {
+        SpikeAction::Close { symbol, .. }
+        | SpikeAction::ReduceOnly { symbol, .. }
+        | SpikeAction::Open { symbol, .. } => symbol.as_str(),
+    };
+    let market = view.market(symbol).ok_or(PlanSkip::NoMarket)?;
+    if market.is_spot == Some(true) {
+        return Err(PlanSkip::Spot);
+    }
+    let reduced_by = |side: OrderSide| match side {
+        OrderSide::Sell => PositionSide::Long,
+        OrderSide::Buy => PositionSide::Short,
+    };
+    match action {
+        SpikeAction::Close { position_side, .. } if view.is_locked(symbol, *position_side) => {
+            Err(PlanSkip::Locked)
+        }
+        SpikeAction::ReduceOnly { side, .. } if view.is_locked(symbol, reduced_by(*side)) => {
+            Err(PlanSkip::Locked)
+        }
+        SpikeAction::Open { side, .. } => {
+            let hedged = view.hedged
+                || view
+                    .positions(symbol)
+                    .any(|position| position.position_mode == Some(PositionMode::Hedged));
+            if !hedged && view.is_locked(symbol, reduced_by(*side)) {
+                return Err(PlanSkip::Locked);
+            }
+            if !view
+                .auto_stop_labels
+                .iter()
+                .any(|maintained| maintained == label)
+            {
+                return Err(PlanSkip::NoAutoStop);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Plan one action spec. A `close` with `side: any` on a hedged account yields one order per leg.
 /// Returns the orders, or why there are none.
 pub fn plan(
