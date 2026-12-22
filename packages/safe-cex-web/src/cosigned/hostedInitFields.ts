@@ -64,7 +64,15 @@ export function projectHostedInitField(field: typeof INIT_FIELDS[number], value:
 }
 
 /** The private OKX venues the hosted server attributes to a sub-broker code (SDK #3915). */
-export const OKX_BROKER_VENUES: ReadonlySet<string> = new Set(['okx', 'okxeu', 'okxdemo', 'okxeudemo']);
+// SDK #4361's cash aliases keep the same OKX broker attribution.
+export const OKX_BROKER_VENUES: ReadonlySet<string> = new Set([
+  'okx',
+  'okxeu',
+  'okxdemo',
+  'okxeudemo',
+  'okxspot',
+  'okxdemospot',
+]);
 const OKX_BROKER_CODE = /^[A-Za-z0-9]{1,16}$/;
 
 /** The account's validated OKX sub-broker code, carried in `options.extra` up to the wire. */

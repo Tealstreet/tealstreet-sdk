@@ -1,7 +1,8 @@
 import rules from '@tealstreet/safe-cex/src/exchanges/rust/construction-rules.json';
 
 /** Signing support shipped ahead of a passing live hosted test; these stay LOCAL until one passes. */
-const AWAITING_LIVE_TEST: ReadonlySet<string> = new Set(['paradex', 'derive']);
+// SDK #4361 has no funded hosted proof for either OKX cash alias, so their keys stay local too.
+const AWAITING_LIVE_TEST: ReadonlySet<string> = new Set(['paradex', 'derive', 'okxspot', 'okxdemospot']);
 
 const venues = rules.venues as Record<string, { remoteSigning?: { enabled?: boolean } }>;
 
