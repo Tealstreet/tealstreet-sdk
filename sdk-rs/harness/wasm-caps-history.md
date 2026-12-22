@@ -5608,8 +5608,11 @@ bitunix and blofin have 5,615 B, 6,097 B and 9,264 B left.
 
 Commit `a7c33702532`, built by CI as merge `f88ba37f4332`, measured by its own CI family artifacts
 (run 51055635684). BloFin, Derive and Orderly are 1,502 B, 1,369 B and 1,656 B larger than on master.
-The growth is attributed to the shared exec crate reporting what is known when a command runs out of
-time; it was not measured separately. The later commits change only the native host. Rule 17 adds the
+The growth is attributed to the nuke cleanup port plumbing every family links (`Chase::cleanup_port`,
+`ChaserBook::stop_for_nuke_with_port`, and TWAP's `stop_for_nuke_with_port`/`terminate_all_with_port`/
+`ShutdownWindow.port`, which `native/nuke.rs` now calls in wasm too), the `Pending::success_message`
+refactor and, for Orderly only, the new `Pending::Trade` arm in `on_sign_error`; it was not measured
+separately. The deadline-report code itself is native-only (`cfg(not(target_arch = "wasm32"))`). The later commits change only the native host. Rule 17 adds the
 10,240 B reserve and rounds up to a KiB. Other families passed their caps and are unchanged.
 
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
