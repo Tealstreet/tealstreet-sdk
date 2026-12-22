@@ -534,6 +534,11 @@ impl Cryptocom {
 }
 
 impl Venue for Cryptocom {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Crypto.com")
     }

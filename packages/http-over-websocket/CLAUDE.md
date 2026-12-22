@@ -76,7 +76,12 @@ behavior changes, update or delete that snapshot in the same PR.
   original deadline. A tunnel that fails no handshake but is still not ready at
   the 30 s readiness cap (dial stuck on the 8443 lane, or open without clock sync
   or auth) moves that public read the same way, logging one warning instead of a
-  relay failure (TEAL-819). Signed requests wait for the outage, as before.
+  relay failure (TEAL-819). That move takes only the fleet's own
+  `/api/exchange_proxy`, never direct or the public CORS proxy, so a Binance
+  public read (which resolves to one of those everywhere else) is rerouted on
+  the fleet route the account's own reads take (TEAL-982, Sentry F2S/F3A: the
+  market list used to fail at the cap with 60 s of its budget left). Signed
+  requests wait for the outage, as before.
 - `ReconnectingWebSocket` handles connection resilience
 - Token-based authentication with expiry checking
 - Latency tracking for tunnel (client↔proxy) and exchange (proxy↔exchange)
