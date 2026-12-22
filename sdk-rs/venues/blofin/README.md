@@ -204,6 +204,9 @@ Cancelling one leg of a TP/SL order puts its other leg back as a new order. When
 definitely refuses that order's cancel row, even under envelope `0`, the order still rests,
 so its put-back is dropped, settled `NotSent`, and the command fails (TEAL-892). Put-backs
 for confirmed rows still go. An unknown row is not a refusal: it halts the job as unknown.
+A reply that misses, repeats or misnames a row proves none of its refusals, so those rows
+settle Unknown too (TEAL-994). In a cancel, a put-back that never left reads "The other TP/SL
+orders for X were not placed again", since "the orders" would read as the cancelled ones.
 Two cases keep master's put-back even after a refusal, since a duplicate beats no stop: an
 accepted `amend-tpsl` whose read-back does not show the kept leg, and a `PlaceOrders` merge,
 whose one row also carries the caller's new leg.

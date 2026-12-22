@@ -6002,7 +6002,7 @@ fn a_later_cancel_chunk_never_overtakes_an_earlier_one() {
     // Nothing was cancelled, and the put-backs not sent are still named.
     let message = &h.failures.last().unwrap().message;
     assert!(
-        message.ends_with("; The orders for BTCUSDT were not sent"),
+        message.ends_with("; The other TP/SL orders for BTCUSDT were not placed again"),
         "{message}"
     );
     assert_eq!(
