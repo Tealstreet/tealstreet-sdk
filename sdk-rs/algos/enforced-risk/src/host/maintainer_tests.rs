@@ -39,6 +39,18 @@ fn moves_every_own_stop_to_the_auto_price() {
     );
 }
 
+#[test]
+fn keeps_a_nearby_tighter_stop_and_moves_a_looser_one() {
+    let mut world = World::new();
+    world.set_orders(vec![stop("tight", 58_020.0)]);
+    world.pass();
+    assert!(world.sent.is_empty());
+
+    world.set_orders(vec![stop("loose", 57_980.0)]);
+    world.pass();
+    assert_eq!(world.amends(), vec![("loose".into(), Some(58_000.0), None)]);
+}
+
 // TS: "places a missing whole stop through the same binding"
 #[test]
 fn places_a_missing_whole_stop() {
@@ -837,6 +849,7 @@ fn names_an_own_stop_limit_the_core_cannot_price() {
         }) {
             AutoStopOrRefused::None(crate::types::AutoStopNone {
                 reason: AutoStopNoneReason::Unknown,
+                min_stop_distance_percent: None,
             })
         } else {
             AutoStopOrRefused::Price(AutoStopAt {
@@ -871,7 +884,10 @@ fn never_names_the_stop_limit_of_a_trade_past_its_max_loss() {
         } else {
             AutoStopNoneReason::PastMaxLoss
         };
-        AutoStopOrRefused::None(crate::types::AutoStopNone { reason })
+        AutoStopOrRefused::None(crate::types::AutoStopNone {
+            reason,
+            min_stop_distance_percent: None,
+        })
     }));
     world.pass();
     // TS: "auto stop loss wording when no stop fits (TEAL-600)": the side has a stop, so it is kept
@@ -893,6 +909,7 @@ fn no_fit_wording_without_a_stop() {
     *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
         AutoStopOrRefused::None(crate::types::AutoStopNone {
             reason: AutoStopNoneReason::NoFit,
+            min_stop_distance_percent: None,
         })
     }));
     world.pass();
@@ -1014,16 +1031,81 @@ fn tells_the_next_position_again_after_flat() {
     assert_eq!(notices(&world).len(), 2);
 }
 
+fn view_of<'a>(
+    exchange_name: &'a str,
+    market: &'a Market,
+    remaining_native: &'a dyn Fn(&Order) -> Option<f64>,
+) -> StoreView<'a> {
+    StoreView {
+        exchange_name,
+        orders: &[],
+        positions: &[],
+        positions_loaded: true,
+        positions_complete: true,
+        orders_loaded: true,
+        market: Some(market),
+        live_book: None,
+        remaining_native,
+    }
+}
+
 // TS: placementAmountOf — the native size in the order's own unit, None where it cannot convert
 #[test]
 fn converts_a_placement_amount() {
+    let market = market();
     let order = sized("a", 2.0, 58_000.0);
-    assert_eq!(placement_amount_of(&order, None, 3.0), Some(3.0));
-    assert_eq!(placement_amount_of(&order, Some(0.0), 3.0), None);
-    let converted = placement_amount_of(&order, Some(4.0), 3.0).unwrap();
+    let none = |_: &Order| None;
+    assert_eq!(
+        placement_amount_of(&view_of("bybit", &market, &none), &order, 3.0),
+        Some(3.0)
+    );
+    let zero = |_: &Order| Some(0.0);
+    assert_eq!(
+        placement_amount_of(&view_of("bybit", &market, &zero), &order, 3.0),
+        None
+    );
+    let four = |_: &Order| Some(4.0);
+    let converted = placement_amount_of(&view_of("bybit", &market, &four), &order, 3.0).unwrap();
     assert_eq!(
         converted,
         number_from_string(&js_to_precision(3.0 * 2.0 / 4.0, 12.0).unwrap())
+    );
+    assert_eq!(
+        placement_amount_of(&view_of("bybit", &market, &four), &order, f64::NAN),
+        None
+    );
+}
+
+// TEAL-866: KuCoin Futures rows keep base amounts, but its replacement takes total contracts
+#[test]
+fn a_kucoin_resize_is_total_contracts_with_the_filled_ones() {
+    // XBTUSDTM: 0.001 BTC a contract; a stop of 12 contracts, 2 filled, 10 (0.01 BTC) left
+    let market = Market {
+        contract_size: Some(0.001),
+        ..market()
+    };
+    let order = Order {
+        amount: 0.012,
+        filled: 0.002,
+        ..sized("k", 0.01, 58_000.0)
+    };
+    let ten = |_: &Order| Some(10.0);
+    let view = view_of("kucoin", &market, &ten);
+    // two contracts left is a total of four; the ratio sent 0.002, which KuCoin reads as contracts
+    let total = placement_amount_of(&view, &order, 2.0).unwrap();
+    assert!((total - 4.0).abs() < 1e-9, "{total}");
+    let unfilled = Order {
+        filled: 0.0,
+        ..order.clone()
+    };
+    assert_eq!(placement_amount_of(&view, &unfilled, 2.0), Some(2.0));
+    let unknown = Market {
+        contract_size: None,
+        ..market.clone()
+    };
+    assert_eq!(
+        placement_amount_of(&view_of("kucoin", &unknown, &ten), &order, 2.0),
+        None
     );
 }
 
@@ -1101,10 +1183,111 @@ fn forgets_the_side_triggers_once_flat() {
     *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
         AutoStopOrRefused::None(crate::types::AutoStopNone {
             reason: AutoStopNoneReason::Flat,
+            min_stop_distance_percent: None,
         })
     }));
     world.pass();
     *world.pricing.answer.borrow_mut() = None;
     world.pass();
     assert_eq!(world.amends(), vec![("auto".into(), Some(57_000.0), None)]);
+}
+
+// TEAL-835 (Codex r3 2, #4417): after an unknown placement, TS takes an untagged stop at the sent
+// price as the one it sent and owns it. A maintainer arriving by id never does, so the trader's
+// stop is not moved when the plan moves.
+#[test]
+fn arriving_by_id_never_owns_a_stop_at_the_sent_price() {
+    let moved = |maintainer: MaintainerState| {
+        let mut world = World::new();
+        world.maintainer = maintainer;
+        world.state.mark_auto_stop_ownership_fresh();
+        world.set_orders(Vec::new());
+        world.venue = Box::new(|action, _| match action {
+            Action::PlaceStop { .. } => SendResult::Failed {
+                message: "timed out".into(),
+                may_have_taken_effect: true,
+            },
+            _ => SendResult::Done { ids: Vec::new() },
+        });
+        world.pass();
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+        world.set_orders(vec![full("trader", 58_000.0)]);
+        world.pass();
+        let trader = world.orders[0].clone();
+        let owned = world
+            .state
+            .owns_auto_stop(&trader, &world.orders, ACCOUNT, world.now);
+        world.advance(60_000.0);
+        world.pricing.price.set(58_500.0);
+        world.pass();
+        (owned, placed_ids(&world))
+    };
+    assert_eq!(
+        moved(MaintainerState::default()),
+        (true, vec!["trader".to_owned()]),
+        "control: TS owns it by its price and moves it"
+    );
+    let (owned, amended) = moved(MaintainerState::arriving_by_id());
+    assert!(!owned);
+    assert!(amended.is_empty(), "{amended:?}");
+}
+
+// TS: "protects the side by itself when none comes" (TEAL-939): only its take profit was cancelled,
+// so Bitunix may place the trader's stop again; nothing of ours goes into that gap for 5 s
+#[test]
+fn bitunix_waits_for_the_traders_stop_to_be_put_back() {
+    let mut world = World::new();
+    world.exchange = "bitunix".into();
+    world.set_orders(vec![untagged(stop("77__9__sl", 55_000.0))]);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.set_orders(Vec::new());
+    world.pass();
+    assert!(world.placed().is_empty());
+    assert_eq!(world.recheck(), Some(PUT_BACK_MS));
+    world.advance(4_500.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+}
+
+// TS: "counts from when the old stop is gone, and waits 20 seconds at most" (TEAL-939)
+#[test]
+fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
+    let shared = untagged(stop("77__9__sl", 55_000.0));
+    let leaving = Order {
+        status: OrderStatus::Canceling,
+        ..shared.clone()
+    };
+    let mut world = World::new();
+    world.exchange = "bitunix".into();
+    world.set_orders(vec![shared.clone()]);
+    world.pass();
+    world.set_orders(vec![leaving.clone()]);
+    world.pass();
+    world.advance(8_000.0);
+    world.set_orders(Vec::new());
+    world.pass();
+    world.advance(4_500.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+
+    // still shown as being cancelled: the wait ends 20 s after it started leaving
+    let mut world = World::new();
+    world.exchange = "bitunix".into();
+    world.set_orders(vec![shared]);
+    world.pass();
+    world.set_orders(vec![leaving]);
+    world.pass();
+    world.advance(19_500.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
 }

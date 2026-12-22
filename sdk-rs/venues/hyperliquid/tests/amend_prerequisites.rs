@@ -11,9 +11,8 @@ const OWNER: u32 = 90;
 const ACCOUNT: &str = "0x14791697260e4c9a71f18484c9f997b308e59325";
 const CANCEL_ACK: &str =
     r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
-const PLACE_ACK: &str =
-    r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#;
-
+const RESTING_ACK: &str =
+    r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":12}}]}}}"#;
 fn boot(approved: bool) -> (Engine<Hyperliquid>, SocketId, Vec<HttpRequest>) {
     let mut e = private_engine(
         Options {
@@ -72,6 +71,24 @@ fn boot(approved: bool) -> (Engine<Hyperliquid>, SocketId, Vec<HttpRequest>) {
     (e, socket, held)
 }
 
+/// Makes oid 9 an opening sell limit at 110: the amend to 75 crosses the 100 mid, so it is a
+/// cancel-then-replace, the only amend still gated on the approval (TEAL-950).
+fn make_opening(e: &mut Engine<Hyperliquid>, socket: SocketId) {
+    message(
+        e,
+        socket,
+        1501.,
+        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"110","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit"},"status":"open"}]}"#,
+    );
+    e.drain_actions().for_each(drop);
+    assert_eq!(e.store().order("9").unwrap().kind, OrderType::Limit);
+    assert!(!e.store().order("9").unwrap().reduce_only);
+}
+fn boot_opening(approved: bool) -> (Engine<Hyperliquid>, Vec<HttpRequest>) {
+    let (mut e, socket, held) = boot(approved);
+    make_opening(&mut e, socket);
+    (e, held)
+}
 fn begin_amend(e: &mut Engine<Hyperliquid>) -> Vec<Action> {
     e.handle(
         NOW,
@@ -138,67 +155,139 @@ fn replacement(e: &mut Engine<Hyperliquid>, cancel: &HttpRequest) -> HttpRequest
     writes.into_iter().next().unwrap()
 }
 
-#[test]
-fn unknown_builder_uses_the_fallback_without_waiting_after_cancel() {
-    let (mut e, cancel, held) = cancel_protection(false);
-    assert_eq!(held.len(), 1, "account startup already warms approval");
-    let order = replacement(&mut e, &cancel);
-    assert!(body(&order)["action"].get("builder").is_none());
-    assert_eq!(
-        body(&order)["action"]["orders"][0]["t"]["trigger"]["triggerPx"],
-        "75"
+/// Begins and sizes the amend of an unconfirmed account. Its own approval read goes
+/// out beside the sizing read, and nothing is cancelled while it is out.
+fn amend_parked_on_approval(e: &mut Engine<Hyperliquid>) -> (HttpRequest, Vec<Action>) {
+    let actions = begin_amend(e);
+    let read = |kind_name: &str| {
+        actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if kind(r) == kind_name => Some(r.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{kind_name} read"))
+    };
+    let (sizing, approval) = (read("orderStatus"), read("maxBuilderFee"));
+    answer_order_status(e, &sizing);
+    let parked = prepared_now(e);
+    assert!(
+        !parked
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+        "nothing is cancelled before the approval is confirmed"
     );
-    reply(&mut e, &order, 200, PLACE_ACK);
-    let terminal: Vec<_> = prepared_now(&mut e)
-        .into_iter()
-        .filter(|a| {
-            matches!(
-                a,
-                Action::Notice(Notice::CommandDone { command: OWNER, .. })
-                    | Action::Notice(Notice::CommandFailed { command: OWNER, .. })
-            )
-        })
-        .collect();
-    assert_eq!(terminal.len(), 1);
-    assert!(matches!(
-        terminal[0],
-        Action::Notice(Notice::CommandDone { .. })
-    ));
+    (approval, parked)
+}
+fn owner_failure(actions: &[Action]) -> Option<&safe_cex_engine::VenueError> {
+    actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed {
+            command: OWNER,
+            error,
+        }) => Some(error),
+        _ => None,
+    })
 }
 
+// TEAL-950 replaced `unknown_builder_uses_the_fallback_without_waiting_after_cancel` and
+// `a_late_approval_cannot_change_this_amend_but_stays_cached_for_the_next_order`: every
+// replacement now carries the builder, so the amend confirms the approval before cancelling.
 #[test]
-fn a_late_approval_cannot_change_this_amend_but_stays_cached_for_the_next_order() {
-    let (mut e, cancel, held) = cancel_protection(false);
-    reply(&mut e, &held[0], 200, "30");
-    prepared_now(&mut e);
-    let order = replacement(&mut e, &cancel);
-    assert!(
-        body(&order)["action"].get("builder").is_none(),
-        "no fee may be added after the pre-cancel decision"
-    );
-    reply(&mut e, &order, 200, PLACE_ACK);
-    prepared_now(&mut e);
-    e.handle(
-        NOW + 1000.,
-        Event::Command(Command::PlaceOrders {
-            command: OWNER + 1,
-            orders: vec![
-                serde_json::from_str(
-                    r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
-                )
-                .unwrap(),
-            ],
-        }),
-    );
-    let actions = prepared_now(&mut e);
-    let next = actions
-        .iter()
+fn an_unconfirmed_approval_is_re_read_before_the_cancel_and_the_replacement_carries_the_builder() {
+    let (mut e, held) = boot_opening(false);
+    assert_eq!(held.len(), 1, "account startup already warms approval");
+    let (read, _) = amend_parked_on_approval(&mut e);
+    reply(&mut e, &read, 200, "30");
+    let cancel = prepared_now(&mut e)
+        .into_iter()
         .find_map(|a| match a {
             Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
             _ => None,
         })
-        .expect("future placement uses the cached approval without a lookup");
-    assert_eq!(body(next)["action"]["builder"]["f"], 10);
+        .expect("cancel once approved");
+    assert_eq!(body(&cancel)["action"]["type"], "cancel");
+    let order = replacement(&mut e, &cancel);
+    assert_eq!(body(&order)["action"]["builder"]["f"], 10);
+    assert_eq!(body(&order)["action"]["orders"][0]["p"], "75");
+    assert_eq!(body(&order)["action"]["orders"][0]["r"], false);
+    reply(&mut e, &order, 200, RESTING_ACK);
+    let actions = prepared_now(&mut e);
+    assert!(owner_failure(&actions).is_none(), "{actions:?}");
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Notice(Notice::CommandDone { command: OWNER, .. })
+    )));
+}
+
+#[test]
+fn an_unapproved_account_s_amend_is_refused_before_anything_is_cancelled() {
+    for answer in [Some("0"), None] {
+        let (mut e, _) = boot_opening(false);
+        let (read, parked) = amend_parked_on_approval(&mut e);
+        let actions = match answer {
+            Some(body) => {
+                reply(&mut e, &read, 200, body);
+                prepared_now(&mut e)
+            }
+            // Unanswered: the amend's own five-second bound ends the wait.
+            None => advance_packet_timers(&mut e, parked, NOW + 5000.),
+        };
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+            "{answer:?}: no cancel"
+        );
+        let error = owner_failure(&actions).unwrap_or_else(|| panic!("{answer:?}: {actions:?}"));
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{answer:?}");
+        // The approval wait ends before the amend's own bound, so an unanswered read
+        // still refuses with its own reason rather than as an expired amend.
+        assert!(
+            error
+                .message
+                .contains("builder fee approval is not confirmed"),
+            "{answer:?}: {}",
+            error.message
+        );
+        assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
+    }
+}
+
+#[test]
+fn a_venue_builder_refusal_makes_the_next_cancel_then_replace_re_read_the_approval() {
+    let (mut e, socket, _) = boot(true);
+    make_opening(&mut e, socket);
+    let order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+    )
+    .unwrap();
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![order],
+        }),
+    );
+    let placed = prepared_now(&mut e);
+    let write = advance_packet_timers(&mut e, placed, NOW + 1000.)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+            _ => None,
+        })
+        .expect("the placement");
+    assert_eq!(body(&write)["action"]["builder"]["f"], 10);
+    reply(
+        &mut e,
+        &write,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Builder fee has not been approved."}]}}}"#,
+    );
+    prepared_now(&mut e);
+    // The startup read said approved; the venue's refusal says otherwise, so the amend
+    // asks again before cancelling anything.
+    let (approval, _) = amend_parked_on_approval(&mut e);
+    assert_eq!(kind(&approval), "maxBuilderFee");
 }
 
 #[test]
@@ -215,7 +304,7 @@ fn cached_approval_is_used_without_another_read() {
 
 #[test]
 fn an_unanswered_sizing_read_refuses_before_cancel_within_five_seconds() {
-    let (mut e, _, _) = boot(false);
+    let (mut e, _, _) = boot(true);
     let actions = begin_amend(&mut e);
     let timer = actions
         .iter()
@@ -260,7 +349,7 @@ fn review_3098_sizing_response_after_5s_cannot_beat_the_due_timer() {
     review_sizing_receipt_deadline(5001.0, false);
 }
 fn review_sizing_receipt_deadline(delay: f64, may_cancel: bool) {
-    let (mut e, _, _) = boot(false);
+    let (mut e, _, _) = boot(true);
     let issued = begin_amend(&mut e);
     let read = issued
         .iter()
@@ -296,15 +385,16 @@ fn review_sizing_receipt_deadline(delay: f64, may_cancel: bool) {
 }
 
 #[test]
-fn review_3098_unknown_fee_does_not_wait_for_any_amend_kind_or_partial_fill() {
+// TEAL-950: an approved account now; an unconfirmed one re-reads first
+// (`an_unconfirmed_approval_is_re_read_before_the_cancel_and_the_replacement_carries_the_builder`).
+fn review_3098_approved_fee_does_not_wait_for_any_amend_kind_or_partial_fill() {
     // A limit moved to where it may execute (below the 100 mid) keeps cancel-then-replace.
     for (kind, old_price, new_price, native) in [
         (OrderType::Limit, 110., 95., "Limit"),
         (OrderType::StopLoss, 80., 75., "Stop Market"),
         (OrderType::TakeProfit, 120., 125., "Take Profit Market"),
     ] {
-        let (mut e, socket, held) = boot(false);
-        assert_eq!(held.len(), 1);
+        let (mut e, socket, _) = boot(true);
         message(
             &mut e,
             socket,
@@ -344,7 +434,7 @@ fn review_3098_unknown_fee_does_not_wait_for_any_amend_kind_or_partial_fill() {
             .expect("cancel after sizing");
         assert_eq!(body(&cancel)["action"]["type"], "cancel");
         let order = replacement(&mut e, &cancel);
-        assert!(body(&order)["action"].get("builder").is_none(), "{kind:?}");
+        assert_eq!(body(&order)["action"]["builder"]["f"], 10, "{kind:?}");
         assert_eq!(body(&order)["action"]["orders"][0]["s"], "1", "{kind:?}");
     }
 }
@@ -361,7 +451,7 @@ fn sizing_response_at_the_exclusive_deadline_keeps_the_protection() {
 fn a_cancel_prepared_before_the_deadline_cannot_claim_after_it() {
     use safe_cex_engine::request_context::{HttpAction, Prepared};
     for claim_at in [NOW + 5000., NOW + 5001.] {
-        let (mut e, _, _) = boot(false);
+        let (mut e, _, _) = boot(true);
         let issued = begin_amend(&mut e);
         let read = issued
             .iter()
@@ -420,7 +510,7 @@ fn a_cancel_prepared_before_the_deadline_cannot_claim_after_it() {
 
 #[test]
 fn a_cancel_released_in_time_still_replaces_after_the_pre_cancel_deadline() {
-    let (mut e, cancel, _) = cancel_protection(false);
+    let (mut e, cancel, _) = cancel_protection(true);
     e.handle(
         NOW + 5001.,
         Event::HttpResponse {
@@ -454,7 +544,7 @@ fn review_sizing_owner(use_current: bool) {
     review_sizing_owner_response(use_current, 200);
 }
 fn review_sizing_owner_response(use_current: bool, status: u16) {
-    let (mut e, socket, _) = boot(false);
+    let (mut e, socket, _) = boot(true);
     let actions = begin_amend(&mut e);
     let old = actions
         .iter()
@@ -536,7 +626,7 @@ fn review_sizing_owner_response(use_current: bool, status: u16) {
 
 #[test]
 fn a_retired_sizing_reply_after_timeout_alone_does_not_change_the_order() {
-    let (mut e, _, _) = boot(false);
+    let (mut e, _, _) = boot(true);
     let actions = begin_amend(&mut e);
     let old = actions
         .iter()
@@ -571,7 +661,7 @@ fn a_retired_sizing_reply_after_timeout_alone_does_not_change_the_order() {
 
 /// The amend pre-read's answer, and the failure it settles the amend with.
 fn sizing_read_refusal(body: &str) -> safe_cex_engine::VenueError {
-    let (mut e, _, _) = boot(false);
+    let (mut e, _, _) = boot(true);
     let actions = begin_amend(&mut e);
     let read = actions
         .iter()
@@ -663,4 +753,112 @@ fn sizing_prerequisite_uses_write_reserve() {
         }
     }
     assert_eq!(reads, 1);
+}
+
+/// TEAL-950 decision: a trader is never refused for reducing risk. Without a confirmed
+/// approval, a stop or take profit moves with no approval read and no builder.
+#[test]
+fn an_unconfirmed_account_moves_its_protection_without_the_builder() {
+    for approval in [None, Some("0")] {
+        let (mut e, _, held) = boot(false);
+        if let Some(answer) = approval {
+            reply(&mut e, &held[0], 200, answer);
+            e.drain_actions().for_each(drop);
+        }
+        let actions = begin_amend(&mut e);
+        let reads: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Http(r) => Some(kind(r)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads, ["orderStatus"], "{approval:?}: no approval read");
+        let sizing = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) => Some(r.clone()),
+                _ => None,
+            })
+            .unwrap();
+        answer_order_status(&mut e, &sizing);
+        let cancel = prepared_now(&mut e)
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                _ => None,
+            })
+            .expect("cancel at once");
+        let order = replacement(&mut e, &cancel);
+        assert!(
+            body(&order)["action"].get("builder").is_none(),
+            "{approval:?}: {}",
+            body(&order)
+        );
+        assert_eq!(body(&order)["action"]["orders"][0]["r"], true);
+    }
+}
+
+/// TEAL-950 decision: placements that only reduce or protect carry the builder only with a
+/// confirmed approval; one that opens a position always carries it.
+#[test]
+fn only_an_opening_placement_needs_the_approval() {
+    for approved in [false, true] {
+        let (mut e, _, _) = boot(approved);
+        let orders: Vec<safe_cex_engine::model::PlaceOrderOpts> = serde_json::from_str(
+            r#"[{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1},
+                {"symbol":"BTC-PERP","type":"limit","side":"sell","price":130,"amount":1,"reduceOnly":true}]"#,
+        )
+        .unwrap();
+        e.handle(
+            NOW,
+            Event::Command(Command::PlaceOrders { command: 7, orders }),
+        );
+        let mut writes = Vec::new();
+        let mut actions = prepared_now(&mut e);
+        for step in 1..=4 {
+            let sent: Vec<_> =
+                advance_packet_timers(&mut e, actions, NOW + 1000. * f64::from(step))
+                    .into_iter()
+                    .filter_map(|a| match a {
+                        Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                        _ => None,
+                    })
+                    .collect();
+            for write in &sent {
+                let rows = body(write)["action"]["orders"].as_array().unwrap().len();
+                let statuses = vec![r#"{"resting":{"oid":12}}"#; rows].join(",");
+                writes.push(body(write));
+                reply(
+                    &mut e,
+                    write,
+                    200,
+                    &format!(
+                        r#"{{"status":"ok","response":{{"type":"order","data":{{"statuses":[{statuses}]}}}}}}"#
+                    ),
+                );
+            }
+            actions = prepared_now(&mut e);
+        }
+        let builders: Vec<_> = writes
+            .iter()
+            .flat_map(|w| {
+                let action = &w["action"];
+                action["orders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|o| (o["r"].as_bool().unwrap(), action.get("builder").is_some()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            builders.contains(&(false, true)),
+            "{approved}: {builders:?}"
+        );
+        assert!(
+            builders.contains(&(true, approved)),
+            "{approved}: {builders:?}"
+        );
+    }
 }

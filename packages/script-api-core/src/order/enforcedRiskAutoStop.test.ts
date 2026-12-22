@@ -18,7 +18,7 @@ import {
   autoStopUnavailableMessage,
   autoStopVenueSupport,
 } from './enforcedRiskAutoStopVenues';
-import { frozenMaxLossFor } from './enforcedRiskSettings';
+import { frozenMaxLossFor, resolveEnforcedRiskAccount, withEnforcedRiskDefaults } from './enforcedRiskSettings';
 
 /**
  * Auto stop loss (TEAL-517). The oracle never uses `autoStopPrice`'s own world: it builds the book a venue would hold
@@ -113,12 +113,8 @@ describe('autoStopOpening', () => {
       expect(result.sentSize).toBeGreaterThan(0);
       expect(result.sentSize).toBeLessThan(1_000);
       expect(lotsOf(book, result.sentSize) * (book.lotStep ?? 1)).toBeCloseTo(result.sentSize, 12);
-      // it fits, priced by autoStopPrice itself, and one more lot does not
-      expect(autoStopPrice(book, side, { candidateLegs: result.legs })).toEqual({
-        kind: 'price',
-        price: result.price,
-        clampedByLiquidation: result.clampedByLiquidation,
-      });
+      expect(result.price).toBe(side === Long ? 59_700 : 60_300);
+      expect(result.minStopDistancePct).toBe(0.5);
       const more = [{ ...legs[0], nativeSize: result.sentSize + (book.lotStep ?? 1) }];
       expect(autoStopPrice(book, side, { candidateLegs: more })).toEqual({ kind: 'none', reason: 'noFit' });
       expect(withinAt(book, side, result.price, result.legs)).toBe(true);
@@ -179,7 +175,7 @@ describe('autoStopOpening', () => {
     if (lossAtNearest === undefined) throw new Error('fixture needs a readable budget');
     const tight = { ...full, frozenMaxLoss: { long: lossAtNearest } };
     expect(autoStopPrice(tight, Long).kind).toBe('price');
-    expect(autoStopOpening(tight, Long, fullLegs)).toEqual({ kind: 'none', reason: 'noFit' });
+    expect(autoStopOpening(tight, Long, fullLegs)).toEqual({ kind: 'refused', reason: 'overRisked', price: 59_700 });
     expect(autoStopOpening(enforcedRiskBook({ positionsLoaded: false }), Long, legs)).toEqual({
       kind: 'none',
       reason: 'unknown',
@@ -787,4 +783,204 @@ describe('autoStopPrice tells a trade past its max loss from an order too big', 
       reason: 'unknown',
     });
   });
+});
+
+it.each([
+  { configured: undefined, price: 99.5, percent: 0.5 },
+  { configured: 2, price: 98, percent: 2 },
+])('caps a long add at the $percent% minimum stop distance', ({ configured, price, percent }) => {
+  const book = enforcedRiskBook(kept(Long, 1, 100));
+  const settings = withEnforcedRiskDefaults({
+    enabled: true,
+    autoStopLoss: true,
+    maxLoss: { kind: 'amount', value: 10 },
+    bufferBps: 0,
+    ...(configured !== undefined ? { minStopDistancePct: configured } : {}),
+  });
+  const result = autoStopOpening(
+    { ...book, referencePrice: 100, policy: resolveEnforcedRiskAccount(settings, 'main') },
+    Long,
+    [{ price: 100, nativeSize: 20, marketFilled: true }],
+  );
+  expect(result).toMatchObject({ kind: 'price', price, minStopDistancePct: percent });
+  if (result.kind !== 'price') throw new Error('expected a capped add');
+  expect(result.sentSize).toBeGreaterThan(0);
+  expect(result.sentSize).toBeLessThan(result.requestedSize);
+});
+
+it.each([
+  [Long, 99.5],
+  [Short, 100.5],
+] as const)('defaults a direct %s policy to a 0.5%% floor', (side, price) => {
+  const book = enforcedRiskBook({
+    ...kept(side, 1, 100),
+    referencePrice: 100,
+    maxLoss: { kind: 'amount', value: 10 },
+    bufferBps: 0,
+  });
+  expect(autoStopOpening(book, side, [{ price: 100, nativeSize: 20, marketFilled: true }])).toMatchObject({
+    kind: 'price',
+    price,
+    minStopDistancePct: 0.5,
+  });
+});
+
+it('omits the floor notice when the entry already requires the same stop tick', () => {
+  const book = enforcedRiskBook({
+    ...kept(Long, 1, 100),
+    referencePrice: 100,
+    maxLoss: { kind: 'amount', value: 10 },
+    bufferBps: 0,
+  });
+  const legs = [{ price: 99.6, nativeSize: 100, marketFilled: false }];
+  const result = autoStopOpening(book, Long, legs);
+  expect(result).toMatchObject({ kind: 'price', price: 99.5 });
+  expect(result).toEqual(
+    autoStopOpening(
+      {
+        ...book,
+        policy: { kind: 'enforced', maxLoss: { kind: 'amount', value: 10 }, bufferBps: 0, minStopDistancePct: 0.3 },
+      },
+      Long,
+      legs,
+    ),
+  );
+});
+
+it.each([
+  { maxLoss: 2.02, requestedSize: 100, unrestrictedSize: 1, attributedFloor: undefined },
+  { maxLoss: 2.02, requestedSize: 1.5, unrestrictedSize: 1.5, attributedFloor: undefined },
+  { maxLoss: 2.6, requestedSize: 100, unrestrictedSize: 2, attributedFloor: 0.5 },
+])(
+  'attributes the floor cap only when more lots fit without it at max loss $maxLoss and size $requestedSize',
+  ({ maxLoss, requestedSize, unrestrictedSize, attributedFloor }) => {
+    const book = enforcedRiskBook({
+      ...kept(Long, 1, 100),
+      referencePrice: 100,
+      maxLoss: { kind: 'amount', value: maxLoss },
+      bufferBps: 0,
+    });
+    const zeroFeeBook = { ...book, lotStep: 1, ctx: { ...book.ctx, market: { ...book.ctx.market, takerFee: 0 } } };
+    const legs = [{ price: 101, nativeSize: requestedSize, marketFilled: true }];
+    const result = autoStopOpening(zeroFeeBook, Long, legs);
+    expect(result).toMatchObject({ kind: 'price', sentSize: 1, price: 99.5 });
+    if (result.kind !== 'price') throw new Error('expected a sized add');
+    expect(result.minStopDistancePct).toBe(attributedFloor);
+    const legacy = autoStopOpening(
+      {
+        ...zeroFeeBook,
+        policy: {
+          kind: 'enforced',
+          maxLoss: { kind: 'amount', value: maxLoss },
+          bufferBps: 0,
+          minStopDistancePct: 1e-12,
+        },
+      },
+      Long,
+      legs,
+    );
+    expect(legacy).toMatchObject({ kind: 'price', sentSize: unrestrictedSize });
+  },
+);
+
+it.each([
+  { maxLoss: 1.9, floor: 1e-12, expected: { kind: 'price', sentSize: 1 } },
+  { maxLoss: 1.9, floor: undefined, expected: { kind: 'none', reason: 'noFit', minStopDistancePct: 0.5 } },
+  // at a 2% floor the position alone loses 2: the gate refuses there, and the host decides it on the real book
+  { maxLoss: 1.9, floor: 2, expected: { kind: 'refused', price: 98, reason: 'overRisked', minStopDistancePct: 2 } },
+  // no lot fits without the floor either, so the refusal is the max loss's, not the floor's
+  { maxLoss: 1, floor: undefined, expected: { kind: 'none', reason: 'noFit' } },
+  { maxLoss: 0.45, floor: undefined, expected: { kind: 'refused', price: 99.5, reason: 'overRisked' } },
+])(
+  'names the floor on a no-fit only when it alone kept every lot out ($maxLoss, $floor)',
+  ({ maxLoss, floor, expected }) => {
+    // TEAL-844: long 1 @ 100, an add at 101; at the 0.5% floor one lot loses 0.5 + 1.5 = 2, closer it loses less
+    const book = enforcedRiskBook({
+      ...kept(Long, 1, 100),
+      referencePrice: 100,
+      maxLoss: { kind: 'amount', value: maxLoss },
+      bufferBps: 0,
+    });
+    if (book.policy.kind !== 'enforced') throw new Error('expected an enforced policy');
+    const zeroFeeBook = {
+      ...book,
+      lotStep: 1,
+      policy: { ...book.policy, ...(floor !== undefined && { minStopDistancePct: floor }) },
+      ctx: { ...book.ctx, market: { ...book.ctx.market, takerFee: 0 } },
+    };
+    const legs = [{ price: 101, nativeSize: 100, marketFilled: true }];
+    const result = autoStopOpening(zeroFeeBook, Long, legs);
+    expect(result).toMatchObject(expected);
+    if (!('minStopDistancePct' in expected)) expect(result).not.toHaveProperty('minStopDistancePct');
+    // only the opening names the floor: where it sizes nothing, autoStopPrice answers the same kind without it
+    const priced = autoStopPrice(zeroFeeBook, Long, { candidateLegs: legs });
+    if (result.kind !== 'price') expect(priced.kind).toBe(result.kind);
+    expect(priced).not.toHaveProperty('minStopDistancePct');
+  },
+);
+
+// Codex review of #4414 (CX-F3): a search cut short by its probe cap does not blame the floor while one lot fits
+it('does not name the floor when the probe cap ends a search that one lot would pass', () => {
+  const book = enforcedRiskBook({
+    ...kept(Long, 1, 100),
+    referencePrice: 100,
+    maxLoss: { kind: 'amount', value: 2.02 },
+    bufferBps: 0,
+  });
+  const zeroFeeBook = { ...book, lotStep: 1, ctx: { ...book.ctx, market: { ...book.ctx.market, takerFee: 0 } } };
+  expect(autoStopOpening(zeroFeeBook, Long, [{ price: 101, nativeSize: 1, marketFilled: true }]).kind).toBe('price');
+  const result = autoStopOpening(zeroFeeBook, Long, [{ price: 101, nativeSize: 2 ** 33, marketFilled: true }]);
+  expect(result).toEqual({ kind: 'none', reason: 'noFit' });
+});
+
+// Codex review of #4414 (CX-F2): a binding floor that rounds to no price still names itself
+it('names a floor that rounds to no price', () => {
+  const market = { ...enforcedRiskBook().ctx.market, precision: { amount: 1, price: 1 }, takerFee: 0 };
+  const book = enforcedRiskBook({
+    ...kept(Long, 1, 3),
+    market,
+    referencePrice: 3,
+    bufferBps: 0,
+    maxLoss: { kind: 'amount', value: 2.5 },
+  });
+  if (book.policy.kind !== 'enforced') throw new Error('expected an enforced policy');
+  const floored = { ...book, lotStep: 1, policy: { ...book.policy, minStopDistancePct: 74 } };
+  expect(autoStopOpening(floored, Long, [{ price: 3, nativeSize: 1, marketFilled: true }])).toEqual({
+    kind: 'none',
+    reason: 'noFit',
+    minStopDistancePct: 74,
+  });
+  // review of #4414 at 7480589: with no tick to stand at, an order that closes part first is never refused at price 0
+  expect(
+    autoStopOpening(floored, Long, [{ price: 3, nativeSize: 3, marketFilled: true }], {
+      candidate: { side: OrderSide.Sell },
+    }),
+  ).toEqual({ kind: 'none', reason: 'noFit' });
+});
+
+it.each([
+  { side: Long, price: 2.189, floor: undefined },
+  { side: Short, price: 2.211, floor: undefined },
+  { side: Long, price: 2.189, floor: 0.5 },
+  { side: Short, price: 2.211, floor: 0.5 },
+])('keeps an exact $side floor on its price tick ($floor)', ({ side, price, floor }) => {
+  const market = {
+    ...enforcedRiskBook().ctx.market,
+    precision: { amount: 1, price: 0.001 },
+    takerFee: 0,
+  };
+  const book = enforcedRiskBook({
+    ...kept(side, 1, 2.2),
+    market,
+    referencePrice: 2.2,
+    bufferBps: 0,
+    maxLoss: { kind: 'amount', value: 0.023 },
+  });
+  if (book.policy.kind !== 'enforced') throw new Error('expected an enforced policy');
+  const legs = [{ price: 2.2, nativeSize: 1, marketFilled: true }];
+  const onTick = { ...book, policy: { ...book.policy, minStopDistancePct: floor } };
+  expect(autoStopOpening(onTick, side, legs)).toMatchObject({ kind: 'price', sentSize: 1, price });
+
+  const betweenTicks = { ...book, policy: { ...book.policy, minStopDistancePct: 0.50001 } };
+  expect(autoStopOpening(betweenTicks, side, legs)).toMatchObject({ kind: 'none', reason: 'noFit' });
 });

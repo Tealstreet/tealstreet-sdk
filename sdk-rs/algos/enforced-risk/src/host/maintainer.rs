@@ -14,8 +14,9 @@ use super::messages;
 use super::messages::{Param, RuntimeMessage};
 use super::opening::AutoStopRefusalReason;
 use super::state::{
-    AutoStopState, AutoStopTradeState, HostPosition, is_full_stop, is_loss_stop_for,
-    keeps_full_stop_on, stop_trigger_of,
+    AutoStopState, AutoStopTradeState, HostPosition, is_full_slot_stop, is_full_stop,
+    is_loss_stop_for, keeps_full_stop_on, shares_order_with_take_profit, stop_guards_side,
+    stop_trigger_of,
 };
 use crate::attached_legs::is_working_opening_row;
 use crate::currency::{native_position_size, risk_currency_of};
@@ -42,6 +43,11 @@ pub const FIRST_STOP_MAX_BACKOFF_MS: f64 = 180_000.0;
 pub const CONSOLIDATE_RETRY_MS: f64 = 10_000.0;
 /// TS: CONSOLIDATE_SETTLE_MS.
 pub const CONSOLIDATE_SETTLE_MS: f64 = 3_000.0;
+/// TS: PUT_BACK_MS. How long a side waits, once its stop is gone, for the venue's engine to place
+/// it again.
+pub const PUT_BACK_MS: f64 = 5_000.0;
+/// TS: PUT_BACK_LIMIT_MS. The whole wait, with the time that stop still shows as being cancelled.
+pub const PUT_BACK_LIMIT_MS: f64 = 20_000.0;
 
 /// The account's store as the pass reads it (`exchange.store`), one snapshot per call.
 #[derive(Clone, Copy)]
@@ -232,6 +238,14 @@ struct OwnWrite {
     until: f64,
 }
 
+/// TS: a `sharedStops` entry. Since when no stop works in the side's slot, and since when none
+/// shows there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SharedStop {
+    leaving_at: Option<f64>,
+    gone_at: Option<f64>,
+}
+
 /// The maintainer's page memory, keyed as TS keys it: venue key `k`
 /// (`owner\0account\0symbol\0side`) or memory key `m` (`lifetime\0k`).
 #[derive(Clone, Debug, Default)]
@@ -254,7 +268,12 @@ pub struct MaintainerState {
     consolidate_seen: BTreeMap<String, (String, f64)>,
     near_liquidation_noticed: BTreeSet<String>,
     warned: BTreeMap<String, String>,
+    /// Sides whose stop last shared its order with a take profit (Bitunix, TEAL-939).
+    shared_stops: BTreeMap<String, SharedStop>,
     events: Vec<Event>,
+    /// A sent stop arrives only by an id its answer returned, never by its price: see
+    /// [`MaintainerState::arriving_by_id`].
+    arrivals_by_id: bool,
 }
 
 fn entry_side(side: PositionSide) -> OrderSide {
@@ -293,6 +312,16 @@ pub fn loosens(side: PositionSide, at: Option<f64>, price: f64) -> bool {
         PositionSide::Long => price < at,
         PositionSide::Short => price > at,
     })
+}
+
+/// A nearby stop that already protects more than the target can stay in place.
+const ADOPT_STANDING_STOP_BPS: f64 = 5.0;
+
+fn keeps_standing_stop(side: PositionSide, at: Option<f64>, price: f64) -> bool {
+    loosens(side, at, price)
+        && at.is_some_and(|at| {
+            (at - price).abs() <= price.abs() * ADOPT_STANDING_STOP_BPS / 10_000.0 + 1e-12
+        })
 }
 
 fn is_working(order: &Order) -> bool {
@@ -434,8 +463,26 @@ pub fn plan_side(
         .collect();
     state.keep_own_auto_stops_recorded(account, &stops, now);
     let whole = state.whole_stop_of(account, &working, symbol, side, now);
-    let mut options =
-        state.auto_stop_options_of(account, orders, view.positions, symbol, side, now);
+    if trade == Some(AutoStopTradeState::Open) {
+        state.keep_own_slot_trigger_recorded(
+            account,
+            view.exchange_name,
+            orders,
+            symbol,
+            side,
+            whole.as_deref(),
+            now,
+        );
+    }
+    // TS passes `book.positions`, this symbol's rows: another symbol's liquidation price must
+    // never bound this stop
+    let positions: Vec<HostPosition> = view
+        .positions
+        .iter()
+        .filter(|row| row.position.symbol == symbol)
+        .cloned()
+        .collect();
+    let mut options = state.auto_stop_options_of(account, orders, &positions, symbol, side, now);
     options.stop_order_id = whole.as_ref().map(|o| o.id.clone());
     let priced = state.core_book_of(&book, account, symbol, side, None, now);
     let result = match candidate_legs {
@@ -585,7 +632,7 @@ impl MaintainerState {
                 continue;
             };
             seen.insert(stop.id.clone(), trigger);
-            if stop.parent_id.is_some() {
+            if stop.is_attached() {
                 attached.insert(stop.id.clone());
             }
             let was = before.and_then(|before| before.get(&stop.id)).copied();
@@ -667,6 +714,17 @@ impl MaintainerState {
         self.whole_pending_until.get(k).copied().unwrap_or(0.0) > now
     }
 
+    /// A host that may share a side with a trader who places stops of their own (the DELEGATED
+    /// resident): a stop the store shows at the sent price is not taken as the one it sent. TS
+    /// adopts it by price; here a sent stop arrives only by an id its answer returned, so a
+    /// trader's stop at that price is never owned and moved.
+    pub fn arriving_by_id() -> Self {
+        MaintainerState {
+            arrivals_by_id: true,
+            ..MaintainerState::default()
+        }
+    }
+
     /// TS: settleFrameWaits. Drops the waits the store already answers; true while a side stop is
     /// still on its way to a frame.
     #[allow(clippy::too_many_arguments)]
@@ -683,14 +741,33 @@ impl MaintainerState {
         now: f64,
     ) -> bool {
         let in_store: BTreeSet<&str> = view.orders.iter().map(|o| o.id.as_str()).collect();
+        let mut own_shown = false;
         if let Some(awaiting) = self.awaiting_frame.get_mut(k) {
-            awaiting.retain(|id| !in_store.contains(id.as_str()));
+            awaiting.retain(|id| {
+                let shown = in_store.contains(id.as_str());
+                own_shown |= shown;
+                !shown
+            });
+        }
+        if self.arrivals_by_id {
+            // its ids were remembered as own when its answer returned them
+            if own_shown
+                && self.stop_awaiting_frame.remove(k).is_some()
+                && !has_side_entry(self.uncertain_replacement.keys(), k)
+                && let Some(awaiting) = self.awaiting_frame.get_mut(k)
+            {
+                awaiting.remove("?");
+            }
+            if !self.whole_pending(k, now) {
+                self.stop_awaiting_frame.remove(k);
+            }
+            return self.stop_awaiting_frame.contains_key(k);
         }
         let arrived = self.stop_awaiting_frame.get(k).and_then(|sent| {
             view.orders
                 .iter()
                 .find(|o| {
-                    o.parent_id.is_none()
+                    !o.is_attached()
                         && is_loss_stop_for(o, symbol, side)
                         && is_working(o)
                         && same_price(stop_trigger_of(o), sent.price, market)
@@ -756,7 +833,7 @@ impl MaintainerState {
             .iter()
             .filter(|o| {
                 o.id != kept.id
-                    && o.parent_id.is_none()
+                    && !o.is_attached()
                     && is_working(o)
                     && stop_trigger_of(o).is_some_and(|trigger| nearer_goes || !nearer(trigger))
                     && !self.consolidate_cancelled.contains(&side_entry(k, &o.id))
@@ -857,6 +934,108 @@ impl MaintainerState {
         symbols
     }
 
+    /// TS: noteSharedStops. Keeps `shared_stops` (Bitunix only) from the list as it is now, on
+    /// `owner`'s keys. Passes call it; a host also calls it on every orders change, maintaining or
+    /// not, as the web does on every frame: a side handed over mid-put-back must still wait.
+    pub fn note_shared_stops(
+        &mut self,
+        owner: &str,
+        account: &str,
+        view: &StoreView<'_>,
+        now: f64,
+    ) {
+        if !view.orders_loaded {
+            return;
+        }
+        let key = |symbol: &str, side: PositionSide| {
+            let side = match side {
+                PositionSide::Long => "long",
+                PositionSide::Short => "short",
+            };
+            format!("{owner}\u{0}{account}\u{0}{symbol}\u{0}{side}")
+        };
+        for o in view.orders {
+            if is_working(o) && shares_order_with_take_profit(o, view.exchange_name) {
+                self.shared_stops
+                    .insert(key(&o.symbol, stop_guards_side(o)), SharedStop::default());
+            }
+        }
+        let mut forgotten = Vec::new();
+        for (k, shared) in &mut self.shared_stops {
+            let parts: Vec<&str> = k.split('\u{0}').collect();
+            let (Some(&symbol), Some(&side)) = (parts.get(2), parts.get(3)) else {
+                continue;
+            };
+            let side = if side == "short" {
+                PositionSide::Short
+            } else {
+                PositionSide::Long
+            };
+            if parts.get(1) != Some(&account) || key(symbol, side) != *k {
+                continue;
+            }
+            if side_open(view, symbol, side) == Some(false) {
+                forgotten.push(k.clone());
+                continue;
+            }
+            let slot: Vec<&Rc<Order>> = view
+                .orders
+                .iter()
+                .filter(|o| {
+                    o.status != OrderStatus::Canceled
+                        && o.status != OrderStatus::Closed
+                        && is_loss_stop_for(o, symbol, side)
+                        && is_full_slot_stop(o, view.exchange_name)
+                })
+                .collect();
+            let working: Vec<&&Rc<Order>> = slot.iter().filter(|o| is_working(o)).collect();
+            if !working.is_empty() {
+                if !working
+                    .iter()
+                    .any(|o| shares_order_with_take_profit(o, view.exchange_name))
+                {
+                    forgotten.push(k.clone());
+                }
+                continue;
+            }
+            shared.leaving_at.get_or_insert(now);
+            if slot.is_empty() {
+                shared.gone_at.get_or_insert(now);
+            }
+        }
+        for k in forgotten {
+            self.shared_stops.remove(&k);
+        }
+    }
+
+    /// TS: stopPutBackLeft. Ms left in which the side's stop may come back, after only its take
+    /// profit was cancelled. One of ours sent into that gap would take the one slot, or be
+    /// replaced in it. Bounded: cancelling both leaves the same empty side.
+    fn stop_put_back_left(
+        &mut self,
+        k: &str,
+        account: &str,
+        view: &StoreView<'_>,
+        now: f64,
+    ) -> f64 {
+        let owner = k.split('\u{0}').next().unwrap_or_default();
+        self.note_shared_stops(owner, account, view, now);
+        let Some(SharedStop {
+            leaving_at: Some(leaving_at),
+            gone_at,
+        }) = self.shared_stops.get(k).copied()
+        else {
+            return 0.0;
+        };
+        math_max(
+            0.0,
+            math_min(
+                gone_at.unwrap_or(now) + PUT_BACK_MS,
+                leaving_at + PUT_BACK_LIMIT_MS,
+            ) - now,
+        )
+    }
+
     /// TS: forgetAutoStopState with a user change: what `m` told the user goes with its lifetime.
     pub fn forget_memory(&mut self, m: &str) {
         self.first_stop_refusals.remove(m);
@@ -912,15 +1091,32 @@ pub fn side_ownership_pending(
     wait
 }
 
+/// TS: kucoinFilledContracts. Converted as KuCoin's own replacement converts them.
+fn kucoin_filled_contracts(view: &StoreView<'_>, order: &Order) -> Option<f64> {
+    if order.filled == 0.0 {
+        return Some(0.0);
+    }
+    let multiplier = view.market?.contract_size?;
+    if !multiplier.is_finite() || multiplier <= 0.0 {
+        return None;
+    }
+    let filled = order.filled / multiplier;
+    (filled.is_finite() && filled >= 0.0).then_some(filled)
+}
+
 /// TS: placementAmountOf. `nativeSize` in the order's own amount unit.
 // ports JS `!(a > b)`, which NaN satisfies
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
-pub fn placement_amount_of(
-    order: &Order,
-    remaining_native: Option<f64>,
-    native_size: f64,
-) -> Option<f64> {
-    let current_native = remaining_native.unwrap_or(order.remaining);
+pub fn placement_amount_of(view: &StoreView<'_>, order: &Order, native_size: f64) -> Option<f64> {
+    if !native_size.is_finite() || native_size < 0.0 {
+        return None;
+    }
+    if view.exchange_name == "kucoin" {
+        // KuCoin Futures stores base amounts but its replacement takes a total in contracts (TEAL-866).
+        let total = native_size + kucoin_filled_contracts(view, order)?;
+        return total.is_finite().then_some(total);
+    }
+    let current_native = (view.remaining_native)(order).unwrap_or(order.remaining);
     if !(current_native > 0.0) || !(order.remaining > 0.0) {
         return None;
     }
@@ -1103,6 +1299,9 @@ impl SidePass {
             ctx.state
                 .forget_auto_stop_exclusion(&account, &symbol, side);
         }
+        let owner = k.split('\u{0}').next().unwrap_or_default();
+        ctx.maintainer
+            .note_shared_stops(owner, &account, &view, now);
         let plan = plan_side(
             ctx.pricing,
             ctx.state,
@@ -1573,7 +1772,7 @@ impl SidePass {
             && keeps_full_stop_on(ctx.view.exchange_name);
         if full_kept
             && plan.whole.as_ref().is_some_and(|whole| whole.id != stop.id)
-            && stop.parent_id.is_none()
+            && !stop.is_attached()
             && !is_full_stop(&stop)
         {
             return Ok(None);
@@ -1597,7 +1796,13 @@ impl SidePass {
             return self.replace(ctx, stop, price, &plan, None, After::Stop(index + 1));
         }
         let at = stop_trigger_of(&stop);
-        if same_price(at, price, &plan.market) {
+        let clamped = matches!(&plan.result, AutoStopOrRefused::Price(at)
+            if at.clamped_by_liquidation || at.clamped_by_venue_band);
+        if same_price(at, price, &plan.market)
+            || (self.candidate_legs.is_none()
+                && !clamped
+                && keeps_standing_stop(self.side, at, price))
+        {
             return Ok(None);
         }
         let hold_left = ctx.maintainer.tighten_seen_hold_left(&k, now);
@@ -1615,7 +1820,7 @@ impl SidePass {
             return Ok(None);
         }
         if places_before_cancel(ctx.view.exchange_name) {
-            if stop.parent_id.is_some() {
+            if stop.is_attached() {
                 return Err(PassError::Move(
                     messages::auto_attached_move_unsupported().into(),
                 ));
@@ -1672,7 +1877,7 @@ impl SidePass {
                 .stops
                 .iter()
                 .find(|o| {
-                    o.parent_id.is_none()
+                    !o.is_attached()
                         && !uncertain.before.contains(&o.id)
                         && !own.is_some_and(|own| own.contains(&o.id))
                         && !self.claimed.contains(&o.id)
@@ -1717,7 +1922,7 @@ impl SidePass {
             let before: BTreeSet<String> = view
                 .orders
                 .iter()
-                .filter(|o| o.parent_id.is_none())
+                .filter(|o| !o.is_attached())
                 .map(|o| o.id.clone())
                 .collect();
             ctx.maintainer.note_own_write(&k, price, ctx.now);
@@ -1866,9 +2071,7 @@ impl SidePass {
         if sized > 0.0 && !is_full_stop(&kept) {
             let current = view.remaining_of(&kept);
             if (current - sized).abs() > 1e-12 {
-                let Some(amount) =
-                    placement_amount_of(&kept, (view.remaining_native)(&kept), sized)
-                else {
+                let Some(amount) = placement_amount_of(&view, &kept, sized) else {
                     return Err(PassError::Move(messages::auto_size_conversion().into()));
                 };
                 if places_before_cancel(view.exchange_name) {
@@ -1950,6 +2153,12 @@ impl SidePass {
         {
             return self.done(ctx);
         }
+        // after the waits above: a recheck replaces any earlier one of the side, and this one would end theirs
+        let put_back_left = ctx.maintainer.stop_put_back_left(&k, &account, &view, now);
+        if put_back_left > 0.0 {
+            ctx.maintainer.recheck_after(&k, put_back_left);
+            return self.done(ctx);
+        }
         // a stop another session may have placed and not yet recorded: none is placed beside it
         if let Some(wait) = side_ownership_pending(ctx.state, &account, &view, &symbol, side, now) {
             ctx.maintainer.recheck_after(&k, wait);
@@ -1986,7 +2195,7 @@ impl SidePass {
         let before: BTreeSet<String> = view
             .orders
             .iter()
-            .filter(|o| o.parent_id.is_none())
+            .filter(|o| !o.is_attached())
             .map(|o| o.id.clone())
             .collect();
         ctx.maintainer.note_own_write(&k, price, now);
@@ -2064,11 +2273,7 @@ impl SidePass {
         if ctx.maintainer.near_liquidation_noticed.contains(&self.m) {
             return;
         }
-        let standalone: Vec<&Rc<Order>> = plan
-            .stops
-            .iter()
-            .filter(|o| o.parent_id.is_none())
-            .collect();
+        let standalone: Vec<&Rc<Order>> = plan.stops.iter().filter(|o| !o.is_attached()).collect();
         if standalone.is_empty()
             || !standalone
                 .iter()

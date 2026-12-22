@@ -24,6 +24,8 @@ safe-cex-engine.workspace = true
 # default features would unify serde_json arbitrary_precision into the venue wasm
 safe-cex-num = { workspace = true, default-features = false }
 serde.workspace = true
+# exchange metadata: which trigger sources a venue offers (TEAL-755)
+safe-cex-types = { workspace = true, default-features = false }
 serde_json.workspace = true
 
 [lints]
