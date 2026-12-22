@@ -12,7 +12,9 @@ use super::maintainer::{
 use super::state::{AutoStopState, AutoStopTradeState, HostPosition};
 use crate::attached_legs::fold_attached_legs;
 use crate::settings::MaxLoss;
-use crate::types::{Book, Leg, Order, OrderSide, PositionSide, WorkingEntry};
+use crate::types::{
+    AutoStopOrRefused, Book, Leg, Order, OrderSide, OrderType, PositionSide, WorkingEntry,
+};
 
 const FAR_STOP: f64 = 50_000.0;
 
@@ -131,6 +133,41 @@ impl Scene {
         )
     }
 
+    /// An amend lands on its own row, as the venue's next frame would show it.
+    fn land(&mut self, id: &str, price: f64) {
+        let row = self.orders.iter_mut().find(|o| o.id == id);
+        let row = row.expect("the amended row rests");
+        *row = Rc::new(Order {
+            price,
+            ..Order::clone(row)
+        });
+    }
+
+    /// Another own entry rests like the first, its stop at `price`.
+    fn rest_another(&mut self, id: &str, price: f64) {
+        let (entry, leg) = (self.orders[0].clone(), self.orders[1].clone());
+        self.orders.push(Rc::new(Order {
+            id: id.into(),
+            client_order_id: Some(format!("tsasl{id:a<16}")),
+            ..Order::clone(&entry)
+        }));
+        self.orders.push(Rc::new(Order {
+            id: format!("{id}__stop_loss"),
+            parent_id: Some(id.into()),
+            price,
+            ..Order::clone(&leg)
+        }));
+    }
+
+    /// Every stop on the side, by row.
+    fn stops(&self) -> Vec<f64> {
+        let stops = self.orders.iter();
+        stops
+            .filter(|o| o.order_type == OrderType::StopLoss)
+            .map(|o| o.price)
+            .collect()
+    }
+
     /// One account round; any amend lands on the leg, as the venue's next frame would show it.
     fn round(&mut self) -> Vec<f64> {
         let moves = Cell::new(Vec::new());
@@ -139,13 +176,15 @@ impl Scene {
             let mut step = self.step(|ctx| pass.begin(ctx));
             while let PassStep::Send(action) = step {
                 if let Action::Amend {
-                    price: Some(price), ..
+                    order,
+                    price: Some(price),
+                    ..
                 } = action
                 {
                     let mut sent = moves.take();
                     sent.push(price);
                     moves.set(sent);
-                    self.rest(price);
+                    self.land(&order.id, price);
                 }
                 step = self.step(|ctx| pass.resolve(ctx, SendResult::Done { ids: Vec::new() }));
             }
@@ -169,8 +208,8 @@ impl Scene {
     }
 
     /// TS `tightenAutoStopBeforeOpening`'s plan: the opening is priced and its record renewed.
-    fn price_opening(&mut self, leg: &Leg) {
-        self.view(|scene, view| {
+    fn price_opening(&mut self, leg: &Leg) -> f64 {
+        let plan = self.view(|scene, view| {
             plan_side(
                 &CorePricing,
                 &mut scene.state,
@@ -182,6 +221,10 @@ impl Scene {
                 scene.now,
             )
         });
+        match plan.expect("an enforced account plans").result {
+            AutoStopOrRefused::Price(at) => at.price,
+            other => panic!("expected a price: {other:?}"),
+        }
     }
 
     fn note_open(&mut self, resolved: f64) {
@@ -420,4 +463,57 @@ fn a_fill_takes_the_current_max_loss() {
     scene.orders.clear();
     scene.round();
     assert_eq!(scene.frozen(false), Some(50.0));
+}
+
+// TEAL-633 with TEAL-736: an add moves the resting entry's own stop to the price both share, from the
+// max loss at the add. From then on that stop holds again.
+#[test]
+fn an_add_moves_the_resting_entrys_stop_once_and_it_then_holds() {
+    for positions_complete in [true, false] {
+        let mut scene = Scene::new();
+        scene.positions_complete = positions_complete;
+        scene.holds_across_balance_moves();
+        let alone = scene.stop();
+        scene.balance = 9_500.0;
+        let shared = scene.price_opening(&opening_leg());
+        assert!(shared > alone, "two entries share a nearer stop");
+        assert_eq!(scene.frozen(true), Some(95.0), "renewed at the add");
+        // the tighten lands on the resting entry, and the add is sent with the same stop
+        scene.land("e1__stop_loss", shared);
+        scene.sending = vec![sent_entry(shared)];
+        for balance in [9_000.0, 11_000.0] {
+            scene.balance = balance;
+            assert_eq!(scene.round(), Vec::<f64>::new(), "sent, at {balance}");
+        }
+        scene.sending.clear();
+        scene.rest_another("e2", shared);
+        for balance in [8_500.0, 12_000.0] {
+            scene.balance = balance;
+            assert_eq!(scene.round(), Vec::<f64>::new(), "resting, at {balance}");
+        }
+        assert_eq!(scene.stops(), vec![shared, shared]);
+    }
+}
+
+// TEAL-736 with TEAL-633: once a position is open, its resting entries' own stops move with the
+// position's stop, all from the open trade's max loss, and a balance move moves none of them.
+#[test]
+fn an_open_trades_entry_stops_move_with_its_stop_and_hold_across_balance_moves() {
+    let mut scene = Scene::new();
+    scene.round();
+    let resting = scene.stop();
+    // the first entry fills at a lower balance while a second one rests
+    scene.balance = 8_000.0;
+    scene.positions = vec![long(0.01)];
+    scene.orders.push(Rc::new(stop("whole", resting)));
+    let moves = scene.round();
+    assert_eq!(scene.frozen(false), Some(80.0), "the fill's own max loss");
+    let shared = scene.stop();
+    assert!(shared > resting, "more size and less max loss is nearer");
+    assert_eq!(moves, vec![shared, shared]);
+    assert_eq!(scene.stops(), vec![shared, shared]);
+    for balance in [7_000.0, 12_000.0] {
+        scene.balance = balance;
+        assert_eq!(scene.round(), Vec::<f64>::new(), "at {balance}");
+    }
 }
