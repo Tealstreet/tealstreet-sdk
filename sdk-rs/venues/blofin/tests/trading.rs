@@ -1402,16 +1402,18 @@ fn duplicate_whole_position_stop_is_definitively_refused() {
     use safe_cex_engine::{ErrorKind, Outcome, write_plan::ElementResult};
     use serde_json::json;
 
+    // `None` is the live reply (2026-12-22): the envelope alone, with no `data` key.
     for (envelope, data) in [
-        ("102114", json!(null)),
-        ("102114", json!({"tpslId":"0","code":"102114"})),
+        ("102114", None),
+        ("102114", Some(json!(null))),
+        ("102114", Some(json!({"tpslId":"0","code":"102114"}))),
         (
             "0",
-            json!({"tpslId":"0","code":"102114","msg":WHOLE_POSITION_TPSL_REFUSAL}),
+            Some(json!({"tpslId":"0","code":"102114","msg":WHOLE_POSITION_TPSL_REFUSAL})),
         ),
         (
             "1",
-            json!([{"tpslId":"0","code":"102114","msg":WHOLE_POSITION_TPSL_REFUSAL}]),
+            Some(json!([{"tpslId":"0","code":"102114","msg":WHOLE_POSITION_TPSL_REFUSAL}])),
         ),
     ] {
         let mut h = Harness::new();
@@ -1433,10 +1435,11 @@ fn duplicate_whole_position_stop_is_definitively_refused() {
         } else {
             ""
         };
-        h.respond(
-            request,
-            &json!({"code":envelope,"msg":message,"data":data}).to_string(),
-        );
+        let mut reply = json!({"code":envelope,"msg":message});
+        if let Some(data) = data {
+            reply["data"] = data;
+        }
+        h.respond(request, &reply.to_string());
 
         let [error] = h.failures.as_slice() else {
             panic!("expected one placement refusal: {:?}", h.failures);
