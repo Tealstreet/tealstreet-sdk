@@ -1894,9 +1894,13 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   side flat, or a client that maintained since starts it over. Passes more than 2 s apart read again
   once, and a second such break past 3 s places. Two devices that both send a side's very first stop
   at once are not ordered by any read.
-- **A side with no stop is told.** When the maintainer warns of an open side whose store shows no
-  protective stop, the resident sends clients one `warning` notice, since they stand their own
-  maintainer down. It is told again only once the side's warning has cleared.
+- **Two notices to clients**, as `warning`s, since they stand their own maintainer down:
+  - *No stop shows.* While the maintainer's warning on an open side stands and no order limits its
+    loss (`limits_loss`: a loss stop, or a closing trigger proven on the loss side of the last
+    price; never a take profit), clients hear why, once, and again only after the side was protected,
+    flat or its warning cleared.
+  - *A second stop may still be open.* A first stop placed because the 3 s wait ran out says so once
+    it is placed. An engine that can never prove a read stays journal-only.
 - **Ownership (TEAL-871).** The resident's crate state is `AutoStopState::resident()`. An id it
   remembers (an answered placement or amend, a shown hold) is scoped to the symbol and side it was
   placed on, so another symbol's or side's order sharing that id (venue ids need not be unique
@@ -2015,9 +2019,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Holders.** Any live socket that does not stand down makes the client the writer. A client that
   stands down (TEAL-838) keeps the resident writing beside it; one that maintains no Auto SL and
   sends no flag (an older mobile build) leaves nobody maintaining the account: it fails safe.
-- **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
-- **Not yet.** `risk.*` events (warnings go to the journal, but for a side with no stop), and the store extras the CLI reads (`currency_balances`,
-  `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
+- **Not yet.** `risk.*` events (warnings go to the journal, but for the two notices above), sizing
+  automated openings, running chases/TWAPs in the book, and the store extras the CLI reads
+  (`currency_balances`, `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
   read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
   thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
   arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per

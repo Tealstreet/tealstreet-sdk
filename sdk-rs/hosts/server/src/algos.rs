@@ -2658,7 +2658,9 @@ mod tests {
                         let next = port.pending.borrow().keys().next().copied();
                         match next {
                             Some(1) => {
-                                port.settle(&json!({"type": "done", "command": 1, "result": null}));
+                                // a read refused before dispatch settles too, leaving nothing pending
+                                port.settle(&answer(1));
+                                assert!(port.pending.borrow().is_empty());
                                 port.store
                                     .borrow_mut()
                                     .orders_read_covers

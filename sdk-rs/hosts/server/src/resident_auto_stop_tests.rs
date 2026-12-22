@@ -4839,26 +4839,26 @@ async fn covered_reads_never_resend_an_unknown_first_stop() {
     );
 }
 
-// Clients stand their own maintainer down, so the resident says when an open side shows no stop:
-// once, and again only after the side has had one.
+fn refused_answer() -> Answer {
+    Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[])))
+}
+
+const NO_STOP: &str = "BTCUSDT long: no stop loss shows for this position, and auto stop loss could not set one (refused). Check your stops.";
+
+// Clients stand their own maintainer down, so the resident says when an open side shows no stop, and
+// why: once, and again only after the side has had one.
 #[tokio::test]
 async fn clients_hear_once_that_a_side_has_no_stop() {
     let clock = ClockGuard::at(1_000_000.0);
     let mut world = hyperliquid_world();
-    *world.venue.answer.borrow_mut() =
-        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    *world.venue.answer.borrow_mut() = Some(refused_answer());
     world.resident.deliver(&delivery(1, true));
     for step in 0..5 {
         clock.set(1_000_000.0 + 200_000.0 * f64::from(step));
         world.round(true).await;
     }
     assert!(world.placed().len() > 1, "control: refused again and again");
-    assert_eq!(
-        *world.venue.warned.borrow(),
-        [
-            "BTCUSDT long: no stop loss shows for this position, and auto stop loss could not set one. Check your stops."
-        ]
-    );
+    assert_eq!(*world.venue.warned.borrow(), [NO_STOP]);
     let price = world.placed()[0].trigger_price.unwrap();
     world.venue.store.borrow_mut().orders = vec![device_stop("a", price)];
     clock.set(2_000_000.0);
@@ -4866,15 +4866,99 @@ async fn clients_hear_once_that_a_side_has_no_stop() {
     world.venue.store.borrow_mut().orders.clear();
     clock.set(2_200_000.0);
     world.round(true).await;
-    assert_eq!(world.venue.warned.borrow().len(), 2);
+    assert_eq!(*world.venue.warned.borrow(), [NO_STOP, NO_STOP]);
 
     // refused while the old stop still rests: the side is protected, so nothing is said
     let mut kept = hyperliquid_world();
-    *kept.venue.answer.borrow_mut() =
-        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    *kept.venue.answer.borrow_mut() = Some(refused_answer());
     kept.venue.store.borrow_mut().orders = vec![device_stop("a", price - 2_000.0)];
     kept.resident.deliver(&delivery(1, true));
     kept.round(true).await;
     assert_eq!(kept.writes(), ["cancel"]);
     assert!(kept.venue.warned.borrow().is_empty());
+}
+
+// Only an order on the losing side protects a position: a reduce-only take profit, a trigger with
+// a limit included, never hides that a refused auto stop left it with no stop.
+#[tokio::test]
+async fn a_take_profit_never_counts_as_a_stop() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for long in [true, false] {
+        let (side, closes, profit) = if long {
+            (engine::PositionSide::Long, engine::OrderSide::Sell, 1.0)
+        } else {
+            (engine::PositionSide::Short, engine::OrderSide::Buy, -1.0)
+        };
+        // a trigger with a limit, as OKX, Phemex and Weex list a reduce-only one
+        let trigger = |id: &str, kind, off: f64| {
+            let price = 60_000.0 + profit * off;
+            engine::Order {
+                kind,
+                side: closes,
+                amount: 0.1,
+                remaining: 0.1,
+                reduce_only: true,
+                extra: Some(engine::OrderExtra {
+                    conditional_order_price: Some(price),
+                    ..Default::default()
+                }),
+                ..full_stop_at(id, price)
+            }
+        };
+        let take = trigger("tp", engine::OrderType::Conditional, 1_000.0);
+        let typed_take = trigger("tp2", engine::OrderType::TakeProfit, 1_000.0);
+        let stop = trigger("sl", engine::OrderType::Conditional, -500.0);
+        for (orders, told) in [
+            (vec![], true),
+            (vec![take.clone(), typed_take], true),
+            (vec![stop.clone()], false),
+            (vec![take, stop], false),
+        ] {
+            clock.set(1_000_000.0);
+            let mut world = hyperliquid_world();
+            *world.venue.answer.borrow_mut() = Some(refused_answer());
+            {
+                let mut store = world.venue.store.borrow_mut();
+                store.positions[0].side = side;
+                store.orders = orders.clone();
+            }
+            world.resident.deliver(&delivery(1, true));
+            world.round(true).await;
+            assert_eq!(world.placed().len(), 1, "control: refused on {side:?}");
+            let ids: Vec<_> = orders.iter().map(|order| order.id.as_str()).collect();
+            let warned = world.venue.warned.borrow().len();
+            assert_eq!(warned, usize::from(told), "{side:?} {ids:?}");
+
+            // the stop that kept it quiet goes, though the maintainer has nothing new to say
+            world.venue.store.borrow_mut().orders.clear();
+            world.round(true).await;
+            assert_eq!(world.venue.warned.borrow().len(), 1, "{side:?} {ids:?}");
+        }
+    }
+}
+
+// A stop placed because its wait ran out may have joined one the store never showed, so clients
+// hear that; one placed on a covered read, or on a venue that can never prove one, says nothing,
+// and one that was refused only says there is no stop.
+#[tokio::test]
+async fn clients_hear_that_an_unproven_stop_may_have_joined_another() {
+    let clock = ClockGuard::at(1_000_000.0);
+    const SECOND: &str = "BTCUSDT long: auto stop loss placed its stop before it could confirm your open orders, so a second stop may still be open. Check your stops.";
+    for (read, refused, heard) in [
+        (ReadAnswer::Hangs, false, vec![SECOND]),
+        (ReadAnswer::Refused, false, vec![SECOND]),
+        (ReadAnswer::Withdrawn, false, vec![SECOND]),
+        (ReadAnswer::Covers, false, vec![]),
+        (ReadAnswer::Unsupported, false, vec![]),
+        (ReadAnswer::Hangs, true, vec![NO_STOP]),
+    ] {
+        let mut world = hyperliquid_world();
+        world.venue.orders_read.set(read);
+        if refused {
+            *world.venue.answer.borrow_mut() = Some(refused_answer());
+        }
+        world.resident.deliver(&delivery(1, true));
+        first_stop_after(&mut world, &clock, 1_000_000.0).await;
+        assert_eq!(*world.venue.warned.borrow(), heard);
+    }
 }

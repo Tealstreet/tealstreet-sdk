@@ -26,8 +26,10 @@ use safe_cex_enforced_risk::host::maintainer::{
     Action, CorePricing, Event, MaintainerState, OrdersRead, PassContext, PassStep, SendResult,
     SidePass, StoreView, side_open,
 };
+use safe_cex_enforced_risk::host::messages::RuntimeMessage;
 use safe_cex_enforced_risk::host::state::{
-    AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, puts_stops_back, shared_order_id_of,
+    AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, limits_loss, puts_stops_back,
+    shared_order_id_of,
 };
 use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade, ticker_last};
 use safe_cex_enforced_risk::settings::{
@@ -450,8 +452,11 @@ pub(crate) struct Resident {
     reads: BTreeMap<u64, AskedRead>,
     /// Symbols whose engine cannot prove an orders read.
     unprovable: BTreeSet<String>,
-    /// Sides (`m`) whose missing stop the clients were told of.
-    told_no_stop: BTreeSet<String>,
+    /// The maintainer's standing warning on each side (`m`), and whether the clients were told the
+    /// side has no stop.
+    warnings: BTreeMap<String, (RuntimeMessage, bool)>,
+    /// Told to the clients once the stop now being sent is placed.
+    unproven: Option<String>,
     /// Venue key `k` -> when its recheck is due (epoch ms).
     rechecks: BTreeMap<String, f64>,
     /// The sides held when this round planned (#4464 review H, I).
@@ -809,6 +814,31 @@ fn guarded(side: engine::OrderSide) -> PositionSide {
     }
 }
 
+/// The symbol and side a memory key `m` names.
+fn side_of(m: &str) -> (&str, PositionSide) {
+    let mut parts = m.rsplitn(3, '\0');
+    let side = match parts.next() {
+        Some("short") => PositionSide::Short,
+        _ => PositionSide::Long,
+    };
+    (parts.next().unwrap_or_default(), side)
+}
+
+/// What clients hear of an open side that shows no stop: the maintainer's own words, but for a
+/// refused stop, whose text says the current one is kept.
+fn no_stop_notice(m: &str, warning: &RuntimeMessage) -> String {
+    let (symbol, side) = side_of(m);
+    let text = match warning.params.get("reason") {
+        Some(reason) => format!(
+            "{symbol} {}: no stop loss shows for this position, and auto stop loss could not set one{}. Check your stops.",
+            side_name(side),
+            reason.text()
+        ),
+        None => warning.text.clone(),
+    };
+    safe_cex_engine::diagnostic::scrub(&text)
+}
+
 /// A side's key in `Holds`: its stops' symbol and order side.
 fn side_key(symbol: &str, side: engine::OrderSide) -> String {
     format!("{symbol}\0{side:?}")
@@ -942,7 +972,8 @@ impl Resident {
             read_namespace: read_namespace(),
             reads: BTreeMap::new(),
             unprovable: BTreeSet::new(),
-            told_no_stop: BTreeSet::new(),
+            warnings: BTreeMap::new(),
+            unproven: None,
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
@@ -1442,11 +1473,17 @@ impl Resident {
             };
             while let PassStep::Send(action) = step {
                 let result = self.send(&mut policy.state, action).await;
+                if let Some(notice) = self.unproven.take()
+                    && matches!(result, SendResult::Done { .. })
+                {
+                    self.port.emit("warning", json!(notice).to_string());
+                }
                 step = self.step(policy, &symbol, &mut pass, |pass, ctx| {
                     pass.resolve(ctx, result)
                 });
             }
         }
+        self.tell_no_stops();
     }
 
     /// One pass step on a fresh read of the store, its events handled.
@@ -1515,16 +1552,29 @@ impl Resident {
                 self.rechecks.remove(&k);
             }
             Event::ReadOrders { symbol, read } => self.read_orders(symbol, read),
-            Event::FirstStopUnproven { symbol, read } => self.journal_unproven(&symbol, read),
+            Event::FirstStopUnproven {
+                m,
+                symbol,
+                read,
+                waited,
+            } => {
+                self.journal_unproven(&symbol, read);
+                self.unproven = waited.then(|| {
+                    let side = side_name(side_of(&m).1);
+                    format!("{symbol} {side}: auto stop loss placed its stop before it could confirm your open orders, so a second stop may still be open. Check your stops.")
+                });
+            }
             Event::Warn { m, message } => {
                 crate::state::Log::warn(&format!(
                     "{}: resident auto stop: {}",
-                    self.account, message.key
+                    self.account,
+                    safe_cex_engine::diagnostic::scrub(&message.text)
                 ));
-                self.tell_no_stop(m);
+                let told = self.warnings.get(&m).is_some_and(|(_, told)| *told);
+                self.warnings.insert(m, (message, told));
             }
             Event::ClearWarning { m } => {
-                self.told_no_stop.remove(&m);
+                self.warnings.remove(&m);
             }
             Event::NearLiquidation { .. } => {}
         }
@@ -1564,12 +1614,12 @@ impl Resident {
                 let Some(answer) = answer.now_or_never() else {
                     return true;
                 };
-                if let Err(error) = answer {
+                *refused = answer.err().map(|error| {
                     if error.kind == Some(ErrorKind::Unsupported) {
                         unprovable.insert(symbol.clone());
                     }
-                    *refused = Some(error.message);
-                }
+                    error.message
+                });
                 false
             });
             !read.asks.is_empty() || maintainer.awaits_read(*number)
@@ -1597,46 +1647,37 @@ impl Resident {
         ));
     }
 
-    /// Tells the clients once that an open side shows no stop loss when the maintainer warns of it:
-    /// they stand their own maintainer down, so nobody else says so.
-    fn tell_no_stop(&mut self, m: String) {
-        let mut parts = m.rsplitn(3, '\0');
-        let (Some(name), Some(symbol)) = (parts.next(), parts.next()) else {
-            return;
-        };
-        let (side, held) = match name {
-            "short" => (PositionSide::Short, engine::PositionSide::Short),
-            _ => (PositionSide::Long, engine::PositionSide::Long),
-        };
-        let shown = {
+    /// Tells the clients once of each open side that shows no stop loss while the maintainer's
+    /// warning on it stands: they stand their own maintainer down, so nobody else says so.
+    fn tell_no_stops(&mut self) {
+        let mut notices = Vec::new();
+        {
             let store = self.port.store();
-            let open = store
-                .positions
-                .iter()
-                .any(|p| p.symbol == symbol && p.side == held && p.contracts != 0.0);
-            // an own stop-limit is no auto stop loss, but it does protect the side
-            let protects = |order: &engine::Order| {
-                use engine::OrderStatus::{Canceled, Closed};
-                !matches!(order.status, Closed | Canceled)
-                    && (is_loss_stop_for(&order_of(order), symbol, side)
-                        || order.symbol == symbol
-                            && guarded(order.side) == side
-                            && order
-                                .extra
-                                .as_ref()
-                                .is_some_and(|extra| extra.conditional_order_price.is_some()))
-            };
-            !open || store.orders.iter().any(protects)
-        };
-        if shown {
-            self.told_no_stop.remove(&m);
-            return;
+            for (m, (warning, told)) in &mut self.warnings {
+                let (symbol, side) = side_of(m);
+                let held = match side {
+                    PositionSide::Long => engine::PositionSide::Long,
+                    PositionSide::Short => engine::PositionSide::Short,
+                };
+                let open = store
+                    .positions
+                    .iter()
+                    .any(|p| p.symbol == symbol && p.side == held && p.contracts != 0.0);
+                let last = ticker_last(&store, symbol);
+                let protected = store
+                    .orders
+                    .iter()
+                    .any(|order| limits_loss(&order_of(order), symbol, side, last));
+                if !open || protected {
+                    *told = false;
+                } else if !*told && !self.maintainer.first_stop_waits(m) {
+                    *told = true;
+                    notices.push(no_stop_notice(m, warning));
+                }
+            }
         }
-        let text = format!(
-            "{symbol} {name}: no stop loss shows for this position, and auto stop loss could not set one. Check your stops."
-        );
-        if self.told_no_stop.insert(m) {
-            self.port.emit("warning", json!(text).to_string());
+        for notice in notices {
+            self.port.emit("warning", json!(notice).to_string());
         }
     }
 

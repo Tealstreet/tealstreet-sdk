@@ -128,8 +128,14 @@ pub enum Event {
     /// cover the host reports under `read` (`StoreView::orders_read`). Asked again under the same
     /// `read`, any later answer covers it, and the engine keeps one token for it.
     ReadOrders { symbol: String, read: u64 },
-    /// `symbol`'s first stop is placed though `read` never covered its orders.
-    FirstStopUnproven { symbol: String, read: u64 },
+    /// The first stop on `m`'s side is placed though `read` never covered `symbol`'s orders.
+    /// `waited`: a read was possible and the wait ran out, so another stop may rest unseen.
+    FirstStopUnproven {
+        m: String,
+        symbol: String,
+        read: u64,
+        waited: bool,
+    },
 }
 
 /// A venue write the pass asks for. Every stop it places is reduce-only and minted with the
@@ -870,6 +876,11 @@ impl MaintainerState {
         !self.first_stop_reads.is_empty()
     }
 
+    /// Whether the side of `m` still waits on an orders read.
+    pub fn first_stop_waits(&self, m: &str) -> bool {
+        self.first_stop_reads.contains_key(m)
+    }
+
     /// Whether a side still waits on this read.
     pub fn awaits_read(&self, read: u64) -> bool {
         self.first_stop_reads.values().any(|held| held.read == read)
@@ -914,7 +925,7 @@ impl MaintainerState {
             None => self.watch_first_stop(now, false, now),
             Some(held) if now >= held.held_at && now - held.held_at <= FIRST_STOP_GAP_MS => held,
             Some(held) if held.rewatched && past(held.since, FIRST_STOP_READ_WAIT_MS) => {
-                return self.place_unproven(k, symbol, held.read);
+                return self.place_unproven(k, m, symbol, held.read, true);
             }
             // unwatched in between: a stop may have been placed since that read
             Some(held) => self.watch_first_stop(held.since, true, now),
@@ -924,11 +935,13 @@ impl MaintainerState {
                 self.events.push(Event::CancelRecheck { k: k.to_owned() });
                 return false;
             }
-            OrdersRead::Unprovable => return self.place_unproven(k, symbol, held.read),
+            OrdersRead::Unprovable => {
+                return self.place_unproven(k, m, symbol, held.read, false);
+            }
             OrdersRead::Pending => {}
         }
         if past(held.watch_from, FIRST_STOP_READ_WAIT_MS) {
-            return self.place_unproven(k, symbol, held.read);
+            return self.place_unproven(k, m, symbol, held.read, true);
         }
         if now >= held.ask_again_at {
             held.ask_again_at = now + FIRST_STOP_REASK_MS * f64::from(1u32 << held.asks.min(8));
@@ -947,11 +960,13 @@ impl MaintainerState {
     }
 
     /// The wait on a read is over with no cover: the first stop is placed all the same.
-    fn place_unproven(&mut self, k: &str, symbol: &str, read: u64) -> bool {
+    fn place_unproven(&mut self, k: &str, m: &str, symbol: &str, read: u64, waited: bool) -> bool {
         self.events.push(Event::CancelRecheck { k: k.to_owned() });
         self.events.push(Event::FirstStopUnproven {
+            m: m.to_owned(),
             symbol: symbol.to_owned(),
             read,
+            waited,
         });
         false
     }
