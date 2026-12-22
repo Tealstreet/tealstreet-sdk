@@ -1799,12 +1799,7 @@ impl PhemexPerpetuals {
                     // Executions stand alone. A covering snapshot stages only rows it maps:
                     // an unreadable working row already left it unsafe, and a terminal one ends the order.
                     // An older native version cannot end the order, as for a readable row.
-                    let superseded = row.version() > 0
-                        && self
-                            .account
-                            .order_versions
-                            .get(row.order_id.as_ref())
-                            .is_some_and(|last| row.version() < *last);
+                    let superseded = superseded_row(row, &self.account.order_versions);
                     let version = order_row_version(row, message.timestamp);
                     if !snapshot {
                         self.account_fill(cx, row, version);
@@ -3352,7 +3347,16 @@ fn select_replacement_rows(
     selection
 }
 
+/// A row older than the order's known native version, which cannot end it.
+fn superseded_row(row: &OrderRow<'_>, order_versions: &HashMap<String, u64>) -> bool {
+    row.version() > 0
+        && order_versions
+            .get(row.order_id.as_ref())
+            .is_some_and(|last| row.version() < *last)
+}
+
 /// Ends the kept lost copy of each order, and its legs, that `rows` report finished.
+/// An unreadable row older than the order's native version keeps it, as it keeps a live order.
 fn forget_finished(
     cx: &mut Cx<'_, Pending>,
     rows: &[OrderRow<'_>],
@@ -3365,6 +3369,7 @@ fn forget_finished(
         .filter(|(index, row)| {
             !replacement_rows.skipped.contains(index)
                 && row.terminal()
+                && !(row.unrecognized() && superseded_row(row, &account.order_versions))
                 && !account
                     .order_replacements
                     .contains_key(row.order_id.as_ref())
