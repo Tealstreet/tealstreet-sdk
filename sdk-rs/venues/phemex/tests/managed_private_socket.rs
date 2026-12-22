@@ -869,11 +869,34 @@ fn a_covering_snapshot_never_keeps_an_order_it_reports_cancelled() {
             h.e.store()
                 .order("one")
                 .is_some_and(|order| order.status == OrderStatus::Open);
+        assert!(!open, "a snapshot that reports the order cancelled ends it");
         assert!(
-            h.e.store().loaded().orders_stale || !open,
-            "a current list cannot keep an order its snapshot reports cancelled"
+            !h.e.store().loaded().orders_stale,
+            "the cancelled row covers the order"
         );
     }
+}
+
+/// CodeRabbit (#4482): a finished row of unreadable type ends an order a cancel left Canceling.
+#[test]
+fn an_unreadable_cancel_ends_an_order_already_canceling() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    h.e.store_mut()
+        .set_order_status("one", OrderStatus::Canceling);
+    let canceled = ORDER
+        .replace("1700000000000000001", "1700000000000000002")
+        .replace("Limit", "FutureKind")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{canceled}]}}"#
+    ));
+    assert_eq!(
+        h.e.store().order("one").unwrap().status,
+        OrderStatus::Canceled
+    );
 }
 
 #[test]

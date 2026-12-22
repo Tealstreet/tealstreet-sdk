@@ -1567,7 +1567,10 @@ impl PhemexPerpetuals {
             if snapshot && let Some(&known) = self.account.order_versions.get(row.order_id.as_ref())
             {
                 let covered = covered_versions.entry(row.order_id.as_ref()).or_default();
-                *covered |= row.version() >= known && !row.replaced_out() && !row.unrecognized();
+                // A finished status proves the order ended even when its type is unreadable.
+                *covered |= row.version() >= known
+                    && !row.replaced_out()
+                    && (!row.unrecognized() || row.terminal());
             }
             if !row.unrecognized() {
                 continue;
@@ -1768,25 +1771,25 @@ impl PhemexPerpetuals {
                 if row.unrecognized() || row.replaced_out() {
                     // Executions stand alone. A covering snapshot stages only rows it maps:
                     // an unreadable working row already left it unsafe, and a terminal one ends the order.
+                    // An older native version cannot end the order, as for a readable row.
+                    let superseded = row.version() > 0
+                        && self
+                            .account
+                            .order_versions
+                            .get(row.order_id.as_ref())
+                            .is_some_and(|last| row.version() < *last);
+                    let version = order_row_version(row, message.timestamp);
                     if !snapshot {
-                        let version = order_row_version(row, message.timestamp);
                         self.account_fill(cx, row, version);
-                        // An older native version cannot end the order, as for a readable row.
-                        let superseded = row.version() > 0
-                            && self
-                                .account
-                                .order_versions
-                                .get(row.order_id.as_ref())
-                                .is_some_and(|last| row.version() < *last);
-                        if row.terminal() {
-                            if !superseded {
-                                self.end_unreadable_order(cx, row, version);
-                            }
-                        } else if row.unrecognized() {
-                            // It can still rest, as in a snapshot: the list no longer covers it.
-                            cx.hold_order_coverage();
-                            self.arm_order_snapshot_retry(cx);
+                    }
+                    if row.terminal() {
+                        if !superseded {
+                            self.end_unreadable_order(cx, row, version);
                         }
+                    } else if !snapshot && row.unrecognized() {
+                        // It can still rest, as in a snapshot: the list no longer covers it.
+                        cx.hold_order_coverage();
+                        self.arm_order_snapshot_retry(cx);
                     }
                     continue;
                 }
@@ -3020,20 +3023,19 @@ impl PhemexPerpetuals {
         let Some(status) = row.status() else { return };
         self.account
             .remember_terminal(row.order_id.to_string(), version);
-        if cx
-            .store
-            .order(&row.order_id)
-            .is_some_and(|o| o.status == OrderStatus::Open)
-        {
+        // A pending cancel or update has not ended the order; this row does.
+        let live = |o: &Order| {
+            matches!(
+                o.status,
+                OrderStatus::Open | OrderStatus::Canceling | OrderStatus::Updating
+            )
+        };
+        if cx.store.order(&row.order_id).is_some_and(live) {
             cx.store.set_order_status(&row.order_id, status);
         }
         for suffix in ["__stop_loss", "__take_profit"] {
             let leg = format!("{}{suffix}", row.order_id);
-            if cx
-                .store
-                .order(&leg)
-                .is_some_and(|o| o.status == OrderStatus::Open)
-            {
+            if cx.store.order(&leg).is_some_and(live) {
                 cx.store.set_order_status(&leg, OrderStatus::Canceled);
             }
         }
