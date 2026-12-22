@@ -1623,6 +1623,8 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
             positions_loaded: true,
             positions_complete: true,
             orders_loaded: true,
+            orders_stale: false,
+            account_orders_read_at: None,
             market: Some(&world.market),
             live_book: Some(&book),
             remaining_native: &remaining_native,
