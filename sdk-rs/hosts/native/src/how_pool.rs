@@ -361,7 +361,20 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
                         let _ = job.done.send(Err("HTTP tunnel handoff failed".into()));
                         continue;
                     };
-                    let sent = tokio::time::timeout(WRITE_TIMEOUT, open.send(Message::text(job.packet.clone()))).await;
+                    let deadline = Instant::now() + WRITE_TIMEOUT;
+                    let ready = std::future::poll_fn(|cx| open.poll_ready_unpin(cx));
+                    let ready = tokio::time::timeout_at(deadline, ready).await;
+                    // A ready socket takes the frame at once, so nothing waits between this
+                    // check and the write.
+                    if matches!(ready, Ok(Ok(()))) && !job.guard.as_ref().is_none_or(|guard| guard()) {
+                        let _ = job.done.send(Err("account IO authority expired".into()));
+                        continue;
+                    }
+                    let packet = Message::text(job.packet.clone());
+                    let sent = match ready {
+                        Ok(Ok(())) => tokio::time::timeout_at(deadline, open.send(packet)).await,
+                        stalled => stalled,
+                    };
                     match sent {
                         Ok(Ok(())) => {
                             in_flight.insert(job.nonce.clone(), job);

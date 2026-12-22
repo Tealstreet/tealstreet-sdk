@@ -5604,6 +5604,23 @@ bitunix and blofin have 5,615 B, 6,097 B and 9,264 B left.
 | --- | ---: | ---: | ---: | ---: | --- |
 | combined | 19942674 | 19942400 | 19953664 | 10990 | `77d1f2e1a4fffd3f4903952fe103234e924b6fbbe06353be9c04812ec930d900` |
 
+## 2026-12-22 — TEAL-930 order outcomes after the command deadline (#4477)
+
+Commit `a7c33702532`, built by CI as merge `f88ba37f4332`, measured by its own CI family artifacts
+(run 51055635684). BloFin, Derive and Orderly are 1,502 B, 1,369 B and 1,656 B larger than on master.
+The growth is attributed to the nuke cleanup port plumbing every family links (`Chase::cleanup_port`,
+`ChaserBook::stop_for_nuke_with_port`, and TWAP's `stop_for_nuke_with_port`/`terminate_all_with_port`/
+`ShutdownWindow.port`, which `native/nuke.rs` now calls in wasm too), the `Pending::success_message`
+refactor and, for Orderly only, the new `Pending::Trade` arm in `on_sign_error`; it was not measured
+separately. The deadline-report code itself is native-only (`cfg(not(target_arch = "wasm32"))`). The later commits change only the native host. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other families passed their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| blofin | 2427870 | 2426880 | 2438144 | 10274 | `864256ad307a92d877a728d441fda49f22b0d96f28db0b8f2683be893d99c3c3` |
+| derive | 2188676 | 2188288 | 2199552 | 10876 | `00af2a22b2a0ffe8bf9af1e076ed3ccb63e983271a67f0e3c972c102a8c647ea` |
+| orderly | 2036123 | 2034688 | 2046976 | 10853 | `cefd1951424cf199a03054e3a2607858fb9cf160f365ba1475fbe7a79a8bdf9c` |
+
 ## 2026-12-22 — TEAL-756 OKX Spot and OKX Demo Spot (#4361)
 
 Commit `c704c15308` measured by its own CI family artifacts (run 51078200838; okx job 157718126841,
@@ -5616,3 +5633,5 @@ their caps, and so does the combined module: 19,891,716 B at `1987610124` (run 5
 | --- | ---: | ---: | ---: | ---: | --- |
 | okx | 2427189 | 2415616 | 2438144 | 10955 | `614aa630992e38ad4702118fcedd3e6867025663b4ee6e06d5dc4454cf53cdb8` |
 | orderly | 2034861 | 2034688 | 2045952 | 11091 | `547877b2c012fa5806664134ef29cf3277da4a5493a54c77f1f48e818088d418` |
+
+Merged with #4477, whose Orderly cap of 2,046,976 B is higher and is the one kept.

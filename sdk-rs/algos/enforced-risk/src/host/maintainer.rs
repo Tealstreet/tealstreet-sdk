@@ -451,7 +451,7 @@ pub fn plan_side(
     // TEAL-633: while only entries rest their stops keep the first entry's max loss
     let entry_working = orders
         .iter()
-        .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), orders));
+        .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), orders, None));
     let opening = candidate_legs.is_some() && open == Some(false);
     let trade = match open {
         Some(true) => Some(AutoStopTradeState::Open),

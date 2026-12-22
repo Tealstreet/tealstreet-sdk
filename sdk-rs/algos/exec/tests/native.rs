@@ -1915,7 +1915,7 @@ async fn expired_action_fence_ends_activity_without_continuing_commands() {
                     if allowed.get() {
                         Ok(())
                     } else {
-                        Err("retired".into())
+                        Err(safe_cex_exec::native::ActionFenceError::Closed("retired"))
                     }
                 })
             };
