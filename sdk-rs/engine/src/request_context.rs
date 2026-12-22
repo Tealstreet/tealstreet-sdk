@@ -1063,6 +1063,11 @@ impl Lifecycle {
         matches!(self.state, State::Permitted(_, expected) if expected == permit)
     }
 
+    /// Signing began and its signature is not yet in (`begin_signing` until `signed`).
+    pub fn is_signing(&self) -> bool {
+        matches!(self.state, State::Signing(_))
+    }
+
     pub fn begin_signing(&mut self) -> Result<Preparation, Error> {
         let State::Prepared(route) = self.state else {
             return Err(Error::State);

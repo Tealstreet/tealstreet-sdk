@@ -99,6 +99,21 @@ fn the_algos_name_only_the_ports_engine_vocabulary() {
     );
 }
 
+/// TEAL-872: the port names the engine's send authority in its own vocabulary; these must stay
+/// the engine's types, or a host's authority could not reach the engine through the port.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_ports_authority_is_the_engines() {
+    fn same(authority: safe_cex_algos::CommandAuthority) -> safe_cex_engine::CommandAuthority {
+        authority
+    }
+    fn guard(guard: safe_cex_algos::AuthorityGuard) -> safe_cex_engine::AuthorityGuard {
+        guard
+    }
+    let authority = same(std::sync::Arc::new(|| Some(guard(Box::new(())))));
+    assert!(authority().is_some());
+}
+
 #[test]
 fn the_scanner_sees_grouped_imports_and_internals() {
     let found = engine_paths(
