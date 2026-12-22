@@ -65,10 +65,13 @@ const command = (args) => {
   return ++commandCount;
 };
 // OKX confirms each subscription; orders stay stale until both sockets' order topics are (TEAL-935).
+// The acknowledgements share the login's time, so every later record keeps its time and the
+// declared replay divergences stay pinned to the same checkpoints.
 const login = (socket) => {
   ws(socket, { event: 'login', code: '0', msg: '' });
   for (const channel of socket === 'private' ? ['orders'] : ['orders-algo', 'algo-advance'])
-    for (const instType of eea ? ['SWAP', 'FUTURES'] : ['SWAP']) ws(socket, { event: 'subscribe', arg: { channel, instType } });
+    for (const instType of eea ? ['SWAP', 'FUTURES'] : ['SWAP'])
+      records.push({ t: clock, type: 'ws', url: `${WS}/${socket}`, text: JSON.stringify({ event: 'subscribe', arg: { channel, instType } }) });
 };
 const push = (socket, channel, rows) => {
   if (channel === 'account') return ws(socket, { arg: { channel }, data: rows });
