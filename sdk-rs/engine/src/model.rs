@@ -34,6 +34,24 @@ impl OrderSide {
     }
 }
 
+/// One causal orders read the store's rows are at least as new as.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrdersReadCover {
+    pub token: String,
+    /// The symbols it speaks for; `None` is the whole account.
+    pub symbols: Option<Vec<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OrdersReadCover {
+    pub fn covers(&self, symbol: &str) -> bool {
+        self.symbols
+            .as_ref()
+            .is_none_or(|symbols| symbols.iter().any(|covered| covered == symbol))
+    }
+}
+
 /// A terminal stop execution and corroborating position close for an acknowledged group.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1110,6 +1110,7 @@ fn view_of<'a>(
         orders_loaded: true,
         orders_stale: false,
         account_orders_read_at: None,
+        orders_read_covers: &|_| false,
         market: Some(market),
         live_book: None,
         remaining_native,
@@ -1209,6 +1210,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         orders_loaded: true,
         orders_stale: false,
         account_orders_read_at: None,
+        orders_read_covers: &|_| false,
         market: Some(&world.market),
         live_book: Some(&book),
         remaining_native: &remaining_native,
@@ -1437,4 +1439,104 @@ fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
     world.advance(1_000.0);
     world.pass();
     assert_eq!(world.placed().len(), 1);
+}
+
+/// The numbers of the orders reads a world's passes asked for.
+fn reads(world: &World) -> Vec<u64> {
+    world
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ReadOrders { read, .. } => Some(*read),
+            _ => None,
+        })
+        .collect()
+}
+
+fn reading_world() -> World {
+    let mut world = World::new();
+    world.maintainer = MaintainerState::default().reading_before_first_stop();
+    world.set_orders(Vec::new());
+    world
+}
+
+// TEAL-1002: NX #11900 holds a first stop until an orders read covers the side; the resident never
+// places without one. The control places on its first pass, as TS did.
+#[test]
+fn reading_before_first_stop_places_only_on_a_covered_read() {
+    let mut control = World::new();
+    control.set_orders(Vec::new());
+    control.pass();
+    assert_eq!(writes(&control), ["place"]);
+    assert!(reads(&control).is_empty());
+
+    let mut world = reading_world();
+    for _ in 0..200 {
+        world.pass();
+        world.advance(FIRST_STOP_LOOK_MS + 100.0);
+    }
+    assert!(writes(&world).is_empty(), "two minutes with no cover");
+    assert_eq!(world.recheck(), Some(FIRST_STOP_LOOK_MS));
+    let asked = reads(&world);
+    assert!((12..=18).contains(&asked.len()), "{asked:?}");
+    world.covered.push(asked[asked.len() - 2]);
+    world.pass();
+    assert_eq!(writes(&world), ["place"], "any read of the watch covers it");
+}
+
+// A read asked for before the side was unwatched, before it last had a stop, or before another
+// writer acted proves nothing: a stop may have been placed since that the store has not shown.
+#[test]
+fn a_first_stop_read_speaks_only_for_one_watched_emptiness() {
+    type Between = fn(&mut World);
+    let cases: [(&str, Between); 4] = [
+        ("a break in the watch", |world| {
+            world.advance(FIRST_STOP_GAP_MS + 1.0);
+        }),
+        ("a stop on the side", |world| {
+            world.set_orders(vec![stop("a", 58_000.0)]);
+            world.pass();
+            world.set_orders(Vec::new());
+        }),
+        ("the side flat", |world| {
+            world.positions = Vec::new();
+            world.pass();
+            world.positions = vec![long(1.0)];
+        }),
+        ("another writer", |world| {
+            world.maintainer.forget_orders_reads();
+        }),
+    ];
+    for (case, between) in cases {
+        let mut world = reading_world();
+        world.pass();
+        let first = reads(&world);
+        assert_eq!(first.len(), 1, "{case}");
+        between(&mut world);
+        world.covered = first;
+        world.pass();
+        assert!(writes(&world).is_empty(), "{case}");
+        world.covered = reads(&world);
+        assert_eq!(world.covered.len(), 2, "{case}: asks a read of its own");
+        world.pass();
+        assert_eq!(writes(&world), ["place"], "{case}");
+    }
+}
+
+// The one stop is being repriced by cancelling it first: its replacement is a first stop too.
+#[test]
+fn a_replacement_placed_after_its_cancel_waits_for_a_read() {
+    let mut world = World::new();
+    world.exchange = "hyperliquid".into();
+    world.maintainer = MaintainerState::arriving_by_id()
+        .cancelling_first()
+        .reading_before_first_stop();
+    world.set_orders(vec![stop("a", 57_000.0)]);
+    world.pass();
+    world.set_orders(Vec::new());
+    world.pass();
+    assert_eq!(writes(&world), ["cancel"]);
+    world.covered = reads(&world);
+    world.pass();
+    assert_eq!(writes(&world), ["cancel", "place"]);
 }

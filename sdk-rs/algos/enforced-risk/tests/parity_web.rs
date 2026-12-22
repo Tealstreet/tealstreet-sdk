@@ -536,6 +536,7 @@ impl Replay {
                 orders_loaded: true,
                 orders_stale: false,
                 account_orders_read_at: None,
+                orders_read_covers: &|_| false,
                 market: Some(&self.market),
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
@@ -568,7 +569,9 @@ impl Replay {
                     self.timers
                         .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
                 }
-                Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
+                Event::ClearWarning { .. }
+                | Event::NearLiquidation { .. }
+                | Event::ReadOrders { .. } => {}
             }
         }
     }

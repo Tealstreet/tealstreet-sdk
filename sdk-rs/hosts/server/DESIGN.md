@@ -1870,6 +1870,24 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   rejoin), so no id stays marked for another algo's later command; other algos' answers are
   unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
   reduce-only orders.
+- **A first stop waits on an orders read (TEAL-1002).** A store shows a cancel at once but can
+  show the stop that replaced it only after the next orders read (Hyperliquid answers a whole
+  stop with no order id), so another device's place-before-cancel read as a side with no stop and
+  the resident placed a second one. Before it places on an empty side, the maintainer
+  (`MaintainerState::reading_before_first_stop`) asks the engine for a read of the symbol's orders
+  (`RefreshOrdersWithToken`, the page's `requestOrdersRead`) and waits until the store holds that
+  read's causal cover (`AlgoStore::orders_read_covers`, projected with the rows; a later row change
+  on the symbol withdraws it). It is NX #11900's rule with one difference: **it never places
+  without the cover**, where the page fails open after 3 s. A refused, hung or withdrawn read is
+  asked again after 1 s, doubling to 10 s, and the fourth ask journals why the side still waits.
+  A read speaks for one watched emptiness: a stop seen on the side, the side flat, passes more than
+  2 s apart, or a client that maintained since makes it ask again. The side is looked at again every
+  0.6 s and when a cover lands, so a first stop, and the new stop of a cancel-first reprice, waits
+  about one read. **The concession:** on a venue whose engine cannot answer a tokenized read
+  (`Venue::refreshes_orders` false: apexomni, asterdex, backpack, bitrue, bitunix, cryptocom, derive,
+  weex, HyroTrader, Binance options) the resident places no first stop at all, as it writes nothing
+  where writes cannot be fenced; it still moves and cancels the stops there. Two devices that both
+  send a side's very first stop at once are not ordered by any read.
 - **Ownership (TEAL-871).** The resident's crate state is `AutoStopState::resident()`. An id it
   remembers (an answered placement or amend, a shown hold) is scoped to the symbol and side it was
   placed on, so another symbol's or side's order sharing that id (venue ids need not be unique

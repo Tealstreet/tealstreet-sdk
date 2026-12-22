@@ -2644,6 +2644,11 @@ mod tests {
                         Rc::new(Cell::new(false)),
                         resident_marker(&port),
                     );
+                    // the orders read a first stop waits on (TEAL-1002) is the port's first command
+                    port.store
+                        .borrow_mut()
+                        .orders_read_covers
+                        .push(resident.first_read_cover());
                     let (tx, rx) = mpsc::unbounded_channel();
                     tokio::task::spawn_local(resident.run(rx));
                     tx.send(Input::Deliver(Box::new(
@@ -2652,8 +2657,20 @@ mod tests {
                     .unwrap();
                     let id = loop {
                         tokio::task::yield_now().await;
-                        if let Some(id) = port.pending.borrow().keys().next().copied() {
-                            break id;
+                        let id = port.pending.borrow().keys().next().copied();
+                        match id {
+                            Some(1) => {
+                                port.settle(&json!({"type": "done", "command": 1, "result": null}));
+                                let read = Change {
+                                    orders_read: true,
+                                    ..Change::default()
+                                };
+                                for tx in port.subscribers.borrow().iter() {
+                                    tx.send(read.clone()).unwrap();
+                                }
+                            }
+                            Some(id) => break id,
+                            None => {}
                         }
                     };
                     assert_eq!(holds.lock().unwrap().len(), 1, "held while it is queued");

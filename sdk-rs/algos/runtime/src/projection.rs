@@ -25,6 +25,8 @@ pub struct Snapshot {
     pub balance: Balance,
     pub loaded: Loaded,
     pub account_orders_read_at: Option<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,
     pub classifications: Option<Vec<InstrumentClassification>>,
     pub coins: Option<Vec<CoinBalance>>,
     /// The venue's minimum per market, as the engine refuses commands below it.
@@ -51,6 +53,8 @@ pub fn project(
         balance: store.balance().clone(),
         loaded: store.loaded(),
         account_orders_read_at: store.account_read_cover(),
+        #[cfg(not(target_arch = "wasm32"))]
+        orders_read_covers: store.orders_read_covers(),
         #[cfg(feature = "product-semantics")]
         classifications: store.instrument_classifications().map(<[_]>::to_vec),
         #[cfg(not(feature = "product-semantics"))]
@@ -88,6 +92,8 @@ pub fn apply(
 ) -> Change {
     let orders = store.orders != snapshot.orders;
     let orders_read = store.account_orders_read_at != snapshot.account_orders_read_at;
+    #[cfg(not(target_arch = "wasm32"))]
+    let orders_read = orders_read || store.orders_read_covers != snapshot.orders_read_covers;
     let positions = store.positions != snapshot.positions;
     let tickers: HashMap<String, Ticker> = snapshot
         .tickers
@@ -107,6 +113,10 @@ pub fn apply(
         store.filled_stop_groups = snapshot.filled_stop_groups;
     }
     store.account_orders_read_at = snapshot.account_orders_read_at;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        store.orders_read_covers = snapshot.orders_read_covers;
+    }
     store.positions = snapshot.positions;
     store.tickers = tickers;
     store.instrument_classifications = snapshot.classifications.map(|labels| {
@@ -210,6 +220,8 @@ mod tests {
             coins: None,
             order_minimums: Vec::new(),
             account_orders_read_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            orders_read_covers: Vec::new(),
             #[cfg(feature = "product-semantics")]
             option_symbols: if classified {
                 vec!["ETHUSDT".into()]
@@ -272,6 +284,33 @@ mod tests {
         );
         assert!(!change.orders && !change.positions && !change.tickers);
         assert_eq!(store.update_ids.orders, 0);
+    }
+
+    /// TEAL-1002: a first stop waits on this change, and most reads bring in no new row.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_causal_cover_notifies_algos_when_it_lands_and_when_it_is_withdrawn() {
+        use safe_cex_engine::model::OrdersReadCover;
+        let mut store = AlgoStore::default();
+        let covered = |covers: &[OrdersReadCover]| Snapshot {
+            orders_read_covers: covers.to_vec(),
+            ..snapshot(false, false)
+        };
+        let btc = OrdersReadCover {
+            token: "read-1".into(),
+            symbols: Some(vec!["BTCUSDT".into()]),
+        };
+        apply(&mut store, covered(&[]), Vec::new(), false);
+        for (covers, changed) in [
+            (std::slice::from_ref(&btc), true),
+            (std::slice::from_ref(&btc), false),
+            (&[], true),
+        ] {
+            let change = apply(&mut store, covered(covers), Vec::new(), false);
+            assert_eq!(change.orders_read, changed);
+            assert!(!change.orders);
+            assert_eq!(store.orders_read_covers, covers);
+        }
     }
 
     #[test]

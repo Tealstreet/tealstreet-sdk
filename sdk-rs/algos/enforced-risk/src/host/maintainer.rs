@@ -49,6 +49,17 @@ pub const PUT_BACK_MS: f64 = 5_000.0;
 /// TS: PUT_BACK_LIMIT_MS. The whole wait, with the time that stop still shows as being cancelled.
 pub const PUT_BACK_LIMIT_MS: f64 = 20_000.0;
 
+/// TS: FIRST_STOP_LOOK_MS. How soon a side held on an orders read is looked at again.
+pub const FIRST_STOP_LOOK_MS: f64 = 500.0;
+/// TS: FIRST_STOP_GAP_MS. Passes further apart leave the side unwatched: it is read again.
+pub const FIRST_STOP_GAP_MS: f64 = 2_000.0;
+/// TS: FIRST_STOP_REASK_MS. An uncovered read is asked again after this, doubling to
+/// [`FIRST_STOP_REASK_MAX_MS`].
+pub const FIRST_STOP_REASK_MS: f64 = 1_000.0;
+pub const FIRST_STOP_REASK_MAX_MS: f64 = 10_000.0;
+/// The latest reads whose cover still counts.
+const FIRST_STOP_READS_KEPT: usize = 8;
+
 /// The account's store as the pass reads it (`exchange.store`), one snapshot per call.
 #[derive(Clone, Copy)]
 pub struct StoreView<'a> {
@@ -69,6 +80,9 @@ pub struct StoreView<'a> {
     pub market: Option<&'a Market>,
     /// `readEnforcedRiskBookForEngine(account, symbol, exchange)?.book`.
     pub live_book: Option<&'a Book>,
+    /// `store.hasOrdersReadCover(symbol, token)`: `orders` hold the causal cover of the read
+    /// asked for under this [`Event::ReadOrders`] number.
+    pub orders_read_covers: &'a dyn Fn(u64) -> bool,
     /// `order.extra?.remainingNative`, which the crate's `Order` does not carry.
     pub remaining_native: &'a dyn Fn(&Order) -> Option<f64>,
 }
@@ -100,6 +114,14 @@ pub enum Event {
     RecheckAfter { k: String, delay_ms: f64 },
     /// The recheck of `k` is no longer wanted (TS clearFirstStopRefusal).
     CancelRecheck { k: String },
+    /// TS requestOrdersRead: ask the venue for `symbol`'s orders by a read sent after this, whose
+    /// cover the host reports under `read` (`StoreView::orders_read_covers`). `asks` counts the
+    /// reads this empty side has asked for, this one included.
+    ReadOrders {
+        symbol: String,
+        read: u64,
+        asks: u32,
+    },
 }
 
 /// A venue write the pass asks for. Every stop it places is reduce-only and minted with the
@@ -249,6 +271,17 @@ struct OwnWrite {
     until: f64,
 }
 
+/// TS: FirstStopRead. An empty side whose first stop waits on an orders read.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct FirstStopRead {
+    /// Every read of the current watch: any one's cover proves the side empty.
+    reads: Vec<u64>,
+    asks: u32,
+    ask_again_at: f64,
+    /// The last pass that held on it.
+    held_at: f64,
+}
+
 /// TS: a `sharedStops` entry. Since when no stop works in the side's slot, and since when none
 /// shows there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -291,6 +324,11 @@ pub struct MaintainerState {
     /// Stops whose cancel for a replacement was answered, by `side_entry`, until the store drops
     /// them: nothing is placed on their side while one still shows.
     cancelled_first: BTreeSet<String>,
+    /// [`MaintainerState::reading_before_first_stop`].
+    reads_first: bool,
+    /// First stops waiting on an orders read, by `m`.
+    first_stop_reads: BTreeMap<String, FirstStopRead>,
+    last_read: u64,
 }
 
 fn entry_side(side: PositionSide) -> OrderSide {
@@ -716,7 +754,9 @@ impl MaintainerState {
         )
     }
 
+    /// The side has a stop, or none to keep: its backoff ends, and any read it waited on.
     fn clear_first_stop_refusal(&mut self, k: &str, m: &str) {
+        self.first_stop_reads.remove(m);
         if self.first_stop_refusals.remove(m).is_some() {
             self.events.push(Event::CancelRecheck { k: k.to_owned() });
         }
@@ -800,6 +840,79 @@ impl MaintainerState {
             cancels_first: true,
             ..self
         }
+    }
+
+    /// TEAL-1002: a first stop waits for a causal read of the venue's orders asked for after the
+    /// side was seen empty. A store can show another device's cancel before the stop that
+    /// replaced it, which reads as no stop. Unlike TS this never places without that cover.
+    pub fn reading_before_first_stop(self) -> Self {
+        MaintainerState {
+            reads_first: true,
+            ..self
+        }
+    }
+
+    /// Whether a side waits on an orders read, so a cover landing should run its pass.
+    pub fn awaits_orders_read(&self) -> bool {
+        !self.first_stop_reads.is_empty()
+    }
+
+    /// TS: noteActingChanged. Another writer may have placed a stop this store has not shown, so
+    /// no read asked for before now proves a side empty.
+    pub fn forget_orders_reads(&mut self) {
+        self.first_stop_reads.clear();
+    }
+
+    /// TS: awaitOrdersRead. True while the side's first stop waits on a read. The rows and the
+    /// covers of one `view` are one store, and a later row change on the symbol withdraws a
+    /// cover, so a cover standing here speaks for the rows this pass planned from.
+    fn awaits_first_stop_read(
+        &mut self,
+        k: &str,
+        m: &str,
+        symbol: &str,
+        view: &StoreView<'_>,
+        now: f64,
+    ) -> bool {
+        if !self.reads_first {
+            return false;
+        }
+        let mut held = self.first_stop_reads.remove(m).unwrap_or_default();
+        if now - held.held_at > FIRST_STOP_GAP_MS {
+            // unwatched in between: a stop may have been placed since those reads
+            held = FirstStopRead::default();
+        }
+        if held
+            .reads
+            .iter()
+            .any(|read| (view.orders_read_covers)(*read))
+        {
+            self.events.push(Event::CancelRecheck { k: k.to_owned() });
+            return false;
+        }
+        if now >= held.ask_again_at {
+            self.last_read += 1;
+            held.asks += 1;
+            held.reads.push(self.last_read);
+            if held.reads.len() > FIRST_STOP_READS_KEPT {
+                held.reads.remove(0);
+            }
+            let doublings = held.asks.min(5) - 1;
+            held.ask_again_at = now
+                + math_min(
+                    FIRST_STOP_REASK_MS * f64::from(1u32 << doublings),
+                    FIRST_STOP_REASK_MAX_MS,
+                );
+            self.events.push(Event::ReadOrders {
+                symbol: symbol.to_owned(),
+                read: self.last_read,
+                asks: held.asks,
+            });
+        }
+        held.held_at = now;
+        self.first_stop_reads.insert(m.to_owned(), held);
+        self.recheck_after(k, FIRST_STOP_LOOK_MS);
+        true
     }
 
     /// TS: settleFrameWaits. Drops the waits the store already answers; true while a side stop is
@@ -979,6 +1092,7 @@ impl MaintainerState {
                 state.forget_own_auto_stop_legs(account, exchange_name, &parts[2], side, now);
             }
         }
+        self.first_stop_reads.retain(|m, _| !gone(m, 2));
         let refused: Vec<String> = self
             .first_stop_refusals
             .keys()
@@ -1411,6 +1525,14 @@ impl SidePass {
                 view.exchange_name,
                 now,
             );
+        }
+        // a stop on the side ends its emptiness, even one the core then refuses to price
+        if plan.as_ref().is_some_and(|plan| {
+            plan.whole
+                .as_ref()
+                .is_some_and(|whole| is_full_stop(whole) || !keeps_full_stop_on(view.exchange_name))
+        }) {
+            ctx.maintainer.first_stop_reads.remove(&m);
         }
         // nothing on the side: its next trade starts with no memory of this one's stop
         if let Some(SidePlan {
@@ -2342,6 +2464,7 @@ impl SidePass {
         }
         // a stop another session may have placed and not yet recorded: none is placed beside it
         if let Some(wait) = side_ownership_pending(ctx.state, &account, &view, &symbol, side, now) {
+            ctx.maintainer.first_stop_reads.remove(&m);
             ctx.maintainer.recheck_after(&k, wait);
             return self.done(ctx);
         }
@@ -2356,6 +2479,7 @@ impl SidePass {
                 now,
             )
         {
+            ctx.maintainer.first_stop_reads.remove(&m);
             let at = stop_trigger_of(&slot);
             let past = match at {
                 None => true,
@@ -2372,6 +2496,14 @@ impl SidePass {
             } else {
                 self.done(ctx)
             };
+        }
+        // the last wait; a tighten's stop is for the order about to be sent and never waits on a read
+        if self.candidate_legs.is_none()
+            && ctx
+                .maintainer
+                .awaits_first_stop_read(&k, &m, &symbol, &view, now)
+        {
+            return self.done(ctx);
         }
         let before: BTreeSet<String> = view
             .orders
@@ -2438,6 +2570,7 @@ impl SidePass {
             Ok(None) => {
                 // a backed-off side returned early with no stop: keep its refusal warning up
                 if ctx.maintainer.first_stop_refusals.contains_key(&m)
+                    || ctx.maintainer.first_stop_reads.contains_key(&m)
                     || ctx.maintainer.blofin_stop_slot_holds.contains_key(&m)
                     || ctx.maintainer.consolidate_retry.contains_key(&m)
                 {

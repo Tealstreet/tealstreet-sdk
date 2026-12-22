@@ -282,6 +282,8 @@ pub struct World {
     pub now: f64,
     pub sent: Vec<Action>,
     pub events: Vec<Event>,
+    /// The orders reads whose cover the store holds.
+    pub covered: Vec<u64>,
     /// The venue's answer to each write; `Done { ids: ["stop"] }` for a placement by default.
     pub venue: VenueAnswer,
 }
@@ -317,6 +319,7 @@ impl World {
             now: T0,
             sent: Vec::new(),
             events: Vec::new(),
+            covered: Vec::new(),
             venue: Box::new(ok_venue),
         }
     }
@@ -356,6 +359,7 @@ impl World {
             orders_loaded: true,
             orders_stale: false,
             account_orders_read_at: None,
+            orders_read_covers: &|read| self.covered.contains(&read),
             market: Some(&self.market),
             live_book: Some(&book),
             remaining_native: &remaining_native,

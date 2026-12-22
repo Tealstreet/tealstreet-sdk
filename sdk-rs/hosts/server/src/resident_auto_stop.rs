@@ -15,7 +15,10 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use safe_cex_algos::{AccountPort, AlgoStore, Change, amend_command, cancel_command, executor};
+use futures_util::FutureExt;
+use safe_cex_algos::{
+    AccountPort, AlgoStore, Change, CommandFuture, amend_command, cancel_command, executor,
+};
 use safe_cex_enforced_risk::auto_stop_trigger;
 use safe_cex_enforced_risk::cli_gate::read_store_book;
 use safe_cex_enforced_risk::host::client_order_id::tag_auto_stop_client_order_id;
@@ -31,8 +34,9 @@ use safe_cex_enforced_risk::settings::{
     PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
-use safe_cex_engine::engine::{Command, CommandId, Fill};
+use safe_cex_engine::engine::{Command, CommandId, Fill, VenueAction};
 use safe_cex_engine::error::{Outcome, VenueError};
+use safe_cex_engine::model::OrdersReadCover;
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,6 +59,9 @@ const TAKEOVER_SETTLE: Duration = Duration::from_secs(2);
 const TAKEOVER_RECHECK: &str = "";
 /// The `rechecks` key that wakes the resident to plan again a side whose hold ended mid-round.
 const REPLAN_RECHECK: &str = "\u{1}";
+
+/// The ask (about 7 s in) at which a first stop still waiting on its orders read is journaled.
+const READ_ASKS_WARNED: u32 = 4;
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
 /// the stored settings value.
@@ -244,6 +251,7 @@ struct Snapshot {
     orders_loaded: bool,
     orders_stale: bool,
     account_orders_read_at: Option<f64>,
+    orders_read_covers: Vec<OrdersReadCover>,
     market: Option<Market>,
     book: Option<Book>,
 }
@@ -297,6 +305,7 @@ impl Snapshot {
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
+            orders_read_covers: store.orders_read_covers.clone(),
             market: trade.map(|trade| trade.market),
             book,
         }
@@ -357,6 +366,26 @@ fn auto_stop_tag(venue: &str, amount: f64, max_amount: f64) -> Option<String> {
     tag_auto_stop_client_order_id(Some(&minted))
 }
 
+/// The random UUID a resident's order read tokens carry, as a page mints one per engine.
+fn read_namespace() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).ok()?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+/// The token of the resident's `read`th orders read (TS `requestOrdersRead`).
+fn read_token(namespace: &str, read: u64) -> String {
+    format!("{namespace}-{read:012x}")
+}
+
 fn stop_order(
     venue: &str,
     symbol: &str,
@@ -408,6 +437,11 @@ pub(crate) struct Resident {
     /// A client delivered the policy: the writer gate, read while a round holds `policy`.
     delivered: bool,
     maintainer: MaintainerState,
+    /// Names this resident's order reads (`read_token`); None without OS randomness, and then no
+    /// first stop is placed.
+    read_namespace: Option<String>,
+    /// The latest orders read's answer, kept for the reason it was refused.
+    last_read: Option<CommandFuture>,
     /// Venue key `k` -> when its recheck is due (epoch ms).
     rechecks: BTreeMap<String, f64>,
     /// The sides held when this round planned (#4464 review H, I).
@@ -734,6 +768,7 @@ impl Unresolved {
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
+            orders_read_covers: &|_| false,
             market: None,
             live_book: None,
             remaining_native: &remaining_native,
@@ -891,7 +926,11 @@ impl Resident {
             stopped,
             policy: None,
             delivered: false,
-            maintainer: MaintainerState::arriving_by_id().cancelling_first(),
+            maintainer: MaintainerState::arriving_by_id()
+                .cancelling_first()
+                .reading_before_first_stop(),
+            read_namespace: read_namespace(),
+            last_read: None,
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
@@ -911,6 +950,15 @@ impl Resident {
             warned: BTreeSet::new(),
             taken_on: BTreeSet::new(),
             published: None,
+        }
+    }
+
+    /// The cover its first orders read lands with.
+    #[cfg(test)]
+    pub(crate) fn first_read_cover(&self) -> OrdersReadCover {
+        OrdersReadCover {
+            token: read_token(self.read_namespace.as_deref().expect("OS randomness"), 1),
+            symbols: None,
         }
     }
 
@@ -953,6 +1001,7 @@ impl Resident {
         if writer == Writer::Client {
             // told `client` mid-round too (a joiner, a settled write): the next takeover is one,
             // and a live page may be writing by then
+            self.maintainer.forget_orders_reads();
             self.acting = Writer::Client;
             self.client_may_write |= (self.held_live)().live;
         }
@@ -1099,7 +1148,9 @@ impl Resident {
         if change.orders
             || change.positions
             || change.resync
-            || (change.orders_read && self.maintainer.has_blofin_stop_slot_hold())
+            || (change.orders_read
+                && (self.maintainer.has_blofin_stop_slot_hold()
+                    || self.maintainer.awaits_orders_read()))
         {
             return true;
         }
@@ -1313,6 +1364,7 @@ impl Resident {
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
+            orders_read_covers: &|_| false,
             market: None,
             live_book: None,
             remaining_native: &remaining,
@@ -1396,6 +1448,16 @@ impl Resident {
         let now = executor::now_ms();
         let snapshot = self.snapshot(policy, Some(symbol), now);
         let remaining = |order: &Order| snapshot.native.get(&order.id).copied();
+        let namespace = self.read_namespace.clone();
+        let covered = |read: u64| {
+            namespace.as_deref().is_some_and(|namespace| {
+                let token = read_token(namespace, read);
+                snapshot
+                    .orders_read_covers
+                    .iter()
+                    .any(|cover| cover.token == token && cover.covers(symbol))
+            })
+        };
         let view = StoreView {
             exchange_name: &snapshot.venue,
             orders: &snapshot.orders,
@@ -1405,6 +1467,7 @@ impl Resident {
             orders_loaded: snapshot.orders_loaded,
             orders_stale: snapshot.orders_stale,
             account_orders_read_at: snapshot.account_orders_read_at,
+            orders_read_covers: &covered,
             market: snapshot.market.as_ref(),
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
@@ -1432,12 +1495,42 @@ impl Resident {
             Event::CancelRecheck { k } => {
                 self.rechecks.remove(&k);
             }
+            Event::ReadOrders { symbol, read, asks } => self.read_orders(symbol, read, asks),
             Event::Warn { message, .. } => crate::state::Log::warn(&format!(
                 "{}: resident auto stop: {}",
                 self.account, message.key
             )),
             Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
         }
+    }
+
+    /// Asks the engine for a read of `symbol`'s orders whose cover proves a side empty (TEAL-1002).
+    /// The cover arrives with the rows, so the answer only says why no read was sent.
+    fn read_orders(&mut self, symbol: String, read: u64, asks: u32) {
+        let refused = self
+            .last_read
+            .take()
+            .and_then(FutureExt::now_or_never)
+            .and_then(Result::err);
+        if asks == READ_ASKS_WARNED {
+            crate::state::Log::warn(&format!(
+                "{}: resident auto stop: a first {symbol} stop still waits on an orders read: {}",
+                self.account,
+                refused.map_or_else(
+                    || "no read has covered it yet".to_owned(),
+                    |error| safe_cex_engine::diagnostic::scrub(&error.message)
+                )
+            ));
+        }
+        let Some(namespace) = &self.read_namespace else {
+            return;
+        };
+        let action = VenueAction::RefreshOrdersWithToken {
+            symbols: Some(vec![symbol]),
+            token: read_token(namespace, read),
+        };
+        let command = self.port.next_command_id();
+        self.last_read = Some(self.port.command(Command::Venue { command, action }));
     }
 
     /// Waits up to `WRITE_ANSWER` for a write's answer, taking inputs meanwhile: a joiner is
@@ -1861,6 +1954,7 @@ impl Resident {
     fn note_maintainers(&mut self) {
         let holds = (self.held_live)().maintaining_holds;
         if self.maintaining_seen.is_some_and(|seen| holds > seen) {
+            self.maintainer.forget_orders_reads();
             self.client_may_write = true;
         }
         self.maintaining_seen = Some(holds);
