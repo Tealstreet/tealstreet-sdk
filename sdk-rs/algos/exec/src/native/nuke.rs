@@ -65,6 +65,13 @@ impl Adapter {
                         cancelled_symbols.push(target);
                     }
                     Err(error) => {
+                        // A cancel refused unsent (OKX while its order list is stale) still lets
+                        // the orders the store shows be cancelled by id before any close.
+                        if error["outcome"] == "notSent"
+                            && let Err(fallback) = self.cancel_known_orders(&target).await
+                        {
+                            failures.push(named(fallback, "cancel by id", &target));
+                        }
                         failures.push(named(error, "cancel", &target));
                         #[cfg(feature = "options")]
                         uncancelled.push(target);
@@ -390,6 +397,29 @@ impl Adapter {
             }
         }
         cancels
+    }
+    /// Cancels by id the open orders the store shows for `target` (every symbol for an
+    /// account-wide target). Nothing to cancel is no failure.
+    async fn cancel_known_orders(&self, target: &str) -> Result<(), Value> {
+        let every = target == ACCOUNT_TARGET || target == "all symbols";
+        let store = self.snapshot();
+        let orders: Vec<Value> = rows(&store, "orders")
+            .iter()
+            .filter(|order| every || order["symbol"] == target)
+            .filter(|order| {
+                matches!(
+                    order["status"].as_str(),
+                    Some("open" | "creating" | "updating")
+                )
+            })
+            .map(|order| json!({"id": order["id"], "symbol": order["symbol"]}))
+            .collect();
+        if orders.is_empty() {
+            return Ok(());
+        }
+        self.nuke_command("cancelOrders", json!([orders]))
+            .await
+            .map(|_| ())
     }
     async fn nuke_command(&self, method: &str, args: Value) -> Result<Value, Value> {
         let capabilities = self.cx.port.capabilities();
