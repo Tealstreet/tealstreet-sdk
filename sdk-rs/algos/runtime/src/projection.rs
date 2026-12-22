@@ -16,6 +16,9 @@ use crate::{AlgoStore, Change};
 /// One read of the engine store, taken between engine turns.
 pub struct Snapshot {
     pub orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub filled_stop_groups:
+        Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
     pub tickers: Vec<Ticker>,
     pub markets: Vec<Market>,
@@ -40,6 +43,8 @@ pub fn project(
     Snapshot {
         order_minimums: OrderMinimums::of_store(store, minimum),
         orders: store.orders().to_vec(),
+        #[cfg(not(target_arch = "wasm32"))]
+        filled_stop_groups: store.filled_stop_groups(),
         positions: store.public_positions(),
         tickers: store.tickers().to_vec(),
         markets: store.markets().to_vec(),
@@ -97,6 +102,10 @@ pub fn apply(
         store.update_ids.positions += 1;
     }
     store.orders = snapshot.orders;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        store.filled_stop_groups = snapshot.filled_stop_groups;
+    }
     store.account_orders_read_at = snapshot.account_orders_read_at;
     store.positions = snapshot.positions;
     store.tickers = tickers;
@@ -183,6 +192,8 @@ mod tests {
     fn snapshot(classified: bool, balance_loaded: bool) -> Snapshot {
         Snapshot {
             orders: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            filled_stop_groups: Default::default(),
             positions: Vec::new(),
             tickers: Vec::new(),
             markets: vec![market("BTCUSDT"), market("ETHUSDT")],

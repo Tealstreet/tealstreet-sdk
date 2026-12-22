@@ -677,7 +677,11 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     }
                     let signer = self.engine.signer();
                     let events = self.events.clone();
+                    // TEAL-872: held until this task's future drops, after any poll already
+                    // running: an abort never lets a revocation return while the signer signs
+                    let lease = self.engine.take_signing_authority(attempt);
                     let task = tokio::spawn(async move {
+                        let _lease = lease;
                         use safe_cex_engine::signing::SignError;
                         if events.is_closed() {
                             return;
