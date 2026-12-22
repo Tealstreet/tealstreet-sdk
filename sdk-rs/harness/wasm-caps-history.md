@@ -5603,3 +5603,18 @@ bitunix and blofin have 5,615 B, 6,097 B and 9,264 B left.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | combined | 19942674 | 19942400 | 19953664 | 10990 | `77d1f2e1a4fffd3f4903952fe103234e924b6fbbe06353be9c04812ec930d900` |
+
+## 2026-12-22 — TEAL-956 Orderly put-back of a refused positional rebuild (#4462)
+
+Rust SDK run 51148066666, orderly job 157962981441, measured the optimized web and Node modules at PR head
+`2edfad3decffec9d1fda96bac7efdcd1cfdf7418` (CI merge `12183ff94c193e915379f72534dda0783806c9df`). The
+sealed artifact 17585073021 passed `update-wasm-caps.mjs` validation. Master measured 2,034,550 B, leaving
+138 B under the cap, so any Orderly growth overruns. The growth is 1,933 B. When a rebuild's POST is refused
+after its old pair was cancelled, the adapter now puts back the cancelled TP/SL. If the side is left without
+a stop, it says so. A first cut that called `safe_cex_engine::error::with_detail` cost 6,947 B, because it
+pulled that function's action tables into the family. The text is now composed directly. Rule 17 restores
+the 10 KiB reserve with KiB rounding. Growth requires independent CLEARs.
+
+| module | measured B | cap before | cap after | reserve B | web and Node SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| orderly | 2036483 | 2034688 | 2046976 | 10493 | `43e39f90791d0def0644cea3a9273e8bff7377ba1e3c2d824255f76b3b31640f` |
