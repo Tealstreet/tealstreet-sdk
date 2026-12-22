@@ -28,6 +28,8 @@ await exchange.placeOrder(order);
 
 - `exchange` is an ordinary safe-cex exchange. Read `exchange.store`, call its order methods, and
   listen to its events. Never call `start()`: the server owns the streams.
+- For a Hyperliquid account, `key` is the wallet and `secret` is the agent key. The client works out
+  the agent's address, which the server requires, and sends that. The agent key stays in the page.
 - `ready` rejects if the server refuses the account. The same message arrives as an `error` event.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
 - A dropped connection resumes the same session if it returns within 60 seconds. After that the

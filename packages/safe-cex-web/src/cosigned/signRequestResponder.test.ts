@@ -11,7 +11,7 @@ const account = (over: Partial<SignResponderAccount> = {}): SignResponderAccount
   ...over,
 });
 
-function setup(entry: SignResponderAccount | null = account()) {
+function setup(entry: SignResponderAccount | null = account(), isPage = false) {
   const accounts = new Map<string, SignResponderAccount>();
   if (entry) accounts.set('Main', entry);
   const state = { generation: 1, open: true };
@@ -20,6 +20,7 @@ function setup(entry: SignResponderAccount | null = account()) {
   const report = vi.fn();
   const responder = createSignRequestResponder({
     accounts,
+    isPage,
     generation: () => state.generation,
     isOpen: () => state.open,
     send,
@@ -86,13 +87,16 @@ describe('signing in this host', () => {
     expect(t.send).toHaveBeenCalledOnce();
   });
 
-  it('reports a slow sign at 10 s without refusing it, and still sends it before 15 s', async () => {
+  it.each([
+    ['worker', false],
+    ['page', true],
+  ])('reports a slow %s sign at 10 s without refusing it, and still sends it before 15 s', async (where, isPage) => {
     const { settle } = engine();
-    const t = setup();
+    const t = setup(account(), isPage);
     t.ask();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(t.report).toHaveBeenCalledExactlyOnceWith({
-      reason: 'worker_sign_slow',
+      reason: `${where}_sign_slow`,
       accountName: 'Main',
       exchangeName: 'bybit',
       kind: 'http',
@@ -152,6 +156,15 @@ describe('routing', () => {
     expect(t.send.mock.calls[0][0].d).toMatchObject({ id: 'r1', reason: 'no_account' });
   });
 
+  it('never signs for an account that is not registered, even with its signer still here', async () => {
+    const { sign } = engine();
+    const t = setup(null);
+    t.ask({ instanceId: undefined });
+    await flush();
+    expect(sign).not.toHaveBeenCalled();
+    expect(t.send.mock.calls.map(([message]) => message.d)).toMatchObject([{ id: 'r1', reason: 'no_account' }]);
+  });
+
   it.each([
     ['another instance', account(), { instanceId: 'i2' }],
     ['a DELEGATED account', account({ delegated: {} }), {}],
@@ -203,6 +216,30 @@ describe('routing', () => {
     expect(t.send).not.toHaveBeenCalled();
     t.responder.acceptReply(2, { instanceId: 'i2', data: { id: 'r1' }, signRoute });
     expect(t.send).toHaveBeenCalledOnce();
+  });
+});
+
+describe('on a page that signs for every account it holds', () => {
+  it.each([
+    ['without an instance', undefined],
+    ['stamped with one', 'i1'],
+  ])('refuses a request that names no account at once, %s', (_, instanceId) => {
+    const { sign } = engine();
+    const t = setup(account(), true);
+    t.accounts.set('Other', account({ portId: 2, initPayload: { instanceId: 'i2' } }));
+    t.ask({ accountName: undefined, instanceId });
+    expect(t.send.mock.calls.map(([message]) => message.d)).toMatchObject([{ id: 'r1', reason: 'no_account' }]);
+    expect(t.report).toHaveBeenCalledExactlyOnceWith({ reason: 'no_account', kind: 'http' });
+    expect(t.forward).not.toHaveBeenCalled();
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it('refuses a kind it does not know at once', () => {
+    engine();
+    const t = setup(account(), true);
+    t.ask({ type: 'future-kind' });
+    expect(t.send.mock.calls.map(([message]) => message.d)).toMatchObject([{ id: 'r1', reason: 'unsupported_type' }]);
+    expect(t.forward).not.toHaveBeenCalled();
   });
 });
 

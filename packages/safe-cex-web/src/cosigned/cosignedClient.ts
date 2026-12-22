@@ -34,6 +34,7 @@ import {
   withResumeParams,
 } from './hostedProtocol';
 import { refusesCosignedInit } from './hostedVenues';
+import { hyperliquidSignerAddress } from './hyperliquidSigner';
 import { respondToJoinProof } from './joinProofTransport';
 import { forgetSigningAccount, isSignRequestFrame, registerSigningExchange } from './signingHost';
 import { createSignRequestResponder, type SignResponderAccount } from './signRequestResponder';
@@ -146,6 +147,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
 
   const responder = createSignRequestResponder<Entry>({
     accounts,
+    isPage: true,
     generation: () => generation,
     isOpen,
     send,
@@ -154,24 +156,15 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
       const entry = [...accounts.values()].find((candidate) => candidate.portId === portId);
       if (!entry) return;
       const { instanceId } = entry;
-      if (payload.op === 'join_proof_request') {
-        const token = payload.joinProofToken as number;
-        void respondToJoinProof(
-          payload.data as string,
-          { accountName: entry.accountName, exchangeName: entry.exchangeName, instanceId },
-          entry.exchange,
-          () => accounts.get(entry.accountName) === entry,
-          (response) => responder.acceptJoinProof(portId, token, instanceId, response),
-        );
-        return;
-      }
-      // Every account here signs in place, so only a request of an unknown kind is handed on.
-      const { id, type } = (payload.data ?? {}) as { id?: unknown; type?: unknown };
-      const refusal = { id, error: 'This page cannot sign this kind of request', reason: 'unsupported_type' };
-      responder.acceptReply(portId, { instanceId, data: refusal, signRoute: payload.signRoute });
-      const { accountName, exchangeName } = entry;
-      const kind = typeof type === 'string' ? { kind: type } : {};
-      onSignIssue?.({ reason: 'unsupported_type', accountName, exchangeName, ...kind });
+      // `isPage` leaves only admission proofs to hand on.
+      const token = payload.joinProofToken as number;
+      void respondToJoinProof(
+        payload.data as string,
+        { accountName: entry.accountName, exchangeName: entry.exchangeName, instanceId },
+        entry.exchange,
+        () => accounts.get(entry.accountName) === entry,
+        (response) => responder.acceptJoinProof(portId, token, instanceId, response),
+      );
     },
   });
 
@@ -339,6 +332,10 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     }
 
     const instanceId = crypto.randomUUID();
+    const initOptions = {
+      ...options,
+      hyperliquidSignerAddress: hyperliquidSignerAddress(exchangeName, { ...options }),
+    };
     let resolve!: () => void;
     let refuse!: (error: Error) => void;
     const ready = new Promise<void>((onReady, onRefused) => {
@@ -355,7 +352,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
       exchangeName,
       instanceId,
       portId: ++nextPortId,
-      initPayload: { ...buildHostedInitPayload(accountName, exchangeName, { ...options }), instanceId },
+      initPayload: { ...buildHostedInitPayload(accountName, exchangeName, initOptions), instanceId },
       admissionRevision: 0,
       joinProofOnPage: true,
       exchange,
