@@ -10,6 +10,7 @@ use crate::settings::{AccountPolicy, EnforcedPolicy, MaxLoss};
 use crate::types::{
     AutoStopNone, CapDecision, Leg, Market, Order, OrderExtra, OrderStatus, OrderType, PerSide,
     Position, PositionExtra, PositionMode, Precision, RefuseDecision, UnknownBracketEntry, Warning,
+    WorkingEntry,
 };
 
 /// TS: LINEAR_BTCUSDT.
@@ -1137,5 +1138,87 @@ fn a_floor_on_the_tick_is_not_pushed_a_tick_out() {
         book.reference_price = Some(2.2);
         book.ctx.market.precision.price = 0.001;
         assert_eq!(auto_stop_add_floor(&book, side), Some((floor, 0.5)));
+    }
+}
+
+// TEAL-858: one lot is probed past every entry the core's search walks past, not the order's legs
+// alone. A long 2 @ 100 under its own whole stop, max loss 13, a 10% floor (90), a buy of 1 at 97
+// already working and a new one at 99: at 96 everything fits (8 + 1 + 3), where a probe at 98
+// strands the buy at 97 and the floor's refusal reads as generic. The buy at 97 rests as an order
+// row or as a reserved entry, its bracket unread either way (the record puts it at 96).
+#[test]
+fn the_floor_probe_walks_past_resting_entries() {
+    let side = PositionSide::Long;
+    let ours = Order {
+        client_order_id: Some("tsaslownaaaaaaaaaaaaaa".into()),
+        ..stop_order("ours", side, 89.0, 0.0)
+    };
+    let floor_book = |orders: Vec<Order>| {
+        let mut book = with_floor(
+            core_book(vec![open_position(side, 2.0, 100.0)], orders),
+            10.0,
+        );
+        book.ctx.market.precision = Precision {
+            amount: 1.0,
+            price: 1.0,
+        };
+        book.ctx.market.taker_fee = Some(0.0);
+        book.reference_price = Some(100.0);
+        book.lot_step = Some(1.0);
+        book.farthest_brackets.long = Some(96.0);
+        let AccountPolicy::Enforced(policy) = &mut book.policy else {
+            panic!("expected an enforced policy");
+        };
+        policy.max_loss = MaxLoss::Amount { value: 13.0 };
+        policy.buffer_bps = 0.0;
+        book
+    };
+    let resting_row = floor_book(vec![ours.clone(), limit_entry("resting", side, 97.0, 1.0)]);
+    let mut reserved = floor_book(vec![ours]);
+    reserved.extra_entries = Some(vec![Rc::new(WorkingEntry {
+        price: 97.0,
+        native_size: 1.0,
+        market_filled: false,
+        trigger: None,
+        side: OrderSide::Buy,
+        id: None,
+        stop: None,
+        known_stops: None,
+        bracket_unread: true,
+        close_only: false,
+        filled: false,
+        worst_fill: None,
+        latest_rest: None,
+        alternate_terms: false,
+    })]);
+    let candidate = Candidate {
+        legs: vec![Leg {
+            price: 99.0,
+            native_size: 1.0,
+            market_filled: false,
+            trigger: None,
+        }],
+        ..market_buy(99.0, 1.0)
+    };
+    for (name, book) in [("resting row", resting_row), ("reserved entry", reserved)] {
+        let decision = decide_enforced_risk_opening(
+            &state(),
+            &book,
+            &candidate,
+            GateMode::Cap,
+            true,
+            options(),
+            &[],
+            T0,
+        );
+        let message = match &decision {
+            OpeningDecision::Refuse { message, .. } => Some(message),
+            OpeningDecision::Decision { worded, .. } => worded.as_ref(),
+        };
+        assert_eq!(
+            message,
+            Some(&messages::auto_no_fit_distance(10.0)),
+            "{name}: {decision:?}"
+        );
     }
 }

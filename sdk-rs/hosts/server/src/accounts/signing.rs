@@ -94,6 +94,31 @@ impl AccountSigner {
     pub(super) fn resident(&self) -> Option<Arc<ResidentCopy>> {
         self.resident.lock().unwrap().clone()
     }
+    /// A resident key that can still sign: false once revoked or wiped, and on a poisoned lock.
+    pub(super) fn resident_available(&self) -> bool {
+        self.resident
+            .lock()
+            .ok()
+            .and_then(|resident| resident.clone())
+            .is_some_and(|resident| resident.available())
+    }
+    /// TEAL-835: holds the resident key for one resident Auto SL write, from before it is queued
+    /// until it settles. `return_to_browser` refuses Busy meanwhile, as for a signature in flight,
+    /// so the browser never signs it. None once the resident key cannot sign.
+    pub(super) fn hold_resident(&self) -> Option<Box<dyn std::any::Any>> {
+        let mut state = self.state.lock().ok()?;
+        let signs = self
+            .resident
+            .lock()
+            .ok()?
+            .as_ref()
+            .is_some_and(|resident| resident.available());
+        if !signs {
+            return None;
+        }
+        state.active += 1;
+        Some(Box::new(Lease(self.state.clone())))
+    }
     #[cfg(test)]
     pub(crate) fn set_test_resident(&self, resident: Arc<ResidentCopy>) {
         *self.resident.lock().unwrap() = Some(resident);

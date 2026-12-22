@@ -3177,3 +3177,111 @@ fn hosted_budget_trade_refusal_keeps_typed_rate_limit() {
         Some(safe_cex_engine::Outcome::NotSent)
     );
 }
+
+fn stop_scope(s: &Session, id: &str) -> Option<StopScope> {
+    s.e.store().order(id).unwrap().extra.as_ref()?.stop_scope
+}
+
+/// Coinbase has no native reduce-only, and its rows name the client ID as parent: the ID we mint
+/// must keep reduce-only through updates and reloads, and mark the stop as the position's (TEAL-955).
+#[test]
+fn reduce_only_stop_keeps_reduce_only_and_reads_standalone_after_an_update() {
+    let mut s = Session::new("CFM", false).ready();
+    let mut stop = opts("BTC-CDE", OrderType::StopLoss, OrderSide::Buy, 2.0);
+    stop.reduce_only = Some(true);
+    stop.trigger_price = Some(110.0);
+    stop.price = Some(110.0);
+    let r = s.place(601, stop);
+    assert!(!r.body.as_ref().unwrap().contains("reduce_only"));
+    let client = create_wire(&r).client_order_id;
+    assert!(client.starts_with("tealstreet-ro-"), "{client}");
+    s.reply(
+        r,
+        200,
+        r#"{"success":true,"success_response":{"order_id":"auto-sl"}}"#,
+    );
+    assert!(s.done(601).is_ok());
+    assert!(s.e.store().order("auto-sl").unwrap().reduce_only);
+    assert_eq!(stop_scope(&s, "auto-sl"), Some(StopScope::Standalone));
+    s.message(
+        1,
+        "update",
+        &format!(
+            r#"[{{"order_id":"auto-sl","client_order_id":"{client}","product_id":"BTC-CDE","status":"OPEN","order_side":"BUY","order_type":"STOP_LIMIT","cumulative_quantity":"0","leaves_quantity":"2","limit_price":"111.1","stop_price":"110","avg_price":"0"}}]"#
+        ),
+    );
+    let order = s.e.store().order("auto-sl").unwrap();
+    assert!(order.reduce_only);
+    assert_eq!(order.parent_id.as_deref(), Some(client.as_str()));
+    assert_eq!(stop_scope(&s, "auto-sl"), Some(StopScope::Standalone));
+}
+
+#[test]
+fn reloaded_rows_keep_reduce_only_only_for_our_reduce_only_ids() {
+    let row = |id: &str, client: &str, kind: &str, config: &str| {
+        format!(
+            r#"{{"order_id":"{id}","client_order_id":"{client}","product_id":"BTC-CDE","side":"BUY","status":"OPEN","order_type":"{kind}","filled_size":"0","average_filled_price":"0","order_configuration":{config}}}"#
+        )
+    };
+    let stop = r#"{"stop_limit_stop_limit_gtc":{"base_size":"2","limit_price":"111.1","stop_price":"110","stop_direction":"STOP_DIRECTION_STOP_UP"}}"#;
+    let limit = r#"{"limit_limit_gtc":{"base_size":"1","limit_price":"80"}}"#;
+    let mut s = Session::new("CFM", false);
+    s.open_orders = [
+        row("ours", "tealstreet-ro-0123", "STOP_LIMIT", stop),
+        row("ours-limit", "tealstreet-ro-4567", "LIMIT", limit),
+        row("site", "0e9c1d2a", "STOP_LIMIT", stop),
+        row("plain", "tealstreet-89ab", "STOP_LIMIT", stop),
+    ]
+    .join(",");
+    let s = s.ready();
+    let reduce = |id: &str| s.e.store().order(id).unwrap().reduce_only;
+    assert!(reduce("ours"));
+    assert_eq!(stop_scope(&s, "ours"), Some(StopScope::Standalone));
+    assert!(reduce("ours-limit"));
+    assert_eq!(stop_scope(&s, "ours-limit"), None);
+    for id in ["site", "plain"] {
+        assert!(!reduce(id), "{id}");
+        assert_eq!(stop_scope(&s, id), None, "{id}");
+        assert!(s.e.store().order(id).unwrap().parent_id.is_some(), "{id}");
+    }
+}
+
+#[test]
+fn reduce_only_ids_stay_ours_and_spot_never_mints_one() {
+    let mut s = Session::new("CFM", false).ready();
+    let mut forged = opts("BTC-CDE", OrderType::Limit, OrderSide::Buy, 1.0);
+    forged.client_order_id = Some("tealstreet-ro-caller".into());
+    s.command(Command::PlaceOrders {
+        command: 602,
+        orders: vec![forged],
+    });
+    assert!(s.done(602).is_err());
+    assert_eq!(
+        s.failures[&602].outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+    let mut s = Session::new("DEFAULT", true).ready();
+    let mut sell = opts("BTC-USD", OrderType::Limit, OrderSide::Sell, 1.0);
+    sell.reduce_only = Some(true);
+    let r = s.place(603, sell.clone());
+    let client = create_wire(&r).client_order_id;
+    assert!(!client.starts_with("tealstreet-ro-"), "{client}");
+    s.reply(
+        r,
+        200,
+        r#"{"success":true,"success_response":{"order_id":"spot-plain"}}"#,
+    );
+    assert!(s.done(603).is_ok());
+    // the SDK mints the prefix from intent alone; on spot it stays a plain order
+    sell.client_order_id = Some("tealstreet-ro-sdk".into());
+    let r = s.place(604, sell);
+    assert_eq!(create_wire(&r).client_order_id, "tealstreet-ro-sdk");
+    s.reply(
+        r,
+        200,
+        r#"{"success":true,"success_response":{"order_id":"spot-ro"}}"#,
+    );
+    assert!(s.done(604).is_ok());
+    assert!(!s.e.store().order("spot-ro").unwrap().reduce_only);
+    assert_eq!(stop_scope(&s, "spot-ro"), None);
+}
